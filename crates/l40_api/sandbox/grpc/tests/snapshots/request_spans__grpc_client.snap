@@ -1,0 +1,54 @@
+---
+source: crates/l40_api/sandbox/grpc/tests/request_spans.rs
+expression: traced
+---
+name: grpc.client
+target: pplx_space_common_grpc::trace
+level: INFO
+keys (23):
+  sandbox_id
+  sandbox_port
+  route_generation
+  execution_generation
+  current_node_id
+  traceparent
+  failure_origin
+  failure_reason
+  otel.kind
+  otel.name
+  otel.status_code
+  otel.status_description
+  operation.name
+  rpc.system
+  rpc.service
+  rpc.method
+  rpc.path
+  rpc.client.service
+  rpc.grpc.status_code
+  space.grpc.expected_not_found
+  space.grpc.expected_application_status
+  space.grpc.expected_status
+  untraced_caller
+values (22):
+  new    str   otel.kind = "client"
+  new    debug otel.name = space.node.api.v1.WorkerApi/SpacedRead
+  new    str   operation.name = "grpc.client"
+  new    str   rpc.system = "grpc"
+  new    debug rpc.service = space.node.api.v1.WorkerApi
+  new    debug rpc.method = SpacedRead
+  new    debug rpc.path = /space.node.api.v1.WorkerApi/SpacedRead
+  new    debug rpc.client.service = span-test-service
+  new    bool  space.grpc.expected_not_found = false
+  new    bool  space.grpc.expected_application_status = true
+  record debug space.grpc.expected_status = PermissionDenied
+  record str   traceparent = "00-<trace-id>-<span-id>-01"
+  record debug sandbox_id = 0193a8f0-0000-7000-8000-000000000001
+  record u64   sandbox_port = 8123
+  record u64   route_generation = 7
+  record i64   execution_generation = 3
+  record debug current_node_id = 0193a8f0-0000-7000-8000-000000000002
+  record i64   rpc.grpc.status_code = 13
+  record i64   rpc.grpc.status_code = 13
+  record i64   rpc.grpc.status_code = 13
+  record str   otel.status_code = "ERROR"
+  record str   otel.status_description = "Internal error"

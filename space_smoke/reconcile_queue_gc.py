@@ -37,7 +37,7 @@ from space_smoke.capabilities import ReconcileQueueGcControl, ReconcileQueueRef
 from space_smoke.runtime import ResourceScope
 
 if TYPE_CHECKING:
-    from space_smoke.fixtures import KindEcw
+    from space_smoke.fixtures import KindAdmin
 
 GC_ENABLED_ENV = "SPACE_RECONCILE_QUEUE_GC_ENABLED"
 EC2_ENDPOINT_ENV = "AWS_ENDPOINT_URL_EC2"
@@ -56,6 +56,14 @@ def gc_tick_seconds(env: dict[str, str | None]) -> int:
 
     raw = env.get(GC_TICK_ENV) or ""
     return int(raw) if raw.isdigit() and int(raw) > 0 else GC_TICK_SECONDS
+
+# How often the queue rows are read while a tick is awaited: a read is one
+# psql query, and the prune is seen within this of the tick that made it.
+REFS_POLL_SECONDS = 1
+# How long after the first matching read the rows are read once more: a
+# prune of a kept ref that lands just after that read still fails, as it
+# could under a coarser poll.
+REFS_REREAD_SECONDS = 2
 
 LIVE_REF_FACET = "node-status"
 OLD_DEAD_FACET = "sandbox-inventory"
@@ -94,7 +102,7 @@ def validate_node_name(name: str) -> str:
 class ReconcileQueueGcAssertions:
     """Seed one day-old queue for a live and a gone node, then judge one GC tick."""
 
-    def __init__(self, fixture: KindEcw, control: ReconcileQueueGcControl, scope: ResourceScope) -> None:
+    def __init__(self, fixture: KindAdmin, control: ReconcileQueueGcControl, scope: ResourceScope) -> None:
         self._fixture = fixture
         self._control = control
         self._scope = scope
@@ -171,6 +179,15 @@ class ReconcileQueueGcAssertions:
                 # RESULT would otherwise carry the last pre-tick poll's refs.
                 self._fixture.record("pruned_after_seconds", round(time.monotonic() - started, 1))
                 self._fixture.record("refs", sorted(refs))
+                self._fixture.wait(REFS_REREAD_SECONDS)
+                reread = self._refs()
+                self._fixture.verify(
+                    reread == kept,
+                    "the reconcile-queue GC changed the kept refs after the gone node's prune",
+                    expected_refs=sorted(kept),
+                    refs_reread=sorted(reread),
+                    failure_evidence=lambda: {"fake_ec2_log": self._control.fake_ec2_log_tail()},
+                )
                 return
             self._fixture.verify(
                 kept <= refs and time.monotonic() < deadline,
@@ -180,7 +197,7 @@ class ReconcileQueueGcAssertions:
                 refs=sorted(refs),
                 failure_evidence=lambda: {"fake_ec2_log": self._control.fake_ec2_log_tail()},
             )
-            self._fixture.wait(10)
+            self._fixture.wait(REFS_POLL_SECONDS)
 
     def _refs(self) -> set[tuple[str, str, bool]]:
         rows: list[ReconcileQueueRef] = self._control.reconcile_queue_refs((self.live_id, self.gone_id))

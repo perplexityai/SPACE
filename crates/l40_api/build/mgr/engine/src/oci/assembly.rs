@@ -7,7 +7,7 @@ use oci_spec::distribution::Reference as OciReference;
 use super::bundle::{
     GuestBundle, GuestBundleError, install_current_guest, install_working_directory,
 };
-use super::containerd::{OciBuildError, OciMountRequest, OciRootfs, mount};
+use super::containerd::{OciBuildError, OciMountRequest, OciOperation, OciRootfs, mount};
 use crate::command_as_root;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,10 +77,45 @@ impl OciImageAssemblyError {
     /// The bounded cause metrics report for a failed image assembly.
     pub fn error_kind(&self) -> crate::TemplateBuildErrorKind {
         match self {
-            Self::Containerd(error) => error.error_kind(),
+            Self::Containerd(error) => containerd_error_kind(error),
             Self::Rootfs(_) => crate::TemplateBuildErrorKind::Unpack,
             Self::Task(_) => crate::TemplateBuildErrorKind::Other,
         }
+    }
+}
+
+/// The bounded cause metrics report for a failed containerd step.
+fn containerd_error_kind(error: &OciBuildError) -> crate::TemplateBuildErrorKind {
+    use crate::TemplateBuildErrorKind as Kind;
+    match error {
+        OciBuildError::ImageConfig(_)
+        | OciBuildError::InvalidWorkingDirectory
+        | OciBuildError::Registry { .. }
+        | OciBuildError::UnsupportedArch(_)
+        | OciBuildError::Command {
+            operation: OciOperation::PullImage | OciOperation::ReadImageConfig,
+            ..
+        } => Kind::ImagePull,
+        OciBuildError::Storage(_) => Kind::StorageAdmission,
+        OciBuildError::Command {
+            operation:
+                OciOperation::TagImage
+                | OciOperation::CreateSnapshotView
+                | OciOperation::MountSnapshot
+                | OciOperation::UnmountSnapshot
+                | OciOperation::RemoveSnapshotView
+                | OciOperation::RemoveImage,
+            ..
+        }
+        | OciBuildError::File { .. }
+        | OciBuildError::InvalidMountPath { .. }
+        | OciBuildError::MissingChainId
+        | OciBuildError::InvalidChainId { .. }
+        | OciBuildError::InvalidSnapshotMount { .. } => Kind::Unpack,
+        OciBuildError::Command {
+            operation: OciOperation::CheckContainerd,
+            ..
+        } => Kind::Other,
     }
 }
 
@@ -147,7 +182,12 @@ fn assemble(request: RootfsAssemblyRequest<'_>) -> Result<(), RootfsAssemblyErro
         |root| {
             copy_tree(request.oci_rootfs, root)?;
             bundle.extract(root)?;
-            install_current_guest(root, request.guest_bin_dir, request.bundle_version)?;
+            install_current_guest(
+                root,
+                request.guest_bin_dir,
+                request.bundle_version,
+                bundle.slots,
+            )?;
             // WORKDIR lives in the OCI config, not in the unpacked filesystem.
             install_working_directory(root, request.working_dir, true)?;
             Ok(())
@@ -172,7 +212,7 @@ pub(crate) async fn assemble_from_mounted_image(
     oci_rootfs: OciRootfs,
 ) -> Result<(), OciImageAssemblyError> {
     let oci_rootfs_path = oci_rootfs.path().to_path_buf();
-    let working_dir = oci_rootfs.working_dir.clone();
+    let working_dir = oci_rootfs.working_dir().to_path_buf();
     let assembly_result = tokio::task::spawn_blocking(move || {
         assemble(RootfsAssemblyRequest {
             seed_rootfs: &request.seed_rootfs,

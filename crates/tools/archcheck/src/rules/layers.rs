@@ -4,7 +4,9 @@
 //! `l30_storage`, `l40_api` and `l50_app`, bottom-up, or `test_support` or
 //! `tools` beside them. A crate in `crates/<layer>/` takes its layer from the
 //! directory; any other crate from its `[rules.layers] unmoved` entry, until
-//! it moves. The checks:
+//! it moves. A test-fixtures crate, one in a stack layer's directory named
+//! `*-test-fixtures`, is checked as test support, but its own edges to the stack
+//! follow its directory's row of the matrix. The checks:
 //!
 //! - `placement`: every member has a layer, and no `unmoved` entry is new or
 //!   changes layer.
@@ -14,15 +16,28 @@
 //! - `direction` and `dev_direction`: normal and build edges follow the
 //!   layer matrix, and dev edges point at the same or a lower layer or at
 //!   test support; each with a baseline table of the edges tolerated today.
-//! - `test_only`: test support only through dev-dependencies, nothing
-//!   depends on tools.
+//! - `test_only`: test support, test-fixtures crates included, only through
+//!   dev-dependencies; nothing depends on tools; a test-fixtures crate
+//!   builds only a library, no binary or loadable library.
 //! - `clients`: a client depends only on Domain, Foundation and other
 //!   clients.
 //! - `store_edges`: an API or Storage crate depends on a store only if the
-//!   store lists it as a user.
+//!   store lists it as a user; a Storage crate may also depend on a
+//!   `storage_handles` crate, which provides the Postgres stores' database
+//!   handles.
+//! - `coordinators` and `coordinator_edges`: a coordinator, a Storage crate
+//!   named `*-coordinator` that runs one transaction across stores, sits at
+//!   `<area>/coordinator` without a leaf, declares no state and depends on
+//!   no other coordinator; an API crate depends on one only if it lists it
+//!   as a user, and a store never does ([`coordinator`]).
+//! - `driver_reexports`: no Storage crate's library root re-exports a driver
+//!   ([`coordinator`]).
 //! - `storage_access` and `codec_features`: only stores and storage helpers
-//!   depend on a database or object storage driver, or turn on another
-//!   crate's driver feature; each with a baseline table ([`storage`]).
+//!   depend on a database or object storage driver (a coordinator is no
+//!   store), but for a Foundation or
+//!   Domain codec's optional dependency on a codec facade, or turn on
+//!   another crate's driver feature; each with a baseline table
+//!   ([`storage`]).
 //! - `domain_dependencies` and `model_protocol`: no Domain crate depends on
 //!   a package that does I/O, and no model on a protocol; each with a
 //!   baseline table ([`domain`]).
@@ -36,7 +51,9 @@
 //! Baseline tables are keyed by package name, so moving a crate into its
 //! layer directory leaves them alone.
 
+mod coordinator;
 mod domain;
+mod facade;
 mod graph;
 mod policy;
 mod sql;
@@ -53,7 +70,7 @@ use graph::{
 };
 
 use domain::{DOMAIN_DEPENDENCIES, Domain, MODEL_PROTOCOL};
-use storage::{CODEC_FEATURES, STORAGE_ACCESS, Storage};
+use storage::{CODEC_FEATURES, FACADE_FIX, STORAGE_ACCESS, Storage};
 
 use crate::{
     baseline::{BASELINE_FILE, BaseBaseline, BaseLayersTable, BaseSkip, Baseline, EdgeTable},
@@ -256,6 +273,16 @@ impl Rule for Layers {
             (Problem::TestOnly, "test_only", config.test_only.mode),
             (Problem::Clients, "clients", config.clients.mode),
             (Problem::StoreEdges, "store_edges", config.store_edges.mode),
+            (
+                Problem::Coordinators,
+                "coordinators",
+                config.coordinators.mode,
+            ),
+            (
+                Problem::CoordinatorEdges,
+                "coordinator_edges",
+                config.coordinator_edges.mode,
+            ),
         ] {
             findings.extend(
                 verdicts
@@ -265,11 +292,17 @@ impl Rule for Layers {
                     .map(|violation| edge_finding(None, behaviour, mode, violation)),
             );
         }
+        findings.extend(test_fixtures_artifacts(config, &graph));
+        findings.extend(coordinator::declared_state(config, &graph));
+        findings.extend(coordinator::misnamed(config, &graph));
+        findings.extend(coordinator::misplaced(config, &graph));
+        findings.extend(coordinator::driver_reexports(ctx, config, &graph));
         if let (Some(state), Some(unowned)) = (&config.state, &config.unowned) {
             findings.extend(state::check(ctx, config, state, unowned, &graph));
         }
         findings.extend(policy::stale_entries(ctx, config, &graph, verdicts));
         findings.extend(storage::stale_entries(ctx, config, &graph));
+        findings.extend(checked.storage.facade_exports(ctx, config, &graph));
         findings.extend(domain::stale_entries(
             ctx,
             config,
@@ -366,6 +399,21 @@ impl Rule for Layers {
             for ((from, to), crossing) in checked.crossings(check) {
                 if existing.is_some_and(|existing| existing.contains(&from, &to)) {
                     table.insert(&from, &to);
+                    continue;
+                }
+                if matches!(check, STORAGE_ACCESS | CODEC_FEATURES)
+                    && checked.storage.is_facade(&from)
+                {
+                    not_added.push(NotAdded {
+                        table: format!("{RULE}.{check}"),
+                        entry: None,
+                        line: format!(
+                            "not added: {} in [{RULE}.{check}]; {FACADE_FIX}: fix the dependency \
+                             (cargo arch says how). An entry added by hand fails \
+                             {RULE}.{check}.no_new_entries",
+                            crossing.summary
+                        ),
+                    });
                     continue;
                 }
                 if check == STORAGE_ACCESS && checked.storage.lacks_helper(&from, &to) {
@@ -466,9 +514,79 @@ fn rule_on_base(ctx: &Context) -> Option<bool> {
     }
 }
 
-/// The layers of an edge's two ends, for a sentence.
+/// `test_only` findings for each test-fixtures crate that builds a binary or
+/// a loadable library, shown on its `name =` line: a deployment's build
+/// selects a binary by name, whatever crate builds it, so a test-fixtures
+/// crate, which may use test support as a normal dependency, builds only a
+/// library that tests link. This is no edge, so neither a baseline nor
+/// `allowed_edges` reaches it.
+fn test_fixtures_artifacts(config: &LayersConfig, graph: &Graph<'_>) -> Vec<Finding> {
+    graph
+        .members
+        .values()
+        .filter(|member| member.is_test_fixtures() && !member.krate.artifacts.is_empty())
+        .map(|member| {
+            let artifacts: Vec<String> = member
+                .krate
+                .artifacts
+                .iter()
+                .map(|artifact| match artifact.kind.as_str() {
+                    "bin" => format!("the binary {}", artifact.name),
+                    kind => format!("its library {} as a {kind}", artifact.name),
+                })
+                .collect();
+            let binary = member
+                .krate
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind == "bin");
+            let library = member
+                .krate
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind != "bin");
+            let mut fixes = Vec::new();
+            if binary {
+                fixes.push(
+                    "move each binary into a crate of its own, in crates/l50_app if a deployment \
+                     runs it or in crates/tools if only development or CI does",
+                );
+            }
+            if library {
+                fixes.push(
+                    "remove the crate-type, or build that library from a crate in its layer \
+                     that isn't named *-test-fixtures",
+                );
+            }
+            let manifest = member.krate.manifest();
+            Finding {
+                rule: RULE,
+                instance: None,
+                behaviour: "test_only",
+                path: manifest.clone(),
+                detail: format!(
+                    ": {} is a test-fixtures crate (named *-test-fixtures in crates/{}), which \
+                     may use test support as a normal dependency, so it builds only a library \
+                     that tests link, but it builds {}. Fix: {}. See {GUIDE}.",
+                    member.name(),
+                    member.dir_layer().unwrap_or(Layer::TestSupport),
+                    and_list(&artifacts),
+                    fixes.join("; and "),
+                ),
+                mode: config.test_only.mode,
+                location: Location {
+                    path: manifest,
+                    line: member.krate.name_line,
+                },
+            }
+        })
+        .collect()
+}
+
+/// The layers of an edge's two ends, for a sentence: a test-fixtures crate's is
+/// its directory's.
 fn layers_of(edge: &Edge<'_>) -> (Layer, Layer) {
-    let layer = |member: &Member<'_>| member.layer.unwrap_or(Layer::Tools);
+    let layer = |member: &Member<'_>| member.dir_layer().unwrap_or(Layer::Tools);
     (layer(edge.from), layer(edge.to))
 }
 
@@ -566,7 +684,7 @@ fn layout(config: &LayersConfig, graph: &Graph<'_>) -> Vec<Finding> {
     };
     let mut findings = Vec::new();
     for member in graph.members.values() {
-        let (Some(layer), Some(path)) = (member.layer, member.layer_path) else {
+        let (Some(layer), Some(path)) = (member.dir_layer(), member.layer_path) else {
             continue;
         };
         let expected = name_segments(member.name());
@@ -599,7 +717,7 @@ fn layout(config: &LayersConfig, graph: &Graph<'_>) -> Vec<Finding> {
                 continue;
             }
             let (outer_name, inner_name) = (outer.name(), inner.name());
-            let fix = match (outer.layer, leaf(outer)) {
+            let fix = match (outer.dir_layer(), leaf(outer)) {
                 // The outer crate already takes a leaf: another leaf, or the
                 // inner crate elsewhere.
                 (Some(layer), Some(_)) => format!(
@@ -871,6 +989,21 @@ fn detail(ctx: &Context, graph: &Graph<'_>, problem: Problem, edge: &Edge<'_>) -
         }
     };
     let text = match problem {
+        Problem::Direction if edge.from.is_test_fixtures() => {
+            let reachable = |layer: Layer| may_depend(from_layer, layer);
+            let allowed: Vec<String> = ["test_support crates".to_owned()]
+                .into_iter()
+                .chain(stack_layers(reachable))
+                .collect();
+            format!(
+                ": {from} is a test-fixtures crate (named *-test-fixtures in a stack layer's \
+                 directory), so its edges to the stack follow its directory's layer, but it \
+                 depends on {to} ({to_layer}), {declared}, and a test-fixtures crate in \
+                 {from_layer} may depend only on {}. {}",
+                and_list(&allowed),
+                test_fixtures_fix(from, to, &items(), from_layer, "depend on", reachable),
+            )
+        }
         Problem::Direction => {
             let allowed = allowed_targets(from_layer);
             let fixes = match (from_layer, to_layer) {
@@ -924,6 +1057,14 @@ fn detail(ctx: &Context, graph: &Graph<'_>, problem: Problem, edge: &Edge<'_>) -
                  {from_layer} may depend only on {allowed}. {fixes}"
             )
         }
+        Problem::DevDirection if edge.from.is_test_fixtures() => format!(
+            ": {from} ({from_layer}) dev-depends on {to} ({to_layer}), {declared}, but a \
+             dev-dependency may point only at the crate's own or a lower layer, or at \
+             test_support. {}",
+            test_fixtures_fix(from, to, "", from_layer, "dev-depend on", |layer| {
+                layer.rank() <= from_layer.rank()
+            }),
+        ),
         Problem::DevDirection => format!(
             ": {from} ({from_layer}) dev-depends on {to} ({to_layer}), {declared}, but a \
              dev-dependency may point only at the crate's own or a lower layer, or at \
@@ -938,9 +1079,14 @@ fn detail(ctx: &Context, graph: &Graph<'_>, problem: Problem, edge: &Edge<'_>) -
             items()
         ),
         Problem::TestOnly => format!(
-            ": {from} ({from_layer}) depends on {to}, a test_support crate, {declared}, but test \
+            ": {from} ({from_layer}) depends on {to}, a test_support crate{}, {declared}, but test \
              support is reachable only through [dev-dependencies]. Make it a dev-dependency; if \
              production code needs it, move what it uses{} out of {to} into a layer crate.",
+            if edge.to.is_test_fixtures() {
+                " (a test-fixtures crate: named *-test-fixtures in a stack layer's directory)"
+            } else {
+                ""
+            },
             items()
         ),
         Problem::Clients => format!(
@@ -950,13 +1096,40 @@ fn detail(ctx: &Context, graph: &Graph<'_>, problem: Problem, edge: &Edge<'_>) -
              the service's *-protocol crate, which both can depend on.",
             items()
         ),
+        Problem::Coordinators => format!(
+            ": {from} is a coordinator (an l30_storage crate named *-coordinator), which depends \
+             only on l20_domain, l10_foundation and the stores that list it in [rules.{RULE}] \
+             store_users, but it depends on the coordinator {to}, {declared}. Coordinators don't \
+             nest: call the store verbs {to} calls{} from {from}, in the lock order {to} \
+             documents, with {from} listed as each store's user; or merge the two coordinators.",
+            items()
+        ),
+        Problem::CoordinatorEdges if from_layer == Layer::Storage => format!(
+            ": {from} (l30_storage) depends on the coordinator {to}, {declared}, but a store never \
+             uses a coordinator: a coordinator runs one transaction across stores, so its edges \
+             point at stores, not from them. Move what {from} uses{} into {from}, or run the \
+             transaction from the l40_api crate that decides it, through {to}.",
+            items()
+        ),
+        Problem::CoordinatorEdges => format!(
+            ": {from} ({from_layer}) depends on the coordinator {to}, {declared}, but {to} does not \
+             list it in [rules.{RULE}] coordinator_users in {CONFIG_FILE}. A coordinator is used \
+             only by the services that list it: if {from} runs this transaction, add it to {to}'s \
+             users, which {RULE}.policy_changed reports; otherwise reach the state through its \
+             owner's API (the crate root or its client)."
+        ),
         Problem::StoreEdges => {
             let unlisted = format!(
                 ": {from} ({from_layer}) depends on the store {to}, {declared}, but {to} does not \
                  list it in [rules.{RULE}] store_users in {CONFIG_FILE}."
             );
             let users = format!("add it to {to}'s users, which {RULE}.policy_changed reports");
-            if from_layer == Layer::Storage {
+            if edge.from.is_coordinator() {
+                format!(
+                    "{unlisted} A coordinator depends only on the stores that list it: if \
+                     {from}'s transaction calls {to}, {users}; otherwise remove the dependency."
+                )
+            } else if from_layer == Layer::Storage {
                 // A store can't reach an API crate, so the read stays in a
                 // store.
                 format!(
@@ -976,16 +1149,48 @@ fn detail(ctx: &Context, graph: &Graph<'_>, problem: Problem, edge: &Edge<'_>) -
     format!("{text} See {GUIDE}.")
 }
 
+/// The stack layers, top-down, that `reachable` keeps.
+fn stack_layers(reachable: impl Fn(Layer) -> bool) -> impl Iterator<Item = String> {
+    Layer::ALL
+        .into_iter()
+        .rev()
+        .filter(move |&layer| layer.rank().is_some() && reachable(layer))
+        .map(|layer| layer.to_string())
+}
+
+/// The fix for a `direction` or `dev_direction` finding from the test-fixtures
+/// crate `from`, in `from_layer`'s directory, on `to`, which holds for every
+/// pair of layers. It offers no move of the test-fixtures crate: whose rows it
+/// writes places it, not what it uses, and it stays test support wherever it
+/// is. `reachable` gives the layers crates in its directory may reach by the
+/// edge, which `relation` names.
+fn test_fixtures_fix(
+    from: &str,
+    to: &str,
+    items: &str,
+    from_layer: Layer,
+    relation: &str,
+    reachable: impl Fn(Layer) -> bool,
+) -> String {
+    let layers: Vec<String> = stack_layers(reachable).collect();
+    format!(
+        "Fix: remove the dependency, or move what {from} uses{items} out of {to} into a crate \
+         in {}, which crates in crates/{from_layer} may {relation}.",
+        storage::or_list(&layers)
+    )
+}
+
 /// What keeps `from` from moving up to `layer`, after "move it up": its
 /// dependents whose layer could not then depend on it, by a normal or build
-/// edge the layer matrix forbids or a dev edge from a lower layer. The client
-/// and store rules are not checked.
+/// edge the layer matrix forbids or a dev edge from a lower layer, a
+/// test-fixtures crate's by its directory's layer. The client and store rules
+/// are not checked.
 fn blockers(graph: &Graph<'_>, from: &str, layer: Layer) -> String {
     let blockers: Vec<String> = graph
         .dependents(from)
         .into_iter()
         .filter(|(dependent, production)| {
-            dependent.layer.is_some_and(|dependent| {
+            dependent.dir_layer().is_some_and(|dependent| {
                 if *production {
                     !may_depend(dependent, layer)
                 } else {

@@ -8,7 +8,7 @@ use axum::{
 };
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
-use pplx_space_common_core::sql;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_public_api::{DATA_PLANE_SESSION_EVENTS_PATH_TEMPLATE, PublicSandboxId};
 use serde_json::{Value, json};
@@ -101,28 +101,30 @@ struct Fixture {
 
 async fn fixture(proxy: Option<CommandStreamProxy>) -> TestDbResult<Fixture> {
     let db = pg_test_db().await?;
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'command-stream-test', $3, ARRAY['native'])"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(&db.pool)
+    crate::test_support::create_creatorless_api_key(
+        &db.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        "command-stream-test",
+        &crate::auth::hash_token(KEY),
+    )
     .await?;
     let sandbox = PublicSandboxId::from_uuid(Uuid::now_v7());
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_override_json,
-             network_policy_generation)
-         VALUES ($1, $2, $3, 'started', $4, 1)"
-    ))
-    .bind(sandbox.as_uuid())
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(sqlx::types::Json(
-        pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(&db.pool)
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            network_policy_override: Some(&network_policy),
+            placement: crate::test_support::SeedPlacement::OnNode(Some(
+                pplx_space_accounts::NodeId::new(),
+            )),
+            ..crate::test_support::SandboxSeed::new(
+                sandbox.into(),
+                UserId::from_uuid(SEED_USER_ID),
+                OrgId::from_uuid(SEED_ORG_ID),
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
     .await?;
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.command_stream = proxy;

@@ -1,6 +1,22 @@
-use pplx_space_common_core::types::{SandboxId, UserId};
+use std::collections::BTreeMap;
 
+use pplx_space_accounts::UserId;
+use pplx_space_sandbox_model::SandboxId;
+
+use pplx_space_accounts_store::organizations::{
+    FederatedOrganization, NewOrganization, create_organization, upsert_federated_organization,
+};
+use pplx_space_accounts_store::users::{FederatedUser, upsert_federated_user};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_federated_grant_store::{
+    FederatedGrantOwnerRef, FederatedServiceGrantRef, upsert_sandbox_federated_service_grant,
+};
+use pplx_space_node_model::NODE_MANAGED_BY_SPACE;
+use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, insert_unplaced};
+use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::*;
@@ -12,29 +28,36 @@ const TEST_GRANT_AUDIENCE: &str = "test-provider";
 
 async fn seed_local_org(pool: &sqlx::PgPool) -> TestResult<OrgId> {
     let org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)"
-    ))
-    .bind(org.as_uuid())
-    .bind(org.as_uuid().to_string())
-    .execute(pool)
+    create_organization(
+        pool,
+        NewOrganization {
+            id: org,
+            name: org.as_uuid().to_string(),
+            slug: org.as_uuid().to_string(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(org)
 }
 
 async fn seed_federated_org(pool: &sqlx::PgPool, upstream_org_id: &str) -> TestResult<OrgId> {
     let org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer, upstream_org_id) \
-         VALUES ($1, $2, $2, 'federated_identity', $3, $4)"
-    ))
-    .bind(org.as_uuid())
-    .bind(org.as_uuid().to_string())
-    .bind(ISSUER)
-    .bind(upstream_org_id)
-    .execute(pool)
-    .await?;
-    Ok(org)
+    let name = org.as_uuid().to_string();
+    Ok(upsert_federated_organization(
+        pool,
+        FederatedOrganization {
+            proposed_id: org,
+            name: &name,
+            slug: &name,
+            upstream_issuer: ISSUER,
+            upstream_org_id,
+        },
+    )
+    .await?)
 }
 
 /// A federated sandbox with its owner, returning the sandbox id.
@@ -44,38 +67,115 @@ async fn seed_sandbox(
     upstream_subject_id: &str,
 ) -> TestResult<SandboxId> {
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role, \
-                            owner_source, upstream_issuer, upstream_subject_id) \
-         VALUES ($1, $2, 'x', $2, $3, 'member', 'federated_identity', $4, $5)"
-    ))
-    .bind(user_id)
-    .bind(format!("{user_id}@space.invalid"))
-    .bind(org.as_uuid())
-    .bind(ISSUER)
-    .bind(upstream_subject_id)
-    .execute(pool)
+    let email = format!("{user_id}@space.invalid");
+    let user = upsert_federated_user(
+        pool,
+        FederatedUser {
+            proposed_id: user_id,
+            proposed_email: &email,
+            display_name: &email,
+            org_id: org,
+            upstream_issuer: ISSUER,
+            upstream_subject_id,
+        },
+    )
     .await?;
 
-    // Neither `id` nor `network_policy_generation` carries a default; the same
-    // columns sandbox/org/owner_scope_tests.rs has to supply.
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, network_policy_generation) \
-         VALUES ($1, $2, $3, 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(user_id)
-    .bind(org.as_uuid())
-    .execute(pool)
+    let env = BTreeMap::new();
+    let metadata = SandboxMetadata::new();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: user.id,
+            org_id: org,
+            managed_by: NODE_MANAGED_BY_SPACE,
+            template: "federated-sandbox-template",
+            content_hash: "federated-sandbox-content",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
     Ok(sandbox_id)
 }
 
-/// `expires_in_secs` is relative to now, so a negative value stores a lapsed
-/// grant. The table's `grant_expires_at > updated_at` check permits it only
-/// because `updated_at` is set here too.
+/// Store `blob` as `sandbox_id`'s owner grant for `audience`, as the grant
+/// producer does, expiring at `expires_at`. `upstream_org_id` is the upstream
+/// id of the sandbox's federated organization, and `upstream_subject_id` the
+/// owner [`seed_sandbox`] gave the sandbox.
+/// It writes nothing, and still returns `Ok`, when the stored grant for
+/// `audience` is live and not superseded: this helper sends no issue time,
+/// so a renewal that expires no later than the stored grant is skipped.
+async fn store_grant(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    upstream_org_id: &str,
+    upstream_subject_id: &str,
+    audience: &str,
+    blob: &[u8],
+    expires_at: OffsetDateTime,
+) -> TestResult {
+    upsert_sandbox_federated_service_grant(
+        &Db::from(pool.clone()),
+        sandbox_id,
+        FederatedGrantOwnerRef {
+            issuer: ISSUER,
+            org_id: upstream_org_id,
+            subject_id: upstream_subject_id,
+        },
+        FederatedServiceGrantRef {
+            bytes: blob,
+            expires_at,
+            issued_at: None,
+        },
+        audience,
+        FEDERATED_OWNER_GRANT_PURPOSE,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A live owner grant for the test audience, expiring `expires_in_secs` from
+/// now.
 async fn seed_grant(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    upstream_org_id: &str,
+    upstream_subject_id: &str,
+    blob: &[u8],
+    expires_in_secs: i64,
+) -> TestResult {
+    store_grant(
+        pool,
+        sandbox_id,
+        upstream_org_id,
+        upstream_subject_id,
+        TEST_GRANT_AUDIENCE,
+        blob,
+        OffsetDateTime::now_utc() + time::Duration::seconds(expires_in_secs),
+    )
+    .await
+}
+
+/// `expires_in_secs` is relative to now, and negative: a lapsed grant, which
+/// the grant producer never stores. The table's `grant_expires_at > updated_at`
+/// check permits it only because `updated_at` is set here too.
+async fn seed_lapsed_grant(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     blob: &[u8],
@@ -107,7 +207,7 @@ async fn local_org_claims_the_space_uuid_and_no_grant() -> TestResult {
     let org = seed_local_org(&db.pool).await?;
 
     let lookup = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     );
     let identity = lookup.identity(org).await?;
@@ -132,7 +232,7 @@ async fn federated_org_claims_the_upstream_id() -> TestResult {
     let org = seed_federated_org(&db.pool, &upstream).await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(org)
@@ -155,23 +255,33 @@ async fn presents_the_freshest_live_grant_with_its_user() -> TestResult {
     let org = seed_federated_org(&db.pool, &upstream).await?;
     let soon = seed_sandbox(&db.pool, org, "user-soon").await?;
     let later = seed_sandbox(&db.pool, org, "user-later").await?;
-    seed_grant(&db.pool, soon, b"about-to-lapse", 120).await?;
-    seed_grant(&db.pool, later, b"renewed", 3600).await?;
+    seed_grant(
+        &db.pool,
+        soon,
+        &upstream,
+        "user-soon",
+        b"about-to-lapse",
+        120,
+    )
+    .await?;
+    seed_grant(&db.pool, later, &upstream, "user-later", b"renewed", 3600).await?;
     // Pin a fractional expiry so this test proves both the epoch conversion
     // and the ceil policy used to agree with `grant_expires_at > now()`.
     const FIXED_EXPIRY_SECOND: i64 = 2_000_000_000;
-    sqlx::query(sql!(
-        "UPDATE sandbox_federated_service_grants
-         SET grant_expires_at = to_timestamp($2::double precision) + interval '400 milliseconds'
-         WHERE sandbox_id = $1"
-    ))
-    .bind(later)
-    .bind(FIXED_EXPIRY_SECOND as f64)
-    .execute(&db.pool)
+    store_grant(
+        &db.pool,
+        later,
+        &upstream,
+        "user-later",
+        TEST_GRANT_AUDIENCE,
+        b"renewed",
+        OffsetDateTime::from_unix_timestamp(FIXED_EXPIRY_SECOND)?
+            + time::Duration::milliseconds(400),
+    )
     .await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(org)
@@ -198,10 +308,10 @@ async fn skips_expired_grants_but_still_claims_the_upstream_id() -> TestResult {
     let upstream = Uuid::now_v7().to_string();
     let org = seed_federated_org(&db.pool, &upstream).await?;
     let sandbox = seed_sandbox(&db.pool, org, "user-lapsed").await?;
-    seed_grant(&db.pool, sandbox, b"lapsed", -60).await?;
+    seed_lapsed_grant(&db.pool, sandbox, b"lapsed", -60).await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(org)
@@ -220,12 +330,21 @@ async fn does_not_present_another_orgs_grant() -> TestResult {
         return Ok(());
     };
     let mine = seed_federated_org(&db.pool, &Uuid::now_v7().to_string()).await?;
-    let theirs = seed_federated_org(&db.pool, &Uuid::now_v7().to_string()).await?;
+    let their_upstream = Uuid::now_v7().to_string();
+    let theirs = seed_federated_org(&db.pool, &their_upstream).await?;
     let their_sandbox = seed_sandbox(&db.pool, theirs, "their-user").await?;
-    seed_grant(&db.pool, their_sandbox, b"theirs", 3600).await?;
+    seed_grant(
+        &db.pool,
+        their_sandbox,
+        &their_upstream,
+        "their-user",
+        b"theirs",
+        3600,
+    )
+    .await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(mine)
@@ -246,18 +365,19 @@ async fn ignores_grants_for_another_audience_or_purpose() -> TestResult {
     let upstream = Uuid::now_v7().to_string();
     let org = seed_federated_org(&db.pool, &upstream).await?;
     let sandbox = seed_sandbox(&db.pool, org, "user-1").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_federated_service_grants \
-             (sandbox_id, grant_audience, grant_purpose, grant_blob, grant_expires_at) \
-         VALUES ($1, 'somewhere-else', $2, 'other', now() + interval '1 hour')"
-    ))
-    .bind(sandbox)
-    .bind(FEDERATED_OWNER_GRANT_PURPOSE)
-    .execute(&db.pool)
+    store_grant(
+        &db.pool,
+        sandbox,
+        &upstream,
+        "user-1",
+        "somewhere-else",
+        b"other",
+        OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )
     .await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(org)
@@ -277,7 +397,7 @@ async fn unknown_org_claims_the_space_uuid() -> TestResult {
     let org = OrgId::new();
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity(org)
@@ -297,11 +417,19 @@ async fn sandbox_lookup_prefers_its_own_grant_over_a_fresher_siblings() -> TestR
     let org = seed_federated_org(&db.pool, &upstream).await?;
     let own = seed_sandbox(&db.pool, org, "own-user").await?;
     let sibling = seed_sandbox(&db.pool, org, "sibling-user").await?;
-    seed_grant(&db.pool, own, b"own-grant", 120).await?;
-    seed_grant(&db.pool, sibling, b"sibling-fresher", 3600).await?;
+    seed_grant(&db.pool, own, &upstream, "own-user", b"own-grant", 120).await?;
+    seed_grant(
+        &db.pool,
+        sibling,
+        &upstream,
+        "sibling-user",
+        b"sibling-fresher",
+        3600,
+    )
+    .await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity_for_sandbox(org, own)
@@ -319,14 +447,23 @@ async fn sandbox_lookup_falls_back_when_its_own_grant_lapsed() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let org = seed_federated_org(&db.pool, &Uuid::now_v7().to_string()).await?;
+    let upstream = Uuid::now_v7().to_string();
+    let org = seed_federated_org(&db.pool, &upstream).await?;
     let own = seed_sandbox(&db.pool, org, "own-user").await?;
     let sibling = seed_sandbox(&db.pool, org, "sibling-user").await?;
-    seed_grant(&db.pool, own, b"own-lapsed", -60).await?;
-    seed_grant(&db.pool, sibling, b"sibling-live", 3600).await?;
+    seed_lapsed_grant(&db.pool, own, b"own-lapsed", -60).await?;
+    seed_grant(
+        &db.pool,
+        sibling,
+        &upstream,
+        "sibling-user",
+        b"sibling-live",
+        3600,
+    )
+    .await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity_for_sandbox(org, own)
@@ -346,10 +483,10 @@ async fn sandbox_lookup_with_no_live_grant_presents_none() -> TestResult {
     let upstream = Uuid::now_v7().to_string();
     let org = seed_federated_org(&db.pool, &upstream).await?;
     let sandbox = seed_sandbox(&db.pool, org, "own-user").await?;
-    seed_grant(&db.pool, sandbox, b"own-lapsed", -60).await?;
+    seed_lapsed_grant(&db.pool, sandbox, b"own-lapsed", -60).await?;
 
     let identity = PgIntermediateKeyIdentityLookup::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         FederatedGrantAudience::parse(TEST_GRANT_AUDIENCE)?,
     )
     .identity_for_sandbox(org, sandbox)

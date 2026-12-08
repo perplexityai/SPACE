@@ -2,8 +2,10 @@
 //! sbx-mgr table, not the control-plane Postgres.
 //!
 //! This crate is the only code that opens, migrates or queries that
-//! database. [`db`] holds its statements, its handle, transaction and error
-//! types, and its migration entry point; the other modules are the domain
+//! database, apart from the database migrator (`pplx-space-db-migrate`),
+//! whose `sandbox-manager` subcommand applies, reverts, resets and reports
+//! its migrations. [`db`] holds its statements, its handle, transaction and
+//! error types, and its migration entry point; the other modules are the domain
 //! types its rows decode into. Callers hold only the store's own types: outside
 //! the `test-support` feature, no public item returns, exposes or re-exports a
 //! rusqlite connection, transaction, statement or row, so a caller cannot run

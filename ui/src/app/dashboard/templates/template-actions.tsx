@@ -13,7 +13,7 @@ import {
 } from '@/lib/template-format';
 import { isDigestTag, visibleTemplateTags } from '@/lib/template-list';
 import { singleFlight } from '@/lib/single-flight';
-import { TAG_PRECONDITION_UNCHECKED, moveReleaseTag, tagMoveFailureMessage } from '@/lib/admin-fallback';
+import { TAG_PRECONDITION_UNCHECKED, moveReleaseTag, tagMoveFailureMessage, upsertWarmPool } from '@/lib/admin-fallback';
 import { runMutation } from '@/lib/mutation-refresh';
 import NetworkPolicyDesigner, { networkPoliciesEqual } from '@/components/network-policy-designer';
 import {
@@ -25,7 +25,6 @@ import {
 import type {
   ClusterPoolConfig, NetworkPolicyV1, SpaceNode, Template, TemplateOperationResponse, TemplateRelease, WarmPoolPolicy,
 } from '@/lib/types';
-import { hasObservedPoolSandboxes } from './template-cells';
 import { encodedPathSegment, nodeLabel, reportableFailure, type TemplateAvailabilityRow, type TemplatesData } from './use-templates-data';
 
 const { Text } = Typography;
@@ -88,7 +87,6 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     refreshWarmPoolPolicies,
   } = data;
   const canManageTemplateReleases = canAdminTemplates;
-  const [poolForm] = Form.useForm();
   const [clusterPoolForm] = Form.useForm();
   const [warmPoolPolicyForm] = Form.useForm();
   const [warmPoolPolicyModal, setWarmPoolPolicyModal] = useState<{
@@ -105,11 +103,6 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     open: false,
     release: null,
     config: null,
-  });
-  const [poolModal, setPoolModal] = useState<{ open: boolean; name: string; mode: 'create' | 'manage' }>({
-    open: false,
-    name: '',
-    mode: 'create',
   });
   const [pullForm] = Form.useForm();
   const [pullModal, setPullModal] = useState<{ open: boolean; template: TemplateAvailabilityRow | null }>({
@@ -300,7 +293,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     if (!release) return;
 
     await change({
-      mutate: () => adminApi.put('/v1/warm-pools', {
+      mutate: () => upsertWarmPool((path, body) => adminApi.put(path, body), {
         template_name: release.template_name,
         content_hash: release.content_hash,
         vcpu: values.vcpu,
@@ -318,7 +311,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
         max_warming_slots: values.max_warming_slots,
         namespace: values.namespace?.trim() || undefined,
         enabled: values.enabled ?? true,
-      }),
+      }, clusterPoolModal.config?.template_release_id ?? null),
       succeeded: () => {
         closeClusterPoolModal();
         message.success('Cluster pool config saved');
@@ -336,7 +329,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
 
     await change({
       mutate: () => existing.managed_by === 'autoscaler'
-        ? adminApi.put('/v1/warm-pools', {
+        ? upsertWarmPool((path, body) => adminApi.put(path, body), {
           template_name: existing.template_name,
           content_hash: existing.content_hash,
           vcpu: existing.vcpu,
@@ -347,7 +340,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
           max_warming_slots: existing.max_warming_slots,
           namespace: existing.namespace,
           enabled: false,
-        })
+        }, existing.template_release_id)
         : adminApi.delete(`/v1/warm-pools/${existing.id}`),
       succeeded: () => {
         closeClusterPoolModal();
@@ -549,47 +542,6 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     } finally {
       finishTemplateOperation(operation);
     }
-  };
-
-  const openPoolModal = (template: Template) => {
-    poolForm.setFieldsValue({
-      target_count: template.pool_target ?? template.pool_current ?? 3,
-      boot_mode: template.has_base_snapshot ? 'snapshot' : 'cold',
-    });
-    setPoolModal({
-      open: true,
-      name: template.name,
-      mode: hasObservedPoolSandboxes(template) ? 'manage' : 'create',
-    });
-  };
-
-  const closePoolModal = () => {
-    setPoolModal({ open: false, name: '', mode: 'create' });
-    poolForm.resetFields();
-  };
-
-  const handlePoolSubmit = async (values: { target_count: number; boot_mode: 'cold' | 'snapshot' }) => {
-    if (!poolModal.name) return;
-    const name = poolModal.name;
-    await change({
-      mutate: () => adminApi.post(`/v1/templates/${encodedPathSegment(name)}/pool`, values),
-      succeeded: () => {
-        closePoolModal();
-        message.success('Template pool policy saved');
-      },
-      refresh: () => refreshTemplates({ showLoading: false }),
-    });
-  };
-
-  const handleDeletePool = async (name: string) => {
-    await change({
-      mutate: () => adminApi.delete(`/v1/templates/${encodedPathSegment(name)}/pool`),
-      succeeded: () => {
-        closePoolModal();
-        message.success('Template pool policy deleted');
-      },
-      refresh: () => refreshTemplates({ showLoading: false }),
-    });
   };
 
   const handleToggleBaseSnapshot = async (template: Template, enabled: boolean) => {
@@ -903,48 +855,6 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
       </Modal>
 
       <Modal
-        title={poolModal.mode === 'manage' ? `Manage Pool for "${poolModal.name}"` : `Create Pool for "${poolModal.name}"`}
-        open={poolModal.open}
-        onCancel={closePoolModal}
-        onOk={() => poolForm.submit()}
-        footer={[
-          poolModal.mode === 'manage' ? (
-            <Popconfirm
-              key="delete"
-              title="Delete this pool policy and let workers drain existing slots?"
-              okText="Delete"
-              okType="danger"
-              onConfirm={() => handleDeletePool(poolModal.name)}
-            >
-              <Button danger>Delete Pool</Button>
-            </Popconfirm>
-          ) : null,
-          <Button key="cancel" onClick={closePoolModal}>Cancel</Button>,
-          <Button key="save" type="primary" onClick={() => poolForm.submit()}>
-            Save
-          </Button>,
-        ]}
-        destroyOnHidden
-      >
-        <Form form={poolForm} layout="vertical" onFinish={handlePoolSubmit}>
-          <Form.Item name="target_count" label="Target Warm Sandboxes" rules={[{ required: true }]}>
-            <InputNumber min={1} max={1000} style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item name="boot_mode" label="Boot Mode" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'cold', label: 'Cold boot' },
-                { value: 'snapshot', label: 'Base snapshot' },
-              ]}
-            />
-          </Form.Item>
-          <Text type="secondary">
-            Direct worker pools are reconciled by node controllers from the template policy.
-          </Text>
-        </Form>
-      </Modal>
-
-      <Modal
         title={clusterPoolModal.release ? `Cluster Pool for "${clusterPoolModal.release.template_name}"` : 'Cluster Pool'}
         open={clusterPoolModal.open}
         onCancel={closeClusterPoolModal}
@@ -1103,7 +1013,6 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     handleDeleteRelease,
     openClusterPoolModal,
     openWarmPoolPolicyModal,
-    openPoolModal,
     openPullModal,
     handleDeleteTemplateFromNode,
     handleDelete,

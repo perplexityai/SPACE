@@ -42,12 +42,14 @@ enum SlotCreateError {
     TaskJoin(String),
     #[error(transparent)]
     Validation(#[from] SlotValidationError),
+    #[error(transparent)]
+    Rules(#[from] RulesNotStarted),
 }
 
 impl SlotCreateError {
     fn is_transient(&self) -> bool {
         match self {
-            Self::Handoff(_) => true,
+            Self::Handoff(_) | Self::Rules(_) => true,
             Self::Setup(error) => error.is_transient(),
             Self::TaskJoin(_) => false,
             Self::Validation(error) => error.is_transient(),
@@ -66,6 +68,8 @@ pub(super) enum ValidationTaskResult<U> {
     Update(U),
     Transient(String),
     RuntimeUnknown(U),
+    /// Retain the lease and check it again, persisting nothing.
+    Deferred,
 }
 
 pub(super) enum StartupLeaseUpdate {
@@ -78,11 +82,21 @@ struct LiveValidationMeta {
     sandbox_id: String,
 }
 
+/// `young` is whether the lease is still inside its startup grace
+/// (`STARTUP_YOUNG_LEASE_GRACE`).
 pub(super) fn validate_startup_runtime(
     info: SlotInfo,
     host_ready: bool,
     evidence: LeaseLiveness,
+    young: bool,
 ) -> ValidationTaskResult<StartupLeaseUpdate> {
+    // A lease allocated just before this process started has no runtime
+    // until its activation launches. Recheck it without a write: the grace
+    // stays fixed by the predecessor's last write, and a lease its activation
+    // adopts keeps the allocation's health.
+    if young && evidence != LeaseLiveness::Live {
+        return ValidationTaskResult::Deferred;
+    }
     let health = |health, last_error| {
         StartupLeaseUpdate::Health(LeaseHealthValidationUpdate {
             slot_id: info.slot,
@@ -192,7 +206,8 @@ where
     Fut: std::future::Future<Output = ValidationTaskOutcome<M, U>> + Send + 'static,
     Validate: Fn(SlotRecord, ValidationRetryKey) -> Fut,
     Exhaust: Fn(u32, &M, u32, String) -> U,
-    Apply: FnOnce(&NetworkPool, &[U]) -> Result<(), ()>,
+    // Whether a slot it left unwritten needs another try.
+    Apply: FnOnce(&NetworkPool, &[U]) -> Result<bool, ()>,
 {
     let current_keys = records
         .iter()
@@ -246,6 +261,14 @@ where
                     "startup lease validation deferred; retaining ownership and retrying"
                 );
             }
+            ValidationTaskResult::Deferred => {
+                retry = true;
+                tracing::warn!(
+                    slot_id,
+                    retry_after_secs = POOL_FILL_RETRY_DELAY.as_secs(),
+                    "lease allocated just before startup has no runtime yet; retaining it and rechecking"
+                );
+            }
             ValidationTaskResult::Update(update) => {
                 clear_validation_transient_failure(&pool, &key);
                 updates.push(update);
@@ -278,7 +301,7 @@ where
     }
 
     if !updates.is_empty() {
-        apply_updates(&pool, &updates)?;
+        retry |= apply_updates(&pool, &updates)?;
         pool.mark_node_status_dirty();
     }
     Ok(retry)
@@ -525,46 +548,17 @@ pub(super) fn claim_missing_for_create(pool: &NetworkPool, repair: bool) -> Opti
     let Ok(mut conn) = pool.db.lock() else {
         return None;
     };
-    let tx = conn.transaction().ok()?;
-    if meta_bool(&tx, "draining").ok()? {
+    let tx = Transaction::deferred(&mut conn).ok()?;
+    if meta::meta_bool(&tx, "draining").ok()? {
         return None;
     }
     let health = if repair { "degraded" } else { "unknown" };
-    let (slot_id, generation) = tx
-        .query_row(
-            "SELECT slot_id, generation FROM network_slots
-             WHERE state = 'missing' AND health = ?1 AND slot_id < ?2
-             ORDER BY slot_id
-             LIMIT 1",
-            params![health, config.max_slots],
-            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, SqliteU64>(1)?.0)),
-        )
-        .optional()
+    let (slot_id, generation) = slots::missing_slot_to_create(&tx, health, config.max_slots)
         .ok()
         .flatten()?;
-    let changed = tx
-        .execute(
-            concat!(
-                "UPDATE network_slots
-             SET state = 'creating', health = 'unknown',
-                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                 lease_kind = ?1, memory_reservation_mib = NULL,
-                 ",
-                clear_cleanup_reset_retry_sql!(),
-                ",
-                 updated_at = ?2
-             WHERE slot_id = ?3 AND generation = ?4
-               AND state = 'missing' AND health = ?5 AND sandbox_id IS NULL"
-            ),
-            params![
-                LeaseKind::Pooled.as_str(),
-                SqliteU64(now_secs()),
-                slot_id,
-                SqliteU64(generation),
-                health
-            ],
-        )
-        .ok()?;
+    let changed =
+        slots::worker::claim_missing_for_create(&tx, slot_id, generation, health, now_secs())
+            .ok()?;
     if changed == 0 {
         return None;
     }
@@ -584,25 +578,12 @@ pub(super) fn claim_ready_for_destroy(pool: &NetworkPool) -> Result<Option<u32>,
     }
     let retained = pool.config().retained_ready_slots;
     let mut conn = pool.db.lock().map_err(|_| SlotStoreError::LockPoisoned)?;
-    let tx = conn.transaction()?;
+    let tx = Transaction::deferred(&mut conn)?;
     // Count all ready rows, including those awaiting startup revalidation.
     // A zero-sized pool can retire interrupted, unowned setup directly rather
     // than needing a successful rebuild before teardown. Quarantine still
     // requires an explicit operator repair to authorize this transition.
-    let slot_id = tx
-        .query_row(
-            "SELECT slot_id FROM network_slots
-             WHERE sandbox_id IS NULL AND sandbox_uid IS NULL AND pid IS NULL
-               AND ((state = 'ready' AND
-                    (SELECT COUNT(*) FROM network_slots WHERE state = 'ready') > ?1)
-                 OR (?1 = 0 AND state = 'missing' AND
-                     (health != 'unknown' OR pod_netns_path IS NOT NULL)))
-             ORDER BY slot_id DESC
-             LIMIT 1",
-            params![retained],
-            |row| row.get::<_, u32>(0),
-        )
-        .optional()?;
+    let slot_id = slots::slot_to_destroy(&tx, retained)?;
     let Some(slot_id) = slot_id else {
         return Ok(None);
     };
@@ -614,14 +595,7 @@ pub(super) fn claim_ready_for_destroy(pool: &NetworkPool) -> Result<Option<u32>,
     {
         return Ok(None);
     }
-    tx.execute(
-        "UPDATE network_slots
-         SET state = 'destroying', health = 'unknown', memory_reservation_mib = NULL,
-             updated_at = ?1
-         WHERE slot_id = ?2 AND state IN ('ready', 'missing') AND sandbox_id IS NULL
-           AND sandbox_uid IS NULL AND pid IS NULL",
-        params![SqliteU64(now_secs()), slot_id],
-    )?;
+    slots::worker::claim_for_destroy(&tx, slot_id, now_secs())?;
     tx.commit()?;
     pool.mark_node_status_dirty();
     Ok(Some(slot_id))
@@ -632,26 +606,13 @@ pub(super) fn persist_created_slot(
     config: &NetworkPoolConfig,
     slot_id: u32,
     generation: u64,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        concat!(
-            "UPDATE network_slots
-             SET state = 'ready', health = 'healthy', sandbox_id = NULL,
-                 sandbox_uid = NULL, pid = NULL, last_error = NULL,
-                 pod_netns_path = ?1, lease_kind = ?2, memory_reservation_mib = NULL,
-                 ",
-            clear_cleanup_reset_retry_sql!(),
-            ",
-                 updated_at = ?3, last_reset_at = ?3
-             WHERE slot_id = ?4 AND generation = ?5 AND state = 'creating'"
-        ),
-        params![
-            config.pod_netns_path,
-            LeaseKind::Pooled.as_str(),
-            SqliteU64(now_secs()),
-            slot_id,
-            SqliteU64(generation)
-        ],
+) -> pplx_space_node_mgr_store::Result<usize> {
+    slots::worker::mark_created_ready(
+        conn,
+        slot_id,
+        generation,
+        config.pod_netns_path.as_deref(),
+        now_secs(),
     )
 }
 
@@ -660,27 +621,8 @@ pub(super) fn persist_transient_create_failure(
     slot_id: u32,
     generation: u64,
     error: &str,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        concat!(
-            "UPDATE network_slots
-             SET state = 'missing', health = 'degraded',
-                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                 lease_kind = ?1, memory_reservation_mib = NULL,
-                 ",
-            clear_cleanup_reset_retry_sql!(),
-            ",
-                 last_error = ?2, updated_at = ?3
-             WHERE slot_id = ?4 AND generation = ?5 AND state = 'creating'"
-        ),
-        params![
-            LeaseKind::Pooled.as_str(),
-            error,
-            SqliteU64(now_secs()),
-            slot_id,
-            SqliteU64(generation)
-        ],
-    )
+) -> pplx_space_node_mgr_store::Result<usize> {
+    slots::worker::degrade_failed_create(conn, slot_id, generation, error, now_secs())
 }
 
 pub(super) fn persist_create_quarantine(
@@ -688,28 +630,8 @@ pub(super) fn persist_create_quarantine(
     slot_id: u32,
     generation: u64,
     error: &str,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        concat!(
-            "UPDATE network_slots
-             SET state = 'quarantined', health = 'invalid',
-                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                 lease_kind = ?1, memory_reservation_mib = NULL,
-                 ",
-            clear_cleanup_reset_retry_sql!(),
-            ",
-                 last_error = ?2, updated_at = ?3,
-                 quarantine_count = quarantine_count + 1
-             WHERE slot_id = ?4 AND generation = ?5 AND state = 'creating'"
-        ),
-        params![
-            LeaseKind::Pooled.as_str(),
-            error,
-            SqliteU64(now_secs()),
-            slot_id,
-            SqliteU64(generation)
-        ],
-    )
+) -> pplx_space_node_mgr_store::Result<usize> {
+    slots::worker::quarantine_failed_create(conn, slot_id, generation, error, now_secs())
 }
 
 pub(super) async fn create_slot(
@@ -717,6 +639,25 @@ pub(super) async fn create_slot(
     slot_id: u32,
     generation: u64,
     repair: bool,
+) -> bool {
+    create_slot_with(
+        pool,
+        slot_id,
+        generation,
+        repair,
+        net::teardown_network,
+        net::reset_network_slot,
+    )
+    .await
+}
+
+pub(super) async fn create_slot_with(
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+    generation: u64,
+    repair: bool,
+    teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+    reset_in_place: fn(&str, &NetId, Option<&str>) -> Result<(), String>,
 ) -> bool {
     let Some(claim) = ResetClaim::acquire(&pool, slot_id) else {
         return false;
@@ -736,6 +677,9 @@ pub(super) async fn create_slot(
         .task_tracker
         .spawn_blocking(move || -> Result<(), SlotCreateError> {
             let _claim = blocking_claim;
+            if setup_pool.host_networking_built() {
+                return Ok(());
+            }
             let net = NetId::from_slot(slot_id);
             let ns = net.ns();
             let same_namespace = {
@@ -750,13 +694,14 @@ pub(super) async fn create_slot(
             };
             if !repair
                 || !same_namespace
-                || net::reset_network_slot(&ns, &net, pod_netns.as_deref()).is_err()
+                || reset_in_place(&ns, &net, pod_netns.as_deref()).is_err()
             {
-                setup_pool.handoff_network_namespace(
+                setup_pool.handoff_network_namespace_with(
                     slot_id,
                     generation,
                     SlotState::Creating,
                     pod_netns.as_deref(),
+                    teardown,
                 )?;
                 net::setup_network(&ns, &net, pod_netns.as_deref())
                     .map_err(SlotCreateError::Setup)?;
@@ -767,7 +712,14 @@ pub(super) async fn create_slot(
         .map_err(|e| SlotCreateError::TaskJoin(e.to_string()))
         .and_then(|result| result);
 
-    let Ok(conn) = pool.db.lock() else {
+    let (result, conn) = match result {
+        Ok(()) => match lock_ready(&pool, &claim, slot_id).await {
+            Ok(conn) => (Ok(()), conn),
+            Err(error) => (Err(error.into()), pool.db.lock().ok()),
+        },
+        Err(error) => (Err(error), pool.db.lock().ok()),
+    };
+    let Some(conn) = conn else {
         return false;
     };
     let (success, status_changed) = match result {
@@ -845,6 +797,10 @@ pub(super) async fn create_slot(
         claim.disarm();
         pool.mark_node_status_dirty();
     }
+    // Dropped while pool.db is held, so a pass that lists the slot Ready can
+    // own it.
+    drop(claim);
+    drop(conn);
     success
 }
 
@@ -899,56 +855,37 @@ pub(super) async fn destroy_slot_with(
         return;
     };
     let status_changed = match result {
-        Ok(()) => {
-            match conn.execute(
-                concat!(
-                    "UPDATE network_slots
-                     SET state = 'missing', health = 'unknown',
-                         sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                         pod_netns_path = NULL, lease_kind = ?1, memory_reservation_mib = NULL,
-                         ",
-                    clear_cleanup_reset_retry_sql!(),
-                    ",
-                         last_error = NULL, updated_at = ?2
-                     WHERE slot_id = ?3 AND generation = ?4 AND state = 'destroying' AND sandbox_id IS NULL"
-                ),
-                params![LeaseKind::Pooled.as_str(), SqliteU64(now_secs()), slot_id, SqliteU64(generation)],
-            ) {
-                Ok(changed) => {
-                    tracing::info!(
-                        slot_id,
-                        target_ready_slots = config.target_ready_slots,
-                        retained_ready_slots = config.retained_ready_slots,
-                        "destroyed surplus ready network slot"
-                    );
-                    changed > 0
-                }
-                Err(error) => {
-                    tracing::error!(
-                        slot_id,
-                        error = %error,
-                        "failed to persist destroyed network slot"
-                    );
-                    false
-                }
+        Ok(()) => match slots::worker::finish_destroy(&conn, slot_id, generation, now_secs()) {
+            Ok(changed) => {
+                tracing::info!(
+                    slot_id,
+                    target_ready_slots = config.target_ready_slots,
+                    retained_ready_slots = config.retained_ready_slots,
+                    "destroyed surplus ready network slot"
+                );
+                changed > 0
             }
-        }
+            Err(error) => {
+                tracing::error!(
+                    slot_id,
+                    error = %error,
+                    "failed to persist destroyed network slot"
+                );
+                false
+            }
+        },
         Err(error) => {
             // Retain durable destruction intent and namespace identity. The
             // maintenance worker retries after its normal backoff, including
             // after restart; a failed delete must never make the slot reusable.
             tracing::warn!(slot_id, %error, "network slot teardown incomplete; retrying maintenance");
             schedule_topup_retry(pool.clone());
-            match conn.execute(
-                "UPDATE network_slots
-                 SET state = 'destroying', last_error = ?1, updated_at = ?2
-                 WHERE slot_id = ?3 AND generation = ?4 AND state = 'destroying' AND sandbox_id IS NULL",
-                params![
-                    error,
-                    SqliteU64(now_secs()),
-                    slot_id,
-                    SqliteU64(generation)
-                ],
+            match slots::worker::record_destroy_failure(
+                &conn,
+                slot_id,
+                generation,
+                &error,
+                now_secs(),
             ) {
                 Ok(changed) => changed > 0,
                 Err(db_error) => {
@@ -1116,6 +1053,7 @@ pub(super) async fn validate_live_leased_slots(
     let host_ready = host_ready_for_pool_fill_off_runtime(&pool.config())
         .await
         .is_ok();
+    let grace_pool = pool.clone();
     run_validation_pump(
         pool,
         records,
@@ -1125,32 +1063,36 @@ pub(super) async fn validate_live_leased_slots(
             transient_retry: "live leased network slot validation hit transient host networking error",
             transient_exhausted: "live leased network slot validation retries exhausted",
         },
-        move |record, key| async move {
-            let slot_id = record.info.slot;
-            let generation = record.info.generation;
-            let sandbox_id = record.info.sandbox_id.clone();
-            let meta = LiveValidationMeta {
-                generation,
-                sandbox_id: sandbox_id.clone(),
-            };
-            let info = record.info.clone();
-            let result = match tokio::task::spawn_blocking(move || {
-                let evidence = lease_liveness(&info);
-                validate_startup_runtime(info, host_ready, evidence)
-            })
-            .await
-            {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::warn!(%error, slot_id, "live leased slot validation task failed");
-                ValidationTaskResult::Transient(error.to_string())
-            }
-            };
-            ValidationTaskOutcome {
-                key,
-                slot_id,
-                meta,
-                result,
+        move |record, key| {
+            let young = LeaseKey::from_record(&record)
+                .is_some_and(|lease| grace_pool.startup_lease_is_young(&lease, now_secs()));
+            async move {
+                let slot_id = record.info.slot;
+                let generation = record.info.generation;
+                let sandbox_id = record.info.sandbox_id.clone();
+                let meta = LiveValidationMeta {
+                    generation,
+                    sandbox_id: sandbox_id.clone(),
+                };
+                let info = record.info.clone();
+                let result = match tokio::task::spawn_blocking(move || {
+                    let evidence = lease_liveness(&info);
+                    validate_startup_runtime(info, host_ready, evidence, young)
+                })
+                .await
+                {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::warn!(%error, slot_id, "live leased slot validation task failed");
+                    ValidationTaskResult::Transient(error.to_string())
+                }
+                };
+                ValidationTaskOutcome {
+                    key,
+                    slot_id,
+                    meta,
+                    result,
+                }
             }
         },
         |slot_id, meta, attempts, error| {
@@ -1169,19 +1111,24 @@ pub(super) async fn validate_live_leased_slots(
                 .map_err(|error| {
                     tracing::error!(%error, "failed to persist live leased slot health validation");
                 })?;
-            Ok(())
+            Ok(false)
         },
     )
     .await
 }
 
-async fn validate_and_apply_recoverable_idle_records(
+pub(super) async fn validate_and_apply_recoverable_idle_records(
     pool: std::sync::Arc<NetworkPool>,
     config: NetworkPoolConfig,
     records: Vec<SlotRecord>,
     domain: ValidationRetryDomain,
 ) -> Result<bool, ()> {
+    // Until then nothing reads as wanted, so a slot would go Ready uninstalled.
+    if !pool.firewall_sync_decided().await {
+        return Ok(true);
+    }
     let apply_config = config.clone();
+    let installer = pool.clone();
     run_validation_pump(
         pool,
         records,
@@ -1192,16 +1139,21 @@ async fn validate_and_apply_recoverable_idle_records(
             transient_exhausted: "idle network slot validation retries exhausted; marking for rebuild",
         },
         move |record, key| {
-            let config = config.clone();
+            let (config, installer) = (config.clone(), installer.clone());
             async move {
                 let slot_id = record.info.slot;
                 let meta = RecoverableValidationMeta {
                     generation: record.info.generation,
                     previous_state: record.state,
                 };
-                let result = match validate_recoverable_idle_record(&config, record).await {
+                let validated = validate_recoverable_idle_record(&installer, &config, record).await;
+                let result = match validated {
                     RecoverableValidationResult::Update(update) => {
-                        ValidationTaskResult::Update(update)
+                        match install_validated(&installer, update).await {
+                            Ok(update) => ValidationTaskResult::Update(update),
+                            // Charged as a probe fault, so a slot it keeps failing is rebuilt.
+                            Err(error) => ValidationTaskResult::Transient(error.to_string()),
+                        }
                     }
                     RecoverableValidationResult::Transient(error) => {
                         ValidationTaskResult::Transient(error)
@@ -1225,8 +1177,10 @@ async fn validate_and_apply_recoverable_idle_records(
             let Ok(mut conn) = pool.db.lock() else {
                 return Err(());
             };
-            match apply_ready_validation_updates(&mut conn, &apply_config, updates) {
-                Ok(()) => Ok(()),
+            // Under pool.db, as at create and reset.
+            let wanted = pool.ready_rules_wanted();
+            match apply_ready_validation_updates(&mut conn, &apply_config, wanted, updates) {
+                Ok(skipped) => Ok(skipped),
                 Err(error) => {
                     tracing::error!(error = %error, "failed to persist network slot validation updates");
                     Err(())
@@ -1238,10 +1192,46 @@ async fn validate_and_apply_recoverable_idle_records(
 }
 
 pub(super) async fn validate_recoverable_idle_record(
+    pool: &NetworkPool,
     config: &NetworkPoolConfig,
     record: SlotRecord,
 ) -> RecoverableValidationResult {
+    if pool.host_networking_built() {
+        return validate_recoverable_idle_record_with(config, record, |_, _| Ok(())).await;
+    }
     validate_recoverable_idle_record_with(config, record, validate_slot_ready).await
+}
+
+/// Installs the accepted ruleset in a slot validated healthy, before it is
+/// written Ready; `Err` when the install couldn't pin the namespace.
+async fn install_validated(
+    pool: &std::sync::Arc<NetworkPool>,
+    mut update: ReadyValidationUpdate,
+) -> Result<ReadyValidationUpdate, RulesNotStarted> {
+    // With nothing wanted, as with sync off, the write's check catches a
+    // ruleset accepted meanwhile; at shutdown, it skips the write if one is.
+    let wanted = pool.ready_rules_wanted();
+    if wanted.is_none() || pool.shutdown_token.is_cancelled() {
+        return Ok(update);
+    }
+    if let ReadyValidationUpdate::Healthy {
+        slot_id,
+        generation,
+        installed,
+        ..
+    } = &mut update
+    {
+        let (installer, slot_id, generation) = (pool.clone(), *slot_id, *generation);
+        // A missing slot can be taken for a lease meanwhile: held, the write
+        // is skipped; taken already, the install leaves it alone.
+        let install = move || match SlotGuard::try_acquire(&installer, slot_id) {
+            Some(_guard) => installer.install_ready_rules(slot_id, Some(generation)),
+            None => Ok(None),
+        };
+        let job = pool.task_tracker.spawn_blocking(install).await;
+        *installed = tried(slot_id, wanted, job)?;
+    }
+    Ok(update)
 }
 
 pub(super) async fn validate_recoverable_idle_record_with<Validate>(
@@ -1294,6 +1284,7 @@ where
             slot_id,
             generation: record.info.generation,
             previous_state: record.state,
+            installed: None,
         }),
         Err(error) => {
             if error.is_transient() {
@@ -1320,6 +1311,8 @@ pub(super) enum ReadyValidationUpdate {
         slot_id: u32,
         generation: u64,
         previous_state: SlotState,
+        /// The fleet ruleset generation tried, if any.
+        installed: Option<u64>,
     },
     Degraded {
         slot_id: u32,
@@ -1329,41 +1322,36 @@ pub(super) enum ReadyValidationUpdate {
     },
 }
 
+/// Writes `updates`, except a healthy slot whose installed ruleset isn't the
+/// `wanted` one, which the next maintenance cycle revalidates; whether it
+/// skipped any.
 pub(super) fn apply_ready_validation_updates(
     conn: &mut Connection,
     config: &NetworkPoolConfig,
+    wanted: Option<u64>,
     updates: &[ReadyValidationUpdate],
-) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
+) -> pplx_space_node_mgr_store::Result<bool> {
+    let tx = Transaction::deferred(conn)?;
     let now = now_secs();
+    let mut skipped = false;
     for update in updates {
         match update {
+            ReadyValidationUpdate::Healthy { installed, .. } if *installed != wanted => {
+                skipped = true;
+            }
             ReadyValidationUpdate::Healthy {
                 slot_id,
                 generation,
                 previous_state,
+                ..
             } => {
-                tx.execute(
-                    concat!(
-                        "UPDATE network_slots
-                         SET state = 'ready', health = 'healthy', last_error = NULL,
-                             sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                             pod_netns_path = ?1, lease_kind = ?2, memory_reservation_mib = NULL,
-                             ",
-                        clear_cleanup_reset_retry_sql!(),
-                        ",
-                             updated_at = ?3
-                         WHERE slot_id = ?4 AND generation = ?5 AND state = ?6
-                           AND sandbox_id IS NULL"
-                    ),
-                    params![
-                        config.pod_netns_path,
-                        LeaseKind::Pooled.as_str(),
-                        SqliteU64(now),
-                        slot_id,
-                        SqliteU64(*generation),
-                        previous_state.as_str()
-                    ],
+                slots::worker::mark_validated_ready(
+                    &tx,
+                    *slot_id,
+                    *generation,
+                    *previous_state,
+                    config.pod_netns_path.as_deref(),
+                    now,
                 )?;
             }
             ReadyValidationUpdate::Degraded {
@@ -1372,32 +1360,19 @@ pub(super) fn apply_ready_validation_updates(
                 previous_state,
                 error,
             } => {
-                tx.execute(
-                    concat!(
-                        "UPDATE network_slots
-                         SET state = 'missing', health = 'degraded',
-                             sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                             lease_kind = ?1, memory_reservation_mib = NULL,
-                             ",
-                        clear_cleanup_reset_retry_sql!(),
-                        ",
-                             last_error = ?2, updated_at = ?3
-                         WHERE slot_id = ?4 AND generation = ?5 AND state = ?6
-                           AND sandbox_id IS NULL"
-                    ),
-                    params![
-                        LeaseKind::Pooled.as_str(),
-                        error,
-                        SqliteU64(now),
-                        slot_id,
-                        SqliteU64(*generation),
-                        previous_state.as_str()
-                    ],
+                slots::worker::degrade_failed_validation(
+                    &tx,
+                    *slot_id,
+                    *generation,
+                    *previous_state,
+                    error,
+                    now,
                 )?;
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(skipped)
 }
 
 pub(super) fn schedule_topup_retry(pool: std::sync::Arc<NetworkPool>) {
@@ -1438,28 +1413,13 @@ pub(super) fn quarantine_resetting_slot(
     conn: &Connection,
     reset_key: &ResetKey,
     error: &str,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        concat!(
-            "UPDATE network_slots
-             SET state = 'quarantined', health = 'invalid',
-                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                 lease_kind = ?1, memory_reservation_mib = NULL,
-                 last_error = ?2, updated_at = ?3,
-                 ",
-            clear_cleanup_reset_retry_sql!(),
-            ",
-                 quarantine_count = quarantine_count + 1
-             WHERE slot_id = ?4 AND generation = ?5
-               AND state = 'resetting'"
-        ),
-        params![
-            LeaseKind::Pooled.as_str(),
-            error,
-            SqliteU64(now_secs()),
-            reset_key.slot_id,
-            SqliteU64(reset_key.generation)
-        ],
+) -> pplx_space_node_mgr_store::Result<usize> {
+    slots::reset::quarantine_reset(
+        conn,
+        reset_key.slot_id,
+        reset_key.generation,
+        error,
+        now_secs(),
     )
 }
 
@@ -1467,24 +1427,12 @@ pub(super) fn quarantine_resetting_slot_preserving_lease(
     conn: &Connection,
     reset_key: &ResetKey,
     error: &str,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        concat!(
-            "UPDATE network_slots
-             SET state = 'quarantined', health = 'invalid',
-                 last_error = ?1, updated_at = ?2,
-                 ",
-            clear_cleanup_reset_retry_sql!(),
-            ",
-                 quarantine_count = quarantine_count + 1
-             WHERE slot_id = ?3 AND generation = ?4
-               AND state = 'resetting'"
-        ),
-        params![
-            error,
-            SqliteU64(now_secs()),
-            reset_key.slot_id,
-            SqliteU64(reset_key.generation)
-        ],
+) -> pplx_space_node_mgr_store::Result<usize> {
+    slots::reset::quarantine_reset_preserving_lease(
+        conn,
+        reset_key.slot_id,
+        reset_key.generation,
+        error,
+        now_secs(),
     )
 }

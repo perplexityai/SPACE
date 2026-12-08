@@ -1,20 +1,28 @@
 use super::*;
 use std::sync::Mutex;
 
+const TARGET_ID: &str = "i-0123456789abcdef0";
+
 struct StubClient {
-    result: Mutex<Result<Vec<MatchedInstance>, String>>,
+    dns_result: Mutex<Result<Vec<MatchedInstance>, String>>,
+    ids_result: Mutex<Result<Vec<MatchedInstance>, String>>,
+    ids_calls: Mutex<Vec<Vec<String>>>,
 }
 
 impl StubClient {
     fn ok(matches: Vec<MatchedInstance>) -> Arc<Self> {
         Arc::new(Self {
-            result: Mutex::new(Ok(matches)),
+            dns_result: Mutex::new(Ok(matches.clone())),
+            ids_result: Mutex::new(Ok(matches)),
+            ids_calls: Mutex::new(Vec::new()),
         })
     }
 
     fn err(msg: &str) -> Arc<Self> {
         Arc::new(Self {
-            result: Mutex::new(Err(msg.to_string())),
+            dns_result: Mutex::new(Err(msg.to_string())),
+            ids_result: Mutex::new(Err(msg.to_string())),
+            ids_calls: Mutex::new(Vec::new()),
         })
     }
 }
@@ -24,7 +32,16 @@ impl DescribeInstancesClient for StubClient {
         &self,
         _private_dns_name: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<MatchedInstance>, String>> + Send + '_>> {
-        let result = self.result.lock().unwrap().clone();
+        let result = self.dns_result.lock().unwrap().clone();
+        Box::pin(async move { result })
+    }
+
+    fn describe_instances_by_ids(
+        &self,
+        instance_ids: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<MatchedInstance>, String>> + Send + '_>> {
+        self.ids_calls.lock().unwrap().push(instance_ids);
+        let result = self.ids_result.lock().unwrap().clone();
         Box::pin(async move { result })
     }
 }
@@ -128,5 +145,65 @@ async fn backend_error_propagates() {
         .unwrap_err()
     {
         InstanceLookupError::Backend(msg) => assert_eq!(msg, "ec2: throttled"),
+    }
+}
+
+#[tokio::test]
+async fn lookup_by_instance_id_requires_explicit_single_terminated_match() {
+    let mi = |id: &str, state: &str| MatchedInstance {
+        instance_id: id.into(),
+        state: state.into(),
+    };
+    let malformed = Ec2InstanceLookup::new(StubClient::ok(vec![]));
+    assert_eq!(
+        malformed
+            .lookup_by_instance_id("bad-id".into())
+            .await
+            .unwrap(),
+        InstanceIdVerdict::Unconfirmed,
+    );
+
+    let unlisted_client = StubClient::ok(vec![mi("i-99999999999999999", "terminated")]);
+    let unlisted = Ec2InstanceLookup::new(unlisted_client.clone());
+    assert_eq!(
+        unlisted
+            .lookup_by_instance_id(TARGET_ID.into())
+            .await
+            .unwrap(),
+        InstanceIdVerdict::Unconfirmed,
+    );
+    assert_eq!(
+        *unlisted_client.ids_calls.lock().unwrap(),
+        vec![vec![TARGET_ID.to_string()]],
+    );
+
+    let terminated = Ec2InstanceLookup::new(StubClient::ok(vec![mi(TARGET_ID, "terminated")]));
+    assert_eq!(
+        terminated
+            .lookup_by_instance_id(TARGET_ID.into())
+            .await
+            .unwrap(),
+        InstanceIdVerdict::Gone,
+    );
+
+    for (matches, expected_state) in [
+        (vec![mi(TARGET_ID, "running")], "running"),
+        (vec![mi(TARGET_ID, "shutting-down")], "shutting-down"),
+        (vec![mi(TARGET_ID, "future-state")], "future-state"),
+        (
+            vec![mi(TARGET_ID, "terminated"), mi(TARGET_ID, "terminated")],
+            "listed 2 times",
+        ),
+    ] {
+        let lookup = Ec2InstanceLookup::new(StubClient::ok(matches));
+        assert_eq!(
+            lookup
+                .lookup_by_instance_id(TARGET_ID.into())
+                .await
+                .unwrap(),
+            InstanceIdVerdict::Live {
+                state: expected_state.into(),
+            },
+        );
     }
 }

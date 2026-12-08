@@ -39,6 +39,11 @@ impl SlotValidationError {
     }
 }
 
+/// A ready slot's rules install couldn't pin its namespace, so nft never ran.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot pin the sandbox network namespace to install its firewall rules: {0}")]
+pub(super) struct RulesNotStarted(#[source] pub(super) std::io::Error);
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SlotResetError {
     #[error(
@@ -71,6 +76,8 @@ pub(super) enum SlotResetError {
     Teardown(#[from] net::NetworkTeardownError),
     #[error(transparent)]
     Handoff(#[from] NetworkHandoffError),
+    #[error(transparent)]
+    Rules(#[from] RulesNotStarted),
 }
 
 impl SlotResetError {
@@ -81,6 +88,7 @@ impl SlotResetError {
             Self::Teardown(_) | Self::Handoff(_) => SlotResetDisposition::RetryCleanup,
             Self::External { disposition, .. } => *disposition,
             Self::TaskJoin(_) => SlotResetDisposition::Quarantine,
+            Self::Rules(_) => SlotResetDisposition::RetryTransient,
         }
     }
 }
@@ -116,20 +124,74 @@ fn classify_slot_validation_error(error: SlotValidationError) -> SlotResetError 
     }
 }
 
+/// Exclusive process-local ownership of one slot's `active_resets` entry.
+/// Dropping it only releases the entry; it never wakes the reset scheduler.
+/// A reset that collides with a held guard is not re-nudged on release. The
+/// scheduler's colliding attempt keeps that slot generation in its retry
+/// backoff (`POOL_FILL_RETRY_DELAY`, 30 s); only then can rediscovery, which
+/// scans a page at least every `REDISCOVERY_INTERVAL` (5 s) while reset
+/// capacity is free, pick it up, possibly after several pages to wrap back to
+/// it. A holder whose release latency matters must handle that itself.
+/// Not `Clone`: the one value that inserted the entry is the one that removes it.
+pub(super) struct SlotGuard {
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+}
+
+impl std::fmt::Debug for SlotGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SlotGuard")
+            .field("slot_id", &self.slot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlotGuard {
+    /// Fails immediately, without touching the current owner, if the slot is held.
+    pub(super) fn try_acquire(pool: &std::sync::Arc<NetworkPool>, slot_id: u32) -> Option<Self> {
+        let mut active = pool
+            .active_resets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !active.insert(slot_id) {
+            return None;
+        }
+        Some(Self {
+            pool: pool.clone(),
+            slot_id,
+        })
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.pool
+            .active_resets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.slot_id);
+    }
+}
+
+/// A `SlotGuard` whose final drop requests a reset retry unless disarmed.
 /// Process-local ownership complements the durable generation fence. Clones
 /// held by blocking work keep exclusion alive even if the async waiter drops.
 pub(super) struct ResetClaim {
-    pool: std::sync::Arc<NetworkPool>,
-    slot_id: u32,
+    // Always `Some` until `drop` takes it.
+    guard: Option<SlotGuard>,
     retry: AtomicBool,
+    // `schedule_reset_retry` outside tests.
+    notify: fn(std::sync::Arc<NetworkPool>, u32),
 }
 
 impl std::fmt::Debug for ResetClaim {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ResetClaim")
-            .field("slot_id", &self.slot_id)
-            .finish_non_exhaustive()
+        let mut debug = formatter.debug_struct("ResetClaim");
+        if let Some(guard) = &self.guard {
+            debug.field("slot_id", &guard.slot_id);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -144,34 +206,97 @@ impl ResetClaim {
         pool: &std::sync::Arc<NetworkPool>,
         slot_id: u32,
     ) -> Option<std::sync::Arc<Self>> {
-        let mut active = pool
-            .active_resets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !active.insert(slot_id) {
-            return None;
-        }
         Some(std::sync::Arc::new(Self {
-            pool: pool.clone(),
-            slot_id,
+            guard: Some(SlotGuard::try_acquire(pool, slot_id)?),
             retry: AtomicBool::new(true),
+            notify: schedule_reset_retry,
         }))
+    }
+
+    /// Lets a test observe the real final drop through `notify`.
+    #[cfg(test)]
+    pub(super) fn acquire_notifying(
+        pool: &std::sync::Arc<NetworkPool>,
+        slot_id: u32,
+        notify: fn(std::sync::Arc<NetworkPool>, u32),
+    ) -> Option<std::sync::Arc<Self>> {
+        let mut claim = Self::acquire(pool, slot_id)?;
+        // A new claim is unshared, so this always succeeds.
+        std::sync::Arc::get_mut(&mut claim)?.notify = notify;
+        Some(claim)
     }
 }
 
 impl Drop for ResetClaim {
     fn drop(&mut self) {
-        self.pool
-            .active_resets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.slot_id);
         // Covers early DB errors, cancellation and panics as well as normal
         // retries. A completed/nontransitional row makes the next probe a no-op.
-        if self.retry.load(Ordering::Relaxed) {
-            schedule_reset_retry(self.pool.clone(), self.slot_id);
+        if let Some(guard) = self.guard.take() {
+            // The retry only nudges the worker to rescan, so release the slot
+            // first: a scan that still sees it claimed would skip it. `drop`
+            // runs before field destruction, so this order must be explicit.
+            let armed = self.retry.load(Ordering::Relaxed);
+            let pool = guard.pool.clone();
+            let slot_id = guard.slot_id;
+            drop(guard);
+            if armed {
+                (self.notify)(pool, slot_id);
+            }
         }
     }
+}
+
+/// Locks pool.db once the generation last tried in the slot is the accepted
+/// one, installing again otherwise; `None` at shutdown or on a poisoned lock,
+/// and `Err` when an install couldn't pin the namespace, for a retry.
+/// A pass lists under this lock only after its acceptance commits, so that
+/// pass either finds the slot Ready or its generation is installed here. Each
+/// further turn needs a newer acceptance, or the store to flip. The install
+/// keeps `hold`, as the caller's blocking work does. It waits first for
+/// startup to decide on a firewall binding.
+pub(super) async fn lock_ready<'a>(
+    pool: &'a std::sync::Arc<NetworkPool>,
+    hold: &(impl Clone + Send + 'static),
+    slot_id: u32,
+) -> Result<Option<std::sync::MutexGuard<'a, Connection>>, RulesNotStarted> {
+    if !pool.firewall_sync_decided().await {
+        return Ok(None);
+    }
+    let mut installed = None;
+    loop {
+        let Ok(conn) = pool.db.lock() else {
+            return Ok(None);
+        };
+        let wanted = pool.ready_rules_wanted();
+        if wanted == installed {
+            return Ok(Some(conn));
+        }
+        drop(conn);
+        if pool.shutdown_token.is_cancelled() {
+            return Ok(None);
+        }
+        let (hold, installer) = (hold.clone(), pool.clone());
+        let install = move || {
+            let _hold = hold;
+            installer.install_ready_rules(slot_id, None)
+        };
+        let job = pool.task_tracker.spawn_blocking(install).await;
+        installed = tried(slot_id, wanted, job)?;
+    }
+}
+
+/// What an install task returned, or for one that panicked `wanted`, read
+/// before it started, so the slot still goes Ready on the generation tried,
+/// as after a refused install.
+pub(super) fn tried(
+    slot_id: u32,
+    wanted: Option<u64>,
+    job: Result<Result<Option<u64>, RulesNotStarted>, tokio::task::JoinError>,
+) -> Result<Option<u64>, RulesNotStarted> {
+    job.unwrap_or_else(|error| {
+        tracing::warn!(slot_id, %error, "firewall rule install task failed");
+        Ok(wanted)
+    })
 }
 
 /// How a reset attempt ended, for the scheduler's retry pacing.
@@ -183,15 +308,89 @@ pub(super) enum ResetAttempt {
     ClaimHeld { sandbox_id: String },
 }
 
+/// Expands to a teardown that refuses and the count of its calls, for tests
+/// whose reset must never reach host networking. Each expansion site owns its
+/// own static, so concurrently running tests never share a count; an expansion
+/// inside a loop shares one counter across iterations, which is fine because
+/// every assertion expects zero.
 #[cfg(test)]
-pub(super) async fn reset_slot(pool: std::sync::Arc<NetworkPool>, slot_id: u32) -> ResetAttempt {
-    reset_slot_with(pool, slot_id, net::teardown_network).await
+macro_rules! refusing_teardown {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_teardown(
+            _: &str,
+            _: &crate::net::NetId,
+            _: Option<&str>,
+        ) -> Result<(), crate::net::NetworkTeardownError> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::net::NetworkTeardownError::Remaining {
+                resource: "a slot this test does not own".into(),
+            })
+        }
+        (refuse_teardown, &CALLS)
+    }};
 }
+#[cfg(test)]
+pub(super) use refusing_teardown;
+
+/// Expands to an in-place reset that refuses and the count of its calls, as
+/// [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_reset {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_reset(_: &str, _: &crate::net::NetId, _: Option<&str>) -> Result<(), String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("a slot this test does not own".into())
+        }
+        (refuse_reset, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_reset;
+
+/// Expands to a retained-cache cleanup that refuses and the count of its
+/// calls, as [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_cleanup {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_cleanup(
+            _: &crate::net::SlotInfo,
+        ) -> Result<(), crate::slot_pool::reset::SlotResetError> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::slot_pool::reset::SlotResetError::External {
+                message: "a slot this test does not own".into(),
+                disposition: crate::slot_pool::reset::SlotResetDisposition::RetryCleanup,
+            })
+        }
+        (refuse_cleanup, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_cleanup;
 
 pub(super) async fn reset_slot_with(
     pool: std::sync::Arc<NetworkPool>,
     slot_id: u32,
     teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+) -> ResetAttempt {
+    reset_slot_with_in_place(
+        pool,
+        slot_id,
+        teardown,
+        net::reset_network_slot,
+        neutralize_retained_cache_for_lease,
+    )
+    .await
+}
+
+pub(super) async fn reset_slot_with_in_place(
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+    teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+    reset_in_place: fn(&str, &NetId, Option<&str>) -> Result<(), String>,
+    neutralize_cache: fn(&SlotInfo) -> Result<(), SlotResetError>,
 ) -> ResetAttempt {
     if pool.shutdown_token.is_cancelled() {
         return ResetAttempt::Done;
@@ -206,7 +405,7 @@ pub(super) async fn reset_slot_with(
         let Ok(mut conn) = pool.db.lock() else {
             return ResetAttempt::Done;
         };
-        let Ok(tx) = conn.transaction() else {
+        let Ok(tx) = Transaction::deferred(&mut conn) else {
             return ResetAttempt::Done;
         };
         let record = match query_record_by_slot(&tx, slot_id) {
@@ -242,16 +441,11 @@ pub(super) async fn reset_slot_with(
             Some(mutation_claim)
         };
         let reset_key = ResetKey::from_record(&record);
-        let changed = match tx.execute(
-            "UPDATE network_slots
-                 SET state = 'resetting', updated_at = ?1
-                 WHERE slot_id = ?2 AND generation = ?3
-                   AND state IN ('dirty', 'resetting')",
-            params![
-                SqliteU64(now_secs()),
-                reset_key.slot_id,
-                SqliteU64(reset_key.generation)
-            ],
+        let changed = match slots::reset::begin_reset(
+            &tx,
+            reset_key.slot_id,
+            reset_key.generation,
+            now_secs(),
         ) {
             Ok(changed) => changed,
             Err(error) => {
@@ -287,6 +481,7 @@ pub(super) async fn reset_slot_with(
         "network slot reset started"
     );
     if reset_kind == LeaseKind::Pooled
+        && !pool.host_networking_built()
         && let Err(error) = host_ready_for_pool_fill_off_runtime(&config).await
     {
         tracing::warn!(
@@ -315,8 +510,11 @@ pub(super) async fn reset_slot_with(
     let setup_pool = pool.clone();
     let result = pool.task_tracker.spawn_blocking(move || -> Result<(), SlotResetError> {
         let _claim = blocking_claim;
+        if setup_pool.host_networking_built() {
+            return Ok(());
+        }
         assert_lease_process_stopped(&lease_info)?;
-        neutralize_retained_cache_for_lease(&lease_info)?;
+        neutralize_cache(&lease_info)?;
         assert_retained_cache_clean_for_lease(&sandbox_cache_dir, &lease_info)?;
         let net = NetId::from_slot(slot_id);
         let ns = net.ns();
@@ -326,7 +524,7 @@ pub(super) async fn reset_slot_with(
         }
 
         if previous_pod_netns == target_pod_netns {
-            if let Err(error) = net::reset_network_slot(&ns, &net, target_pod_netns.as_deref()) {
+            if let Err(error) = reset_in_place(&ns, &net, target_pod_netns.as_deref()) {
                 tracing::warn!(slot_id, error = %error, "in-place network slot reset failed; rebuilding slot");
                 setup_pool.handoff_network_namespace_with(slot_id, lease_info.generation, SlotState::Resetting, target_pod_netns.as_deref(), teardown)?;
                 net::setup_network(&ns, &net, target_pod_netns.as_deref())
@@ -344,6 +542,17 @@ pub(super) async fn reset_slot_with(
     .map_err(|e| SlotResetError::TaskJoin(e.to_string()))
     .and_then(|result| result);
 
+    // After the scrub, so the slot isn't left blank.
+    let (result, ready) = match (result, reset_kind) {
+        (Ok(()), LeaseKind::Pooled) => {
+            let hold = (claim.clone(), mutation_claim.clone());
+            match lock_ready(&pool, &hold, slot_id).await {
+                Ok(conn) => (Ok(()), conn),
+                Err(error) => (Err(error.into()), None),
+            }
+        }
+        (result, _) => (result, None),
+    };
     match result {
         Ok(()) => {
             tracing::info!(
@@ -354,58 +563,40 @@ pub(super) async fn reset_slot_with(
                 "network slot reset blocking phase complete"
             );
             let changed = {
-                let Ok(conn) = pool.db.lock() else {
+                let conn = match reset_kind {
+                    LeaseKind::Pooled => ready,
+                    LeaseKind::Ephemeral => pool.db.lock().ok(),
+                };
+                let Some(conn) = conn else {
                     return ResetAttempt::Done;
                 };
                 let now = now_secs();
                 let result = if reset_kind == LeaseKind::Pooled {
-                    conn.execute(
-                        concat!(
-                            "UPDATE network_slots
-                             SET state = 'ready', health = 'healthy',
-                                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                                 last_error = NULL, pod_netns_path = ?1, lease_kind = ?2,
-                                 memory_reservation_mib = NULL,
-                                 ",
-                            clear_cleanup_reset_retry_sql!(),
-                            ",
-                                 updated_at = ?3, last_reset_at = ?3
-                             WHERE slot_id = ?4 AND generation = ?5
-                               AND state = 'resetting'"
-                        ),
-                        params![
-                            config.pod_netns_path,
-                            LeaseKind::Pooled.as_str(),
-                            SqliteU64(now),
-                            reset_key.slot_id,
-                            SqliteU64(reset_key.generation)
-                        ],
+                    slots::reset::finish_pooled_reset(
+                        &conn,
+                        reset_key.slot_id,
+                        reset_key.generation,
+                        config.pod_netns_path.as_deref(),
+                        now,
                     )
                 } else {
-                    conn.execute(
-                        concat!(
-                            "UPDATE network_slots
-                             SET state = 'missing', health = 'unknown',
-                                 sandbox_id = NULL, sandbox_uid = NULL, pid = NULL,
-                                 last_error = NULL, pod_netns_path = NULL, lease_kind = ?1,
-                                 memory_reservation_mib = NULL,
-                                 ",
-                            clear_cleanup_reset_retry_sql!(),
-                            ",
-                                 updated_at = ?2, last_reset_at = ?2
-                             WHERE slot_id = ?3 AND generation = ?4
-                               AND state = 'resetting'"
-                        ),
-                        params![
-                            LeaseKind::Pooled.as_str(),
-                            SqliteU64(now),
-                            reset_key.slot_id,
-                            SqliteU64(reset_key.generation)
-                        ],
+                    slots::reset::finish_ephemeral_reset(
+                        &conn,
+                        reset_key.slot_id,
+                        reset_key.generation,
+                        now,
                     )
                 };
                 match result {
-                    Ok(changed) => changed,
+                    Ok(changed) => {
+                        if changed > 0 {
+                            // Dropped while pool.db is held, so a pass that
+                            // lists the slot Ready can own it.
+                            claim.disarm();
+                            drop(claim);
+                        }
+                        changed
+                    }
                     Err(error) => {
                         tracing::error!(
                             slot_id,
@@ -439,7 +630,6 @@ pub(super) async fn reset_slot_with(
                 "network slot reset completed"
             );
             pool.mark_node_status_dirty();
-            claim.disarm();
             pool.rebalance_ready_slots();
         }
         Err(error) => {
@@ -462,18 +652,12 @@ pub(super) async fn reset_slot_with(
                         retry_after_secs = POOL_FILL_RETRY_DELAY.as_secs(),
                         "network slot reset deferred while leased process is still alive"
                     );
-                    match conn.execute(
-                        "UPDATE network_slots
-                     SET state = 'dirty', health = 'degraded',
-                         last_error = ?1, updated_at = ?2
-                     WHERE slot_id = ?3 AND generation = ?4
-                       AND state = 'resetting'",
-                        params![
-                            error.to_string(),
-                            SqliteU64(now_secs()),
-                            reset_key.slot_id,
-                            SqliteU64(reset_key.generation)
-                        ],
+                    match slots::reset::defer_reset(
+                        &conn,
+                        reset_key.slot_id,
+                        reset_key.generation,
+                        &error.to_string(),
+                        now_secs(),
                     ) {
                         Ok(changed) if changed > 0 => {
                             clear_cleanup_reset_db_failure(&pool, &reset_key);
@@ -612,18 +796,12 @@ pub(super) async fn reset_slot_with(
                         retry_after_secs = POOL_FILL_RETRY_DELAY.as_secs(),
                         "network slot reset deferred until previous sandbox cleanup completes"
                     );
-                    match conn.execute(
-                        "UPDATE network_slots
-                     SET state = 'dirty', health = 'degraded',
-                         last_error = ?1, updated_at = ?2
-                     WHERE slot_id = ?3 AND generation = ?4
-                       AND state = 'resetting'",
-                        params![
-                            error.to_string(),
-                            SqliteU64(now_secs()),
-                            reset_key.slot_id,
-                            SqliteU64(reset_key.generation)
-                        ],
+                    match slots::reset::defer_reset(
+                        &conn,
+                        reset_key.slot_id,
+                        reset_key.generation,
+                        &error.to_string(),
+                        now_secs(),
                     ) {
                         Ok(changed) if changed > 0 => {
                             pool.mark_node_status_dirty();
@@ -690,18 +868,12 @@ pub(super) async fn reset_slot_with(
                         retry_after_secs = POOL_FILL_RETRY_DELAY.as_secs(),
                         "network slot reset hit transient host networking error"
                     );
-                    match conn.execute(
-                        "UPDATE network_slots
-                     SET state = 'dirty', health = 'degraded',
-                         last_error = ?1, updated_at = ?2
-                     WHERE slot_id = ?3 AND generation = ?4
-                       AND state = 'resetting'",
-                        params![
-                            error.to_string(),
-                            SqliteU64(now_secs()),
-                            reset_key.slot_id,
-                            SqliteU64(reset_key.generation)
-                        ],
+                    match slots::reset::defer_reset(
+                        &conn,
+                        reset_key.slot_id,
+                        reset_key.generation,
+                        &error.to_string(),
+                        now_secs(),
                     ) {
                         Ok(changed) if changed > 0 => {
                             pool.mark_node_status_dirty();
@@ -978,7 +1150,7 @@ pub(super) fn validate_config(config: &NetworkPoolConfig) -> Result<(), String> 
     if config.max_slots == 0 {
         return Err("max_slots must be non-zero".to_string());
     }
-    if config.max_slots > pplx_space_common_core::types::MAX_LINUX_NETWORK_SLOT + 1 {
+    if config.max_slots > pplx_space_linux_ids::MAX_LINUX_NETWORK_SLOT + 1 {
         return Err("max_slots exceeds the six-digit slot namespace".to_string());
     }
     if config.max_slots > net::MAX_IPV4_NETWORK_SLOTS {

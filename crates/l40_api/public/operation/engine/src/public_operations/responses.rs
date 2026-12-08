@@ -1,0 +1,81 @@
+use super::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResponseAdmissionError {
+    #[error(transparent)]
+    Store(#[from] PublicOperationStoreError),
+    #[error(transparent)]
+    Sql(#[from] DbError),
+    #[error("idempotency key was already used with a different request")]
+    Conflict,
+}
+
+pub struct PublicResponseAdmission {
+    tx: Tx<'static>,
+    org_id: OrgId,
+    response: Option<serde_json::Value>,
+}
+
+impl PublicOperationStore {
+    pub async fn begin_response_admission(
+        &self,
+        org_id: OrgId,
+        idempotency: &CreatePublicOperationIdempotency<'_>,
+    ) -> Result<PublicResponseAdmission, ResponseAdmissionError> {
+        let mut tx = self.db.begin().await?;
+        lock_idempotency_key(&mut tx, org_id, ApiProduct::Native, idempotency).await?;
+        let row = operation_store::idempotency::find_live_native_reply(
+            &mut tx,
+            idempotency.store_key(org_id),
+        )
+        .await?
+        .map(|row| (row.request_fingerprint, row.response_json));
+        let response = match row {
+            Some((fingerprint, Some(response)))
+                if fingerprint == idempotency.request_fingerprint.as_str() =>
+            {
+                Some(response)
+            }
+            Some(_) => return Err(ResponseAdmissionError::Conflict),
+            None => None,
+        };
+        Ok(PublicResponseAdmission {
+            tx,
+            org_id,
+            response,
+        })
+    }
+}
+
+impl PublicResponseAdmission {
+    pub fn response(&self) -> Option<&serde_json::Value> {
+        self.response.as_ref()
+    }
+
+    pub async fn complete(
+        mut self,
+        idempotency: &CreatePublicOperationIdempotency<'_>,
+        response: serde_json::Value,
+    ) -> Result<(), PublicOperationStoreError> {
+        delete_expired_idempotency_record_tx(
+            &mut self.tx,
+            self.org_id,
+            ApiProduct::Native,
+            idempotency.method,
+            idempotency.path_template,
+            idempotency.key,
+        )
+        .await?;
+        operation_store::idempotency::insert_reply(
+            &mut self.tx,
+            Uuid::now_v7(),
+            ApiProduct::Native.as_str(),
+            idempotency.store_key(self.org_id),
+            idempotency.request_fingerprint.as_str(),
+            &response,
+        )
+        .await?;
+        self.tx.commit().await?;
+        Ok(())
+    }
+}

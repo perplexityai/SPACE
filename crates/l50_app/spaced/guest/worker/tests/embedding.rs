@@ -5,6 +5,9 @@
 #[path = "embedding/boundary.rs"]
 mod boundary;
 #[cfg(target_os = "linux")]
+#[path = "embedding/exiting.rs"]
+mod exiting;
+#[cfg(target_os = "linux")]
 #[path = "embedding/identity.rs"]
 mod identity;
 #[cfg(target_os = "linux")]
@@ -25,13 +28,17 @@ fn main() {
     // An intentionally wrong artifact used to test cancellation during startup.
     // The successful path must execute the dedicated binary, never this branch.
     if pplx_space_spaced_guest_execution::filesystem_worker_requested() {
-        if std::env::current_exe()
-            .expect("test executable")
-            .file_name()
-            == Some(std::ffi::OsStr::new("incompatible-worker"))
-        {
-            incompatible::run();
-            return;
+        let executable = std::env::current_exe().expect("test executable");
+        match executable.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("incompatible-worker") => {
+                incompatible::run();
+                return;
+            }
+            Some("exiting-worker") => {
+                exiting::run();
+                return;
+            }
+            _ => {}
         }
         loop {
             std::thread::park();

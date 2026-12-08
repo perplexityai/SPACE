@@ -33,15 +33,16 @@ datadog = [
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
 kubernetes = ["pplx-space-node-ctl-server/kubernetes"]
-# Compiles in the test-only flags; never enabled for release builds.
-test-hooks = []
+# Compiles in the test-only flags and node-ctl's shutdown event record; never
+# enabled for release builds.
+test-hooks = ["pplx-space-node-ctl-server/test-hooks"]
 
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 
 # internal
-pplx-space-common-core = { workspace = true }
+pplx-space-host-layout = { workspace = true }
 pplx-space-node-ctl-server = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }

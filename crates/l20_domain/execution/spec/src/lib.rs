@@ -7,15 +7,13 @@
 //!
 //! `execution` and `environment` refer to each other (execution metadata names
 //! its environment reference, and an environment is built from execution
-//! identities), so they share a crate with the runtime, compute and host CPU
-//! types they are built from. It is its own crate so that code can name these
-//! types without depending on `pplx-space-common-core`, which re-exports each
-//! module from `types`.
+//! identities), so they share a crate with the runtime and compute types they
+//! are built from. The host CPU identity is defined in `pplx-space-host-cpu`
+//! and re-exported here.
 
 use pplx_space_byte_size as size;
 use pplx_space_content_digest::{Digest, DigestParseError};
 use pplx_space_cpu_arch::Arch;
-use pplx_space_k8s_ids::{LabelValue, LabelValueParseError};
 
 pub mod balloon;
 pub mod compute;
@@ -23,7 +21,7 @@ pub mod disk_io;
 pub mod environment;
 pub mod execution;
 pub mod guest_image;
-pub mod host_cpu;
+pub use pplx_space_host_cpu as host_cpu;
 pub mod runtime;
 
 pub use balloon::*;

@@ -9,10 +9,9 @@
 #     can pause `ReplaceUnhealthy` / `Launch` during a node drain and let
 #     the targeted termination through without the ASG racing to replace
 #     it with a fresh instance the operator doesn't want yet.
-#   * `autoscaling:DescribeAutoScalingGroups` (no resource-level scope
-#     supported by AWS — `Resource = "*"`). Read-only state read used to
-#     verify suspended-process state and instance lifecycle before issuing
-#     the terminate.
+#   * `autoscaling:DescribeAutoScalingInstances` (no resource-level scope,
+#     so `Resource = "*"`). The v2 drain controller reads the lifecycle of
+#     its exact fenced instance before an unrecorded termination attempt.
 #   * `eks:DescribeNodegroup` and `eks:UpdateNodegroupConfig` on the
 #     worker EKS nodegroup(s). The reconciler uses these to read live
 #     scaling state and (during a multi-node rollout) shrink/expand the
@@ -162,16 +161,15 @@ data "aws_iam_policy_document" "cluster_controller_asg_terminate" {
   }
 }
 
-# Read-only ASG state for the drain reconciler. AWS does not support
-# resource-level permissions on `autoscaling:DescribeAutoScalingGroups`,
-# so the policy must use `Resource = "*"` (the AWS-documented shape for
-# this action).
+# The v2 drain controller reads `autoscaling:DescribeAutoScalingInstances`
+# for the instance it fenced. The action supports no resource-level
+# permissions, so the policy uses `Resource = "*"`.
 data "aws_iam_policy_document" "cluster_controller_asg_describe" {
   statement {
-    sid = "NodeDrainReconcilerDescribeAutoScalingGroups"
+    sid = "NodeDrainReconcilerDescribeAutoScalingInstances"
 
     actions = [
-      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeAutoScalingInstances",
     ]
 
     resources = ["*"]
@@ -282,4 +280,77 @@ resource "aws_iam_role_policy" "cluster_controller_snapshots_reap" {
   name   = "${local.name}-cluster-controller-snapshots-reap"
   role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
   policy = data.aws_iam_policy_document.cluster_controller_snapshots_reap.json
+}
+
+# S3 object permissions for offline suspended-sandbox memory drops. The cluster
+# controller probes and reads the pinned full suspend snapshot's metadata
+# (`HeadObject`, `GetObject`), copies its disk artifact server-side into a new
+# disk-snapshot prefix within `snapshots_bucket` (`CopyObject`, or
+# `CreateMultipartUpload` + `UploadPartCopy` + `CompleteMultipartUpload` with
+# `AbortMultipartUpload` cleanup above 4 GiB), and writes the disk snapshot's
+# `metadata.json` (`PutObject`). `cluster_controller_snapshots_reap` on the
+# same role already grants bucket-scoped `s3:ListBucket` on
+# `local.snapshots_bucket_arn`.
+data "aws_iam_policy_document" "cluster_controller_snapshots_copy" {
+  statement {
+    sid = "SandboxMemoryDropSnapshotObjects"
+
+    actions = [
+      "s3:AbortMultipartUpload",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+
+    resources = [
+      local.snapshots_bucket_objects,
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_controller_snapshots_copy" {
+  name   = "${local.name}-cluster-controller-snapshots-copy"
+  role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
+  policy = data.aws_iam_policy_document.cluster_controller_snapshots_copy.json
+}
+
+// Template twin metadata for the `runtime_upgrade` loop's template campaigns.
+// A campaign gives a release a twin bound to another execution environment:
+// the controller reads the build's shared `metadata.json` (and, for a build
+// that records no execution metadata, its `manifest.json`, for the image's
+// architecture) and writes the twin's own `metadata.json` beside it, under
+// `environments/<environment>/`. It never writes the shared document or any
+// artifact, so the write grant names only the twins' keys. No `ListBucket`:
+// a missing document then reads as AccessDenied rather than NotFound, which
+// the loop retries either way.
+data "aws_iam_policy_document" "cluster_controller_template_twin_metadata" {
+  statement {
+    sid = "TemplateCampaignReadBuildMetadata"
+
+    actions = [
+      "s3:GetObject",
+    ]
+
+    resources = [
+      "${local.template_artifacts_bucket_arn}/templates/*/metadata.json",
+      "${local.template_artifacts_bucket_arn}/templates/*/manifest.json",
+    ]
+  }
+
+  statement {
+    sid = "TemplateCampaignWriteTwinMetadata"
+
+    actions = [
+      "s3:PutObject",
+    ]
+
+    resources = [
+      "${local.template_artifacts_bucket_arn}/templates/*/environments/*/metadata.json",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_controller_template_twin_metadata" {
+  name   = "${local.name}-cluster-controller-template-twin-metadata"
+  role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
+  policy = data.aws_iam_policy_document.cluster_controller_template_twin_metadata.json
 }

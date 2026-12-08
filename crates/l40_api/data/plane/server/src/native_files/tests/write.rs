@@ -192,7 +192,9 @@ async fn a_parents_write_creates_its_directories_once_the_guest_misses_them() {
         return;
     }
     let missing = || {
-        pplx_space_common_grpc::mark_guest_path_not_found(Status::not_found("no such directory"))
+        pplx_space_rpc_status_protocol::mark_guest_path_not_found(Status::not_found(
+            "no such directory",
+        ))
     };
     let harness = Harness::start().await;
     harness.worker.reply(Reply::Write(Err(missing())));
@@ -537,6 +539,55 @@ async fn a_batch_reconnects_when_the_node_api_drains_and_a_write_stream_does_not
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(harness.fingerprints().len(), 3);
     assert_eq!(harness.worker.calls().len(), 3);
+}
+
+/// node-api cannot replay a streamed write across sandbox-manager's restart
+/// handoff, so it answers with the handoff's refusal. The data plane holds
+/// the whole body and resends it, under the same guest key, until the
+/// successor serves it; the client sees one success, not a 503.
+#[tokio::test]
+async fn a_write_the_restart_handoff_refused_is_resent_whole_to_the_successor() {
+    if !test_process() {
+        return;
+    }
+    let refused = || {
+        pplx_space_sbx_mgr_client::restart_retry_on_successor_status(
+            "sandbox-manager state changes are draining; retry on successor (SpacedWrite)",
+        )
+    };
+    let harness = Harness::start().await;
+    harness.worker.reply(Reply::Write(Err(refused())));
+    harness.worker.reply(Reply::Write(Err(refused())));
+    harness
+        .worker
+        .reply(Reply::Write(Ok(WriteResponse { bytes_written: 5 })));
+
+    let response = harness
+        .send(harness.post_keyed(
+            "write",
+            "k-handoff",
+            json!({"path": "/a", "data_base64": BASE64.encode(b"hello")}),
+        ))
+        .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    // Prepared once: a resend reuses the grant, it is not a new request.
+    assert_eq!(harness.fingerprints().len(), 1);
+    let sent: Vec<_> = harness
+        .worker
+        .calls()
+        .into_iter()
+        .map(|call| match call.request {
+            WorkerRequest::Write(messages) => {
+                let (open, data) = written(&messages);
+                (open.idempotency_key, data)
+            }
+            other => panic!("expected a write, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|attempt| *attempt == sent[0]));
+    assert_eq!(sent[0].1, b"hello");
 }
 
 /// A small write whose body is held until `release`: `reading` fires once

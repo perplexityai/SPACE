@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     builder::BuilderApiService, proto::worker_api_server::WorkerApi, worker::WorkerApiService,
 };
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
 use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
 use std::{
     marker::PhantomData,
@@ -64,10 +64,13 @@ fn clients() -> BackendClients {
 fn clients_with_channel(channel: tonic::transport::Channel) -> BackendClients {
     BackendClients {
         sbx: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
+        sbx_streams: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "stream-test-token")
             .unwrap(),
+        sbx_successor: None,
+        write_handoff: Default::default(),
     }
 }
 fn wire_request(method: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
@@ -310,4 +313,169 @@ async fn served_spaced_write_fails_a_reset_body_instead_of_reading_it_as_empty()
         response_code(&service.call(request).await.unwrap()),
         tonic::Code::Aborted
     );
+}
+
+/// A request body that sends `data` and ends.
+struct OnceBody(Option<bytes::Bytes>);
+impl http_body::Body for OnceBody {
+    type Data = bytes::Bytes;
+    type Error = Status;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(
+            self.get_mut()
+                .0
+                .take()
+                .map(|data| Ok(http_body::Frame::data(data))),
+        )
+    }
+}
+
+/// One served `SpacedWrite` that opens a file and ends its upload.
+fn served_spaced_write() -> http::Request<tonic::body::Body> {
+    use pplx_space_sbx_mgr_client::proto::{SpacedWriteOpen, spaced_write_request};
+    let message = pplx_space_sbx_mgr_client::proto::SpacedWriteRequest {
+        sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+        operation: Some(pplx_space_sbx_mgr_client::operations::WriteRequest {
+            message: Some(spaced_write_request::Message::Open(SpacedWriteOpen {
+                path: "/tmp/upload".to_string(),
+                ..Default::default()
+            })),
+        }),
+    };
+    let encoded = prost::Message::encode_to_vec(&message);
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&encoded);
+    let mut request = wire_request(
+        "SpacedWrite",
+        tonic::body::Body::new(OnceBody(Some(bytes::Bytes::from(frame)))),
+    );
+    *request.uri_mut() = "/space.node.api.v1.WorkerApi/SpacedWrite".parse().unwrap();
+    request
+}
+
+fn marked_for_successor(response: &http::Response<tonic::body::Body>) -> bool {
+    response
+        .headers()
+        .get(pplx_space_sbx_mgr_client::RESTART_RETRY_ON_SUCCESSOR_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
+/// node-api cannot resend a client-streamed write, so a write its dial to
+/// sandbox-manager never sent carries the restart drain's marker: the caller,
+/// which holds the upload, sends it again to the successor.
+#[tokio::test]
+async fn a_write_whose_sandbox_manager_dial_failed_is_marked_for_the_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    // The gap between the predecessor removing its socket and the successor
+    // binding one, and a socket nothing listens on any more.
+    let missing = dir.path().join("missing.sock");
+    let refused = dir.path().join("refused.sock");
+    drop(std::os::unix::net::UnixListener::bind(&refused).unwrap());
+    for socket in [missing, refused] {
+        let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+            &socket,
+            tonic::transport::Endpoint::from_static("http://[::]:50051"),
+        );
+        let mut service = WorkerApiService::new(clients_with_channel(channel)).into_grpc_service();
+        let response = service.call(served_spaced_write()).await.unwrap();
+        assert_eq!(
+            response_code(&response),
+            tonic::Code::Unavailable,
+            "{socket:?}"
+        );
+        assert!(marked_for_successor(&response), "{socket:?} was not marked");
+    }
+}
+
+/// An `UNAVAILABLE` sandbox-manager answered may follow a write that ran, so it
+/// reaches the caller unmarked.
+#[tokio::test]
+async fn a_write_sandbox_manager_answered_unavailable_is_not_marked() {
+    let backend = axum::Router::new().fallback(|| async {
+        http::Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", (tonic::Code::Unavailable as i32).to_string())
+            .header(
+                "grpc-message",
+                "sandbox-manager handoff interrupted an in-flight RPC",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    let mut service = WorkerApiService::new(clients_with_channel(channel)).into_grpc_service();
+    let response = service.call(served_spaced_write()).await.unwrap();
+
+    assert_eq!(response_code(&response), tonic::Code::Unavailable);
+    assert!(!marked_for_successor(&response));
+}
+
+/// A server answering every call with `code`, `RESTART_RETRY_ON_SUCCESSOR`
+/// set when `marked`.
+async fn answering(code: tonic::Code, marked: bool) -> tonic::transport::Channel {
+    let backend = axum::Router::new().fallback(move || async move {
+        let mut response = http::Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", (code as i32).to_string());
+        if marked {
+            response = response.header(
+                pplx_space_sbx_mgr_client::RESTART_RETRY_ON_SUCCESSOR_METADATA,
+                "true",
+            );
+        }
+        response.body(axum::body::Body::empty()).unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// The draining predecessor sends no GOAWAY, so the shared stream connection
+/// stays on it. Once it has refused a write, the caller's resend goes out on
+/// a fresh connection, which reaches the successor.
+#[tokio::test]
+async fn a_write_resent_after_a_handoff_refusal_reaches_the_successor() {
+    let predecessor = answering(tonic::Code::Unavailable, true).await;
+    let successor = answering(tonic::Code::NotFound, false).await;
+    let clients = clients_with_channel(predecessor).with_sbx_successor(successor);
+    let mut service = WorkerApiService::new(clients).into_grpc_service();
+
+    let refused = service.call(served_spaced_write()).await.unwrap();
+    assert_eq!(response_code(&refused), tonic::Code::Unavailable);
+    assert!(marked_for_successor(&refused));
+
+    let resent = service.call(served_spaced_write()).await.unwrap();
+    assert_eq!(response_code(&resent), tonic::Code::NotFound);
+}
+
+/// Until a write is refused for the successor, writes keep the shared stream
+/// connection.
+#[tokio::test]
+async fn a_write_keeps_the_shared_stream_connection_without_a_refusal() {
+    let shared = answering(tonic::Code::NotFound, false).await;
+    let successor = answering(tonic::Code::Unavailable, true).await;
+    let clients = clients_with_channel(shared).with_sbx_successor(successor);
+    let mut service = WorkerApiService::new(clients).into_grpc_service();
+
+    for _ in 0..2 {
+        let response = service.call(served_spaced_write()).await.unwrap();
+        assert_eq!(response_code(&response), tonic::Code::NotFound);
+    }
 }

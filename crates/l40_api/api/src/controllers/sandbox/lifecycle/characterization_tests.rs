@@ -14,13 +14,21 @@
 
 use crate::metrics::sandbox::api::{SandboxApiMetricIdentity, WakeCompletionAction};
 use axum::http::StatusCode;
-use pplx_space_common_core::types::{NodeId, NodeManagedBy, SandboxId, UserId};
+use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_db_test_fixtures::pg_test_db_with_max_connections;
 use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
+use pplx_space_node_model::{NodeDrainMode, NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
 use pplx_space_sandbox_store::test_support::{known_defects, stored_lifecycle_matrix};
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 
 use super::*;
 use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
@@ -45,81 +53,293 @@ impl Row {
     }
 }
 
-async fn insert_sandbox(
+/// Where a seeded row is placed.
+#[derive(Debug, Clone, Copy)]
+enum Placed {
+    /// `unplaced` with no node: the row a create inserts.
+    Nowhere,
+    /// `unplaced` with the node as its active node: the row a create leaves
+    /// between its substrate call and its finalize
+    /// (`create::record_created_placement`).
+    Recorded(NodeId),
+    /// `on_node` on the node: the row a warm-pool adoption inserts
+    /// (`create::insert_pooled`).
+    OnNode(NodeId),
+}
+
+/// Seed `sandbox_id` in `lifecycle`, placed as `placed`, as the store's
+/// writers leave such a row: a create inserts it `creating` (a warm-pool
+/// adoption `paused` and `on_node`), the create's finalize writes `created`,
+/// `delete::mark_deleting` writes `deleting`, and the post-action stamp that
+/// ends in `started`, `paused`, `stopped` or `suspended` writes that. A
+/// placed row carries the E2B auto-lifecycle policy. Any other lifecycle is a
+/// sweep over the stored vocabulary, which [`write_swept_lifecycle`] writes
+/// over the inserted row.
+///
+/// On a Kubernetes row the suspend stamp stands in for the Kubernetes
+/// suspend's claim and finalize, which need a running execution; it sets
+/// only the lifecycle, so the row keeps the node columns it had before the
+/// stamp, where the finalize would clear `active_node_id`.
+async fn seed_sandbox(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    managed_by: &str,
+    lifecycle: &str,
+    placed: Placed,
+) -> TestResult {
+    let auto_lifecycle = match placed {
+        Placed::Nowhere => pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+        Placed::Recorded(_) | Placed::OnNode(_) => {
+            crate::e2b::auto_lifecycle_policy(60, true, true)
+        }
+    };
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    let input = pplx_space_sandbox_store::SandboxCreate {
+        id: sandbox_id,
+        name: None,
+        user_id: UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        managed_by,
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &std::collections::BTreeMap::new(),
+        metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+        auto_lifecycle: &auto_lifecycle,
+        network_policy_override_json: Some(&network_policy),
+        egress_profiles: &[],
+        activating_client_id: None,
+    };
+    let inserted = match placed {
+        Placed::OnNode(node_id) if lifecycle != "created" => {
+            pplx_space_sandbox_store::create::insert_pooled(
+                &mut *pool.acquire().await?,
+                &input,
+                Some(node_id),
+            )
+            .await?;
+            "paused"
+        }
+        Placed::Nowhere | Placed::Recorded(_) | Placed::OnNode(_) => {
+            pplx_space_sandbox_store::create::insert_unplaced(pool, &input, false, None, 0).await?;
+            if let Placed::Recorded(node_id) = placed {
+                pplx_space_sandbox_store::create::record_created_placement(
+                    pool, sandbox_id, node_id,
+                )
+                .await?;
+            }
+            "creating"
+        }
+    };
+    match lifecycle {
+        _ if lifecycle == inserted => {}
+        "created" => {
+            let (placement, node_id) = match placed {
+                Placed::Nowhere => ("unplaced", None),
+                Placed::Recorded(node_id) => ("unplaced", Some(node_id)),
+                Placed::OnNode(node_id) => ("on_node", Some(node_id)),
+            };
+            if !pplx_space_sandbox_store::create::finalize_created(
+                pool, sandbox_id, "created", placement, node_id, true, None,
+            )
+            .await?
+            {
+                return Err(
+                    format!("the creating row {sandbox_id} takes the create's finalize").into(),
+                );
+            }
+        }
+        "deleting" => {
+            pplx_space_sandbox_store::delete::mark_deleting(
+                &mut *pool.acquire().await?,
+                sandbox_id,
+            )
+            .await?;
+        }
+        "started" | "paused" | "stopped" | "suspended" => {
+            let stamp = match lifecycle {
+                "started" => ActionStamp::Resume,
+                "paused" => ActionStamp::Pause,
+                "stopped" => ActionStamp::Stop,
+                _ => ActionStamp::Suspend,
+            };
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                pool, sandbox_id, stamp,
+            )
+            .await?
+            {
+                return Err(format!("the {inserted} row {sandbox_id} takes {stamp:?}").into());
+            }
+        }
+        _ => write_swept_lifecycle(pool, sandbox_id, lifecycle).await?,
+    }
+    Ok(())
+}
+
+/// `sandbox_id`'s stored lifecycle; an error when it has no row.
+async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row exists")?
+        .lifecycle)
+}
+
+/// Write a swept stored lifecycle over the inserted row. Sweeps only; a named
+/// lifecycle goes through [`seed_sandbox`]'s verbs. A sweep seeds every value
+/// the column can hold on otherwise identical rows: the transient values
+/// (`starting`, `pausing`, `resuming`, `checkpointing`, `stopping`) and the
+/// tombstone (on Direct the census prune writes it, but it also clears the
+/// node columns and needs the node row these sweeps don't have), the values outside the
+/// vocabulary, and the claims (`restoring`, `suspending`) and give-ups
+/// (`failed`, `quarantined`) whose writers also write leases, markers,
+/// executions or node state that would change what the sweep pins.
+async fn write_swept_lifecycle(
     pool: &PgPool,
     sandbox_id: SandboxId,
     lifecycle: &str,
-    managed_by: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             template_id, content_hash, network_policy_override_json,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, $3, 'unplaced', 'seed', 'hash-seed', $4, 1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(managed_by)
-    .bind(lifecycle)
-    .bind(sqlx::types::Json(
-        pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(pool)
-    .await?;
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     Ok(())
 }
 
-async fn place_on_node(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node', active_node_id = $2, auto_lifecycle_json = $3
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(sqlx::types::Json(crate::e2b::auto_lifecycle_policy(
-        60, true, true,
-    )))
-    .execute(pool)
-    .await?;
+/// Land `lifecycle` on the row while an action is in flight, as the writer
+/// that leaves it there would: a node's report that the sandbox stopped
+/// (`ingest::converge_published_stopped`), a delete's intent
+/// (`delete::mark_deleting`), a node's quarantine hold
+/// (`ingest::mark_published_quarantined`), on Kubernetes a node's report that
+/// the runtime failed (`ingest::mark_published_failed`) and a suspend's claim
+/// on the active running execution (`suspend::claim`), and on Direct a
+/// suspend's stamp over a `started` or `paused` row. `node_id` is the row's active node, which the node reports
+/// (`converge_published_stopped`, `mark_published_quarantined`,
+/// `mark_published_failed`) re-check. A `stopped` row already reads
+/// `stopped`, so nothing lands on it. Any other lifecycle is written by
+/// [`write_landed_lifecycle`].
+async fn land_lifecycle(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    lifecycle: &str,
+) -> TestResult {
+    use pplx_space_node_model::SubstrateKind;
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row exists")?;
+    let id = sandbox_id.as_uuid();
+    let suspendable = matches!(record.lifecycle.as_str(), "started" | "paused");
+    let landed = match lifecycle {
+        "stopped" if record.lifecycle == "stopped" => true,
+        "stopped" => {
+            pplx_space_sandbox_store::ingest::converge_published_stopped(
+                pool,
+                node_id,
+                serde_json::json!([{ "sandbox_id": id, "published_lifecycle": "stopped" }]),
+            )
+            .await?;
+            true
+        }
+        "deleting" => {
+            pplx_space_sandbox_store::delete::mark_deleting(
+                &mut *pool.acquire().await?,
+                sandbox_id,
+            )
+            .await?;
+            true
+        }
+        "quarantined" => {
+            pplx_space_sandbox_store::ingest::mark_published_quarantined(
+                pool,
+                node_id,
+                serde_json::json!([{ "sandbox_id": id, "from_lifecycle": record.lifecycle }]),
+            )
+            .await?;
+            true
+        }
+        "failed" if record.managed_by == SubstrateKind::Kubernetes => {
+            pplx_space_sandbox_store::ingest::mark_published_failed(
+                pool,
+                node_id,
+                serde_json::json!([{ "sandbox_id": id, "published_lifecycle": "failed" }]),
+            )
+            .await?;
+            true
+        }
+        "suspended" if record.managed_by == SubstrateKind::Space && suspendable => {
+            pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                pool,
+                sandbox_id,
+                ActionStamp::Suspend,
+            )
+            .await?
+        }
+        "suspending" if record.managed_by == SubstrateKind::Kubernetes && suspendable => {
+            let execution = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+                .await?
+                .into_iter()
+                .find(|execution| execution.active && execution.state == "running")
+                .ok_or("the suspend claims the active running execution")?;
+            pplx_space_sandbox_store::suspend::claim(
+                pool,
+                sandbox_id,
+                pplx_space_sandbox_model::ExecutionGeneration::new(execution.generation)?,
+                execution
+                    .pod_uid
+                    .as_ref()
+                    .ok_or("the running execution tracks its pod")?,
+                record.lifecycle.parse()?,
+            )
+            .await?
+        }
+        _ => {
+            write_landed_lifecycle(pool, sandbox_id, lifecycle).await?;
+            true
+        }
+    };
+    if !landed || lifecycle_of(pool, sandbox_id).await? != lifecycle {
+        return Err(format!("{lifecycle} did not land on sandbox {sandbox_id}").into());
+    }
     Ok(())
 }
 
-async fn set_placement(pool: &PgPool, sandbox_id: SandboxId, placement: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET placement = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(placement)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+/// Write a lifecycle a concurrent writer lands while an action is in flight
+/// where that writer's own verb can't run here:
+///
+/// * `failed` on Direct over a row that isn't transient: the
+///   transient-lifecycle sweeper's command-ready reap fails a `started` row
+///   only while its `command_ready_pending` marker is set, which these rows
+///   don't carry, and nothing fails a Direct `paused`, `suspended` or
+///   `stopped` row. The landing stays because the stamps' in-flight guard
+///   and the wake's completion CAS handle a `failed` row;
+/// * `restoring` over rows its writers' guards refuse (a restore claim takes
+///   only a `suspended` row);
+/// * `suspended` over `stopped`, which the suspend stamp refuses; on
+///   Kubernetes a suspend's finalize writes `suspended`, and it needs a
+///   claimed running execution these landings don't have. No Direct writer
+///   moves a `stopped` row to `suspended`; the landing stays because the
+///   start's stamp handles a `suspended` row;
+/// * `stopping`, which only older releases wrote;
+/// * the tombstone: on Direct the census prune writes it, but it also clears
+///   the row's node columns, and an action that then re-reads the row finds
+///   no worker and fails where the landing test expects it to report
+///   success; on Kubernetes nothing writes it.
+async fn write_landed_lifecycle(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    lifecycle: &str,
+) -> TestResult {
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, sandbox_id, lifecycle).await?;
     Ok(())
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<Row>> {
-    Ok(sqlx::query_as::<_, (String, String)>(sql!(
-        "SELECT lifecycle, placement FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(pool)
-    .await?
-    .map(|(lifecycle, placement)| Row {
-        lifecycle,
-        placement,
-    }))
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .map(|record| Row {
+            lifecycle: record.lifecycle,
+            placement: record.placement,
+        }))
 }
 
 async fn tracked(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Sandbox> {
@@ -138,12 +358,7 @@ fn direct_controller(pool: &PgPool) -> SandboxController {
 fn controller_with_empty_cluster_admission(pool: &PgPool) -> SandboxController {
     let admission = crate::cluster_admission::ClusterSandboxAdmission::with_config(
         direct_substrate(pool),
-        crate::cluster_admission::ClusterSandboxAdmissionConfig {
-            enabled: true,
-            refill_rps: 6.0,
-            burst: 60.0,
-            redis_url: None,
-        },
+        crate::test_support::enabled_config(),
         pplx_space_feature_flags::FeatureFlagClient::disabled(),
     );
     SandboxController::with_cluster_admission(direct_substrate(pool), admission)
@@ -163,12 +378,13 @@ async fn run_action(
 ) -> Result<serde_json::Value, ControllerError> {
     controller
         .action(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             sandbox,
             identity(action),
             action,
             activation,
+            crate::controllers::substrate::ActivationClient::Native,
         )
         .await
 }
@@ -186,19 +402,37 @@ async fn start_sim_worker(pool: &PgPool) -> TestResult<(SimWorkerHarness, NodeId
 }
 
 async fn register_direct_worker(pool: &PgPool, node_id: NodeId, endpoint: &str) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"
-    ))
-    .bind(node_id)
-    .execute(pool)
+    register_worker_node(pool, node_id, "127.0.0.1", "ready").await?;
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: endpoint,
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(endpoint)
-    .execute(pool)
+    Ok(())
+}
+
+async fn register_worker_node(
+    pool: &PgPool,
+    node_id: NodeId,
+    address: &str,
+    state: &str,
+) -> TestResult {
+    registry::register_node(
+        pool,
+        node_id,
+        &registry::RegistryNodeWrite {
+            address: Some(address),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some(state),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -218,14 +452,22 @@ async fn insert_resident(state: &SimState, sandbox_id: SandboxId, status: &str) 
     Ok(())
 }
 
-async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &str) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE nodes SET drain_phase = $2, drain_mode = 'forced' WHERE id = $1"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .execute(pool)
+async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &'static str) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(phase),
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
     .await?;
+    if !written {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
     Ok(())
 }
 
@@ -282,7 +524,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
             SandboxAction::ImplicitWake(ExecutionActivityKind::Access),
         ] {
             let sandbox_id = SandboxId::new();
-            insert_sandbox(pool, sandbox_id, lifecycle, "space").await?;
+            seed_sandbox(pool, sandbox_id, "space", lifecycle, Placed::Nowhere).await?;
             let sandbox = tracked(pool, sandbox_id).await?;
 
             let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
@@ -333,9 +575,11 @@ async fn non_lifecycle_actions_are_bad_requests_and_write_nothing() -> TestResul
     ];
 
     for action in internal_labels {
-        // No action writes `created`, so any lifecycle write is visible.
+        // No lifecycle action writes `created` (an activation rollback does,
+        // `quarantine::converge_activation_rollback`), so any write by the
+        // action under test is visible.
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "created", "space").await?;
+        seed_sandbox(pool, sandbox_id, "space", "created", Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
         let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
@@ -377,13 +621,8 @@ async fn drain_gated_actions_conflict_and_leave_the_row() -> TestResult {
     // Direct is only a placeholder here: this test never reaches the substrate.
     let controller = direct_controller(pool);
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '10.0.0.1'::INET, 'worker', 'space', 'registered', 'draining', 'forced')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    register_worker_node(pool, node_id, "10.0.0.1", "registered").await?;
+    set_drain_phase(pool, node_id, "draining").await?;
 
     for (action, lifecycle) in [
         (SandboxAction::Start, "stopped"),
@@ -398,8 +637,14 @@ async fn drain_gated_actions_conflict_and_leave_the_row() -> TestResult {
         (SandboxAction::Checkpoint, "started"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(
+            pool,
+            sandbox_id,
+            "space",
+            lifecycle,
+            Placed::OnNode(node_id),
+        )
+        .await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
         let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
@@ -439,7 +684,7 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
         (SandboxAction::Checkpoint, "started"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "space").await?;
+        seed_sandbox(pool, sandbox_id, "space", lifecycle, Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
         let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
@@ -466,13 +711,13 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
 
 /// The wake handler maps the completion CAS to its response. The row is
 /// moved after the handler read it, which is the race the CAS exists for:
-/// a newer suspend claim is a silent success that keeps the claim, and a
-/// teardown or terminal lifecycle is a 500 that keeps that lifecycle.
+/// a teardown or terminal lifecycle is a 500 that keeps that lifecycle. A
+/// Direct suspend writes no `suspending` claim, so a newer claim's silent
+/// success is the Kubernetes test's.
 ///
-/// A wake from `suspended` is a worker-local restore that leaves the row
-/// `suspended` for the CAS to advance, so it reaches `started` only because
-/// the handler takes its fence from Direct's capabilities, which do not fence
-/// `suspended`.
+/// A wake from `suspended` is a worker-local restore that reserves a Direct
+/// route generation before calling the node (refusing a landed `deleting` row
+/// with a 409) and otherwise leaves the row `suspended` for the CAS to advance.
 #[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
 async fn wake_completion_outcome_maps_to_the_wake_response(
@@ -488,7 +733,6 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 
     for moved_to in [
         None,
-        Some("suspending"),
         Some("stopping"),
         Some("stopped"),
         Some("deleting"),
@@ -496,8 +740,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
         Some("failed"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "space", prior, Placed::OnNode(node_id)).await?;
         if prior == "suspended" {
             insert_resident(worker.state(), sandbox_id, "running").await?;
             worker
@@ -509,7 +752,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
         }
         let sandbox = tracked(pool, sandbox_id).await?;
         if let Some(lifecycle) = moved_to {
-            set_lifecycle(pool, sandbox_id, lifecycle).await?;
+            land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?;
         }
 
         let result = run_action(
@@ -527,8 +770,8 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
             "action": "wake",
             "sandbox_id": sandbox_id.to_string(),
         });
-        match moved_to {
-            None => {
+        match (prior, moved_to) {
+            (_, None) => {
                 assert_eq!(result?, ok_body, "woken from {prior}");
                 assert_eq!(
                     row(pool, sandbox_id).await?,
@@ -536,18 +779,16 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
                     "woken from {prior}"
                 );
             }
-            Some("suspending") => {
-                assert_eq!(
-                    result?, ok_body,
-                    "woken from {prior}: a newer suspend claim is not a wake failure"
-                );
+            ("suspended", Some("deleting")) => {
+                let st = result.expect_err("restore refuses deleting").status();
+                let ws = worker.state().get(&sandbox_id.to_string()).await?.status;
+                assert_eq!((st, ws.as_str()), (StatusCode::CONFLICT, prior));
                 assert_eq!(
                     row(pool, sandbox_id).await?,
-                    Some(Row::new("suspending", "on_node")),
-                    "woken from {prior}"
+                    Some(Row::new("deleting", "on_node"))
                 );
             }
-            Some(lifecycle) => {
+            (_, Some(lifecycle)) => {
                 let error = result.expect_err("a lost completion CAS fails the wake");
                 assert_eq!(
                     error.status(),
@@ -591,8 +832,10 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 /// over it. A landed `restoring`, a restore lease or evacuation restore
 /// claim, is kept by resume, pause and suspend, which on direct neither claim
 /// nor drive a restore, so its owner's completion still matches; start, stop
-/// and kill write over it. Only start also writes the placement (`on_node`),
-/// so the row is seeded `unplaced` with its active node still assigned.
+/// and kill write over it. Direct start reserves a route generation before
+/// calling the node and refuses a landed `deleting` row with a 409. Only start
+/// also writes the placement (`on_node`), so the row is seeded `unplaced` with
+/// its active node still assigned.
 #[rstest::rstest]
 #[case::start(SandboxAction::Start, "stopped", "stopped", "started")]
 #[case::resume(SandboxAction::Resume, "paused", "paused", "started")]
@@ -623,36 +866,29 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     let landings = ["failed", "quarantined"]
         .into_iter()
         .chain(StoredSandboxLifecycle::tombstones_as_str())
-        .chain([
-            "deleting",
-            "stopping",
-            "stopped",
-            "suspending",
-            "suspended",
-            "restoring",
-        ])
+        .chain(["deleting", "stopping", "stopped", "suspended", "restoring"])
         .map(Some);
     for landed in [None].into_iter().chain(landings) {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, "unplaced").await?;
+        seed_sandbox(pool, sandbox_id, "space", prior, Placed::Recorded(node_id)).await?;
         insert_resident(worker.state(), sandbox_id, resident).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
         if let Some(lifecycle) = landed {
-            set_lifecycle(pool, sandbox_id, lifecycle).await?;
+            land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?;
         }
 
-        let body = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await?;
-
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "ok": true,
-                "action": action.as_str(),
-                "sandbox_id": sandbox_id.to_string(),
-            }),
-        );
+        let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
+        if (action, landed) == (SandboxAction::Start, Some("deleting")) {
+            let status = result.expect_err("start refuses deleting").status();
+            let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;
+            assert_eq!(
+                (status, rt_status.as_str()),
+                (StatusCode::CONFLICT, resident)
+            );
+        } else {
+            let ok = serde_json::json!({ "ok": true, "action": action.as_str(), "sandbox_id": sandbox_id.to_string() });
+            assert_eq!(result?, ok);
+        }
         let expected = match landed {
             None => Row::new(completed, completed_placement),
             Some("suspended") if action == SandboxAction::Start => {
@@ -728,9 +964,14 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
     .execute(pool)
     .await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, "stopped", "space").await?;
-    place_on_node(pool, sandbox_id, node_id).await?;
-    set_placement(pool, sandbox_id, "unplaced").await?;
+    seed_sandbox(
+        pool,
+        sandbox_id,
+        "space",
+        "stopped",
+        Placed::Recorded(node_id),
+    )
+    .await?;
     insert_resident(worker.state(), sandbox_id, "stopped").await?;
     sqlx::query(sql!(
         "INSERT INTO test_start_compensations (sandbox_id, firings) VALUES ($1, 0)"
@@ -786,7 +1027,8 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
 /// `update_and_fetch_post_wake_sandbox`. The store's `action_stamp` tests
 /// cover each stamp's own states, and the stamps that keep `suspended`.
 /// Whether a row is written is read from `xmin`, so a stamp that rewrites the
-/// value the row already holds still counts as applied.
+/// value the row already holds still counts as applied. The post-wake
+/// update's returned row must show the row as it wrote it.
 #[tokio::test(flavor = "current_thread")]
 async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResult {
     const EXPECTED: &[&str] = &[
@@ -840,19 +1082,25 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
     for (stored, cells) in matrix {
         for (writer, expect) in cells {
             let sandbox_id = SandboxId::new();
-            insert_sandbox(pool, sandbox_id, stored, "space").await?;
+            seed_sandbox(pool, sandbox_id, "space", stored, Placed::Nowhere).await?;
             let (xmin_before, before) = written_row(pool, sandbox_id).await?;
 
             // The stamps are best-effort and report nothing; the post-wake
             // update reports a refusal as an error.
+            let mut responded = None;
             let (moved_to, reported) = match writer {
                 Writer::Stamp => {
-                    maybe_update_sandbox_lifecycle(pool, sandbox_id, ActionStamp::Pause).await;
+                    maybe_update_sandbox_lifecycle(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        ActionStamp::Pause,
+                    )
+                    .await;
                     (Row::new("paused", "unplaced"), None)
                 }
                 Writer::StateStamp => {
                     maybe_mark_started_after_start(
-                        pool,
+                        &Db::from(pool.clone()),
                         sandbox_id,
                         StartSubstrate::ClaimsRestoring,
                     )
@@ -860,9 +1108,16 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
                     (Row::new("started", "on_node"), None)
                 }
                 Writer::PostWake => {
-                    let updated =
-                        update_and_fetch_post_wake_sandbox(pool, sandbox_id, Some(NodeId::new()))
-                            .await;
+                    let updated = update_and_fetch_post_wake_sandbox(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        Some(NodeId::new()),
+                    )
+                    .await;
+                    responded = updated
+                        .as_ref()
+                        .ok()
+                        .map(|sandbox| Row::new(&sandbox.lifecycle, &sandbox.placement));
                     (Row::new("started", "on_node"), Some(updated.is_ok()))
                 }
             };
@@ -872,10 +1127,12 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
             let expected = if expect.applies() { moved_to } else { before };
             if written != expect.applies()
                 || reported.is_some_and(|updated| updated != expect.applies())
+                || responded.as_ref().is_some_and(|row| *row != after)
                 || after != expected
             {
                 mismatches.push(format!(
-                    "{writer:?} from {stored:?} ({expect:?}): written {written}, row now {after:?}"
+                    "{writer:?} from {stored:?} ({expect:?}): written {written}, row now \
+                     {after:?}, returned {responded:?}"
                 ));
             }
         }
@@ -930,9 +1187,14 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
     let pool = &db.pool;
     let (worker, node_id) = start_sim_worker(pool).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, "created", "space").await?;
-    place_on_node(pool, sandbox_id, node_id).await?;
-    set_placement(pool, sandbox_id, "unplaced").await?;
+    seed_sandbox(
+        pool,
+        sandbox_id,
+        "space",
+        "created",
+        Placed::Recorded(node_id),
+    )
+    .await?;
     insert_resident(worker.state(), sandbox_id, "creating").await?;
     sqlx::query(sql!(
         "CREATE TABLE test_route_receipts (sandbox_id UUID PRIMARY KEY, receipts INT NOT NULL)"
@@ -983,6 +1245,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
             action: SandboxLifecycleAction::Start,
             rollback: None,
             wake_activity: None,
+            delete_if_idle: None,
         }
         .into_json(),
         attempts: 1,
@@ -1027,7 +1290,8 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
 ///
 /// Direct suspend is the exception: it persists its suspend artifact under
 /// `SELECT ... FOR UPDATE` on the sandbox row
-/// (`persist_optional_current_local_artifact`), which conflicts with
+/// (`persist_optional_current_local_artifact`, through sandbox-store's
+/// `row_locks::lock_id`), which conflicts with
 /// `FOR KEY SHARE`. It waits on that lock while the child insert is open and
 /// completes once the insert ends.
 ///
@@ -1047,9 +1311,12 @@ async fn completed_actions_do_not_wait_for_a_key_share_lock() -> TestResult {
     let controller = direct_controller(pool);
     let (worker, node_id) = start_sim_worker(pool).await?;
     let seed = async |sandbox_id: SandboxId, prior: &str, placement: &str, resident: &str| {
-        insert_sandbox(pool, sandbox_id, prior, "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, placement).await?;
+        let placed = if placement == "unplaced" {
+            Placed::Recorded(node_id)
+        } else {
+            Placed::OnNode(node_id)
+        };
+        seed_sandbox(pool, sandbox_id, "space", prior, placed).await?;
         insert_resident(worker.state(), sandbox_id, resident).await?;
         tracked(pool, sandbox_id).await
     };
@@ -1112,9 +1379,11 @@ async fn completed_actions_do_not_wait_for_a_key_share_lock() -> TestResult {
         None,
     );
     tokio::pin!(suspend);
-    // Only the artifact lock itself, located by its `sql!` module, and only
-    // while this test's child insert is what blocks it: other api statements
-    // end in the same `FOR UPDATE` text.
+    // Only `row_locks::lock_id`'s statement, located by its `sql!` module
+    // and text, and only while this test's child insert is what blocks it.
+    // Other callers share that statement, so the locator does not single
+    // out the artifact lock among them; that the suspend waits in the
+    // artifact lock is an inference from the code.
     let artifact_lock_wait = async {
         loop {
             let waiting: bool = sqlx::query_scalar(sql!(
@@ -1124,7 +1393,7 @@ async fn completed_actions_do_not_wait_for_a_key_share_lock() -> TestResult {
                       WHERE datname = current_database()
                         AND wait_event_type = 'Lock'
                         AND $1 = ANY(pg_blocking_pids(pid))
-                        AND query ~ '^/\*pplx_space_api::controllers::substrate:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$'
+                        AND query ~ '^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$'
                  )"
             ))
             .bind(holder)
@@ -1175,8 +1444,14 @@ async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult
 
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "started", "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(
+            pool,
+            sandbox_id,
+            "space",
+            "started",
+            Placed::OnNode(node_id),
+        )
+        .await?;
         insert_resident(worker.state(), sandbox_id, "running").await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
@@ -1343,24 +1618,21 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
 
     let org_id = "00000000-0000-0000-0000-000000000001".parse()?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, "paused", "space").await?;
     // Places it with an access-wake policy.
-    place_on_node(pool, sandbox_id, node_id).await?;
+    seed_sandbox(pool, sandbox_id, "space", "paused", Placed::OnNode(node_id)).await?;
     insert_resident(worker.state(), sandbox_id, "paused").await?;
     if let Some(wake_on) = wake_on {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(serde_json::json!({ "wake": { "on": wake_on } }))
-        .execute(pool)
-        .await?;
+        let policy = serde_json::from_value(serde_json::json!({ "wake": { "on": wake_on } }))?;
+        if !pplx_space_sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, &policy).await? {
+            return Err(format!("sandbox {sandbox_id} takes the policy").into());
+        }
     }
     let payload = SandboxLifecycleOperationPayload {
         sandbox_id: PublicSandboxId::from(sandbox_id),
         action: SandboxLifecycleAction::Wake,
         rollback: None,
         wake_activity: recorded,
+        delete_if_idle: None,
     }
     .into_json();
     let case = format!("{actor:?} {wake_on:?} {recorded:?}");
@@ -1434,8 +1706,14 @@ async fn untracked_actions_report_status_and_leave_the_row() -> TestResult {
         (SandboxAction::Suspend, "running", "suspended", "suspended"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "created", "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(
+            pool,
+            sandbox_id,
+            "space",
+            "created",
+            Placed::OnNode(node_id),
+        )
+        .await?;
         insert_resident(worker.state(), sandbox_id, resident).await?;
 
         let body = run_action(&controller, pool, sandbox_id, None, action, None).await?;
@@ -1479,6 +1757,34 @@ type RecordedWake = (
 impl pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal
     for RecordingInternalWorker
 {
+    async fn drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn preview_drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
     async fn get_runtime_upgrade(
         &self,
         _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
@@ -1553,8 +1859,14 @@ async fn untracked_wake_uses_the_internal_worker_wake() -> TestResult {
         (explicit, SandboxAction::Wake),
         (implicit, SandboxAction::ImplicitWake(activity)),
     ] {
-        insert_sandbox(pool, sandbox_id, "created", "space").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(
+            pool,
+            sandbox_id,
+            "space",
+            "created",
+            Placed::OnNode(node_id),
+        )
+        .await?;
         let body = Box::pin(run_action(
             &controller,
             pool,
@@ -1605,14 +1917,18 @@ async fn insert_observed_state(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         VALUES ($1, $2, 'running')"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some("running".to_owned()),
+        }],
+    )
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("node {node_id} records its observation of {sandbox_id}").into());
+    }
     Ok(())
 }
 
@@ -1626,7 +1942,7 @@ async fn observed_only_delete_without_an_observation_is_not_found() -> TestResul
     let controller = direct_controller(pool);
 
     let error = controller
-        .delete(pool, SandboxId::new(), None)
+        .delete(&Db::from(pool.clone()), SandboxId::new(), None)
         .await
         .expect_err("nothing observed the sandbox");
 
@@ -1650,7 +1966,9 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
     insert_resident(worker.state(), bystander, "running").await?;
     insert_observed_state(pool, sandbox_id, node_id).await?;
 
-    controller.delete(pool, sandbox_id, None).await?;
+    controller
+        .delete(&Db::from(pool.clone()), sandbox_id, None)
+        .await?;
 
     assert!(
         worker.state().get(&sandbox_id.to_string()).await.is_err(),
@@ -1671,7 +1989,7 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
 async fn redrive(pool: &PgPool, sandbox_id: SandboxId) {
     // A zero budget makes exactly one attempt: read, probe, fenced CAS.
     wake_completion_redrive(
-        pool.clone(),
+        Db::from(pool.clone()),
         direct_substrate(pool),
         sandbox_id,
         WakeCompletionAction::Wake,
@@ -1689,7 +2007,7 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
 
     for lifecycle in StoredSandboxLifecycle::all_as_str() {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "space").await?;
+        seed_sandbox(pool, sandbox_id, "space", lifecycle, Placed::Nowhere).await?;
 
         redrive(pool, sandbox_id).await;
 
@@ -1764,22 +2082,31 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
         for (writer, applies) in cells {
             let applies = applies.applies();
             let sandbox_id = SandboxId::new();
-            insert_sandbox(pool, sandbox_id, current, "space").await?;
+            seed_sandbox(pool, sandbox_id, "space", current, Placed::Nowhere).await?;
 
             let (result, moved_to) = match writer {
                 Writer::Intent => (
-                    begin_delete_against_active_fork(pool, sandbox_id)
+                    begin_delete_against_active_fork(&Db::from(pool.clone()), sandbox_id, None)
                         .await
                         .map(|_| ()),
                     SandboxLifecycle::Deleting,
                 ),
                 Writer::FailedDelete => (
-                    restore_lifecycle_after_failed_delete(pool, sandbox_id, target).await,
+                    restore_lifecycle_after_failed_delete(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        target,
+                    )
+                    .await,
                     target,
                 ),
                 Writer::FailedFinalize => (
-                    restore_lifecycle_after_failed_finalize_delete(pool, sandbox_id, Some(target))
-                        .await,
+                    restore_lifecycle_after_failed_finalize_delete(
+                        &Db::from(pool.clone()),
+                        sandbox_id,
+                        Some(target),
+                    )
+                    .await,
                     target,
                 ),
             };

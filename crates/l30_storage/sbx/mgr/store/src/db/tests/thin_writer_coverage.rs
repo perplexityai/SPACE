@@ -4,19 +4,21 @@
 
 use crate::db::Connection;
 use crate::state::SandboxStatus;
-use pplx_space_common_core::types::{
-    LocalArtifactId, RuntimeKind, SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction,
-    SandboxQuarantineReasonCode, SandboxQuarantineSource, TransferScopeId,
+use pplx_space_execution_spec::RuntimeKind;
+use pplx_space_sandbox_model::{
+    SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
+    SandboxQuarantineSource,
 };
+use pplx_space_snapshot_model::{LocalArtifactId, TransferScopeId};
 use rusqlite::params;
 
 use super::accepted_shapes_quarantine::{adoptable, insert_claimed_adoptable};
 use super::state_write_fixtures::{
     Cell, ExpectedDiff, NULL, RESTORE_STORAGE_URI, Snapshot, as_synthetic_orphan, assert_accepts,
     assert_unchanged, backdate, decorate, endpoint_proof, execution_metadata, generation,
-    insert_creating, insert_row, int, quarantine_history_entered, quarantine_state_entered,
-    receipt_cleared, restore_source, seed_receipt, seed_teardown_job, set_failure_reason, snapshot,
-    snapshot_path, teardown_job_failed, text, with_sandbox_params,
+    insert_creating, insert_row, int, quarantine_state_entered, receipt_cleared, restore_source,
+    seed_receipt, seed_teardown_job, set_failure_reason, snapshot, snapshot_path,
+    teardown_job_failed, text, with_sandbox_params,
 };
 use crate::db::{
     ActivationKind, ActivationRouteAdmission, CleanupCompletion, CleanupEpisodeSpec,
@@ -344,20 +346,15 @@ fn startup_resident_settlement_writes_the_observed_outcome() {
             let mut expected = ExpectedDiff::new();
             if target == SandboxState::Quarantined {
                 cells.push(("failure_reason", text("no live runtime")));
-                expected = expected
-                    .inserted(
-                        "sandbox_quarantine_state",
-                        quarantine_state_entered(
-                            &id,
-                            observed_state.as_str(),
-                            probe,
-                            "no live runtime",
-                        ),
-                    )
-                    .inserted(
-                        "sandbox_quarantine_history",
-                        quarantine_history_entered(&id, probe, "no live runtime"),
-                    );
+                expected = expected.inserted(
+                    "sandbox_quarantine_state",
+                    quarantine_state_entered(
+                        &id,
+                        observed_state.as_str(),
+                        probe,
+                        "no live runtime",
+                    ),
+                );
             } else {
                 cells.push(("failure_reason", NULL));
             }
@@ -989,8 +986,8 @@ fn quarantine_adoption_binds_the_quarantined_full_suspend_pin_and_generation() {
 fn suspended_cleanup_pin_reuses_a_staged_identity_and_keeps_its_backup_marker() {
     let conn = test_conn();
     let id = insert_row(&conn, SandboxState::Paused);
-    begin_teardown_suspend(&conn, &id, generation(7)).unwrap();
     let staged = LocalArtifactId::new();
+    begin_teardown_suspend(&conn, &id, generation(7), staged).unwrap();
     stage_teardown_suspend_artifact(&conn, &id, generation(7), staged, "/cache/staged/snapshot")
         .unwrap();
     mark_local_artifact_backup_completed(&conn, &staged.to_string()).unwrap();

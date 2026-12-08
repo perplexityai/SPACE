@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use super::{
     and_list,
     domain::protocol_suffix,
-    graph::{Member, Problem, layer_dir, list, may_depend, name_segments, use_tree, used_items},
+    graph::{
+        Member, Problem, is_test_fixtures, layer_dir, list, may_depend, name_segments, use_tree,
+        used_items,
+    },
     sql::{self, Created},
     storage::features_of,
 };
@@ -21,7 +24,7 @@ use crate::{
 /// `LayersConfig` requires each, but the state checks' (`state.*` and
 /// `unowned.*`), which come together, and denies others, so this list is
 /// its list.
-const BEHAVIOURS: [&str; 32] = [
+const BEHAVIOURS: [&str; 35] = [
     "placement",
     "layout",
     "direction.no_crossing",
@@ -52,6 +55,9 @@ const BEHAVIOURS: [&str; 32] = [
     "test_only",
     "clients",
     "store_edges",
+    "coordinators",
+    "coordinator_edges",
+    "driver_reexports",
     "stale_entries",
     "policy_changed",
 ];
@@ -130,6 +136,29 @@ fn layer_directories() {
     assert_eq!(name_segments("other-name"), ["other", "name"]);
 }
 
+/// A test-fixtures crate is one in a stack layer's directory whose name
+/// ends in `-test-fixtures`; in `test_support` or `tools`, or by another
+/// name, such as one ending in `-fixtures` alone, a crate is what its
+/// directory says.
+#[test]
+fn test_fixtures_crates() {
+    for layer in Layer::ALL {
+        let stack = layer.rank().is_some();
+        for name in ["pplx-space-x-test-fixtures", "pplx-space-test-fixtures"] {
+            assert_eq!(is_test_fixtures(layer, name), stack, "{layer} {name}");
+        }
+        for name in [
+            "pplx-space-x-fixtures",
+            "pplx-space-x-test-fixture",
+            "pplx-space-test-fixtures-x",
+            "pplx-space-x-testfixtures",
+            "pplx-space-x-test_fixtures",
+        ] {
+            assert!(!is_test_fixtures(layer, name), "{layer} {name}");
+        }
+    }
+}
+
 /// A crate's features for the storage checks: its `[features]`, and Cargo's
 /// implicit feature for each optional normal or build dependency that no
 /// `dep:` item names, under the name the manifest gives it. A required
@@ -150,9 +179,11 @@ fn features_with_implicit_ones() {
     let krate = Crate {
         name: "x".to_owned(),
         lib: None,
+        lib_path: None,
         member: "crates/x".to_owned(),
         name_line: 1,
         lib_name_line: None,
+        artifacts: Vec::new(),
         dependencies: vec![
             dependency("sqlx", None, None, true),
             dependency("redis", Some("kv"), None, true),
@@ -169,6 +200,7 @@ fn features_with_implicit_ones() {
     let member = Member {
         krate: &krate,
         layer: Some(Layer::Foundation),
+        test_fixtures: None,
         layer_path: Some("x"),
     };
     let features = features_of(&member);
@@ -243,9 +275,11 @@ fn items_used_through_a_dependency() {
     let krate = Crate {
         name: "pplx-space-member".to_owned(),
         lib: Some("pplx_space_member".to_owned()),
+        lib_path: None,
         member: "member".to_owned(),
         name_line: 2,
         lib_name_line: None,
+        artifacts: Vec::new(),
         dependencies: Vec::new(),
         features: BTreeMap::new(),
         state: None,
@@ -461,6 +495,38 @@ fn the_domain_policy_and_its_lines() {
     );
     let modes: Vec<&str> = policy.modes.keys().map(String::as_str).collect();
     assert_eq!(modes, ["model_protocol.stale_entries"]);
+}
+
+/// `storage_handles` is read as a set of packages, and leniently for its
+/// lines, the key's too; a misspelt key is still rejected.
+#[test]
+fn storage_handles() {
+    let behaviours = behaviour_tables("");
+    let parse = |key: &str| {
+        toml::from_str::<LayersConfig>(&format!("{key} = [\"pplx-space-pool\"]\n{behaviours}"))
+    };
+    let config = parse("storage_handles").expect("it parses");
+    assert!(config.storage_handles.contains("pplx-space-pool"));
+    assert!(!config.storage_handles.contains("pplx-space-s"));
+    let found = parse("storage_handle")
+        .expect_err("an unknown key is rejected")
+        .to_string();
+    assert!(found.contains("unknown field `storage_handle`"), "{found}");
+
+    let policy = |text: &str| {
+        LayersPolicy::parse(text)
+            .expect("the table parses")
+            .expect("the text has the table")
+    };
+    let listed = policy("[rules.layers]\nstorage_handles = [\n  \"pplx-space-pool\",\n]\n");
+    assert_eq!(
+        listed.storage_handles,
+        BTreeMap::from([("pplx-space-pool".to_owned(), 3)])
+    );
+    assert_eq!(listed.storage_handles_line, Some(2));
+    let unlisted = policy("[rules.layers.placement]\nmode = \"required\"\n[rules.layers]\n");
+    assert!(unlisted.storage_handles.is_empty());
+    assert_eq!(unlisted.storage_handles_line, Some(3));
 }
 
 /// `domain_fences` is read as package to family, each package in one family.

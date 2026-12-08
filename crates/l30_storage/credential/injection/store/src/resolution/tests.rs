@@ -1,9 +1,9 @@
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
 
 use super::*;
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, TestDbResult, insert_ready_worker_node, pg_test_db,
-};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use serde_json::json;
 
 #[tokio::test]
@@ -13,13 +13,20 @@ async fn reads_coherent_network_policy_references_and_rejects_replaced_execution
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
     let reference_id = CredentialReferenceId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-         VALUES ($1, 'worker-a', 'worker-a-uid')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
+    register_k8s_node(
+        &mut *db.pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: "worker-a",
+            uid: "worker-a-uid",
+            role: NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, active_node_id, network_policy_generation)

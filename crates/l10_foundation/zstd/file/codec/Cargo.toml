@@ -1,0 +1,30 @@
+[package]
+name = "pplx-space-zstd-file-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hex = { workspace = true }
+pplx-space-content-digest = { workspace = true }
+pplx-space-content-hasher = { workspace = true }
+pplx-space-page-cache = { workspace = true }
+pplx-space-sparse-file = { workspace = true }
+pplx-space-stopwatch = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+# The sparse-reader test cases read holes through extent queries.
+pplx-space-sparse-file = { workspace = true, features = ["sparse-read"] }
+rstest = { workspace = true }
+tempfile = { workspace = true }

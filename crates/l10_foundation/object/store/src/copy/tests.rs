@@ -2,7 +2,7 @@ use super::*;
 use crate::ObjectStore;
 use crate::test_support::{Recorder, credentials, every_class, serve, store, target};
 use axum::Router;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,17 +31,18 @@ fn copy_source_encodes_characters_that_would_break_the_header() {
     );
 }
 
-/// The whole reason the threshold exists: every size above it must plan
-/// into parts that are each themselves copyable.
+/// The whole reason the cutover exists: every size above one part must plan
+/// into ranges of at most one part, including sizes that are not a whole
+/// number of parts.
 #[test]
-fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
-    let part_size = usize::try_from(MAX_SINGLE_COPY_BYTES).unwrap();
+fn every_multipart_copy_part_stays_within_one_part() {
+    let part_size = crate::MULTIPART_PART_SIZE_MIN;
     for size in [
-        MAX_SINGLE_COPY_BYTES + 1,
+        part_size as u64 + 1,
+        20 * 1024 * 1024,
         6 * 1024 * 1024 * 1024,
-        21 * 1024 * 1024 * 1024,
     ] {
-        let ranges = multipart_part_ranges(size, part_size);
+        let ranges = download_chunk_ranges(size, part_size);
         assert!(
             ranges.len() > 1,
             "size={size} planned to {} part(s)",
@@ -51,7 +52,7 @@ fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
         for range in &ranges {
             assert_eq!(range.offset, offset, "size={size} gap or overlap");
             assert!(
-                range.length <= MAX_SINGLE_COPY_BYTES,
+                range.length <= part_size as u64,
                 "size={size} part {} is {} bytes",
                 range.part_number,
                 range.length,
@@ -62,8 +63,22 @@ fn every_multipart_copy_part_stays_within_the_single_copy_limit() {
     }
 }
 
+#[test]
+fn copy_part_size_clamps_at_max_single_copy_bytes() {
+    let recorder = Arc::new(Recorder::default());
+    let mut s3 = store(
+        every_class(Duration::from_secs(2), Duration::from_secs(10)),
+        Duration::from_secs(1),
+        &recorder,
+    );
+    s3.multipart_part_size = crate::MULTIPART_PART_SIZE_MAX;
+    assert_eq!(s3.copy_part_size() as u64, MAX_SINGLE_COPY_BYTES);
+}
+
 #[tokio::test]
 async fn copy_errors_retain_their_classification_across_the_multipart_boundary() {
+    const SOURCE_ETAG: &str = "\"source-etag-v1\"";
+
     for failing in [
         S3Operation::CopyObject,
         S3Operation::UploadPartCopy,
@@ -74,15 +89,27 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
             S3Operation::CopyObject | S3Operation::UploadPartCopy => "NoSuchKey",
             _ => "NoSuchBucket",
         };
-        for (status, code) in [
+        let mut cases = vec![
             (StatusCode::FORBIDDEN, "AccessDenied"),
             (StatusCode::NOT_FOUND, missing_code),
             (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
-        ] {
+        ];
+        if matches!(
+            failing,
+            S3Operation::CopyObject | S3Operation::UploadPartCopy
+        ) {
+            cases.push((StatusCode::PRECONDITION_FAILED, "PreconditionFailed"));
+        }
+        for (status, code) in cases {
             let failures = Arc::new(AtomicUsize::new(0));
             let aborted = Arc::new(Notify::new());
             let endpoint = serve(copy_error_server(
-                failing, status, code, &failures, &aborted,
+                failing,
+                status,
+                code,
+                SOURCE_ETAG,
+                &failures,
+                &aborted,
             ))
             .await;
             let recorder = Arc::new(Recorder::default());
@@ -91,7 +118,10 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
                 Duration::from_secs(1),
                 &recorder,
             );
-            store.multipart_part_size = usize::try_from(MAX_SINGLE_COPY_BYTES).unwrap();
+            // One part is the cutover: a source of exactly one part is a single
+            // `CopyObject`, one byte more is a multipart copy.
+            let part_size = crate::MULTIPART_PART_SIZE_MIN;
+            store.multipart_part_size = part_size;
             store.multipart_concurrency = 1;
             let source = ObjectTarget {
                 key: "source",
@@ -102,12 +132,16 @@ async fn copy_errors_retain_their_classification_across_the_multipart_boundary()
                 ..target(&endpoint)
             };
             let size = if failing == S3Operation::CopyObject {
-                MAX_SINGLE_COPY_BYTES
+                part_size as u64
             } else {
-                MAX_SINGLE_COPY_BYTES + 1
+                part_size as u64 + 1
+            };
+            let source_meta = ObjectMeta {
+                size,
+                etag: Some(SOURCE_ETAG.to_string()),
             };
             let error = store
-                .copy_object(&credentials(), source, dest, size)
+                .copy_object(&credentials(), source, dest, &source_meta)
                 .await
                 .unwrap_err();
             match status {
@@ -159,12 +193,13 @@ fn copy_error_server(
     failing: S3Operation,
     status: StatusCode,
     code: &'static str,
+    expected_etag: &'static str,
     failures: &Arc<AtomicUsize>,
     aborted: &Arc<Notify>,
 ) -> Router {
     let failures = failures.clone();
     let aborted = aborted.clone();
-    Router::new().fallback(move |method: Method, uri: Uri| {
+    Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         let failures = failures.clone();
         let aborted = aborted.clone();
         async move {
@@ -183,6 +218,18 @@ fn copy_error_server(
                 }
                 _ => panic!("unexpected copy request: {method} {uri}"),
             };
+            if matches!(
+                operation,
+                S3Operation::CopyObject | S3Operation::UploadPartCopy
+            ) {
+                assert_eq!(
+                    headers
+                        .get("x-amz-copy-source-if-match")
+                        .and_then(|value| value.to_str().ok()),
+                    Some(expected_etag),
+                    "{operation:?} must pin source ETag with x-amz-copy-source-if-match"
+                );
+            }
             if operation == failing {
                 failures.fetch_add(1, Ordering::SeqCst);
                 return (

@@ -55,8 +55,9 @@ impl ServiceMutex {
     /// Mutex-owning daemons must use this when they cannot prove that every
     /// task touching the owned state has stopped. `process::exit` skips
     /// destructors, so the kernel releases the flock only at the process
-    /// boundary, after the runtime and its detached tasks are gone.
-    pub fn hard_exit(self, exit_code: i32, reason: &'static str) -> ! {
+    /// boundary, after the runtime and its detached tasks are gone. A shared
+    /// holder can call it too: its reference keeps the flock until the exit.
+    pub fn hard_exit(&self, exit_code: i32, reason: &'static str) -> ! {
         tracing::error!(
             service_mutex = %self.path.display(),
             reason,

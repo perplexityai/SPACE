@@ -8,12 +8,18 @@ k8s:
   # node cannot complete fails its pod sandbox with a retryable `Unavailable`
   # and the kubelet retries it, so the pod reports no terminal state the API
   # could stop on and the create or wake waits the whole timeout. That is what
-  # local.btrfs_send_restore_rejects_corrupted_stream and
-  # local.btrfs_send_restore_fails_closed_without_parent_source wait for. On
+  # both restores of local.btrfs_send_restore_failures_fail_closed wait for. On
   # Kind CI the slowest healthy waits are a few seconds: creates finish in
   # under 3 s and the slowest restore, a cold one that first pulls its parent
   # template, in about 4 s, so 45 s keeps a margin of ten times that.
   createDataPlaneReadyTimeoutSecs: "45"
+
+# Drain v2 on the API (SPACE_DRAIN_V2_ENABLED), so the drain v2 scenarios can
+# start one; off in the chart default. Inert until a drain asks for engine
+# v2. space-cluster-controller-local's values-kind.yaml turns the
+# controller's side on too.
+drainV2:
+  enabled: "true"
 
 # Kind's data plane serves Native files (space-data-plane-local's nativeFiles),
 # deciding each request through the listener. Helm replaces a list, so this

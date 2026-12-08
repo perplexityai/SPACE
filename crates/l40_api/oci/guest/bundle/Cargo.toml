@@ -1,0 +1,23 @@
+[package]
+name = "pplx-space-oci-guest-bundle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+object = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+# internal
+pplx-space-root-command = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }

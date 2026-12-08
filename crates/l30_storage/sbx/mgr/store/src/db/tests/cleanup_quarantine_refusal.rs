@@ -15,7 +15,6 @@ struct Persisted {
     sandbox: Option<PersistedSandbox>,
     episode: Option<PersistedEpisode>,
     quarantine: Option<PersistedQuarantine>,
-    history_rows: i64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,13 +89,6 @@ fn persisted(conn: &Connection, id: &str) -> Persisted {
                 },
             )
             .optional()
-            .unwrap(),
-        history_rows: conn
-            .query_row(
-                "SELECT COUNT(*) FROM sandbox_quarantine_history WHERE sandbox_id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
             .unwrap(),
     }
 }

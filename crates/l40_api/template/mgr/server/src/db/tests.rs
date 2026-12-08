@@ -1,6 +1,15 @@
-use pplx_space_common_core::types::{
-    Arch, ArtifactComponentKind, ArtifactComponentMetadata, ArtifactFormat, ArtifactVersion,
-    AutoLifecycleWakePolicy, AutoLifecycleWakeSource, Digest, ExecutionMetadata, TemplateManifest,
+use pplx_space_auto_lifecycle::{AutoLifecycleWakePolicy, AutoLifecycleWakeSource};
+use pplx_space_content_digest::Digest;
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{
+    ArtifactComponentKind, ArtifactComponentMetadata, ExecutionMetadata,
+};
+use pplx_space_execution_spec::{ArtifactFormat, ArtifactVersion};
+use pplx_space_template_manifest::TemplateManifest;
+use rusqlite::params;
+
+use pplx_space_template_mgr_store::node_dirty_refs::{
+    enqueue_template_inventory, list_node_dirty_refs,
 };
 
 use super::*;
@@ -40,6 +49,7 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
     assert!(second > first);
     delete_template_local_state(&conn, "revision-test").unwrap();
     assert!(update(&NetworkPolicyV1::allow_all()) > second);
+    let mut last = 0;
     for i in 0..64 {
         let name = format!("temporary-{i}");
         try_upsert_template_network_policy(
@@ -50,71 +60,64 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
             PolicyAuthority::Local,
         )
         .unwrap();
+        last = get_template_settings(&conn, &name)
+            .unwrap()
+            .unwrap()
+            .default_network_policy_generation;
         delete_template_local_state(&conn, &name).unwrap();
     }
+    // The node-wide sequence is one row that outlives every deleted template:
+    // the next local write takes the generation after the last one.
+    assert_eq!(update(&NetworkPolicyV1::deny_all()), last + 1);
+    assert_eq!(list_template_settings(&conn).unwrap().len(), 1);
+}
+
+/// A notification is acknowledged by the bytes it was stored with. Top-level
+/// policy fields are additive, so this binary drops one a newer release wrote
+/// when it decodes the policy, and an image-only rollback can leave that
+/// release's settings and notification behind: acknowledging by a
+/// re-serialized policy would never match, and the notification would be
+/// resent on every pass.
+#[test]
+fn a_notification_is_acknowledged_by_its_persisted_policy_bytes() {
+    let conn = test_conn();
+    upsert_template_settings(&conn, "base", &AutoLifecyclePolicy::disabled()).unwrap();
+    let mut newer = serde_json::to_value(NetworkPolicyV1::deny_all()).unwrap();
+    newer
+        .as_object_mut()
+        .unwrap()
+        .insert("added_later".to_string(), serde_json::Value::Bool(true));
+    // A cluster-authority policy a newer release wrote, left by a rollback.
     assert_eq!(
-        conn.query_row(
-            "SELECT COUNT(*) FROM template_local_policy_sequence",
-            [],
-            |row| row.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
-    assert_eq!(
-        conn.query_row("SELECT COUNT(*) FROM template_settings", [], |row| row
-            .get::<_, i64>(0))
+        conn.raw()
+            .execute(
+                "UPDATE template_settings SET default_network_policy_json = ?1,
+                 default_network_policy_generation = 1 WHERE template = 'base'",
+                [newer.to_string()],
+            )
             .unwrap(),
         1
     );
-}
-
-#[test]
-fn delayed_legacy_policy_ack_preserves_same_generation_new_payload_or_authority() {
-    let conn = test_conn();
-    // Older producers can enqueue generation-zero notifications even after the
-    // owner schema has normalized the committed local policy generation.
-    let enqueue_legacy = |policy: &NetworkPolicyV1, authority: PolicyAuthority| {
-        conn.execute(
-            "INSERT INTO template_network_policy_notifications
-                 (template, policy_json, generation, authority, requested_at, updated_at)
-             VALUES ('legacy', ?1, 0, ?2, '0', '0')
-             ON CONFLICT(template) DO UPDATE SET policy_json = excluded.policy_json,
-                 authority = excluded.authority",
-            params![
-                serde_json::to_string_pretty(policy).unwrap(),
-                authority.as_str()
-            ],
-        )
-        .unwrap();
-    };
-    for (policy, authority) in [
-        (NetworkPolicyV1::deny_all(), PolicyAuthority::Local),
-        (NetworkPolicyV1::allow_all(), PolicyAuthority::Cluster),
-    ] {
-        enqueue_legacy(&NetworkPolicyV1::allow_all(), PolicyAuthority::Local);
-        let sent = list_template_network_policy_notifications(&conn, 10).unwrap();
-        enqueue_legacy(&policy, authority);
-        assert_eq!(
-            delete_template_network_policy_notifications(&conn, &sent).unwrap(),
-            0
-        );
-        let pending = list_template_network_policy_notifications(&conn, 10).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].policy, policy);
-        assert_eq!(pending[0].authority, authority);
-        assert_eq!(
-            delete_template_network_policy_notifications(&conn, &pending).unwrap(),
-            1
-        );
-    }
+    assert_eq!(
+        pplx_space_template_mgr_store::network_policy_notifications::enqueue(&conn, "base", &now())
+            .unwrap(),
+        1
+    );
+    let sent = list_template_network_policy_notifications(&conn, 10).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].policy, NetworkPolicyV1::deny_all());
+    assert_eq!(
+        delete_template_network_policy_notifications(&conn, &sent).unwrap(),
+        1
+    );
 }
 
 #[test]
 fn local_generation_triggers_cover_old_writers_without_recursion_or_cluster_rewrites() {
     for recursive in [false, true] {
         let conn = test_conn();
-        conn.pragma_update(None, "recursive_triggers", recursive)
+        conn.raw()
+            .pragma_update(None, "recursive_triggers", recursive)
             .unwrap();
         let generation = || {
             get_template_settings(&conn, "base")
@@ -133,16 +136,17 @@ fn local_generation_triggers_cover_old_writers_without_recursion_or_cluster_rewr
         let first = generation();
         assert!(first > 0);
         let enqueue_old_writer = || {
-            conn.execute(
-                "INSERT INTO template_network_policy_notifications
+            conn.raw()
+                .execute(
+                    "INSERT INTO template_network_policy_notifications
                      (template, policy_json, generation, authority, requested_at, updated_at)
                  SELECT template, default_network_policy_json, 0, 'local', '0', '0'
                  FROM template_settings WHERE template = 'base'
                  ON CONFLICT(template) DO UPDATE SET policy_json = excluded.policy_json,
                      generation = excluded.generation, authority = excluded.authority",
-                [],
-            )
-            .unwrap();
+                    [],
+                )
+                .unwrap();
             let notification = list_template_network_policy_notifications(&conn, 10)
                 .unwrap()
                 .remove(0);
@@ -150,20 +154,23 @@ fn local_generation_triggers_cover_old_writers_without_recursion_or_cluster_rewr
             notification
         };
         let previous = enqueue_old_writer();
-        conn.execute(
-            "UPDATE template_settings SET default_network_policy_json = ?1,
-                default_network_policy_generation = 0 WHERE template = 'base'",
-            [network_policy_json(&NetworkPolicyV1::deny_all()).unwrap()],
+        try_upsert_template_network_policy(
+            &conn,
+            "base",
+            &NetworkPolicyV1::deny_all(),
+            0,
+            PolicyAuthority::Local,
         )
         .unwrap();
         assert_eq!(generation(), first + 1);
         let current = enqueue_old_writer();
         assert_ne!(current.policy, previous.policy);
-        conn.execute(
-            "UPDATE template_network_policy_notifications SET policy_json = ?1, generation = 0",
-            [network_policy_json(&previous.policy).unwrap()],
-        )
-        .unwrap();
+        conn.raw()
+            .execute(
+                "UPDATE template_network_policy_notifications SET policy_json = ?1, generation = 0",
+                [serde_json::to_string(&previous.policy).unwrap()],
+            )
+            .unwrap();
         let repaired = list_template_network_policy_notifications(&conn, 10).unwrap();
         assert_eq!(repaired[0].policy, current.policy);
         assert_eq!(repaired[0].generation, current.generation);
@@ -274,7 +281,7 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
             }],
         );
         let execution = if bound {
-            execution.with_environment(pplx_space_common_core::types::EnvironmentReference::new(
+            execution.with_environment(pplx_space_execution_spec::EnvironmentReference::new(
                 Digest::sha256([1; 32]),
             ))
         } else {
@@ -287,15 +294,16 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
         };
         manifest.set_execution_metadata(execution.clone());
         let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let cache_partition = pplx_space_execution_catalog::catalog::template_cache_partition(
+            execution.environment(),
+        );
 
         upsert_build(
             &conn,
             &BuildUpsert {
                 name: "seed",
                 content_hash: "sha256:build",
-                cache_partition: pplx_space_node_runtime_core::catalog::template_cache_partition(
-                    execution.environment(),
-                ),
+                cache_partition,
                 build_date: "2026-06-12T00:00:00Z",
                 manifest_json: &manifest_json,
                 runtime: "fc",
@@ -307,6 +315,7 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
         .unwrap();
 
         let projected: (String, String, String, String) = conn
+            .raw()
             .query_row(
                 "SELECT runtime_version, guest_os, state_format_name, state_format_version
              FROM template_builds WHERE name = 'seed' AND content_hash = 'sha256:build'",
@@ -324,6 +333,7 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
             )
         );
         let role_key: String = conn
+            .raw()
             .query_row(
                 "SELECT role_key FROM template_build_components
              WHERE name = 'seed' AND content_hash = 'sha256:build' AND kind = 'kernel'",
@@ -332,13 +342,10 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
             )
             .unwrap();
         assert_eq!(role_key, "");
-        let stored_json: String = conn
-            .query_row(
-                "SELECT execution_metadata_json FROM template_builds
-             WHERE name = 'seed' AND content_hash = 'sha256:build'",
-                [],
-                |row| row.get(0),
-            )
+        let stored_json = get_build(&conn, "seed", "sha256:build", cache_partition)
+            .unwrap()
+            .unwrap()
+            .execution_metadata_json
             .unwrap();
         assert_eq!(
             serde_json::from_str::<ExecutionMetadata>(&stored_json).unwrap(),
@@ -347,24 +354,30 @@ fn upsert_build_projects_execution_metadata_and_unspecified_role() {
     }
 }
 
+/// Auto-lifecycle settings this binary can't decode fail the read and stay as
+/// stored. A newer release can write a policy with an action or condition this
+/// binary's closed enums lack, and an image-only rollback leaves it behind;
+/// startup's `ensure_template_settings_for_builds` must not overwrite it.
 #[test]
 fn ensure_template_settings_preserves_unreadable_settings_rows() {
     let conn = test_conn();
-    conn.execute(
-        "INSERT INTO template_settings
+    conn.raw()
+        .execute(
+            "INSERT INTO template_settings
          (template, default_auto_lifecycle_json, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?3)",
-        params!["base", "not valid json", "now"],
-    )
-    .unwrap();
+            params!["base", "not valid json", "now"],
+        )
+        .unwrap();
 
     let error = ensure_template_settings(&conn, "base").unwrap_err();
     assert!(matches!(
-        error,
+        error.raw(),
         rusqlite::Error::FromSqlConversionFailure(..)
     ));
 
     let stored_json: String = conn
+        .raw()
         .query_row(
             "SELECT default_auto_lifecycle_json FROM template_settings WHERE template = ?1",
             params!["base"],
@@ -377,7 +390,9 @@ fn ensure_template_settings_preserves_unreadable_settings_rows() {
 #[test]
 fn delete_build_removes_execution_component_rows() {
     let conn = test_conn();
-    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.raw()
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
     upsert_test_build_with_execution(&conn, "base", "sha256:build");
 
     delete_build(
@@ -388,33 +403,37 @@ fn delete_build_removes_execution_component_rows() {
     )
     .unwrap();
 
-    let component_count: u32 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components
-             WHERE name = ?1 AND content_hash = ?2",
-            params!["base", "sha256:build"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let component_count = component_count_for_test(
+        &conn,
+        "base",
+        "sha256:build",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert_eq!(component_count, 0);
 }
 
 #[test]
 fn delete_template_local_state_removes_execution_component_rows() {
     let conn = test_conn();
-    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.raw()
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
     upsert_test_build_with_execution(&conn, "base", "sha256:build-a");
     upsert_test_build_with_execution(&conn, "base", "sha256:build-b");
 
     delete_template_local_state(&conn, "base").unwrap();
 
-    let component_count: u32 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM template_build_components WHERE name = ?1",
-            params!["base"],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let component_count: usize = ["sha256:build-a", "sha256:build-b"]
+        .into_iter()
+        .map(|hash| {
+            component_count_for_test(
+                &conn,
+                "base",
+                hash,
+                crate::db::TemplateCachePartition::Legacy,
+            )
+        })
+        .sum();
     assert_eq!(component_count, 0);
 }
 
@@ -572,6 +591,61 @@ fn idempotent_template_network_policy_update_does_not_enqueue_repair() {
 }
 
 #[test]
+fn acking_a_sent_dirty_ref_keeps_a_re_enqueue_made_during_the_send() {
+    let conn = test_conn();
+    assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
+    let sent = list_node_dirty_refs(&conn, 10).unwrap();
+
+    // Same key and, usually, the same timestamp as the listed row.
+    assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
+    assert_eq!(delete_node_dirty_refs(&conn, &sent).unwrap(), 0);
+
+    let pending = list_node_dirty_refs(&conn, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].element_kind, "template_inventory");
+    assert_eq!(pending[0].element_value, "base");
+    assert_eq!(delete_node_dirty_refs(&conn, &pending).unwrap(), 1);
+    assert!(list_node_dirty_refs(&conn, 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_stale_dirty_ref_ack_cannot_delete_a_recreated_key() {
+    let conn = test_conn();
+    assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
+    let sent = list_node_dirty_refs(&conn, 10).unwrap();
+    assert_eq!(delete_node_dirty_refs(&conn, &sent).unwrap(), 1);
+
+    assert!(enqueue_node_dirty_template_inventory(&conn, "base").unwrap());
+    assert_eq!(delete_node_dirty_refs(&conn, &sent).unwrap(), 0);
+    assert_eq!(list_node_dirty_refs(&conn, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_same_timestamp_dirty_ref_write_invalidates_the_ack() {
+    for recursive_triggers in [false, true] {
+        let conn = test_conn();
+        conn.raw()
+            .pragma_update(None, "recursive_triggers", recursive_triggers)
+            .unwrap();
+        let requested_at = now();
+        assert_eq!(
+            enqueue_template_inventory(&conn, "base", &requested_at).unwrap(),
+            1
+        );
+        let sent = list_node_dirty_refs(&conn, 10).unwrap();
+
+        // An upsert within the same second rewrites both timestamps unchanged.
+        enqueue_template_inventory(&conn, "base", &requested_at).unwrap();
+        assert_eq!(
+            delete_node_dirty_refs(&conn, &sent).unwrap(),
+            0,
+            "recursive_triggers={recursive_triggers}"
+        );
+        assert_eq!(list_node_dirty_refs(&conn, 10).unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn template_settings_conflict_commits_auto_lifecycle_only() {
     let conn = test_conn();
     try_upsert_template_network_policy(
@@ -675,10 +749,15 @@ fn cluster_template_auto_lifecycle_does_not_override_local_authority() {
     );
 }
 
+/// A stored default network policy this binary can't decode fails the read
+/// rather than reading as no policy. Fields that restrict traffic live in
+/// strict nested types, so an older binary can't decode a newer release's
+/// policy that uses one, which an image-only rollback leaves behind; `v9`
+/// stands in for it.
 #[test]
 fn broken_template_network_policy_fails_read() {
     let conn = test_conn();
-    conn.execute(
+    conn.raw().execute(
         "INSERT INTO template_settings
              (template, default_auto_lifecycle_json, default_network_policy_json, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?4)",
@@ -694,7 +773,7 @@ fn broken_template_network_policy_fails_read() {
     let error = ensure_template_network_policy(&conn, "base").unwrap_err();
 
     assert!(matches!(
-        error,
+        error.raw(),
         rusqlite::Error::FromSqlConversionFailure(..)
     ));
 }
@@ -772,7 +851,7 @@ fn ready_build(name: &str, content_hash: &str, size: u64) -> BuildUpsert<'static
 #[rstest::rstest]
 #[case::legacy(crate::db::TemplateCachePartition::Legacy)]
 #[case::environment(crate::db::TemplateCachePartition::Environment(
-    pplx_space_common_core::types::EnvironmentReference::new(Digest::sha256([2; 32]))
+    pplx_space_execution_spec::EnvironmentReference::new(Digest::sha256([2; 32]))
 ))]
 fn same_key_upserts_replace_in_place_in_each_partition(
     #[case] partition: crate::db::TemplateCachePartition,
@@ -780,7 +859,7 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     use crate::db::TemplateCachePartition;
     let sibling = match partition {
         TemplateCachePartition::Legacy => TemplateCachePartition::Environment(
-            pplx_space_common_core::types::EnvironmentReference::new(Digest::sha256([3; 32])),
+            pplx_space_execution_spec::EnvironmentReference::new(Digest::sha256([3; 32])),
         ),
         TemplateCachePartition::Environment(_) => TemplateCachePartition::Legacy,
     };
@@ -794,19 +873,12 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     let conn = test_conn();
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", sibling);
     upsert_snapshot(&conn, snapshot_key(sibling), "sha256:sibling").unwrap();
-    let build = |conn: &Connection, cache_partition: TemplateCachePartition| -> (u64, i64) {
+    let build = |conn: &Connection, cache_partition: TemplateCachePartition| -> (u64, usize) {
         let size = get_build(conn, "seed", "sha256:build", cache_partition)
             .unwrap()
             .unwrap()
             .artifact_size_bytes;
-        let components = conn
-            .query_row(
-                "SELECT COUNT(*) FROM template_build_components
-                 WHERE name = 'seed' AND cache_partition = ?1",
-                [cache_partition.key()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let components = component_count_for_test(conn, "seed", "sha256:build", cache_partition);
         (size, components)
     };
     // The replacement drops the component; an environment partition's row
@@ -831,13 +903,6 @@ fn same_key_upserts_replace_in_place_in_each_partition(
         manifest_json: &replacement_manifest,
         ..ready_build("seed", "sha256:build", size)
     };
-    let set_state = |conn: &Connection, state: &str| {
-        conn.execute(
-            "UPDATE template_builds SET state = ?1 WHERE name = 'seed' AND cache_partition = ?2",
-            [state, &partition.key()],
-        )
-        .unwrap();
-    };
 
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", partition);
     assert_eq!(build(&conn, partition), (1, 1));
@@ -845,10 +910,19 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     assert_eq!(build(&conn, partition), (200, 0));
     upsert_test_build_with_execution_in(&conn, "seed", "sha256:build", partition);
     assert_eq!(build(&conn, partition), (1, 1));
-    set_state(&conn, "deleting");
+    mark_build_deleting_for_test(&conn, "seed", "sha256:build", partition);
     upsert_build(&conn, &replace(300)).unwrap();
     assert_eq!(build(&conn, partition), (1, 1));
-    set_state(&conn, "ready");
+    assert!(
+        pplx_space_template_mgr_store::eviction::reaper_reset_deleting_build_to_ready(
+            &conn,
+            "seed",
+            "sha256:build",
+            partition,
+        )
+        .unwrap(),
+        "the refused upsert must leave the row deleting"
+    );
     assert_eq!(build(&conn, sibling), (1, 1));
 
     upsert_snapshot(&conn, snapshot_key(partition), "sha256:first").unwrap();
@@ -863,9 +937,8 @@ fn same_key_upserts_replace_in_place_in_each_partition(
     assert_eq!(snapshots(&conn, partition), ["sha256:second"]);
     assert_eq!(snapshots(&conn, sibling), ["sha256:sibling"]);
 
-    let store = crate::pinned_digests::PinnedDigestsStore::new(std::sync::Arc::new(
-        std::sync::Mutex::new(conn),
-    ));
+    let store =
+        crate::pinned_digests::PinnedDigestsStore::new(crate::db::SharedConnection::new(conn));
     store
         .upsert_tag("seed", "latest", sibling, "sha256:sibling")
         .unwrap();
@@ -877,17 +950,18 @@ fn same_key_upserts_replace_in_place_in_each_partition(
         .unwrap();
     let conn = store.conn();
     let conn = conn.lock().unwrap();
+    // The hashes `seed`'s pins hold once the other partition's `latest` pin is
+    // deleted, in a transaction rolled back after the read.
     let pins = |cache_partition: TemplateCachePartition| -> Vec<String> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT content_hash FROM template_pinned_tags
-                 WHERE name = 'seed' AND tag = 'latest' AND cache_partition = ?1",
-            )
+        let other = if cache_partition == partition {
+            sibling
+        } else {
+            partition
+        };
+        let tx = Transaction::immediate(&conn).unwrap();
+        pplx_space_template_mgr_store::pins::delete_tag_pin(&tx, "seed", "latest", &other.key())
             .unwrap();
-        stmt.query_map([cache_partition.key()], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+        pplx_space_template_mgr_store::pins::list_pinned_hashes_for_template(&tx, "seed").unwrap()
     };
     assert_eq!(pins(partition), ["sha256:build"]);
     assert_eq!(pins(sibling), ["sha256:sibling"]);
@@ -911,35 +985,33 @@ fn upsert_build_refuses_to_clobber_deleting_state() {
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 100)).unwrap();
 
     // Eviction Phase 1: flip to deleting.
-    conn.execute(
-        "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-        params!["seed", "sha256:aa"],
-    )
-    .unwrap();
+    mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     // Concurrent pull's final upsert tries to flip back to ready.
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 200)).unwrap();
 
+    let build = get_build(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap()
+    .unwrap();
     // State must remain 'deleting' — the pull lost the race.
-    let state: String = conn
-        .query_row(
-            "SELECT state FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "deleting");
+    assert_eq!(build.state, "deleting");
 
     // Size from the deleting-time state is also preserved (the
     // WHERE skipped the whole UPDATE, not just `state`).
-    let size: i64 = conn
-        .query_row(
-            "SELECT artifact_size_bytes FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(size, 100, "ON CONFLICT WHERE skipped UPDATE entirely");
+    assert_eq!(
+        build.artifact_size_bytes, 100,
+        "ON CONFLICT WHERE skipped UPDATE entirely"
+    );
 }
 
 /// `is_build_marked_deleting` returns true exactly when there's
@@ -953,11 +1025,12 @@ fn is_build_marked_deleting_matches_state() {
 
     assert!(!is_build_marked_deleting(&conn, "seed", "sha256:aa",).unwrap());
 
-    conn.execute(
-        "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-        params!["seed", "sha256:aa"],
-    )
-    .unwrap();
+    mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(is_build_marked_deleting(&conn, "seed", "sha256:aa",).unwrap());
 
     // Missing row → false (not an error).
@@ -972,24 +1045,22 @@ fn upsert_build_seeds_last_used_at_from_created_at() {
     let conn = test_conn();
     upsert_build(&conn, &ready_build("seed", "sha256:aa", 100)).unwrap();
 
-    let (created, last_used): (String, String) = conn
-        .query_row(
-            "SELECT created_at, last_used_at FROM template_builds
-             WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
+    let [build] = list_eviction_candidates(&conn)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one ready build"));
+    let (created, last_used) = (build.created_at_secs, build.last_used_at_secs);
+    assert_ne!(created, 0, "created_at must read as epoch seconds");
     assert_eq!(
         created, last_used,
         "fresh build should have last_used_at == created_at"
     );
 }
 
-/// `touch_build` advances `last_used_at` past `created_at`. The
-/// test plants a synthetic future timestamp via
-/// `set_last_used_at_for_test` after a real `touch_build` call so
-/// it doesn't depend on wall-clock resolution.
+/// `touch_build` advances `last_used_at` past an older value. The test
+/// plants a known-old `last_used_at` (1000) with
+/// `set_last_used_at_for_test` before the real `touch_build` call, so it
+/// doesn't depend on wall-clock resolution.
 #[test]
 fn touch_build_updates_last_used_at() {
     let conn = test_conn();
@@ -997,14 +1068,13 @@ fn touch_build_updates_last_used_at() {
 
     // Plant a known-old `last_used_at`, then touch.
     set_last_used_at_for_test(&conn, "seed", "sha256:aa", 1_000).unwrap();
-    let before: String = conn
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(before, "1000");
+    let before = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
+    assert_eq!(before, 1_000);
 
     touch_build(
         &conn,
@@ -1014,17 +1084,15 @@ fn touch_build_updates_last_used_at() {
     )
     .unwrap();
 
-    let after: String = conn
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let after_secs: u64 = after.parse().unwrap();
+    let after_secs = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_secs > 1_000,
-        "touch_build must advance last_used_at past the planted value (got {after})"
+        "touch_build must advance last_used_at past the planted value (got {after_secs})"
     );
 }
 
@@ -1075,15 +1143,14 @@ fn list_eviction_candidates_parses_timestamps_and_size() {
 fn list_eviction_candidates_excludes_non_ready_states() {
     let conn = test_conn();
     upsert_build(&conn, &ready_build("seed", "sha256:ready", 100)).unwrap();
-    // Direct INSERT for a non-ready state — `upsert_build` always
-    // writes `ready` via the `BuildUpsert.state` field today, so
-    // we exercise the SQL filter, not the upsert path.
-    conn.execute(
-        "INSERT INTO template_builds
-             (name, content_hash, build_date, manifest_json, runtime, arch,
-              artifact_size_bytes, state, created_at, last_used_at)
-         VALUES (?1, ?2, '2026-01-01T00:00:00Z', '{}', 'fc', 'aarch64', 200, 'building', ?3, ?3)",
-        params!["seed", "sha256:building", now()],
+    // Production records only `ready` builds today; a non-ready
+    // `BuildUpsert.state` exercises the SQL filter, not the upsert path.
+    upsert_build(
+        &conn,
+        &BuildUpsert {
+            state: "building",
+            ..ready_build("seed", "sha256:building", 200)
+        },
     )
     .unwrap();
 
@@ -1100,36 +1167,31 @@ fn list_eviction_candidates_excludes_non_ready_states() {
 fn list_pinned_build_keys_unions_tag_and_release_pins() {
     let conn = test_conn();
     let ts = now();
+    let legacy = crate::db::TemplateCachePartition::Legacy.key();
     // Tag pin and release pin on the same digest (the common
     // "latest is also one of latest-N" case).
-    conn.execute(
-        "INSERT INTO template_pinned_tags (name, tag, content_hash, updated_at)
-         VALUES ('seed', 'latest', 'sha256:aa', ?1)",
-        params![ts],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO template_pinned_releases
-             (name, content_hash, release_id, release_created_at, updated_at)
-         VALUES ('seed', 'sha256:aa', 'rel-1', '2026-01-01T00:00:00Z', ?1)",
-        params![ts],
+    pins::upsert_tag_pin(&conn, "seed", "latest", &legacy, "sha256:aa", &ts).unwrap();
+    pins::upsert_release_pin(
+        &conn,
+        "seed",
+        "sha256:aa",
+        "rel-1",
+        "2026-01-01T00:00:00Z",
+        &ts,
     )
     .unwrap();
     // Distinct release pin for a different digest.
-    conn.execute(
-        "INSERT INTO template_pinned_releases
-             (name, content_hash, release_id, release_created_at, updated_at)
-         VALUES ('seed', 'sha256:bb', 'rel-2', '2026-02-01T00:00:00Z', ?1)",
-        params![ts],
+    pins::upsert_release_pin(
+        &conn,
+        "seed",
+        "sha256:bb",
+        "rel-2",
+        "2026-02-01T00:00:00Z",
+        &ts,
     )
     .unwrap();
     // Tag-only pin on a third digest, different template.
-    conn.execute(
-        "INSERT INTO template_pinned_tags (name, tag, content_hash, updated_at)
-         VALUES ('code-runtime', 'latest', 'sha256:cc', ?1)",
-        params![ts],
-    )
-    .unwrap();
+    pins::upsert_tag_pin(&conn, "code-runtime", "latest", &legacy, "sha256:cc", &ts).unwrap();
 
     let mut keys = list_pinned_build_keys(&conn).unwrap();
     keys.sort();
@@ -1162,7 +1224,7 @@ fn list_template_snapshot_policies_only_returns_explicit_policy() {
 /// The cache partition a manifest's binding files its build in.
 fn partition_of(manifest_json: &str) -> TemplateCachePartition {
     let manifest: TemplateManifest = serde_json::from_str(manifest_json).unwrap();
-    pplx_space_node_runtime_core::catalog::template_cache_partition(manifest.environment().unwrap())
+    pplx_space_execution_catalog::catalog::template_cache_partition(manifest.environment().unwrap())
 }
 
 /// A refill preserves Firecracker preference for mixed-runtime templates,
@@ -1172,7 +1234,7 @@ fn partition_of(manifest_json: &str) -> TemplateCachePartition {
 #[test]
 fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
     let conn = test_conn();
-    use pplx_space_common_core::types::guest_image::{
+    use pplx_space_execution_spec::guest_image::{
         GuestAgent, GuestDiskLayout, GuestImageContract, GuestNetwork, GuestReadiness,
     };
     let catalog =
@@ -1247,7 +1309,7 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
         crate::pool_manager::pool_refill_build(&conn, "agentless"),
         Err(crate::pool_manager::PoolError::NoPoolBuild)
     ));
-    let cloud_hypervisor = pplx_space_common_core::types::RuntimeKind::CloudHypervisor.alias();
+    let cloud_hypervisor = pplx_space_execution_spec::RuntimeKind::CloudHypervisor.alias();
     let linux = catalog
         .iter()
         .find(|entry| entry.name() == "ch-54.0-linux-7.2.8")
@@ -1268,7 +1330,8 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
             },
         )
         .unwrap();
-        set_last_used_at_for_test(&conn, "seed", content_hash, 0).unwrap();
+        // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+        set_last_used_at_for_test(&conn, "seed", content_hash, 1).unwrap();
     };
     assert!(
         crate::pool_manager::pool_refill_build(&conn, "seed")
@@ -1301,7 +1364,7 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
         .unwrap();
     assert_eq!(ch.content_hash, "sha256:ch");
     assert_ne!(ch.cache_partition, TemplateCachePartition::Legacy);
-    set_last_used_at_for_test(&conn, "seed", "sha256:ch", 0).unwrap();
+    set_last_used_at_for_test(&conn, "seed", "sha256:ch", 1).unwrap();
     upsert("sha256:old", "2026-01-01T00:00:00Z", "fc", "{}");
     upsert("sha256:new", "2026-02-01T00:00:00Z", "fc", "{}");
 
@@ -1310,15 +1373,10 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
         .unwrap();
 
     assert_eq!(build.content_hash, "sha256:new");
-    let last_used = |content_hash: &str| -> String {
-        conn.query_row(
-            "SELECT last_used_at FROM template_builds WHERE content_hash = ?1",
-            [content_hash],
-            |row| row.get(0),
-        )
-        .unwrap()
+    let last_used = |content_hash: &str, cache_partition| {
+        last_used_at_for_test(&conn, "seed", content_hash, cache_partition)
     };
-    assert_ne!(last_used("sha256:new"), "0");
-    assert_eq!(last_used("sha256:old"), "0");
-    assert_eq!(last_used("sha256:ch"), "0");
+    assert!(last_used("sha256:new", TemplateCachePartition::Legacy) > 1);
+    assert_eq!(last_used("sha256:old", TemplateCachePartition::Legacy), 1);
+    assert_eq!(last_used("sha256:ch", ch.cache_partition), 1);
 }

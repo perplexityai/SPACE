@@ -173,6 +173,14 @@ service NodeManager {
   // Deny inbound traffic to a guest port (remove from sandbox allowlist).
   rpc DenyPort(DenyPortRequest) returns (DenyPortResponse);
 
+  // Durably accept the node's firewall assignment, then apply it to every
+  // eligible slot (one slot, in tests); or answer a verification round's
+  // question from an observation of every slot; or both, in that order.
+  // Acceptance and a single slot's dispatch are reported separately; neither
+  // is node-wide, and node-wide work leaves the dispatch unset. A node that
+  // can't sync answers FAILED_PRECONDITION after authorization.
+  rpc SyncFirewallRules(SyncFirewallRulesRequest) returns (SyncFirewallRulesResponse);
+
   // ─── Node artifact store ─────────────────────────────────────────────
   //
   // The node's root-owned store of runtime releases and guest kernels. The
@@ -300,6 +308,21 @@ service NodeManager {
   rpc BtrfsDeleteSandboxInstance(BtrfsDeleteSandboxInstanceRequest)
       returns (BtrfsDeleteSandboxInstanceResponse);
 
+  // Finish the disk of a suspend checkpoint staged on this node without a
+  // launch, so a runtime upgrade can cold-boot it as it would a copy
+  // suspended here. `metadata.json`, when absent, is written from the
+  // request, and a `metadata.json` already there is kept. For an encrypted
+  // sandbox `instance/` is created as a subvolume and the checkpoint's
+  // `snapshot/cow.luks` is laid over whatever `instance/cow.luks` holds, as
+  // a restore lays it, since a suspended sandbox's disk is its checkpoint.
+  // Idempotent; the response names what was written and what kept, and the
+  // checkpoint it laid. The staged `snapshot.json` must name the sandbox,
+  // the requested artifact and template. The caller validates the
+  // checkpoint too and holds its artifact lock. Only
+  // served when CloneCapabilitiesResponse.staged_checkpoint_disk is true.
+  rpc MaterializeStagedCheckpointDisk(MaterializeStagedCheckpointDiskRequest)
+      returns (MaterializeStagedCheckpointDiskResponse);
+
   // Create a sandbox's empty `instance/` as a btrfs subvolume, owned by
   // sandbox-manager, for a restore that writes the rootfs into it itself (the
   // Full codec). A plain directory there would work for the boot, but nothing
@@ -414,6 +437,198 @@ message ApplyExecutionPolicyResponse {
   ClusterDefaultOutcome default_outcome = 2;
 }
 
+// The assignment node-ctl fetches from the control plane, as fetched.
+message FirewallRulesAssignment {
+  uint64 generation = 1;
+  // Canonical UUID.
+  string revision_id = 2;
+  // The revision's canonical JSON document (pplx-space-firewall-rules-protocol).
+  string revision = 3;
+}
+
+// An assignment, a question or both; neither is INVALID_ARGUMENT.
+message SyncFirewallRulesRequest {
+  // Canonical node ID the request names, checked against the one this node's
+  // first accepted assignment bound.
+  string node_id = 1;
+  FirewallRulesAssignment assignment = 2;
+  // A manager that predates it ignores it, and refuses a request without an
+  // assignment.
+  FirewallRulesQuestion question = 3;
+}
+
+// A pending verification round, as FetchFirewallRules returned it.
+message FirewallRulesQuestion {
+  // Both required; 0 is a generation.
+  optional uint64 round = 1;
+  optional uint64 assignment_generation = 2;
+}
+
+enum FirewallAssignmentAcceptance {
+  FIREWALL_ASSIGNMENT_ACCEPTANCE_UNSPECIFIED = 0;
+  FIREWALL_ASSIGNMENT_ACCEPTANCE_COMMITTED = 1;
+  // Already the accepted assignment; this is no proof it was applied.
+  FIREWALL_ASSIGNMENT_ACCEPTANCE_REPLAYED = 2;
+}
+
+// What happened to the accepted generation in the slot, as of the reply.
+enum FirewallSlotDispatchOutcome {
+  FIREWALL_SLOT_DISPATCH_OUTCOME_UNSPECIFIED = 0;
+  // Queued or running when the bounded wait ended.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_PENDING = 1;
+  // A newer generation was accepted before this one's result.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_SUPERSEDED = 2;
+  // Nothing reached nft.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_NOT_RUN = 3;
+  // Submitted at most once, and the slot's readback listed exactly this
+  // revision; a table already listing it is not submitted.
+  // A point-in-time observation of one slot, not node-wide verification.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_MATCHED = 4;
+  // Submitted once; the readback listed something else.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_MISMATCHED = 5;
+  // Submitted once; the readback could not tell.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_INCONCLUSIVE = 6;
+  // Read or submitted, but the assignment, slot or namespace changed, or
+  // could no longer be confirmed, before the final check.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_STALE = 7;
+  // The slot apply's job ended without a result, so nft may have run.
+  FIREWALL_SLOT_DISPATCH_OUTCOME_UNKNOWN = 8;
+}
+
+message FirewallSlotDispatch {
+  FirewallSlotDispatchOutcome outcome = 1;
+  // Diagnostic only.
+  string detail = 2;
+}
+
+message SyncFirewallRulesResponse {
+  // The request's generation, now durably accepted. Unset, and `acceptance`
+  // UNSPECIFIED, without an assignment or with `install_refused`. Key on
+  // `acceptance`: a manager that predates `optional` leaves an accepted
+  // generation 0 unset.
+  optional uint64 accepted_generation = 1;
+  FirewallAssignmentAcceptance acceptance = 2;
+  // Unset when the work spans slots, the request has no assignment, or with
+  // `install_refused`.
+  FirewallSlotDispatch dispatch = 3;
+  // The manager's answer to the question, unset unless it answered. With an
+  // assignment, only a question about its generation is answered.
+  FirewallRulesObservation observation = 4;
+  // Why a question got no observation; diagnostic only, empty otherwise.
+  string unanswered = 5;
+  // Set, with nothing accepted, when this node's nft or kernel refused the
+  // assignment's ruleset in a namespace no sandbox uses: nft's error, cut to
+  // 128 bytes of UTF-8.
+  string install_refused = 6;
+}
+
+// What every slot enforced when node-manager observed a round, in the fields
+// of ReportFirewallRulesRequest. A current node-manager's census covers only
+// the slots it knows, so its `extra_namespaces` is 0 and no gap is UNOWNED or
+// LISTING_FAILED. Every scalar but `install_refused` is set, and `census` is
+// UNSPECIFIED only with it. node-ctl copies it into that request field by
+// field, so add a field to both and have ReportFirewallRules require it, or
+// make dropping it malformed: an older node-ctl that drops it then fails
+// closed instead of sending a more favorable report.
+message FirewallRulesObservation {
+  string node_id = 1;
+  // The round the observation answers.
+  optional uint64 round = 2;
+  optional uint64 assignment_generation = 3;
+  // The revision checked against.
+  string revision_id = 4;
+  // The incarnation the manager's binding trusts, never one the caller named.
+  optional uint64 manager_epoch = 5;
+  FirewallRulesCensus census = 6;
+  repeated FirewallRulesCensusGap census_gaps = 7;
+  repeated FirewallRulesSlotEvidence slots = 8;
+  optional uint64 extra_namespaces = 9;
+  // Set when the asked generation's ruleset was refused before acceptance:
+  // nft's error, cut as `install_refused` above. `census` is then
+  // UNSPECIFIED, with no gaps or slots and `extra_namespaces` 0, so a reader
+  // that drops this field fails closed.
+  string install_refused = 10;
+}
+
+// The firewall evidence vocabulary below is shared by node-manager's
+// observation and ClusterApi's ReportFirewallRules, so neither reinterprets it.
+
+// Whether the worker accounted for every eligible slot it knows. INCOMPLETE
+// with every slot VERIFIED differs from COMPLETE with one slot FAILED.
+enum FirewallRulesCensus {
+  FIREWALL_RULES_CENSUS_UNSPECIFIED = 0;
+  FIREWALL_RULES_CENSUS_COMPLETE = 1;
+  FIREWALL_RULES_CENSUS_INCOMPLETE = 2;
+}
+
+message FirewallRulesCensusGap {
+  FirewallRulesCensusGapKind kind = 1;
+  // Set exactly for MISSING and UNREAD, to a slot the report lists.
+  optional uint32 slot_id = 2;
+}
+
+enum FirewallRulesCensusGapKind {
+  FIREWALL_RULES_CENSUS_GAP_KIND_UNSPECIFIED = 0;
+  // The slot inventory couldn't be read.
+  FIREWALL_RULES_CENSUS_GAP_KIND_INVENTORY_FAILED = 1;
+  // The host names no directory that only managed namespaces occupy. Sent
+  // only by an older node-manager.
+  FIREWALL_RULES_CENSUS_GAP_KIND_UNOWNED = 2;
+  // The managed-namespace directory couldn't be listed. Sent only by an older
+  // node-manager.
+  FIREWALL_RULES_CENSUS_GAP_KIND_LISTING_FAILED = 3;
+  // An eligible slot has no namespace.
+  FIREWALL_RULES_CENSUS_GAP_KIND_MISSING = 4;
+  // An eligible slot wasn't read at its final lifecycle.
+  FIREWALL_RULES_CENSUS_GAP_KIND_UNREAD = 5;
+}
+
+message FirewallRulesSlotEvidence {
+  optional uint32 slot_id = 1;
+  // The slot's lifecycle generation when observed.
+  optional uint64 slot_generation = 2;
+  FirewallRulesSlotOutcome outcome = 3;
+  // Set exactly for FAILED and UNKNOWN, from that outcome's reasons.
+  FirewallRulesSlotReason reason = 4;
+  // Set only for INSTALL_REFUSED: nft's error, cut to 128 bytes of UTF-8;
+  // ReportFirewallRules keeps at most that. An older node-ctl drops it, so it
+  // may be empty.
+  string error = 5;
+}
+
+enum FirewallRulesSlotOutcome {
+  FIREWALL_RULES_SLOT_OUTCOME_UNSPECIFIED = 0;
+  // The slot enforces the revision.
+  FIREWALL_RULES_SLOT_OUTCOME_VERIFIED = 1;
+  // Mismatched while apply work for the slot was pending.
+  FIREWALL_RULES_SLOT_OUTCOME_APPLYING = 2;
+  // The slot enforces something else, or its install of the revision failed.
+  FIREWALL_RULES_SLOT_OUTCOME_FAILED = 3;
+  // What the slot enforces couldn't be determined.
+  FIREWALL_RULES_SLOT_OUTCOME_UNKNOWN = 4;
+}
+
+enum FirewallRulesSlotReason {
+  FIREWALL_RULES_SLOT_REASON_UNSPECIFIED = 0;
+  // FAILED: the table lists other rules.
+  FIREWALL_RULES_SLOT_REASON_RULES_MISMATCH = 1;
+  // UNKNOWN: not a slot the apply takes.
+  FIREWALL_RULES_SLOT_REASON_INELIGIBLE = 2;
+  // UNKNOWN: the slot's namespace is gone.
+  FIREWALL_RULES_SLOT_REASON_NAMESPACE_MISSING = 3;
+  // UNKNOWN: the namespace couldn't be opened.
+  FIREWALL_RULES_SLOT_REASON_NAMESPACE_UNREADABLE = 4;
+  // UNKNOWN: the firewall table couldn't be read.
+  FIREWALL_RULES_SLOT_REASON_TABLE_UNREADABLE = 5;
+  // UNKNOWN: read, but not shown unchanged at the end.
+  FIREWALL_RULES_SLOT_REASON_UNCONFIRMED = 6;
+  // FAILED: an install of the revision failed on the slot and none has
+  // verified there since, and the slot doesn't read back as matching. nft
+  // refused it, timed out, was killed or couldn't start, and the readback
+  // after it didn't match.
+  FIREWALL_RULES_SLOT_REASON_INSTALL_REFUSED = 7;
+}
+
 message ResolveExecutionEnvironmentRequest {
   // Highest definition schema understood, including its identity encoding.
   // Values below 2 are unsupported. This changes encoding, never selection.
@@ -429,6 +644,11 @@ message ResolveExecutionEnvironmentRequest {
     space.execution.v1.ExecutionMetadata cold_boot_source = 3;
     space.execution.v1.ExecutionMetadata restore_source = 4;
   }
+  // Optional pinned guest kernel for new cold-boot resolution on environments
+  // that allow SHA-256-pinned guest kernels. Mutually exclusive with compatible.
+  // An old peer ignores this field and returns the environment's stock kernel,
+  // so callers must verify the returned execution carries the requested digest.
+  optional space.execution.v1.ArtifactComponent boot_component = 6;
 }
 
 enum ExecutionEnvironmentSelection {
@@ -514,6 +734,11 @@ message AllocateResponse {
   string slot_label = 9;
   // Slot-derived UID that owns lease-scoped host resources.
   uint32 sandbox_uid = 10;
+  // First IPv4 address, in interface index order, that is neither loopback
+  // nor link-local in the request's netns_path, the externally created
+  // namespace the sandbox bridges to; the same address the shim selects.
+  // Absent without a netns_path or when the node manager could not read it.
+  optional string external_address = 11;
 }
 
 message LaunchRequest {
@@ -524,10 +749,20 @@ message LaunchRequest {
   uint32 gid = 5;
   map<string, string> env = 6;
   ExecutionFence execution_fence = 7;
+  // Net-gateway only: replace the live gateway with this pid, handing its
+  // listening sockets to the replacement when the runtime supervisor can.
+  // A node-manager or supervisor that predates the field returns the live
+  // pid unchanged, or refuses a gateway without launch evidence. Callers
+  // that see either, or any other error, fall back to stopping the gateway
+  // themselves.
+  optional uint32 replace_gateway_pid = 8;
 }
 
 message LaunchResponse {
   uint32 pid = 1;
+  // How many listening sockets a replacement gateway took over from the one
+  // it replaced; zero when it bound fresh ones.
+  uint32 inherited_gateway_sockets = 2;
 }
 
 message ReleaseRequest {
@@ -587,6 +822,11 @@ message NetworkPoolStatusRequest {
 message CloneCapabilitiesRequest {}
 message CloneCapabilitiesResponse {
   bool prepared_clone_disposal = 1;
+  // MaterializeStagedCheckpointDisk is served, and RestoreInstanceSnapshot
+  // accepts an encrypted copy holding a COW and no rootfs. An older
+  // node-manager leaves this false, and sandbox-manager then refuses a
+  // runtime upgrade that would preserve such a copy before it fences.
+  bool staged_checkpoint_disk = 2;
 }
 
 message NetworkPoolStatusResponse {
@@ -812,6 +1052,11 @@ message InspectSandboxRequest {
   optional string template = 5;
   // Read durable authority without host probes; works after lease release too.
   bool execution_only = 6;
+  // Read only the sandbox cgroup files, without network, process or
+  // filesystem probes. Ignored when execution_only is set. The response
+  // leaves every non-cgroup field at its default, and an unknown sandbox
+  // answers OK with cgroup_exists = false.
+  bool cgroup_only = 7;
 }
 
 message InspectSandboxResponse {
@@ -920,7 +1165,11 @@ message ValidateGatewayCallerRequest {
 message ValidateGatewayCallerResponse {}
 
 message ListOrphanCandidatesRequest {
-  // Opaque, single-use cursor. Restart the scan on Aborted (expiry/restart).
+  // Empty starts a normal scan. "diagnostic-start-v1" starts a lower-priority
+  // scan: at capacity it refuses without evicting any cursor. Normal starts
+  // reclaim diagnostic cursors first. Old servers reject this nonempty token
+  // as invalid, so a diagnostic never accidentally starts an evicting scan.
+  // Subsequent tokens are opaque, single-use cursors. Restart on Aborted.
   string page_token = 2;
 }
 
@@ -938,6 +1187,20 @@ message ListOrphanCandidatesResponse {
   int64 scan_started_at_unix_ms = 9;
   int64 observed_at_unix_ms = 10;
   repeated string warnings = 11;
+  // Present only on a complete terminal page; retained across the live walk.
+  OrphanInventoryCoverage orphan_inventory_coverage = 12;
+}
+
+message OrphanInventoryCoverage {
+  OrphanResourceState gateway_run_dirs = 1;
+  OrphanResourceState root_forward_chain = 2;
+}
+enum OrphanResourceState {
+  ORPHAN_RESOURCE_STATE_UNSPECIFIED = 0;
+  // The container was actually walked, and may contain findings.
+  ORPHAN_RESOURCE_STATE_ENUMERATED = 1;
+  // The container itself was proven absent, not inferred empty on error.
+  ORPHAN_RESOURCE_STATE_ABSENT = 2;
 }
 
 message PauseSandboxRequest {
@@ -1370,6 +1633,42 @@ message BtrfsCreateSandboxInstanceRequest {
   string sandbox_id = 1;
   InstanceTarget target = 2;
 }
+message MaterializeStagedCheckpointDiskRequest {
+  string sandbox_id = 1;
+  // Required; an execution fence, as for BtrfsCreateSandboxInstance.
+  InstanceTarget target = 2;
+  // The checkpoint the caller validated. The call refuses a staged
+  // checkpoint whose `snapshot.json` names another artifact or sandbox.
+  string local_artifact_id = 3;
+  // The `metadata.json` to write when the sandbox has none, naming the
+  // execution that wrote the disk. Empty writes none.
+  string metadata_json = 4;
+  // Lay the checkpoint's encrypted COW into `instance/`.
+  bool encrypted = 5;
+  // The template digest the checkpoint's `snapshot.json` names, which the
+  // caller checked against the row; empty when it names none, which only an
+  // unencrypted checkpoint may. The call refuses a checkpoint whose
+  // `snapshot.json` names another.
+  string template_digest = 6;
+}
+
+enum StagedDiskPart {
+  STAGED_DISK_PART_UNSPECIFIED = 0;
+  STAGED_DISK_PART_NOT_REQUESTED = 1;
+  STAGED_DISK_PART_WRITTEN = 2;
+  STAGED_DISK_PART_KEPT = 3;
+}
+
+message MaterializeStagedCheckpointDiskResponse {
+  StagedDiskPart metadata = 1;
+  StagedDiskPart cow = 2;
+  // The disk this call prepared, as the staged checkpoint's `snapshot.json`
+  // names it: its artifact and the template digest it was written over
+  // (empty when it names none).
+  string local_artifact_id = 3;
+  string template_digest = 4;
+}
+
 message BtrfsCreateSandboxInstanceResponse {
   // Whether `instance/` is now a btrfs subvolume: false for a plain directory
   // the call kept, or made on a filesystem that isn't btrfs.
@@ -1398,7 +1697,9 @@ message GetBtrfsSendCapabilitiesRequest {}
 message GetBtrfsSendCapabilitiesResponse {
   bool supported = 1;
   // BtrfsInspectSendSource and the encode responses' rootfs_bytes are
-  // available. Sandbox-manager defers a send only when both are.
+  // available. Kept for older sandbox-managers, which defer a send only when
+  // both are. Current ones don't ask: they defer only when volume-manager
+  // advertises streaming, which it does only when `supported` is true here.
   bool inspect_send_source = 2;
 }
 

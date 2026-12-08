@@ -1,0 +1,321 @@
+//! Completing a rollout: the one step that adopts a revision. In one
+//! transaction it confirms that every saved target is done, or unissued with
+//! its `nodes` row deleted, makes the rollout's revision the enrollment
+//! default, and finishes the rollout, releasing the slot. Nothing else writes
+//! the default.
+//!
+//! Done is final ([`check_target`](crate::check_target)), so completion trusts
+//! it and leaves the targets alone. Any other target holds completion while
+//! its node is registered, and an issued, in-flight or failed one even once
+//! it's deleted; a deleted node that registers again holds it again. The
+//! targets it skipped stay pending, with [`SKIPPED_UNREGISTERED`] as their
+//! `last_error`, and aren't moved: like any node whose registration was
+//! deleted, one that returns is moved by its Fetch. Every other live worker
+//! on the previous default, or with none, it moves to the new one, one generation up, and
+//! wakes, as an abort does; none is asked to prove it. One already on it, as
+//! when a rollback re-rolls the default, it leaves alone. It leaves the rows
+//! of nodes that aren't live workers, which pile up as nodes are replaced, so
+//! its cost follows the live fleet: one whose registration was deleted keeps
+//! the previous default until a Fetch after it returns finds it stale and
+//! [`assign_default`](crate::assign_default) moves it.
+//!
+//! Locks in start's order: the control row, then the rollout row, then it
+//! reads the items, running [`pplx_space_rollout_queue::complete_if_drained`]
+//! on these tables. Then every other live worker's assignment row (the upsert
+//! locks those it skips too), then the moved ones' `nodes` rows (key share)
+//! and their wakeups.
+
+use pplx_space_accounts::NodeId;
+use pplx_space_node_registration_store::live_workers;
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_rollout_queue::{Drain, FailedItems, HeaderPhase, Leasing, PhaseStore};
+use pplx_space_sql_locator::sql;
+use sqlx::{Connection, PgConnection};
+
+use crate::lease::NO_FAILURE_BUDGET;
+use crate::operator::wake_moved;
+use crate::start::lock_control;
+use crate::{
+    AdoptedRevision, ItemPhase, MoveWakeup, RevisionId, RolloutId, StoredStateError, roll_back,
+    rollout_phase,
+};
+
+/// The `last_error` of a pending target completion skipped.
+pub(crate) const SKIPPED_UNREGISTERED: &str =
+    "skipped: the node wasn't registered when the rollout completed";
+
+/// What [`complete_rollout`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Completion {
+    /// This call finished the rollout and adopted `revision` in place of
+    /// `previous`, and committed.
+    Completed {
+        revision: RevisionId,
+        previous: AdoptedRevision,
+    },
+    /// Nothing changed.
+    NotComplete,
+}
+
+/// Complete `rollout_id` and adopt its revision, if it's rolling and it has
+/// a done target and every other one is done or unissued on a deleted node,
+/// waking the workers it moves through `wakeup`. A canary waits for its
+/// promotion, and a failed target holds the rollout open: there's no failure
+/// budget. Commits before it returns; otherwise nothing is written.
+pub async fn complete_rollout(
+    conn: &mut PgConnection,
+    rollout_id: RolloutId,
+    wakeup: &mut impl MoveWakeup,
+) -> Result<Completion, StoredStateError> {
+    // Its own transaction, never a savepoint: a caller's locks would break the
+    // lock order, and its snapshot the read after the header lock.
+    let mut tx = conn
+        .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
+        .await
+        .map_err(DbError::from)?;
+    match complete(&mut tx, rollout_id, wakeup).await {
+        Ok(completed @ Completion::Completed { .. }) => {
+            tx.commit().await.map_err(DbError::from)?;
+            Ok(completed)
+        }
+        ended => {
+            roll_back(tx).await;
+            ended
+        }
+    }
+}
+
+/// Whether `rollout_id` may complete by [`complete_rollout`]'s rule. Read
+/// without a lock, so a caller can skip the control lock while completion can't
+/// happen; only [`complete_rollout`] decides.
+pub async fn all_targets_done(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, DbError> {
+    Ok(targets_done(executor, rollout_id).await?)
+}
+
+/// A done target, and every other one done or unissued on a deleted node.
+async fn targets_done(
+    executor: impl Executor<'_>,
+    rollout_id: RolloutId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+                    SELECT 1
+                    FROM firewall_rules_rollout_items
+                    WHERE rollout_id = $1
+                      AND phase = $2)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM firewall_rules_rollout_items i
+                    WHERE i.rollout_id = $1
+                      AND i.phase <> $2
+                      AND (i.phase <> $3
+                           OR i.issued_at IS NOT NULL
+                           OR EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id)))"
+    ))
+    .bind(rollout_id)
+    .bind(ItemPhase::Done.as_str())
+    .bind(ItemPhase::Pending.as_str())
+    .fetch_one(executor.into_sqlx())
+    .await
+}
+
+async fn complete(
+    tx: &mut PgConnection,
+    rollout_id: RolloutId,
+    wakeup: &mut impl MoveWakeup,
+) -> Result<Completion, StoredStateError> {
+    let previous = lock_control(&mut *tx)
+        .await
+        .map_err(DbError::from)?
+        .ok_or(StoredStateError::MissingControlRow)?;
+    let mut completing = Completing {
+        tx: &mut *tx,
+        rollout_id,
+        adopted: None,
+    };
+    let completed = pplx_space_rollout_queue::complete_if_drained(&mut completing)
+        .await
+        .map_err(DbError::from)?;
+    // Set exactly when `write_completed` returns true.
+    let Some(revision) = completing.adopted.filter(|_| completed) else {
+        return Ok(Completion::NotComplete);
+    };
+    let moved = move_others(&mut *tx, rollout_id, revision, previous).await?;
+    wake_moved(&mut *tx, &moved, wakeup).await?;
+    Ok(Completion::Completed {
+        revision,
+        previous: previous.into(),
+    })
+}
+
+/// Save each live worker that isn't one of `rollout_id`'s targets on
+/// `revision`, one generation up, if it has no assignment or is on a
+/// `previous` that isn't `revision`, returning them. Under the control and
+/// rollout locks no other writer changes these rows. Only live workers: those
+/// are the ones to wake, and a returning one's Fetch moves the rest.
+async fn move_others(
+    tx: &mut PgConnection,
+    rollout_id: RolloutId,
+    revision: RevisionId,
+    previous: Option<RevisionId>,
+) -> Result<Vec<NodeId>, DbError> {
+    // Every live Kubernetes worker, read under the control lock. Moved workers
+    // skip a start's qualification; every live worker qualifies today.
+    let workers = live_workers(&mut *tx).await?;
+    // With no previous default the update matches nothing: an assignment
+    // always names a revision. A row it skips isn't returned, so isn't woken.
+    Ok(sqlx::query_scalar::<_, NodeId>(sql!(
+        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         SELECT node, 1, $2
+         FROM unnest($4::uuid[]) AS node
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM firewall_rules_rollout_items i
+             WHERE i.rollout_id = $1
+               AND i.node_id = node)
+         ON CONFLICT (node_id) DO UPDATE
+         SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
+             revision_id = EXCLUDED.revision_id
+         WHERE firewall_rules_node_assignments.revision_id = $3
+           AND firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
+         RETURNING node_id"
+    ))
+    .bind(rollout_id)
+    .bind(revision)
+    .bind(previous)
+    .bind(&workers)
+    .fetch_all(&mut *tx)
+    .await?)
+}
+
+struct Completing<'c> {
+    tx: &'c mut PgConnection,
+    rollout_id: RolloutId,
+    adopted: Option<RevisionId>,
+}
+
+impl FailedItems for Completing<'_> {
+    type Error = sqlx::Error;
+
+    /// Unused: completion reads failures from [`PhaseStore::drain`], and
+    /// there's no failure budget ([`NO_FAILURE_BUDGET`]).
+    async fn failed(&mut self) -> Result<u64, sqlx::Error> {
+        Ok(0)
+    }
+}
+
+impl PhaseStore for Completing<'_> {
+    async fn lock_leasing(&mut self) -> Result<Option<Leasing>, sqlx::Error> {
+        let canary = sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT phase = $2
+             FROM firewall_rules_rollouts
+             WHERE id = $1
+               AND phase IN ($2, $3)
+             FOR UPDATE"
+        ))
+        .bind(self.rollout_id)
+        .bind(rollout_phase(HeaderPhase::Canary))
+        .bind(rollout_phase(HeaderPhase::Rolling))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(canary.map(|canary| Leasing {
+            canary,
+            failure_budget: NO_FAILURE_BUDGET,
+        }))
+    }
+
+    /// An unissued target on a deleted node isn't open.
+    async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
+        let (open, failed, any_done) = sqlx::query_as::<_, (bool, i64, bool)>(sql!(
+            "SELECT EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items i
+                        WHERE i.rollout_id = $1
+                          AND (i.phase = $3
+                               OR (i.phase = $2
+                                   AND (i.issued_at IS NOT NULL
+                                        OR EXISTS (
+                                            SELECT 1 FROM nodes n WHERE n.id = i.node_id))))),
+                    (SELECT count(*)
+                     FROM firewall_rules_rollout_items
+                     WHERE rollout_id = $1
+                       AND phase = $4),
+                    EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items
+                        WHERE rollout_id = $1
+                          AND phase = $5)"
+        ))
+        .bind(self.rollout_id)
+        .bind(ItemPhase::Pending.as_str())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(ItemPhase::Failed.as_str())
+        .bind(ItemPhase::Done.as_str())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(Drain {
+            open,
+            // count(*) is never negative.
+            failed: u64::try_from(failed).unwrap_or(0),
+            any_done,
+        })
+    }
+
+    /// Firewall rollouts don't pause on their own; only an operator pauses.
+    async fn write_paused(&mut self) -> Result<(), sqlx::Error> {
+        Err(sqlx::Error::Protocol(
+            "firewall rules rollouts don't pause on their own".into(),
+        ))
+    }
+
+    /// The shared rule lets failed items through, and an empty rollout drains,
+    /// so the evidence is [`targets_done`]. Under the header lock no target is
+    /// claimed, and none is in flight to requeue, so the pending ones are the
+    /// ones it skipped.
+    async fn write_completed(&mut self) -> Result<bool, sqlx::Error> {
+        if !targets_done(&mut *self.tx, self.rollout_id).await? {
+            return Ok(false);
+        }
+        let revision = sqlx::query_scalar::<_, RevisionId>(sql!(
+            "UPDATE firewall_rules_rollouts
+             SET phase = $2,
+                 unfinished_slot = NULL,
+                 finished_at = clock_timestamp(),
+                 updated_by_user_id = NULL
+             WHERE id = $1
+             RETURNING to_revision_id"
+        ))
+        .bind(self.rollout_id)
+        .bind(rollout_phase(HeaderPhase::Completed))
+        .fetch_one(&mut *self.tx)
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_control
+             SET enrollment_default_revision_id = $1
+             WHERE singleton"
+        ))
+        .bind(revision)
+        .execute(&mut *self.tx)
+        .await?;
+        // Every pending target is one `targets_done` skipped, even if its node
+        // has registered again since; `issued_at IS NULL` restates that it is
+        // unissued.
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_rollout_items
+             SET last_error = $3
+             WHERE rollout_id = $1
+               AND phase = $2
+               AND issued_at IS NULL"
+        ))
+        .bind(self.rollout_id)
+        .bind(ItemPhase::Pending.as_str())
+        .bind(SKIPPED_UNREGISTERED)
+        .execute(&mut *self.tx)
+        .await?;
+        self.adopted = Some(revision);
+        Ok(true)
+    }
+}

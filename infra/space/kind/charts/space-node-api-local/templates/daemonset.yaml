@@ -26,7 +26,7 @@ spec:
   # declares on the host network is a host port, and the scheduler will not
   # place a second pod with the same host port on the node. The port must stay
   # declared: the API's pod reflector reads the container port named `grpc`
-  # (crates/l40_api/api/src/controllers/substrate/kubernetes/caches.rs).
+  # (crates/l40_api/substrate/kubernetes/src/caches.rs).
   {{- include "space-node-service.updateStrategy" (dict "strategy" "deleteFirst") | nindent 2 }}
   template:
     metadata:
@@ -68,6 +68,9 @@ spec:
             - --role={{ $role }}
             - --listen=0.0.0.0:9800
             - --health-socket={{ include "space-node-service.healthSocket" $ctx }}
+            {{- if not (kindIs "invalid" .Values.openStreamDrainGraceSeconds) }}
+            - --open-stream-drain-grace-secs={{ .Values.openStreamDrainGraceSeconds | int }}
+            {{- end }}
           {{- include "space-node-service.restrictedContainer" . | nindent 10 }}
           ports:
             - name: grpc

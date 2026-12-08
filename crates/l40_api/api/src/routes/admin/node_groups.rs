@@ -13,8 +13,8 @@
 //! writes. `nodes.node_group_id` is likewise never set here — the
 //! cluster-controller mirror reconciler copies it from the live node label.
 
-use pplx_space_common_core::types::NodeGroupId;
-use pplx_space_common_core::types::OrgId;
+use pplx_space_node_model::NodeGroupId;
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 
 use std::str::FromStr;
 
@@ -25,11 +25,16 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use pplx_space_common_core::types::admin::{
+use pplx_space_admin_protocol::{
     AdminNodeGroupResponse, AssignOrgRequest, CreateNodeGroupRequest, SetCompatRequest,
     SetTemplatePolicyRequest,
 };
-use pplx_space_common_core::types::{NodeGroupTemplatePolicy, TemplateVisibility};
+use pplx_space_node_group_store::groups::lock_node_group;
+use pplx_space_node_model::NodeGroupTemplatePolicy;
+// Moved to the model crate so the cluster controller's node-group seed renders
+// the same summary; kept here so `routes::admin::node_groups` paths resolve.
+pub use pplx_space_node_model::group_state_summary;
+use pplx_space_template_model::TemplateVisibility;
 use uuid::Uuid;
 
 use super::audit::{self, AdminNodeGroupAuditEntry};
@@ -39,6 +44,23 @@ use super::support::{
 };
 use crate::middleware::auth::AuthUser;
 use crate::routes::AppState;
+
+/// Map a failure while waiting on `lock_generic_group_invariant` to a retryable
+/// `503 Service Unavailable`, even when a caller or role `statement_timeout`
+/// (`57014`) fires ahead of `lock_timeout` (`55P03`).
+fn invariant_lock_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
+    if err.kind() == DbErrorKind::QueryCanceled {
+        tracing::warn!(
+            error = %err,
+            "node-group mutation canceled while waiting on generic-group invariant lock; retryable"
+        );
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node-group mutation timed out waiting for a concurrent update; retry shortly",
+        );
+    }
+    db_error(err)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeGroupAction {
@@ -116,24 +138,6 @@ fn node_group_response(row: NodeGroupRow, compat_templates: Vec<String>) -> Admi
     }
 }
 
-/// Pre-rendered `org=… policy=… default=…` summary for audit entries.
-///
-/// `pub` because the node-group seed lives out of crate (the cluster
-/// controller's node-group labeler) and emits its own `space.admin.audit`
-/// entry. It has to render the *identical* summary or the trail forks: a
-/// consumer reading `to_state` positionally would see one term count for
-/// `node-group-create` and another for `node-group-seed-default`. Sharing the
-/// formatter makes that agreement structural instead of two literals that
-/// happen to match today.
-pub fn group_state_summary(
-    org_id: Option<OrgId>,
-    policy: NodeGroupTemplatePolicy,
-    default: bool,
-) -> String {
-    let org = org_id.map_or_else(|| "generic".to_string(), |id| id.to_string());
-    format!("org={org} policy={policy} default={default}")
-}
-
 fn row_state_summary(row: &NodeGroupRow) -> String {
     group_state_summary(row.org_id, row.template_policy, row.is_default)
 }
@@ -143,7 +147,7 @@ fn row_state_summary(row: &NodeGroupRow) -> String {
 async fn fetch_group_response(
     store: &AdminNodeGroupStore,
     node_group_id: NodeGroupId,
-) -> Result<Option<AdminNodeGroupResponse>, sqlx::Error> {
+) -> Result<Option<AdminNodeGroupResponse>, DbError> {
     let Some(row) = store.fetch(node_group_id).await? else {
         return Ok(None);
     };
@@ -158,10 +162,10 @@ async fn fetch_group_response(
 /// [`fetch_group_response`] with the miss/error cases already mapped onto
 /// ready-to-return responses, for the read-back that every handler performs.
 async fn fetch_group_or_error(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_group_id: NodeGroupId,
 ) -> Result<AdminNodeGroupResponse, Box<axum::response::Response>> {
-    let store = AdminNodeGroupStore::new(pool.clone());
+    let store = AdminNodeGroupStore::new(db.clone());
     match fetch_group_response(&store, node_group_id).await {
         Ok(Some(response)) => Ok(response),
         Ok(None) => Err(Box::new(
@@ -256,52 +260,90 @@ pub async fn create_node_group(
         )
         .into_response();
     }
-    // A dedicated group must not be the cluster's first node group.
+    let to_state = group_state_summary(request.org_id, template_policy, request.is_default);
+
+    // A dedicated group must never exist without at least one generic group.
     //
-    // Two things go wrong otherwise, and the second is why a doc note is not
+    // Two things go wrong otherwise, and the second is why a doc note isn't
     // enough. The labeler's `ensure_default_group` seeds the default generic
-    // group *only* while no non-default group exists, so an org-owned row
-    // created first blocks that seeding permanently — and no admin route can
-    // clear it, since the default can be neither deleted nor un-defaulted. The
-    // cluster is then latched with dedicated capacity and no generic group.
+    // group only while no non-default group exists, so an org-owned row
+    // created first blocks automatic seeding (`SeedBlockedByExistingGroups`)
+    // until an operator creates a generic group or deletes/releases the
+    // dedicated group, leaving the cluster with dedicated capacity and no
+    // generic group in the meantime.
     //
     // In that state a generic template resolves to an empty candidate set for
     // every org without dedicated capacity, which reports `unprovisioned` and
     // renders no boundary at all — so those sandboxes are held off the
     // dedicated nodes only by the taint, and the warm-pool claim has no
-    // candidate set to check an already-running pod against. Refusing the
-    // create is cheaper than defending that state everywhere downstream.
-    if request.org_id.is_some() {
-        match node_group_store::generic_node_group_exists(&state.pool).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "this cluster has no generic node group, so a dedicated group cannot be \
-                     created yet: it would block the default generic group from ever being \
-                     seeded. Create the default generic group first.",
-                )
-                .into_response();
-            }
-            Err(err) => {
-                tracing::error!(%err, "failed to check for an existing generic node group");
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to validate node-group provisioning order",
-                )
-                .into_response();
-            }
+    // candidate set to check an already-running pod against. Checking counts
+    // and inserting inside the same invariant-locked transaction prevents a
+    // concurrent `:assign-org` or `DELETE` on the last non-default generic
+    // group from racing this insert. Creating a generic group (`org_id = None`)
+    // only increases generic count, so it inserts directly without taking the
+    // invariant lock.
+    //
+    // Rolling-deploy note: pre-guard `space-api` replicas neither acquire
+    // `lock_generic_group_invariant` nor enforce the last-generic guard on
+    // `:assign-org` / `DELETE`, so pause node-group scope writes and drain
+    // in-flight writes before rolling across that boundary, then verify every
+    // writer runs the guarded build and `GET /admin/api/v1/node-groups` shows
+    // no dedicated group without a generic group before resuming scope writes.
+    let insert = if request.org_id.is_some() {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(err) => return db_error(err).into_response(),
+        };
+        if let Err(err) = node_group_store::acquire_generic_group_invariant_lock(&mut tx).await {
+            return invariant_lock_error(err).into_response();
         }
-    }
-
-    let insert = node_group_store::insert_node_group(
-        &state.pool,
-        &request.name,
-        request.org_id,
-        template_policy,
-        request.is_default,
-    )
-    .await;
+        let counts = match node_group_store::scope_counts_in_tx(&mut tx).await {
+            Ok(counts) => counts,
+            Err(err) => return db_error(err).into_response(),
+        };
+        if !counts.allows_creating_dedicated() {
+            let message = "this cluster has no generic node group, so a dedicated group cannot be \
+                 created yet: it would block the default generic group from ever being \
+                 seeded. Create the default generic group first.";
+            audit::record_node_group(AdminNodeGroupAuditEntry {
+                actor: &actor,
+                action: "node-group-create",
+                node_group_id: NodeGroupId::from_uuid(Uuid::nil()),
+                node_group_name: Some(request.name.as_str()),
+                from_state: None,
+                to_state: Some(&to_state),
+                success: false,
+                error: Some(message),
+            });
+            return api_error(StatusCode::CONFLICT, message).into_response();
+        }
+        match node_group_store::insert_node_group(
+            &mut tx,
+            &request.name,
+            request.org_id,
+            template_policy,
+            request.is_default,
+        )
+        .await
+        {
+            Ok(id) => {
+                if let Err(err) = tx.commit().await {
+                    return db_error(err).into_response();
+                }
+                Ok(id)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        node_group_store::insert_node_group(
+            &state.pool,
+            &request.name,
+            request.org_id,
+            template_policy,
+            request.is_default,
+        )
+        .await
+    };
     let node_group_id = match insert {
         Ok(id) => id,
         Err(err) => {
@@ -332,11 +374,7 @@ pub async fn create_node_group(
                 node_group_id: NodeGroupId::from_uuid(Uuid::nil()),
                 node_group_name: Some(request.name.as_str()),
                 from_state: None,
-                to_state: Some(&group_state_summary(
-                    request.org_id,
-                    template_policy,
-                    request.is_default,
-                )),
+                to_state: Some(&to_state),
                 success: false,
                 error: Some(&message),
             });
@@ -350,11 +388,7 @@ pub async fn create_node_group(
         node_group_id,
         node_group_name: Some(request.name.as_str()),
         from_state: None,
-        to_state: Some(&group_state_summary(
-            request.org_id,
-            template_policy,
-            request.is_default,
-        )),
+        to_state: Some(&to_state),
         success: true,
         error: None,
     });
@@ -419,7 +453,12 @@ async fn apply_assign_org(
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
-    let group = match node_group_store::lock_group_for_update(&mut tx, node_group_id).await {
+    if request.org_id.is_some()
+        && let Err(err) = node_group_store::acquire_generic_group_invariant_lock(&mut tx).await
+    {
+        return invariant_lock_error(err).into_response();
+    }
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -459,7 +498,7 @@ async fn apply_assign_org(
         .into_response();
     }
     if let Some(org_id) = request.org_id {
-        match node_group_store::org_exists_in_tx(&mut tx, org_id).await {
+        match pplx_space_accounts_store::organizations::organization_exists(&mut tx, org_id).await {
             Ok(true) => {}
             Ok(false) => {
                 audit_failure("unknown org");
@@ -471,7 +510,10 @@ async fn apply_assign_org(
 
     // Residue guard, under the same lock as the write: sandboxes still on
     // the group's nodes, then cached org-specific rootfs the change would
-    // strand. Both must be zero before the group can change hands.
+    // strand. Both must be zero before the group can change hands, and both
+    // run ahead of the last-generic-group invariant check so an occupied group
+    // keeps returning its structured drain-first payload (`sandboxes_active`,
+    // `sandboxes_local_snapshots`, `stranded_cached_templates`).
     let occupancy = match node_group_store::group_occupancy_in_tx(&mut tx, node_group_id).await {
         Ok(occupancy) => occupancy,
         Err(err) => return db_error(err).into_response(),
@@ -489,7 +531,9 @@ async fn apply_assign_org(
         )
             .into_response();
     }
-    let stranded = match node_group_store::stranded_cached_templates_in_tx(
+    // Cached generic rootfs never blocks: generic templates are placeable on
+    // any group.
+    let stranded = match pplx_space_node_template_inventory_store::stranded_org_specific_templates(
         &mut tx,
         node_group_id,
         request.org_id,
@@ -511,6 +555,21 @@ async fn apply_assign_org(
             })),
         )
             .into_response();
+    }
+    if group.org_id.is_none() && request.org_id.is_some() {
+        let counts = match node_group_store::scope_counts_in_tx(&mut tx).await {
+            Ok(counts) => counts,
+            Err(err) => return db_error(err).into_response(),
+        };
+        if !counts.allows_dedicating_generic() {
+            audit_failure("conflict: cannot dedicate the last generic node group");
+            return api_error(
+                StatusCode::CONFLICT,
+                "cannot dedicate the last generic node group; keep at least one \
+                 generic node group alongside org-dedicated node groups",
+            )
+            .into_response();
+        }
     }
 
     let reset_policy = matches!(group.template_policy, NodeGroupTemplatePolicy::Restricted);
@@ -565,11 +624,12 @@ async fn apply_set_default(
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
-    let incumbent = match node_group_store::lock_current_default_for_update(&mut tx).await {
+    let incumbent = match pplx_space_node_group_store::locks::lock_default_node_group(&mut tx).await
+    {
         Ok(incumbent) => incumbent,
         Err(err) => return db_error(err).into_response(),
     };
-    let group = match node_group_store::lock_group_for_update(&mut tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -667,7 +727,10 @@ pub async fn delete_node_group(
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
-    let group = match node_group_store::lock_group_for_update(&mut tx, node_group_id).await {
+    if let Err(err) = node_group_store::acquire_generic_group_invariant_lock(&mut tx).await {
+        return invariant_lock_error(err).into_response();
+    }
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -707,7 +770,24 @@ pub async fn delete_node_group(
         )
             .into_response();
     }
-    if let Err(err) = node_group_store::delete_group_in_tx(&mut tx, node_group_id).await {
+    if group.org_id.is_none() {
+        let counts = match node_group_store::scope_counts_in_tx(&mut tx).await {
+            Ok(counts) => counts,
+            Err(err) => return db_error(err).into_response(),
+        };
+        if !counts.allows_deleting_generic() {
+            audit_failure(
+                "conflict: cannot delete the last generic node group while dedicated groups exist",
+            );
+            return api_error(
+                StatusCode::CONFLICT,
+                "cannot delete the last generic node group while org-dedicated node \
+                 groups exist; delete or release org-dedicated node groups first",
+            )
+            .into_response();
+        }
+    }
+    if let Err(err) = pplx_space_node_group_store::delete_node_group(&mut tx, node_group_id).await {
         // The empty-group guard above can race a concurrent label mirror;
         // the nodes FK is the backstop.
         if violated_constraint(&err).as_deref() == Some("nodes_node_group_id_fkey") {
@@ -762,7 +842,7 @@ pub async fn set_template_policy(
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
-    let group = match node_group_store::lock_group_for_update(&mut tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -854,7 +934,7 @@ pub async fn set_compat(
         Ok(tx) => tx,
         Err(err) => return db_error(err).into_response(),
     };
-    let group = match node_group_store::lock_group_for_update(&mut tx, node_group_id).await {
+    let group = match lock_node_group(&mut tx, node_group_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node group not found").into_response();
@@ -893,7 +973,16 @@ pub async fn set_compat(
         .into_response();
     }
 
-    let known = match node_group_store::templates_by_names_in_tx(&mut tx, &names).await {
+    // `FOR SHARE` so the validation serializes against a concurrent visibility
+    // flip, which takes `FOR UPDATE` on the template row: without it a
+    // narrowing flip could commit between this read and the allowlist insert,
+    // leaving another org's org-specific template in the allowlist with no
+    // database constraint to catch it. With it, either this transaction sees
+    // the post-flip row and rejects, or the flip waits and its cross-org prune
+    // removes the freshly inserted row.
+    let known = match pplx_space_template_store::templates::share_lock_visibilities(&mut tx, &names)
+        .await
+    {
         Ok(rows) => rows,
         Err(err) => return db_error(err).into_response(),
     };

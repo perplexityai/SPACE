@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::rebindable_loopback;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{
@@ -293,7 +294,9 @@ async fn handshake_budget_releases_on_completion_failure_and_saturated_shutdown(
     env.put(CERT_ENV, cert.as_os_str());
     env.put(KEY_ENV, key.as_os_str());
     let mut builder = server_builder_from_environment(&env).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(rebindable_loopback())
+        .await
+        .unwrap();
     let address = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let observed = accepted.clone();

@@ -12,10 +12,13 @@
 //! a suspend superseded. Every function runs on the executor its caller
 //! passes, so it composes into the caller's transaction when there is one.
 
-use pplx_space_common_core::types::{NodeId, SandboxId, SubstrateKind};
+use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_common_core::sql;
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
+use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 /// Flip a woken sandbox to `started`/`on_node`. Returns whether the row
@@ -33,10 +36,10 @@ use uuid::Uuid;
 /// owner. No locking read precedes it; the `UPDATE` itself locks the row, so
 /// it can wait on a concurrent holder of that lock.
 pub async fn complete_wake(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     enforce_published_suspend_fence: bool,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let completed = sqlx::query_scalar::<_, bool>(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'started', placement = 'on_node'
@@ -58,7 +61,7 @@ pub async fn complete_wake(
     ))
     .bind(sandbox_id)
     .bind(enforce_published_suspend_fence)
-    .fetch_optional(executor)
+    .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(completed.is_some())
 }
@@ -90,7 +93,7 @@ fn fenced_completion_cas() -> String {
 }
 
 /// Complete a wake whose request was cancelled mid-flight, once the redrive
-/// found its execution routable ([`fenced_completion_cas`]). Returns whether
+/// found its execution routable (`fenced_completion_cas`). Returns whether
 /// the row flipped; `false` means the row moved on, a restore lease is still
 /// live, or the execution was replaced after the redrive checked it.
 ///
@@ -98,13 +101,13 @@ fn fenced_completion_cas() -> String {
 /// in `restoring`. Every precondition is re-checked in the `WHERE`; the caller
 /// holds no lock.
 pub async fn complete_redriven_wake(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let claimed = sqlx::query(sqlx::AssertSqlSafe(sql!(fenced_completion_cas())))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
-        .execute(executor)
+        .execute(executor.into_sqlx())
         .await?;
     Ok(claimed.rows_affected() > 0)
 }
@@ -121,16 +124,16 @@ pub async fn complete_redriven_wake(
 /// another access already cleared; callers re-read the lifecycle to tell them
 /// apart.
 pub async fn clear_command_ready_pending(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let result = sqlx::query(sql!(
         "UPDATE sandboxes
              SET command_ready_pending = FALSE
              WHERE id = $1 AND lifecycle = 'started' AND command_ready_pending"
     ))
     .bind(sandbox_id)
-    .execute(executor)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(result.rows_affected() > 0)
 }
@@ -144,13 +147,17 @@ pub async fn clear_command_ready_pending(
 ///
 /// Writes an **operation step**: the restore's ownership lease. Guarded by
 /// the lease token and its expiry only; the caller holds the sandbox row lock
-/// and has re-checked the lifecycle in the same transaction.
-pub async fn renew_restore_lease_for_execution_claim(
-    executor: impl sqlx::PgExecutor<'_>,
+/// and has re-checked the lifecycle in the same transaction. The caller must
+/// pass its open transaction.
+pub async fn renew_restore_lease_for_execution_claim<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
     ttl_secs: i64,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let renewed = sqlx::query_scalar::<_, bool>(sql!(
         "UPDATE sandboxes
                     SET restore_lease_expires_at =
@@ -163,7 +170,7 @@ pub async fn renew_restore_lease_for_execution_claim(
     .bind(sandbox_id)
     .bind(restore_lease_token)
     .bind(ttl_secs)
-    .fetch_optional(executor)
+    .fetch_optional(tx.into_sqlx())
     .await?;
     Ok(renewed.is_some())
 }
@@ -175,12 +182,16 @@ pub async fn renew_restore_lease_for_execution_claim(
 /// Writes an **observed projection**: the pod's node as Kubernetes reported
 /// it. No lifecycle predicate of its own; it relies on the caller's sandbox
 /// row lock and on the caller having just recorded the node on a still-active
-/// execution in the same transaction.
-pub async fn record_pod_node_placement(
-    executor: impl sqlx::PgExecutor<'_>,
+/// execution in the same transaction. The caller must pass its open
+/// transaction.
+pub async fn record_pod_node_placement<C>(
+    tx: &mut C,
     sandbox_id: SandboxId,
     node_id: NodeId,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     sqlx::query(sql!(
         "UPDATE sandboxes
                      SET active_node_id = $1,
@@ -196,7 +207,7 @@ pub async fn record_pod_node_placement(
     ))
     .bind(node_id)
     .bind(sandbox_id)
-    .execute(executor)
+    .execute(tx.into_sqlx())
     .await?;
     Ok(())
 }

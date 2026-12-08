@@ -4,12 +4,15 @@ receivers:
       grpc:
         endpoint: 0.0.0.0:4317
         max_recv_msg_size_mib: 4
+{{- $metrics := include "space-observability.metricsPipeline" . }}
+{{- $endpoint := .Values.gateway.metricsExport.endpoint }}
+{{- $metricsExporter := ternary "otlp_http/metrics" "otlp_http/prometheus" (not (empty $endpoint)) }}
 processors:
   memory_limiter:
     check_interval: 1s
     limit_mib: 256
     spike_limit_mib: 64
-  {{- if .Values.metrics.enabled }}
+  {{- if $metrics }}
   # Alpha; state is memory-only. One replica, no autoscaling or durable claim.
   delta_to_cumulative:
     max_stale: {{ .Values.gateway.maxStale }}
@@ -22,9 +25,9 @@ processors:
 exporters:
   {{- $queue := dict "enabled" true "num_consumers" 1 "queue_size" 128 }}
   {{- $retry := dict "enabled" true "initial_interval" "1s" "max_interval" "5s" "max_elapsed_time" "30s" }}
-  {{- if .Values.metrics.enabled }}
-  otlp_http/prometheus:
-    metrics_endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
+  {{- if $metrics }}
+  {{ $metricsExporter }}:
+    metrics_endpoint: {{ if $endpoint }}{{ $endpoint | quote }}{{ else }}http://prometheus:9090/api/v1/otlp/v1/metrics{{ end }}
     timeout: 3s
     sending_queue: {{ toJson $queue }}
     retry_on_failure: {{ toJson $retry }}
@@ -59,11 +62,11 @@ service:
                 host: 0.0.0.0
                 port: 8888
   pipelines:
-    {{- if .Values.metrics.enabled }}
+    {{- if $metrics }}
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, delta_to_cumulative, batch]
-      exporters: [otlp_http/prometheus]
+      exporters: [{{ $metricsExporter }}]
     {{- end }}
     {{- if .Values.traces.enabled }}
     traces:

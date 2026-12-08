@@ -180,12 +180,25 @@ fn required_operation<T: Clone>(operation: &Option<T>) -> Result<T, Status> {
         .ok_or_else(|| Status::invalid_argument("spaced operation payload is required"))
 }
 
+/// Concurrent Stats calls one sandbox-manager serves. Container stats polls
+/// beyond it are rejected, not queued: each poll repeats on the next period.
+pub(super) const STATS_CONCURRENCY_CAP: usize = 16;
+
 impl SandboxManagerService {
     pub(super) async fn stats(
         &self,
         request: Request<StatsRequest>,
     ) -> Result<Response<StatsResponse>, Status> {
         self.authorize_peer(&request, "Stats", ALLOW_SANDBOX_OBSERVER)?;
+        let _admitted = self
+            .stats_admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                Status::resource_exhausted(
+                    "sandbox-manager stats capacity exhausted; retry on the next poll",
+                )
+            })?;
         let sandbox = self.lookup_sandbox(&request.get_ref().sandbox_id)?;
         let id = &sandbox.id;
         let uid = sandbox
@@ -212,6 +225,9 @@ impl SandboxManagerService {
             slot: Some(slot),
             template: Some(sandbox.template.clone()),
             execution_only: false,
+            // Stats reads only cgroup figures. A node-manager without this
+            // mode answers the full inspection from the identity above.
+            cgroup_only: true,
         };
         let inspect_started = Instant::now();
         let inspect = match pplx_space_common_grpc::retry_grpc_status_with_context(
@@ -222,7 +238,10 @@ impl SandboxManagerService {
                 .with_grpc_timeout_metadata(request.metadata()),
             || {
                 let mut client = node_manager.clone();
-                let inspect_request = inspect_request.clone();
+                // A dial node-manager never answers is reported below, once
+                // per node, rather than by each attempt's client trace.
+                let mut inspect_request = tonic::Request::new(inspect_request.clone());
+                pplx_space_common_grpc::ExpectedConnectFailure.mark(&mut inspect_request);
                 async move { client.inspect_sandbox(inspect_request).await }
             },
         )
@@ -435,13 +454,29 @@ impl SandboxManagerService {
             let mut node_client = connect_node(&self.node_manager)
                 .await
                 .map_err(|e| Status::unavailable(format!("cannot connect to node-manager: {e}")))?;
+            // The request names guest memory; node-manager takes the host
+            // cgroup limit, which launch sets to the guest's memory plus the
+            // node's headroom. Sending the guest's value would leave the VM
+            // no headroom.
+            let cgroup_memory_mib = match req.memory_mib {
+                Some(guest_memory_mib) => {
+                    let policy = Self::node_sandbox_memory_policy(&mut node_client).await?;
+                    let limit = self
+                        .resolve_sandbox_memory_policy(guest_memory_mib, policy)
+                        .cgroup_memory_mib;
+                    Some(u32::try_from(limit).map_err(|_| {
+                        Status::internal(format!("sandbox cgroup memory exceeds u32: {limit} MiB"))
+                    })?)
+                }
+                None => None,
+            };
 
             node_client
                 .update_cgroup(pplx_space_node_mgr_client::proto::UpdateCgroupRequest {
                     execution_fence: sandbox.node_execution_fence(),
                     sandbox_id: sandbox.id.clone(),
                     vcpu_count: req.vcpu,
-                    memory_mib: req.memory_mib,
+                    memory_mib: cgroup_memory_mib,
                     pids_max: req.pids_max,
                 })
                 .await
@@ -457,15 +492,14 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedPingGuestRequest>,
     ) -> Result<Response<SpacedPingGuestResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::PingGuest.as_str(),
-            ALLOW_SANDBOX_OBSERVER,
-        )?;
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::PingGuest)?;
-        let sandbox = self.lookup_started_sandbox(&req.sandbox_id)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::PingGuest,
+            GuestWake::None,
+            &req.sandbox_id,
+        )?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.ping_guest().await?;
@@ -476,15 +510,14 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedGetStatusRequest>,
     ) -> Result<Response<SpacedGetStatusResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::GetStatus.as_str(),
-            ALLOW_SANDBOX_OBSERVER,
-        )?;
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::GetStatus)?;
-        let sandbox = self.lookup_started_sandbox(&req.sandbox_id)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::GetStatus,
+            GuestWake::None,
+            &req.sandbox_id,
+        )?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let status = client.get_status().await?;
@@ -512,7 +545,16 @@ impl SandboxManagerService {
             SpacedRpc::WaitReady,
             &peer,
         )?;
-        let sandbox = self.lookup_started_sandbox(&req.sandbox_id)?;
+        let timeout = proto_duration_to_std(req.timeout)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_BLOCKING_READY_TIMEOUT_SECS as u64));
+        let started_at = tokio::time::Instant::now();
+        // A sandbox still being created or started is waited for, for up to
+        // half the timeout: the caller learns it is ready when it is, rather
+        // than on its next poll, and a start that takes longer is still
+        // refused in time for the caller to try again.
+        let sandbox = self
+            .lookup_started_sandbox_after_start(&req.sandbox_id, started_at + timeout / 2)
+            .await?;
         if let Some(route_auth) = &route_auth {
             route_auth.authorize_sandbox(&sandbox)?;
         }
@@ -521,12 +563,12 @@ impl SandboxManagerService {
         } else {
             SpacedEndpointProofPolicy::Required
         };
-        let timeout = proto_duration_to_std(req.timeout)
-            .unwrap_or_else(|| Duration::from_secs(DEFAULT_BLOCKING_READY_TIMEOUT_SECS as u64));
         let client = self
             .connect_spaced_host_with_policy(&sandbox, endpoint_proof_policy)
             .await?;
-        let response = client.wait_ready(timeout).await?;
+        let response = client
+            .wait_ready(timeout.saturating_sub(started_at.elapsed()))
+            .await?;
         Ok(Response::new(SpacedWaitReadyResponse {
             guest_uptime: response.guest_uptime,
         }))
@@ -536,28 +578,21 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedStatRequest>,
     ) -> Result<Response<SpacedStatResponse>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Stat.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Stat)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Stat,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedStat",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client
             .stat_as_user(operation.path, parse_operation_user(operation.user)?)
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(stat_to_file_info(response)?))
     }
 
@@ -565,22 +600,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedListRequest>,
     ) -> Result<Response<BoxedStatusStream<SpacedFileInfo>>, Status> {
-        self.authorize_peer(&request, SpacedRpc::List.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::List)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::List,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedList",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
@@ -591,11 +619,11 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         // A missing directory can surface on the first entry rather than on
         // open, so entries get the same marking.
         let stream = futures_util::StreamExt::map(stream, |entry| {
-            entry.map_err(pplx_space_common_grpc::mark_guest_path_not_found)
+            entry.map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)
         });
         Ok(Response::new(fence_status_stream(
             forward_host_stream(stream, Ok),
@@ -607,22 +635,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedReadRequest>,
     ) -> Result<Response<BoxedStatusStream<SpacedFileChunk>>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Read.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Read)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Read,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedRead",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
@@ -634,9 +655,9 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(fence_status_stream(
-            forward_host_stream(stream, |chunk| Ok(SpacedFileChunk { data: chunk.data })),
+            forward_host_stream(stream, Ok),
             identity_token,
         )))
     }
@@ -716,31 +737,27 @@ impl SandboxManagerService {
         // Dropping the write on an identity change cancels it, so the guest
         // doesn't commit what it received.
         let response = tokio::select! {
-            response = write => response.map_err(pplx_space_common_grpc::mark_guest_path_not_found)?,
+            response = write => response.map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?,
             _ = identity_token.cancelled() => {
                 return Err(Status::aborted(
                     "sandbox execution identity changed while write was open",
                 ));
             }
         };
-        Ok(Response::new(SpacedWriteResponse {
-            bytes_written: response.bytes_written,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_write_batch(
         &self,
         request: Request<SpacedWriteBatchRequest>,
     ) -> Result<Response<SpacedWriteBatchResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::WriteBatch.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::WriteBatch)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::WriteBatch,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
         if operation.entries.len() > MAX_WRITE_BATCH_ENTRIES {
             return Err(Status::invalid_argument(format!(
@@ -748,54 +765,33 @@ impl SandboxManagerService {
                 operation.entries.len()
             )));
         }
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
-        let entries = operation
-            .entries
-            .into_iter()
-            .map(write_batch_entry_to_host)
-            .collect();
         let response = client
             .write_batch_as_user(
-                entries,
+                operation.entries,
                 operation.idempotency_key,
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
-        Ok(Response::new(SpacedWriteBatchResponse {
-            files_written: response.files_written,
-        }))
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_mkdir(
         &self,
         request: Request<SpacedMkdirRequest>,
     ) -> Result<Response<SpacedMkdirResponse>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Mkdir.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Mkdir)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Mkdir,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -806,7 +802,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedMkdirResponse {}))
     }
 
@@ -814,21 +810,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedRemoveRequest>,
     ) -> Result<Response<SpacedRemoveResponse>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Remove.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Remove)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Remove,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -839,7 +829,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedRemoveResponse {}))
     }
 
@@ -847,21 +837,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedRenameRequest>,
     ) -> Result<Response<SpacedRenameResponse>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Rename.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Rename)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Rename,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -872,7 +856,7 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await
-            .map_err(pplx_space_common_grpc::mark_guest_path_not_found)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(SpacedRenameResponse {}))
     }
 
@@ -880,22 +864,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedWatchRequest>,
     ) -> Result<Response<BoxedStatusStream<SpacedFileEvent>>, Status> {
-        self.authorize_peer(&request, SpacedRpc::Watch.as_str(), ALLOW_SANDBOX_OPERATOR)?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::Watch)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Watch,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedWatch",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let identity_token = self.route_stream_identity_token(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
@@ -905,8 +882,12 @@ impl SandboxManagerService {
                 pplx_space_spaced_host_client::WatchOptions {
                     recursive: operation.recursive,
                     include_metadata_events: operation.include_metadata_events,
-                    include_globs: pplx_space_spaced_common::parse_globs(operation.include_globs)?,
-                    exclude_globs: pplx_space_spaced_common::parse_globs(operation.exclude_globs)?,
+                    include_globs: pplx_space_spaced_guest_protocol::parse_globs(
+                        operation.include_globs,
+                    )?,
+                    exclude_globs: pplx_space_spaced_guest_protocol::parse_globs(
+                        operation.exclude_globs,
+                    )?,
                     use_default_excludes: operation.use_default_excludes,
                     user: parse_operation_user(operation.user)?,
                 },
@@ -922,25 +903,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedCreateWatcherRequest>,
     ) -> Result<Response<SpacedCreateWatcherResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::CreateWatcher.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::CreateWatcher)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::CreateWatcher,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client
@@ -949,115 +920,76 @@ impl SandboxManagerService {
                 pplx_space_spaced_host_client::WatchOptions {
                     recursive: operation.recursive,
                     include_metadata_events: operation.include_metadata_events,
-                    include_globs: pplx_space_spaced_common::parse_globs(operation.include_globs)?,
-                    exclude_globs: pplx_space_spaced_common::parse_globs(operation.exclude_globs)?,
+                    include_globs: pplx_space_spaced_guest_protocol::parse_globs(
+                        operation.include_globs,
+                    )?,
+                    exclude_globs: pplx_space_spaced_guest_protocol::parse_globs(
+                        operation.exclude_globs,
+                    )?,
                     use_default_excludes: operation.use_default_excludes,
                     user: parse_operation_user(operation.user)?,
                 },
             )
             .await?;
-        Ok(Response::new(SpacedCreateWatcherResponse {
-            watcher_id: response.watcher_id,
-            root: response.root,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_normalize_watch_root(
         &self,
         request: Request<SpacedNormalizeWatchRootRequest>,
     ) -> Result<Response<SpacedNormalizeWatchRootResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::NormalizeWatchRoot.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth = self.prepare_space_api_bridge(
+        let route = self.guest_route(
             &request,
-            &req.sandbox_id,
             SpacedRpc::NormalizeWatchRoot,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
         )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedNormalizeWatchRoot",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client
             .normalize_watch_root_as_user(operation.path, parse_operation_user(operation.user)?)
             .await?;
-        Ok(Response::new(SpacedNormalizeWatchRootResponse {
-            root: response.root,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_get_watcher_events(
         &self,
         request: Request<SpacedGetWatcherEventsRequest>,
     ) -> Result<Response<SpacedGetWatcherEventsResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::GetWatcherEvents.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::GetWatcherEvents)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::GetWatcherEvents,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedGetWatcherEvents",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client.get_watcher_events(operation.watcher_id).await?;
-        Ok(Response::new(SpacedGetWatcherEventsResponse {
-            events: response
-                .events
-                .into_iter()
-                .map(file_event_to_spaced)
-                .collect::<Result<_, Status>>()?,
-        }))
+        for event in &response.events {
+            file_event_kind_to_spaced(event.kind)?;
+        }
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_remove_watcher(
         &self,
         request: Request<SpacedRemoveWatcherRequest>,
     ) -> Result<Response<SpacedRemoveWatcherResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::RemoveWatcher.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::RemoveWatcher)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::RemoveWatcher,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client.remove_watcher(operation.watcher_id).await?;
@@ -1068,67 +1000,42 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedEnableFileChangesRequest>,
     ) -> Result<Response<SpacedEnableFileChangesResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::EnableFileChanges.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::EnableFileChanges)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::EnableFileChanges,
+            GuestWake::Mutating,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client
             .enable_file_changes_with_options_as_user(
                 operation.roots,
-                pplx_space_spaced_common::parse_globs(operation.include_globs)?,
-                pplx_space_spaced_common::parse_globs(operation.exclude_globs)?,
+                pplx_space_spaced_guest_protocol::parse_globs(operation.include_globs)?,
+                pplx_space_spaced_guest_protocol::parse_globs(operation.exclude_globs)?,
                 operation.use_default_excludes,
                 parse_operation_user(operation.user)?,
             )
             .await?;
-        Ok(Response::new(SpacedEnableFileChangesResponse {
-            observed_since: response.observed_since,
-        }))
+        Ok(Response::new(response))
     }
 
     pub(super) async fn spaced_disable_file_changes(
         &self,
         request: Request<SpacedDisableFileChangesRequest>,
     ) -> Result<Response<SpacedDisableFileChangesResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::DisableFileChanges.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth = self.prepare_space_api_bridge(
+        let route = self.guest_route(
             &request,
-            &req.sandbox_id,
             SpacedRpc::DisableFileChanges,
+            GuestWake::Mutating,
+            &req.sandbox_id,
         )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_authorized_guest_activity(
-                &route_auth,
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         client
@@ -1141,26 +1048,15 @@ impl SandboxManagerService {
         &self,
         request: Request<SpacedGetModifiedFilesRequest>,
     ) -> Result<Response<SpacedGetModifiedFilesResponse>, Status> {
-        self.authorize_peer(
-            &request,
-            SpacedRpc::GetModifiedFiles.as_str(),
-            ALLOW_SANDBOX_OPERATOR,
-        )?;
-        let wake_budget = grpc_timeout_budget(&request);
         let req = request.get_ref();
-        let route_auth =
-            self.prepare_space_api_bridge(&request, &req.sandbox_id, SpacedRpc::GetModifiedFiles)?;
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::GetModifiedFiles,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
         let operation = required_operation(&req.operation)?;
-        let sandbox = self
-            .ensure_active_for_read_only_guest_activity(
-                Some(route_auth.clone()),
-                &req.sandbox_id,
-                true,
-                wake_budget,
-                GuestActivityKind::Access,
-                "SpacedGetModifiedFiles",
-            )
-            .await?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
         let response = client
@@ -1171,29 +1067,12 @@ impl SandboxManagerService {
                 parse_operation_user(operation.user)?,
             )
             .await?;
-        Ok(Response::new(SpacedGetModifiedFilesResponse {
-            files: response
-                .files
-                .into_iter()
-                .map(|file| {
-                    Ok(SpacedModifiedFile {
-                        path: file.path,
-                        root: file.root,
-                        last_modified_at: file.last_modified_at,
-                        kinds: file
-                            .kinds
-                            .into_iter()
-                            .map(file_event_kind_to_spaced)
-                            .collect::<Result<_, Status>>()?,
-                    })
-                })
-                .collect::<Result<_, Status>>()?,
-            observed_since: response.observed_since,
-            retained_since: response.retained_since,
-            cursor: response.cursor,
-            monitoring_enabled: response.monitoring_enabled,
-            overflowed: response.overflowed,
-        }))
+        for file in &response.files {
+            for &kind in &file.kinds {
+                file_event_kind_to_spaced(kind)?;
+            }
+        }
+        Ok(Response::new(response))
     }
 }
 

@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use pplx_space_common_core::types::{PodUid, PositiveDuration, SandboxId, SandboxLifecycle};
+use pplx_space_durations::PositiveDuration;
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::DbError;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use uuid::Uuid;
 
 use super::*;
@@ -199,9 +202,9 @@ impl SandboxStore for FakeStore {
     async fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error> {
+    ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         if self.fail {
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         self.floors
             .lock()
@@ -214,7 +217,7 @@ impl SandboxStore for FakeStore {
             for (id, _floor) in floors {
                 let count = calls.entry(*id).or_insert(0);
                 if *count >= 1 && self.fail_recheck {
-                    return Err(sqlx::Error::PoolClosed);
+                    return Err(DbError::from(sqlx::Error::PoolClosed));
                 }
                 if (*count >= 1 && self.block_recheck) || (*count == 0 && self.block_scan) {
                     block = true;
@@ -266,6 +269,19 @@ fn restore_pod(
         node_name: node.map(str::to_string),
         terminating: false,
         is_restore: true,
+        terminal: false,
+        warm_pool: false,
+        created_at: None,
+    }
+}
+
+/// A fresh-create pod whose VM has exited: phase `Succeeded`, no restore
+/// annotation, outside the warm pool.
+fn terminal_pod(name: &str, uid: &str, sandbox_id: SandboxId) -> RestorePodSnapshot {
+    RestorePodSnapshot {
+        is_restore: false,
+        terminal: true,
+        ..restore_pod(name, uid, sandbox_id, Some("node-1"))
     }
 }
 
@@ -303,6 +319,9 @@ fn retired_state(lifecycle: SandboxLifecycle, replaced: bool) -> SandboxRestoreS
 fn config(dry_run: bool) -> ReconcilerConfig {
     ReconcilerConfig {
         enabled: true,
+        terminal_pods: false,
+        running_pods: false,
+        running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(900)),
         dry_run,
         interval: Duration::from_secs(60),
         threshold: PositiveDuration::new_panic(Duration::from_secs(300)),
@@ -338,6 +357,8 @@ fn config_from(vars: &[(&str, &str)]) -> ReconcilerConfig {
 fn config_defaults_to_disabled_dry_run() {
     let config = config_from(&[]);
     assert!(!config.enabled);
+    assert!(!config.terminal_pods);
+    assert!(!config.running_pods);
     assert!(config.dry_run);
     assert_eq!(config, ReconcilerConfig::default());
 }
@@ -346,6 +367,12 @@ fn config_defaults_to_disabled_dry_run() {
 fn config_reads_every_variable_from_the_environment() {
     let config = config_from(&[
         ("SPACE_ORPHANED_RESTORE_POD_GC_ENABLED", "true"),
+        ("SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS", "true"),
+        ("SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS", "true"),
+        (
+            "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
+            "1800",
+        ),
         ("SPACE_ORPHANED_RESTORE_POD_GC_DRY_RUN", "false"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_INTERVAL_SECS", "30"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_THRESHOLD_SECS", "600"),
@@ -361,6 +388,9 @@ fn config_reads_every_variable_from_the_environment() {
         config,
         ReconcilerConfig {
             enabled: true,
+            terminal_pods: true,
+            running_pods: true,
+            running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(1800)),
             dry_run: false,
             interval: Duration::from_secs(30),
             threshold: PositiveDuration::new_panic(Duration::from_secs(600)),
@@ -386,6 +416,10 @@ fn config_keeps_defaults_for_zero_or_invalid_values() {
             ("SPACE_ORPHANED_RESTORE_POD_GC_BATCH_SIZE", value),
             (
                 "SPACE_ORPHANED_RESTORE_POD_GC_TEARDOWN_STUCK_AFTER_SECS",
+                value,
+            ),
+            (
+                "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
                 value,
             ),
         ]);
@@ -744,7 +778,7 @@ fn unrecognized_row_is_skipped_even_when_otherwise_superseded() {
 #[test]
 fn from_pod_rejects_non_positive_generation() {
     use k8s_openapi::api::core::v1::Pod;
-    use pplx_space_common_core::kubernetes::{
+    use pplx_space_sandbox_pod::{
         SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION,
         SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION,
     };
@@ -1813,91 +1847,220 @@ async fn terminating_pod_seen_after_restart_is_tracked_for_stuck_teardown() {
 //
 // Exercises the real classify SQL (the `UNNEST` floors and execution
 // `LEFT JOIN`, the `managed_by` handling, the active generation, the
-// tombstone and unrecognized-lifecycle rows) against a throwaway Postgres.
+// tombstone rows) against a throwaway Postgres.
 // They fail without one unless `SPACE_TEST_DEPS_OPTIONAL` is set.
 // ---------------------------------------------------------------------------
 
 mod postgres_backed {
-    use pplx_space_common_core::sql;
-    use pplx_space_common_core::types::SandboxId;
-    use pplx_space_db_test_fixtures::try_pg_test_db;
+    use std::collections::BTreeMap;
+
+    use pplx_space_accounts::{NodeId, OrgId, UserId};
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+    use pplx_space_execution_spec::DiskIoLimits;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_postgres_pool::DbErrorKind;
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::create::{
+        SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+    };
+    use pplx_space_sandbox_store::ingest::{
+        SuspendedFinalizationCandidate, finalize_suspended, prune_census_absent_sandboxes,
+    };
+    use pplx_space_sandbox_store::k8s_executions::{
+        claim::{insert_creating_claim, reset_to_creating},
+        materialize::record_pod_metadata,
+        retire::{abandon_unmaterialized_create_claim, finish_generation},
+    };
+    use pplx_space_sandbox_store::restore_lease::claim_user_restore;
+    use pplx_space_sandbox_test_fixtures::{corrupt, other_release};
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use crate::orphaned_restore_pod_gc::RowLifecycle;
     use crate::orphaned_restore_pod_gc::backend::SandboxStore;
     use crate::orphaned_restore_pod_gc::store::SandboxDbStore;
-    use pplx_space_common_core::types::SandboxLifecycle;
+    use pplx_space_sandbox_model::SandboxLifecycle;
     use pplx_space_sandbox_portability::execution_supersession::ExecutionSupersessionRow;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-    const SEED_ORG_ID: &str = "00000000-0000-0000-0000-000000000001";
-    const SEED_USER_ID: &str = "00000000-0000-0000-0000-000000000010";
-
-    async fn insert_sandbox(
+    /// An older release recorded `generation`'s pod UID before the
+    /// `pod_materialized_at` record existed, and no backfill has stamped it
+    /// since: the reader counts it as materialized through the UID alone.
+    async fn recorded_before_materialization_record(
         pool: &PgPool,
-        id: Uuid,
-        managed_by: &str,
-        lifecycle: &str,
+        sandbox_id: Uuid,
+        generation: i64,
     ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, placement,
-                 network_policy_generation)
-             VALUES ($1, $2::uuid, $3::uuid, $4, $5, 'on_node', 1)"
-        ))
-        .bind(id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(managed_by)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+        let cleared = other_release::pod_recorded_before_materialization_record(
+            pool,
+            SandboxId::from_uuid(sandbox_id),
+            generation,
+        )
+        .await;
+        if cleared
+            .as_ref()
+            .is_err_and(|error| error.kind() == DbErrorKind::NotFound)
+        {
+            return Err(
+                format!("{sandbox_id}: generation {generation} has no recorded pod UID").into(),
+            );
+        }
+        cleared?;
         Ok(())
     }
 
-    async fn insert_active_execution(
-        pool: &PgPool,
-        sandbox_id: Uuid,
-        generation: i64,
-        pod_uid: Option<&str>,
-    ) -> TestResult {
-        insert_execution(pool, sandbox_id, generation, pod_uid, true).await
+    /// A worker of `managed_by` for the sandboxes to land on: a Kubernetes
+    /// worker registers as its Node.
+    async fn insert_node(pool: &PgPool, managed_by: SubstrateKind) -> TestResult<NodeId> {
+        let node_id = NodeId::new();
+        if managed_by == SubstrateKind::Kubernetes {
+            let mut tx = pool.begin().await?;
+            register_k8s_node(
+                &mut *tx,
+                K8sNodeRegistration {
+                    node_id,
+                    name: &format!("ip-test-{node_id}"),
+                    uid: &format!("uid-{node_id}"),
+                    role: NodeRole::Worker,
+                    address: Some("192.0.2.30"),
+                    state: "registered",
+                    manage_state: false,
+                    instance_id: None,
+                },
+                |_| {},
+            )
+            .await?;
+            tx.commit().await?;
+        } else {
+            register_node(
+                pool,
+                node_id,
+                &RegistryNodeWrite {
+                    address: Some("192.0.2.30"),
+                    role: NodeRole::Worker,
+                    managed_by,
+                    state: None,
+                    stamp_heartbeat: false,
+                },
+            )
+            .await?;
+        }
+        Ok(node_id)
     }
 
-    async fn insert_execution(
+    /// A `managed_by` sandbox a create placed on `node_id` and finished
+    /// `started`.
+    async fn create_started(
         pool: &PgPool,
-        sandbox_id: Uuid,
-        generation: i64,
-        pod_uid: Option<&str>,
-        active: bool,
+        node_id: NodeId,
+        id: Uuid,
+        managed_by: &str,
     ) -> TestResult {
-        let state = if active { "running" } else { "replaced" };
-        insert_execution_in_state(pool, sandbox_id, generation, pod_uid, active, state).await
-    }
-
-    async fn insert_execution_in_state(
-        pool: &PgPool,
-        sandbox_id: Uuid,
-        generation: i64,
-        pod_uid: Option<&str>,
-        active: bool,
-        state: &str,
-    ) -> TestResult {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active)
-             VALUES ($1, $2, $3, 'sandboxes', $4, $6, $5)"
-        ))
-        .bind(sandbox_id)
-        .bind(generation)
-        .bind(format!("space-sbx-{}-g{generation}", sandbox_id.simple()))
-        .bind(pod_uid)
-        .bind(active)
-        .bind(state)
-        .execute(pool)
+        let sandbox_id = SandboxId::from_uuid(id);
+        insert_unplaced(
+            pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by,
+                template: "base",
+                content_hash: "sha256:base",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            None,
+            0,
+        )
         .await?;
+        record_created_placement(pool, sandbox_id, node_id).await?;
+        if !finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node_id),
+            true,
+            None,
+        )
+        .await?
+        {
+            return Err(format!("{id}: the create was not finalized").into());
+        }
+        Ok(())
+    }
+
+    /// Claim execution `generation` of `sandbox_id`, then record its pod
+    /// running as `pod_uid` when there is one.
+    async fn claim_execution(
+        pool: &PgPool,
+        sandbox_id: Uuid,
+        generation: i64,
+        pod_uid: Option<&str>,
+    ) -> TestResult {
+        let id = SandboxId::from_uuid(sandbox_id);
+        insert_creating_claim(
+            pool,
+            id,
+            generation,
+            &format!("space-sbx-{}-g{generation}", sandbox_id.simple()),
+            "sandboxes",
+        )
+        .await?
+        .ok_or_else(|| format!("{sandbox_id}: generation {generation} was not claimed"))?;
+        if let Some(pod_uid) = pod_uid
+            && !record_pod_metadata(pool, id, generation, Some(pod_uid), Some("192.0.2.31")).await?
+        {
+            return Err(
+                format!("{sandbox_id}: generation {generation}'s pod was not recorded").into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Retire `sandbox_id`'s active execution `generation` as `state`.
+    async fn retire(pool: &PgPool, sandbox_id: Uuid, generation: i64, state: &str) -> TestResult {
+        if !finish_generation(pool, SandboxId::from_uuid(sandbox_id), generation, state).await? {
+            return Err(format!("{sandbox_id}: generation {generation} is not active").into());
+        }
+        Ok(())
+    }
+
+    /// The node reports `sandbox_id` suspended with no backup artifact: the
+    /// row goes `suspended` and its active execution, if any, retires as
+    /// `suspended`.
+    async fn publish_suspended(pool: &PgPool, sandbox_id: Uuid) -> TestResult {
+        let id = SandboxId::from_uuid(sandbox_id);
+        let mut tx = pool.begin().await?;
+        let finalized = finalize_suspended(
+            &mut *tx,
+            &[SuspendedFinalizationCandidate {
+                sandbox_id: id,
+                clear_marker: false,
+                published_artifact: None,
+                published_execution_identity: None,
+            }],
+        )
+        .await?;
+        if !finalized.iter().any(|(finalized, _)| *finalized == id) {
+            return Err(format!("{sandbox_id}: the suspend was not finalized").into());
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1906,7 +2069,10 @@ mod postgres_backed {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let store = SandboxDbStore::new(db.pool.clone());
+        let pool = &db.pool;
+        let store = SandboxDbStore::new(pool.clone());
+        let k8s_node = insert_node(pool, SubstrateKind::Kubernetes).await?;
+        let direct_node = insert_node(pool, SubstrateKind::Space).await?;
 
         let suspended = Uuid::now_v7();
         let started = Uuid::now_v7();
@@ -1915,26 +2081,56 @@ mod postgres_backed {
         // A soft-delete tombstone (`lifecycle = 'deleted'`) — a value
         // `SandboxLifecycle` has no variant for. Its presence in the batch must
         // NOT abort the query's decode; it is excluded so the caller reaps its
-        // pod via the row-absent (`SandboxMissing`) path.
+        // pod via the row-absent (`SandboxMissing`) path. A complete Direct
+        // census writes it.
         let deleted = Uuid::now_v7();
-        // A node-local lifecycle value with no `SandboxLifecycle` variant. It
-        // must come back as `Unrecognized` (skipped), not fail the batch.
+        // A lifecycle value with no `SandboxLifecycle` variant, standing in for
+        // stray lifecycle text. It must come back as `Unrecognized` (skipped),
+        // not fail the batch.
         let cleanup_required = Uuid::now_v7();
-        insert_sandbox(&db.pool, suspended, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, started, "k8s", "started").await?;
-        // A retired (inactive) execution at a higher generation comes back as
+        create_started(pool, k8s_node, suspended, "k8s").await?;
+        claim_execution(pool, suspended, 1, Some("uid-first")).await?;
+        retire(pool, suspended, 1, "replaced").await?;
+        claim_execution(pool, suspended, 2, Some("uid-old")).await?;
+        retire(pool, suspended, 2, "replaced").await?;
+        publish_suspended(pool, suspended).await?;
+        create_started(pool, k8s_node, started, "k8s").await?;
+        // A retired (inactive) execution at or above the floor comes back as
         // a row but must not be mistaken for the active one.
-        insert_execution(&db.pool, started, 4, Some("uid-retired"), false).await?;
-        insert_active_execution(&db.pool, started, 3, Some("uid-live")).await?;
-        insert_execution(&db.pool, suspended, 2, Some("uid-old"), false).await?;
-        insert_sandbox(&db.pool, non_k8s, "space", "suspended").await?;
-        insert_sandbox(&db.pool, deleted, "k8s", "deleted").await?;
-        insert_sandbox(&db.pool, cleanup_required, "k8s", "cleanup_required").await?;
+        claim_execution(pool, started, 1, Some("uid-first")).await?;
+        retire(pool, started, 1, "replaced").await?;
+        claim_execution(pool, started, 2, Some("uid-retired")).await?;
+        retire(pool, started, 2, "replaced").await?;
+        claim_execution(pool, started, 3, Some("uid-live")).await?;
+        create_started(pool, direct_node, non_k8s, "space").await?;
+        if !stamp_action_lifecycle(pool, SandboxId::from_uuid(non_k8s), ActionStamp::Suspend)
+            .await?
+        {
+            return Err("the Direct suspend stamp was refused".into());
+        }
+        create_started(pool, direct_node, deleted, "space").await?;
+        let mut tx = pool.begin().await?;
+        prune_census_absent_sandboxes(
+            &mut *tx,
+            direct_node,
+            &[SandboxId::from_uuid(deleted)],
+            "network-policy",
+        )
+        .await?;
+        tx.commit().await?;
+        create_started(pool, k8s_node, cleanup_required, "k8s").await?;
+        // Fails with `NotFound` when the cleanup_required row is gone.
+        corrupt::node_local_cleanup_status_as_lifecycle(
+            pool,
+            SandboxId::from_uuid(cleanup_required),
+        )
+        .await?;
+        recorded_before_materialization_record(pool, suspended, 2).await?;
 
         let states = store
             .classify_sandboxes(&[
                 (SandboxId::from_uuid(suspended), 2),
-                (SandboxId::from_uuid(started), 3),
+                (SandboxId::from_uuid(started), 2),
                 (SandboxId::from_uuid(non_k8s), 1),
                 (SandboxId::from_uuid(missing), 1),
                 (SandboxId::from_uuid(deleted), 1),
@@ -1966,8 +2162,8 @@ mod postgres_backed {
         assert_eq!(
             executions,
             vec![
+                ExecutionSupersessionRow::new(2, false, true, true),
                 ExecutionSupersessionRow::new(3, true, false, true),
-                ExecutionSupersessionRow::new(4, false, true, true),
             ]
         );
         // Non-k8s and unrecognized-lifecycle rows are present but
@@ -1991,7 +2187,9 @@ mod postgres_backed {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let store = SandboxDbStore::new(db.pool.clone());
+        let pool = &db.pool;
+        let store = SandboxDbStore::new(pool.clone());
+        let node = insert_node(pool, SubstrateKind::Kubernetes).await?;
 
         // A suspend finalization's shape: the pod's own execution retired as
         // `suspended` with a pod, nothing newer. Rows below the floor are
@@ -2003,25 +2201,48 @@ mod postgres_backed {
         // The active execution comes back even below the floor, so the
         // classifier always sees it.
         let active_below = Uuid::now_v7();
-        insert_sandbox(&db.pool, sandbox, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, empty, "k8s", "suspended").await?;
-        insert_sandbox(&db.pool, active_below, "k8s", "started").await?;
-        insert_active_execution(&db.pool, active_below, 2, Some("uid-a")).await?;
-        insert_execution_in_state(&db.pool, sandbox, 1, Some("uid-1"), false, "replaced").await?;
-        insert_execution_in_state(&db.pool, sandbox, 2, Some("uid-2"), false, "suspended").await?;
-        insert_execution_in_state(&db.pool, sandbox, 3, None, false, "replaced").await?;
-        // Materialized by the set-once record alone: its `pod_uid` was
-        // cleared after the pod ran.
-        insert_execution_in_state(&db.pool, sandbox, 4, None, false, "suspended").await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET pod_materialized_at = NOW()
-              WHERE sandbox_id = $1 AND generation = 4"
-        ))
-        .bind(sandbox)
-        .execute(&db.pool)
-        .await?;
-        insert_execution_in_state(&db.pool, empty, 1, Some("uid-e"), false, "suspended").await?;
+        create_started(pool, node, sandbox, "k8s").await?;
+        claim_execution(pool, sandbox, 1, Some("uid-1")).await?;
+        retire(pool, sandbox, 1, "replaced").await?;
+        claim_execution(pool, sandbox, 2, Some("uid-2")).await?;
+        publish_suspended(pool, sandbox).await?;
+        // A restore whose first claim never created a pod.
+        claim_user_restore(
+            pool,
+            SandboxId::from_uuid(sandbox),
+            60,
+            Uuid::now_v7(),
+            0,
+            None,
+        )
+        .await?
+        .ok_or("the restore claim was refused")?;
+        claim_execution(pool, sandbox, 3, None).await?;
+        if !abandon_unmaterialized_create_claim(pool, SandboxId::from_uuid(sandbox), 3, None)
+            .await?
+        {
+            return Err("generation 3 was not abandoned".into());
+        }
+        // Materialized by the set-once record alone: its pod UID was
+        // cleared after the pod was created, before the node reported the
+        // sandbox suspended again.
+        claim_execution(pool, sandbox, 4, None).await?;
+        if !record_pod_metadata(pool, SandboxId::from_uuid(sandbox), 4, Some("uid-4"), None).await?
+        {
+            return Err("generation 4's pod was not recorded".into());
+        }
+        if !reset_to_creating(pool, SandboxId::from_uuid(sandbox), 4, None).await? {
+            return Err("generation 4 was not reset".into());
+        }
+        publish_suspended(pool, sandbox).await?;
+        create_started(pool, node, empty, "k8s").await?;
+        claim_execution(pool, empty, 1, Some("uid-e")).await?;
+        publish_suspended(pool, empty).await?;
+        create_started(pool, node, active_below, "k8s").await?;
+        claim_execution(pool, active_below, 1, Some("uid-first")).await?;
+        retire(pool, active_below, 1, "replaced").await?;
+        claim_execution(pool, active_below, 2, Some("uid-a")).await?;
+        recorded_before_materialization_record(pool, sandbox, 2).await?;
 
         let states = store
             .classify_sandboxes(&[
@@ -2062,4 +2283,564 @@ mod postgres_backed {
         assert_eq!(a.active_generation(), Some(2));
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal pods
+// ---------------------------------------------------------------------------
+
+/// Restore and terminal pods only; `running_pods` off.
+fn terminal_scope(terminal_pods: bool) -> ScanScope {
+    ScanScope {
+        terminal_pods,
+        running_pods_created_before: None,
+    }
+}
+
+fn terminal_config(dry_run: bool) -> ReconcilerConfig {
+    ReconcilerConfig {
+        terminal_pods: true,
+        ..config(dry_run)
+    }
+}
+
+/// A terminal pod is reaped exactly when nothing owns it: no row, or a
+/// `suspended` row with no active execution.
+#[test]
+fn a_terminal_pod_is_orphaned_only_when_nothing_owns_it() {
+    use SandboxLifecycle as L;
+    assert_eq!(
+        classify_terminal_pod(None),
+        Disposition::Orphaned(OrphanReason::SandboxMissing)
+    );
+    for replaced in [false, true] {
+        assert_eq!(
+            classify_terminal_pod(Some(&retired_state(L::Suspended, replaced))),
+            Disposition::Orphaned(OrphanReason::SuspendedTerminalPod),
+            "replaced={replaced}"
+        );
+    }
+    assert_eq!(
+        classify_terminal_pod(Some(&state(L::Suspended, None))),
+        Disposition::Orphaned(OrphanReason::SuspendedTerminalPod)
+    );
+    for lifecycle in [
+        L::Created,
+        L::Creating,
+        L::Started,
+        L::Starting,
+        L::Stopped,
+        L::Stopping,
+        L::Paused,
+        L::Pausing,
+        L::Resuming,
+        L::Suspending,
+        L::Restoring,
+        L::Deleting,
+        L::Checkpointing,
+        L::Failed,
+        L::Quarantined,
+    ] {
+        for active in [None, Some(POD_GEN)] {
+            assert_eq!(
+                classify_terminal_pod(Some(&state(lifecycle, active))),
+                Disposition::Skip(SkipClass::TerminalPodOwned),
+                "{lifecycle:?} active={active:?}"
+            );
+        }
+    }
+    // A suspended row whose execution is still active: the suspend hasn't
+    // finished retiring it.
+    assert_eq!(
+        classify_terminal_pod(Some(&state(L::Suspended, Some(POD_GEN)))),
+        Disposition::Skip(SkipClass::TerminalPodOwned)
+    );
+    assert_eq!(
+        classify_terminal_pod(Some(&SandboxRestoreState {
+            lifecycle: RowLifecycle::Unrecognized,
+            executions: Vec::new(),
+        })),
+        Disposition::Skip(SkipClass::UnrecognizedRow)
+    );
+}
+
+/// A restore pod whose VM exited after a later suspend is the capture-admitted
+/// shape for a running pod, but holds nothing once terminal: with
+/// `terminal_pods` on it is reaped, and off it keeps the restore verdict.
+#[test]
+fn a_terminal_restore_pod_on_a_suspended_row_is_reaped_only_with_terminal_pods() {
+    let sid = sandbox_id();
+    let pod = RestorePodSnapshot {
+        terminal: true,
+        ..restore_pod("sbx-a", "uid-a", sid, Some("node-1"))
+    };
+    let suspended = retired_state(SandboxLifecycle::Suspended, false);
+    assert_eq!(
+        classify_pod(Some(&suspended), &pod, POD_GEN, terminal_scope(false)),
+        Disposition::Skip(SkipClass::CaptureAdmitted)
+    );
+    assert_eq!(
+        classify_pod(Some(&suspended), &pod, POD_GEN, terminal_scope(true)),
+        Disposition::Orphaned(OrphanReason::SuspendedTerminalPod)
+    );
+    // A running restore pod keeps the restore verdict either way.
+    let running = restore_pod("sbx-a", "uid-a", sid, Some("node-1"));
+    assert_eq!(
+        classify_pod(Some(&suspended), &running, POD_GEN, terminal_scope(true)),
+        Disposition::Skip(SkipClass::CaptureAdmitted)
+    );
+    // A restore pod the restore verdict reaps is reaped whatever the switch.
+    let missing = classify_pod(None, &running, POD_GEN, terminal_scope(false));
+    assert_eq!(missing, Disposition::Orphaned(OrphanReason::SandboxMissing));
+}
+
+#[test]
+fn from_pod_reads_the_phase_and_the_warm_pool_label() {
+    use k8s_openapi::api::core::v1::{Pod, PodStatus};
+    use pplx_space_sandbox_pod::{SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM};
+    let pod_with = |phase: &str, warm: bool| {
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("sbx-a".to_string());
+        pod.metadata.uid = Some("uid-a".to_string());
+        if warm {
+            pod.metadata.labels = Some(
+                [(
+                    SANDBOX_POOL_ROLE_KEY.to_string(),
+                    SANDBOX_POOL_ROLE_WARM.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+            );
+        }
+        pod.status = Some(PodStatus {
+            phase: Some(phase.to_string()),
+            ..PodStatus::default()
+        });
+        RestorePodSnapshot::from_pod(&SandboxPodView::from(pod))
+    };
+    for (phase, terminal) in [
+        ("Succeeded", true),
+        ("Failed", true),
+        ("Running", false),
+        ("Pending", false),
+    ] {
+        let snap = pod_with(phase, false);
+        assert_eq!(snap.terminal, terminal, "{phase}");
+        assert!(!snap.warm_pool, "{phase}");
+        assert_eq!(snap.is_scanned(terminal_scope(true)), terminal, "{phase}");
+        assert!(!snap.is_scanned(terminal_scope(false)), "{phase}");
+    }
+    let warm = pod_with("Succeeded", true);
+    assert!(warm.terminal && warm.warm_pool);
+    assert!(
+        !warm.is_scanned(terminal_scope(true)),
+        "the warm-pool sweep owns warm pods"
+    );
+}
+
+/// The idle or timeout delete: the row is gone and the pod stays `Completed`.
+#[tokio::test]
+async fn a_terminal_pod_whose_sandbox_was_deleted_is_reaped() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![terminal_pod("sbx-a", "uid-a", sid)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.delete_requested, 1);
+    let deletes = r.pod_backend.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].pod_name, "sbx-a");
+    assert_eq!(deletes[0].pod_uid.as_str(), "uid-a");
+    assert_eq!(deletes[0].resource_version.as_deref(), Some("100"));
+}
+
+/// The idle or timeout suspend: the row is `suspended`, its execution retired
+/// as `suspended`, and the pod stays `Completed`.
+#[tokio::test]
+async fn a_terminal_pod_whose_sandbox_suspended_is_reaped() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![terminal_pod("sbx-a", "uid-a", sid)]);
+    let store = FakeStore::default().with(sid, retired_state(SandboxLifecycle::Suspended, false));
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.delete_requested, 1);
+    assert_eq!(r.pod_backend.deletes().len(), 1);
+}
+
+#[tokio::test]
+async fn terminal_pods_are_left_alone_with_the_switch_off() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![terminal_pod("sbx-a", "uid-a", sid)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 0);
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A terminal pod something still owns, and a terminal pod of the warm pool,
+/// are never deleted; nor is one too young to have outlasted the threshold.
+#[tokio::test]
+async fn owned_warm_or_young_terminal_pods_are_never_reaped() {
+    let stopped = sandbox_id();
+    let warm = sandbox_id();
+    let young = sandbox_id();
+    let pods = FakePods::new(vec![
+        terminal_pod("sbx-stopped", "uid-stopped", stopped),
+        RestorePodSnapshot {
+            warm_pool: true,
+            ..terminal_pod("sbx-warm", "uid-warm", warm)
+        },
+        terminal_pod("sbx-young", "uid-young", young),
+    ]);
+    let store = FakeStore::default().with(stopped, state(SandboxLifecycle::Stopped, Some(POD_GEN)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-stopped", base - Duration::from_secs(301));
+    r.observe_since("uid-warm", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 2, "the warm pod isn't scanned");
+    assert_eq!(report.skipped.get(&SkipClass::TerminalPodOwned), Some(&1));
+    assert_eq!(report.too_young, 1);
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A terminal pod the re-read finds is no longer one this loop scans (here,
+/// the warm pool took it over) is a changed identity: it is left alone before
+/// the owning row is read again.
+#[tokio::test]
+async fn a_terminal_pod_whose_identity_changed_on_the_fresh_read_is_left_alone() {
+    let sid = sandbox_id();
+    let pod = terminal_pod("sbx-a", "uid-a", sid);
+    let pods = FakePods::new(vec![pod.clone()]).with_fresh(
+        "sbx-a",
+        FreshRead::Replace(Box::new(RestorePodSnapshot {
+            warm_pool: true,
+            ..pod
+        })),
+    );
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
+    assert_eq!(
+        r.store.calls.lock().expect("calls lock").get(&sid),
+        Some(&1),
+        "only the scan reads the row; a changed identity is never rechecked"
+    );
+}
+
+/// A row recreated or resumed between the scan and the delete stops the
+/// delete: the recheck classifies the terminal pod from Postgres again.
+#[tokio::test]
+async fn a_terminal_pod_whose_row_reappears_on_recheck_is_left_alone() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![terminal_pod("sbx-a", "uid-a", sid)]);
+    let store = FakeStore::default()
+        .with(sid, retired_state(SandboxLifecycle::Suspended, false))
+        .with_recheck(sid, state(SandboxLifecycle::Restoring, Some(POD_GEN + 1)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Running pods
+// ---------------------------------------------------------------------------
+
+/// The age floor `running_config` sets.
+const RUNNING_MIN_AGE: Duration = Duration::from_secs(900);
+
+fn running_config(dry_run: bool) -> ReconcilerConfig {
+    ReconcilerConfig {
+        running_pods: true,
+        running_pod_min_age: PositiveDuration::new_panic(RUNNING_MIN_AGE),
+        ..config(dry_run)
+    }
+}
+
+/// A running fresh-create pod created `age` ago.
+fn running_pod(name: &str, uid: &str, sandbox_id: SandboxId, age: Duration) -> RestorePodSnapshot {
+    RestorePodSnapshot {
+        is_restore: false,
+        created_at: Some(jiff::Timestamp::now() - age),
+        ..restore_pod(name, uid, sandbox_id, Some("node-1"))
+    }
+}
+
+/// Old enough for `running_config`'s floor, with margin.
+const OLD: Duration = Duration::from_secs(3600);
+
+/// A running pod is reaped exactly when its row is gone; a row in any
+/// lifecycle, or one this loop can't read, keeps it.
+#[test]
+fn a_running_pod_is_orphaned_only_when_its_row_is_gone() {
+    use SandboxLifecycle as L;
+    assert_eq!(
+        classify_running_pod(None),
+        Disposition::Orphaned(OrphanReason::SandboxMissing)
+    );
+    for lifecycle in [
+        L::Created,
+        L::Creating,
+        L::Started,
+        L::Starting,
+        L::Stopped,
+        L::Stopping,
+        L::Paused,
+        L::Pausing,
+        L::Resuming,
+        L::Suspended,
+        L::Suspending,
+        L::Restoring,
+        L::Deleting,
+        L::Checkpointing,
+        L::Failed,
+        L::Quarantined,
+    ] {
+        for active in [None, Some(POD_GEN)] {
+            assert_eq!(
+                classify_running_pod(Some(&state(lifecycle, active))),
+                Disposition::Skip(SkipClass::RunningPodOwned),
+                "{lifecycle:?} active={active:?}"
+            );
+        }
+    }
+    assert_eq!(
+        classify_running_pod(Some(&SandboxRestoreState {
+            lifecycle: RowLifecycle::Unrecognized,
+            executions: Vec::new(),
+        })),
+        Disposition::Skip(SkipClass::RunningPodOwned)
+    );
+}
+
+/// The running scope takes only running or pending pods that are neither
+/// restore nor warm-pool pods and are older than the floor; it is empty with
+/// the switch off.
+#[test]
+fn the_running_scope_takes_only_old_non_restore_pods_outside_the_warm_pool() {
+    let sid = sandbox_id();
+    let on = running_config(false).scan_scope(jiff::Timestamp::now());
+    let off = config(false).scan_scope(jiff::Timestamp::now());
+    let old = running_pod("sbx-a", "uid-a", sid, OLD);
+    assert!(old.is_scanned(on));
+    assert!(!old.is_scanned(off), "the switch is off");
+    let young = running_pod("sbx-a", "uid-a", sid, Duration::from_secs(60));
+    assert!(!young.is_scanned(on), "younger than the floor");
+    let undated = RestorePodSnapshot {
+        created_at: None,
+        ..old.clone()
+    };
+    assert!(!undated.is_scanned(on), "no creation time to age");
+    let warm = RestorePodSnapshot {
+        warm_pool: true,
+        ..old.clone()
+    };
+    assert!(!warm.is_scanned(on), "the warm-pool sweep owns warm pods");
+    let terminal = RestorePodSnapshot {
+        terminal: true,
+        ..old.clone()
+    };
+    assert!(
+        !terminal.is_scanned(on),
+        "a terminal pod is in the terminal scope only"
+    );
+    let restore = RestorePodSnapshot {
+        is_restore: true,
+        ..old
+    };
+    assert!(!restore.is_running_scanned(on));
+    // A restore pod keeps its own verdict, so a row that owns it can still
+    // supersede it.
+    assert_eq!(
+        classify_pod(
+            Some(&state(SandboxLifecycle::Started, Some(POD_GEN + 1))),
+            &restore,
+            POD_GEN,
+            on,
+        ),
+        Disposition::Orphaned(OrphanReason::RowReverted)
+    );
+}
+
+/// The shape a delete leaves when its teardown never reached the pod: the row
+/// is gone and the pod keeps running. It is deleted under its UID and
+/// resourceVersion.
+#[tokio::test]
+async fn a_running_pod_whose_sandbox_was_deleted_is_reaped() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.delete_requested, 1);
+    let deletes = r.pod_backend.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].pod_name, "sbx-a");
+    assert_eq!(deletes[0].pod_uid.as_str(), "uid-a");
+    assert_eq!(deletes[0].resource_version.as_deref(), Some("100"));
+}
+
+#[tokio::test]
+async fn running_pods_are_left_alone_with_the_switch_off() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        terminal_config(false),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.scanned, 0);
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A running pod whose row exists, a warm-pool pod, a pod younger than the
+/// age floor and an orphan not yet observed for the threshold are never
+/// deleted, and dry-run deletes nothing.
+#[tokio::test]
+async fn owned_warm_young_or_unaged_running_pods_are_never_reaped() {
+    let owned = sandbox_id();
+    let warm = sandbox_id();
+    let young = sandbox_id();
+    let fresh = sandbox_id();
+    let pods = FakePods::new(vec![
+        running_pod("sbx-owned", "uid-owned", owned, OLD),
+        RestorePodSnapshot {
+            warm_pool: true,
+            ..running_pod("sbx-warm", "uid-warm", warm, OLD)
+        },
+        running_pod("sbx-young", "uid-young", young, Duration::from_secs(60)),
+        running_pod("sbx-fresh", "uid-fresh", fresh, OLD),
+    ]);
+    let store = FakeStore::default().with(owned, state(SandboxLifecycle::Started, Some(POD_GEN)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    for uid in ["uid-owned", "uid-warm", "uid-young"] {
+        r.observe_since(uid, base - Duration::from_secs(301));
+    }
+
+    let report = r.tick().await;
+
+    assert_eq!(
+        report.scanned, 2,
+        "neither the warm nor the young pod is scanned"
+    );
+    assert_eq!(report.skipped.get(&SkipClass::RunningPodOwned), Some(&1));
+    assert_eq!(
+        report.too_young, 1,
+        "the unaged orphan waits for the threshold"
+    );
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+#[tokio::test]
+async fn a_running_orphan_is_only_reported_in_dry_run() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(true),
+        pods,
+        FakeStore::default(),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.reaped, 1, "counted as would-reap");
+    assert!(r.pod_backend.deletes().is_empty());
+}
+
+/// A row that reappears between the scan and the delete stops it: the
+/// recheck classifies the running pod from Postgres again.
+#[tokio::test]
+async fn a_running_pod_whose_row_reappears_on_recheck_is_left_alone() {
+    let sid = sandbox_id();
+    let pods = FakePods::new(vec![running_pod("sbx-a", "uid-a", sid, OLD)]);
+    let store =
+        FakeStore::default().with_recheck(sid, state(SandboxLifecycle::Started, Some(POD_GEN)));
+    let base = Instant::now();
+    let mut r = reconciler(
+        running_config(false),
+        pods,
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
 }

@@ -78,7 +78,6 @@ fn listed_sandbox_info(
 }
 
 async fn handle_list(client: &mut SandboxClient) {
-    let template_hashes = template_hashes(client).await;
     let listed = pplx_space_sbx_mgr_client::list_all_sandboxes(client)
         .await
         .unwrap_or_else(|error| exit_error(error));
@@ -117,32 +116,10 @@ async fn handle_list(client: &mut SandboxClient) {
         .map(|response| response.into_inner().usage_bytes)
         .unwrap_or_default();
 
-    println!(
-        "{}",
-        sandbox_list_table(&template_hashes, &sandboxes, &disk_usage)
-    );
+    println!("{}", sandbox_list_table(&sandboxes, &disk_usage));
 }
 
-async fn template_hashes(client: &mut SandboxClient) -> HashMap<String, String> {
-    client
-        .list_templates(ListTemplatesRequest::default())
-        .await
-        .ok()
-        .map(|r| {
-            r.into_inner()
-                .templates
-                .into_iter()
-                .map(|t| (t.id, t.sha256))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn sandbox_list_table(
-    template_hashes: &HashMap<String, String>,
-    sandboxes: &[SandboxInfo],
-    disk_usage: &HashMap<String, u64>,
-) -> Table {
+fn sandbox_list_table(sandboxes: &[SandboxInfo], disk_usage: &HashMap<String, u64>) -> Table {
     let mut table = Table::new();
     table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(vec![
@@ -166,17 +143,13 @@ fn sandbox_list_table(
     ]);
 
     for sandbox in sandboxes {
-        table.add_row(sandbox_list_row(template_hashes, disk_usage, sandbox));
+        table.add_row(sandbox_list_row(disk_usage, sandbox));
     }
 
     table
 }
 
-fn sandbox_list_row(
-    template_hashes: &HashMap<String, String>,
-    disk_usage: &HashMap<String, u64>,
-    sandbox: &SandboxInfo,
-) -> Vec<String> {
+fn sandbox_list_row(disk_usage: &HashMap<String, u64>, sandbox: &SandboxInfo) -> Vec<String> {
     let auto_policy = sandbox
         .auto_lifecycle
         .as_ref()
@@ -191,7 +164,7 @@ fn sandbox_list_row(
         sandbox_label(&sandbox.sandbox_id),
         sandbox.runtime.clone().unwrap_or_else(|| "fc".into()),
         sandbox
-            .observed_lifecycle()
+            .observed_status()
             .map(|state| state.label().to_string())
             .unwrap_or_else(|_| "unknown".into()),
         sandbox_health(sandbox),
@@ -202,7 +175,7 @@ fn sandbox_list_row(
         sandbox.template.clone().unwrap_or_else(|| "-".into()),
         auto_policy.unwrap_or_else(|| "-".into()),
         next_auto_event,
-        template_hash_display(sandbox, template_hashes),
+        template_hash_display(sandbox),
         optional_u32(sandbox.pid),
         disk_usage
             .get(&sandbox.sandbox_id)
@@ -216,10 +189,7 @@ fn sandbox_list_row(
     ]
 }
 
-fn template_hash_display(
-    sandbox: &SandboxInfo,
-    template_hashes: &HashMap<String, String>,
-) -> String {
+fn template_hash_display(sandbox: &SandboxInfo) -> String {
     let Some(image_hash) = sandbox.image_hash.as_ref() else {
         return "-".into();
     };
@@ -227,23 +197,17 @@ fn template_hash_display(
         .strip_prefix("sha256:")
         .or_else(|| image_hash.strip_prefix("blake3:"))
         .unwrap_or(image_hash);
-    let short = hash_display.chars().take(12).collect::<String>();
-    let matches_current = template_hashes
-        .get(sandbox.template.as_deref().unwrap_or(""))
-        .is_some_and(|h| h == image_hash);
-    if matches_current {
-        short
-    } else {
-        format!("{short}*")
-    }
+    hash_display.chars().take(12).collect()
 }
 
 fn sandbox_health(sandbox: &SandboxInfo) -> String {
-    if !sandbox.observed_lifecycle().is_ok_and(|state| {
+    if !sandbox.observed_status().is_ok_and(|status| {
         matches!(
-            state,
-            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started
-                | pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused
+            status.unowned(),
+            Some(
+                pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started
+                    | pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused
+            )
         )
     }) {
         return "-".into();
@@ -277,7 +241,7 @@ async fn handle_stats(client: &mut SandboxClient, sandbox_id: SandboxSelector) {
     println!(
         "Sandbox: {short_id}  ({})",
         sandbox
-            .observed_lifecycle()
+            .observed_status()
             .map(|state| state.label())
             .unwrap_or("unknown")
     );

@@ -20,14 +20,19 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use pplx_space_common_core::types::{MaterializationMode, SnapshotArtifact};
-use pplx_space_common_jobs::{Job, JobError, JobFailureReason};
+use crate::materialization::MaterializationMode;
+use pplx_space_artifact_model::SnapshotArtifact;
+use pplx_space_volmgr_store::jobs::{Job, JobError, JobFailureReason};
 
 use crate::codec_admission::CodecPermit;
 
 use super::{
-    CompletingWrite, TransferExecutor, TransferPayload, TransferPhase,
-    emit_transfer_phase_duration, transfer_artifact_tag,
+    TransferExecutor, TransferPayload, TransferPhase, emit_transfer_phase_duration,
+    transfer_artifact_tag,
+};
+
+pub(super) use pplx_space_zstd_stream::{
+    CappedDecode, DecodedOutputCap, is_output_cap_exceeded, over_cap_or,
 };
 
 // Legitimate `metadata` and `vmstate` objects are tens of KiB on the wire and
@@ -80,108 +85,6 @@ impl DecodeGate {
             Self::Permit(permit) => (permit, None),
             Self::Capped => (None, Some(CLASS_BYPASS_MAX_DECODED_BYTES)),
         }
-    }
-}
-
-/// Outcome of a decode pass that may have run under an output cap.
-#[derive(Debug)]
-pub(super) enum CappedDecode<T> {
-    Complete(T),
-    /// The pass hit its cap. Its partial output has been discarded and its
-    /// input is intact, so the caller can restart it under a permit.
-    OverCap,
-}
-
-#[cfg(test)]
-impl<T> CappedDecode<T> {
-    pub(super) fn expect_complete(self) -> T {
-        match self {
-            Self::Complete(value) => value,
-            Self::OverCap => panic!("decode unexpectedly exceeded its output cap"),
-        }
-    }
-}
-
-/// The payload of the `io::Error` a [`DecodedOutputCap`] raises, so callers
-/// can tell an overflow apart from a real I/O or decode failure after it has
-/// crossed the zstd and crypto layers.
-#[derive(Debug, thiserror::Error)]
-#[error("decoded output exceeded the {max_bytes}-byte cap for an unadmitted decode")]
-struct DecodedOutputCapExceeded {
-    max_bytes: u64,
-}
-
-/// Write adapter that fails once more than `max_bytes` would pass through.
-/// A `None` cap passes everything.
-pub(super) struct DecodedOutputCap<W> {
-    inner: W,
-    max_bytes: Option<u64>,
-    written: u64,
-}
-
-impl<W> DecodedOutputCap<W> {
-    pub(super) fn new(inner: W, max_bytes: Option<u64>) -> Self {
-        Self {
-            inner,
-            max_bytes,
-            written: 0,
-        }
-    }
-}
-
-/// Whether `error`, possibly re-raised or wrapped as a source by an outer
-/// writer or decoder, came from a [`DecodedOutputCap`] overflow.
-pub(super) fn is_output_cap_exceeded(error: &std::io::Error) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = current {
-        if error.is::<DecodedOutputCapExceeded>() {
-            return true;
-        }
-        // `io::Error::source` skips its own payload, so step into it.
-        current = match error.downcast_ref::<std::io::Error>() {
-            Some(io) => io.get_ref().map(|inner| inner as _),
-            None => error.source(),
-        };
-    }
-    false
-}
-
-impl<W: Write> Write for DecodedOutputCap<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(max_bytes) = self.max_bytes {
-            // Refuse the whole buffer rather than writing a prefix: the
-            // output is discarded on overflow anyway.
-            let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-            if self.written.saturating_add(len) > max_bytes {
-                return Err(std::io::Error::other(DecodedOutputCapExceeded {
-                    max_bytes,
-                }));
-            }
-        }
-        let n = self.inner.write(buf)?;
-        self.written = self
-            .written
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl<W: CompletingWrite> CompletingWrite for DecodedOutputCap<W> {
-    fn complete(self) -> std::io::Result<()> {
-        self.inner.complete()
-    }
-}
-
-/// Lift a [`DecodedOutputCap`] overflow out of an I/O result.
-pub(super) fn over_cap_or<T>(result: std::io::Result<T>) -> std::io::Result<CappedDecode<T>> {
-    match result {
-        Ok(value) => Ok(CappedDecode::Complete(value)),
-        Err(error) if is_output_cap_exceeded(&error) => Ok(CappedDecode::OverCap),
-        Err(error) => Err(error),
     }
 }
 

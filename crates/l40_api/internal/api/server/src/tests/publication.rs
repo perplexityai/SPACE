@@ -30,10 +30,12 @@ async fn publication_requires_authenticated_authority_before_any_write() -> Test
         .await
         .expect_err("publication must authenticate before looking up the template");
     assert_eq!(error.code(), Code::PermissionDenied);
-    let count: i64 = sqlx::query_scalar(sql!("SELECT count(*) FROM templates WHERE name = 'seed'"))
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(count, 0);
+    let stored = pplx_space_template_store::templates::owner(
+        &db.pool,
+        &pplx_space_template_model::TemplateName::parse("seed")?,
+    )
+    .await?;
+    assert_eq!(stored, None);
     Ok(())
 }
 

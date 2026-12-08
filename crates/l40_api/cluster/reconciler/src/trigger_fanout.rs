@@ -6,18 +6,19 @@
 //! request paths.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
-use pplx_space_common_core::types::NodeId;
-use pplx_space_common_core::types::{NodeManagedBy, NodeRole as SpaceNodeRole};
+use pplx_space_accounts::NodeId;
 use pplx_space_node_api_client::proto::{
     StateReconciliationReason as ProtoReconcileReason, TriggerStateReconciliationRequest,
 };
 use pplx_space_node_api_client::{BuilderApiClient, NodeApiClient, WorkerApiClient};
+use pplx_space_node_model::{NodeManagedBy, NodeRole as SpaceNodeRole};
+use pplx_space_postgres_pool::Db;
 use pplx_space_state_reconciliation::ReconcileReason;
-use sqlx::PgPool;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Endpoint;
@@ -26,7 +27,7 @@ use pplx_space_cluster_trigger_queue::{
     ClaimedStateReconciliationTrigger, StateReconciliationTriggerClaim, TriggerTargetRow,
     claim_triggers, complete_claim as complete_claim_rows,
     dead_letter_claim as dead_letter_claim_rows, fetch_trigger_targets,
-    sweep_dead_triggers as sweep_dead_trigger_rows,
+    release_claim as release_claim_rows, sweep_dead_triggers as sweep_dead_trigger_rows,
 };
 
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(500);
@@ -38,6 +39,7 @@ const DEFAULT_DEAD_TRIGGER_REAP_AFTER: Duration = Duration::from_secs(3600);
 const DEFAULT_DEAD_TRIGGER_REAP_LIMIT: i64 = 512;
 const NODE_API_TRIGGER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const NODE_API_TRIGGER_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_CLAIM_FINALIZE_TIMEOUT: Duration = Duration::from_secs(3);
 const TRIGGER_CLIENT_CACHE_MAX_ENTRIES: usize = 1024;
 const TRIGGER_CLIENT_CACHE_IDLE_TTL: Duration = Duration::from_secs(600);
 
@@ -115,6 +117,12 @@ pub enum TriggerError {
         #[source]
         status: tonic::Status,
     },
+}
+
+enum TriggerAttemptOutcome {
+    Succeeded(NodeId),
+    Cancelled(NodeId),
+    Failed(NodeId, TriggerError),
 }
 
 impl TriggerError {
@@ -209,7 +217,7 @@ impl TriggerNodeApiClientCache {
 }
 
 pub async fn run<R>(
-    pool: PgPool,
+    db: Db,
     resolver: Arc<R>,
     config: ReconcilerConfig,
     shutdown_token: CancellationToken,
@@ -236,48 +244,63 @@ pub async fn run<R>(
         tokio::select! {
             _ = interval.tick() => {
                 let started = Instant::now();
-                drain_ready_triggers(&pool, resolver.clone(), client_cache.clone(), &config).await;
+                drain_ready_triggers(
+                    &db,
+                    resolver.clone(),
+                    client_cache.clone(),
+                    &config,
+                    &shutdown_token,
+                )
+                .await;
                 tracing::debug!(
                     elapsed_ms = started.elapsed().as_millis(),
                     "state-reconciliation trigger fanout tick completed"
                 );
             }
             _ = dead_reap_interval.tick() => {
-                sweep_dead_trigger_rows_for_config(&pool, &config).await;
+                tokio::select! {
+                    () = sweep_dead_trigger_rows_for_config(&db, &config) => {}
+                    _ = shutdown_token.cancelled() => {
+                        tracing::info!("state-reconciliation trigger fanout stopping");
+                        return;
+                    }
+                }
             }
             _ = shutdown_token.cancelled() => {
                 tracing::info!("state-reconciliation trigger fanout stopping");
                 return;
             }
         }
+        if shutdown_token.is_cancelled() {
+            tracing::info!("state-reconciliation trigger fanout stopping");
+            return;
+        }
     }
 }
 
 async fn drain_ready_triggers<R>(
-    pool: &PgPool,
+    db: &Db,
     resolver: Arc<R>,
     client_cache: Arc<TriggerNodeApiClientCache>,
     config: &ReconcilerConfig,
+    shutdown_token: &CancellationToken,
 ) where
     R: TriggerEndpointResolver + 'static,
 {
     for _ in 0..config.max_batches_per_tick {
-        let claim = match claim_triggers(pool, config.batch_size).await {
-            Ok(claim) => claim,
-            Err(error) => {
-                tracing::warn!(%error, "failed to claim state-reconciliation triggers");
-                return;
-            }
+        let Some(claim) = claim_triggers_until(db, config.batch_size, shutdown_token).await else {
+            return;
         };
         if claim.triggers.is_empty() {
             return;
         }
         process_claim(
-            pool,
+            db,
             resolver.clone(),
             client_cache.clone(),
             claim,
             config.concurrency,
+            shutdown_token,
         )
         .await;
     }
@@ -287,12 +310,88 @@ async fn drain_ready_triggers<R>(
     );
 }
 
+async fn claim_triggers_until(
+    db: &Db,
+    batch_size: u32,
+    shutdown_token: &CancellationToken,
+) -> Option<StateReconciliationTriggerClaim> {
+    if shutdown_token.is_cancelled() {
+        return None;
+    }
+    let mut claim_fut = std::pin::pin!(claim_triggers(db, batch_size));
+    tokio::select! {
+        biased;
+        result = &mut claim_fut => match result {
+            Ok(claim) => {
+                if shutdown_token.is_cancelled() {
+                    let node_ids: Vec<NodeId> =
+                        claim.triggers.iter().map(|trigger| trigger.node_id).collect();
+                    let mut shutdown_deadline =
+                        Some(tokio::time::Instant::now() + SHUTDOWN_CLAIM_FINALIZE_TIMEOUT);
+                    release_claim_best_effort(
+                        db,
+                        &claim.claim_token,
+                        &node_ids,
+                        shutdown_token,
+                        &mut shutdown_deadline,
+                    )
+                    .await;
+                    None
+                } else {
+                    Some(claim)
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to claim state-reconciliation triggers");
+                None
+            }
+        },
+        _ = shutdown_token.cancelled() => {
+            // `claim_triggers` executes an autocommitted `UPDATE ... RETURNING`;
+            // dropping `claim_fut` mid-flight after PostgreSQL commits the write
+            // would lose `claim_token` and strand those rows until the 60-second
+            // stale-claim timeout. Share one bounded shutdown deadline across
+            // awaiting `claim_fut` and releasing any claimed rows.
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_CLAIM_FINALIZE_TIMEOUT;
+            match tokio::time::timeout_at(deadline, &mut claim_fut).await {
+                Ok(Ok(claim)) => {
+                    let node_ids: Vec<NodeId> =
+                        claim.triggers.iter().map(|trigger| trigger.node_id).collect();
+                    let mut shutdown_deadline = Some(deadline);
+                    release_claim_best_effort(
+                        db,
+                        &claim.claim_token,
+                        &node_ids,
+                        shutdown_token,
+                        &mut shutdown_deadline,
+                    )
+                    .await;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to finalize in-flight trigger claim during shutdown"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_ms = SHUTDOWN_CLAIM_FINALIZE_TIMEOUT.as_millis(),
+                        "timed out awaiting in-flight trigger claim during shutdown"
+                    );
+                }
+            }
+            None
+        }
+    }
+}
+
 async fn process_claim<R>(
-    pool: &PgPool,
+    db: &Db,
     resolver: Arc<R>,
     client_cache: Arc<TriggerNodeApiClientCache>,
     claim: StateReconciliationTriggerClaim,
     concurrency: usize,
+    shutdown_token: &CancellationToken,
 ) where
     R: TriggerEndpointResolver + 'static,
 {
@@ -305,17 +404,41 @@ async fn process_claim<R>(
     let claimed = reason_by_node.len() as u64;
     let node_ids = reason_by_node.keys().copied().collect::<Vec<_>>();
     let live_node_names = resolver.live_node_names();
-    let targets = match fetch_trigger_targets(pool, &node_ids, live_node_names.as_ref()).await {
-        Ok(targets) => targets,
-        Err(error) => {
-            let failed = node_ids
-                .into_iter()
-                .map(|node_id| (node_id, format!("load trigger target: {error}")))
-                .collect::<Vec<_>>();
-            complete_claim_best_effort(pool, &claim.claim_token, &[], &failed).await;
-            crate::metrics::reconcile::trigger_fanout_batch(claimed, started);
+    let targets = tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => {
+            let mut shutdown_deadline = None;
+            release_claim_best_effort(
+                db,
+                &claim.claim_token,
+                &node_ids,
+                shutdown_token,
+                &mut shutdown_deadline,
+            )
+            .await;
             return;
         }
+        result = fetch_trigger_targets(db, &node_ids, live_node_names.as_ref()) => match result {
+            Ok(targets) => targets,
+            Err(error) => {
+                let failed = node_ids
+                    .into_iter()
+                    .map(|node_id| (node_id, format!("load trigger target: {error}")))
+                    .collect::<Vec<_>>();
+                let mut shutdown_deadline = None;
+                complete_claim_best_effort(
+                    db,
+                    &claim.claim_token,
+                    &[],
+                    &failed,
+                    shutdown_token,
+                    &mut shutdown_deadline,
+                )
+                .await;
+                crate::metrics::reconcile::trigger_fanout_batch(claimed, started);
+                return;
+            }
+        },
     };
 
     let permanently_unavailable_node_ids = targets
@@ -376,6 +499,7 @@ async fn process_claim<R>(
             .map(|target| {
                 let resolver = resolver.clone();
                 let client_cache = client_cache.clone();
+                let shutdown_token = shutdown_token.clone();
                 let reason = reason_by_node.get(&target.id).cloned().unwrap_or_else(|| {
                     TriggerReasonPayload {
                         reasons: Vec::new(),
@@ -384,10 +508,16 @@ async fn process_claim<R>(
                 });
                 async move {
                     let node_id = target.id;
-                    trigger_target(resolver.as_ref(), client_cache.as_ref(), target, &reason)
-                        .await
-                        .map(|_| node_id)
-                        .map_err(|error| (node_id, error))
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_token.cancelled() => TriggerAttemptOutcome::Cancelled(node_id),
+                        result = trigger_target(resolver.as_ref(), client_cache.as_ref(), target, &reason) => {
+                            match result {
+                                Ok(()) => TriggerAttemptOutcome::Succeeded(node_id),
+                                Err(error) => TriggerAttemptOutcome::Failed(node_id, error),
+                            }
+                        }
+                    }
                 }
             })
             .buffer_unordered(concurrency)
@@ -395,25 +525,54 @@ async fn process_claim<R>(
             .await;
 
     let mut succeeded = succeeded_without_poke;
+    let mut cancelled = Vec::new();
     let mut failed = Vec::new();
     for result in results {
         match result {
-            Ok(node_id) => {
+            TriggerAttemptOutcome::Succeeded(node_id) => {
                 crate::metrics::reconcile::trigger_fanout("ok", "none");
                 succeeded.push(node_id);
             }
-            Err((node_id, error)) if error.is_permanent() => {
+            TriggerAttemptOutcome::Cancelled(node_id) => {
+                cancelled.push(node_id);
+            }
+            TriggerAttemptOutcome::Failed(node_id, error) if error.is_permanent() => {
                 crate::metrics::reconcile::trigger_fanout("permanent_error", error.class());
                 permanent_failed.push((node_id, error.to_string()));
             }
-            Err((node_id, error)) => {
+            TriggerAttemptOutcome::Failed(node_id, error) => {
                 crate::metrics::reconcile::trigger_fanout("error", error.class());
                 failed.push((node_id, error.to_string()));
             }
         }
     }
-    dead_letter_permanent_claim_failures(pool, &claim.claim_token, &permanent_failed).await;
-    complete_claim_best_effort(pool, &claim.claim_token, &succeeded, &failed).await;
+    let mut shutdown_deadline = (!cancelled.is_empty() || shutdown_token.is_cancelled())
+        .then(|| tokio::time::Instant::now() + SHUTDOWN_CLAIM_FINALIZE_TIMEOUT);
+    release_claim_best_effort(
+        db,
+        &claim.claim_token,
+        &cancelled,
+        shutdown_token,
+        &mut shutdown_deadline,
+    )
+    .await;
+    dead_letter_permanent_claim_failures(
+        db,
+        &claim.claim_token,
+        &permanent_failed,
+        shutdown_token,
+        &mut shutdown_deadline,
+    )
+    .await;
+    complete_claim_best_effort(
+        db,
+        &claim.claim_token,
+        &succeeded,
+        &failed,
+        shutdown_token,
+        &mut shutdown_deadline,
+    )
+    .await;
 
     if !failed.is_empty() {
         for (node_id, error) in &failed {
@@ -438,6 +597,7 @@ async fn process_claim<R>(
             .iter()
             .filter(|node_id| !target_node_ids.contains(node_id))
             .count(),
+        cancelled = cancelled.len(),
         failed = failed.len(),
         permanently_failed = permanent_failed.len(),
         elapsed_ms = started.elapsed().as_millis(),
@@ -463,16 +623,7 @@ where
         })
         .await
         .map_err(TriggerError::Resolve)?;
-    let request = TriggerStateReconciliationRequest {
-        reasons: reason
-            .reasons
-            .iter()
-            .copied()
-            .map(proto_reconcile_reason)
-            .map(i32::from)
-            .collect(),
-        diagnostic_reason: reason.diagnostic_reason().to_string(),
-    };
+    let request = trigger_request(reason);
     if target.role == SpaceNodeRole::Cluster {
         return Err(TriggerError::UnknownRole(target.role));
     }
@@ -498,37 +649,122 @@ where
     .map_err(|status| TriggerError::Rpc { endpoint, status })
 }
 
+fn trigger_request(reason: &TriggerReasonPayload) -> TriggerStateReconciliationRequest {
+    TriggerStateReconciliationRequest {
+        reasons: reason
+            .reasons
+            .iter()
+            .copied()
+            .map(proto_reconcile_reason)
+            .map(i32::from)
+            .collect(),
+        diagnostic_reason: reason.diagnostic_reason().to_string(),
+    }
+}
+
+async fn run_claim_finalize_best_effort<F, T, E>(
+    claim_token: &str,
+    action: &str,
+    shutdown_token: &CancellationToken,
+    shutdown_deadline: &mut Option<tokio::time::Instant>,
+    fut: F,
+) where
+    F: Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(fut);
+    let outcome = if shutdown_deadline.is_some() || shutdown_token.is_cancelled() {
+        let deadline = *shutdown_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_CLAIM_FINALIZE_TIMEOUT);
+        tokio::time::timeout_at(deadline, &mut fut).await.ok()
+    } else {
+        tokio::select! {
+            biased;
+            result = &mut fut => Some(result),
+            () = shutdown_token.cancelled() => {
+                let deadline = *shutdown_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + SHUTDOWN_CLAIM_FINALIZE_TIMEOUT
+                });
+                tokio::time::timeout_at(deadline, &mut fut).await.ok()
+            }
+        }
+    };
+    match outcome {
+        Some(Ok(_)) => {}
+        Some(Err(error)) => {
+            tracing::warn!(claim_token, %error, "failed to {action}");
+        }
+        None => {
+            tracing::warn!(
+                claim_token,
+                timeout_ms = SHUTDOWN_CLAIM_FINALIZE_TIMEOUT.as_millis(),
+                "timed out attempting to {action} during shutdown"
+            );
+        }
+    }
+}
+
 async fn complete_claim_best_effort(
-    pool: &PgPool,
+    db: &Db,
     claim_token: &str,
     succeeded: &[NodeId],
     failed: &[(NodeId, String)],
+    shutdown_token: &CancellationToken,
+    shutdown_deadline: &mut Option<tokio::time::Instant>,
 ) {
-    if let Err(error) = complete_claim_rows(pool, claim_token, succeeded, failed).await {
-        tracing::warn!(%error, "failed to complete state-reconciliation trigger claim");
+    if !succeeded.is_empty() || !failed.is_empty() {
+        run_claim_finalize_best_effort(
+            claim_token,
+            "complete state-reconciliation trigger claim",
+            shutdown_token,
+            shutdown_deadline,
+            complete_claim_rows(db, claim_token, succeeded, failed),
+        )
+        .await;
+    }
+}
+
+async fn release_claim_best_effort(
+    db: &Db,
+    claim_token: &str,
+    cancelled: &[NodeId],
+    shutdown_token: &CancellationToken,
+    shutdown_deadline: &mut Option<tokio::time::Instant>,
+) {
+    if !cancelled.is_empty() {
+        run_claim_finalize_best_effort(
+            claim_token,
+            "release interrupted state-reconciliation trigger claim",
+            shutdown_token,
+            shutdown_deadline,
+            release_claim_rows(db, claim_token, cancelled),
+        )
+        .await;
     }
 }
 
 async fn dead_letter_permanent_claim_failures(
-    pool: &PgPool,
+    db: &Db,
     claim_token: &str,
     failed: &[(NodeId, String)],
+    shutdown_token: &CancellationToken,
+    shutdown_deadline: &mut Option<tokio::time::Instant>,
 ) {
-    if failed.is_empty() {
-        return;
-    }
-    if let Err(error) = dead_letter_claim_rows(pool, claim_token, failed).await {
-        tracing::warn!(
+    if !failed.is_empty() {
+        run_claim_finalize_best_effort(
             claim_token,
-            %error,
-            "failed to dead-letter permanent state-reconciliation trigger failures"
-        );
+            "dead-letter permanent state-reconciliation trigger failures",
+            shutdown_token,
+            shutdown_deadline,
+            dead_letter_claim_rows(db, claim_token, failed),
+        )
+        .await;
     }
 }
 
-async fn sweep_dead_trigger_rows_for_config(pool: &PgPool, config: &ReconcilerConfig) {
+async fn sweep_dead_trigger_rows_for_config(db: &Db, config: &ReconcilerConfig) {
     match sweep_dead_trigger_rows(
-        pool,
+        db,
         i64::try_from(config.dead_trigger_reap_after.as_secs()).unwrap_or(i64::MAX),
         config.dead_trigger_reap_limit,
     )
@@ -600,6 +836,7 @@ fn proto_reconcile_reason(reason: ReconcileReason) -> ProtoReconcileReason {
         ReconcileReason::NodeTemplateInventoryPublished => {
             ProtoReconcileReason::NodeTemplateInventoryPublished
         }
+        ReconcileReason::FirewallRulesChanged => ProtoReconcileReason::FirewallRulesChanged,
     }
 }
 

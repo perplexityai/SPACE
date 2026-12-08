@@ -22,7 +22,15 @@ list of exact S3 bucket names. A configured policy rejects other buckets and
 all endpoint overrides before writing the release or its tags. An unset or
 empty policy preserves local S3-compatible storage. This policy does not audit
 existing releases or replace publisher authorization; provision the allowlist
-before promoting an enforcement image.
+before promoting an enforcement image. Set the same list on the cluster
+controller, whose template campaign driver uses only the storage locations it
+admits. With the list empty there, the driver refuses locations that override
+the endpoint unless `SPACE_TEMPLATE_STORAGE_ALLOW_ENDPOINT_OVERRIDES` opts in
+for S3-compatible storage at an `https://` endpoint, and the controller logs a
+warning naming the variable. It refuses a plain `http://` endpoint unless
+`SPACE_TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS` opts in for local storage
+such as the Kind object store. A twin keeps only the locations the driver admits, and a release
+with none fails its item once its attempts run out.
 
 ## Template lookup rollout
 
@@ -48,7 +56,7 @@ compatible with these requests and replies.
 
 The API records desired state in PostgreSQL. Controllers and worker services reconcile the running system with that state, so an accepted request is not a readiness signal.
 
-SPACE can manage workers directly or through Kubernetes. The [direct adapter](../crates/l40_api/api/src/controllers/substrate/direct.rs) calls worker services without creating Kubernetes sandbox pods. The [Kubernetes adapter](../crates/l40_api/api/src/controllers/substrate/kubernetes/mod.rs) is used by the local Kind installation in these guides.
+SPACE can manage workers directly or through Kubernetes. The [direct adapter](../crates/l40_api/substrate/direct/src/lib.rs) calls worker services without creating Kubernetes sandbox pods. The [Kubernetes adapter](../crates/l40_api/substrate/kubernetes/src/lib.rs) is used by the local Kind installation in these guides.
 
 ### Local Kind topology
 
@@ -101,7 +109,7 @@ The separate command-stream path is **Application → Data plane ↔ Guest proce
 - **Execute:** The API creates a command session. The client attaches to the returned events endpoint, starting the guest process and receiving output.
 - **Finish:** The client checks the process exit result, then keeps the sandbox for another command or deletes it. A completed command does not itself delete the sandbox.
 
-An operation's `state` describes the lifecycle request; the sandbox's `state` describes the environment. Neither is the exit status of a command.
+An operation's `state` describes the lifecycle request; the sandbox's `state` describes the environment. Neither is the exit status of a command. A create, or a wake or start that leaves the sandbox `running`, succeeds once the sandbox's guest agent answers, so a command or file call sent after it does not wait for the guest to boot. On Kubernetes, a create whose guest does not answer within its readiness budget can still succeed with the sandbox `running`, and the first call then waits for the guest. A Native create's budget for that is 5 seconds. A create retried after an earlier attempt recorded its sandbox can also succeed before the guest answers.
 
 Native create, pause, suspend, wake, and delete operations have a 30-minute deadline from when they were requested. One that has started and is still retrying when it passes fails with `operation_failed` and the reason `operation_deadline_exceeded`. A create, pause, suspend, or wake that has not started by then, because it waited behind earlier work on its sandbox, for a free execution slot, or for the cluster controller to come back, ends `expired` with the same code and reason instead of starting late. Inspect the sandbox before requesting it again. A delete still runs however late it starts: expiring it would leave running a sandbox its owner asked to remove.
 
@@ -216,7 +224,8 @@ after activation, within the original request deadline. The cluster API does
 not construct a Kubernetes substrate or retain the sandbox-pod reflector cache.
 Accepted activation remains owned by the API's tracked lifecycle tasks and
 existing execution leases; a caller timeout only ends its wait. Transport idle
-limits still apply, and SPACE does not generate WebSocket keepalives.
+limits still apply, and SPACE does not generate keepalives on proxied
+service-port WebSockets.
 During coordinated deployment, a temporary metadata opt-in falls back to ordinary
 stream termination for older callers or gateways. Drain existing attachments
 before rollback; old decoding forwarders are not a supported steady state. The
@@ -271,13 +280,13 @@ is safe.
 
 The data plane can also answer Native `files:*` requests (`SPACE_DATA_PLANE_NATIVE_FILES=serve`), under `/v1` and `/api/v1` as the API mounts them. A deployment routes those paths to it with its load balancer. The API keeps its own `files:*` routes, so any request that reaches it is still answered there. The data plane carries the request's bytes and the API makes every decision, through two RPCs on its activation listener ([native file access](../proto/node/api/v1/native_file_access.proto)):
 
-1. Before reading the body, the data plane asks the API to authorize the request from its headers. The API runs its public route's own credential check, owner scope and error rendering, so an unauthenticated request is refused before its body is read. A refusal keeps the status, body and headers the API rendered, except the hop-by-hop headers, `Content-Length` and `Transfer-Encoding`, which the data plane sets for its own connection.
+1. A `files:write` or `files:write_batch`, or any request whose body size is not known in advance, is more than 16 KiB, or that sends `Expect: 100-continue`, is authorized before its body is read: the data plane asks the API to authorize it from its headers. The API runs its public route's own credential check, owner scope and error rendering, so such a request without valid credentials is refused before its body is read. A refusal keeps the status, body and headers the API rendered, except the hop-by-hop headers, `Content-Length` and `Transfer-Encoding`, which the data plane sets for its own connection. A smaller body that has not fully arrived 100 ms after its request did is authorized the same way before the data plane waits for the rest of it, so a client that stalls its body is refused as promptly; one that is authorized continues with the bytes already read.
 2. With Native upload admission on (`SPACE_DATA_PLANE_NATIVE_UPLOAD_ADMISSION`), a `files:write` or `files:write_batch` then reserves its declared `Content-Length` from the data plane's Native upload budgets before its body is read.
-3. The data plane reads and checks the body with the same rules as the API's handler. For write, write_batch, mkdir, remove and rename it computes the request's fingerprint.
-4. It asks the API to prepare the call. For those five operations the API binds the `Idempotency-Key` to the fingerprint, refusing a different request under it with 409 `idempotency_conflict`; `files:changes_enable` and `files:changes_disable` require a key but have no fingerprint, so nothing is bound for them. The API runs the drain gate and the admission charge, and wakes the sandbox if its policy allows. It answers with the runtime to call and a route token.
-5. The data plane calls the sandbox's runtime directly and maps a failure as the API does.
+3. The data plane reads and checks the body with the same rules as the API's handler. For write, write_batch, mkdir, remove and rename it computes the request's fingerprint. When a body it checked before asking the API fails, it asks the API to authorize the request and answers with the API's refusal if there is one, so a request is answered as the API's route answers it.
+4. It asks the API to prepare the call, which authorizes the request in the same call; for a request with a small body this is the only call to the API. For those five operations the API binds the `Idempotency-Key` to the fingerprint, refusing a different request under it with 409 `idempotency_conflict`; `files:changes_enable` and `files:changes_disable` require a key but have no fingerprint, so nothing is bound for them. The API runs the drain gate and the admission charge, and wakes the sandbox if its policy allows. It answers with the runtime to call and a route token.
+5. The data plane calls the sandbox's runtime directly and maps a failure as the API does. A call whose connection to the runtime fails before the runtime answers gets the retryable 503 `service_unavailable` with `Retry-After`, from either server; a read-only call (`stat`, `list`, `read`, `modified`) is first sent once more over a new connection, since a connection kept to a sandbox endpoint can be dead when used. A mutation is not sent again, and one that nothing deduplicates is answered as not retryable, since it may have reached the runtime.
 
-Nothing is cached between calls, so a revoked credential is refused on its next request. A key that `files:write`, `files:write_batch`, `files:mkdir`, `files:remove` or `files:rename` bound through either server binds the same record, so a retry of those may land on either. A data-plane replica that is draining answers new files requests with the Native 503 `service_unavailable` and lets the ones it took finish. A request it took may first take as long as its client needs to send its body, then wait up to 135 s for its sandbox to wake, and then transfer its body, so size its drain deadline and the load balancer's deregistration delay to cover all three. If the API cannot be reached, or predates these RPCs, the data plane answers a retryable 503.
+Nothing is cached between calls, so a revoked credential is refused on its next request. A key that `files:write`, `files:write_batch`, `files:mkdir`, `files:remove` or `files:rename` bound through either server binds the same record, so a retry of those may land on either. A data-plane replica that is draining answers new files requests with the Native 503 `service_unavailable` and lets the ones it took finish. A request it took may first take as long as its client needs to send its body, then wait up to 135 s for its sandbox to wake, and then transfer its body, so size its drain deadline and the load balancer's deregistration delay to cover all three. If the API cannot be reached, or predates these RPCs, the data plane answers a retryable 503. It does not wait out the RPC's deadline for that: a dial to the listener that goes unanswered gives up after a second, and the data plane closes a connection to it that stops answering HTTP/2 pings within about four seconds of its last answer.
 
 ## Service responsibilities
 
@@ -317,14 +326,165 @@ SPACE_RUN_CONTAINMENT_BENCHMARK=1 cargo test -p pplx-space-node-mgr --lib \
 
 ## Crate layout
 
-The Rust workspace is layered, bottom-up: generic building blocks
-(`l10_foundation`), SPACE models and wire protocols without I/O (`l20_domain`),
-stores (`l30_storage`), use cases and service entry points with their clients
-(`l40_api`), and thin binaries (`l50_app`), with `test_support` and `tools`
-beside them. Each is a directory under `crates/` whose `AGENTS.md` says what
-belongs there; "Layers" in
-[archcheck's README](../crates/tools/archcheck/README.md#layers) gives the
-dependency rules CI enforces.
+The Rust workspace is layered. Each layer is a directory under `crates/`, a
+crate's directory is its layer, and dependencies point down the stack.
+archcheck (`cargo arch`) enforces both in CI.
+
+| Layer | Responsible for | Must not | Example |
+|---|---|---|---|
+| `l50_app` | The process: a thin `main` that parses flags and runs a service library | Hold the service, its configuration resolution or its tests | `pplx-space-api-svc` |
+| `l40_api` | Behaviour: what happens when a request, tick or job arrives | Hold SQL or call a database or object-storage driver; define a wire schema that a server and its client share | `pplx-space-sbx-mgr` |
+| `l30_storage` | State: database and object-storage reads and writes, and which rows change together | Decide what to write or when | `pplx-space-sandbox-store` |
+| `l20_domain` | Meaning: what a SPACE thing is and how it is written on the wire | Do I/O | `pplx-space-sandbox-model` |
+| `l10_foundation` | Mechanism: building blocks that name nothing SPACE-specific | Name a SPACE noun or read SPACE state | `pplx-space-byte-size` |
+
+Two more directories sit beside the stack. `test_support` holds test doubles
+and fixtures. A crate in the stack reaches a test_support crate only through
+`[dev-dependencies]`, unless it is a test-fixtures crate, which may use one as
+a normal dependency, as a `tools` crate and another test_support crate may.
+`tools` holds repository tools, which nothing depends on. A test-fixtures
+crate holds fixtures that write one area's rows or objects, in the stack
+beside the crate that owns them, and any other kind of crate in the stack
+reaches it only through `[dev-dependencies]` (see
+[Crate kinds](#crate-kinds)).
+
+```mermaid
+flowchart TB
+    accTitle: SPACE crate layers and their dependency direction
+    accDescr: Apps depend on API crates. API crates depend on Domain crates and on the stores and coordinators that list them as users. Storage crates depend on Domain crates, and Domain crates on Foundation crates. No arrow points up.
+    app["l50_app<br/>thin mains"]
+    api["l40_api<br/>services, shared libraries, clients"]
+    storage["l30_storage<br/>stores, coordinators"]
+    domain["l20_domain<br/>models, protocols"]
+    foundation["l10_foundation<br/>building blocks"]
+
+    app --> api
+    api -->|only the stores and coordinators that list the crate| storage
+    api --> domain
+    storage --> domain
+    domain --> foundation
+```
+
+A crate may also depend on layers further down the stack. Two kinds never
+reach Storage. An app goes through the API crate that owns the state; the
+database migrator, which applies every store's migrations, is the one
+exception. A client depends only on Domain, Foundation and other clients.
+These rules are about normal and build dependencies: tests may use their own
+layer, the layers below it and `test_support`.
+
+### Crate kinds
+
+| Layer | Kind | Name or path of a new crate | Holds |
+|---|---|---|---|
+| `l50_app` | service binary | `<area>/svc`, `*-svc` | `main` for one service |
+| | CLI | `<area>/cli`, `*-cli` | `main` for one command-line tool |
+| `l40_api` | service library | usually `<area>/server` | one service: its handlers, loops, sweepers and jobs |
+| | client | `<area>/client`, `*-client` | what other crates call the service through |
+| | shared library | named for what it does | behaviour several services need |
+| `l30_storage` | store | `<area>/store`, `*-store` | the tables or objects it owns, and all of their SQL |
+| | coordinator | `<area>/coordinator`, `*-coordinator` | one transaction across two or more stores, with no SQL of its own |
+| `l20_domain` | model | named for the noun | types and the rules that keep them valid |
+| | protocol | `*-protocol` or `*-proto` | wire schemas and the conversions between them and the models |
+| `l10_foundation` | building block | named for what it does | value types, and runtime, transport and observability plumbing |
+| | storage helper | listed in `ARCHITECTURE.toml` | a driver wrapper that names no SPACE state |
+| | codec facade | `pplx-space-sql-codec` | the items a model needs to encode a value for a driver and decode it back |
+| any of these | test-fixtures crate | `<area>/test/fixtures`, `*-test-fixtures` | test support for one area: fixtures that write its rows or objects |
+
+The directory decides a crate's layer. Within a layer, archcheck classifies
+four kinds by name: an `l40_api` crate named `*-client` is a client, an
+`l30_storage` crate named `*-coordinator` is a coordinator, an `l20_domain`
+crate named `*-protocol` or `*-proto`, or listed in `[rules.layers] protocols`
+in `ARCHITECTURE.toml`, is a protocol, and a crate named `*-test-fixtures` in
+any of the five stack directories is a test-fixtures crate. archcheck checks
+a test-fixtures crate as test support: any other kind of crate in the stack
+reaches it only through `[dev-dependencies]`, it builds only a library, and
+it is no store or model. Its own dependencies on the stack still follow its
+directory's layer. A crate in
+`test_support` or `tools` is what its directory says, whatever its name.
+Every other `l30_storage` crate is a store and every other `l20_domain` crate
+is a model, whatever its name. The `*-store`, `*-svc` and `*-cli` names are
+conventions.
+
+What a fixture writes decides where it goes. A fixture that writes one area's
+rows or objects, for tests outside the crate that owns them, goes in that
+area's test-fixtures crate, as `pplx-space-sandbox-test-fixtures` at
+`crates/l30_storage/sandbox/test/fixtures` holds the sandbox rows the cluster
+controller's tests write. A fixture only the owning crate's tests use stays in
+those tests. Test doubles and fixtures that are not one area's rows or objects
+stay in `test_support`. `pplx-space-db-test-fixtures` stays there for the
+database setup every area's tests use; it also holds row helpers, such as
+`insert_ready_worker_node`, `insert_suspended_sandbox` and
+`insert_uploading_snapshot`, which are there already and are not precedent for
+adding more.
+
+### One service across the layers
+
+A service's crates share one area path in every layer. Sandbox-manager's are:
+
+| Crate | Path |
+|---|---|
+| `pplx-space-sbx-mgr-protocol` | `crates/l20_domain/sbx/mgr/protocol` |
+| `pplx-space-sbx-mgr-store` | `crates/l30_storage/sbx/mgr/store` |
+| `pplx-space-sbx-mgr-migrations` | `crates/l30_storage/sbx/mgr/migrations` |
+| `pplx-space-sbx-mgr` | `crates/l40_api/sbx/mgr/server` |
+| `pplx-space-sbx-mgr-client` | `crates/l40_api/sbx/mgr/client` |
+| `pplx-space-sbx-mgr-vm-diagnostics` | `crates/l40_api/sbx/mgr/vm/diagnostics` |
+| `pplx-space-sbx-mgr-node-mgr-transport` | `crates/l40_api/sbx/mgr/node/mgr/transport` |
+| `pplx-space-sbx-mgr-svc` | `crates/l50_app/sbx/mgr/svc` |
+| `pplx-space-sbx-mgr-cli` | `crates/l50_app/sbx/mgr/cli` |
+
+The area path and binary of each service:
+
+| Service | Area path | Binary |
+|---|---|---|
+| API | `api` | `space-api-svc` |
+| Internal API | `internal/api` | `space-internal-api-svc` |
+| Cluster controller | `cluster/controller` | `space-cluster-controller` |
+| Data plane | `data/plane` | `space-data-plane-svc` |
+| Node API | `node/api` | `space-node-api-svc` |
+| node-ctl | `node/ctl` | `space-nodectl-svc` |
+| Node-manager | `node/mgr` | `space-nodemgr-svc` |
+| Sandbox-manager | `sbx/mgr` | `space-sbxmgr-svc` |
+| Template-manager | `template/mgr` | `space-tmplmgr-svc` |
+| Volume-manager | `volmgr` | `space-volmgr-svc` |
+| Build-manager | `build/mgr` | `space-buildmgr-svc` |
+| Credential-manager | `credmgr` | `space-credmgr-svc` |
+| Net-gateway | `net/gateway` | `space-netgtw-svc` |
+| Runtime-manager | `node/runtime/manager` | `space-rtmgr-svc` |
+| Runtime supervisor | `node/runtime/supervisor` | `space-runtime-supervisor-svc` |
+| spaced host | `spaced/host` | `space-spaced-host-svc` |
+| spaced guest | `spaced/guest` | `spaced-svc` |
+
+### Placing new code
+
+Code that one crate uses stays in that crate, when that crate's layer may hold
+it. For something a second crate needs, or a capability worth a crate of its
+own, look first for the crate that owns the concept. Otherwise it goes in the
+directory whose test it passes:
+
+| Directory | Its test |
+|---|---|
+| `l50_app` | Is this only the seam between a process and a library? |
+| `l40_api` | Does it decide what happens when a request, tick or job arrives? |
+| `l30_storage` | Does it read and write one owner's tables or objects, or keep several stores' rows consistent in one transaction? |
+| `l20_domain` | Does it say what a SPACE thing is, or how it is written on the wire, without doing anything? |
+| `l10_foundation` | Could another project use it unchanged? |
+| `test_support` | Do only tests use it, and more than one crate's? |
+| `tools` | Does it run only in development or CI, and does nothing need it? |
+
+Where two seem to fit, or none does, each directory's `AGENTS.md` says what
+does not belong there and where it goes instead. Test doubles and fixtures
+that several crates' tests share and no production binary links go in
+`test_support`, but for a fixture that writes one area's rows or objects
+(see [Crate kinds](#crate-kinds)), and tools that run only in development or
+CI and that nothing depends on go in `tools`, whatever they hold. A new crate
+in the stack needs no second consumer: a clear capability and a simpler host
+are reason enough.
+
+Each layer directory's `AGENTS.md` gives that layer's rules, starting from
+[`crates/AGENTS.md`](../crates/AGENTS.md). "Layers" in
+[archcheck's README](../crates/tools/archcheck/README.md#layers) says what
+each check means and how to fix a finding.
 
 ## Security boundaries
 
@@ -372,45 +532,6 @@ Continue with [Your first sandbox](first-sandbox.md) for API examples and [recov
 
 Internal TCP transport configuration and coordinated rollout requirements are
 documented in [Internal RPC TLS](internal-rpc-tls.md).
-
-### Sandbox artifact transfer administration
-
-Node-api exposes no sandbox or snapshot transfer RPCs to remote callers.
-Template transfer remains available through its existing API.
-
-Sandbox and snapshot export/import remain available through the sandbox-manager
-Unix socket to root or an account with the local operator role. No transfer
-command is shipped in the `sbx` CLI. Performing a transfer requires custom code
-using the sandbox-manager client library: `ExportSandbox` / `ExportSnapshot` on
-the source and `ImportSandbox` / `ImportSnapshot` on the destination. That code
-must supply the destination RPC's existing import header and file chunks.
-Source lifecycle, encryption restrictions, and destination validation still
-apply. The node-api service account cannot invoke these local artifact methods.
-
-A transfer with `use_delta` sends the rootfs as a delta against the cached
-template build it was created from. A build directory alone says nothing about
-that rootfs: one can exist without a catalog row, as a transient recovery
-failure or an interrupted pull leaves it. So sandbox-manager takes the delta
-base, for sandbox and snapshot export and import, from a `GetTemplate` lookup
-with `cached_only` set. Template-manager answers it from a ready catalog row
-whose rootfs has the size its build declares and is a regular file, never
-pulls, and marks its answer as a `cached_only` one; sandbox-manager takes no
-base from an answer without that mark. Each lookup is bounded at 5 seconds.
-Exports, and a sandbox import's check before its body arrives, look the base up
-before taking the sandbox's locks. A delta import, sandbox or snapshot, looks
-it up again under the sandbox's locks just before it applies the diff, and once
-more after: it keeps the result only if the build still answers and its rootfs
-is the file the apply read, held open throughout, and is refused with a
-retryable `ABORTED` otherwise. A snapshot import makes only those two lookups,
-after its body. An export likewise looks the base up again after computing its
-diff and keeps the diff only for the file it read. Without a verified base an
-export sends the full rootfs. A delta import is refused with
-`FAILED_PRECONDITION` when template-manager answers that the node has no such
-build, holds one that can't serve as a base, or refuses the lookup, and with a
-retryable `UNAVAILABLE` when template-manager can't be reached, doesn't answer
-in time or fails transiently. A delta import of a sandbox that already exists,
-or whose cleanup is in progress, is refused with `ALREADY_EXISTS` or `ABORTED`
-before any lookup.
 
 ## TLS interception exemptions
 

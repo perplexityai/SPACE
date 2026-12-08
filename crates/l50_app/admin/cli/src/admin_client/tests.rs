@@ -1,7 +1,7 @@
 use super::*;
-use pplx_space_common_core::types::{
-    NodeId, NodeManagedBy, NodeRole, admin::AdminNodeDrainability,
-};
+use pplx_space_accounts::NodeId;
+use pplx_space_admin_protocol::AdminNodeDrainability;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
 
 #[test]
 fn action_url_appends_colon_action() {
@@ -57,8 +57,11 @@ fn row(id: &str) -> AdminNodeResponse {
         drain_mode: None,
         drain_started_at: None,
         drain_last_error: None,
+        drain_engine: None,
+        drain: None,
         terminate_decrement_capacity: false,
         k8s_node_name: None,
+        instance_id: None,
         metadata: serde_json::Value::Null,
         last_heartbeat: None,
         created_at: "2026-05-14T00:00:00Z".to_string(),
@@ -66,6 +69,7 @@ fn row(id: &str) -> AdminNodeResponse {
         deleted_at: None,
         sandboxes_active: Some(0),
         sandboxes_local_snapshots: Some(0),
+        occupancy_unavailable: false,
         drainability: None,
         residency_evidence: None,
         network_slots: AdminNodeNetworkSlots::default(),
@@ -420,6 +424,35 @@ fn render_node_detail_uses_dash_for_nulls() {
     }
 }
 
+/// A count the database cancelled is unknown. `-` would read as "not asked
+/// for", so the counts say why they are missing and drainability says it could
+/// not be computed.
+#[test]
+fn render_node_detail_marks_a_cancelled_count_unavailable() {
+    let mut node = row("11111111-1111-1111-1111-111111111111");
+    node.sandboxes_active = None;
+    node.sandboxes_local_snapshots = None;
+    node.occupancy_unavailable = true;
+    let out = render_node_detail(&node);
+    for label in ["Active Sandboxes", "Local Snapshots"] {
+        assert!(
+            out.lines().any(|line| line.starts_with(label)
+                && line.ends_with(" unavailable (the database cancelled the count)")),
+            "expected `{label}` to be unavailable, got:\n{out}"
+        );
+    }
+    assert!(
+        out.lines().any(|line| line.starts_with("Drainability")
+            && line.ends_with(" not computed: the database cancelled the count")),
+        "{out}"
+    );
+
+    // Counts that were computed, or never asked for, render as before.
+    let counted = render_node_detail(&row("22222222-2222-2222-2222-222222222222"));
+    assert!(!counted.contains("unavailable"), "{counted}");
+    assert!(!counted.contains("Drainability"), "{counted}");
+}
+
 #[test]
 fn render_warm_pool_config_emits_config_and_slot_counts() {
     let config = WarmPoolConfigResponse {
@@ -429,11 +462,14 @@ fn render_warm_pool_config_emits_config_and_slot_counts() {
         content_hash: "sha256:abc".to_string(),
         vcpu: 2,
         memory_mib: 8192,
+        disk_mib: Some(32768),
         target_ready_slots: 10,
         refill_per_tick: 5,
         max_warming_slots: 10,
         namespace: "sandboxes".to_string(),
         enabled: true,
+        encryptable: false,
+        managed_by: WarmPoolConfigOwner::Manual,
         warming_slots: 1,
         ready_slots: 9,
         claimed_slots: 3,
@@ -441,10 +477,19 @@ fn render_warm_pool_config_emits_config_and_slot_counts() {
         updated_at: "2026-05-19T00:01:00Z".to_string(),
     };
 
-    let out = render_warm_pool_config(&config);
+    let out = render_warm_pool_config(&config, "GET /admin/api/v1/warm-pools");
 
     assert!(out.contains("app-runtime"));
     assert!(out.contains("sha256:abc"));
+    assert!(out.contains("Disk MiB") && out.contains("32768"), "{out}");
+    assert!(
+        out.contains("Encryptable") && out.contains("false"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Managed By") && out.contains("manual"),
+        "{out}"
+    );
     assert!(out.contains("Target Ready Slots"));
     assert!(out.contains("Ready Slots"));
     assert!(out.contains("9"));
@@ -540,6 +585,103 @@ fn resolve_warm_pool_ref_errors_on_ambiguous_template_name() {
     }
 }
 
+/// `disable` takes only a full UUID. A unique ID prefix and a template
+/// reference that `warm-pool get` would each resolve to one config are
+/// refused before any request, and an unknown UUID reaches the server.
+#[tokio::test]
+async fn disable_warm_pool_deletes_only_the_named_uuid() {
+    use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse};
+    use std::sync::{Arc, Mutex};
+
+    let original = warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime");
+    let original_id = original.id;
+    let configs = vec![
+        warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime"),
+        warm_pool("22222222-2222-2222-2222-222222222222", "seed"),
+    ];
+    let mut disabled = serde_json::to_value(&original).unwrap();
+    disabled["enabled"] = serde_json::json!(false);
+    let deleted: Arc<Mutex<Vec<Uuid>>> = Arc::default();
+    let recorder = Arc::clone(&deleted);
+    let app = Router::new().route(
+        "/admin/api/v1/warm-pools/{pool_id}",
+        axum::routing::delete(move |Path(pool_id): Path<Uuid>| async move {
+            recorder.lock().unwrap().push(pool_id);
+            if pool_id == original_id {
+                Json(disabled).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "cluster pool config not found").into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = AdminClient::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic-token",
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let out = client
+        .disable_warm_pool("11111111-1111-1111-1111-111111111111", false)
+        .await
+        .unwrap();
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("Enabled ") && line.trim_end().ends_with(" false")),
+        "{out}"
+    );
+    assert!(
+        out.contains("DELETE /admin/api/v1/warm-pools/11111111-1111-1111-1111-111111111111"),
+        "{out}"
+    );
+    let json = client
+        .disable_warm_pool(
+            " 11111111-1111-1111-1111-111111111111 "
+                .to_uppercase()
+                .as_str(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["enabled"],
+        false
+    );
+    for reference in [
+        "11111111",
+        "1111",
+        "app-runtime",
+        "app-runtime@sha256:abcdef012345",
+        "",
+    ] {
+        if !reference.is_empty() {
+            resolve_warm_pool_ref(reference, &configs).unwrap();
+        }
+        let err = client
+            .disable_warm_pool(reference, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Argument(_)),
+            "{reference:?}: {err:?}"
+        );
+    }
+    let err = client
+        .disable_warm_pool("33333333-3333-3333-3333-333333333333", false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CliError::Api { status: 404, .. }), "{err:?}");
+
+    let unknown = Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![original_id, original_id, unknown]
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
 fn warm_pool(id: &str, template_name: &str) -> WarmPoolConfigResponse {
     WarmPoolConfigResponse {
         id: Uuid::parse_str(id).unwrap(),
@@ -549,17 +691,176 @@ fn warm_pool(id: &str, template_name: &str) -> WarmPoolConfigResponse {
             .to_string(),
         vcpu: 2,
         memory_mib: 8192,
+        disk_mib: None,
         target_ready_slots: 10,
         refill_per_tick: 5,
         max_warming_slots: 10,
         namespace: "sandboxes".to_string(),
         enabled: true,
+        encryptable: false,
+        managed_by: WarmPoolConfigOwner::Manual,
         warming_slots: 1,
         ready_slots: 9,
         claimed_slots: 3,
         created_at: "2026-05-19T00:00:00Z".to_string(),
         updated_at: "2026-05-19T00:01:00Z".to_string(),
     }
+}
+
+#[test]
+fn warm_pool_wire_models_round_trip_full_fields_and_reject_unknown_owner() {
+    for &owner in WarmPoolConfigOwner::ALL {
+        assert_eq!(
+            owner.as_str().parse::<WarmPoolConfigOwner>().unwrap(),
+            owner
+        );
+        let mut response = warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime");
+        response.disk_mib = Some(16384);
+        response.encryptable = true;
+        response.managed_by = owner;
+        let encoded = serde_json::to_string(&vec![response.clone()]).unwrap();
+        let decoded = decode_warm_pools(&encoded).unwrap();
+        assert_eq!(decoded, vec![response]);
+    }
+
+    let mut invalid = serde_json::to_value(vec![warm_pool(
+        "11111111-1111-1111-1111-111111111111",
+        "app-runtime",
+    )])
+    .unwrap();
+    invalid[0]["managed_by"] = serde_json::json!("controller");
+    assert!(matches!(
+        decode_warm_pools(&invalid.to_string()).unwrap_err(),
+        CliError::Decode(_)
+    ));
+
+    let minimal_req = WarmPoolConfigRequest {
+        template_name: "app-runtime".to_string(),
+        content_hash: None,
+        template_release_id: None,
+        vcpu: 2,
+        memory_mib: 4096,
+        disk_mib: None,
+        reset_disk_to_template_default: false,
+        target_ready_slots: 4,
+        refill_per_tick: 2,
+        max_warming_slots: 4,
+        namespace: None,
+        enabled: true,
+        encryptable: false,
+    };
+    let minimal_json = serde_json::to_value(&minimal_req).unwrap();
+    for omitted in [
+        "content_hash",
+        "template_release_id",
+        "disk_mib",
+        "reset_disk_to_template_default",
+        "namespace",
+        "encryptable",
+        "managed_by",
+    ] {
+        assert!(
+            minimal_json.get(omitted).is_none(),
+            "minimal request should omit {omitted}: {minimal_json}"
+        );
+    }
+
+    let full_req = WarmPoolConfigRequest {
+        template_name: "app-runtime".to_string(),
+        content_hash: Some("sha256:abc".to_string()),
+        template_release_id: Some(Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()),
+        vcpu: 4,
+        memory_mib: 8192,
+        disk_mib: Some(32768),
+        reset_disk_to_template_default: true,
+        target_ready_slots: 8,
+        refill_per_tick: 4,
+        max_warming_slots: 8,
+        namespace: Some("sandboxes".to_string()),
+        enabled: false,
+        encryptable: true,
+    };
+    let full_json = serde_json::to_value(&full_req).unwrap();
+    assert!(full_json.get("managed_by").is_none());
+    assert_eq!(
+        serde_json::from_value::<WarmPoolConfigRequest>(full_json).unwrap(),
+        full_req
+    );
+}
+
+#[tokio::test]
+async fn retire_warm_pool_posts_colon_action_for_only_the_full_uuid() {
+    use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse};
+    use std::sync::{Arc, Mutex};
+
+    let mut original = warm_pool("11111111-1111-1111-1111-111111111111", "app-runtime");
+    original.managed_by = WarmPoolConfigOwner::Autoscaler;
+    let original_id = original.id;
+    let mut retired = original.clone();
+    retired.enabled = false;
+    retired.target_ready_slots = 0;
+
+    let specs: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorder = Arc::clone(&specs);
+    let app = Router::new().route(
+        "/admin/api/v1/warm-pools/{spec}",
+        axum::routing::post(move |Path(spec): Path<String>| async move {
+            recorder.lock().unwrap().push(spec.clone());
+            if spec == format!("{original_id}:retire") {
+                Json(retired).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "cluster pool config not found").into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = AdminClient::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic-token",
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let out = client
+        .retire_warm_pool("11111111-1111-1111-1111-111111111111", false)
+        .await
+        .unwrap();
+    assert!(
+        out.contains("POST /admin/api/v1/warm-pools/11111111-1111-1111-1111-111111111111:retire"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Managed By") && out.contains("autoscaler"),
+        "{out}"
+    );
+
+    let json = client
+        .retire_warm_pool(" 11111111-1111-1111-1111-111111111111 ", true)
+        .await
+        .unwrap();
+    let parsed: WarmPoolConfigResponse = serde_json::from_str(&json).unwrap();
+    assert!(!parsed.enabled);
+    assert_eq!(parsed.target_ready_slots, 0);
+    assert_eq!(parsed.managed_by, WarmPoolConfigOwner::Autoscaler);
+
+    for invalid in ["11111111", "app-runtime", ""] {
+        let err = client.retire_warm_pool(invalid, false).await.unwrap_err();
+        assert!(matches!(err, CliError::Argument(_)), "{invalid:?}: {err:?}");
+    }
+    let unknown = "33333333-3333-3333-3333-333333333333";
+    let err = client.retire_warm_pool(unknown, false).await.unwrap_err();
+    assert!(matches!(err, CliError::Api { status: 404, .. }), "{err:?}");
+    assert_eq!(
+        *specs.lock().unwrap(),
+        vec![
+            format!("{original_id}:retire"),
+            format!("{original_id}:retire"),
+            format!("{unknown}:retire"),
+        ]
+    );
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[test]

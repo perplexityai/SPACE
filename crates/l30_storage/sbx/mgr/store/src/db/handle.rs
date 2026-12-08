@@ -107,8 +107,8 @@ impl Error {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn into_raw(self) -> rusqlite::Error {
+    #[cfg(test)]
+    pub(crate) fn into_raw(self) -> rusqlite::Error {
         self.0
     }
 }
@@ -152,11 +152,24 @@ impl Connection {
         Self(rusqlite::Connection::open_in_memory().expect("open an in-memory SQLite database"))
     }
 
-    /// A plain connection to the database file at `path`, without the
-    /// production open's settings.
+    /// A connection to the database file at `path`, without the production
+    /// open's settings, and with `synchronous=OFF`.
+    ///
+    /// A commit still reaches the operating system before it returns, so
+    /// every connection in the host, including one opened after this one
+    /// closes, reads it: a test modelling a process restart, a lock race or a
+    /// second reader observes what it would with fsyncs. Only a host crash
+    /// could lose it. Without this, each commit waits on one or more fsyncs,
+    /// which a busy disk can stretch to seconds. A test about crash
+    /// durability sets `synchronous` back itself. Setting the pragma reads the
+    /// schema, so the open itself reads the file: it fails on a non-empty file
+    /// that is not a SQLite database and, in rollback-journal mode, waits up to
+    /// the busy timeout behind a connection holding a pending or exclusive lock.
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_at(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Ok(Self(rusqlite::Connection::open(path)?))
+        let conn = rusqlite::Connection::open(path)?;
+        conn.pragma_update(None, "synchronous", "OFF")?;
+        Ok(Self(conn))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -186,11 +199,16 @@ impl Connection {
     /// statements a store operation runs.
     #[cfg(any(test, feature = "test-support"))]
     pub fn trace_v2(
-        &self,
+        &mut self,
         mask: rusqlite::trace::TraceEventCodes,
         trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
-    ) {
-        self.0.trace_v2(mask, trace);
+    ) -> Result<()> {
+        Ok(self.0.trace_v2(mask, trace)?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn serialize_main_database(&mut self) -> Result<Vec<u8>> {
+        Ok(self.0.serialize(rusqlite::MAIN_DB)?.to_vec())
     }
 
     db_private_outside_tests! {
@@ -319,7 +337,6 @@ impl SharedConnection {
     }
 
     /// [`Mutex::try_lock`].
-    #[cfg(any(test, feature = "test-support"))]
     pub fn try_lock(&self) -> std::sync::TryLockResult<ConnectionGuard<'_>> {
         use std::sync::TryLockError;
         match self.0.try_lock() {
@@ -332,17 +349,32 @@ impl SharedConnection {
     }
 
     /// A jobs worker over this connection, sharing its mutex.
-    pub fn background_worker<E: pplx_space_common_jobs::JobExecutor>(
+    pub fn background_worker<E: super::jobs::JobExecutor>(
         &self,
         executor: E,
-        config: pplx_space_common_jobs::WorkerConfig,
-    ) -> pplx_space_common_jobs::BackgroundWorker<E> {
-        pplx_space_common_jobs::BackgroundWorker::new(Arc::clone(&self.0), executor, config)
+        config: super::jobs::WorkerConfig,
+    ) -> super::jobs::JobWorker<E> {
+        super::jobs::JobWorker::new(pplx_space_common_jobs::BackgroundWorker::new(
+            Arc::clone(&self.0),
+            executor,
+            config,
+        ))
     }
 }
 
 /// A held [`SharedConnection`] lock.
 pub struct ConnectionGuard<'a>(MutexGuard<'a, rusqlite::Connection>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl ConnectionGuard<'_> {
+    pub fn trace_v2(
+        &mut self,
+        mask: rusqlite::trace::TraceEventCodes,
+        trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
+    ) -> Result<()> {
+        Ok(self.0.trace_v2(mask, trace)?)
+    }
+}
 
 impl Deref for ConnectionGuard<'_> {
     type Target = Connection;

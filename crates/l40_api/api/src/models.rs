@@ -1,109 +1,43 @@
-use pplx_space_common_core::types::{OrgId, SandboxId, UserId};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_sandbox_model::SandboxId;
 
-use crate::api_surface::ApiSurface;
 use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::FromRow;
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use pplx_space_common_core::types::{
-    ArtifactVersion, AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStatus, Digest,
-    EcwCredentialEpoch, NodeAddress, NodeId, NodeManagedBy, NodePoolName, NodeRole, PodUid,
-    SandboxActivationAttemptId, SandboxAutoLifecyclePatch, SandboxOwnerSource, SemVer,
-    TemplateReference,
+use pplx_space_accounts::NodeId;
+use pplx_space_auto_lifecycle::{
+    AutoLifecyclePolicy, AutoLifecycleStatus, SandboxAutoLifecyclePatch,
 };
+use pplx_space_content_digest::Digest;
+use pplx_space_execution_spec::ArtifactVersion;
+pub use pplx_space_net_common::NetworkPolicyCondition;
 use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1};
+use pplx_space_node_model::{NodeAddress, NodeManagedBy, NodePoolName, NodeRole};
+use pplx_space_semver::SemVer;
+use pplx_space_template_model::TemplateReference;
 
 use crate::user_role::UserRole;
 use pplx_space_cluster_pool::PoolConfigOwner;
+use pplx_space_sandbox_store::SandboxMetadata;
 
-/// The `sandboxes.metadata` document shape, owned by the sandbox store
-/// (it is the shape of a column on that table) and re-exported here so the
-/// api's existing `crate::models::SandboxMetadata` paths keep resolving.
-pub use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
+/// The account rows, owned by the accounts store; this crate-internal alias
+/// keeps the api's `crate::models::{Organization, User, ApiKey, Cluster}`
+/// paths resolving.
+pub(crate) use pplx_space_accounts_store::{ApiKey, Cluster, Organization, User};
+
+/// Re-exported from `pplx-space-accounts-auth` so these paths keep resolving
+/// for this crate's modules and for mains that link it.
+pub use pplx_space_accounts_auth::ConsoleSignIn;
 
 mod sandbox_state;
-pub use sandbox_state::{SandboxStateInput, is_tombstone};
+pub use pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest;
+use pplx_space_substrate::models::default_cluster_pool_enabled;
+pub use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+pub use sandbox_state::{SandboxStateInput, TerminalSandboxState};
 
 // --- Database models ---
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct Organization {
-    pub id: OrgId,
-    pub name: String,
-    pub slug: String,
-    pub parent_id: Option<Uuid>,
-    pub theme_primary: Option<String>,
-    pub theme_secondary: Option<String>,
-    pub logo_url: Option<String>,
-    /// Advisory BYOK opt-in flag. Signals callers to route writes
-    /// through credmgr + populate the matching `*_encrypted_fields`
-    /// sidecar; does not itself encrypt or decrypt anything.
-    pub byok_enabled: bool,
-    /// Per-org object storage override for base snapshot uploads.
-    /// `s3://bucket/prefix?region=...` URI. When set, snapshot files
-    /// are uploaded to the org's own bucket instead of the cluster
-    /// default. NULL falls through to the cluster-wide env-var config.
-    pub snapshot_base_object_storage_uri: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    pub updated_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct Cluster {
-    pub id: Uuid,
-    pub name: String,
-    pub managing_org_id: OrgId,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    pub updated_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct User {
-    pub id: UserId,
-    pub email: String,
-    #[serde(skip_serializing)]
-    pub password_hash: String,
-    pub display_name: String,
-    pub org_id: OrgId,
-    pub role: UserRole,
-    #[serde(skip_serializing)]
-    pub owner_source: SandboxOwnerSource,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    pub updated_at: OffsetDateTime,
-}
-
-// Bootstrap service users created before password markers were normalized
-// store this non-bcrypt value. Keep recognizing it for legacy rows; new
-// service-user provisioning writes the shared `!` marker.
-const LEGACY_DISABLED_SERVICE_ACCOUNT: &str = "disabled-service-account";
-
-impl User {
-    pub fn password_login_configured(&self) -> bool {
-        self.owner_source == SandboxOwnerSource::Local
-            && self.password_hash != "!"
-            && self.password_hash != LEGACY_DISABLED_SERVICE_ACCOUNT
-    }
-
-    /// Whether a verified external console identity may act as this user.
-    ///
-    /// Federated owners are asserted by trusted machine integrations and never
-    /// sign in to the console, and the legacy disabled service-account marker
-    /// stays disabled. A local user whose password is locked (`!`) remains
-    /// eligible: the external authenticator replaces the password, and its
-    /// admission policy decides which identities reach this lookup at all.
-    pub fn external_console_sign_in_allowed(&self) -> bool {
-        self.owner_source == SandboxOwnerSource::Local
-            && self.password_hash != LEGACY_DISABLED_SERVICE_ACCOUNT
-    }
-}
 
 /// User metadata returned only by the authenticated admin surface.
 ///
@@ -126,99 +60,10 @@ impl From<User> for AdminUserResponse {
     }
 }
 
-#[derive(Debug, Clone, FromRow)]
-pub struct Session {
-    pub id: Uuid,
-    pub user_id: UserId,
-    pub token_hash: String,
-    pub expires_at: OffsetDateTime,
-    pub created_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct ApiKey {
-    pub id: Uuid,
-    pub org_id: OrgId,
-    pub name: String,
-    pub key_hash: String,
-    pub created_by: Option<Uuid>,
-    pub last_used_at: Option<OffsetDateTime>,
-    pub federated_owner_assertions_enabled: bool,
-    /// Surfaces this credential may authenticate against. Enforced at the
-    /// lookup rather than by each caller, so a new surface cannot forget.
-    pub allowed_surfaces: Vec<ApiSurface>,
-    pub created_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct Sandbox {
-    pub id: SandboxId,
-    pub name: Option<String>,
-    /// SPACE user row that owns the sandbox. Federated owners map onto local
-    /// user/org rows so downstream paths keep the normal sandbox FK shape.
-    pub user_id: UserId,
-    /// The current email of `user_id`'s user, read with the row. A federated
-    /// owner's user row holds a generated placeholder, which no response
-    /// shows (see `SandboxResponse::user_email`).
-    #[serde(default)]
-    pub user_email: Option<String>,
-    pub org_id: OrgId,
-    pub owner_source: SandboxOwnerSource,
-    pub upstream_issuer: Option<String>,
-    pub upstream_org_id: Option<String>,
-    pub upstream_subject_id: Option<String>,
-    pub managed_by: String,
-    pub lifecycle: String,
-    pub placement: String,
-    pub active_node_id: Option<NodeId>,
-    pub active_node_name: Option<String>,
-    pub active_node_role: Option<NodeRole>,
-    pub active_node_address: Option<NodeAddress>,
-    pub active_node_managed_by: Option<NodeManagedBy>,
-    pub target_node_id: Option<NodeId>,
-    pub active_execution_generation: Option<i64>,
-    pub active_pod_uid: Option<PodUid>,
-    pub active_activation_attempt_id: Option<SandboxActivationAttemptId>,
-    pub ecw_credential_epoch: EcwCredentialEpoch,
-    pub placement_changed_at: Option<OffsetDateTime>,
-    pub template_id: Option<String>,
-    pub content_hash: Option<String>,
-    pub release_tags: Vec<String>,
-    pub vcpu: Option<i32>,
-    pub memory_mib: Option<i32>,
-    pub disk_mib: Option<i32>,
-    pub disk_io_max_operations_per_sec: i64,
-    pub disk_io_max_bandwidth_mib_per_sec: i64,
-    pub env: sqlx::types::Json<BTreeMap<String, String>>,
-    pub metadata: sqlx::types::Json<SandboxMetadata>,
-    pub auto_lifecycle: sqlx::types::Json<AutoLifecyclePolicy>,
-    pub auto_lifecycle_state: sqlx::types::Json<AutoLifecycleRuntimeState>,
-    pub network_policy: Option<sqlx::types::Json<NetworkPolicy>>,
-    pub network_policy_generation: i64,
-    pub template_network_policy: Option<sqlx::types::Json<NetworkPolicyV1>>,
-    pub template_network_policy_generation: Option<i64>,
-    pub next_auto_event_at: Option<i64>,
-    pub snapshots_enabled_desired: bool,
-    /// BYOK: this sandbox runs on dm-crypt encrypted volumes. Immutable for
-    /// the sandbox's lifetime — stamped in the create INSERT, never UPDATEd.
-    /// Loaded with COALESCE so pre-column (NULL) rows read plaintext.
-    pub volume_encryption: bool,
-    /// `started` was reported to the caller before the guest command API was
-    /// confirmed ready (a budget-exhausted slow create whose pod proxy was
-    /// reachable). The access path forces a command-ready confirmation and
-    /// clears this on success; until then a data-plane op gets the
-    /// SDK-recoverable `sandbox_timeout` rather than a bare upstream error.
-    #[serde(default)]
-    pub command_ready_pending: bool,
-    pub last_used_at: Option<OffsetDateTime>,
-    pub last_access_at: Option<OffsetDateTime>,
-    pub last_command_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
-    pub updated_at: OffsetDateTime,
-}
+/// A sandbox's response row, owned by the sandbox store with the
+/// statements that read it; this crate-internal alias keeps the api's
+/// `crate::models::Sandbox` paths resolving.
+pub(crate) use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
 
 /// Per-organization Key Encryption Key. Populated by tenant
 /// onboarding; consumed by the credmgr at wrap/unwrap time.
@@ -229,7 +74,7 @@ pub struct Sandbox {
 /// active key for new wraps.
 ///
 /// `updated_at` is trigger-maintained; do not set manually.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrgMasterKey {
     pub id: Uuid,
     pub org_id: OrgId,
@@ -243,91 +88,18 @@ pub struct OrgMasterKey {
     pub updated_at: OffsetDateTime,
 }
 
-/// Per-sandbox encryption sidecar. Presence-of-row IS the encryption
-/// invariant; one `wrapped_dek` encrypts all encrypted columns on
-/// the row. Cross-tenant binding is impossible structurally — two
-/// composite FKs on `(sandbox_id, org_id)` and
-/// `(master_key_id, org_id)` enforce `sandbox.org_id = master_key.org_id`.
-///
-/// Encrypted columns mirror their `sandboxes` counterparts (BYTEA
-/// here vs JSONB on the parent). Nullability matches the parent:
-/// `env` and `metadata` are NOT NULL; `network_policy_override_json`
-/// is nullable.
-///
-/// **Stand-in convention** (application contract, not schema-
-/// enforced): when this row exists, the parent's plaintext columns
-/// MUST hold their default (`'{}'` / NULL), not the real value. The
-/// sidecar is the source of truth.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct SandboxEncryptedFields {
-    pub id: Uuid,
-    pub sandbox_id: SandboxId,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub env: Vec<u8>,
-    pub metadata: Vec<u8>,
-    pub network_policy_override_json: Option<Vec<u8>>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-/// Per-template encryption sidecar. Keyed on `templates.name`
-/// (templates have no UUID PK). Same shape and invariants as
-/// [`SandboxEncryptedFields`]; one DEK encrypts `description` (BYTEA,
-/// nullable like its parent) and `network_policy_json` (BYTEA, NOT
-/// NULL like its parent).
-///
-/// **System templates** (`templates.org_id IS NULL`) cannot have a
-/// sidecar — intentional, shared-infra templates have no org KEK.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct TemplateEncryptedFields {
-    pub id: Uuid,
-    pub template_name: String,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub description: Option<Vec<u8>>,
-    pub network_policy_json: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-/// Per-storage-location encryption sidecar for a snapshot replica.
-/// Same shape and invariants as [`SandboxEncryptedFields`]. One row
-/// per storage location (per-replica DEK). The encrypted column
-/// `storage_connection_string` is BYTEA NOT NULL, mirroring the
-/// parent's `text NOT NULL`; stand-in convention applies.
-///
-/// Storage_locations whose `org_id` is still NULL (pre-rollout
-/// callers) cannot have a sidecar — gates encryption on the caller-
-/// update having happened.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct SnapshotStorageLocationEncryptedFields {
-    pub id: Uuid,
-    pub snapshot_storage_location_id: Uuid,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub storage_connection_string: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
-}
-
-/// Per-storage-location encryption sidecar for a template-release
-/// artifact replica. Same shape and invariants as
-/// [`SnapshotStorageLocationEncryptedFields`]; system templates
-/// (org_id NULL) propagate NULL down the chain and cannot have one.
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct TemplateReleaseStorageLocationEncryptedFields {
-    pub id: Uuid,
-    pub template_release_storage_location_id: Uuid,
-    pub org_id: OrgId,
-    pub master_key_id: Uuid,
-    pub wrapped_dek: Vec<u8>,
-    pub storage_connection_string: Vec<u8>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
+impl From<pplx_space_byok_store::MasterKeyRecord> for OrgMasterKey {
+    fn from(record: pplx_space_byok_store::MasterKeyRecord) -> Self {
+        Self {
+            id: record.id,
+            org_id: record.org_id,
+            provider: record.provider,
+            key_identifier: record.key_identifier,
+            retired_at: record.retired_at,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -337,16 +109,6 @@ pub struct SandboxNodeSummary {
     pub role: Option<NodeRole>,
     pub address: Option<NodeAddress>,
     pub managed_by: Option<NodeManagedBy>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NetworkPolicyCondition {
-    #[serde(rename = "type")]
-    pub condition_type: String,
-    pub status: String,
-    pub reason: Option<String>,
-    pub message: Option<String>,
-    pub last_transition_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -450,7 +212,7 @@ impl SandboxResponse {
     }
 }
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxPortExposure {
     pub sandbox_id: SandboxId,
     pub protocol: String,
@@ -478,14 +240,41 @@ pub struct SandboxPortExposure {
     pub updated_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct Template {
-    pub name: String,
-    pub description: Option<String>,
-    pub org_id: Option<OrgId>,
-    pub network_policy_generation: i64,
-    #[serde(with = "time::serde::rfc3339")]
-    pub created_at: OffsetDateTime,
+impl From<pplx_space_sandbox_store::port_exposures::PortExposureRecord> for SandboxPortExposure {
+    fn from(record: pplx_space_sandbox_store::port_exposures::PortExposureRecord) -> Self {
+        let pplx_space_sandbox_store::port_exposures::PortExposureRecord {
+            sandbox_id,
+            protocol,
+            guest_port,
+            visibility,
+            source,
+            desired_state,
+            apply_state,
+            last_applied_node_id,
+            last_error,
+            last_bridge_status,
+            last_applied_bridge_generation,
+            last_observed_at,
+            created_at,
+            updated_at,
+        } = record;
+        Self {
+            sandbox_id,
+            protocol,
+            guest_port,
+            visibility,
+            source,
+            desired_state,
+            apply_state,
+            last_applied_node_id,
+            last_error,
+            last_bridge_status,
+            last_applied_bridge_generation,
+            last_observed_at,
+            created_at,
+            updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +437,13 @@ pub struct CreateSandboxRequest {
     pub auto_lifecycle: Option<AutoLifecyclePolicy>,
     #[serde(default)]
     pub wait_until_ready: bool,
+    /// How long a `wait_until_ready` create on the Kubernetes substrate waits
+    /// for its guest to answer before it returns the sandbox started but not
+    /// yet command-ready, at most the substrate's own bound
+    /// (`SPACE_CREATE_COMMAND_READY_TIMEOUT_SECS`). `None` waits that bound.
+    /// Set by the caller; never read from a request body.
+    #[serde(skip)]
+    pub command_ready_wait: Option<std::time::Duration>,
     #[serde(default)]
     pub network_policy: Option<NetworkPolicyV1>,
     /// Internal-only: pin this sandbox to a named isolation node pool at create
@@ -730,38 +526,6 @@ impl SandboxPortVisibility {
             Self::Public => "public",
         }
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenSandboxPortRequest {
-    #[serde(default)]
-    pub protocol: Option<SandboxPortProtocol>,
-    #[serde(default)]
-    pub visibility: Option<SandboxPortVisibility>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CloseSandboxPortRequest {
-    #[serde(default)]
-    pub protocol: Option<SandboxPortProtocol>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SandboxActivationRequest {
-    #[serde(default)]
-    pub blocking: Option<bool>,
-    #[serde(default)]
-    pub ready_timeout_secs: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterSandboxRequest {
-    pub id: SandboxId,
-    pub active_node_id: Option<NodeId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -858,9 +622,9 @@ pub struct TemplateBuildRequest {
 pub struct SystemTemplateBuildRequest {
     /// Exact qualified runtime/kernel pair. Omitted: retain the bundled recipe's behavior.
     #[serde(default)]
-    pub environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+    pub environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     #[serde(default)]
-    pub base: Option<pplx_space_common_core::types::TemplateReference>,
+    pub base: Option<pplx_space_template_model::TemplateReference>,
     #[serde(default)]
     pub force: bool,
     #[serde(default)]
@@ -906,7 +670,7 @@ pub struct TemplateBuildConfig {
     #[serde(default)]
     pub disk_bytes: Option<u64>,
     #[serde(default)]
-    pub balloon: Option<pplx_space_common_core::types::BalloonConfig>,
+    pub balloon: Option<pplx_space_execution_spec::BalloonConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -958,7 +722,7 @@ pub struct TemplateBuildUbuntuMinimalCloudSquashfs {
 #[serde(deny_unknown_fields)]
 pub struct TemplateBuildStep {
     #[serde(default)]
-    pub set_runtime: Option<pplx_space_common_core::types::TemplateRuntime>,
+    pub set_runtime: Option<pplx_space_template_runtime::TemplateRuntime>,
     #[serde(default)]
     pub clear_runtime: Option<TemplateBuildClearRuntime>,
     #[serde(default)]
@@ -1041,7 +805,7 @@ pub struct TemplateBuildStartResponse {
     pub template_name: String,
 }
 
-pub use pplx_space_common_core::types::TemplateBuildJobState as TemplateBuildStateResponse;
+pub use pplx_space_template_model::TemplateBuildJobState as TemplateBuildStateResponse;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TemplateBuildStatusResponse {
@@ -1075,56 +839,6 @@ pub struct TemplateBuildListEntry {
     /// Why `state` is missing: the builder was unreachable, timed out, or no
     /// longer has the job, as after the builder node was replaced.
     pub status_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClusterPoolConfigResponse {
-    pub id: Uuid,
-    pub template_release_id: Uuid,
-    pub template_name: String,
-    pub content_hash: String,
-    pub vcpu: u32,
-    pub memory_mib: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_mib: Option<u32>,
-    pub target_ready_slots: u32,
-    pub refill_per_tick: u32,
-    pub max_warming_slots: u32,
-    pub namespace: String,
-    pub enabled: bool,
-    pub encryptable: bool,
-    pub managed_by: PoolConfigOwner,
-    pub warming_slots: u32,
-    pub ready_slots: u32,
-    pub claimed_slots: u32,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterPoolConfigRequest {
-    pub template_name: String,
-    #[serde(default)]
-    pub content_hash: Option<String>,
-    pub vcpu: u32,
-    pub memory_mib: u32,
-    #[serde(default)]
-    pub disk_mib: Option<u32>,
-    // Omission preserves an existing override. Clearing is explicit so older
-    // admin clients cannot silently resize a pool back to the template default.
-    #[serde(default)]
-    pub reset_disk_to_template_default: bool,
-    pub target_ready_slots: u32,
-    pub refill_per_tick: u32,
-    pub max_warming_slots: u32,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    #[serde(default = "default_cluster_pool_enabled")]
-    pub enabled: bool,
-    /// Members of an encryptable config serve only encrypted creates.
-    #[serde(default)]
-    pub encryptable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1203,10 +917,6 @@ fn disabled_auto_lifecycle() -> AutoLifecyclePolicy {
     AutoLifecyclePolicy::disabled()
 }
 
-fn default_cluster_pool_enabled() -> bool {
-    true
-}
-
 fn default_warm_pool_policy_refill_per_tick() -> u32 {
     5
 }
@@ -1217,54 +927,6 @@ fn default_warm_pool_policy_max_warming_slots() -> u32 {
 
 fn default_network_policy() -> NetworkPolicyV1 {
     NetworkPolicyV1::default()
-}
-
-// --- Query params ---
-
-#[derive(Debug, Deserialize)]
-pub struct SandboxFilters {
-    pub user_id: Option<UserId>,
-    pub org_id: Option<OrgId>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TemplateFilters {
-    pub org_id: Option<OrgId>,
-}
-
-/// An opaque credential-provider grant stored for a federated-owned sandbox.
-///
-/// `grant_blob` is opaque bearer-style material SPACE never parses; it is a secret
-/// (replayable at the credential provider until expiry). It is therefore never
-/// serialized and is omitted from the manual `Debug` below — keep it out of any log,
-/// metric, trace, event, or error path. Owner binding is resolved through the sandbox's
-/// mapped organization and user rows.
-#[derive(Clone, FromRow)]
-pub struct SandboxFederatedServiceGrant {
-    pub sandbox_id: SandboxId,
-    pub grant_audience: String,
-    pub grant_purpose: String,
-    pub grant_blob: Vec<u8>,
-    pub grant_expires_at: OffsetDateTime,
-    pub created_at: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
-}
-
-impl std::fmt::Debug for SandboxFederatedServiceGrant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SandboxFederatedServiceGrant")
-            .field("sandbox_id", &self.sandbox_id)
-            .field("grant_audience", &self.grant_audience)
-            .field("grant_purpose", &self.grant_purpose)
-            .field(
-                "grant_blob",
-                &format_args!("[redacted {} bytes]", self.grant_blob.len()),
-            )
-            .field("grant_expires_at", &self.grant_expires_at)
-            .field("created_at", &self.created_at)
-            .field("updated_at", &self.updated_at)
-            .finish()
-    }
 }
 
 #[cfg(test)]

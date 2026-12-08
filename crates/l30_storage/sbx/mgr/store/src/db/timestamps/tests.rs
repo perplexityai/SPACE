@@ -1,5 +1,6 @@
 use super::*;
 use crate::db;
+use rusqlite::params;
 
 #[test]
 fn whole_epoch_seconds_accept_legacy_encodings_without_coercing_corruption() {
@@ -75,68 +76,6 @@ fn sandbox_timestamps_preserve_raw_cas_and_diagnostic_evidence() {
             .state_changed_at,
         "invalid-time"
     );
-}
-
-#[test]
-fn scope_normalization_is_bounded_progressing_and_preserves_raw_invalid_evidence() {
-    let conn = db::test_conn();
-    let insert = |id: usize, timestamp: &str| {
-        conn.execute(
-            "INSERT INTO sandbox_restore_transfer_scopes
-             (sandbox_id, transfer_scope_id, staging_dir, created_at) VALUES (?1, ?1, '/staging', ?2)",
-            params![id.to_string(), timestamp],
-        ).unwrap();
-    };
-    for id in 0..128 {
-        insert(id, "invalid-time");
-    }
-    insert(128, "1970-01-01 00:00:01");
-    insert(129, "0001");
-    let mut scan = RestoreScopeTimestampScan::default();
-    assert_eq!(scan.next_batch(&conn).unwrap(), 0);
-    insert(130, "1970-01-01T00:00:02Z");
-    assert_eq!(scan.next_batch(&conn).unwrap(), 1);
-    let stored = |id: usize| {
-        conn.query_row(
-            "SELECT created_at FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?1",
-            [id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(stored(0), "invalid-time");
-    assert_eq!(stored(128), "1");
-    assert_eq!(stored(129), "0001");
-    assert_eq!(stored(130), "1970-01-01T00:00:02Z");
-    assert_eq!(scan.next_batch(&conn).unwrap(), 0);
-    assert_eq!(scan.next_batch(&conn).unwrap(), 1);
-    assert_eq!(stored(130), "2");
-}
-
-#[test]
-fn failed_normalization_rolls_back_and_retries_the_whole_page() {
-    let conn = db::test_conn();
-    conn.execute_batch(
-        "INSERT INTO sandbox_restore_transfer_scopes
-           (sandbox_id, transfer_scope_id, staging_dir, created_at)
-         VALUES ('one', 'one', '/one', '1970-01-01 00:00:01'),
-                ('two', 'two', '/two', '1970-01-01 00:00:02');
-         CREATE TEMP TRIGGER reject_second_timestamp BEFORE UPDATE ON sandbox_restore_transfer_scopes
-         WHEN OLD.sandbox_id = 'two' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
-    ).unwrap();
-    let mut scan = RestoreScopeTimestampScan::default();
-    scan.next_batch(&conn).unwrap_err();
-    let first: String = conn
-        .query_row(
-            "SELECT created_at FROM sandbox_restore_transfer_scopes WHERE sandbox_id = 'one'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(first, "1970-01-01 00:00:01");
-    conn.execute_batch("DROP TRIGGER reject_second_timestamp")
-        .unwrap();
-    assert_eq!(scan.next_batch(&conn).unwrap(), 2);
 }
 
 #[test]

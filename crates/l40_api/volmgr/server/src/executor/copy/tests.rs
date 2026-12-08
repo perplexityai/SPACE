@@ -1,6 +1,6 @@
 use super::*;
 use bytes::Bytes;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -35,12 +35,12 @@ impl ObjectStore for CopyStore {
         _: &pplx_space_object_store::ObjectCredentials,
         source: ObjectTarget<'_>,
         destination: ObjectTarget<'_>,
-        size: u64,
+        source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
         assert_eq!(source.key, "source");
         assert_eq!(destination.key, "destination");
         let mut bytes = self.source.clone().expect("source exists");
-        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(source_meta.size, bytes.len() as u64);
         self.copies.fetch_add(1, Ordering::SeqCst);
         if self.corrupt {
             bytes.pop();
@@ -97,6 +97,11 @@ fn durable_copy_payload_retains_exact_source_and_destination_uris() {
         destination_s3_uri: "s3://example-artifacts/destination?region=us-east-1&endpoint=http://object-store.example:9000".into(),
     };
     let payload = CopyPayload::try_from(request.clone()).unwrap();
+    assert_eq!(
+        payload.dedup_key(),
+        "copy_object:f27af3228b5fd723490fdcde8088b41ecd7c0c7b4c850feacf82362c117f39fa",
+        "existing queued copies must retain their original dedup key"
+    );
     insta::assert_snapshot!(
         "durable_copy_payload",
         serde_json::to_string_pretty(&payload).unwrap()

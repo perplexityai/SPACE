@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
-use pplx_space_common_core::host::linux::paths::{NET_GATEWAY_SVC_BIN, SPACED_HOST_SVC_BIN};
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_host_layout::paths::{NET_GATEWAY_SVC_BIN, SPACED_HOST_SVC_BIN};
 use pplx_space_node_runtime_core::launch;
+use pplx_space_sandbox_model::SandboxId;
 use tonic::Status;
 
 pub(crate) fn parse_sandbox_id(sandbox_id: &str) -> Result<SandboxId, Status> {
@@ -119,7 +119,7 @@ pub(crate) fn signal_sandbox_pids(
                 continue;
             }
         };
-        match handle.signal_if_owned(&sandbox_id_str, signal) {
+        match launch::signal_if_owned(&handle, &sandbox_id_str, signal) {
             Ok(true) => actions.push(format!("Sent signal {signal} to {name} PID {pid}")),
             Ok(false) => {}
             Err(error) => actions.push(format!("Failed to signal {name} PID {pid}: {error}")),

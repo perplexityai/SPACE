@@ -7,7 +7,7 @@
 //! guest socket while its gRPC transport is counted in the control budget.
 
 pub const PROCESS_NOFILE_LIMIT: usize =
-    pplx_space_common_core::host::linux::SANDBOX_PROCESS_NOFILE_LIMIT as usize;
+    pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT as usize;
 pub const MAX_ACTIVE_TCP_CONNECTIONS: usize = 1744;
 /// Each active flow owns an upstream socket and a response task with a 64 KiB
 /// receive buffer. At 128 flows those buffers use 8 MiB and worst-case distinct
@@ -21,7 +21,8 @@ pub const MAX_ACTIVE_UDP_SESSIONS: usize = 128;
 /// limit. Together with the TCP cap, this retains the required 64-descriptor
 /// process headroom below. Each of the two reserved resolvers gets its own
 /// slots so one stalled upstream cannot starve the guest's fallback.
-pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER: usize = 64;
+pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER: usize =
+    pplx_space_net_gateway_reserved_dns::MAX_CONCURRENT_LOOKUPS;
 pub const MAX_ACTIVE_RESERVED_DNS_DATAGRAMS: usize =
     2 * MAX_ACTIVE_RESERVED_DNS_DATAGRAMS_PER_RESOLVER;
 pub use pplx_space_net_gateway_client::MAX_ACTIVE_SERVICE_PORT_INGRESS_STREAMS;

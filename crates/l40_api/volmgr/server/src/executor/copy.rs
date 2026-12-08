@@ -2,7 +2,8 @@
 //! the caller; this job never rewrites metadata or falls back to a download.
 
 use super::*;
-use pplx_space_common_core::types::{ExactStorageUri, StorageUriParseError, SubjectIdParseError};
+use pplx_space_artifact_model::{ExactStorageUri, StorageUriParseError};
+use pplx_space_subject_model::SubjectIdParseError;
 use pplx_space_volmgr_client::proto::CopyObjectRequest;
 
 pub(crate) const KIND: &str = "copy_object";
@@ -134,7 +135,7 @@ impl TransferExecutor {
                 )
             })?;
         self.store
-            .copy_object(&creds, source_target, destination_target, source_meta.size)
+            .copy_object(&creds, source_target, destination_target, &source_meta)
             .await
             .map_err(|error| classify(&error))?;
         let destination_meta = self

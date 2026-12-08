@@ -181,6 +181,18 @@ impl<P: KubeNodePresence> KubePresenceDetector<P> {
             absent_since: HashMap::new(),
         }
     }
+
+    /// Clear any recorded absence timestamp for `k8s_node_name` so a future
+    /// disappearance starts a fresh grace window.
+    pub fn forget(&mut self, k8s_node_name: &str) {
+        self.absent_since.remove(k8s_node_name);
+    }
+
+    /// Non-empty live node-name snapshot captured by the most recent
+    /// [`GoneDetector::begin_tick`] call, or `None` when cold/empty.
+    pub fn live_snapshot(&self) -> Option<&HashSet<String>> {
+        self.live.as_ref().filter(|names| !names.is_empty())
+    }
 }
 
 impl<P: KubeNodePresence> GoneDetector for KubePresenceDetector<P> {
@@ -240,6 +252,15 @@ impl<P: KubeNodePresence> GoneDetector for KubePresenceDetector<P> {
             return GoneVerdict::Live;
         }
 
+        self.probe_direct(candidate).await
+    }
+}
+
+impl<P: KubeNodePresence> KubePresenceDetector<P> {
+    /// Perform a bounded direct `Node` GET for `candidate`, clearing its
+    /// recorded absence timestamp when the `Node` exists and returning
+    /// [`GoneVerdict::Unknown`] on lookup error or timeout.
+    pub async fn probe_direct(&mut self, candidate: &GoneCandidate) -> GoneVerdict {
         match timeout(
             DIRECT_NODE_LOOKUP_TIMEOUT,
             self.presence.node_exists(candidate.k8s_node_name.clone()),

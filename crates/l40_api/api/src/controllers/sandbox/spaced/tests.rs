@@ -1,6 +1,7 @@
-use pplx_space_common_core::types::{NodeId, SandboxId};
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 
-use pplx_space_common_core::sql;
 use std::{
     convert::Infallible,
     future::{Ready, ready},
@@ -9,10 +10,11 @@ use std::{
 };
 
 use super::*;
+use crate::controllers::sandbox::SandboxController;
 use axum::body::Bytes;
 use http_body_util::Full;
-use pplx_space_common_core::types::NodeDrainMode;
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_node_model::NodeDrainMode;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
@@ -72,7 +74,7 @@ async fn start_fake_reconnect_node_api() -> TestResult<FakeReconnectNodeApi> {
 async fn insert_direct_sandbox_on_node(
     pool: &PgPool,
     node_api_addr: SocketAddr,
-    drain_phase: Option<&str>,
+    drain_phase: Option<&'static str>,
 ) -> TestResult<Sandbox> {
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();
@@ -83,53 +85,80 @@ async fn insert_direct_sandbox_on_node(
     // supposed to keep serving traffic. A NULL mode resolves to gentle
     // (`NodeDrainMode::from_column_str`), which would leave the gate open.
     let drain_mode = drain_phase.map(|_| NodeDrainMode::Forced);
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '127.0.0.1'::INET, 'worker', 'space', 'registered', $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .execute(pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, name, node_api_endpoint)
-         VALUES ($1, 'reconnect test node', $2)"
-    ))
-    .bind(node_id)
-    .bind(node_api_addr.to_string())
-    .execute(pool)
+    if drain_phase.is_some()
+        && !pplx_space_node_registration_store::drain_write::update_drain_columns(
+            pool,
+            node_id,
+            pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+                phase: drain_phase,
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode,
+            },
+        )
+        .await?
+    {
+        return Err(format!("node {node_id} has no row to drain").into());
+    }
+    pplx_space_direct_store::nodes::register(
+        pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: Some("reconnect test node"),
+            node_api_endpoint: &node_api_addr.to_string(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id,
-             user_id,
-             org_id,
-             managed_by,
-             lifecycle,
-             placement,
-             active_node_id,
-             template_id,
-             content_hash,
-             network_policy_generation
-         )
-         VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'space',
-             'started',
-             'on_node',
-             $2,
-             'seed',
-             'fake-content-hash',
-             1
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
+    // Adopted from a warm pool on the node, then woken.
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "fake-content-hash",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
     .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
 
     fetch_sandbox(pool, sandbox_id)
         .await?
@@ -254,7 +283,7 @@ async fn reconnect_node_api_is_blocked_by_access_drain_gate() -> TestResult {
     let mut spaced_client = SpacedSandboxClient {
         client,
         substrate,
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         sandbox,
         space_api_route_token: None,
         route_ed25519_authority: None,
@@ -331,19 +360,22 @@ async fn a_runtime_grant_to_a_suspended_sandbox_admits_the_wake_its_activity_imp
         // Each node needs an endpoint of its own; nothing listens on these.
         let node_api = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let sandbox = insert_direct_sandbox_on_node(&db.pool, node_api, None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-        ))
-        .bind(sandbox.id)
-        .execute(&db.pool)
-        .await?;
+        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            &db.pool,
+            sandbox.id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+        )
+        .await?
+        {
+            return Err("the started row takes the suspend stamp".into());
+        }
         let sandbox = fetch_sandbox(&db.pool, sandbox.id)
             .await?
             .ok_or("suspended sandbox")?;
 
         let granted = controller
             .spaced_runtime_grant(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &sandbox,
                 SandboxApiMetricIdentity::native("test"),
                 activity,

@@ -10,17 +10,18 @@ import space_smoke as smoke
         "SPACE_SMOKE_BUILD_FOREIGN_ORG_ID",
     ),
 )
-def private_template_build_isolation(test: smoke.KindEcw) -> None:
+def private_template_build_isolation(test: smoke.KindAdmin) -> None:
     """An owner can derive a working template from its private base, while a
     different authenticated organization cannot build from the same tag or
     digest, including after the owner's successful materialization."""
     builds = test.template_builds
     with test.phase("seed run-owned credentials and build a private base"):
         builds.prepare()
-    with test.phase("a second tenant can build from the shared seed"):
-        builds.build_shared_control()
-    with test.phase("the owner can materialize private base files by tag and digest"):
-        builds.build_owner_children()
+    with test.phase(
+        "a second tenant can build from the shared seed while the owner "
+        "materializes private base files by tag and digest"
+    ):
+        builds.build_shared_control_and_owner_children()
     with test.phase("another tenant is denied private tag and digest bases"):
         builds.reject_foreign_children()
     with test.phase("delete run-owned templates and credentials"):

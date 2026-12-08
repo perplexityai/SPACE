@@ -1,16 +1,17 @@
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 #[cfg(test)]
 use super::cleanup_support::CleanupLockGuard;
 use super::cleanup_support::CleanupLockTryResult;
+use super::write_gate::DrainCompatible;
 use super::*;
 
 use crate::metrics::sandbox::worker::{
     InventoryReconcileOperation, InventoryReconcileOutcome, InventoryReconcileReason,
     inventory_reconcile,
 };
-use pplx_space_common_core::types::SandboxQuarantineReasonCode;
 use pplx_space_node_mgr_client::execution_fence::ExecutionFence;
+use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
 mod periodic;
 #[cfg(test)]
@@ -20,7 +21,6 @@ pub(super) use periodic::PeriodicInventoryScan;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReconcileSource {
     Startup,
-    Cleanup,
     Periodic,
     #[cfg(test)]
     Test,
@@ -30,7 +30,6 @@ impl ReconcileSource {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Startup => "startup",
-            Self::Cleanup => "cleanup",
             Self::Periodic => "periodic",
             #[cfg(test)]
             Self::Test => "reconcile-test",
@@ -87,6 +86,7 @@ fn durable_inventory_reason(
     }
 }
 
+#[tracing::instrument(name = "sbxmgr.cache.ensure_root", skip_all, err)]
 pub(super) fn ensure_sandbox_cache_root_in(
     cache_dir: &Path,
     sandbox_id: &str,
@@ -216,15 +216,57 @@ impl SandboxInventoryPresence {
 }
 
 /// Check if a sandbox's Firecracker process is alive via the fc.pid symlink.
-/// The symlink points to /proc/{pid} — if the target exists, the process is alive.
+/// An unreadable path reads as not running; callers that must tell it from a
+/// confirmed exit use [`runtime_alive_in`].
 pub(super) fn is_sandbox_running(sandbox_id: &str) -> bool {
     is_sandbox_running_in(Path::new(RUN_DIR), sandbox_id)
 }
 
 pub(super) fn is_sandbox_running_in(run_dir: &Path, sandbox_id: &str) -> bool {
-    let link_path = run_dir.join(sandbox_id).join("fc.pid");
-    // Path::exists() follows the symlink — returns true only if /proc/{pid} exists
-    link_path.exists()
+    runtime_alive_in(run_dir, sandbox_id).unwrap_or(false)
+}
+
+/// Whether the process the sandbox's `fc.pid` link names (`/proc/{pid}`) is
+/// alive: `Ok(false)` once it has exited, `Err` when that can't be read.
+///
+/// A process that has exited keeps its `/proc/{pid}` entry until its parent
+/// reaps it, so the link alone still resolves for a few hundred milliseconds
+/// after a runtime dies. That window is exactly when a failed capture asks
+/// whether its runtime is gone, so a zombie (`Z`) or dead (`X`) process counts
+/// as exited.
+pub(super) fn runtime_alive_in(run_dir: &Path, sandbox_id: &str) -> std::io::Result<bool> {
+    let link = run_dir.join(sandbox_id).join("fc.pid");
+    let process = match std::fs::read_link(&link) {
+        Ok(process) => process,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let stat = match std::fs::read_to_string(process.join("stat")) {
+        Ok(stat) => stat,
+        // Gone between the two reads, or a target that isn't a /proc entry,
+        // whose existence alone is all the link can say.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return process.try_exists();
+        }
+        Err(error) => return Err(error),
+    };
+    // `pid (comm) state ...`; comm may itself hold parentheses, so the state
+    // follows the last one.
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unparsable {}", process.join("stat").display()),
+            )
+        })?;
+    Ok(!matches!(state, "Z" | "X"))
 }
 
 fn rootfs_size_mb(cache_dir: &Path, sandbox_id: &str) -> Option<u32> {
@@ -289,7 +331,7 @@ impl OrphanedSandboxRowMaterializationError {
 }
 
 enum RemoteRestoreProvenanceInspection {
-    Confirmed(pplx_space_common_core::types::ExactStorageUri),
+    Confirmed(pplx_space_artifact_model::ExactStorageUri),
     Absent,
     Unsafe { detail: String },
 }
@@ -312,7 +354,7 @@ fn inspect_remote_restore_provenance(
                 });
             }
         };
-    let expected_subject = pplx_space_common_core::types::SubjectId::Sandbox(sandbox_id);
+    let expected_subject = pplx_space_subject_model::SubjectId::Sandbox(sandbox_id);
     if provenance.subject_id != expected_subject {
         return Ok(RemoteRestoreProvenanceInspection::Unsafe {
             detail: format!(
@@ -323,7 +365,7 @@ fn inspect_remote_restore_provenance(
     }
     match crate::snapshot_restore::restore_source_from_artifact_location(
         &provenance.storage_uri,
-        pplx_space_common_core::types::SnapshotArtifact::Metadata,
+        pplx_space_artifact_model::SnapshotArtifact::Metadata,
     ) {
         Ok(source) => Ok(RemoteRestoreProvenanceInspection::Confirmed(source)),
         Err(error) => Ok(RemoteRestoreProvenanceInspection::Unsafe {
@@ -337,7 +379,7 @@ pub(super) enum CanonicalSuspendArtifactInspection {
     InterruptedRestore {
         metadata: Box<super::suspend_snapshot_publication::ValidatedSuspendSnapshotMetadata>,
         detail: String,
-        restore_source: pplx_space_common_core::types::ExactStorageUri,
+        restore_source: pplx_space_artifact_model::ExactStorageUri,
     },
     Unsafe {
         detail: String,
@@ -596,10 +638,10 @@ fn insert_orphaned_sandbox_row_in_transaction(
                         network_policy_authority: crate::db::PolicyAuthority::Cluster,
                         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
                     },
-                    pplx_space_common_core::types::SandboxQuarantineSource::SbxManager,
+                    pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
                     reason_code,
                     &reason,
-                    pplx_space_common_core::types::SandboxQuarantineNextAction::RequiresOperatorAttention,
+                    pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
                 )?;
                 Ok(CommittedOrphanRowMaterialization {
                     disposition:
@@ -665,13 +707,6 @@ fn insert_orphaned_sandbox_row_in_transaction(
     })
 }
 
-fn sandbox_has_import_staging(cache_dir: &Path, sandbox_id: SandboxId) -> bool {
-    let sandbox_root = cache_dir.join(sandbox_id.to_string());
-    sandbox_root.join("instance.importing").exists()
-        || sandbox_root.join("snapshot.importing").exists()
-        || sandbox_root.join("instance.new").exists()
-}
-
 pub(super) fn reclaim_abandoned_restore_metadata_staging<StagingGuard>(
     cache_dir: &Path,
     source: ReconcileSource,
@@ -706,6 +741,103 @@ pub(super) fn reclaim_abandoned_restore_metadata_staging<StagingGuard>(
             ),
         }
     }
+}
+
+impl SandboxManagerService {
+    /// Removes `path` if it is the staging directory of a snapshot import
+    /// that an earlier release left behind, unless the sandbox's artifact lock
+    /// is held. An import that crashed, failed or was interrupted by a restart
+    /// left staging without exposing an incomplete canonical sandbox directory.
+    pub(super) fn reclaim_abandoned_transfer_staging_entry(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Ok(false);
+        };
+        let Some(ids) = name.strip_prefix(".snapshot-import-") else {
+            return Ok(false);
+        };
+        let Some((sandbox, transfer)) = ids.split_once('_') else {
+            return Ok(false);
+        };
+        let (Ok(sandbox), Ok(transfer)) =
+            (sandbox.parse::<SandboxId>(), transfer.parse::<uuid::Uuid>())
+        else {
+            return Ok(false);
+        };
+        if transfer.get_version_num() != 7 {
+            return Ok(false);
+        }
+        let Some(_guard) = self
+            .write_gate
+            .try_lock(&sandbox.to_string(), DrainCompatible::StagingCleanup)
+        else {
+            return Ok(false);
+        };
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            remove_transfer_directory(path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// The import staged on a btrfs subvolume when its cache was on btrfs.
+fn remove_transfer_directory(path: &Path) -> std::io::Result<()> {
+    if pplx_space_btrfs::is_subvolume(path) {
+        pplx_space_btrfs::delete_subvolume_if_present(path).map_err(std::io::Error::other)
+    } else {
+        std::fs::remove_dir_all(path)
+    }
+}
+
+/// Remove `path` if it is an upload's deferred-metadata staging directory and
+/// no upload of its sandbox is pending, running or cancelling. Only an
+/// upload's worker creates the directory, once the upload's job exists, and
+/// the upload removes it when its transfers finish or one fails permanently.
+/// A job that ends without that cleanup after its worker wrote the directory
+/// leaves it behind, for example one cancelled while running; this reclaims
+/// it.
+///
+/// Returns whether `path` names such a directory, so the caller stops there.
+pub(super) fn reclaim_abandoned_upload_metadata_staging(
+    path: &Path,
+    db: &impl InventoryDbAccess,
+) -> Result<bool, InventoryError> {
+    let Some(sandbox_id) = path
+        .file_name()
+        .and_then(crate::snapshot_upload::deferred_metadata_staging_sandbox_id)
+    else {
+        return Ok(false);
+    };
+    if db.with_connection(|conn| {
+        crate::db::read::snapshot_upload_in_flight(conn, &sandbox_id.to_string())
+    })?? {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => match std::fs::remove_dir_all(path) {
+            Ok(()) => tracing::info!(
+                sandbox_id = %sandbox_id,
+                "removed abandoned upload metadata staging"
+            ),
+            Err(error) => tracing::warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "failed to remove abandoned upload metadata staging"
+            ),
+        },
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            sandbox_id = %sandbox_id,
+            %error,
+            "failed to inspect abandoned upload metadata staging"
+        ),
+    }
+    Ok(true)
 }
 
 pub(super) trait InventoryDbAccess {
@@ -1113,19 +1245,6 @@ where
             );
             continue;
         };
-        if sandbox_has_import_staging(paths.cache_dir, *sandbox_id) {
-            inventory_reconcile(
-                InventoryReconcileOperation::OrphanMaterialization,
-                InventoryReconcileOutcome::Deferred,
-                InventoryReconcileReason::ImportStaging,
-            );
-            tracing::debug!(
-                source = %source,
-                sandbox_id = %sandbox_id,
-                "skipping in-progress sandbox import during inventory reconcile"
-            );
-            continue;
-        }
         // Periodic DB and directory cursors advance independently: absence from
         // this DB page is not absence from SQLite. Avoid receiver RPCs for rows
         // owned by another page; recheck again in the insertion transaction.
@@ -1362,7 +1481,7 @@ pub(super) fn inventory_cleanup_guard_for_test(sandbox_id: &str) -> CleanupLockT
 #[cfg(test)]
 pub(super) fn inventory_execution_for_test(_: SandboxId) -> Result<Option<ExecutionFence>, Status> {
     Ok(Some(ExecutionFence::new(
-        pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
         None,
     )))
 }
@@ -1583,7 +1702,7 @@ pub(super) fn cleanup_orphaned_dirs_in(
 
     // Jail dirs are owned by sandbox UID — sbx-manager can't remove them directly.
     // Orphaned jails are cleaned up by node-manager's cleanup_sandbox RPC during
-    // normal stop/delete flows, and by the Cleanup RPC for startup recovery.
+    // normal stop/delete flows.
 
     cleaned
 }

@@ -1,8 +1,8 @@
 use super::*;
 use futures_util::StreamExt as _;
-use pplx_space_common_core::types::{
-    ExecutionGeneration, LinuxPid, LinuxUid, SandboxActivationAttemptId, SandboxId,
-    SpaceApiRouteIdentity, VsockCid,
+use pplx_space_linux_ids::{LinuxPid, LinuxUid, VsockCid};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SpaceApiRouteIdentity,
 };
 
 pub(super) fn endpoint_proof(start_time_ticks: u64) -> crate::endpoint_proof::SpacedEndpointProof {
@@ -400,38 +400,26 @@ fn process_info_to_spaced_preserves_process_config() {
         }),
     };
 
-    let spaced = process_info_to_spaced(info.clone());
-
-    assert_eq!(spaced.process_id, "proc-1");
-    assert_eq!(spaced.pid, 123);
-    assert_eq!(spaced.command, ["python", "-m", "http.server"]);
-    assert_eq!(spaced.cwd.as_deref(), Some("/workspace"));
-    assert_eq!(spaced.env.get("PORT").map(String::as_str), Some("8000"));
-    assert_eq!(spaced.user.as_deref(), Some("user"));
-    assert_eq!(spaced.tag.as_deref(), Some("server"));
-    assert_eq!(spaced.pty, Some(true));
-    assert_eq!(
-        spaced.exit.and_then(|exit| exit.outcome),
-        Some(crate::proto::spaced_process_exit::Outcome::Signaled(
-            crate::proto::SpacedProcessSignaled { signal: Some(9) }
-        ))
-    );
-    assert_eq!(
-        spaced.ended_at.map(|ended_at| ended_at.seconds),
-        Some(1_790_596_800)
-    );
+    // A listed process whose exit reports an outcome comes back as listed.
+    assert_eq!(process_info_to_spaced(info.clone()), info);
 
     // An exit whose outcome this build cannot decode, as prost reports a newer
-    // guest's, lists as unknown instead of failing the list.
-    let spaced = process_info_to_spaced(host_proto::ProcessInfo {
+    // guest's, lists as unknown instead of failing the list. Nothing else
+    // about the process changes.
+    let undecoded = host_proto::ProcessInfo {
         exit: Some(host_proto::ProcessExit { outcome: None }),
-        ..info
-    });
+        ..info.clone()
+    };
     assert_eq!(
-        spaced.exit.and_then(|exit| exit.outcome),
-        Some(crate::proto::spaced_process_exit::Outcome::Unknown(
-            crate::proto::SpacedProcessUnknown {}
-        ))
+        process_info_to_spaced(undecoded),
+        host_proto::ProcessInfo {
+            exit: Some(host_proto::ProcessExit {
+                outcome: Some(host_proto::process_exit::Outcome::Unknown(
+                    host_proto::ProcessUnknown {}
+                )),
+            }),
+            ..info
+        }
     );
 }
 
@@ -449,15 +437,72 @@ fn process_event_to_spaced_keeps_the_connected_output_cursor() {
         )),
     };
 
-    let spaced = process_event_to_spaced(event).unwrap();
+    assert_eq!(process_event_to_spaced(event.clone()).unwrap(), event);
+}
 
+/// A stat reply without file info fails the call instead of reaching the
+/// caller as an answer with nothing in it.
+#[test]
+fn stat_to_file_info_rejects_a_reply_without_file_info() {
+    let error = stat_to_file_info(host_proto::StatResponse { info: None })
+        .expect_err("a stat reply without file info must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "spaced host omitted stat file info");
+}
+
+/// A file event must say what happened; an unspecified kind fails the call
+/// or the stream that carries it.
+#[test]
+fn file_event_to_spaced_rejects_an_unspecified_kind() {
+    let error = file_event_to_spaced(host_proto::FileEvent {
+        path: "/workspace/a.txt".to_string(),
+        kind: SpacedFileEventKind::Unspecified as i32,
+        observed_at: None,
+    })
+    .expect_err("an unspecified file event kind must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(
-        spaced.event,
-        Some(crate::proto::spaced_process_event::Event::Connected(
-            SpacedProcessConnected {
-                output_cursor: Some(9)
-            }
-        ))
+        error.message(),
+        "spaced host returned unspecified file event kind"
+    );
+}
+
+/// A process event without a payload fails the stream.
+#[test]
+fn process_event_to_spaced_rejects_an_event_without_payload() {
+    let error = process_event_to_spaced(host_proto::ProcessEvent {
+        process_id: "proc-1".to_string(),
+        pid: Some(123),
+        event: None,
+    })
+    .expect_err("a process event without payload must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error.message(),
+        "spaced host returned process event without payload"
+    );
+}
+
+/// Unlike a listed process, a stream's exit event without an outcome fails
+/// the stream.
+#[test]
+fn process_event_to_spaced_rejects_an_exit_without_outcome() {
+    let error = process_event_to_spaced(host_proto::ProcessEvent {
+        process_id: "proc-1".to_string(),
+        pid: Some(123),
+        event: Some(host_proto::process_event::Event::Exit(
+            host_proto::ProcessExit { outcome: None },
+        )),
+    })
+    .expect_err("an exit event without outcome must fail");
+
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(
+        error.message(),
+        "spaced host returned exit event without outcome"
     );
 }
 
@@ -665,4 +710,66 @@ async fn producer_panic_is_an_explicit_stream_error() {
     assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(error.message(), "route stream forwarding task failed");
     assert!(response.next().await.is_none());
+}
+
+#[tokio::test]
+async fn windows_start_defers_proof_and_refuses_lazy_serving_capture() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::guest_image::{
+        GuestAgent, GuestDiskLayout, GuestImageContract, GuestNetwork, GuestReadiness,
+    };
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Starting);
+    let mut row = crate::db::read::sandbox(&conn, &id).unwrap().unwrap();
+    assert!(!endpoint_proof_after_readiness(&row).unwrap());
+    let catalog =
+        pplx_space_execution_catalog::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
+            .unwrap();
+    row.execution_metadata = Some(
+        catalog
+            .iter()
+            .find(|entry| entry.name() == "ch-54.0-windows-uefi")
+            .unwrap()
+            .definition()
+            .execution_requirements()
+            .unwrap(),
+    );
+    row.guest_image = GuestImageContract::new(
+        GuestDiskLayout::OpaqueRawDisk,
+        GuestReadiness::Agent,
+        GuestNetwork::SlotDhcpV1,
+        GuestAgent::Spaced,
+    )
+    .unwrap();
+    assert!(endpoint_proof_after_readiness(&row).unwrap());
+    let node = crate::node_manager_transport::fake::FakeNodeManager::default().serve();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    for policy in [
+        SpacedEndpointProofPolicy::Required,
+        SpacedEndpointProofPolicy::ValidateOnly,
+    ] {
+        let error = service
+            .connect_spaced_host_with_policy(&row, policy)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+    row.pool_template = Some("seed".into());
+    row.space_api_route_identity = SpaceApiRouteIdentity::default();
+    assert!(!endpoint_proof_after_readiness(&row).unwrap());
+    let resolved_identity = SpaceApiRouteIdentity {
+        execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
+        activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        ..SpaceApiRouteIdentity::default()
+    };
+    assert!(endpoint_proof_after_readiness_for(&row, &resolved_identity).unwrap());
+    service.shutdown_token.cancel();
 }

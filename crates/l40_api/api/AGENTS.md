@@ -7,15 +7,11 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
 
 ## Changes
 
-- In `src/controllers/substrate/kubernetes/`, new substrate SQL goes in
-  `store/` and maps `sqlx` errors with `DbContext::db_context`, so lock
-  contention stays a 503. Warm-pool slot rows belong to
-  `pplx_space_cluster_pool::WarmPoolStore`.
-- `adapter/` implements `SubstrateAdapter`; `pod_ops/` holds pod create,
-  read, delete, restore, wake and redrive.
-- Cold create and warm-pool adoption both consume `PerSandboxSetup`
-  (`kubernetes/per_sandbox_setup.rs`) by exhaustive destructure. Add
-  per-sandbox setup there, not to one path.
+- New SQL goes in the `l30_storage` store that owns the rows, not in this
+  crate; a statement still here is debt, not precedent.
+- The Kubernetes adapter is `pplx-space-substrate-kubernetes`
+  (`crates/l40_api/substrate/kubernetes`), which `controllers::substrate`
+  re-exports as `kubernetes`; its `AGENTS.md` holds the adapter's rules.
 - Native `/v1` operations come from the `pplx_space_public_api::routes`
   manifest. `src/routes/public_docs/compatibility/m1_openapi_baseline.json` is
   the M1 compatibility floor, not a snapshot to refresh.
@@ -23,18 +19,14 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - `AppState::from_pool` and the `from_env` constructors read process env.
   Test a parser through its explicit-input form where one exists
   (`from_environment`; pass `TestEnv` where it takes an `Environment`). Use
   `enter_test_process` only for tests that need the process-env constructors.
 - Point clients a test must not use at a closed port with a short acquire
   timeout, not a default port the host may serve.
-- Another crate's tests build a `KubernetesSubstrate` in process with
-  `KubernetesSubstrate::with_seeded_caches`
-  (`src/controllers/substrate/kubernetes/test_substrate.rs`), behind
-  `test-hooks`. Enable that feature only from `[dev-dependencies]`.
-
-Module moves change log targets and `sql!` locators: see "Log targets" in
-`docs/rust/space-conventions.md`.
+- Build a `KubernetesSubstrate` in a test with the adapter's
+  `test_fixtures` and `KubernetesSubstrate::with_seeded_caches`, which
+  `pplx-space-substrate-kubernetes`'s `test-support` feature exposes; this
+  crate's `test-support` forwards it. Enable either only from
+  `[dev-dependencies]`.

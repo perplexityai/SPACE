@@ -8,8 +8,7 @@
 # inventory, including ignored tests.
 #
 # clippy lints every feature of workspace libraries and binaries while every
-# target is compiled in the same Cargo graph. isolated-crates lints each
-# library that lib/rust-isolated-crates.sh selects in a Cargo graph of its own.
+# target is compiled in the same Cargo graph.
 #
 # GitHub CI splits `tests` across two containers on one runner, built once:
 # `tests-unprivileged` builds everything and runs the nextest inventory outside
@@ -38,8 +37,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/lib/test-deps.sh"
 # shellcheck source=lib/rust-side-checks.sh
 source "${SCRIPT_DIR}/lib/rust-side-checks.sh"
-# shellcheck source=lib/rust-isolated-crates.sh
-source "${SCRIPT_DIR}/lib/rust-isolated-crates.sh"
+# shellcheck source=lib/rust-affected-crates.sh
+source "${SCRIPT_DIR}/lib/rust-affected-crates.sh"
 
 PROTOC_VERSION="${PROTOC_VERSION:-35.0}"
 CARGO_NEXTEST_VERSION="${CARGO_NEXTEST_VERSION:-0.9.133}"
@@ -158,11 +157,108 @@ install_test_runtime_dependencies() {
         apt-get install -y -qq --no-install-recommends "${packages[@]}"
 }
 
+# Prints "<commit hash> <commit date>" from the parenthesised suffix of a tool's
+# `--version` line, or nothing when the line has no such suffix.
+version_line_commit() {
+    sed -nE 's/^.*\(([0-9a-f]{7,40}) ([0-9]{4}-[0-9]{2}-[0-9]{2})\)[[:space:]]*$/\1 \2/p' <<<"$1"
+}
+
+# Succeeds when the `--version` line $1 of clippy, rustfmt or rustdoc names the
+# release whose rustc identity ("<hash> <date>", as version_line_commit prints
+# it) is $2: the line carries a hash and date, the date equals rustc's, and one
+# hash is a prefix of the other, since the tools abbreviate to different lengths.
+same_release_as_rustc() {
+    local id
+    id="$(version_line_commit "$1")"
+    [ -n "${id}" ] \
+        && [ "${id#* }" = "${2#* }" ] \
+        && { [[ "${2%% *}" == "${id%% *}"* ]] || [[ "${id%% *}" == "${2%% *}"* ]]; }
+}
+
+# Succeeds when the Rust toolchain on PATH is exactly the release
+# rust-toolchain.toml pins, and says why not otherwise. A release is identified
+# by what each tool's `--version` line carries:
+#   rustc    `rustc X.Y.Z (<hash> <date>)`: X.Y.Z is the pin; hash and date
+#            identify the release.
+#   cargo    `cargo X.Y.Z (...)`: X.Y.Z is the pin. Its parenthesised hash and
+#            date are cargo's own commit, not rustc's, so they are not compared.
+#   clippy   `clippy 0.1.N (<hash> <date>)`,
+#   rustfmt  `rustfmt A.B.C-stable (<hash> <date>)` and
+#   rustdoc  `rustdoc X.Y.Z (<hash> <date>)`: clippy's and rustfmt's own version
+#            numbers do not track rustc's, but hash and date are rustc's in all
+#            three; same_release_as_rustc compares them.
+# Cargo finds the cargo-clippy and cargo-fmt subcommands in $CARGO_HOME/bin
+# even when it is not on PATH, and they run the clippy-driver and rustfmt
+# beside them, so `cargo clippy` and `cargo fmt` passing says nothing about
+# PATH. Two steps use PATH itself: run_fmt_check runs `rustfmt` and the doctest
+# step has cargo run `rustdoc`. Each must therefore also be the pinned release
+# on PATH, or the step fails with "command not found" where the rustup path,
+# which put ~/.cargo/bin on PATH, would have worked. rustc, which
+# generate-env-contract.sh runs from PATH, is the tool already checked first.
+# The pin is read from the quoted value on the `channel =` line, so a trailing
+# comment cannot change it; a line of any other shape reads as no pin. A named
+# channel such as `stable` never matches. The pin's targets are not checked: no
+# step here builds for a target other than the host.
+system_rust_matches_pin() {
+    local pinned rustc_line active rustc_id cargo_line component tool line
+    pinned="$(grep -m1 -E '^[[:space:]]*channel[[:space:]]*=' \
+        "${REPO_ROOT}/rust-toolchain.toml" \
+        | sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p')"
+    if ! [[ "${pinned}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Not using the system Rust toolchain: rust-toolchain.toml channel '${pinned}' is not an exact version."
+        return 1
+    fi
+    if ! command -v rustc &>/dev/null || ! command -v cargo &>/dev/null; then
+        echo "Not using the system Rust toolchain: rustc or cargo is absent."
+        return 1
+    fi
+    rustc_line="$(rustc --version)"
+    active="$(awk '{print $2}' <<<"${rustc_line}")"
+    if [ "${active}" != "${pinned}" ]; then
+        echo "Not using the system Rust toolchain: rustc is ${active}, rust-toolchain.toml pins ${pinned}."
+        return 1
+    fi
+    rustc_id="$(version_line_commit "${rustc_line}")"
+    if [ -z "${rustc_id}" ]; then
+        echo "Not using the system Rust toolchain: '${rustc_line}' carries no commit hash and date to compare the other tools with."
+        return 1
+    fi
+    cargo_line="$(cargo --version 2>&1)" || true
+    if [ "$(awk '{print $1, $2}' <<<"${cargo_line}")" != "cargo ${pinned}" ]; then
+        echo "Not using the system Rust toolchain: cargo is '${cargo_line}', rustc is '${rustc_line}'."
+        return 1
+    fi
+    for component in clippy fmt; do
+        if ! line="$(cargo "${component}" --version 2>&1)"; then
+            echo "Not using the system Rust toolchain ${active}: cargo ${component} is missing."
+            return 1
+        fi
+        if ! same_release_as_rustc "${line}" "${rustc_id}"; then
+            echo "Not using the system Rust toolchain: cargo ${component} is '${line}', rustc is '${rustc_line}'."
+            return 1
+        fi
+    done
+    for tool in rustfmt rustdoc; do
+        if ! line="$("${tool}" --version 2>&1)"; then
+            echo "Not using the system Rust toolchain ${active}: ${tool} is missing from PATH."
+            return 1
+        fi
+        if ! same_release_as_rustc "${line}" "${rustc_id}"; then
+            echo "Not using the system Rust toolchain: ${tool} on PATH is '${line}', rustc is '${rustc_line}'."
+            return 1
+        fi
+    done
+    echo "using the system Rust toolchain ${active}, which matches rust-toolchain.toml; skipping rustup"
+}
+
 install_rust() {
     if command -v rustup &>/dev/null; then
         echo "rustup already installed"
         rustup show active-toolchain
     else
+        if system_rust_matches_pin; then
+            return
+        fi
         echo "Installing Rust via rustup..."
         curl_with_retries --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
         # shellcheck source=/dev/null
@@ -332,13 +428,12 @@ run_sbxmgr_production_checks() {
         sbxmgr_assert_direct_dependents pplx-space-sqlite "${sbxmgr_feature_args[@]}" -- \
             pplx-space-sbx-mgr-store
         # rusqlite enters only through the store, the helpers it depends on,
-        # and four shared crates whose rusqlite use hands no connection out:
-        # common-jobs' functions take a connection in, and common-core,
-        # accounts and job-id only implement rusqlite's value conversion
-        # traits for their types.
+        # and two shared crates whose rusqlite use hands no connection out:
+        # common-jobs' functions take a connection in, and sql-codec, through
+        # which job-id implements rusqlite's value conversion traits for its
+        # type, re-exports only those traits and their value types.
         sbxmgr_assert_direct_dependents rusqlite "${sbxmgr_feature_args[@]}" -- \
-            pplx-space-sbx-mgr-store pplx-space-sqlite pplx-space-common-jobs pplx-space-common-core \
-            pplx-space-accounts pplx-space-job-id
+            pplx-space-sbx-mgr-store pplx-space-sqlite pplx-space-common-jobs pplx-space-sql-codec
     done
 }
 
@@ -348,13 +443,17 @@ run_clippy_checks() {
     # Enable every declared feature automatically so newly added production
     # feature paths and test targets cannot become invisible to CI.
     echo "--- :rust: Running workspace clippy"
-    CARGO_TARGET_DIR="${target_dir}" cargo clippy \
-        --workspace \
-        --locked \
-        --all-targets \
-        --all-features \
-        -- \
-        -D warnings
+    local workspace_clippy=(cargo clippy --workspace --locked --all-targets --all-features)
+    CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" -- -D warnings
+
+    # The Kind path lists exclude test-only files on the convention that only
+    # tests compile them. The same pass, now fresh, names each unit it built;
+    # their dep-info shows whether a non-test one compiled an excluded file.
+    echo "--- :rust: Checking that no non-test target compiles a file the Kind path lists exclude"
+    CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" --message-format=json \
+        -- -D warnings >"${target_dir}/workspace-clippy.json"
+    python3 -I "${SCRIPT_DIR}/check-kind-exclusions.py" "${target_dir}/workspace-clippy.json" \
+        "${REPO_ROOT}"/ci/kind-*-paths.txt
 
     echo "--- :rust: Checking neutral observability without native Datadog"
     CARGO_TARGET_DIR="${target_dir}" cargo clippy \
@@ -369,7 +468,7 @@ run_clippy_checks() {
     fi
 
     # Pull CI and the merge queue run these only when the change can affect
-    # the crates they lint (lint_affects_any in lib/rust-isolated-crates.sh).
+    # the crates they lint (lint_affects_any in lib/rust-affected-crates.sh).
     if lint_affects_any "${target_dir}" "${SBXMGR_PRODUCTION_CRATES[@]}"; then
         run_sbxmgr_production_checks "${target_dir}"
     else
@@ -396,31 +495,25 @@ run_clippy_checks() {
         -D warnings
 
     # Each feature of the account and job identity crates by itself, so one
-    # that relies on another being enabled fails here; the isolated-crates
-    # mode builds them only with no features and with all of them. Both call
-    # job-id's uuid_id! macro, whose impls follow the calling crate's own
-    # features. No workspace crate enables job-id's sqlx, so only the
+    # that relies on another being enabled fails here. Both call uuid-id's
+    # uuid_id! macro, whose impls follow the calling crate's own features.
+    # No workspace crate enables job-id's sqlx, so only the
     # --all-features builds and this loop compile its Postgres impls, and only
     # this loop compiles them without serde and rusqlite.
     echo "--- :rust: Running account and job identity clippy with each feature alone"
-    local identity_crate identity_feature
-    for identity_crate in pplx-space-accounts pplx-space-job-id; do
-        for identity_feature in serde sqlx rusqlite; do
-            CARGO_TARGET_DIR="${target_dir}" cargo clippy \
-                --locked \
-                -p "${identity_crate}" \
-                --no-default-features \
-                --features "${identity_feature}" \
-                --all-targets \
-                -- \
-                -D warnings
-        done
+    local identity_build
+    for identity_build in \
+        pplx-space-accounts/serde pplx-space-accounts/sqlx \
+        pplx-space-job-id/serde pplx-space-job-id/sqlx pplx-space-job-id/rusqlite; do
+        CARGO_TARGET_DIR="${target_dir}" cargo clippy \
+            --locked \
+            -p "${identity_build%/*}" \
+            --no-default-features \
+            --features "${identity_build#*/}" \
+            --all-targets \
+            -- \
+            -D warnings
     done
-
-    # The libraries that reach common-core at most directly, and those its
-    # ALSO list names, are linted alone by run_isolated_crate_checks in
-    # lib/rust-isolated-crates.sh (the isolated-crates mode), which finds them
-    # in the workspace metadata. A new crate needs no step here.
 }
 
 nextest_test_threads() {
@@ -870,13 +963,13 @@ main() {
 cd "$REPO_ROOT"
 
 validation_mode="${1:-all}"
-usage="Usage: $0 [fmt|clippy|isolated-crates|tests|tests-unprivileged|tests-privileged|all]"
+usage="Usage: $0 [fmt|clippy|tests|tests-unprivileged|tests-privileged|all]"
 if [ "$#" -gt 1 ]; then
     echo "${usage}" >&2
     exit 2
 fi
 case "${validation_mode}" in
-    fmt | clippy | isolated-crates | tests | tests-unprivileged | tests-privileged | all) ;;
+    fmt | clippy | tests | tests-unprivileged | tests-privileged | all) ;;
     *)
         echo "${usage}" >&2
         exit 2
@@ -894,6 +987,11 @@ sccache_cleanup=false
 # cache-save steps cannot read them.
 on_exit() {
     local status=$?
+    # GitHub CI keeps /tmp on a tmpfs, whose filling up fails tests with
+    # errors that point elsewhere.
+    if [ "${status}" -ne 0 ] && [ "${needs_nextest}" = true ]; then
+        df -h /tmp >&2 || true
+    fi
     if [ "${sccache_cleanup}" = true ]; then
         cleanup
     fi
@@ -910,7 +1008,7 @@ on_exit() {
 }
 trap on_exit EXIT
 case "${validation_mode}" in
-    clippy | isolated-crates)
+    clippy)
         needs_build_dependencies=true
         ;;
     tests | all)
@@ -1010,6 +1108,7 @@ if [ "${needs_nextest}" = true ]; then
         TEST_PROFILE_ARGS=(
             --config 'profile.test.package.pplx-space-api.opt-level=0'
             --config 'profile.test.package.pplx-space-sbx-mgr.opt-level=0'
+            --config 'profile.test.package.pplx-space-substrate-kubernetes.opt-level=0'
         )
     fi
 fi
@@ -1084,9 +1183,6 @@ case "${validation_mode}" in
     clippy)
         run_clippy_checks
         ;;
-    isolated-crates)
-        run_isolated_crate_checks
-        ;;
     tests | tests-unprivileged)
         run_test_checks
         ;;
@@ -1096,7 +1192,6 @@ case "${validation_mode}" in
     all)
         run_fmt_check
         run_clippy_checks
-        run_isolated_crate_checks
         run_test_checks
         ;;
 esac

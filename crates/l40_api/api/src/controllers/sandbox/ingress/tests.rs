@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::PgPool;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -7,6 +8,67 @@ use tokio::sync::Notify;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+
+/// The [`pplx_space_sandbox_store::SandboxCreate`] the stored-ingress tests
+/// seed: the seed owner, template `seed`, and `policy`.
+fn seed_create<'a>(
+    id: SandboxId,
+    managed_by: &'a str,
+    policy: &'a AutoLifecyclePolicy,
+) -> pplx_space_sandbox_store::SandboxCreate<'a> {
+    static ENV: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    static METADATA: pplx_space_sandbox_store::SandboxMetadata =
+        pplx_space_sandbox_store::SandboxMetadata::new();
+    pplx_space_sandbox_store::SandboxCreate {
+        id,
+        name: None,
+        user_id: pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        managed_by,
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &ENV,
+        metadata: &METADATA,
+        auto_lifecycle: policy,
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
+    }
+}
+
+/// Insert `id` as a warm-pool adoption does, `paused` and `on_node` with
+/// `node` as its active and target node, and resume it to `started` when
+/// `started` is set.
+async fn seed_pooled(
+    pool: &PgPool,
+    id: SandboxId,
+    managed_by: &str,
+    node: pplx_space_accounts::NodeId,
+    policy: &AutoLifecyclePolicy,
+    started: bool,
+) -> pplx_space_test_env::TestResult {
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &seed_create(id, managed_by, policy),
+        Some(node),
+    )
+    .await?;
+    if started
+        && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            pool,
+            id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+        )
+        .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(())
+}
 
 struct Backend {
     state: Mutex<Observation>,
@@ -49,6 +111,34 @@ impl AccessBackend for Backend {
         self.release.notified().await;
         Ok(self.outcome)
     }
+}
+/// The [`ImplicitWakeQueue`] [`StoredAccess`] hands its row to: records the
+/// sandbox and activity it is asked for and answers `answer`, or fails with
+/// [`WakeRefusal`] when that is `None`.
+struct Wakes {
+    answer: Option<bool>,
+    asked: Mutex<Vec<(SandboxId, ExecutionActivityKind)>>,
+}
+#[derive(Debug)]
+struct WakeRefusal;
+#[tonic::async_trait]
+impl ImplicitWakeQueue for Wakes {
+    async fn queue_implicit_wake(
+        &self,
+        sandbox: &pplx_space_sandbox_store::direct::sandbox_listing::Sandbox,
+        activity: ExecutionActivityKind,
+    ) -> Result<bool, pplx_space_sandbox_lifecycle::implicit_wake::ImplicitWakeQueueError> {
+        self.asked.lock().unwrap().push((sandbox.id, activity));
+        self.answer.ok_or_else(|| {
+            pplx_space_sandbox_lifecycle::implicit_wake::ImplicitWakeQueueError::new(WakeRefusal)
+        })
+    }
+}
+fn wakes(answer: Option<bool>) -> Arc<Wakes> {
+    Arc::new(Wakes {
+        answer,
+        asked: Mutex::new(Vec::new()),
+    })
 }
 fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activator) {
     let backend = Arc::new(Backend {
@@ -271,9 +361,16 @@ async fn lifecycle_change_during_probe_enters_the_cancellation_independent_owner
 #[tokio::test(flavor = "current_thread")]
 async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
 -> pplx_space_test_env::TestResult {
-    use pplx_space_common_core::types::{AutoLifecycleWakeSource, NodeManagedBy};
+    use pplx_space_accounts::NodeId;
+    use pplx_space_auto_lifecycle::AutoLifecycleWakeSource;
     use pplx_space_db_test_fixtures::try_pg_test_db;
+    use pplx_space_direct_store::nodes::NodeDirectWrite;
     use pplx_space_node_api_sim::{SandboxRecord, SimWorkerHarness};
+    use pplx_space_node_model::{NodeManagedBy, NodeRole};
+    use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
+    use pplx_space_sandbox_model::{
+        ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxRouteIdentity,
+    };
     use prost::Message;
     use uuid::Uuid;
     if !crate::test_support::enter_sim_worker_process() {
@@ -287,21 +384,34 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!("INSERT INTO nodes (id, address, role, managed_by, state) VALUES ($1, '127.0.0.1', 'worker', 'space', 'ready')"))
-        .bind(node).execute(&db.pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        NodeId::from_uuid(node),
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        NodeId::from_uuid(node),
+        &NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
     let backend = StoredAccess {
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),
-        inline: None,
+        wakes: wakes(Some(true)),
     };
     for (wake_enabled, pause_after_observation, worker_allows_access) in [
         (true, false, true),
@@ -317,16 +427,32 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         if wake_enabled {
             policy.wake.on.push(AutoLifecycleWakeSource::Access);
         }
-        let lifecycle = if pause_after_observation {
-            "started"
-        } else {
-            "paused"
-        };
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, template_id, content_hash, auto_lifecycle_json, network_policy_generation)
-            VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', $2, 'on_node', $3, 'seed', 'hash-seed', $4, 1)"))
-            .bind(id.as_uuid()).bind(lifecycle).bind(node).bind(sqlx::types::Json(&policy)).execute(&db.pool).await?;
-        sqlx::query(sql!("INSERT INTO sandbox_direct_route_identities (sandbox_id, route_generation, current_node_id, substrate_kind, execution_generation, activation_attempt_id) VALUES ($1, 1, $2, 'space', 1, $3)"))
-            .bind(id.as_uuid()).bind(node).bind(attempt).execute(&db.pool).await?;
+        seed_pooled(
+            &db.pool,
+            id,
+            "space",
+            NodeId::from_uuid(node),
+            &policy,
+            pause_after_observation,
+        )
+        .await?;
+        let route = SandboxRouteIdentity::try_new(
+            id,
+            RouteGeneration::new(1)?,
+            NodeId::from_uuid(node),
+            NodeManagedBy::Space,
+            ExecutionGeneration::new(1)?,
+            SandboxActivationAttemptId::from_uuid(attempt),
+            None,
+        )?;
+        if !pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *db.pool.acquire().await?,
+            &route,
+        )
+        .await?
+        {
+            return Err("a sandbox with no stored route accepts its first".into());
+        }
         let mut record = SandboxRecord::new_creating(
             id.to_string(),
             "seed".into(),
@@ -337,7 +463,7 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         );
         // The worker regression pins Local authority against cluster replay;
         // this fixture models the resulting effective policy at the RPC boundary.
-        record.auto_lifecycle_authority = pplx_space_common_core::types::PolicyAuthority::Local;
+        record.auto_lifecycle_authority = pplx_space_policy_authority::PolicyAuthority::Local;
         let mut effective_policy = AutoLifecyclePolicy::disabled();
         if worker_allows_access {
             effective_policy
@@ -356,12 +482,15 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         let observed = backend.observe(id).await?;
         if pause_after_observation {
             assert_eq!(observed.lifecycle, SandboxLifecycle::Started);
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
-            ))
-            .bind(id.as_uuid())
-            .execute(&db.pool)
-            .await?;
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+            )
+            .await?
+            {
+                return Err("the started row takes the pause stamp".into());
+            }
         }
         let outcome = backend.access(id).await;
         if wake_enabled && worker_allows_access {
@@ -416,6 +545,70 @@ async fn a_queued_implicit_wake_is_judged_for_the_activity_the_resolver_names() 
     );
 }
 
+/// The stored backend answers no for a sandbox with no row, without asking
+/// the queue; otherwise it hands the row it read and the activity to the
+/// queue, answers what the queue answers, and reports a queue failure as
+/// unavailable, with the queue's error.
+#[tokio::test(flavor = "current_thread")]
+async fn stored_implicit_wake_hands_the_sandbox_row_to_the_wake_queue()
+-> pplx_space_test_env::TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let stored = |wakes: Arc<Wakes>| StoredAccess {
+        db: Db::from(db.pool.clone()),
+        controller: SandboxController::new(Substrate::from_direct(
+            crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+        )),
+        wakes,
+    };
+
+    let queue = wakes(Some(true));
+    let missing = stored(queue.clone())
+        .queue_implicit_wake(SandboxId::new(), ExecutionActivityKind::Command)
+        .await?;
+    assert!(!missing, "a sandbox with no row is not worth waiting for");
+    assert!(
+        queue.asked.lock().unwrap().is_empty(),
+        "a sandbox with no row asks for no wake"
+    );
+
+    let id = SandboxId::new();
+    pplx_space_sandbox_store::insert_unplaced(
+        &db.pool,
+        &seed_create(id, "space", &AutoLifecyclePolicy::disabled()),
+        false,
+        None,
+        0,
+    )
+    .await?;
+    for (answer, activity) in [
+        (true, ExecutionActivityKind::Command),
+        (false, ExecutionActivityKind::Access),
+    ] {
+        let queue = wakes(Some(answer));
+        let queued = stored(queue.clone())
+            .queue_implicit_wake(id, activity)
+            .await?;
+        assert_eq!(queued, answer, "{activity:?}");
+        assert_eq!(*queue.asked.lock().unwrap(), vec![(id, activity)]);
+    }
+
+    let queue = wakes(None);
+    let error = stored(queue.clone())
+        .queue_implicit_wake(id, ExecutionActivityKind::Command)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        format!("could not queue the command wake: {WakeRefusal:?}")
+    );
+    assert_eq!(
+        *queue.asked.lock().unwrap(),
+        vec![(id, ExecutionActivityKind::Command)]
+    );
+    Ok(())
+}
+
 /// Ingress access to a suspended sandbox that may wake on access admits that
 /// access wake once, before it reaches for the runtime; one whose policy
 /// refuses the wake is refused before that and admits nothing.
@@ -425,14 +618,14 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
     use crate::controllers::sandbox::lifecycle::user_admission::{
         UserLifecycleRequest, recorded::admitted,
     };
-    use pplx_space_common_core::types::AutoLifecycleWakeSource;
+    use pplx_space_auto_lifecycle::AutoLifecycleWakeSource;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let backend = StoredAccess {
-        pool: db.pool.clone(),
+        db: Db::from(db.pool.clone()),
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),
-        inline: None,
+        wakes: wakes(Some(true)),
     };
     for (wake_enabled, expected) in [
         (
@@ -448,9 +641,25 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
         if wake_enabled {
             policy.wake.on.push(AutoLifecycleWakeSource::Access);
         }
-        sqlx::query(sql!("INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, template_id, content_hash, auto_lifecycle_json, network_policy_generation)
-            VALUES ($1, '00000000-0000-0000-0000-000000000010', '00000000-0000-0000-0000-000000000001', 'space', 'suspended', 'unplaced', 'seed', 'hash-seed', $2, 1)"))
-            .bind(id.as_uuid()).bind(sqlx::types::Json(&policy)).execute(&db.pool).await?;
+        // Inserted `creating` and unplaced, as a create does, then suspended
+        // by a Direct suspend's stamp.
+        pplx_space_sandbox_store::insert_unplaced(
+            &db.pool,
+            &seed_create(id, "space", &policy),
+            false,
+            None,
+            0,
+        )
+        .await?;
+        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            &db.pool,
+            id,
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+        )
+        .await?
+        {
+            return Err("the creating row takes the suspend stamp".into());
+        }
 
         let outcome = backend.access(id).await;
 

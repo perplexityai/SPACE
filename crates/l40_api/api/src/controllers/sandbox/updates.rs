@@ -1,25 +1,29 @@
-use super::*;
-use crate::controllers::db_contention_error;
-use crate::controllers::substrate::RuntimeRpcError;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{ExecutionGeneration, SandboxId};
-use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventType};
-use pplx_space_sandbox_store::{self as sandbox_store, FieldPatch};
+#[cfg(test)]
+use super::SandboxController;
+use super::sandbox_store_db_error;
+use crate::controllers::auto_lifecycle::validate_v1_policy;
+use crate::controllers::substrate::{
+    RuntimeCall, RuntimeClient, RuntimeRpcError, SubstrateAdapter, SubstrateError,
+};
+use crate::controllers::{ControllerError, db_contention_error};
+use crate::models::Sandbox;
+use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store as sandbox_store;
+use pplx_space_sandbox_teardown::{
+    delete_reconcile_state_for_elements, sandbox_reconcile_cleanup_refs,
+};
+use pplx_space_sbx_mgr_client::proto::RollbackRequest as SbxRollbackRequest;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
+use pplx_space_sbx_mgr_client::proto::{
+    AutoLifecycleTouchResult, TouchAutoLifecycleRequest, TouchAutoLifecycleResponse,
+};
 use pplx_space_state_reconciliation::ReconcileReason;
-
-/// `UpdateSandboxRequest` has no spelling for "clear this override and
-/// inherit the template default", so an absent field means *unchanged*.
-/// `FieldPatch::Clear` becomes reachable when the request type grows an
-/// `InheritTemplateDefault` arm for resources, as the network-policy and
-/// auto-lifecycle patches already have.
-fn to_field_patch(
-    value: Option<u32>,
-    field: &'static str,
-) -> Result<FieldPatch<i32>, ControllerError> {
-    Ok(super::queries::stored_resource(value, field)?
-        .map_or(FieldPatch::Unchanged, FieldPatch::Set))
-}
+#[cfg(test)]
+use pplx_space_substrate::fetch_sandbox;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoLifecycleTouchOutcome {
@@ -139,7 +143,7 @@ impl TimeoutIntent {
         timeout_secs: u32,
         expected_policy: Option<&AutoLifecyclePolicy>,
     ) -> Self {
-        let current = execution.policy.0.clone().normalized();
+        let current = execution.policy.clone().normalized();
         let next = crate::e2b::policy_for_timeout_update(&current, timeout_secs).normalized();
         let expected_matches =
             expected_policy.is_none_or(|expected| expected.clone().normalized() == current);
@@ -165,8 +169,9 @@ pub(super) fn observed_access_idle_generation(
     if observed.sandbox_id != sandbox_id.to_string()
         || !response.missing_ids.is_empty()
         || observed.state_degraded
-        || observed.observed_lifecycle().ok()
-            != Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started)
+        || !observed.observed_status().is_ok_and(|status| {
+            status.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started)
+        })
     {
         return Err(unavailable());
     }
@@ -211,7 +216,11 @@ fn classify_deadline_execution(
     {
         return Err(tonic::Status::failed_precondition("access deadline execution changed").into());
     }
-    match observed.observed_lifecycle().ok() {
+    match observed
+        .observed_status()
+        .ok()
+        .and_then(|status| status.unowned())
+    {
         Some(SandboxLifecycleState::Started) => Ok(DeadlineExecutionReadiness::Ready),
         Some(
             SandboxLifecycleState::Creating
@@ -316,289 +325,43 @@ fn access_idle_deadline_request(
     Ok(request)
 }
 
-impl SandboxController {
-    pub async fn update(
-        &self,
-        pool: &PgPool,
-        sandbox: &Sandbox,
-        id: SandboxId,
-        req: UpdateSandboxRequest,
-        expected_network_policy_generation: Option<u64>,
-    ) -> Result<Option<u64>, ControllerError> {
-        let mut network_policy_generation = None;
-        if let Some(metadata) = req.metadata {
-            sandbox_store::update_desired_state(
-                pool,
-                id,
-                sandbox_store::SandboxDesiredStatePatch {
-                    metadata: Some(&metadata),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|err| {
-                // `SandboxStoreError` wraps one transparent `sqlx::Error`, so
-                // the classification survives the store boundary.
-                db_contention_error("failed to update sandbox metadata", &sqlx::Error::from(err))
-            })?;
+/// Retry admission for this elapsed-time window, even when failures are immediate.
+const ROLLBACK_NODE_DELETE_RETRY_WINDOW: Duration = Duration::from_secs(144);
+
+/// Space unconfirmed admission retries from 250 ms up to 5 s apart. The deadline
+/// bounds starting retries, not an in-flight destructive teardown: cancelling
+/// that call could leak a backing instance, especially on the Direct substrate.
+async fn rollback_node_delete<T, F, Fut>(mut delete: F) -> Result<T, SubstrateError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, SubstrateError>>,
+{
+    let deadline = tokio::time::Instant::now() + ROLLBACK_NODE_DELETE_RETRY_WINDOW;
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        let result = delete().await;
+        if !matches!(result, Err(SubstrateError::NodeDeleteNotAdmitted { .. })) {
+            return result;
         }
-
-        if req.vcpu.is_some() || req.memory_mib.is_some() || req.pids_max.is_some() {
-            let memory_mib = to_field_patch(req.memory_mib, "memory_mib")?;
-            let mut client = self
-                .control_runtime_client(pool, sandbox, super::lifecycle::SandboxAction::Update)
-                .await?;
-            client
-                .update_sandbox(UpdateRequest {
-                    sandbox_id: id.to_string(),
-                    vcpu: req.vcpu,
-                    memory_mib: req.memory_mib,
-                    pids_max: req.pids_max,
-                    expected_current_owner: None,
-                    owner: None,
-                    process_env: Default::default(),
-                    replace_process_env: false,
-                })
-                .await?;
-
-            // vcpu on the row is the activation allocation. A live quota
-            // reduction must not replace it and cap every later activation.
-            // CPU quota and pids_max updates apply only to this execution.
-            if req.memory_mib.is_some() {
-                sandbox_store::update_desired_state(
-                    pool,
-                    id,
-                    sandbox_store::SandboxDesiredStatePatch {
-                        memory_mib,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|err| {
-                    db_contention_error(
-                        "failed to update sandbox resources",
-                        &sqlx::Error::from(err),
-                    )
-                })?;
-            }
+        tokio::time::sleep_until((tokio::time::Instant::now() + backoff).min(deadline)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return result;
         }
-
-        if let Some(patch) = req.auto_lifecycle {
-            let policy = match patch {
-                SandboxAutoLifecyclePatch::Set { policy } => policy,
-                SandboxAutoLifecyclePatch::InheritTemplateDefault => {
-                    let template = sandbox.template_id.as_deref().ok_or_else(|| {
-                        ControllerError::bad_request(
-                            "cannot inherit template auto lifecycle: sandbox has no template",
-                        )
-                    })?;
-                    // `sandboxes` records no runtime, so this resolves as
-                    // Firecracker, and a miss stays the plain not-found.
-                    self.template_default_auto_lifecycle(
-                        pool,
-                        template,
-                        sandbox.content_hash.as_deref(),
-                        RuntimeKind::Firecracker,
-                        sandbox.org_id,
-                    )
-                    .await?
-                }
-            };
-            self.set_auto_lifecycle_policy(pool, sandbox, policy)
-                .await?;
-        }
-
-        if let Some(patch) = req.network_policy {
-            network_policy_generation = Some(
-                self.set_network_policy(pool, sandbox, patch, expected_network_policy_generation)
-                    .await?,
-            );
-        }
-
-        Ok(network_policy_generation)
+        backoff = (backoff * 2).min(Duration::from_secs(5));
     }
+}
 
-    pub async fn set_network_policy(
-        &self,
-        pool: &PgPool,
-        sandbox: &Sandbox,
-        patch: SandboxNetworkPolicyPatch,
-        expected_generation: Option<u64>,
-    ) -> Result<u64, ControllerError> {
-        let policy_override = match patch {
-            SandboxNetworkPolicyPatch::Set { policy } => Some(policy),
-            SandboxNetworkPolicyPatch::InheritTemplateDefault => None,
-        };
-        let operation = if policy_override.is_some() {
-            "set_override"
-        } else {
-            "inherit_template_default"
-        };
-        let profiles = crate::egress_profiles::load(pool, sandbox.id).await?;
-        let policy_override = self.egress_profiles.resolve(&profiles)?.compose_override(
-            policy_override,
-            sandbox
-                .template_network_policy
-                .as_ref()
-                .map(|policy| &policy.0),
-        )?;
-        let policy_override = crate::tls_interception_exemptions::compose(
-            self.tls_interception_exemptions.as_ref(),
-            policy_override,
-            sandbox
-                .template_network_policy
-                .as_ref()
-                .map(|policy| &policy.0),
-        );
-        let base_details = || {
-            let mut details = SandboxEventDetails::default()
-                .operation(operation)
-                .network_policy_source(if policy_override.is_some() {
-                    "override"
-                } else {
-                    "template"
-                });
-            if let Some(expected_generation) = expected_generation {
-                details =
-                    details.expected_network_policy_generation(expected_generation.to_string());
-            }
-            details
-        };
-        SandboxEvent::new(
-            sandbox.id,
-            SandboxEventType::NetworkPolicyUpdateRequested,
-            SandboxEventSource::Api,
-        )
-        .emit_with(base_details());
-        let policy_override_json = policy_override
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| {
-                let error = format!("failed to serialize network policy: {error}");
-                SandboxEvent::new(
-                    sandbox.id,
-                    SandboxEventType::NetworkPolicyUpdateFailed,
-                    SandboxEventSource::Api,
-                )
-                .emit_with(base_details().error(error.clone()));
-                ControllerError::internal(error)
-            })?;
-
-        let mut tx = pool.begin().await.map_err(|err| {
-            db_contention_error("failed to begin sandbox network policy update", &err)
-        })?;
-        let generation = sandbox_store::intent::set_network_policy_override(
-            &mut *tx,
-            sandbox.id,
-            policy_override_json,
-            expected_generation.map(|generation| generation as i64),
-        )
-        .await
-        .map_err(|err| {
-            let error = "failed to update sandbox network policy";
-            let mapped = db_contention_error(error, &err);
-            // Same rule as the enqueue arm below: the transaction has written
-            // nothing on a lost race and the caller retries, so a
-            // `NetworkPolicyUpdateFailed` event would record a transient
-            // collision as a failed update on the sandbox's timeline.
-            if !mapped.is_lock_contention() {
-                SandboxEvent::new(
-                    sandbox.id,
-                    SandboxEventType::NetworkPolicyUpdateFailed,
-                    SandboxEventSource::Api,
-                )
-                .emit_with(base_details().error(error));
-            }
-            mapped
-        })?;
-        let Some(generation) = generation else {
-            SandboxEvent::new(
-                sandbox.id,
-                SandboxEventType::NetworkPolicyUpdateFailed,
-                SandboxEventSource::Api,
-            )
-            .emit_with(
-                base_details()
-                    .error("network policy generation conflict")
-                    .routine(),
-            );
-            return Err(ControllerError::precondition_failed(
-                "sandbox network_policy_generation does not match If-Match",
-            ));
-        };
-
-        let refs = [ReconcileRef::network_policy(NetworkPolicyTarget::sandbox(
-            sandbox.id,
-        ))];
-        enqueue_sandbox_reconcile_and_trigger_tx(
-            &mut tx,
-            sandbox.id,
-            &refs,
-            ReconcileReason::SandboxNetworkPolicyUpdated,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                sandbox_id = %sandbox.id,
-                %error,
-                "failed to enqueue sandbox network policy reconcile"
-            );
-            // Classified like the `begin`, the `UPDATE`, and the `commit`
-            // around it. This is an ordinary INSERT into a hot queue table, so
-            // it takes a row lock and can lose the race like any other write —
-            // and leaving it on a bare 500 made the *rest* of the
-            // transaction's classification unreachable, which is the exact
-            // failure `db_contention_error`'s own docs warn about.
-            let mapped =
-                db_contention_error("failed to enqueue sandbox network policy reconcile", &error);
-            // No failure event on a lost race: nothing was written and the
-            // caller retries, so `NetworkPolicyUpdateFailed` would misreport a
-            // transient collision as a failed update. Matches the sibling
-            // enqueue in `ports.rs`.
-            if !mapped.is_lock_contention() {
-                SandboxEvent::new(
-                    sandbox.id,
-                    SandboxEventType::NetworkPolicyUpdateFailed,
-                    SandboxEventSource::Api,
-                )
-                .emit_with(base_details().error(error.to_string()).logged_by_caller());
-            }
-            mapped
-        })?;
-        tx.commit().await.map_err(|error| {
-            SandboxEvent::new(
-                sandbox.id,
-                SandboxEventType::NetworkPolicyUpdateFailed,
-                SandboxEventSource::Api,
-            )
-            .emit_with(base_details().error(error.to_string()));
-            db_contention_error("failed to commit sandbox network policy", &error)
-        })?;
-        SandboxEvent::new(
-            sandbox.id,
-            SandboxEventType::NetworkPolicyUpdateCompleted,
-            SandboxEventSource::Api,
-        )
-        .emit_with(
-            base_details()
-                .network_policy_generation(generation.to_string())
-                .result("desired_updated"),
-        );
-
-        Ok(u64::try_from(generation).unwrap_or(0))
-    }
-
+impl super::lifecycle_controller::LifecycleController {
     pub async fn set_snapshots_enabled_desired(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         enabled: bool,
     ) -> Result<serde_json::Value, ControllerError> {
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin sandbox snapshot intent update", &err)
         })?;
-        sandbox_store::intent::set_snapshots_enabled_desired(&mut *tx, sandbox.id, enabled)
+        sandbox_store::intent::set_snapshots_enabled_desired(&mut tx, sandbox.id, enabled)
             .await
             .map_err(|err| db_contention_error("failed to update sandbox snapshot intent", &err))?;
 
@@ -629,14 +392,14 @@ impl SandboxController {
 
     pub async fn set_auto_lifecycle_policy(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         mut policy: AutoLifecyclePolicy,
     ) -> Result<(), ControllerError> {
         policy.normalize_in_place();
         validate_v1_policy(&policy).map_err(ControllerError::bad_request)?;
 
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin sandbox auto lifecycle update", &err)
         })?;
         Self::persist_auto_lifecycle_policy(&mut tx, sandbox.id, &policy).await?;
@@ -648,19 +411,22 @@ impl SandboxController {
     }
 
     async fn persist_auto_lifecycle_policy(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         policy: &AutoLifecyclePolicy,
     ) -> Result<(), ControllerError> {
-        sandbox_store::set_auto_lifecycle_policy(&mut **tx, sandbox_id, policy)
+        sandbox_store::set_auto_lifecycle_policy(&mut *tx, sandbox_id, policy)
             .await
             .map_err(|error| {
-                db_contention_error("failed to update sandbox auto lifecycle", &error.into())
+                db_contention_error(
+                    "failed to update sandbox auto lifecycle",
+                    &sandbox_store_db_error(error),
+                )
             })?;
 
         let refs = [ReconcileRef::sandbox_desired_state(sandbox_id)];
         enqueue_sandbox_reconcile_and_trigger_tx(
-            tx,
+            &mut *tx,
             sandbox_id,
             &refs,
             ReconcileReason::SandboxDesiredStateUpdated,
@@ -689,7 +455,7 @@ impl SandboxController {
     /// this never starts one.
     pub(crate) async fn set_access_idle_timeout(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         timeout_secs: u32,
         observed_at: prost_types::Timestamp,
@@ -702,9 +468,14 @@ impl SandboxController {
                 pplx_space_feature_flags::SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG,
                 &sandbox.id.to_string(),
             ) {
-                let execution = sandbox_store::auto_lifecycle_execution(pool, sandbox.id)
+                let execution = sandbox_store::auto_lifecycle_execution(db, sandbox.id)
                     .await
-                    .map_err(|error| db_contention_error("read timeout ownership", &error.into()))?
+                    .map_err(|error| {
+                        db_contention_error(
+                            "read timeout ownership",
+                            &sandbox_store_db_error(error),
+                        )
+                    })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
                 if !intent.expected_matches {
@@ -731,25 +502,26 @@ impl SandboxController {
             let (execution, intent, presence) = if let Some(unlocked) = unlocked {
                 unlocked
             } else {
-                let mut tx = pool
+                let mut tx = db
                     .begin()
                     .await
                     .map_err(|error| db_contention_error("begin timeout intent", &error))?;
                 // Lock separately from the joined read: after waiting for an
                 // activation's row lock, READ COMMITTED must see its new claim.
-                let locked = sqlx::query_scalar::<_, SandboxId>(sql!(
-                    "SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"
-                ))
-                .bind(sandbox.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| db_contention_error("lock timeout intent", &error))?;
+                let locked = sandbox_store::row_locks::lock_id(&mut tx, sandbox.id)
+                    .await
+                    .map_err(|error| db_contention_error("lock timeout intent", &error))?;
                 if locked.is_none() {
                     return Err(ControllerError::not_found("sandbox no longer exists"));
                 }
-                let execution = sandbox_store::auto_lifecycle_execution(&mut *tx, sandbox.id)
+                let execution = sandbox_store::auto_lifecycle_execution(&mut tx, sandbox.id)
                     .await
-                    .map_err(|error| db_contention_error("read timeout ownership", &error.into()))?
+                    .map_err(|error| {
+                        db_contention_error(
+                            "read timeout ownership",
+                            &sandbox_store_db_error(error),
+                        )
+                    })?
                     .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
                 let presence = RuntimePresence::locked(&execution)?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
@@ -775,7 +547,7 @@ impl SandboxController {
             // observation. Missing identity alone cannot authorize a new wake.
             let (client, generation) = match execution.execution_generation {
                 Some(generation) => (
-                    self.observe_deadline_execution(pool, sandbox.id, generation, deadline)
+                    self.observe_deadline_execution(db, sandbox.id, generation, deadline)
                         .await?,
                     generation,
                 ),
@@ -973,7 +745,7 @@ impl SandboxController {
     /// clock again. Reuse the resolved channel, and never retarget a replacement.
     async fn observe_deadline_execution(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         generation: i64,
         deadline: tokio::time::Instant,
@@ -981,9 +753,11 @@ impl SandboxController {
         use pplx_space_sbx_mgr_client::proto::StateRequest;
         let mut client: Option<RuntimeClient> = None;
         loop {
-            let current = sandbox_store::auto_lifecycle_execution(pool, sandbox_id)
+            let current = sandbox_store::auto_lifecycle_execution(db, sandbox_id)
                 .await
-                .map_err(|error| db_contention_error("observe timeout ownership", &error.into()))?
+                .map_err(|error| {
+                    db_contention_error("observe timeout ownership", &sandbox_store_db_error(error))
+                })?
                 .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
             if current.execution_generation != Some(generation) {
                 return Err(tonic::Status::failed_precondition(
@@ -1043,29 +817,9 @@ impl SandboxController {
         touch_auto_lifecycle_response_outcome(response)
     }
 
-    pub async fn list_snapshots(
-        &self,
-        _pool: &PgPool,
-        sandbox: &Sandbox,
-        id: SandboxId,
-    ) -> Result<Vec<serde_json::Value>, ControllerError> {
-        // Listing snapshots is a read — it must never recreate a pod, so use the
-        // non-recovering client instead of `runtime_client`.
-        let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
-        let _ = sandbox;
-        let sandbox_id = id.to_string();
-        let response = client
-            .list_snapshots(ListSnapshotsRequest {
-                sandbox_ids: vec![sandbox_id],
-            })
-            .await?
-            .into_inner();
-        Ok(snapshots_response_json(response))
-    }
-
     pub async fn rollback(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         id: SandboxId,
         snapshot_name: String,
@@ -1074,13 +828,26 @@ impl SandboxController {
         // Rollback is destructive and runs through `runtime_client`, which on
         // k8s recovers a missing pod for any recoverable-live lifecycle and
         // re-pins the new pod to `target_node_id`. Gate before the substrate
-        // call so a rollback can't sneak past the drain reconciler.
-        super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            pool,
-            sandbox,
-            super::lifecycle::SandboxAction::Rollback,
-        )
-        .await?;
+        // call so a rollback can't sneak past the drain reconciler. A rollback
+        // without restart leaves the sandbox stopped, which a v2 drain doesn't
+        // move, so it is also refused while the sandbox's node has a v2 drain
+        // recorded, as a stop is, from the same read; a restarting rollback's
+        // restart is refused by the sealed node itself.
+        if auto_restart {
+            super::lifecycle::ensure_access_path_not_blocked_by_drain(
+                db,
+                sandbox,
+                super::lifecycle::SandboxAction::Rollback,
+            )
+            .await?;
+        } else {
+            super::lifecycle::ensure_stop_admitted_by_drain(
+                db,
+                sandbox.id,
+                super::lifecycle::SandboxAction::Rollback,
+            )
+            .await?;
+        }
         // Rollback is a recovery-capable data-plane op: if the pod is gone it is
         // recreated, so charge the cluster limiter for that recreation.
         let mut client = self
@@ -1089,6 +856,10 @@ impl SandboxController {
                 id,
                 crate::controllers::substrate::RecoveryCharge::enforce(
                     self.cluster_admission.as_ref(),
+                    crate::controllers::substrate::CapPolicy::Check,
+                    crate::controllers::substrate::ActivationAttribution::inherit(
+                        sandbox.activating_client_id.as_ref(),
+                    ),
                 ),
             )
             .await?;
@@ -1123,84 +894,392 @@ impl SandboxController {
         }))
     }
 
-    pub(super) async fn rollback_created_sandbox(&self, pool: &PgPool, sandbox_id: SandboxId) {
-        // Let the delete complete — it is NOT response-margin-critical: the
-        // binding upstream cut is the node-RPC channel timeout (which bounds the
-        // individual worker stop/delete RPCs), and the ALB idle timeout is far
-        // higher (see `ALB_IDLE_TIMEOUT_SECS`). Cancelling a slow delete would
-        // leak the backing instance (on direct, with no orphan GC, a running VM
-        // invisibly), so the unbounded delete is the safe choice.
-        if let Err(err) = self.substrate.delete_execution(sandbox_id).await {
+    #[cfg(all(test, feature = "kubernetes"))]
+    pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
+        let _ = self.rollback_fenced(db, sandbox_id, None).await;
+    }
+
+    pub(super) async fn rollback_fenced(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        fence: Option<sandbox_store::create::CreateRollbackFence>,
+    ) -> bool {
+        use crate::controllers::substrate::release_create_rollback_claim;
+        use sandbox_store::create::{self as c, CreateRollbackClaimSlot, CreateRollbackFence};
+        use std::sync::Arc;
+
+        enum ConfirmedCleanup {
+            Done(bool),
+            Retry,
+            Deferred,
+        }
+
+        type CleanupErr = Box<dyn std::error::Error + Send + Sync>;
+
+        async fn cleanup_confirmed_rollback(
+            substrate: &crate::controllers::substrate::Substrate,
+            db: &Db,
+            sandbox_id: SandboxId,
+            fence: Option<CreateRollbackFence>,
+            claimed: &CreateRollbackClaimSlot,
+        ) -> Result<ConfirmedCleanup, CleanupErr> {
+            use crate::controllers::substrate::ConfirmedRollbackPrep as P;
+            use c::RestoreRollbackClaimOutcome as R;
+            let prep = match fence {
+                _ if fence.is_some() && !claimed.blocks_claim_release() => P::ClaimNotMatched,
+                Some(f) => {
+                    substrate
+                        .prepare_confirmed_create_rollback(db, sandbox_id, f, claimed)
+                        .await?
+                }
+                None => P::Prepared,
+            };
+            let claim = claimed.confirmed().or_else(|| claimed.candidates().next());
+            let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
+            let mut tx = db.begin().await?;
+            let mut route_superseded = prep == P::Superseded && claimed.is_teardown_confirmed();
+            let deleted = match (fence, prep) {
+                (_, P::ClaimNotMatched | P::Superseded) => false,
+                (None, P::Prepared) => {
+                    c::delete_failed_create(&mut tx, sandbox_id).await?;
+                    true
+                }
+                (Some(f), P::Prepared) => {
+                    if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut tx, sandbox_id)
+                        .await?
+                        .is_none()
+                    {
+                        tx.commit().await?;
+                        return Ok(ConfirmedCleanup::Done(true));
+                    }
+                    if substrate
+                        .verify_create_rollback_settlement_in(&mut tx, sandbox_id, f)
+                        .await?
+                    {
+                        c::delete_failed_create_if_owned_or_claimed(&mut tx, sandbox_id, f, claim)
+                            .await?
+                    } else {
+                        route_superseded = true;
+                        false
+                    }
+                }
+            };
+            if deleted {
+                pplx_space_sandbox_teardown::observed_states::delete(&mut tx, sandbox_id).await?;
+                delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
+                tx.commit().await?;
+                return Ok(ConfirmedCleanup::Done(true));
+            }
+            if (prep != P::Superseded || route_superseded)
+                && let (Some(f), Some(claim)) = (fence, claim)
+            {
+                let allow_restore = !claimed.blocks_claim_release() || route_superseded;
+                let no_exec = prep == P::Prepared || allow_restore;
+                match c::restore_failed_create_from_deleting(
+                    &mut tx,
+                    sandbox_id,
+                    f,
+                    claim,
+                    no_exec,
+                    allow_restore,
+                )
+                .await?
+                {
+                    R::DeferredByRunningDelete => return Ok(ConfirmedCleanup::Deferred),
+                    R::StillClaimed => return Ok(ConfirmedCleanup::Retry),
+                    R::Restored | R::Superseded => {}
+                }
+            }
+            let row_gone = pplx_space_sandbox_store::get(&mut tx, sandbox_id)
+                .await?
+                .is_none();
+            tx.commit().await?;
+            Ok(ConfirmedCleanup::Done(row_gone))
+        }
+
+        type LiveCapPair = (
+            Arc<crate::cluster_admission::ClusterSandboxAdmission>,
+            crate::client_live_cap::LiveTeardown,
+        );
+
+        async fn settle_confirmed_rollback(
+            substrate: crate::controllers::substrate::Substrate,
+            db: Db,
+            (sandbox_id, fence): (SandboxId, Option<CreateRollbackFence>),
+            claimed: Arc<CreateRollbackClaimSlot>,
+            mut live_cap: Option<LiveCapPair>,
+            base_delay: std::time::Duration,
+            mut done_tx: Option<tokio::sync::oneshot::Sender<Result<bool, CleanupErr>>>,
+        ) {
+            let recovery_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+            let mut delay = base_delay;
+            let mut attempt = 0u32;
+            loop {
+                let res =
+                    cleanup_confirmed_rollback(&substrate, &db, sandbox_id, fence, &claimed).await;
+                if let Some((adm, td)) = live_cap.take_if(|_| claimed.is_teardown_confirmed()) {
+                    Box::pin(adm.live_cap().forget(td)).await;
+                }
+                let mut last_err = match res {
+                    Ok(ConfirmedCleanup::Done(row_gone)) => {
+                        claimed.clear();
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(Ok(row_gone));
+                        }
+                        return;
+                    }
+                    Ok(ConfirmedCleanup::Retry) => None,
+                    Ok(ConfirmedCleanup::Deferred) => {
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(Ok(false));
+                        }
+                        None
+                    }
+                    Err(err) => Some(err),
+                };
+                if claimed.is_empty() && !claimed.blocks_claim_release() {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
+                }
+                if last_err
+                    .as_ref()
+                    .is_some_and(|e| e.to_string().contains("closed pool"))
+                {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
+                }
+                attempt = attempt.saturating_add(1);
+                if attempt == 8 {
+                    tracing::warn!(
+                        %sandbox_id,
+                        ?last_err,
+                        "exhausted fast create-rollback cleanup retries; continuing background recovery"
+                    );
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                } else if attempt > 8 && tokio::time::Instant::now() >= recovery_deadline {
+                    tracing::warn!(
+                        %sandbox_id,
+                        ?last_err,
+                        "exhausted bounded create-rollback background recovery window"
+                    );
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
+                }
+                let wait = if attempt >= 7 {
+                    claimed
+                        .uncertain_dispatch_remaining()
+                        .unwrap_or(delay)
+                        .max(delay)
+                } else {
+                    delay
+                };
+                tokio::time::sleep(wait).await;
+                let max_delay = base_delay.saturating_mul(if attempt >= 8 { 100 } else { 40 });
+                delay = (delay * 2).min(max_delay);
+            }
+        }
+
+        struct RollbackClaimGuard {
+            substrate: crate::controllers::substrate::Substrate,
+            db: Db,
+            id: SandboxId,
+            fence: Option<CreateRollbackFence>,
+            claimed: Arc<CreateRollbackClaimSlot>,
+            live_cap: Option<LiveCapPair>,
+            settle_base_delay: std::time::Duration,
+            in_flight: Option<tokio::task::JoinHandle<Result<bool, SubstrateError>>>,
+            settled: bool,
+        }
+
+        impl Drop for RollbackClaimGuard {
+            fn drop(&mut self) {
+                let can_abort = self.claimed.cancel_if_undispatched();
+                if self.settled {
+                    return;
+                }
+                let mut in_flight = self.in_flight.take();
+                if can_abort {
+                    if let Some(h) = &in_flight {
+                        h.abort();
+                    } else if self.claimed.is_empty() {
+                        return;
+                    }
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let (s, d, c) = (
+                        self.substrate.clone(),
+                        self.db.clone(),
+                        Arc::clone(&self.claimed),
+                    );
+                    let (id, fence, live_cap, base_delay) = (
+                        self.id,
+                        self.fence,
+                        self.live_cap.take(),
+                        self.settle_base_delay,
+                    );
+                    handle.spawn(async move {
+                        let res = match in_flight.take() {
+                            Some(h) => h.await.ok(),
+                            None => None,
+                        };
+                        if matches!(res, Some(Err(SubstrateError::NotFound { .. }))) {
+                            c.mark_teardown_confirmed();
+                        }
+                        if c.blocks_claim_release() || matches!(res, Some(Ok(true))) {
+                            settle_confirmed_rollback(
+                                s,
+                                d,
+                                (id, fence),
+                                c,
+                                live_cap,
+                                base_delay,
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
+                        let Some(f) = fence.filter(|_| !c.is_empty()) else {
+                            return;
+                        };
+                        let mut delay = base_delay;
+                        let max_delay = base_delay.saturating_mul(40);
+                        for _ in 0..8 {
+                            if release_create_rollback_claim(&d, id, f, &c).await {
+                                return;
+                            }
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(max_delay);
+                        }
+                        tracing::warn!(sandbox_id = %id, "exhausted create-rollback claim release retries");
+                    });
+                }
+            }
+        }
+
+        // Keep teardown request-owned until admission succeeds or its retry
+        // window ends. Each in-flight call keeps its substrate-specific bounds;
+        // durable ownership after exhausted rollback is a separate obligation.
+        let teardown = self.live_teardown(sandbox_id).await;
+        let substrate = &self.substrate;
+        let claimed = Arc::new(CreateRollbackClaimSlot::new());
+        let in_flight = {
+            let (s, d, c) = (substrate.clone(), db.clone(), Arc::clone(&claimed));
+            tokio::spawn(async move {
+                rollback_node_delete(|| async {
+                    let cancel = || SubstrateError::Failed {
+                        message: "create rollback cancelled".into(),
+                    };
+                    if c.is_cancelled() {
+                        return Err(cancel());
+                    }
+                    let Some(f) = fence else {
+                        if !c.try_mark_destructive_dispatched() {
+                            return Err(cancel());
+                        }
+                        let res = s.delete_execution(sandbox_id).await.map(|()| true);
+                        if matches!(res, Ok(true) | Err(SubstrateError::NotFound { .. })) {
+                            c.mark_teardown_confirmed();
+                        } else if !matches!(res, Err(SubstrateError::NodeDeleteNotAdmitted { .. }))
+                        {
+                            c.clear_unconfirmed_dispatch();
+                        }
+                        return res;
+                    };
+                    s.delete_created_exec(&d, sandbox_id, f, &c).await
+                })
+                .await
+            })
+        };
+        let mut guard = RollbackClaimGuard {
+            substrate: substrate.clone(),
+            db: db.clone(),
+            id: sandbox_id,
+            fence,
+            claimed: Arc::clone(&claimed),
+            live_cap: self.cluster_admission.clone().zip(teardown),
+            settle_base_delay: self.rollback_settle_base_delay,
+            in_flight: Some(in_flight),
+            settled: false,
+        };
+        let result = guard
+            .in_flight
+            .as_mut()
+            .expect("spawned rollback task")
+            .await
+            .unwrap_or_else(|e| {
+                Err(SubstrateError::Failed {
+                    message: format!("create rollback task failed: {e}"),
+                })
+            });
+        guard.in_flight = None;
+        if let Err(err) = &result {
             tracing::warn!(
                 sandbox_id = %sandbox_id,
                 error = %err,
                 "failed to delete substrate backing instance during create rollback"
             );
         }
-        let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
-        match pool.begin().await {
-            Ok(mut tx) => {
-                let result = async {
-                    delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
-                    sandbox_store::create::delete_failed_create(&mut *tx, sandbox_id).await?;
-                    tx.commit().await
-                }
-                .await;
-                if let Err(err) = result {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        "failed to clean sandbox reconcile state during create rollback"
-                    );
-                }
-            }
-            Err(err) => {
+        // Only a confirmed teardown, or an absent sandbox, uncounts it.
+        // Otherwise its pending live-cap member stays to lapse.
+        let confirmed = matches!(result, Ok(true) | Err(SubstrateError::NotFound { .. }));
+        if confirmed {
+            claimed.mark_teardown_confirmed();
+        } else if !claimed.blocks_claim_release() {
+            guard.settled = match fence {
+                Some(f) => release_create_rollback_claim(db, sandbox_id, f, &claimed).await,
+                None => true,
+            };
+            let absent = pplx_space_sandbox_store::get(db, sandbox_id)
+                .await
+                .is_ok_and(|r| r.is_none());
+            return matches!(result, Ok(false)) && absent;
+        }
+        let await_settlement =
+            confirmed || (claimed.blocks_claim_release() && claimed.are_pods_deleted());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let live_cap = guard.live_cap.take();
+        tokio::spawn(settle_confirmed_rollback(
+            substrate.clone(),
+            db.clone(),
+            (sandbox_id, fence),
+            Arc::clone(&claimed),
+            live_cap,
+            self.rollback_settle_base_delay,
+            await_settlement.then_some(done_tx),
+        ));
+        guard.settled = true;
+        if !await_settlement {
+            return false;
+        }
+        match done_rx.await {
+            Ok(Ok(row_gone)) => row_gone,
+            Ok(Err(err)) => {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     error = %err,
-                    "failed to begin sandbox create rollback cleanup transaction"
+                    "failed to clean sandbox reconcile state during create rollback"
                 );
-                if let Err(delete_err) =
-                    sandbox_store::create::delete_failed_create(pool, sandbox_id).await
-                {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        error = %delete_err,
-                        "best-effort sandbox row cleanup failed after rollback transaction begin failure"
-                    );
-                }
+                false
             }
+            Err(_) => false,
         }
     }
 }
 
-fn snapshots_response_json(
-    response: pplx_space_sbx_mgr_client::proto::ListSnapshotsResponse,
-) -> Vec<serde_json::Value> {
-    response
-        .snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let type_str = match SnapshotType::try_from(snapshot.r#type) {
-                Ok(SnapshotType::Disk) => "disk",
-                Ok(SnapshotType::Full) => "full",
-                _ => "unknown",
-            };
-            serde_json::json!({
-                "id": snapshot.id,
-                "type": type_str,
-                "state": snapshot.state,
-                "timestamp": snapshot.timestamp,
-                "label": snapshot.label,
-                "retention_tier": snapshot.retention_tier,
-                "size_bytes": snapshot.size_bytes,
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
-mod postgres_tests;
+pub(super) mod postgres_tests;
+#[cfg(test)]
+mod rollback_tests;
 #[cfg(test)]
 mod transport_tests;
 

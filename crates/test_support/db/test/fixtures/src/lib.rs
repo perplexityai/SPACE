@@ -1,7 +1,7 @@
-use pplx_space_common_core::env::{Environment, ProcessEnvironment};
-use pplx_space_common_core::types::{
-    LocalArtifactId, NodeId, OrgId, SandboxId, SnapshotId, UserId,
-};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_env_vars::{Environment, ProcessEnvironment};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use std::error::Error;
 use std::fmt::Display;
@@ -9,13 +9,17 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres as PostgresImage;
+use testcontainers_modules::redis::Redis;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
+
+pub mod plan;
 
 const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine";
 /// Default Redis test image. Mirrored on AWS's public ECR for the same reason
@@ -164,6 +168,40 @@ pub fn redis_image_ref() -> TestDbResult<(String, String)> {
     test_image_ref("TESTCONTAINERS_REDIS_IMAGE", DEFAULT_REDIS_IMAGE)
 }
 
+/// A Redis URL for a test, plus an optional container handle that must be kept
+/// alive for as long as the URL is used.
+///
+/// Prefers `SPACE_TEST_REDIS_URL` (e.g. a locally running `redis-server`) so
+/// Redis-backed tests run without Docker; otherwise starts a throwaway Redis
+/// container from [`redis_image_ref`]. Returns `None` (skips the test) only
+/// when neither is available and the run opted out of required test
+/// dependencies (see [`report_unavailable_dependency`]).
+pub async fn try_redis_url() -> TestDbResult<Option<(Option<ContainerAsync<Redis>>, String)>> {
+    if let Ok(url) = std::env::var("SPACE_TEST_REDIS_URL")
+        && !url.trim().is_empty()
+    {
+        return Ok(Some((None, url.trim().to_string())));
+    }
+    // Start from the mirrored image: the default `redis:5.0` would be an
+    // anonymous Docker Hub pull, whose per-IP quota is shared by every job on
+    // a CI agent.
+    let (image_name, image_tag) = redis_image_ref()?;
+    let node = match Redis::default()
+        .with_name(image_name)
+        .with_tag(image_tag)
+        .start()
+        .await
+    {
+        Ok(node) => node,
+        Err(error) => {
+            report_unavailable_dependency("redis", &error)?;
+            return Ok(None);
+        }
+    };
+    let port = node.get_host_port_ipv4(6379).await?;
+    Ok(Some((Some(node), format!("redis://127.0.0.1:{port}"))))
+}
+
 pub struct TestDb {
     pub pool: PgPool,
     pub database_url: String,
@@ -190,10 +228,25 @@ impl Drop for DatabaseCleanup {
                 })?;
 
             runtime.block_on(async move {
+                // No warnings: ending a connection that has just exited on
+                // its own warns that it is not a backend.
+                let admin_options = admin_database_url
+                    .parse::<PgConnectOptions>()?
+                    .options([("client_min_messages", "error")]);
                 let admin_pool = PgPoolOptions::new()
                     .max_connections(1)
-                    .connect(&admin_database_url)
+                    .connect_with(admin_options)
                     .await?;
+                // Only for speed: the drop below ends whatever this leaves,
+                // so it runs whatever this returns.
+                if let Err(error) =
+                    end_connections(&admin_pool, &database_name, CONNECTION_EXIT_TIMEOUT).await
+                {
+                    eprintln!(
+                        "failed to end the connections to postgres test database \
+                         {database_name} before dropping it: {error}"
+                    );
+                }
                 let drop_database = format!(
                     "DROP DATABASE IF EXISTS {} WITH (FORCE)",
                     quote_ident(&database_name)
@@ -212,6 +265,85 @@ impl Drop for DatabaseCleanup {
             Err(_) => {
                 eprintln!("failed to clean up postgres test database: cleanup thread panicked")
             }
+        }
+    }
+}
+
+/// How long a test database's cleanup polls for its connections to exit
+/// before dropping it. They take a millisecond or two. One still there is
+/// left to the drop, which waits for it as it always has. A polling budget of
+/// about one of the drop's own 100 ms polls, not a hard limit: it starts after
+/// the `ALTER DATABASE`, whose lock wait has its own 100 ms bound, and it is
+/// checked only between queries, so a query in flight at the deadline can run
+/// past it.
+const CONNECTION_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// End every connection to `database_name` and wait up to about `timeout` for
+/// them to exit, so the `DROP DATABASE ... WITH (FORCE)` that follows finds
+/// none. The drop ends them itself, but then checks for them only every
+/// 100 ms, and the test's own pool is often still connected when it runs.
+/// Returns whether none was left.
+async fn end_connections(
+    admin_pool: &PgPool,
+    database_name: &str,
+    timeout: Duration,
+) -> TestDbResult<bool> {
+    // First refuse new connections, so a pool the test still holds cannot
+    // reconnect between the ones ended here and the drop. It runs before any
+    // connection is ended, so a session still in a transaction that changed
+    // the database's `pg_database` row (a `GRANT CONNECT`, `OWNER TO` or
+    // `CONNECTION LIMIT`) would make it wait for as long as that session
+    // stays; the drop would have ended it. So its lock wait is bounded, in a
+    // transaction to leave the drop's unbounded, and on a timeout the drop
+    // ends that session as before.
+    let mut transaction = admin_pool.begin().await?;
+    let refuse_connections = async {
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *transaction)
+            .await?;
+        let refuse_connections = format!(
+            "ALTER DATABASE {} WITH ALLOW_CONNECTIONS false",
+            quote_ident(database_name)
+        );
+        sqlx::query(sqlx::AssertSqlSafe(refuse_connections.as_str()))
+            .execute(&mut *transaction)
+            .await
+    }
+    .await;
+    match refuse_connections {
+        Ok(_) => transaction.commit().await?,
+        // Already gone: `DROP DATABASE IF EXISTS` skips it, as it always has.
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("3D000") => {
+            transaction.rollback().await?;
+            return Ok(true);
+        }
+        Err(error) => {
+            transaction.rollback().await?;
+            return Err(error.into());
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        // Ends any connection still there, again for those already ended,
+        // and counts them. Each check's round trip is long enough for most
+        // of them to exit; a sleep, which tokio rounds up to whole
+        // milliseconds, made the cleanup slower. The activity function rather
+        // than the pg_stat_activity view, which a new connection takes about
+        // a millisecond longer to plan.
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_get_activity(NULL)
+             WHERE datid = (SELECT oid FROM pg_database WHERE datname = $1)
+               AND pid <> pg_backend_pid()",
+        )
+        .bind(database_name)
+        .fetch_one(admin_pool)
+        .await?;
+        if remaining == 0 {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
         }
     }
 }
@@ -238,7 +370,7 @@ pub async fn raise_sqlstate(pool: &PgPool, sqlstate: &str) -> sqlx::Error {
         sqlstate.len() == 5 && sqlstate.bytes().all(|byte| byte.is_ascii_alphanumeric()),
         "a SQLSTATE is five alphanumeric characters, got {sqlstate:?}"
     );
-    // No `sql!` locator: this crate has `pplx-space-common-core` only as a
+    // No `sql!` locator: this crate has `pplx-space-sql-locator` only as a
     // dev-dependency, which is also why its other runtime-built statements go
     // unwrapped. The locator exists to attribute production SQL in
     // `pg_stat_activity`; nothing here runs outside a test.
@@ -252,7 +384,12 @@ pub async fn raise_sqlstate(pool: &PgPool, sqlstate: &str) -> sqlx::Error {
 }
 
 /// Insert a `ready`, `k8s`-managed worker node row at `127.0.0.1` with the
-/// given id.
+/// given id, and no `node_k8s` row: a shape no writer produces. It stays for
+/// store crates' tests, some of which can't depend on
+/// `pplx-space-node-test-fixtures` without a dependency cycle, and for a test
+/// that needs a Kubernetes worker without a `node_k8s` row on purpose; other
+/// tests use `pplx_space_node_test_fixtures::insert_ready_worker_node`, which
+/// registers the node through `register_k8s_node`.
 ///
 /// This is the fixed shape re-declared verbatim across several suites that
 /// only need a node row to satisfy a foreign key or placement lookup; suites

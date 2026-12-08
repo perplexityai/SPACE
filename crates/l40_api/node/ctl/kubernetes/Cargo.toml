@@ -1,0 +1,38 @@
+[package]
+name = "pplx-space-node-ctl-kubernetes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+k8s-openapi = { workspace = true, features = ["v1_32"] }
+kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls"] }
+pplx-space-common-grpc = { workspace = true }
+pplx-space-env-vars = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
+pplx-space-execution-common = { workspace = true }
+pplx-space-execution-spec = { workspace = true }
+pplx-space-kube-client = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-node-mgr-client = { workspace = true }
+pplx-space-sandbox-pod = { workspace = true }
+pplx-space-template-mgr-client = { workspace = true }
+pplx-space-template-model = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+pplx-space-content-digest = { workspace = true }
+# `serde` reads the E0 fixture document the environment-label tests build on.
+pplx-space-execution-common = { workspace = true, features = ["serde"] }

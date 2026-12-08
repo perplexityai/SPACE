@@ -19,7 +19,7 @@ template-manager).
 {{/*
 The Rust build the bring-up deploys (`rustBuild`, infra/space/kind/lib/rust-build.sh):
 `test-hooks`, the default, or `release`, whose binaries read no test hook
-(`pplx_space_common_core::env::test_hook`), so no chart renders one for it.
+(`pplx_space_test_hooks::test_hook`), so no chart renders one for it.
 */}}
 {{- define "space-node-service.rustBuild" -}}
 {{- $build := .Values.rustBuild | default "test-hooks" -}}
@@ -56,7 +56,7 @@ app.kubernetes.io/component: {{ .component }}
 `app.kubernetes.io/name` is the node role (space-worker / space-builder) on
 every node-service pod. The API's pod reflector maps that label to a SPACE
 node role but watches only `app.kubernetes.io/component=node-api`
-(crates/l40_api/api/src/controllers/substrate/kubernetes/caches.rs), so only the
+(crates/l40_api/substrate/kubernetes/src/caches.rs), so only the
 node-api pods become node endpoints. `space.pplx.net/node-service` lets the
 harness and diagnostics select every node-service pod at once.
 `space.pplx.net/kind-rust-build`, set when a Kind bring-up names `rustBuild`,

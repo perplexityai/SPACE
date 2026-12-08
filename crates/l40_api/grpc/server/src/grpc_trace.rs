@@ -29,21 +29,38 @@ pub(super) const UNKNOWN_SERVICE: &str = "unknown";
 /// Server spans follow the OpenTelemetry gRPC convention: application-level
 /// response statuses such as `NOT_FOUND` and `FAILED_PRECONDITION` remain
 /// visible as statuses, but do not mark the server span as an error.
-pub fn grpc_trace_layer() -> TraceLayer<
+///
+/// The span is `pplx-space-request-spans`'s [`GrpcServerSpan`].
+pub fn grpc_trace_layer() -> GrpcTraceLayer<GrpcServerSpan> {
+    grpc_trace_layer_with(GrpcServerSpan)
+}
+
+/// The layer [`grpc_trace_layer`] returns, with `make_span` declaring each
+/// request's `grpc.server` span from the values the layer computed. The span
+/// must declare every field in
+/// [`pplx_space_span_hook::GRPC_SERVER_RECORDED_FIELDS`] for the layer's
+/// status, message and error-source records to land.
+pub fn grpc_trace_layer_with<S>(make_span: S) -> GrpcTraceLayer<S>
+where
+    S: for<'a> MakeRequestSpan<GrpcServerSpanValues<'a>>,
+{
+    TraceLayer::new(SharedClassifier::new(grpc_server_status_classifier()))
+        .make_span_with(GrpcMakeSpan { make_span })
+        .on_response(GrpcOnResponse)
+        .on_eos(GrpcOnEos)
+        .on_failure(GrpcOnFailure)
+}
+
+/// The gRPC server trace layer, with `S` declaring each request's span.
+pub type GrpcTraceLayer<S> = TraceLayer<
     GrpcMakeClassifier,
-    GrpcMakeSpan,
+    GrpcMakeSpan<S>,
     DefaultOnRequest,
     GrpcOnResponse,
     DefaultOnBodyChunk,
     GrpcOnEos,
     GrpcOnFailure,
-> {
-    TraceLayer::new(SharedClassifier::new(grpc_server_status_classifier()))
-        .make_span_with(GrpcMakeSpan)
-        .on_response(GrpcOnResponse)
-        .on_eos(GrpcOnEos)
-        .on_failure(GrpcOnFailure)
-}
+>;
 
 pub(super) fn grpc_server_status_classifier() -> GrpcErrorsAsFailures {
     grpc_application_status_classifier()
@@ -75,12 +92,19 @@ pub(super) fn grpc_status_is_error(code: tonic::Code) -> bool {
     )
 }
 
-/// `MakeSpan` impl that creates an OTel-shaped `grpc.server` span and stamps
-/// it with rpc method/service, full path, and a request id.
+/// `MakeSpan` impl that computes a request's rpc method/service, full path,
+/// caller, peer and request id, has `S` declare the OTel-shaped `grpc.server`
+/// span from them, and sets the span's parent from the request's trace
+/// context.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GrpcMakeSpan;
+pub struct GrpcMakeSpan<S> {
+    make_span: S,
+}
 
-impl<B> MakeSpan<B> for GrpcMakeSpan {
+impl<S, B> MakeSpan<B> for GrpcMakeSpan<S>
+where
+    S: for<'a> MakeRequestSpan<GrpcServerSpanValues<'a>>,
+{
     fn make_span(&mut self, request: &HttpRequest<B>) -> tracing::Span {
         let path = request.uri().path();
         // A health check traced by its caller keeps its server span.
@@ -100,41 +124,27 @@ impl<B> MakeSpan<B> for GrpcMakeSpan {
             .unwrap_or_else(|| Uuid::now_v7().to_string());
         let otel_name = format!("{rpc_service}/{rpc_method}");
 
-        let span = tracing::info_span!(
-            "grpc.server",
-            sandbox_id = tracing::field::Empty,
-            sandbox_port = tracing::field::Empty,
-            route_generation = tracing::field::Empty,
-            execution_generation = tracing::field::Empty,
-            current_node_id = tracing::field::Empty,
-            traceparent = tracing::field::Empty,
-            failure_origin = tracing::field::Empty,
-            failure_reason = tracing::field::Empty,
-            otel.kind = "server",
-            otel.name = %otel_name,
-            otel.status_code = tracing::field::Empty,
-            otel.status_description = tracing::field::Empty,
-            "operation.name" = "grpc.server",
-            rpc.system = "grpc",
-            rpc.service = %rpc_service,
-            rpc.method = %rpc_method,
-            rpc.path = %path,
-            rpc.server.service = %server_service,
-            rpc.client.service = %client_service,
-            rpc.client.peer_uid = peer_identity.as_ref().map(|identity| identity.uid()).unwrap_or_default(),
-            rpc.client.peer_gid = peer_identity.as_ref().map(|identity| identity.gid()).unwrap_or_default(),
-            rpc.client.peer_pid = peer_identity.as_ref().and_then(|identity| identity.pid()).unwrap_or_default(),
-            rpc.client.peer_principal = tracing::field::Empty,
-            grpc.request.params = tracing::field::Empty,
-            grpc.request.params_bytes = tracing::field::Empty,
-            grpc.request.params_truncated = tracing::field::Empty,
-            grpc.message = tracing::field::Empty,
-            grpc.response.outcome = tracing::field::Empty,
-            grpc.response.reason = tracing::field::Empty,
-            grpc.error_source = tracing::field::Empty,
-            rpc.grpc.status_code = tracing::field::Empty,
-            request_id = %request_id,
-        );
+        let span = self.make_span.make_span(&GrpcServerSpanValues {
+            otel_name: &otel_name,
+            rpc_service,
+            rpc_method,
+            path,
+            server_service,
+            client_service,
+            peer_uid: peer_identity
+                .as_ref()
+                .map(|identity| identity.uid())
+                .unwrap_or_default(),
+            peer_gid: peer_identity
+                .as_ref()
+                .map(|identity| identity.gid())
+                .unwrap_or_default(),
+            peer_pid: peer_identity
+                .as_ref()
+                .and_then(|identity| identity.pid())
+                .unwrap_or_default(),
+            request_id: &request_id,
+        });
 
         pplx_space_observability::trace_propagation::set_span_parent_from_headers(
             &span,
@@ -198,6 +208,9 @@ impl OnEos for GrpcOnEos {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GrpcOnFailure;
 
+// The fields recorded here and in `record_grpc_status_from_headers` and
+// `record_grpc_status_on_span` are listed in
+// `pplx_space_span_hook::GRPC_SERVER_RECORDED_FIELDS`; keep the two in step.
 impl OnFailure<GrpcFailureClass> for GrpcOnFailure {
     fn on_failure(&mut self, failure: GrpcFailureClass, latency: Duration, span: &tracing::Span) {
         span.record("otel.status_code", "ERROR");
@@ -311,6 +324,8 @@ pub(super) fn grpc_server_status_is_logged_as_error(status: &Status) -> bool {
         && pplx_space_common_grpc::RetryableNotReady::from_status(status).is_none()
 }
 
+// Keep `pplx_space_span_hook::GRPC_SERVER_RECORDED_FIELDS` in step with the
+// fields this and `record_grpc_status_on_span` record.
 pub(super) fn record_grpc_status_from_headers(headers: &HeaderMap, span: &tracing::Span) {
     if let Some(code) = grpc_status_from_headers(headers) {
         span.record("rpc.grpc.status_code", code);
@@ -336,7 +351,7 @@ pub(super) fn record_grpc_status_on_span(status: &Status, span: &tracing::Span) 
 /// into `(service, method)`. Returns `("", path)` if the shape doesn't match,
 /// so we still produce a usable span for non-gRPC traffic that ends up here.
 pub(super) fn parse_grpc_path(path: &str) -> (&str, &str) {
-    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let trimmed = path.trim_prefix('/');
     match trimmed.rsplit_once('/') {
         Some((service, method)) => (service, method),
         None => ("", trimmed),

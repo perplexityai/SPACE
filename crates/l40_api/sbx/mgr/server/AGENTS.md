@@ -19,8 +19,6 @@
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - Tests must not dial node-manager's fixed socket
   (`pplx_space_node_mgr_client::connect()`, `connect_once()`, `lazy()`); give
   the code under test a test-served node-manager. Cancelling `shutdown_token`
@@ -33,6 +31,3 @@ Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
   dials the host's node-manager and template-manager. Constructors read env
   regardless.
 - Never call `db::open()`; use `db::test_conn()`.
-
-Module moves change log targets: see "Log targets" in
-`docs/rust/space-conventions.md`.

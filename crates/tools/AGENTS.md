@@ -1,8 +1,15 @@
 # `crates/tools`
 
 Repository tools that are never shipped: checkers, benchmarks and harnesses
-run in development or CI. Nothing depends on a tools crate; a tool may use
-test_support crates as normal dependencies.
+run in development or CI.
+
+## Dependencies
+
+- Nothing depends on a tools crate.
+- A tool may depend on any layer, and on test_support crates as normal
+  dependencies.
+
+## Placement
 
 - Belongs: `pplx-space-archcheck` (path `archcheck`), `cargo arch`;
   `pplx-space-spaced-loopback-test` (path `spaced/loopback/test`), an in-VM
@@ -12,7 +19,5 @@ test_support crates as normal dependencies.
 
 Ask: does it run only in development or CI, and does nothing need it?
 
-A crate's path below this directory is its package name without
-`pplx-space-`, split on `-`. Crates that predate the layer directories are
-listed by layer in `[rules.layers.unmoved]` until they move; see "Layers" in
-`crates/tools/archcheck/README.md`.
+archcheck's `layers` rule checks this as `test_only`. "Layers" in
+`crates/tools/archcheck/README.md` says how to fix a finding.

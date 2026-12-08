@@ -1,14 +1,101 @@
 use super::*;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, NodeId, SandboxId, SandboxLifecycle, SnapshotState, SubstrateKind,
-};
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, pg_test_db,
-    pg_test_db_with_max_connections, try_pg_test_db,
+    SEED_ORG_ID, SEED_USER_ID, pg_test_db, pg_test_db_with_max_connections, try_pg_test_db,
 };
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::{Db, Executor as _, Tx};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::action_stamp::{
+    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
+};
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_store::{
+    SandboxCreate, SandboxDesiredStatePatch, debug_reads, insert_pooled, insert_unplaced,
+    update_desired_state,
+};
+use pplx_space_sandbox_teardown::direct::observed_publication::{
+    DegradedObservedState, write_degraded_observed_states,
+};
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+};
+use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 
 use pplx_space_test_env::TestResult;
+
+async fn prune_empty_census(mut tx: Tx<'_>, node_id: NodeId) -> TestResult {
+    let ids =
+        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut tx, node_id, &[]).await?;
+    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut tx, &ids).await?;
+    prune_absent_node_sandboxes(&mut tx, node_id, &ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A sandbox of `managed_by`, claimed from a pool onto `node_id`: `paused`,
+/// placed on the node, `placement_changed_at` stamped.
+async fn insert_pooled_sandbox(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    managed_by: SubstrateKind,
+) -> TestResult {
+    insert_pooled(
+        &mut *pool.acquire().await?,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: managed_by.as_str(),
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node_id),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Move a pooled sandbox to `lifecycle` through the stamps production
+/// writes: the pooled create's wake, then a stop for `stopped`.
+async fn stamp_placed_lifecycle(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    let stop = match lifecycle {
+        SandboxLifecycle::Started => false,
+        SandboxLifecycle::Stopped => true,
+        other => return Err(format!("no seed chain reaches {other:?}").into()),
+    };
+    if !stamp_pooled_post_wake(pool, sandbox_id, Some(node_id)).await? {
+        return Err(format!("sandbox {sandbox_id}: the wake stamp was refused").into());
+    }
+    if stop && !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await? {
+        return Err(format!("sandbox {sandbox_id}: the stop stamp was refused").into());
+    }
+    Ok(())
+}
 
 /// A `sandboxes` row placed on `node_id` and labelled with `managed_by`.
 /// `SubstrateKind::Space` is what puts it inside the prune's `marked_deleted`
@@ -20,22 +107,8 @@ async fn insert_placed_sandbox(
     lifecycle: SandboxLifecycle,
     managed_by: SubstrateKind,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, active_node_id,
-             target_node_id, managed_by, network_policy_generation
-         )
-         VALUES ($1, $2, $3, $4, 'on_node', $5, $5, $6, 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(lifecycle.as_str())
-    .bind(node_id)
-    .bind(managed_by)
-    .execute(pool)
-    .await?;
-    Ok(())
+    insert_pooled_sandbox(pool, sandbox_id, node_id, managed_by).await?;
+    stamp_placed_lifecycle(pool, sandbox_id, node_id, lifecycle).await
 }
 
 /// What the cluster knows about a sandbox's durable bytes when the node stops
@@ -44,7 +117,7 @@ async fn insert_placed_sandbox(
 /// One variant rather than a `(kind, origin)` plus `(state, location)` pair of
 /// tuples: those are two same-shaped tuples whose slots mean different things,
 /// so a case can be misassembled at the call site without failing to compile.
-/// Mirrors `sandbox_portability_tests`' `SnapshotSetup`.
+/// Mirrors `SnapshotSetup` in sandbox-portability's `portable_predicate_tests`.
 #[derive(Debug, Clone, Copy)]
 enum ArtifactPin {
     /// No `current_local_artifact_*` marker and no catalog row.
@@ -57,9 +130,8 @@ enum ArtifactPin {
     /// yields NULL, and `AND NOT NULL` filters the row out — sparing it. The
     /// row must be reaped.
     NoMarkerForeignArtifactDurable,
-    /// A stop-origin disk pin whose `ready` snapshot has no storage location
-    /// at all, so the `JOIN` finds nothing. Distinct from
-    /// [`Self::StopDiskOrphaned`], which has a location and stamps it.
+    /// A stop-origin disk pin whose `ready` snapshot's storage location was
+    /// detached, so the `JOIN` finds nothing.
     StopDiskUnlocated,
     /// A stop-origin disk pin whose exact artifact is `ready` on a live
     /// storage location.
@@ -101,11 +173,6 @@ enum ArtifactPin {
     StopDiskPinnedIdOnAnotherSandbox,
     /// A stop-origin disk pin whose upload has not terminalized.
     StopDiskCreating,
-    /// A stop-origin disk pin whose `ready` snapshot names a storage location
-    /// stamped `orphaned_at`. Production's orphan path nulls `snapshot_id` in
-    /// the same transaction, so a real orphan would fail the `JOIN` outright;
-    /// keeping the id set is what isolates the `orphaned_at IS NULL` conjunct.
-    StopDiskOrphaned,
     /// A prior suspend's full artifact, durable — the wrong origin.
     SuspendFullDurable,
 }
@@ -122,8 +189,7 @@ impl ArtifactPin {
             | Self::StopDiskForeignArtifactDurable
             | Self::StopDiskKindMismatchDurable
             | Self::StopDiskPinnedIdOnAnotherSandbox
-            | Self::StopDiskCreating
-            | Self::StopDiskOrphaned => Some((ArtifactKind::Disk, ArtifactOrigin::Stop)),
+            | Self::StopDiskCreating => Some((ArtifactKind::Disk, ArtifactOrigin::Stop)),
             Self::StopFullDurable => Some((ArtifactKind::Full, ArtifactOrigin::Stop)),
             Self::SuspendFullDurable => Some((ArtifactKind::Full, ArtifactOrigin::Suspend)),
         }
@@ -145,15 +211,12 @@ impl ArtifactPin {
             | Self::SuspendFullDurable => Some((SnapshotState::Ready, Location::Live)),
             Self::StopDiskUnlocated => Some((SnapshotState::Ready, Location::Absent)),
             Self::StopDiskCreating => Some((SnapshotState::Creating, Location::Live)),
-            Self::StopDiskOrphaned => Some((SnapshotState::Ready, Location::Orphaned)),
         }
     }
 
-    /// Whether to stamp the row's `placement_changed_at` *after* the
-    /// snapshot's `timestamp`. Both have to move together: with
-    /// `placement_changed_at` left NULL, the NULL-safe form every freshness
-    /// clause in `pplx_space_sandbox_portability` uses would treat any
-    /// snapshot as fresh and the case could not bite.
+    /// Whether to register the snapshot before the row's wake stamps
+    /// `placement_changed_at`, so its `timestamp` predates the placement
+    /// clock. Every other case registers it after.
     const fn backdates_snapshot_before_placement(self) -> bool {
         matches!(self, Self::StopDiskDurableBackdated)
     }
@@ -188,35 +251,54 @@ impl ArtifactPin {
 enum Location {
     /// A usable location.
     Live,
-    /// A location stamped `orphaned_at`.
-    Orphaned,
-    /// No location row at all, leaving the fragment's `JOIN` nothing to match.
+    /// A location detached from the snapshot, leaving the fragment's `JOIN`
+    /// nothing to match.
     Absent,
 }
 
-/// Register `location` for `snapshot_id`; [`Location::Absent`] writes nothing.
-async fn insert_storage_location(
+/// Register `sandbox_id`'s snapshot of `artifact` in `state`, with the
+/// storage location every snapshot is inserted with, detached for
+/// [`Location::Absent`].
+async fn insert_catalog_snapshot(
     pool: &sqlx::PgPool,
-    snapshot_id: Uuid,
+    sandbox_id: SandboxId,
+    state: SnapshotState,
+    artifact: SnapshotArtifact,
     location: Location,
 ) -> TestResult {
-    let orphaned = match location {
-        Location::Absent => return Ok(()),
-        Location::Live => false,
-        Location::Orphaned => true,
+    let snapshot_id = SnapshotId::new();
+    let kind = match artifact.kind() {
+        ArtifactKind::Disk => SnapshotKind::Disk,
+        ArtifactKind::Full => SnapshotKind::Full,
     };
-    sqlx::query(
-        "INSERT INTO snapshot_storage_locations (
-             snapshot_id, storage_connection_string, org_id, orphaned_at
-         )
-         VALUES ($1, $2, $3, CASE WHEN $4 THEN NOW() ELSE NULL END)",
+    let (record, _) = pplx_space_snapshot_store::insert(
+        &mut *pool.acquire().await?,
+        &NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            kind,
+            state,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!("s3://space-test/{snapshot_id}?region=us-east-1"))?,
+        )
+        .with_artifact(artifact),
     )
-    .bind(snapshot_id)
-    .bind(format!("s3://space-test/{snapshot_id}"))
-    .bind(SEED_ORG_ID)
-    .bind(orphaned)
-    .execute(pool)
     .await?;
+    if matches!(location, Location::Absent) {
+        let location_id = record
+            .storage_location()
+            .ok_or_else(|| format!("snapshot {snapshot_id}: no storage location"))?
+            .id();
+        let detached = pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
+            pool,
+            snapshot_id,
+            location_id,
+        )
+        .await?;
+        if !detached {
+            return Err(format!("snapshot {snapshot_id}: its location was not detached").into());
+        }
+    }
     Ok(())
 }
 
@@ -224,10 +306,8 @@ async fn insert_storage_location(
 /// id and, when the variant calls for one, register that artifact's catalog
 /// row plus the storage location that makes it durable.
 ///
-/// The catalog row's identity is read back out of the marker rather than
-/// passed alongside it, so the pin and the backup cannot describe different
-/// artifacts — the shape the `published_state` integration test's `pin_suspend_snapshot_artifact`
-/// uses for the same reason.
+/// The catalog row is registered under the identity the marker was given, so
+/// the pin and the backup cannot describe different artifacts.
 async fn seed_artifact_pin(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
@@ -239,59 +319,34 @@ async fn seed_artifact_pin(
     let Some((kind, origin)) = pin.marker() else {
         return Ok(());
     };
-    sqlx::query(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = $3,
-                current_local_artifact_origin = $4
-          WHERE id = $1",
+    let artifact = LocalArtifactId::new();
+    set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        Some((artifact, kind)),
+        origin,
     )
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .bind(kind.as_str())
-    .bind(origin.as_str())
-    .execute(pool)
     .await?;
 
     if pin.seeds_pinned_id_on_another_sandbox() {
-        insert_pinned_id_on_another_sandbox(pool, sandbox_id).await?;
+        insert_pinned_id_on_another_sandbox(pool, artifact, kind, origin).await?;
     }
     let Some((state, location)) = pin.backup() else {
         return Ok(());
     };
-    let backdated = pin.backdates_snapshot_before_placement();
-    if backdated {
-        sqlx::query("UPDATE sandboxes SET placement_changed_at = NOW() WHERE id = $1")
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
-    }
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin, timestamp
-         )
-         SELECT $1,
-                s.id,
-                COALESCE($5, s.current_local_artifact_kind),
-                $3,
-                s.org_id,
-                s.current_local_artifact_id,
-                COALESCE($5, s.current_local_artifact_kind),
-                s.current_local_artifact_origin,
-                CASE WHEN $4 THEN NOW() - INTERVAL '1 hour' ELSE NOW() END
-           FROM sandboxes s
-          WHERE s.id = $2",
+    insert_catalog_snapshot(
+        pool,
+        sandbox_id,
+        state,
+        SnapshotArtifact::new(
+            Some(artifact),
+            pin.catalog_kind_override().unwrap_or(kind),
+            origin,
+            None,
+        )?,
+        location,
     )
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(state.as_str())
-    .bind(backdated)
-    .bind(pin.catalog_kind_override().map(ArtifactKind::as_str))
-    .execute(pool)
-    .await?;
-    insert_storage_location(pool, snapshot_id, location).await
+    .await
 }
 
 /// Register a `ready`, live-located artifact for `sandbox_id` under an
@@ -300,64 +355,85 @@ async fn seed_artifact_pin(
 /// Deliberately does not read the identity back out of `sandboxes`, unlike
 /// [`seed_artifact_pin`]: the point is a row the pin cannot match.
 async fn insert_foreign_durable_artifact(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult {
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $3, $7)",
-    )
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(ArtifactKind::Disk.as_str())
-    .bind(SnapshotState::Ready.as_str())
-    .bind(SEED_ORG_ID)
-    .bind(Uuid::now_v7())
-    .bind(ArtifactOrigin::Stop.as_str())
-    .execute(pool)
-    .await?;
-    insert_storage_location(pool, snapshot_id, Location::Live).await
+    insert_ready_stop_disk(&mut *pool.acquire().await?, sandbox_id).await?;
+    Ok(())
 }
 
-/// Register `sandbox_id`'s pinned artifact identity, `ready` on a live
+/// Register a `ready` stop-origin disk snapshot of `sandbox_id` on a live
+/// location, under a fresh artifact id, and return that id.
+async fn insert_ready_stop_disk(
+    conn: &mut sqlx::PgConnection,
+    sandbox_id: SandboxId,
+) -> TestResult<LocalArtifactId> {
+    let snapshot_id = SnapshotId::new();
+    let artifact = LocalArtifactId::new();
+    pplx_space_snapshot_store::insert(
+        conn,
+        &NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Disk,
+            SnapshotState::Ready,
+            OrgId::from_uuid(SEED_ORG_ID),
+            ExactStorageUri::parse(&format!("s3://space-test/{snapshot_id}?region=us-east-1"))?,
+        )
+        .with_artifact(SnapshotArtifact::new(
+            Some(artifact),
+            ArtifactKind::Disk,
+            ArtifactOrigin::Stop,
+            None,
+        )?),
+    )
+    .await?;
+    Ok(artifact)
+}
+
+/// Register a sandbox's pinned artifact identity, `ready` on a live
 /// location, as a snapshot of a different, unplaced sandbox.
 async fn insert_pinned_id_on_another_sandbox(
     pool: &sqlx::PgPool,
-    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+    kind: ArtifactKind,
+    origin: ArtifactOrigin,
 ) -> TestResult {
     let other_id = SandboxId::new();
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'stopped', 'unplaced', 'space', 1)",
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: other_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "space",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
     )
-    .bind(other_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .execute(pool)
     .await?;
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         SELECT $1, $2, s.current_local_artifact_kind, $3, s.org_id,
-                s.current_local_artifact_id, s.current_local_artifact_kind,
-                s.current_local_artifact_origin
-           FROM sandboxes s
-          WHERE s.id = $4",
+    if !stamp_action_lifecycle(pool, other_id, ActionStamp::Stop).await? {
+        return Err(format!("sandbox {other_id}: the stop stamp was refused").into());
+    }
+    insert_catalog_snapshot(
+        pool,
+        other_id,
+        SnapshotState::Ready,
+        SnapshotArtifact::new(Some(artifact), kind, origin, None)?,
+        Location::Live,
     )
-    .bind(snapshot_id)
-    .bind(other_id)
-    .bind(SnapshotState::Ready.as_str())
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    insert_storage_location(pool, snapshot_id, Location::Live).await
+    .await
 }
 
 /// The census observation the node publishes while it still holds the
@@ -367,18 +443,22 @@ async fn observe_sandbox_on_node(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
-         VALUES ($1, $2, 'running')",
+    let written = write_degraded_observed_states(
+        pool,
+        node_id,
+        &[DegradedObservedState {
+            sandbox_id,
+            status: Some("running".to_owned()),
+        }],
     )
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
     .await?;
+    if written != [sandbox_id] {
+        return Err(format!("sandbox {sandbox_id}: node {node_id} may not observe it").into());
+    }
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq)]
 struct PrunedSandboxRow {
     lifecycle: String,
     placement: String,
@@ -412,32 +492,32 @@ async fn pruned_sandbox_row(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<PrunedSandboxRow> {
-    Ok(sqlx::query_as(
-        "SELECT lifecycle, placement, active_node_id, target_node_id
-           FROM sandboxes
-          WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = debug_reads::record(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
+    Ok(PrunedSandboxRow {
+        lifecycle: record.lifecycle,
+        placement: record.placement,
+        active_node_id: record.active_node_id,
+        target_node_id: record.target_node_id,
+    })
 }
 
 async fn sandbox_is_observed(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM sandbox_observed_states WHERE sandbox_id = $1)",
+    Ok(
+        pplx_space_sandbox_teardown::observed_states::get_with_node(pool, sandbox_id)
+            .await?
+            .is_some(),
     )
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn complete_inventory_marks_missing_space_sandbox_deleted() -> TestResult {
+async fn complete_inventory_prunes_only_captured_missing_space_sandboxes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let node_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
+    let sandbox_id = SandboxId::new(); // Direct, but no observation yet.
     // Otherwise identical, but Kubernetes-managed: the census does not own it.
     let k8s_sandbox_id = SandboxId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
@@ -458,9 +538,26 @@ async fn complete_inventory_marks_missing_space_sandbox_deleted() -> TestResult 
     )
     .await?;
 
-    let mut conn = db.pool.acquire().await?;
-    prune_absent_node_sandboxes(&mut conn, node_id, &[]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let ids =
+        pplx_space_sandbox_store::ingest::census_prune_candidates(&mut tx, node_id, &[]).await?;
+    assert_eq!(ids, vec![sandbox_id]);
+    pplx_space_sandbox_store::orphan::lock_published_sandbox_observations(&mut tx, &ids).await?;
+
+    // A different connection commits a new placement and observation after
+    // capture. It matches the prune predicates but was not captured or locked.
+    let late_sandbox_id = SandboxId::new();
+    insert_placed_sandbox(
+        &db.pool,
+        late_sandbox_id,
+        node_id,
+        SandboxLifecycle::Started,
+        SubstrateKind::Space,
+    )
+    .await?;
+    observe_sandbox_on_node(&db.pool, late_sandbox_id, node_id).await?;
+    prune_absent_node_sandboxes(&mut tx, node_id, &ids).await?;
+    tx.commit().await?;
 
     assert_eq!(
         pruned_sandbox_row(&db.pool, sandbox_id).await?,
@@ -470,6 +567,11 @@ async fn complete_inventory_marks_missing_space_sandbox_deleted() -> TestResult 
         pruned_sandbox_row(&db.pool, k8s_sandbox_id).await?,
         PrunedSandboxRow::placed("started", node_id)
     );
+    assert_eq!(
+        pruned_sandbox_row(&db.pool, late_sandbox_id).await?,
+        PrunedSandboxRow::placed("started", node_id)
+    );
+    assert!(sandbox_is_observed(&db.pool, late_sandbox_id).await?);
     Ok(())
 }
 
@@ -509,27 +611,18 @@ async fn complete_inventory_tombstones_every_stored_lifecycle_but_the_delete_sta
     for (stored, [(_, tombstoned)]) in stored_lifecycle_matrix(["census"], EXPECTED) {
         let tombstoned = tombstoned.applies();
         let sandbox_id = SandboxId::new();
-        sqlx::query(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, placement, active_node_id,
-                 target_node_id, managed_by, network_policy_generation
-             )
-             VALUES ($1, $2, $3, $4, 'on_node', $5, $5, $6, 1)",
+        pplx_space_sandbox_test_fixtures::matrix::resident_row(
+            &db.pool,
+            sandbox_id,
+            node_id,
+            stored,
+            SubstrateKind::Space,
         )
-        .bind(sandbox_id)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(stored)
-        .bind(node_id)
-        .bind(SubstrateKind::Space)
-        .execute(&db.pool)
         .await?;
         rows.push((stored, sandbox_id, tombstoned));
     }
 
-    let mut conn = db.pool.acquire().await?;
-    prune_absent_node_sandboxes(&mut conn, node_id, &[]).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
 
     let mut mismatches = Vec::new();
     for (stored, sandbox_id, tombstoned) in rows {
@@ -557,10 +650,13 @@ async fn complete_inventory_tombstones_every_stored_lifecycle_but_the_delete_sta
 /// and asserting only a reaped row would hold against a guard that never
 /// matched.
 ///
-/// Each conjunct has a reaped row that fails it alone, so **widening** any
-/// single term breaks a nameable case: a still-`creating` upload and an orphaned storage
-/// location for durability, a prior suspend's artifact for the origin, a
-/// woken row for the lifecycle.
+/// Each conjunct a writer can leave failing has a reaped row that fails it
+/// alone, so **widening** any such term breaks a nameable case: a
+/// still-`creating` upload and a detached storage location for durability, a
+/// prior suspend's artifact for the origin, a woken row for the lifecycle.
+/// `ssl.orphaned_at IS NULL` has no case of its own: every writer that sets
+/// `orphaned_at` also clears `snapshot_id`, so the `JOIN` already drops such a
+/// location.
 ///
 /// The spared rows cover the opposite direction — a term the predicate must
 /// never **acquire**. A full-kind pin fails if a hard-coded `sn.type` is ever
@@ -610,7 +706,7 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
             preserved: false,
         },
         Case {
-            reason: "pinned and ready, but the artifact has no storage location",
+            reason: "pinned and ready, but the artifact's storage location was detached",
             lifecycle: SandboxLifecycle::Stopped,
             pin: ArtifactPin::StopDiskUnlocated,
             preserved: false,
@@ -643,12 +739,6 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
             reason: "registered and located, but the upload has not terminalized",
             lifecycle: SandboxLifecycle::Stopped,
             pin: ArtifactPin::StopDiskCreating,
-            preserved: false,
-        },
-        Case {
-            reason: "pinned and ready, but the storage location it named is orphaned",
-            lifecycle: SandboxLifecycle::Stopped,
-            pin: ArtifactPin::StopDiskOrphaned,
             preserved: false,
         },
         Case {
@@ -687,22 +777,20 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
     let mut seeded = Vec::new();
     for case in &cases {
         let sandbox_id = SandboxId::new();
-        insert_placed_sandbox(
-            &db.pool,
-            sandbox_id,
-            node_id,
-            case.lifecycle,
-            SubstrateKind::Space,
-        )
-        .await?;
+        insert_pooled_sandbox(&db.pool, sandbox_id, node_id, SubstrateKind::Space).await?;
+        let before_placement = case.pin.backdates_snapshot_before_placement();
+        if before_placement {
+            seed_artifact_pin(&db.pool, sandbox_id, case.pin).await?;
+        }
+        stamp_placed_lifecycle(&db.pool, sandbox_id, node_id, case.lifecycle).await?;
         observe_sandbox_on_node(&db.pool, sandbox_id, node_id).await?;
-        seed_artifact_pin(&db.pool, sandbox_id, case.pin).await?;
+        if !before_placement {
+            seed_artifact_pin(&db.pool, sandbox_id, case.pin).await?;
+        }
         seeded.push((case, sandbox_id));
     }
 
-    let mut conn = db.pool.acquire().await?;
-    prune_absent_node_sandboxes(&mut conn, node_id, &[]).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
 
     for &(case, sandbox_id) in &seeded {
         assert_eq!(
@@ -729,9 +817,7 @@ async fn complete_inventory_spares_only_a_stopped_sandbox_with_a_durable_pinned_
     // census after its release: if the arm ever came to read "absent and
     // unobserved" as lost, every exemption above would be revoked one tick
     // later.
-    let mut conn = db.pool.acquire().await?;
-    prune_absent_node_sandboxes(&mut conn, node_id, &[]).await?;
-    drop(conn);
+    prune_empty_census(Db::from(db.pool.clone()).begin().await?, node_id).await?;
     for &(case, sandbox_id) in &seeded {
         assert_eq!(
             pruned_sandbox_row(&db.pool, sandbox_id).await?,
@@ -759,41 +845,6 @@ enum CensusRace {
     ReleaseWithCatalog,
     /// An unrelated write: the row is still an unpinned stopped sandbox.
     Touch,
-}
-
-/// Register a `ready` stop-origin disk snapshot of `sandbox_id` on a live
-/// location, under an artifact id nothing pins yet.
-async fn insert_unpinned_stop_disk_catalog(
-    conn: &mut sqlx::PgConnection,
-    sandbox_id: SandboxId,
-) -> TestResult {
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, org_id,
-             local_artifact_id, artifact_kind, artifact_origin
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $3, $7)",
-    )
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(ArtifactKind::Disk.as_str())
-    .bind(SnapshotState::Ready.as_str())
-    .bind(SEED_ORG_ID)
-    .bind(Uuid::now_v7())
-    .bind(ArtifactOrigin::Stop.as_str())
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, $2, $3)",
-    )
-    .bind(snapshot_id)
-    .bind(format!("s3://space-test/{snapshot_id}"))
-    .bind(SEED_ORG_ID)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// A census omitting a stopped row reaches it while another writer holds it.
@@ -830,43 +881,51 @@ async fn complete_inventory_decides_on_the_row_committed_while_it_waits() -> Tes
             SubstrateKind::Space,
         )
         .await?;
-        // The catalog a release commits before its pin.
-        if !matches!(race, CensusRace::ReleaseWithCatalog) {
-            let mut conn = pool.acquire().await?;
-            insert_unpinned_stop_disk_catalog(&mut conn, sandbox_id).await?;
-        }
+        // The catalog a release commits before its pin, under an artifact
+        // id nothing pins yet.
+        let committed_catalog = if matches!(race, CensusRace::ReleaseWithCatalog) {
+            None
+        } else {
+            Some(insert_ready_stop_disk(&mut *pool.acquire().await?, sandbox_id).await?)
+        };
 
         let mut holder = pool.begin().await?;
         let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *holder)
             .await?;
-        if matches!(race, CensusRace::ReleaseWithCatalog) {
-            insert_unpinned_stop_disk_catalog(&mut holder, sandbox_id).await?;
-        }
+        let artifact = match committed_catalog {
+            Some(artifact) => artifact,
+            None => insert_ready_stop_disk(&mut holder, sandbox_id).await?,
+        };
         match race {
-            CensusRace::Release | CensusRace::ReleaseWithCatalog => sqlx::query(
-                "UPDATE sandboxes s
-                    SET current_local_artifact_id = sn.local_artifact_id,
-                        current_local_artifact_kind = sn.artifact_kind,
-                        current_local_artifact_origin = sn.artifact_origin
-                   FROM snapshots sn
-                  WHERE s.id = $1
-                    AND sn.sandbox_id = s.id",
-            ),
+            CensusRace::Release | CensusRace::ReleaseWithCatalog => {
+                set_current_local_artifact(
+                    &mut *holder,
+                    sandbox_id,
+                    Some((artifact, ArtifactKind::Disk)),
+                    ArtifactOrigin::Stop,
+                )
+                .await?;
+            }
             CensusRace::Touch => {
-                sqlx::query("UPDATE sandboxes SET updated_at = NOW() WHERE id = $1")
+                if !update_desired_state(
+                    &mut *holder,
+                    sandbox_id,
+                    SandboxDesiredStatePatch::default(),
+                )
+                .await?
+                {
+                    return Err(format!("{race:?}: the sandbox has no row").into());
+                }
             }
         }
-        .bind(sandbox_id)
-        .execute(&mut *holder)
-        .await?;
 
-        let mut prune_conn = pool.acquire().await?;
+        let mut prune_tx = Db::from(pool.clone()).begin().await?;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *prune_conn)
+            .fetch_one((&mut prune_tx).into_sqlx())
             .await?;
         let prune = tokio::spawn(async move {
-            prune_absent_node_sandboxes(&mut prune_conn, node_id, &[]).await?;
+            prune_empty_census(prune_tx, node_id).await?;
             TestResult::Ok(())
         });
         tokio::time::timeout(RACE_BUDGET, async {

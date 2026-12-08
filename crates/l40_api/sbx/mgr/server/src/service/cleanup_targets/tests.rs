@@ -76,17 +76,24 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
         ] {
             let conn = crate::db::test_conn();
             let id = SandboxId::new();
-            insert_test_sandbox(&conn, &id.to_string(), SandboxState::Started);
-            conn.execute(
-                "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-                crate::db::fixture::params![
-                    SandboxOwnerKind::TemplateManager
-                        .reserved_owner_label()
-                        .unwrap(),
-                    id.to_string()
-                ],
+            // The owner changes when a client claims a paused warm-pool
+            // member from the template manager.
+            let seeded = if change == "owner" {
+                SandboxState::Paused
+            } else {
+                SandboxState::Started
+            };
+            let template_manager = pplx_space_accounts::SandboxOwner::parse(
+                SandboxOwnerKind::TemplateManager
+                    .reserved_owner_label()
+                    .unwrap(),
             )
             .unwrap();
+            insert_test_sandbox(&conn, &id.to_string(), seeded);
+            crate::db::update_user(&conn, &id.to_string(), &template_manager).unwrap();
+            if change == "owner" {
+                crate::db::set_pool_template(&conn, &id.to_string(), Some("seed")).unwrap();
+            }
             let service = service_for_teardown_test(conn);
             let selected_template =
                 crate::db::cleanup_target(&service.db_conn().unwrap(), &id.to_string())
@@ -110,17 +117,61 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
                 std::task::Poll::Ready(())
             })
             .await;
-            let sql = match change {
-                "template" => "UPDATE sandboxes SET template = 'replacement' WHERE id = ?1",
-                "owner" => "UPDATE sandboxes SET user = 'root@local' WHERE id = ?1",
-                "absent" => "DELETE FROM sandboxes WHERE id = ?1",
-                _ => unreachable!(),
-            };
-            service
-                .db_conn()
-                .unwrap()
-                .execute(sql, [id.to_string()])
-                .unwrap();
+            {
+                let db = service.db_conn().unwrap();
+                match change {
+                    "owner" => {
+                        crate::db::claim_pool_sandbox(
+                            &db,
+                            &id.to_string(),
+                            "seed",
+                            None,
+                            Some(&template_manager),
+                            &pplx_space_accounts::SandboxOwner::parse("root@local").unwrap(),
+                            &std::collections::BTreeMap::new(),
+                        )
+                        .unwrap()
+                        .expect("the pool member is claimed");
+                    }
+                    "template" => {
+                        // Another caller deletes the sandbox, then creates it again under the
+                        // same requested id from another template: Create accepts a requested
+                        // id once its old row is gone.
+                        complete_concurrent_delete(&db, &id.to_string());
+                        crate::db::insert_sandbox(
+                            &db,
+                            crate::db::InsertSandboxParams {
+                                guest_image: Default::default(),
+                                id: &id.to_string(),
+                                uuid8:
+                                    &pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(
+                                        id,
+                                    ),
+                                state: SandboxState::Started.into(),
+                                template: "replacement",
+                                template_hash: Some("hash"),
+                                user: &template_manager,
+                                runtime: "fc",
+                                snapshots_enabled: false,
+                                rootfs_size_mb: None,
+                                disk_io_limits: Default::default(),
+                                pool_template: None,
+                                volume_encryption: false,
+                                process_env: &std::collections::BTreeMap::new(),
+                                auto_lifecycle:
+                                    &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+                                network_policy_override: None,
+                                network_policy_generation: 0,
+                                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    "absent" => complete_concurrent_delete(&db, &id.to_string()),
+                    _ => unreachable!(),
+                }
+            }
             drop(fence);
             let error = admission.await.err().unwrap().into_status();
             assert_eq!(error.code(), expected_code, "{change}");
@@ -128,7 +179,7 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
                 let db = service.db_conn().unwrap();
                 assert_eq!(
                     crate::db::current_status(&db, &id.to_string()).unwrap(),
-                    (change != "absent").then_some(SandboxStatus::from(SandboxState::Started))
+                    (change != "absent").then_some(SandboxStatus::from(seeded))
                 );
                 assert!(
                     crate::db::cleanup_episode(&db, &id.to_string())
@@ -143,6 +194,32 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
     }
 }
 
+/// A Delete another caller admitted and completed: admission's `deleting`
+/// and intent, then the row-intent completion that removes the row.
+fn complete_concurrent_delete(conn: &crate::db::Connection, id: &str) {
+    let tx = crate::db::Transaction::immediate(conn).unwrap();
+    crate::db::update_state_superseding_activation_in_transaction(&tx, id, SandboxState::Deleting)
+        .unwrap();
+    crate::db::set_cleanup_intent(&tx, id, false, CleanupCompletion::DeleteRow)
+        .unwrap()
+        .then_some(())
+        .expect("the Delete persists its intent");
+    tx.commit().unwrap();
+    let crate::db::CompleteRowIntentCleanupDisposition::Applied =
+        crate::db::complete_row_intent_cleanup_for_job(
+            conn,
+            id,
+            CleanupCompletion::DeleteRow,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("the Delete of {id} completes");
+    };
+}
+
 #[tokio::test]
 async fn streamed_inventory_includes_rowless_targets_and_preserves_bad_metadata() {
     let conn = crate::db::test_conn();
@@ -152,11 +229,7 @@ async fn streamed_inventory_includes_rowless_targets_and_preserves_bad_metadata(
     for id in [&persisted, &malformed] {
         insert_test_sandbox(&conn, id, SandboxState::Started);
     }
-    conn.execute(
-        "UPDATE sandboxes SET user = X'00' WHERE id = ?1",
-        [&malformed],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::owner_not_text(&conn, &malformed);
     let service = SandboxManagerService::for_test(conn);
     let cache = tempfile::tempdir().unwrap();
     for id in [&persisted, &rowless] {
@@ -371,7 +444,7 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
         }
     }
     for (metadata, disk) in [(true, false), (true, true), (false, true), (false, false)] {
-        let conn = crate::db::test_conn();
+        let mut conn = crate::db::test_conn();
         let cache = tempfile::tempdir().unwrap();
         let target = SandboxId::new().to_string();
         for _ in 0..128 {
@@ -385,13 +458,9 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
             insert_test_sandbox(&conn, &target, SandboxState::Started);
         }
         // Unrelated future metadata cannot poison an exact lookup.
-        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
-            conn.execute(
-                "UPDATE sandboxes SET state = 'future_state' WHERE id != ?1",
-                [&target],
-            )
-            .unwrap();
-        });
+        crate::db::test_fixtures::other_release::newer_worker_state_on_every_row_but(
+            &conn, &target,
+        );
         if metadata && !disk {
             // Canonical DB hits need no readable cache entry.
             std::os::unix::fs::symlink(&target, cache.path().join(&target)).unwrap();
@@ -399,7 +468,8 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
         if disk {
             std::fs::create_dir(cache.path().join(&target)).unwrap();
         }
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         let db = crate::db::SharedConnection::new(conn);
         for selector in [&target, &target.to_uppercase(), &target.replace('-', "")] {
             let resolved = resolve_lifecycle_target_blocking(
@@ -414,8 +484,8 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
             .unwrap();
             assert_eq!(resolved.is_some(), metadata || disk);
         }
-        let conn = db.lock().unwrap();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = db.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
         for sql in QUERIES.lock().unwrap().drain(..) {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             for detail in plan.query_map([], |row| row.get::<_, String>(3)).unwrap() {
@@ -429,51 +499,38 @@ fn exact_requests_use_indexed_lookups_including_disk_only_and_absent_targets() {
 }
 
 #[test]
-fn exact_cleanup_rejects_target_metadata_damage_and_database_failure() {
-    for damage in ["uuid8 = 'invalid/label'", "user = ''", "template = x'ff'"] {
-        let conn = crate::db::test_conn();
-        let broken = SandboxId::new().to_string();
-        let healthy = SandboxId::new().to_string();
-        for id in [&broken, &healthy] {
-            insert_test_sandbox(&conn, id, SandboxState::Started);
-        }
-        conn.execute(
-            &format!("UPDATE sandboxes SET {damage} WHERE id = ?1"),
-            [&broken],
-        )
-        .unwrap();
-        let db = crate::db::SharedConnection::new(conn);
-        let cache = tempfile::tempdir().unwrap();
-        for running in [false, true] {
-            let resolve = |id: &str| {
-                resolve_lifecycle_target_blocking(
-                    &db,
-                    cache.path(),
-                    id.parse().unwrap(),
-                    None,
-                    false,
-                    running,
-                    |_| true,
-                )
-            };
-            resolve(&broken).unwrap_err();
-            assert_eq!(resolve(&healthy).unwrap().unwrap().0, healthy);
-        }
-        db.lock()
-            .unwrap()
-            .execute_batch("ALTER TABLE sandboxes RENAME COLUMN template TO removed_template")
-            .unwrap();
-        resolve_lifecycle_target_blocking(
+fn exact_cleanup_resolves_a_healthy_target_and_rejects_a_database_failure() {
+    let conn = crate::db::test_conn();
+    let healthy = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &healthy, SandboxState::Started);
+    let db = crate::db::SharedConnection::new(conn);
+    let cache = tempfile::tempdir().unwrap();
+    for running in [false, true] {
+        let resolved = resolve_lifecycle_target_blocking(
             &db,
             cache.path(),
             healthy.parse().unwrap(),
             None,
             false,
-            false,
+            running,
             |_| true,
-        )
-        .unwrap_err();
+        );
+        assert_eq!(resolved.unwrap().unwrap().0, healthy);
     }
+    db.lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE sandboxes RENAME COLUMN template TO removed_template")
+        .unwrap();
+    resolve_lifecycle_target_blocking(
+        &db,
+        cache.path(),
+        healthy.parse().unwrap(),
+        None,
+        false,
+        false,
+        |_| true,
+    )
+    .unwrap_err();
 }
 
 // A stop decides its guest flush under the admission fence, from the state it

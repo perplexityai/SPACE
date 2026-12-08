@@ -28,29 +28,51 @@
 //! `tests.rs`; in particular it never undoes the lossy age-out of a
 //! `suspending` or `restoring` row, so those undos are not characterized.
 
+use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
 use pplx_space_api::controllers::substrate::{
     AbandonedRestoreRetirement, PodIdentityFence, RecordedExecution, RetireFence, Substrate,
 };
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    NodeId, PodName, PodUid, PositiveDuration, SandboxActivationAttemptId, SandboxId,
-    SandboxLifecycle,
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_db_test_fixtures::{
+    SEED_ORG_ID, SEED_USER_ID, pg_test_db, pg_test_db_with_max_connections,
 };
-use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
+use pplx_space_durations::PositiveDuration;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_k8s_ids::{PodName, PodUid};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::create::{
+    SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
+};
+use pplx_space_sandbox_store::debug_reads::{executions, record};
+use pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
+use pplx_space_sandbox_store::restore_lease::{
+    claim_evacuation_restore, claim_markerless_restoring_lease, claim_user_restore,
+    complete_owned_user_restore,
+};
+use pplx_space_sandbox_store::sweeper::unplace_reverted_restore;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_store::wake::record_pod_node_placement;
+use pplx_space_sandbox_test_fixtures::{aged, matrix, other_release};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{FailGuard, SWEEPABLE_LIFECYCLES, SubstrateSweepSink, SweepSink};
 use crate::lifecycle_writer_test_support::{
     ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_sandbox, insert_snapshot,
-    kubernetes_substrate, pin_local_artifact, pod_name, pod_uid, single_backend_pool,
-    wait_until_blocked,
+    kubernetes_substrate, pin_local_artifact, pod_name, pod_uid, relabel, relabel_on,
+    single_backend_pool, wait_until_blocked,
 };
 
 pub(super) fn age() -> PositiveDuration {
@@ -69,7 +91,7 @@ pub(super) fn direct_sink(pool: &PgPool) -> SubstrateSweepSink {
 }
 
 /// The Postgres `sandboxes` columns a sweeper write moves.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
@@ -111,76 +133,248 @@ impl Row {
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT lifecycle,
-                evacuation_restore_target,
-                restore_lease_token IS NOT NULL AS restore_lease,
-                preserve_local_artifact_on_restore_failure AS preserve_local_artifact,
-                command_ready_pending
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let stored = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row")?;
+    Ok(Row {
+        lifecycle: stored.lifecycle,
+        evacuation_restore_target: stored.evacuation_restore_target,
+        restore_lease: stored.restore_lease_token.is_some(),
+        preserve_local_artifact: stored.preserve_local_artifact_on_restore_failure,
+        command_ready_pending: stored.command_ready_pending,
+    })
 }
 
-/// Insert an hour-old `space` row carrying `row`'s columns. A lease is
-/// written already expired an hour ago, well past every age window.
-async fn insert_row(pool: &PgPool, sandbox_id: SandboxId, row: &Row) -> TestResult {
-    insert_sandbox(pool, sandbox_id, &SandboxSeed::new(&row.lifecycle, "space")).await?;
-    // Same lifecycle, so no lifecycle trigger fires.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET evacuation_restore_target = $2,
-                restore_lease_expires_at = CASE WHEN $3 THEN NOW() - INTERVAL '1 hour' END,
-                restore_lease_token = CASE WHEN $3 THEN space_uuid_v7() END,
-                preserve_local_artifact_on_restore_failure = $4,
-                command_ready_pending = $5
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(row.evacuation_restore_target.as_deref())
-    .bind(row.restore_lease)
-    .bind(row.preserve_local_artifact)
-    .bind(row.command_ready_pending)
-    .execute(pool)
+/// Insert an hour-old `space` row carrying `row`'s columns; see
+/// [`insert_row_managed_by`].
+async fn insert_row(pool: &PgPool, sandbox_id: SandboxId, row: &Row) -> TestResult<Option<Uuid>> {
+    insert_row_managed_by(pool, sandbox_id, row, "space").await
+}
+
+/// Insert an hour-old row of `managed_by` carrying `row`'s columns, and
+/// return its restore lease token, if it holds one. A lease is written by
+/// the restore that took it and has expired an hour ago, well past every age
+/// window. A `restoring` row with fork preservation is a create from a
+/// snapshot; one leased without it, a user restore of a `suspended` row.
+/// `command_ready_pending` is a `started` create's that never confirmed
+/// readiness: `sandboxes_clear_command_ready_pending` clears it on any move
+/// off `started`, so no other lifecycle holds it. An
+/// evacuation marker is inserted with the row, as [`insert_sandbox`] stores
+/// it. Only the clocks are moved by hand: the time that passed.
+async fn insert_row_managed_by(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    row: &Row,
+    managed_by: &'static str,
+) -> TestResult<Option<Uuid>> {
+    let live = SandboxLifecycle::from_str(&row.lifecycle)
+        .ok()
+        .filter(|lifecycle| lifecycle.as_str() == row.lifecycle);
+    let seed = SandboxSeed::new(&row.lifecycle, managed_by);
+    let token = match (live, row) {
+        (
+            Some(SandboxLifecycle::Restoring),
+            Row {
+                evacuation_restore_target: None,
+                restore_lease: true,
+                command_ready_pending: false,
+                preserve_local_artifact,
+                ..
+            },
+        ) => {
+            let token = Uuid::now_v7();
+            if *preserve_local_artifact {
+                insert_created(pool, sandbox_id, managed_by, Some(token)).await?;
+            } else {
+                insert_created(pool, sandbox_id, managed_by, None).await?;
+                finish_create(pool, sandbox_id, false).await?;
+                relabel(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
+                claim_user_restore(pool, sandbox_id, 300, token, 0, None)
+                    .await?
+                    .ok_or("the restore claim matched no row")?;
+            }
+            Some(token)
+        }
+        (
+            Some(SandboxLifecycle::Started),
+            Row {
+                evacuation_restore_target: None,
+                restore_lease: false,
+                preserve_local_artifact: false,
+                command_ready_pending: true,
+                ..
+            },
+        ) => {
+            insert_created(pool, sandbox_id, managed_by, None).await?;
+            finish_create(pool, sandbox_id, true).await?;
+            None
+        }
+        (
+            Some(SandboxLifecycle::Restoring),
+            Row {
+                evacuation_restore_target: Some(marker),
+                restore_lease: true,
+                preserve_local_artifact: false,
+                command_ready_pending: false,
+                ..
+            },
+        ) => {
+            // A marked row the drain's evacuation restore claim moved to
+            // `restoring` with a restore lease on it.
+            let seed = SandboxSeed::new("suspended", managed_by);
+            let seed = match marker.as_str() {
+                "started" => seed.marked("started"),
+                "paused" => seed.marked("paused"),
+                other => return Err(format!("no seed marks a row {other}").into()),
+            };
+            insert_sandbox(pool, sandbox_id, &seed).await?;
+            let token = Uuid::now_v7();
+            claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+                .await?
+                .ok_or("the evacuation restore claim was refused")?;
+            lease_evacuation_restoring(pool, sandbox_id, token).await?;
+            Some(token)
+        }
+        (
+            _,
+            Row {
+                restore_lease: false,
+                preserve_local_artifact: false,
+                command_ready_pending: false,
+                evacuation_restore_target,
+                ..
+            },
+        ) => {
+            let seed = match evacuation_restore_target.as_deref() {
+                None => seed,
+                Some("paused") => seed.marked("paused"),
+                Some("started") => seed.marked("started"),
+                Some(other) => return Err(format!("no seed marks a row {other}").into()),
+            };
+            insert_sandbox(pool, sandbox_id, &seed).await?;
+            return Ok(None);
+        }
+        _ => return Err(format!("no production path writes {row:?}").into()),
+    };
+    // The row's shape as `SandboxSeed::new` inserts it, an hour into its
+    // lifecycle; a lease expired as long ago.
+    aged::settled_with_lease_lapsed_an_hour_ago(
+        pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(seed.lifecycle_age_secs)?),
+    )
+    .await?;
+    Ok(token)
+}
+
+/// Put a restore lease under `token` on a marked `restoring` row, as a
+/// previous release's evacuation restore claim left one: that claim kept the
+/// lease a memory drop's seal held on the `suspended` row. This build's claim
+/// refuses a sealed row, so the fixture claims the unsealed row and then
+/// writes the lease the earlier claim would have kept.
+pub(super) async fn lease_evacuation_restoring(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    token: Uuid,
+) -> TestResult {
+    // Fails with `NotFound` when no marked `restoring` row matched.
+    other_release::evacuation_restore_kept_seal_lease(pool, sandbox_id, token).await?;
+    Ok(())
+}
+
+/// Create `sandbox_id` as the API's create does: `creating` and unplaced,
+/// or, with a restore lease token, `restoring` from a snapshot with fork
+/// preservation.
+pub(super) async fn insert_created(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    managed_by: &str,
+    restore_lease_token: Option<Uuid>,
+) -> TestResult {
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by,
+            template: "app-runtime",
+            content_hash: "sha256:synthetic",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        restore_lease_token,
+        300,
+    )
     .await?;
     Ok(())
 }
 
-async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
+/// Finish the create `started` and unplaced, its command readiness still
+/// pending or confirmed.
+async fn finish_create(pool: &PgPool, sandbox_id: SandboxId, pending: bool) -> TestResult {
+    if !finalize_created(
+        pool, sandbox_id, "started", "unplaced", None, !pending, None,
+    )
+    .await?
+    {
+        return Err("the create's finalize was refused".into());
+    }
     Ok(())
 }
 
-/// Move a row to `lifecycle` and then put `lifecycle_changed_at` back, so a
-/// write token taken before the move still names the row's last write. The
-/// undo CASes bind that token; rewinding the clock isolates their lifecycle
-/// predicate from their token predicate.
+/// Store `lifecycle`, a live value or the `deleted` tombstone, on the row: a
+/// live value as [`relabel`] writes it, the tombstone as a node's complete
+/// census tombstones a Direct row it no longer reports.
+async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
+    match SandboxLifecycle::from_str(lifecycle) {
+        Ok(live) if live.as_str() == lifecycle => relabel(pool, sandbox_id, live).await,
+        _ if lifecycle == StoredSandboxLifecycle::Deleted.as_str() => {
+            let node_id = NodeId::new();
+            place_on(pool, sandbox_id, node_id).await?;
+            let mut tx = pool.begin().await?;
+            prune_census_absent_sandboxes(&mut *tx, node_id, &[sandbox_id], "network-policy")
+                .await?;
+            tx.commit().await?;
+            if row(pool, sandbox_id).await?.lifecycle != lifecycle {
+                return Err("the census prune did not tombstone the row".into());
+            }
+            Ok(())
+        }
+        _ => Err(format!("no writer stores the lifecycle {lifecycle:?}").into()),
+    }
+}
+
+/// Move a row that holds an undo's write token to `stored`, then put
+/// `lifecycle_changed_at` back, so the token still names the row's last write
+/// and only the undo's lifecycle guard can refuse it. A writer reaches that
+/// state in a race: `sandboxes_touch_lifecycle_changed_at` stamps `NOW()`, the
+/// transaction's start time, so a lifecycle writer whose transaction began at
+/// the same instant as the undo's write, and moved the row once that write
+/// committed, leaves the token in place. The later-write cases below, and
+/// `tests.rs`'s `the_revert_undo_only_matches_its_own_write` for the revert
+/// undo, check the token guard alone.
 async fn relabel_keeping_write_token(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    lifecycle: &str,
+    stored: &str,
 ) -> TestResult {
-    let changed_at: String = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at::text FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
-    set_lifecycle(pool, sandbox_id, lifecycle).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = $2::timestamptz WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(changed_at)
-    .execute(pool)
-    .await?;
+    let token = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row")?
+        .lifecycle_changed_at;
+    set_lifecycle(pool, sandbox_id, stored).await?;
+    matrix::lifecycle_stamp_put_back(pool, sandbox_id, token).await?;
     Ok(())
 }
 
@@ -192,29 +386,30 @@ async fn rewrite_lifecycle(pool: &PgPool, sandbox_id: SandboxId, via: &str) -> T
     set_lifecycle(pool, sandbox_id, &lifecycle).await
 }
 
-async fn set_managed_by(pool: &PgPool, sandbox_id: SandboxId, managed_by: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(managed_by)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn set_node_columns(
+/// The row's lifecycle and placement, and the `active` and `state` of its one
+/// execution.
+async fn lifecycle_placement_and_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    active_node_id: Option<NodeId>,
-    target_node_id: Option<NodeId>,
-) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2, target_node_id = $3 WHERE id = $1"
+) -> TestResult<(String, String, bool, String)> {
+    let sandbox = record(pool, sandbox_id).await?.expect("sandbox row");
+    let execution = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("execution row");
+    Ok((
+        sandbox.lifecycle,
+        sandbox.placement,
+        execution.active,
+        execution.state,
     ))
-    .bind(sandbox_id)
-    .bind(active_node_id)
-    .bind(target_node_id)
-    .execute(pool)
-    .await?;
+}
+
+/// Record the node the row's pod was scheduled on, `node_id`: its active
+/// and target node, `on_node`.
+pub(super) async fn place_on(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
+    record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, node_id).await?;
     Ok(())
 }
 
@@ -416,22 +611,18 @@ async fn fail_cas_waiting_on_a_row_lock_decides_on_the_committed_row() -> TestRe
             .await?;
         match concurrent {
             Concurrent::CommitLifecycle(lifecycle) => {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(lifecycle)
-                    .execute(&mut *writer)
-                    .await?;
+                relabel_on(
+                    &mut writer,
+                    sandbox_id,
+                    SandboxLifecycle::from_str(lifecycle)?,
+                )
+                .await?;
             }
             Concurrent::CommitFreshLease | Concurrent::Rollback => {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes
-                        SET restore_lease_expires_at = NOW() + INTERVAL '5 minutes',
-                            restore_lease_token = space_uuid_v7()
-                      WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&mut *writer)
-                .await?;
+                // A retry taking the markerless row's restore lease.
+                claim_markerless_restoring_lease(&mut *writer, sandbox_id, 300, Uuid::now_v7(), 0)
+                    .await?
+                    .ok_or("the restore lease claim matched no row")?;
             }
         }
 
@@ -508,15 +699,19 @@ async fn converge_cas_moves_only_restoring_rows() -> TestResult {
     // Another substrate's `restoring` row is not this sink's to converge,
     // even with the routable execution a `k8s` row needs.
     let sandbox_id = SandboxId::new();
-    insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
-    set_managed_by(pool, sandbox_id, "k8s").await?;
+    insert_row_managed_by(pool, sandbox_id, &Row::bare("restoring"), "k8s").await?;
     insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_ip = '100.64.0.9' WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    if !record_pod_metadata(
+        pool,
+        sandbox_id,
+        1,
+        Some(&pod_uid(sandbox_id, 1)),
+        Some("100.64.0.9"),
+    )
+    .await?
+    {
+        return Err("the pod IP matched no execution".into());
+    }
     assert!(
         !sink
             .converge_restoring(sandbox_id, SandboxLifecycle::Started, age())
@@ -537,17 +732,24 @@ async fn revert_cas_moves_only_restoring_rows() -> TestResult {
     let sink = direct_sink(pool);
 
     let mut mismatches = Vec::new();
-    let markers = StoredSandboxLifecycle::all_as_str().map(|stored| (stored, None));
-    for (stored, marker) in markers.chain([("restoring", Some("started"))]) {
+    let markers = StoredSandboxLifecycle::all_as_str().map(|stored| (stored, None, false));
+    let marked = [
+        ("restoring", Some("started"), false),
+        ("restoring", Some("started"), true),
+    ];
+    for (stored, marker, sealed) in markers.chain(marked) {
         let sandbox_id = SandboxId::new();
-        let mut before = if stored == "restoring" {
-            Row::bare(stored).leased().preserving()
-        } else {
-            Row::bare(stored)
+        // A drain's marked restore is seeded as the evacuation restore claim
+        // leaves it. The claim writes no restore lease, but a previous
+        // release's claim kept one the `suspended` row already held (a memory
+        // drop's seal), so the marked case runs with and without one. Fork preservation comes only from a
+        // create from a snapshot, which leaves the row unmarked.
+        let before = match marker {
+            Some(marker) if sealed => Row::bare(stored).marked(marker).leased(),
+            Some(marker) => Row::bare(stored).marked(marker),
+            None if stored == "restoring" => Row::bare(stored).leased().preserving(),
+            None => Row::bare(stored),
         };
-        if let Some(marker) = marker {
-            before = before.marked(marker);
-        }
         insert_row(pool, sandbox_id, &before).await?;
         insert_snapshot(pool, sandbox_id, "ready", -60).await?;
 
@@ -574,7 +776,8 @@ async fn revert_cas_moves_only_restoring_rows() -> TestResult {
         let actual = row(pool, sandbox_id).await?;
         if claimed != accepts || actual != expected {
             mismatches.push(format!(
-                "stored {stored}, marker {marker:?}: claimed {claimed}, row {actual:?}"
+                "stored {stored}, marker {marker:?}, sealed {sealed}: claimed {claimed}, \
+                 row {actual:?}"
             ));
         }
     }
@@ -584,18 +787,15 @@ async fn revert_cas_moves_only_restoring_rows() -> TestResult {
     // substrate, is not reverted even with its pre-restore snapshot.
     for case in ["younger than the age window", "another substrate"] {
         let sandbox_id = SandboxId::new();
-        insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
-        insert_snapshot(pool, sandbox_id, "ready", -60).await?;
-        if case == "another substrate" {
-            set_managed_by(pool, sandbox_id, "k8s").await?;
+        let managed_by = if case == "another substrate" {
+            "k8s"
         } else {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '10 seconds'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
+            "space"
+        };
+        insert_row_managed_by(pool, sandbox_id, &Row::bare("restoring"), managed_by).await?;
+        insert_snapshot(pool, sandbox_id, "ready", -60).await?;
+        if case != "another substrate" {
+            aged::lifecycle_changed_10_seconds_ago(pool, sandbox_id).await?;
         }
         let claimed = sink
             .revert_to_suspended(
@@ -703,19 +903,12 @@ async fn revert_cas_retires_only_the_observed_execution() -> TestResult {
         insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
         insert_snapshot(pool, sandbox_id, "ready", -60).await?;
         insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET placement = 'on_node' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(pool)
-        .await?;
-        if !records_pod_uid {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
+        place_on(pool, sandbox_id, NodeId::new()).await?;
+        // A pod read that saw an IP and no UID records none.
+        if !records_pod_uid
+            && !record_pod_metadata(pool, sandbox_id, 1, None, Some("100.64.0.9")).await?
+        {
+            return Err("the pod metadata matched no execution".into());
         }
 
         let claimed = sink
@@ -729,15 +922,7 @@ async fn revert_cas_retires_only_the_observed_execution() -> TestResult {
             .is_some();
 
         let (lifecycle, placement, active, state): (String, String, bool, String) =
-            sqlx::query_as(sql!(
-                "SELECT s.lifecycle, s.placement, e.active, e.state
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-              WHERE s.id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?;
+            lifecycle_placement_and_execution(pool, sandbox_id).await?;
         // A retiring revert also unplaces the row, so it doesn't stay placed
         // if the best-effort cleanup that follows never runs.
         let expected = if retires {
@@ -778,22 +963,13 @@ async fn without_retirement_the_revert_moves_only_the_lifecycle() -> TestResult 
     insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement = 'on_node',
-                placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    // The restore's pod bound 30 s into the restore.
+    place_on(pool, sandbox_id, NodeId::new()).await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
     let placement_clock = || async {
-        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-            "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await
+        record(pool, sandbox_id)
+            .await
+            .map(|row| row.expect("sandbox row").placement_changed_at)
     };
     let clock_before = placement_clock().await?;
     let fence = RetireFence::Pod(
@@ -811,15 +987,7 @@ async fn without_retirement_the_revert_moves_only_the_lifecycle() -> TestResult 
         .expect("the revert CAS claims");
 
     let (lifecycle, placement, active, state): (String, String, bool, String) =
-        sqlx::query_as(sql!(
-            "SELECT s.lifecycle, s.placement, e.active, e.state
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-              WHERE s.id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        lifecycle_placement_and_execution(pool, sandbox_id).await?;
     assert_eq!(
         (
             lifecycle.as_str(),
@@ -851,14 +1019,7 @@ async fn placed_then_reverted_restore_is_durably_restorable_at_once() -> TestRes
     insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     // The restore's pod bound after the pre-restore snapshot was taken.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
 
     let reverted = sink
         .revert_to_suspended(
@@ -891,15 +1052,12 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
     let sink = direct_sink(pool);
 
     let sandbox_id = SandboxId::new();
-    insert_row(pool, sandbox_id, &Row::bare("restoring").leased()).await?;
+    let token = insert_row(pool, sandbox_id, &Row::bare("restoring").leased())
+        .await?
+        .ok_or("the leased row holds a token")?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement = 'on_node' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    place_on(pool, sandbox_id, NodeId::new()).await?;
     // The sweep observed the restore's execution before the owner finished.
     let fence = RetireFence::Pod(
         PodIdentityFence::new(PodName::parse(pod_name(sandbox_id, 1)).expect("pod name"))
@@ -910,20 +1068,8 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
             .with_generation(1),
     );
     // The owner's commit: under the row's own lease token, from `restoring`.
-    // `complete_owned_user_restore` is private to the API's Kubernetes store
-    // (and tested there); what this pins is the sweeper side: a `started` row.
-    let committed = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started', placement = 'on_node'
-          WHERE id = $1
-            AND lifecycle = 'restoring'
-            AND restore_lease_token IS NOT NULL"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    assert_eq!(committed, 1);
+    let committed = complete_owned_user_restore(pool, sandbox_id, token).await?;
+    assert!(committed);
 
     let claimed = sink
         .revert_to_suspended(sandbox_id, SandboxLifecycle::Restoring, age(), &fence)
@@ -931,12 +1077,12 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
 
     assert!(claimed.is_none(), "the revert must not claim a started row");
     assert_eq!(row(pool, sandbox_id).await?.lifecycle, "started");
-    let (active, state): (bool, String) = sqlx::query_as(sql!(
-        "SELECT active, state FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let execution = executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("execution row");
+    let (active, state) = (execution.active, execution.state);
     assert_eq!((active, state.as_str()), (true, "running"));
     Ok(())
 }
@@ -953,21 +1099,11 @@ async fn revert_undo_restores_the_placement_clock() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_row(pool, sandbox_id, &Row::bare("restoring").leased()).await?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET placement_changed_at = lifecycle_changed_at + INTERVAL '30 seconds'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::placed_30_seconds_into_lifecycle(pool, sandbox_id).await?;
     let placement_clock = || async {
-        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(sql!(
-            "SELECT placement_changed_at FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await
+        record(pool, sandbox_id)
+            .await
+            .map(|row| row.expect("sandbox row").placement_changed_at)
     };
     let original = placement_clock().await?;
 
@@ -1075,18 +1211,27 @@ async fn unrestorable_fail_cas_moves_only_unplaced_restoring_rows_of_its_substra
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 
-    let node_id = NodeId::new();
-    // (case, active node, target node, managed_by)
+    // (case, managed_by)
     let refusals = [
-        ("active node only", Some(node_id), None, "space"),
-        ("target node only", None, Some(node_id), "space"),
-        ("another substrate", None, None, "k8s"),
+        ("active node only", "space"),
+        ("target node only", "space"),
+        ("another substrate", "k8s"),
     ];
-    for (case, active_node_id, target_node_id, managed_by) in refusals {
+    for (case, managed_by) in refusals {
         let sandbox_id = SandboxId::new();
-        insert_row(pool, sandbox_id, &Row::bare("restoring")).await?;
-        set_node_columns(pool, sandbox_id, active_node_id, target_node_id).await?;
-        set_managed_by(pool, sandbox_id, managed_by).await?;
+        insert_row_managed_by(pool, sandbox_id, &Row::bare("restoring"), managed_by).await?;
+        match case {
+            // A restore's create recorded the node it landed on.
+            "active node only" => record_created_placement(pool, sandbox_id, NodeId::new()).await?,
+            // A reverted restore keeps its wake-affinity pin.
+            "target node only" => {
+                place_on(pool, sandbox_id, NodeId::new()).await?;
+                unplace_reverted_restore(&mut *pool.acquire().await?, sandbox_id).await?;
+            }
+            _ => {}
+        }
+        // Placed as long ago as the seed's unplacement.
+        aged::placed_an_hour_before_lifecycle_change(pool, sandbox_id).await?;
 
         assert!(
             !sink.fail_unrestorable_restoring(sandbox_id, age()).await?,
@@ -1105,39 +1250,33 @@ async fn unrestorable_fail_cas_moves_only_unplaced_restoring_rows_of_its_substra
 // Command-ready-pending reap, its undo, and heal.
 // ---------------------------------------------------------------------------
 
-/// The reap moves a row to `failed` only out of `started` and only while it
-/// still carries `command_ready_pending`; the move clears the marker. Heal
-/// clears the marker on any lifecycle and never writes the lifecycle. Both
-/// are scoped to the sink's substrate.
+/// The reap moves a `started` row to `failed` only while it still carries
+/// `command_ready_pending`; the move clears the marker. Heal clears the
+/// marker and never writes the lifecycle. Both are scoped to the sink's
+/// substrate.
 #[tokio::test(flavor = "current_thread")]
 async fn reap_moves_only_marked_started_rows_and_heal_never_moves_a_lifecycle() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sink = direct_sink(pool);
 
+    // Only a `started` row can carry the marker: the
+    // `sandboxes_clear_command_ready_pending` trigger clears it on any move
+    // off `started`, and no insert writes it.
     let mut mismatches = Vec::new();
-    for stored in StoredSandboxLifecycle::all_as_str() {
-        let reaped = SandboxId::new();
-        insert_row(pool, reaped, &Row::bare(stored).pending()).await?;
-        let claimed = sink.reap_command_ready_pending(reaped).await?.is_some();
-        let accepts = stored == "started";
-        let expected = if accepts {
-            Row::bare("failed")
-        } else {
-            Row::bare(stored).pending()
-        };
-        let actual = row(pool, reaped).await?;
-        if claimed != accepts || actual != expected {
-            mismatches.push(format!("reap {stored}: claimed {claimed}, row {actual:?}"));
-        }
-
-        let healed = SandboxId::new();
-        insert_row(pool, healed, &Row::bare(stored).pending()).await?;
-        sink.heal_command_ready_pending(healed).await?;
-        let actual = row(pool, healed).await?;
-        if actual != Row::bare(stored) {
-            mismatches.push(format!("heal {stored}: row {actual:?}"));
-        }
+    let reaped = SandboxId::new();
+    insert_row(pool, reaped, &Row::bare("started").pending()).await?;
+    let claimed = sink.reap_command_ready_pending(reaped).await?.is_some();
+    let actual = row(pool, reaped).await?;
+    if !claimed || actual != Row::bare("failed") {
+        mismatches.push(format!("reap: claimed {claimed}, row {actual:?}"));
+    }
+    let healed = SandboxId::new();
+    insert_row(pool, healed, &Row::bare("started").pending()).await?;
+    sink.heal_command_ready_pending(healed).await?;
+    let actual = row(pool, healed).await?;
+    if actual != Row::bare("started") {
+        mismatches.push(format!("heal: row {actual:?}"));
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 
@@ -1150,8 +1289,7 @@ async fn reap_moves_only_marked_started_rows_and_heal_never_moves_a_lifecycle() 
 
     for write in ["reap", "heal"] {
         let sandbox_id = SandboxId::new();
-        insert_row(pool, sandbox_id, &Row::bare("started").pending()).await?;
-        set_managed_by(pool, sandbox_id, "k8s").await?;
+        insert_row_managed_by(pool, sandbox_id, &Row::bare("started").pending(), "k8s").await?;
         if write == "reap" {
             assert!(sink.reap_command_ready_pending(sandbox_id).await?.is_none());
         } else {
@@ -1241,18 +1379,15 @@ async fn failed_active_repair_drops_a_disk_pin_and_keeps_a_full_pin() -> TestRes
         let seed = SandboxSeed::new("failed", "k8s").on_node(NodeId::new());
         insert_sandbox(pool, sandbox_id, &seed).await?;
         insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = $3,
-                    current_local_artifact_origin = $4
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(uuid::Uuid::now_v7())
-        .bind(kind)
-        .bind(origin)
-        .execute(pool)
+        set_current_local_artifact(
+            &mut *pool.acquire().await?,
+            sandbox_id,
+            Some((
+                LocalArtifactId::from_uuid(uuid::Uuid::now_v7()),
+                ArtifactKind::from_str(kind)?,
+            )),
+            ArtifactOrigin::from_str(origin)?,
+        )
         .await?;
 
         assert!(
@@ -1260,12 +1395,10 @@ async fn failed_active_repair_drops_a_disk_pin_and_keeps_a_full_pin() -> TestRes
             "{kind}"
         );
 
-        let pinned_kind: Option<String> = sqlx::query_scalar(sql!(
-            "SELECT current_local_artifact_kind FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(pool)
-        .await?;
+        let pinned_kind = pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row")?
+            .current_local_artifact_kind;
         assert_eq!(pinned_kind.is_some(), kept, "{kind} pin after the repair");
     }
     Ok(())

@@ -1,16 +1,22 @@
 use std::collections::BTreeSet;
 
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    Digest, EnvironmentReference, ExecutionCompatibilityProfile, NodeId, RuntimeBinding,
-    StateFormatIdentity, VersionSortKey,
-};
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_accounts::NodeId;
+use pplx_space_content_digest::Digest;
+use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_execution_common::environment::{
     EnvironmentDefinition, EnvironmentObservation, FIRECRACKER_MACHINE_CONTRACT, KnownEnvironment,
 };
 use pplx_space_execution_common::proto::NodeExecutionInventory;
+use pplx_space_execution_spec::{
+    EnvironmentReference, ExecutionCompatibilityProfile, RuntimeBinding, StateFormatIdentity,
+    VersionSortKey,
+};
+use pplx_space_node_status_store::test_support::snapshot_stamps;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::{Db, Executor as _};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
+use time::OffsetDateTime;
 
 use crate::proto::{
     ExecutionInventoryObservation, ExecutionInventoryUnavailable,
@@ -80,7 +86,7 @@ async fn publish(
     node_id: NodeId,
     observation: Option<ExecutionInventoryObservation>,
 ) -> TestResult {
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let prepared =
         crate::execution_observation::prepare(&mut tx, node_id, observation.as_ref(), None).await?;
     let outcome = crate::execution_observation::publish(&mut tx, prepared).await?;
@@ -102,25 +108,24 @@ async fn publish(
 struct Stored {
     usable: Option<Vec<String>>,
     known: Option<Vec<String>>,
-    received_at: Option<String>,
+    received_at: Option<OffsetDateTime>,
     certifications: i64,
 }
 
 async fn stored(pool: &sqlx::PgPool, node_id: NodeId) -> TestResult<Stored> {
-    let (usable, known, received_at, certifications) = sqlx::query_as(sql!(
-        "SELECT usable_environment_refs, known_environment_refs,
-                environment_refs_received_at::text,
-                (SELECT COUNT(*) FROM node_environment_certifications c
-                 WHERE c.node_id = nss.node_id)
-         FROM node_status_snapshots nss WHERE nss.node_id = $1"
+    let stamps = snapshot_stamps(pool, node_id)
+        .await?
+        .ok_or("a publication must store the node's snapshot")?;
+    let certifications = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM node_environment_certifications WHERE node_id = $1"
     ))
     .bind(node_id)
     .fetch_one(pool)
     .await?;
     Ok(Stored {
-        usable,
-        known,
-        received_at,
+        usable: stamps.usable_environment_refs,
+        known: stamps.known_environment_refs,
+        received_at: stamps.environment_refs_received_at,
         certifications,
     })
 }
@@ -334,12 +339,13 @@ async fn nodes_on_three_builds_keep_the_edges_every_judging_build_certifies() ->
         EnvironmentObservation::new(known, [e0.reference()]).unwrap()
     };
     let upgrade_edges = || async {
-        let edges: Vec<String> = sqlx::query_scalar(sql!(
-            "SELECT upgrade_edges FROM runtime_environments WHERE environment_ref = $1"
-        ))
-        .bind(e0.reference().to_string())
-        .fetch_one(&db.pool)
-        .await?;
+        let e0_ref = e0.reference().to_string();
+        let edges = pplx_space_runtime_environment_catalog_store::unretired_environments(&db.pool)
+            .await?
+            .into_iter()
+            .find(|row| row.environment_ref == e0_ref)
+            .ok_or("E0 is in the catalog")?
+            .upgrade_edges;
         TestResult::Ok(edges.into_iter().collect::<BTreeSet<_>>())
     };
     let (a, b, c) = (
@@ -393,14 +399,14 @@ async fn a_publication_never_waits_for_the_catalog_lock() -> TestResult {
     };
     let (holder, waiter) = (node(&db.pool).await?, node(&db.pool).await?);
     // One node's certification change holds the aggregate lock, uncommitted.
-    let mut held = db.pool.begin().await?;
+    let mut held = Db::from(db.pool.clone()).begin().await?;
     super::publish(&mut held, holder, &inventory(Some(&observation()))).await?;
     // Another node's publication still succeeds at once, under a lock timeout
     // that a wait would exceed. It records the arrays; its certifications
     // wait for a later publication.
-    let mut other = db.pool.begin().await?;
+    let mut other = Db::from(db.pool.clone()).begin().await?;
     sqlx::query(sql!("SET LOCAL lock_timeout = '100ms'"))
-        .execute(&mut *other)
+        .execute((&mut other).into_sqlx())
         .await?;
     let refs = super::publish(&mut other, waiter, &inventory(Some(&observation()))).await?;
     assert!(
@@ -445,12 +451,13 @@ async fn a_failed_recipe_sample_doesnt_fail_the_publication() -> TestResult {
     // publication still commits, with the old build's verdict recorded.
     let node_id = node(&db.pool).await?;
     publish(&db.pool, node_id, Some(complete(inventory(None)))).await?;
-    let status: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT execution_inventory_status FROM node_status_snapshots WHERE node_id = $1"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let status = pplx_space_node_registration_store::direct::admin_node::<
+        serde_json::Value,
+        serde_json::Value,
+    >(&db.pool, node_id)
+    .await?
+    .ok_or("the node is registered")?
+    .execution_inventory_status;
     assert_eq!(status.as_deref(), Some("complete"));
     Ok(())
 }

@@ -40,7 +40,9 @@ service:
       level: none
   pipelines:
     {{- range $signal := list "metrics" "traces" "logs" }}
-    {{- if (index $.Values $signal).enabled }}
+    {{- $on := (index $.Values $signal).enabled }}
+    {{- if eq $signal "metrics" }}{{ $on = include "space-observability.metricsPipeline" $ }}{{ end }}
+    {{- if $on }}
     {{ $signal }}:
       receivers: [otlp]
       processors: [memory_limiter, batch]

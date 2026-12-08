@@ -8,9 +8,11 @@
 //! reads; and the per-operation runtime RPC budgets. Producer and consumer
 //! must name the same constant, never restate the literal.
 //!
-//! It is its own crate so that services can share these contracts without
-//! depending on `pplx-space-common-core`. `pplx-space-common-core` re-exports
-//! each module at its old path.
+//! A status marker that comes with a function to set it on a `tonic::Status`
+//! and one to read it back belongs in `pplx-space-rpc-status-protocol`, and so
+//! does a key that a marker there sets, even when another crate's marker
+//! reuses it; this crate keeps the bare constants that each side applies
+//! itself.
 
 pub mod inventory;
 pub mod operation_budget;
@@ -22,6 +24,42 @@ pub mod wake_signals {
     /// launch state without the pod network namespace required to boot it.
     pub const MISSING_RUNTIME_CONTEXT_MARKER: &str =
         "wake start context has no network namespace; re-place via restore";
+
+    /// `FailedPrecondition` message marker a node returns while a node drain
+    /// has sealed it, refusing work that would leave something new on it.
+    /// Each refusal comes before the step it refuses changes anything, and
+    /// the node refuses the same work until the drain is cancelled.
+    ///
+    /// - A VM activation (a cold boot, a restore from a snapshot, or a
+    ///   resume), or a runtime upgrade's stage or fence of a sandbox that has
+    ///   no VM on the node and isn't stopped: the same work lands on another
+    ///   node once the drain has made the sandbox durable, so a caller
+    ///   answers it as retryable.
+    /// - A node-local producer for a sandbox without a VM (a snapshot, an
+    ///   import, a backup's publication, a rollback), or work that would stop
+    ///   a sandbox and leave it stopped there: nothing places it on another
+    ///   node (an import's caller chose this one), and a retry on this node
+    ///   is refused until the drain is cancelled.
+    pub const ACTIVATIONS_SEALED_MARKER: &str = "node activations are sealed";
+}
+
+/// Markers of sandbox-manager's node drain calls, `DrainNode` and
+/// `PreviewDrainNode`. The node attaches them and its callers classify on
+/// them; both name these constants.
+pub mod drain_node_signals {
+    /// Full-preview failure provenance; absence of a receipt always means unknown.
+    pub const PREVIEW_EVIDENCE_ERROR_METADATA: &str = "space-drain-preview-evidence-error";
+    pub const PREVIEW_ORPHAN_INVENTORY_INCOMPLETE: &str = "orphan_inventory_incomplete";
+    pub const PREVIEW_NODE_READ_FAILED: &str = "node_read_failed";
+    pub const PREVIEW_RECHECK_REQUIRED: &str = "recheck_required";
+
+    /// `Aborted` message marker of a drain call that arrived while another
+    /// was in progress on the node: a `DrainNode` call (a drain or a cancel)
+    /// while another `DrainNode` call runs, or a preview while another
+    /// preview runs. It changed nothing, and the caller retries later. The
+    /// literal names neither call, since both put it in their answer.
+    pub const DRAIN_CALL_IN_PROGRESS_MARKER: &str =
+        "another drain call is in progress on this node";
 }
 
 /// Machine-readable markers node-manager attaches to `ExposePort` failures and
@@ -190,4 +228,15 @@ pub mod artifact_backup_signals {
     /// substring of the producer's historical wording.
     pub const CURRENT_INSTANCE_BACKUP_PUBLISHES_FULL_MARKER: &str =
         "current suspended instance publishes full";
+
+    /// Substring node-manager embeds in the `Unavailable` it answers when
+    /// it refuses a sandbox's artifact work before doing any: another
+    /// artifact operation or host mutation, such as the network-slot reset
+    /// after a cleanup, holds the sandbox. The on-node sbx-mgr passes a
+    /// stopped disk snapshot's refusal through as retryable only when its
+    /// message carries this marker; any other `Unavailable`, a transport
+    /// failure's included, stays internal. The phrase ends node-manager's
+    /// historical wording of both refusals, so already-deployed node-managers
+    /// carry it (no rollout-skew window).
+    pub const NODE_MANAGER_SANDBOX_BUSY_MARKER: &str = "is in progress; retry";
 }

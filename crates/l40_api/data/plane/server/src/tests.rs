@@ -2,6 +2,7 @@ use super::*;
 use crate::{native::first_frame_attach_token_from_recv, runtime_route::sweep_expired_ecw_routes};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::Ed25519KeyPair;
+use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_api_route::{
     RouteIdentityRemediation, SpaceApiRouteIdentityDimension, SpaceApiRouteProtocol,
     set_route_identity_rejection_metadata,
@@ -11,22 +12,24 @@ use pplx_space_api_route::{
     ed25519::SpaceApiRouteEd25519KeyId, ed25519::SpaceApiRouteEd25519Signer,
     ed25519::SpaceApiRouteEd25519Token,
 };
-use pplx_space_common_core::{
-    host::disk_admission::CacheDiskAdmissionReason,
-    types::{
-        ClusterId, EnvMap, ExecutionGeneration, GuestPort, NodeId, OrgId, PodUid, RouteGeneration,
-        SandboxActivationAttemptId, SandboxId, SandboxRouteIdentity, SimpleDuration,
-        SpaceApiRouteIdentity,
-    },
-};
+use pplx_space_cluster_id::ClusterId;
+use pplx_space_durations::SimpleDuration;
+use pplx_space_guest_process::EnvMap;
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_net_gateway_client::proto::{
     ServicePortIngressFrame, ServicePortIngressStart, service_port_ingress_frame,
 };
+use pplx_space_network_roles::GuestPort;
 use pplx_space_node_api_client::proto::{
     DataPlaneBackendEndpoint, ResolveDataPlaneSessionRouteResponse,
     SandboxServiceRouteCredentialKind, SandboxServiceRouteCredentialProof, SandboxServiceRouteKind,
     SandboxServiceRouteTransport, SpaceApiRouteToken as ProtoSpaceApiRouteToken,
     UnstableResolveSandboxServiceRouteRequest, UnstableResolveSandboxServiceRouteResponse,
+};
+use pplx_space_node_disk_admission::CacheDiskAdmissionReason;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity, SpaceApiRouteIdentity,
 };
 use pplx_space_sbx_mgr_client::proto::{
     SpacedProcessExit, SpacedProcessExited, SpacedProcessOutput, SpacedProcessSignaled,
@@ -48,11 +51,17 @@ async fn unsupported_envd_surfaces_return_explicit_ecw_errors() {
         return;
     }
 
-    let app = router(test_data_plane_state().await);
+    let app = router(test_data_plane_state_with_ecw_hosts().await);
+    let envd_host = format!("{ECW_ENVD_PORT}-{}.example.test", SandboxId::new());
     for endpoint in ["/metrics", "/envs", "/files/compose"] {
         let response = app
             .clone()
-            .oneshot(Request::get(endpoint).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(endpoint)
+                    .header(header::HOST, &envd_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{endpoint}");
@@ -68,6 +77,102 @@ async fn unsupported_envd_surfaces_return_explicit_ecw_errors() {
     }
 }
 
+/// A request that names no ECW sandbox host is a Native client's: when it
+/// matches no route, the envd-only paths included, uses a method a Native
+/// route does not serve, or asks to attach without a WebSocket upgrade, it is
+/// answered in the Native data-plane envelope.
+#[tokio::test]
+async fn unmatched_native_requests_answer_in_the_native_envelope() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_INTERNAL_RPC_INSECURE_DEV",
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return;
+    }
+
+    let app = router(test_data_plane_state_with_ecw_hosts().await).layer(
+        axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
+    );
+    let session_id = DataPlaneSessionId::Process(Default::default());
+    for (method, path, status, code) in [
+        (
+            "GET",
+            "/v1/nope".to_string(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "GET",
+            format!("/v1/sessions/{session_id}/unknown"),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "GET",
+            "/nope".to_string(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "GET",
+            "/metrics".to_string(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "POST",
+            format!("/v1/sessions/{session_id}/events"),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_request",
+        ),
+        (
+            "DELETE",
+            format!("/v1/sessions/{session_id}/attach"),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_request",
+        ),
+        (
+            "GET",
+            format!("/v1/sessions/{session_id}/attach"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::HOST, "data-plane.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            assert_eq!(
+                response.headers().get(header::ALLOW).unwrap(),
+                "GET,HEAD",
+                "{method} {path}"
+            );
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert_eq!(body["error"]["code"], code, "{method} {path}: {body}");
+        assert_eq!(body["error"]["retryable"], false, "{method} {path}: {body}");
+    }
+}
+
+async fn test_data_plane_state_with_ecw_hosts() -> DataPlaneState {
+    let mut state = test_data_plane_state().await;
+    state.ecw_hosts = Arc::new(EcwHostConfig::from_env_value(Some(
+        r#"[{"host":"example.test"}]"#,
+    )));
+    state
+}
+
 #[tokio::test]
 async fn routed_requests_record_latency_by_route_template() {
     if !pplx_space_test_env::enter_test_process(&[(
@@ -78,8 +183,16 @@ async fn routed_requests_record_latency_by_route_template() {
     }
 
     let capture = pplx_space_metrics_emit::test_capture::capture_values_guard();
-    let response = router(test_data_plane_state().await)
-        .oneshot(Request::get("/files/compose").body(Body::empty()).unwrap())
+    let response = router(test_data_plane_state_with_ecw_hosts().await)
+        .oneshot(
+            Request::get("/files/compose")
+                .header(
+                    header::HOST,
+                    format!("{ECW_ENVD_PORT}-{}.example.test", SandboxId::new()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
@@ -119,10 +232,11 @@ async fn unsupported_envd_method_returns_explicit_ecw_error() {
     );
 }
 
-/// Both proxy routes must reach the handler through the router. The subpath
-/// mount captures `session_id` and `path`; a scalar extractor rejects it with a
-/// 500 before authentication, so an unauthenticated request must surface the
-/// handler's 401 on every route shape.
+/// Every proxy route must reach the handler through the router, the service
+/// root `/proxy/` included. The subpath mount captures `session_id` and
+/// `path`; a scalar extractor rejects it with a 500 before authentication, so
+/// an unauthenticated request must surface the handler's 401 on every route
+/// shape.
 #[tokio::test]
 async fn proxy_session_routes_extract_path_parameters() {
     if !pplx_space_test_env::enter_test_process(&[(
@@ -134,20 +248,67 @@ async fn proxy_session_routes_extract_path_parameters() {
 
     let app = router(test_data_plane_state().await);
     let session_id = DataPlaneSessionId::Port(Default::default());
-    for path in [
-        format!("/v1/sessions/{session_id}/proxy"),
-        format!("/v1/sessions/{session_id}/proxy/api/v1/healthz"),
-        format!("/v1/sessions/{session_id}/proxy/assets/app.js?v=1"),
-    ] {
+    for route in ["", "/", "/?tab=1", "/api/v1/healthz", "/assets/app.js?v=1"] {
+        let path = format!("/v1/sessions/{session_id}/proxy{route}");
         let response = app
             .clone()
             .oneshot(Request::get(&path).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "proxy{route}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        assert_eq!(body["message"], "data-plane token is required", "{path}");
+        assert_eq!(
+            body["error"]["message"], "data-plane token is required",
+            "proxy{route}"
+        );
+    }
+}
+
+/// A credential that is not a data-plane token answers as an invalid token,
+/// a 401, before any route lookup. The WebSocket attach reads the header
+/// through the same `token_from_headers`, but needs a real upgrade to reach.
+#[tokio::test]
+async fn malformed_data_plane_token_is_unauthorized_on_every_native_route() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_INTERNAL_RPC_INSECURE_DEV",
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return;
+    }
+
+    let app = router(test_data_plane_state().await);
+    let process = DataPlaneSessionId::Process(Default::default());
+    let port = DataPlaneSessionId::Port(Default::default());
+    for path in [
+        format!("/v1/sessions/{process}/events"),
+        format!("/v1/sessions/{port}/proxy"),
+        format!("/v1/sessions/{port}/proxy/api"),
+    ] {
+        for authorization in ["Bearer spk_management_api_key", "bearer dpt_short"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header(header::AUTHORIZATION, authorization)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} {authorization}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+            assert_eq!(
+                body.pointer("/error/code"),
+                Some(&serde_json::json!("unauthorized")),
+                "{path} {authorization}"
+            );
+        }
     }
 }
 
@@ -823,11 +984,9 @@ async fn cancelled_refresh_waiter_does_not_strand_the_slot() {
     let key = "ecw:cancelled-refresh-slot";
     let held = cache.acquire_refresh_slot(key).await;
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(5), cache.acquire_refresh_slot(key))
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_millis(5), cache.acquire_refresh_slot(key))
+        .await
+        .unwrap_err();
     drop(held);
 
     assert_eq!(
@@ -835,6 +994,25 @@ async fn cancelled_refresh_waiter_does_not_strand_the_slot() {
         0,
         "cancellation must not leave RouteCache cleanup to the caller"
     );
+}
+
+/// The slot is per cache key: a refresh of one route must not wait behind a
+/// refresh of another.
+#[tokio::test]
+async fn refresh_slots_for_different_keys_do_not_wait_on_each_other() {
+    let cache = RouteCache::default();
+    let held = cache.acquire_refresh_slot("ecw:first-refresh-slot").await;
+
+    let other = tokio::time::timeout(
+        Duration::from_millis(5),
+        cache.acquire_refresh_slot("ecw:second-refresh-slot"),
+    )
+    .await
+    .expect("a held slot must not block another key's slot");
+    assert_eq!(cache.refresh_lock_len(), 2);
+
+    drop(other);
+    drop(held);
 }
 
 #[tokio::test]
@@ -1003,7 +1181,12 @@ async fn test_data_plane_state_with_runtime_access(
         revocation_check_interval: Duration::from_secs(1),
         revocation_max_staleness: REVOCATION_MAX_STALENESS,
         revocation_check_timeout: REVOCATION_CHECK_TIMEOUT,
+        process_exit_record_timeout: PROCESS_EXIT_RECORD_TIMEOUT,
+        process_exit_record_retry_delay: PROCESS_EXIT_RECORD_RETRY_DELAY,
         route_cache_ttl: Duration::from_secs(60),
+        // Pings would interleave with the frames tests read; the keepalive
+        // test sets its own interval.
+        websocket_ping_interval: Duration::from_secs(3600),
         drain_started: CancellationToken::new(),
         stream_shutdown_token: CancellationToken::new(),
         upgrade_tasks: TaskTracker::new(),
@@ -1080,7 +1263,7 @@ fn test_route_identity() -> SandboxRouteIdentity {
         SandboxId::new(),
         RouteGeneration::new(7).unwrap(),
         NodeId::new(),
-        pplx_space_common_core::types::NodeManagedBy::Kubernetes,
+        pplx_space_node_model::NodeManagedBy::Kubernetes,
         ExecutionGeneration::new(11).unwrap(),
         SandboxActivationAttemptId::new(),
         Some(PodUid::parse("sandbox-pod-uid").unwrap()),
@@ -1095,6 +1278,15 @@ fn space_api_route_claims() -> SpaceApiRouteEd25519Claims {
         test_route_identity(),
     )
     .unwrap()
+}
+
+/// A route token for a native session's bridge that expires `ttl_secs`
+/// after it is issued, so one inside the refresh window is refreshed when
+/// the session next uses it.
+pub(crate) fn proto_space_api_route_token_expiring_in(ttl_secs: u64) -> ProtoSpaceApiRouteToken {
+    let mut claims = space_api_route_claims();
+    claims.expires_at_unix_secs = claims.issued_at_unix_secs + ttl_secs;
+    proto_space_api_route_token_with_claims(claims)
 }
 
 fn proto_space_api_route_token_with_claims(
@@ -1238,10 +1430,10 @@ async fn backend_channels_accept_bare_direct_node_endpoints() {
         return;
     }
 
-    let channels = build_backend_channels("192.0.2.111:9800", 2)
+    let channels = build_backend_channels("192.0.2.111:9800", 2, Default::default())
         .await
         .expect("bare endpoint");
-    let dns_channels = build_backend_channels("worker:9800", 1)
+    let dns_channels = build_backend_channels("worker:9800", 1, Default::default())
         .await
         .expect("bare dns endpoint");
 
@@ -1264,7 +1456,7 @@ async fn backend_channels_advertise_the_configured_connection_window() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let channel = build_backend_channels(&endpoint, 1)
+    let channel = build_backend_channels(&endpoint, 1, Default::default())
         .await
         .expect("backend channel")
         .remove(0);
@@ -1713,6 +1905,7 @@ fn ecw_sandbox_service_route_repair_cooldown_coalesces_and_expires() {
     );
 }
 
+/// The proxy answers in the data-plane envelope the events stream uses.
 #[tokio::test]
 async fn native_route_resolution_error_response_shape_is_stable() {
     let cases = [
@@ -1769,9 +1962,11 @@ async fn native_route_resolution_error_response_shape_is_stable() {
         assert_eq!(
             body,
             serde_json::json!({
-                "code": code,
-                "message": message,
-                "retryable": retryable,
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "retryable": retryable,
+                }
             })
         );
     }
@@ -1945,6 +2140,114 @@ fn attached_stream_limiter_removes_zero_count_scoped_entries() {
     assert_eq!(limiter.active_total(), 0);
     assert_eq!(limiter.tracked_orgs(), 0);
     assert_eq!(limiter.tracked_sandboxes(), 0);
+}
+
+const ATTACHED_CHURN_THREADS: usize = 8;
+const ATTACHED_CHURN_ITERATIONS: usize = 5_000;
+const ATTACHED_CHURN_HOLD_SPINS: usize = 100;
+
+/// Acquires and drops permits for `sessions` (one per thread) in tight loops
+/// and returns the most permits the test held at once. The live count rises
+/// after a grant and falls before the drop, so it never overstates them. Each
+/// thread spins without yielding while its permit is counted, so permits held
+/// at the same time are more likely to be counted together.
+fn churn_attached_permits(
+    limiter: &Arc<AttachedStreamLimiter>,
+    sessions: Vec<AttachedSession>,
+) -> usize {
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_live = Arc::new(AtomicUsize::new(0));
+    let threads = sessions
+        .into_iter()
+        .map(|session| {
+            let limiter = Arc::clone(limiter);
+            let live = Arc::clone(&live);
+            let max_live = Arc::clone(&max_live);
+            std::thread::spawn(move || {
+                for _ in 0..ATTACHED_CHURN_ITERATIONS {
+                    let Ok(permit) = limiter.try_acquire_attached(&session) else {
+                        continue;
+                    };
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..ATTACHED_CHURN_HOLD_SPINS {
+                        std::hint::spin_loop();
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    max_live.load(Ordering::SeqCst)
+}
+
+#[test]
+fn attached_stream_limiter_holds_org_cap_while_permits_churn() {
+    const CAP: usize = 1;
+
+    let limiter = Arc::new(AttachedStreamLimiter::new(usize::MAX, CAP, usize::MAX));
+    let org_id = OrgId::new();
+    // A sandbox per thread, so only the org cap can refuse.
+    let sessions = (0..ATTACHED_CHURN_THREADS)
+        .map(|_| {
+            let mut session =
+                attached_session(DataPlaneSessionId::new_for_kind(SessionKind::Terminal), 1);
+            session.org_id = org_id;
+            session
+        })
+        .collect();
+
+    let max_live = churn_attached_permits(&limiter, sessions);
+
+    assert_eq!(
+        max_live, CAP,
+        "{max_live} permits were live at once under an org cap of {CAP}"
+    );
+    assert_eq!(limiter.active_total(), 0);
+    assert!(
+        limiter.by_org.get(&org_id).is_none(),
+        "an org entry outlived every permit for its org"
+    );
+    assert_eq!(limiter.tracked_sandboxes(), 0);
+}
+
+#[test]
+fn attached_stream_limiter_holds_sandbox_cap_while_permits_churn() {
+    const CAP: usize = 1;
+
+    let limiter = Arc::new(AttachedStreamLimiter::new(usize::MAX, usize::MAX, CAP));
+    let org_id = OrgId::new();
+    let sandbox_id = SandboxId::new();
+    let sessions = (0..ATTACHED_CHURN_THREADS)
+        .map(|_| {
+            let mut session =
+                attached_session(DataPlaneSessionId::new_for_kind(SessionKind::Terminal), 1);
+            session.org_id = org_id;
+            session.sandbox_id = sandbox_id;
+            session
+        })
+        .collect();
+
+    let max_live = churn_attached_permits(&limiter, sessions);
+
+    assert_eq!(
+        max_live, CAP,
+        "{max_live} permits were live at once under a sandbox cap of {CAP}"
+    );
+    assert_eq!(limiter.active_total(), 0);
+    assert!(
+        limiter.by_sandbox.get(&sandbox_id).is_none(),
+        "a sandbox entry outlived every permit for its sandbox"
+    );
+    assert!(
+        limiter.by_org.get(&org_id).is_none(),
+        "an org entry outlived every permit for its org"
+    );
 }
 #[test]
 fn native_session_limiter_allows_one_terminal_or_process_attach() {
@@ -2780,12 +3083,35 @@ async fn attach_error_uses_structured_data_plane_error() {
 #[test]
 fn header_token_accepts_authorization_and_subprotocol() {
     let token = format!("{DATA_PLANE_TOKEN_PREFIX}{}", "a".repeat(64));
+    // The scheme is case-insensitive (RFC 7235 section 2.1).
+    for authorization in [
+        format!("Bearer {token}"),
+        format!("bearer {token}"),
+        format!("BEARER  {token} "),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+        assert_eq!(
+            token_from_headers_with_source(&headers).unwrap(),
+            Some((token.clone(), HeaderTokenSource::Authorization)),
+            "{authorization}"
+        );
+    }
+    // Another scheme carries no data-plane token.
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {token}").parse().unwrap(),
-    );
-    assert_eq!(token_from_headers(&headers).unwrap(), Some(token.clone()));
+    headers.insert(header::AUTHORIZATION, "Basic Zm9vOmJhcg==".parse().unwrap());
+    assert_eq!(token_from_headers_with_source(&headers).unwrap(), None);
+    // A bearer credential that is not a data-plane token is one the data
+    // plane does not accept, not a malformed request.
+    for authorization in ["Bearer sk-not-a-data-plane-token", "bearer dpt_short"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+        assert_eq!(
+            token_from_headers_with_source(&headers),
+            Err(MalformedToken),
+            "{authorization}"
+        );
+    }
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -3365,8 +3691,8 @@ fn ecw_connect_backend_timeout_statuses_keep_sdk_timeout_shape() {
 #[test]
 fn ecw_connect_guest_capability_unsupported_gets_not_implemented_shape() {
     let error = ecw_connect::tonic_status_to_ecw_error(
-        pplx_space_common_grpc::guest_capability_unsupported_status(
-            pplx_space_common_grpc::GuestCapability::InteractiveProcessControl,
+        pplx_space_guest_capability::guest_capability_unsupported_status(
+            pplx_space_guest_capability::GuestCapability::InteractiveProcessControl,
             "guest spaced-svc version 0.1.1 does not support SendInput; rebuild or restore the sandbox with spaced guest version 0.1.2 or newer",
         ),
     );
@@ -3445,6 +3771,16 @@ fn proxy_path_rewrite_preserves_tail_and_query() {
         .parse::<Uri>()
         .unwrap();
     assert_eq!(proxy_path_and_query(session_id, &uri).unwrap(), "/");
+
+    let uri = format!("/v1/sessions/{session_id}/proxy/")
+        .parse::<Uri>()
+        .unwrap();
+    assert_eq!(proxy_path_and_query(session_id, &uri).unwrap(), "/");
+
+    let uri = format!("/v1/sessions/{session_id}/proxy/?tab=1")
+        .parse::<Uri>()
+        .unwrap();
+    assert_eq!(proxy_path_and_query(session_id, &uri).unwrap(), "/?tab=1");
 
     let session_id = DataPlaneSessionId::Protocol(Default::default());
     let uri = format!("/v1/sessions/{session_id}/proxy/json/version")
@@ -3547,6 +3883,128 @@ fn unauthenticated_limiter_caps_per_source_ip() {
     assert!(limiter.try_register(ip).is_err());
     drop(guard);
     assert!(limiter.try_register(ip).is_ok());
+}
+
+#[test]
+fn unauthenticated_limiter_holds_cap_while_guards_churn() {
+    const CAP: usize = 2;
+    const THREADS: usize = 12;
+    const ITERATIONS: usize = 20_000;
+
+    let limiter = Arc::new(UnauthenticatedUpgradeLimiter::new(CAP));
+    let ip = "127.0.0.1".parse::<IpAddr>().unwrap();
+    // Guards the limiter has granted and the test still holds. It rises after
+    // a grant and falls before the drop, so it never overstates them.
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_live = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+    let threads = (0..THREADS)
+        .map(|_| {
+            let limiter = Arc::clone(&limiter);
+            let live = Arc::clone(&live);
+            let max_live = Arc::clone(&max_live);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..ITERATIONS {
+                    let Ok(guard) = limiter.try_register(ip) else {
+                        continue;
+                    };
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(now, Ordering::SeqCst);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let max_live = max_live.load(Ordering::SeqCst);
+    assert!(
+        max_live <= CAP,
+        "{max_live} guards were live at once under a cap of {CAP}"
+    );
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(
+        limiter.counts.get(&ip).is_none(),
+        "an entry outlived every guard for its IP"
+    );
+}
+
+#[test]
+fn unauthenticated_limiter_refusal_leaves_no_entry_behind() {
+    const ROUNDS: usize = 2_000;
+
+    let limiter = Arc::new(UnauthenticatedUpgradeLimiter::new(1));
+    // Each round uses its own IP, so the rounds spread over the map's shards
+    // and no one shard's placement sets how often a drop lands inside a
+    // refusal for the whole run.
+    let round_ip = |round: usize| IpAddr::from([10, 0, (round >> 8) as u8, round as u8]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let failed_registrations = Arc::new(AtomicUsize::new(0));
+    // Each round the holder drops its guard while the prober is refused in
+    // a tight loop, so some drops land inside a refusal.
+    let holder = {
+        let limiter = Arc::clone(&limiter);
+        let barrier = Arc::clone(&barrier);
+        let dropped = Arc::clone(&dropped);
+        let failed_registrations = Arc::clone(&failed_registrations);
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let ip = round_ip(round);
+                // A holder whose registration fails still takes part in every
+                // barrier, so the main thread never waits on it forever.
+                let guard = limiter.try_register(ip).ok();
+                if guard.is_none() {
+                    failed_registrations.fetch_add(1, Ordering::SeqCst);
+                }
+                barrier.wait();
+                for _ in 0..round % 200 {
+                    std::hint::spin_loop();
+                }
+                drop(guard);
+                dropped.store(true, Ordering::SeqCst);
+                barrier.wait();
+                barrier.wait();
+            }
+        })
+    };
+    let mut leftovers = 0;
+    for round in 0..ROUNDS {
+        let ip = round_ip(round);
+        barrier.wait();
+        // Stop at the first registration that succeeds, or at a refusal
+        // that started before the drop finished.
+        loop {
+            match limiter.try_register(ip) {
+                Ok(_) => break,
+                Err(()) if dropped.load(Ordering::SeqCst) => break,
+                Err(()) => {}
+            }
+        }
+        barrier.wait();
+        if limiter.counts.contains_key(&ip) {
+            leftovers += 1;
+            limiter.counts.clear();
+        }
+        dropped.store(false, Ordering::SeqCst);
+        barrier.wait();
+    }
+    holder.join().unwrap();
+
+    let failed_registrations = failed_registrations.load(Ordering::SeqCst);
+    assert_eq!(
+        failed_registrations, 0,
+        "the holder failed to register in {failed_registrations} of {ROUNDS} rounds"
+    );
+    assert_eq!(
+        leftovers, 0,
+        "{leftovers} of {ROUNDS} rounds left an entry with no guard"
+    );
 }
 
 #[test]
@@ -3919,6 +4377,7 @@ fn process_events_map_to_native_data_plane_frames() {
                 process_id: "proc-1".to_string(),
                 exit_code,
                 status,
+                output_truncated: false,
             }]
         );
     }
@@ -3986,6 +4445,7 @@ fn process_output_frames_are_the_only_backend_cursor_frames() {
             process_id: "proc-1".to_string(),
             exit_code: 0,
             status: DataPlaneProcessExitStatus::Exited,
+            output_truncated: false,
         }
     ));
     assert!(!process_frame_advances_backend_cursor(
@@ -5011,8 +5471,8 @@ fn ecw_answers_refusals_with_retry_after_and_full_disks_by_reason() {
 
     let mut quota = tonic::Status::resource_exhausted("Disk quota exceeded (os error 122)");
     quota.metadata_mut().insert(
-        pplx_space_common_core::spaced::ERROR_REASON_METADATA_KEY,
-        pplx_space_common_core::spaced::GUEST_STORAGE_FULL
+        pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,
+        pplx_space_guest_process::status::GUEST_STORAGE_FULL
             .parse()
             .unwrap(),
     );

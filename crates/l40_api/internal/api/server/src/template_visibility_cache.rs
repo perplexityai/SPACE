@@ -10,9 +10,9 @@
 //! this cache. A cached Generic value cannot authorize private artifacts after
 //! a visibility transition.
 //!
-//! ## Not the same thing as `visibility_pool`
+//! ## Not the same thing as `visibility_db`
 //!
-//! `ClusterApiService::visibility_pool` sidelines the lookup onto its own small
+//! `ClusterApiService::visibility_db` sidelines the lookup onto its own small
 //! pool so it cannot starve release resolution. That protects *release
 //! resolution from this lookup*. This cache protects *the lookup's consumers
 //! from a failed lookup*. Neither substitutes for the other, and the sideline
@@ -143,7 +143,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use pplx_space_common_core::types::TemplateVisibility;
+use pplx_space_template_model::TemplateVisibility;
 use time::OffsetDateTime;
 
 /// Both windows default to **disabled**. Unset means off, everywhere.
@@ -164,7 +164,7 @@ const DEFAULT_MAX_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 i
 ///
 /// Sized against the **name validator**, not against the prefetch set: template
 /// names are rejected above 255 bytes
-/// (`common/core/src/types/template/identity.rs`), and only a successful read
+/// (`l20_domain/template/model/src/identity.rs`), and only a successful read
 /// reaches [`TemplateVisibilityCache::store`], so every cacheable key came
 /// through that validator and fits with one byte to spare. That one byte is the
 /// whole headroom — if the validator's limit ever rises, this must rise with it,

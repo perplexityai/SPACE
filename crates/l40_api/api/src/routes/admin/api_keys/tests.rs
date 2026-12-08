@@ -1,9 +1,10 @@
 use super::*;
 use axum::http::Method;
-use pplx_space_common_core::{sql, types::OrgId};
+use pplx_space_accounts::OrgId;
+use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 
-use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness};
+use crate::routes::admin::test_fixtures::{TestResult, admin_router_harness, seed_org, seed_user};
 
 #[test]
 fn api_key_request_validation_normalizes_names_and_surfaces() {
@@ -70,9 +71,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
     assert_eq!(key["last_used_at"], Value::Null);
     assert_eq!(key["revoked_at"], Value::Null);
 
-    let context = crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Native)
-        .await?
-        .expect("the key authenticates on its surface");
+    let context = crate::auth::get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+        &secret,
+        ApiSurface::Native,
+    )
+    .await?
+    .expect("the key authenticates on its surface");
     assert_eq!(context.org.id, org);
     assert_eq!(
         context.actor.map(|actor| (actor.id, actor.org_id)),
@@ -80,9 +85,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
         "an operator's key acts as its recorded user of the tenant organization"
     );
     assert!(
-        crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Ecw)
-            .await?
-            .is_none(),
+        crate::auth::get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+            &secret,
+            ApiSurface::Ecw
+        )
+        .await?
+        .is_none(),
         "the key calls only the APIs it was created for"
     );
 
@@ -100,9 +109,13 @@ async fn an_operator_creates_uses_and_revokes_a_key_for_another_organization() -
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(
-        crate::auth::get_api_key_org(&harness.db.pool, &secret, ApiSurface::Native)
-            .await?
-            .is_none(),
+        crate::auth::get_api_key_org(
+            &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+            &secret,
+            ApiSurface::Native
+        )
+        .await?
+        .is_none(),
         "a revoked key stops authenticating"
     );
     let (_, listed) = harness
@@ -230,18 +243,17 @@ async fn a_new_key_acts_as_its_chosen_user_under_the_released_lookup() -> TestRe
     };
     let pool = &harness.db.pool;
     let org = harness.tenant_org;
-    // A member older than the harness's tenant admin: a key that chooses the
-    // tenant admin acts as that admin, not as the organization's oldest user.
-    let member = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role, created_at)
-         VALUES ($1, $2, '!', 'Member', $3, 'member', '2020-01-01T00:00:00Z')"
-    ))
-    .bind(member)
-    .bind(format!("{member}@example.invalid"))
-    .bind(org)
-    .execute(pool)
-    .await?;
+    // A member newer than the harness's tenant admin, the organization's
+    // oldest user: a key that chooses the member acts as the member, not as
+    // the oldest user.
+    let member = seed_user(
+        pool,
+        org,
+        pplx_space_accounts_store::UserRole::Member,
+        "Member",
+    )
+    .await?
+    .id;
     let keys_path = format!("/orgs/{org}/api-keys");
 
     for expected in [member, harness.tenant_admin] {
@@ -257,9 +269,13 @@ async fn a_new_key_acts_as_its_chosen_user_under_the_released_lookup() -> TestRe
         assert_eq!(created["api_key"]["created_by"], expected.to_string());
         let secret = created["secret"].as_str().expect("secret");
         for surface in [ApiSurface::Native, ApiSurface::Ecw] {
-            let context = crate::auth::get_api_key_org(pool, secret, surface)
-                .await?
-                .expect("the key authenticates");
+            let context = crate::auth::get_api_key_org(
+                &pplx_space_postgres_pool::Db::from(pool.clone()),
+                secret,
+                surface,
+            )
+            .await?
+            .expect("the key authenticates");
             assert_eq!(
                 context.actor.map(|actor| (actor.id, actor.org_id)),
                 Some((expected, org)),
@@ -282,12 +298,10 @@ async fn a_key_without_user_id_acts_as_the_caller_only_in_the_callers_organizati
         return Ok(());
     };
     let own_org = harness.operator.org_id;
-    let oldest_own_user: UserId = sqlx::query_scalar(sql!(
-        "SELECT id FROM users WHERE org_id = $1 ORDER BY created_at, id LIMIT 1"
-    ))
-    .bind(own_org)
-    .fetch_one(&harness.db.pool)
-    .await?;
+    let oldest_own_user =
+        pplx_space_accounts_store::users::first_organization_user_id(&harness.db.pool, own_org)
+            .await?
+            .ok_or("the caller's organization has no user")?;
     assert_ne!(
         oldest_own_user, harness.operator.id,
         "the fixture's caller is not its org's oldest user"
@@ -307,10 +321,14 @@ async fn a_key_without_user_id_acts_as_the_caller_only_in_the_callers_organizati
         harness.operator.id.to_string()
     );
     let secret = created["secret"].as_str().expect("secret");
-    let actor = crate::auth::get_api_key_org(&harness.db.pool, secret, ApiSurface::Native)
-        .await?
-        .and_then(|context| context.actor)
-        .map(|actor| actor.id);
+    let actor = crate::auth::get_api_key_org(
+        &pplx_space_postgres_pool::Db::from(harness.db.pool.clone()),
+        secret,
+        ApiSurface::Native,
+    )
+    .await?
+    .and_then(|context| context.actor)
+    .map(|actor| actor.id);
     assert_eq!(actor, Some(harness.operator.id));
 
     let tenant_keys = format!("/orgs/{}/api-keys", harness.tenant_org);
@@ -341,16 +359,14 @@ async fn a_key_whose_user_was_deleted_answers_a_conflict() -> TestResult {
     let Some(harness) = admin_router_harness().await? else {
         return Ok(());
     };
-    let member = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'Member', $3, 'member')"
-    ))
-    .bind(member)
-    .bind(format!("{member}@example.invalid"))
-    .bind(harness.tenant_org)
-    .execute(&harness.db.pool)
-    .await?;
+    let member = seed_user(
+        &harness.db.pool,
+        harness.tenant_org,
+        pplx_space_accounts_store::UserRole::Member,
+        "Member",
+    )
+    .await?
+    .id;
     // The user passes the membership check, then is deleted as the key row is
     // inserted, so the insert's foreign-key check finds no user.
     sqlx::query(sql!(
@@ -426,14 +442,7 @@ async fn key_audit_targets_name_only_what_resolved() -> TestResult {
     let Some(harness) = admin_router_harness().await? else {
         return Ok(());
     };
-    let other_org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Other', $2)"
-    ))
-    .bind(other_org)
-    .bind(format!("other-{other_org}"))
-    .execute(&harness.db.pool)
-    .await?;
+    let other_org = seed_org(&harness.db.pool, "Other", "other").await?;
     let (status, created) = harness
         .as_operator(
             Method::POST,

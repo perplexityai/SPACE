@@ -8,17 +8,101 @@
 //!    helper for deploy-time knobs and a `run(pool, substrate, shutdown)` entry.
 //! 2. Spawn it from `run_reconcilers` below as a `tokio::spawn(...)` line.
 //! 3. Wire its env vars into the owning deployment configuration.
+//!
+//! # Kubernetes-only loops
+//!
+//! `run_reconcilers` starts the loops below only when the substrate is
+//! Kubernetes. They are sorted by the substrate contract
+//! (`controllers/substrate/AGENTS.md` in `pplx-space-api`), read as follows.
+//! A state loop repairs, drains or collects sandbox, node or queue rows, or
+//! runs other core logic the contract names, such as warm-pool policy;
+//! running it on one substrate is debt, to move into substrate-neutral code
+//! over the adapter, and not precedent. A Kubernetes-object loop manages or
+//! observes pods, Nodes or DaemonSets, or mirrors them into rows, and stays.
+//! A loop that does both is listed as a state loop, naming the part that
+//! stays. Classify a loop added to that arm here.
+//!
+//! State loops (debt):
+//!
+//! - `orphaned_sandboxes`: finalizes deletion of, recovers to `suspended` or
+//!   quarantines non-terminal Kubernetes sandbox rows whose pod is missing,
+//!   finished or unready, whose execution was forgotten, or that an old
+//!   cleanup left `deleting`, deleting a leftover pod it observed before it
+//!   acts.
+//! - `suspended_execution_reaper`: retires active `sandbox_k8s_executions`
+//!   rows on `suspended` sandboxes and unplaces them, clearing
+//!   `active_node_id` and the local-artifact marker, once the pod is
+//!   confirmed gone, first deleting a pod that finished `Succeeded`.
+//! - `failed_restorable_repair`: moves `failed` Kubernetes sandboxes with a
+//!   restorable suspend snapshot back to `suspended`. Postgres only.
+//! - `lost_started_sandboxes`: fails `started` Kubernetes sandboxes whose
+//!   recovery found no restore source once their node is gone.
+//! - `kube_node_sync`: demotes `ready` node rows outside any drain to
+//!   `registered` once their Node is missing from the cluster's full Node
+//!   list (not only the labeled Nodes), their heartbeat is missing or older
+//!   than a grace period, and their `node_k8s` row is older than it. Its
+//!   upsert of Nodes into `nodes` and `node_k8s`, which also sets
+//!   `nodes.state` from each Node's Ready condition, is Kubernetes
+//!   registration, which Direct does through its node registry; that part
+//!   stays.
+//! - `warm_pool`: its autoscaling of `kubernetes_pool_configs` from
+//!   `warm_pool_policies` and recent sandbox demand is warm-pool policy, and
+//!   its delete of a cleanup-pending slot's reserved sandbox
+//!   (`delete_execution`, then `delete_with_dependents`) collects sandbox
+//!   rows; both are debt. Creating, probing and deleting warm-pool pods and
+//!   the `kubernetes_pool_slots` rows that track them stays. Direct adopts
+//!   pool members node-side and has no cluster pool configs (a gap row in
+//!   `direct.rs`).
+//! - `orphaned_nodes`: deletes Kubernetes `nodes` rows outside any drain whose
+//!   EC2 instance is gone, and when opted in under the `aws`
+//!   `drained_node_terminator`, hands non-empty workers gone from both
+//!   Kubernetes and EC2 into a `forced` drain.
+//! - `reconcile_queue_gc`, both detectors: prunes live `node_reconcile_queue`
+//!   and `node_reconcile_triggers` rows of Kubernetes nodes reported gone.
+//!   The EC2 instance, off by default (`SPACE_RECONCILE_QUEUE_GC_ENABLED`),
+//!   also prunes dead rows of both tables past their retention for every
+//!   substrate. No loop started on Direct prunes dead `node_reconcile_queue`
+//!   rows by age; trigger fanout prunes dead triggers for both substrates.
+//! - `node_drain`: moves `nodes.drain_phase` from `draining` to `drained`,
+//!   evacuating residents in forced mode, and deletes a `terminating` node's
+//!   row once its terminator (`aws`, `kube-delete` or `noop`) succeeds. Its v2
+//!   loop runs wherever the node drain does; v1's loop, which also re-places
+//!   sandboxes a v1 drain evacuated, runs only with `SPACE_DRAIN_V2_ENABLED`
+//!   off ([`DrainWriters`]).
+//! - `drained_node_terminator`: moves `drained` nodes to `terminating` unless
+//!   their Node carries the keep annotation. Under the `aws` terminator, when
+//!   the Node is gone and EC2 reports the instance terminated, it deletes the
+//!   `drained` row instead, or fails the unrecoverable suspended sandboxes
+//!   that block that delete. A v1 writer: it runs only with
+//!   `SPACE_DRAIN_V2_ENABLED` off.
+//!
+//! Kubernetes-object loops (stay):
+//!
+//! - `environment_placement_census`: read-only gauges over the pod and Node
+//!   reflectors.
+//! - `stuck_container_creating_gc`: deletes sandbox pods stuck in
+//!   `ContainerCreating`. No Postgres.
+//! - `orphaned_restore_pod_gc`: deletes restore pods their sandbox row has
+//!   superseded. Reads rows, writes none.
+//! - `node_service_readiness`: labels worker Nodes with the readiness of their
+//!   node-local DaemonSet pods.
+//! - `node_group_labeler`: labels shared worker Nodes with their node group and
+//!   seeds the default `node_groups` row.
+//! - `node_group_mirror`: copies each Node's node-group label into
+//!   `nodes.node_group_id`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::{NodeApiTarget, Substrate, SubstrateError};
+use pplx_space_api::controllers::substrate::{
+    NodeApiTarget, Substrate, SubstrateError, SubstrateTwinWorkerReader,
+};
 use pplx_space_api::egress_profiles::EgressProfiles;
-use pplx_space_api::tls_interception_exemptions::TlsInterceptionExemptions;
-use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_cluster_reconciler::{
     TriggerEndpointResolver, TriggerFanoutConfig, TriggerNodeApiTarget, metrics, trigger_fanout,
 };
+use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
+use pplx_space_postgres_pool::Db;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +111,7 @@ use crate::data_plane_session_retention;
 use crate::drained_node_terminator;
 use crate::environment_edge_recompute;
 use crate::failed_restorable_repair;
+use crate::idle_delete;
 use crate::kube_node_sync;
 use crate::lost_started_sandboxes;
 use crate::node_drain;
@@ -37,6 +122,7 @@ use crate::observed_projection_gc;
 use crate::orphaned_nodes;
 use crate::orphaned_restore_pod_gc;
 use crate::orphaned_sandboxes;
+use crate::public_operation_backlog;
 use crate::public_operation_dispatcher;
 use crate::public_operation_retention;
 use crate::reconcile_queue_gc;
@@ -75,6 +161,11 @@ pub enum ReconcilerRuntimeError {
     InvalidTerminatorKind(String),
     #[error("invalid or missing SPACE API route signing configuration: {0}")]
     RouteSigningConfiguration(#[from] pplx_space_api_route::ed25519::SpaceApiRouteEd25519Error),
+    /// The drain's v2 runs in the node drain's loop.
+    #[error(
+        "SPACE_DRAIN_V2_ENABLED needs SPACE_NODE_DRAIN_ENABLED: the node drain runs the v2 loop"
+    )]
+    DrainV2NeedsNodeDrain,
 }
 
 /// How [`run_reconcilers`] wound down on a requested shutdown — whether every
@@ -140,6 +231,133 @@ impl TerminatorKind {
     }
 }
 
+/// Whether `SPACE_DRAIN_V2_ENABLED` is on.
+fn drain_v2_enabled(env: &dyn pplx_space_env_vars::Environment) -> bool {
+    pplx_space_env_vars::env_flag(
+        env.var(pplx_space_api::controllers::DrainV2Switch::ENV)
+            .ok()
+            .as_deref(),
+        false,
+    )
+}
+
+/// Refuse `SPACE_DRAIN_V2_ENABLED`, which admits new v2 drains, unless the
+/// node drain runs, since its v2 loop drives them. The loop itself runs
+/// wherever the node drain does, flag or not, so a v2 drain already
+/// persisted still has an owner.
+pub(crate) fn ensure_drain_v2_has_its_loop(
+    env: &dyn pplx_space_env_vars::Environment,
+    node_drain_enabled: bool,
+) -> Result<(), ReconcilerRuntimeError> {
+    if drain_v2_enabled(env) && !node_drain_enabled {
+        return Err(ReconcilerRuntimeError::DrainV2NeedsNodeDrain);
+    }
+    Ok(())
+}
+
+/// Which drain engine's writers the controller runs where the node drain
+/// does. One engine owns a node's drain columns at a time: with
+/// `SPACE_DRAIN_V2_ENABLED` on, the API admits only v2 drains and the
+/// controller runs none of v1's writers, neither its node-drain loop
+/// ([`node_drain::run`], which also re-places sandboxes a v1 drain
+/// evacuated) nor the drained-node terminator. The v2 loop runs either way,
+/// so a persisted v2 drain always has an owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainWriters {
+    /// The switch is off: v1's writers and the v2 loop.
+    V1AndV2,
+    /// The switch is on: the v2 loop alone.
+    V2Only,
+}
+
+impl DrainWriters {
+    pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
+        if drain_v2_enabled(env) {
+            Self::V2Only
+        } else {
+            Self::V1AndV2
+        }
+    }
+
+    /// Whether v1's node-drain loop and the drained-node terminator run.
+    pub(crate) fn runs_v1(self) -> bool {
+        matches!(self, Self::V1AndV2)
+    }
+}
+
+/// Whether `orphaned_nodes` may hand non-empty gone Kubernetes workers into a
+/// `drain_engine IS NULL` `forced` drain.
+///
+/// Requires explicit opt-in via [`orphaned_nodes::FORCED_DRAIN_ENABLED_ENV`],
+/// v1 drain writers running (`DrainWriters::runs_v1`, i.e.
+/// `SPACE_DRAIN_V2_ENABLED` off so both `node_drain` and
+/// `drained_node_terminator` run), and an active `drained_node_terminator` on
+/// the `aws` backend so EC2 gone-node give-up converges and reaps the row.
+/// Before cutting over to `SPACE_DRAIN_V2_ENABLED`, disable
+/// [`orphaned_nodes::FORCED_DRAIN_ENABLED_ENV`] and wait for every controller
+/// replica running with it on to exit while v1's writers keep running, then
+/// verify no v1 drain or pending evacuation restore remains (see
+/// `docs/configuration.md`). Follow-up work will hand gone workers into the
+/// active drain engine (`drain_engine = 'v2'`) once `SPACE_DRAIN_V2_ENABLED`
+/// is enabled.
+fn orphaned_nodes_drains_gone_workers(
+    drain_writers: DrainWriters,
+    forced_drain_enabled: bool,
+    drained_terminator_enabled: bool,
+    terminator_kind: TerminatorKind,
+) -> bool {
+    drain_writers.runs_v1()
+        && forced_drain_enabled
+        && drained_terminator_enabled
+        && terminator_kind == TerminatorKind::Aws
+}
+
+/// The terminator backend a [`TerminatorKind`] selects, with the AWS
+/// config only the `aws` backend loads.
+enum TerminatorBackend {
+    Aws(Box<aws_config::SdkConfig>),
+    KubeDelete,
+    Noop,
+}
+
+impl TerminatorBackend {
+    async fn load(kind: TerminatorKind) -> Self {
+        Self::load_with(kind, || {
+            aws_config::load_defaults(aws_config::BehaviorVersion::latest())
+        })
+        .await
+    }
+
+    /// [`Self::load`], with the AWS config from `aws_config`, which only
+    /// the `aws` backend calls.
+    async fn load_with<F, Fut>(kind: TerminatorKind, aws_config: F) -> Self
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = aws_config::SdkConfig>,
+    {
+        match kind {
+            TerminatorKind::Aws => Self::Aws(Box::new(aws_config().await)),
+            TerminatorKind::KubeDelete => Self::KubeDelete,
+            TerminatorKind::Noop => Self::Noop,
+        }
+    }
+
+    /// The v2 loop's authority: EC2 and Auto Scaling under the `aws`
+    /// backend, which terminate a node `:terminate` moved to `terminating`
+    /// and say when a v2 node's instance is gone. Under any other it never
+    /// fences, and the node waits for an operator, who may still undrain
+    /// it.
+    fn v2_terminator(&self) -> node_drain::v2::V2Terminator {
+        match self {
+            Self::Aws(aws_config) => node_drain::v2::V2Terminator::Ec2 {
+                ec2: pplx_space_aws_client::ec2::Client::from_config(aws_config),
+                autoscaling: pplx_space_aws_client::autoscaling::Client::from_config(aws_config),
+            },
+            Self::KubeDelete | Self::Noop => node_drain::v2::V2Terminator::Refuse,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TriggerSubstrate {
     substrate: Arc<Substrate>,
@@ -191,6 +409,7 @@ pub async fn run_reconcilers(
     substrate: Substrate,
     tls_interception_exemptions: Option<TlsInterceptionExemptions>,
     egress_profiles: EgressProfiles,
+    firewall_rules: Option<crate::firewall_rules_rollout::Config>,
     shutdown_token: CancellationToken,
 ) -> Result<ShutdownOutcome, ReconcilerRuntimeError> {
     // Share substrate clients/caches across all reconcilers in this binary so
@@ -200,12 +419,8 @@ pub async fn run_reconcilers(
     let public_operation_dispatcher_config =
         public_operation_dispatcher::ReconcilerConfig::from_env();
     let retention_config = snapshot_retention_sweeper::ReconcilerConfig::from_env();
-    // One SDK cache/poller for both consumers; disabled loops need neither.
-    let feature_flags = if public_operation_dispatcher_config.enabled || retention_config.enabled {
-        pplx_space_feature_flags::FeatureFlagClient::from_env()
-    } else {
-        pplx_space_feature_flags::FeatureFlagClient::disabled()
-    };
+    // One SDK cache/poller shared by every flag consumer in this binary.
+    let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
     let native_public_operation_executor =
         build_if_enabled(public_operation_dispatcher_config.enabled, || {
             public_operation_dispatcher::NativePublicOperationExecutor::new(
@@ -220,19 +435,27 @@ pub async fn run_reconcilers(
         })?;
     let mut handles = vec![
         tokio::spawn(trigger_fanout::run(
-            pool.clone(),
+            Db::from(pool.clone()),
             trigger_substrate,
             TriggerFanoutConfig::default(),
             shutdown_token.child_token(),
         )),
         tokio::spawn(metrics::run_queue_metrics(
-            pool.clone(),
+            Db::from(pool.clone()),
             metrics::QueueMetricsConfig::default(),
             shutdown_token.child_token(),
         )),
         tokio::spawn(public_operation_retention::run_with_pool(
             public_operation_retention::ReconcilerConfig::from_env(),
             pool.clone(),
+            shutdown_token.child_token(),
+        )),
+        // Gauges of the public operations queued and running. Read-only and
+        // always on, so the backlog stays visible with the dispatcher off.
+        tokio::spawn(public_operation_backlog::run(
+            pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+                pool.clone(),
+            ),
             shutdown_token.child_token(),
         )),
         tokio::spawn(data_plane_session_retention::run_with_pool(
@@ -256,6 +479,41 @@ pub async fn run_reconcilers(
             shutdown_token.child_token(),
         )),
         tokio::spawn(environment_edge_recompute::run_with_pool(
+            pool.clone(),
+            shutdown_token.child_token(),
+        )),
+        // Runtime upgrade campaigns. Off unless
+        // `SPACE_RUNTIME_UPGRADE_RECONCILER_ENABLED` turns it on. Template
+        // campaigns are driven; the template driver reads the credential-fenced
+        // storage-location sidecar on the credentials pool. On, the loop also
+        // returns an aborted campaign's in-flight items whose leases lapsed to
+        // pending.
+        tokio::spawn({
+            let mut config = crate::runtime_upgrade::ReconcilerConfig::from_env();
+            let origins = crate::runtime_upgrade::template_storage_origins(
+                &mut config,
+                &pplx_space_env_vars::ProcessEnvironment,
+            );
+            crate::runtime_upgrade::run(
+                config,
+                pool.clone(),
+                crate::runtime_upgrade::cluster_drivers(
+                    pool.clone(),
+                    credentials_pool.pool().clone(),
+                    // Only where the worker boots a create's required
+                    // environment, with the placement gate on, does a create
+                    // resolved to a template twin boot the twin's.
+                    substrate.boots_template_twins(),
+                    substrate.twin_worker_reader(),
+                    origins,
+                ),
+                shutdown_token.child_token(),
+            )
+        }),
+        // The firewall rules rollout controller, where
+        // `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` turns it on.
+        tokio::spawn(crate::firewall_rules_rollout::run(
+            firewall_rules,
             pool.clone(),
             shutdown_token.child_token(),
         )),
@@ -288,7 +546,9 @@ pub async fn run_reconcilers(
         ));
         handles.push(tokio::spawn(public_operation_dispatcher::run(
             public_operation_dispatcher_config,
-            pplx_space_api::public_operations::PublicOperationStore::new(pool.clone()),
+            pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+                pool.clone(),
+            ),
             native_public_operation_executor,
             shutdown_token.child_token(),
         )));
@@ -317,8 +577,10 @@ pub async fn run_reconcilers(
         // The sweeper's candidate scan joins the credential-fenced
         // snapshot_storage_location_encrypted_fields sidecar, so its store
         // runs on the credentials lane rather than the rollout-default pool.
-        let sink =
-            snapshot_storage_sweeper::SnapshotStorageDbStore::new(credentials_pool.pool().clone());
+        let sink = snapshot_storage_sweeper::SnapshotStorageDbStore::with_scoped_bucket(
+            credentials_pool.pool().clone(),
+            sweeper_config.scoped_bucket.clone(),
+        );
         handles.push(tokio::spawn(snapshot_storage_sweeper::run(
             sweeper_config,
             sink,
@@ -354,9 +616,9 @@ pub async fn run_reconcilers(
         }
         // Joins the credential-fenced encrypted-fields sidecar; same lane
         // rule as the storage sweeper above.
-        let sink = snapshot_retention_sweeper::SnapshotRetentionDbStore::new(
+        let sink = snapshot_retention_sweeper::SnapshotRetentionDbStore::new(Db::from(
             credentials_pool.pool().clone(),
-        );
+        ));
         handles.push(tokio::spawn(snapshot_retention_sweeper::run(
             retention_config,
             sink,
@@ -370,6 +632,13 @@ pub async fn run_reconcilers(
              (SPACE_SNAPSHOT_RETENTION_SWEEPER_ENABLED unset); skipping AWS SDK init"
         );
     }
+
+    handles.push(tokio::spawn(idle_delete::run_with_pool(
+        idle_delete::ReconcilerConfig::from_env(),
+        pool.clone(),
+        feature_flags.clone(),
+        shutdown_token.child_token(),
+    )));
 
     // Transient-lifecycle sweeper: cluster-wide backstop that bounds the
     // time any sandbox row can sit in a transient lifecycle (creating /
@@ -406,8 +675,9 @@ pub async fn run_reconcilers(
         }
         Some(kube) => {
             let kube = Arc::new(kube.clone());
+            let environment_placement = substrate.environment_placement();
             let warm_pool_token = shutdown_token.child_token();
-            let warm_pool_store = WarmPoolStore::new(pool.clone());
+            let warm_pool_pool = pool.clone();
             let warm_pool_kube = kube.k8s.client.clone();
             let warm_pool_cache = crate::warm_pool::WarmPoolKubeCache {
                 pods: crate::warm_pool::PodCache {
@@ -420,7 +690,7 @@ pub async fn run_reconcilers(
                 if let Err(err) = crate::warm_pool::run(
                     warm_pool_kube,
                     warm_pool_cache,
-                    warm_pool_store,
+                    warm_pool_pool,
                     substrate.clone(),
                     warm_pool_token,
                 )
@@ -429,6 +699,20 @@ pub async fn run_reconcilers(
                     tracing::warn!(error = %err, "warm pool reconciler exited");
                 }
             }));
+
+            // Environment placement census: how many running bound pods sit
+            // on nodes the environment placement gate, on, would refuse. Off
+            // with the gate; read-only, from the shared reflectors.
+            let census_caches = crate::environment_placement_census::Caches {
+                pods: kube.sandbox_pod_store(),
+                pods_ready: kube.readiness(),
+                nodes: kube.k8s.caches.clone(),
+            };
+            handles.push(tokio::spawn(crate::environment_placement_census::run(
+                environment_placement,
+                census_caches,
+                shutdown_token.child_token(),
+            )));
 
             handles.push(tokio::spawn(orphaned_sandboxes::run(
                 pool.clone(),
@@ -480,12 +764,14 @@ pub async fn run_reconcilers(
                 shutdown_token.child_token(),
             )));
 
-            // Node-local service readiness: publishes whether each worker's
-            // node-ctl/volume-manager DaemonSet pods are Ready onto the kube
-            // Node, so placement drains off nodes whose daemons are restarting
-            // during a worker DaemonSet rollout instead of stalling creates on
-            // them. Soft signal only — nothing here makes a node
-            // unschedulable. Default-disabled; starts in dry-run.
+            // Node-local service readiness: publishes whether each worker's six
+            // sandbox-blocking DaemonSets (`node-ctl`, `volume-manager`,
+            // `sandbox-manager`, `node-manager`, `node-api`,
+            // `template-manager`) have a non-terminating `Ready` pod onto the
+            // kube Node, so placement drains off nodes whose daemons are
+            // restarting or unready instead of stalling creates on them. Soft
+            // signal only — nothing here makes a node unschedulable.
+            // Default-disabled (`SPACE_NODE_SERVICE_READINESS_ENABLED`).
             handles.push(tokio::spawn(node_service_readiness::run(
                 kube.clone(),
                 node_service_readiness::ReconcilerConfig::from_env(),
@@ -596,10 +882,22 @@ pub async fn run_reconcilers(
                 "resolved node-census residency evidence for drain + terminate gates"
             );
             let node_drain_config = node_drain::ReconcilerConfig::from_env();
-            // Read `enabled` once: `node_drain_config` is consumed by
-            // the spawn arms below and re-read by the drained-node
-            // terminator gate that follows the match.
+            // Read `enabled` and `fail_gone_node_stopped_residents` once:
+            // `node_drain_config` is consumed by the spawn arms below and
+            // re-read by the drained-node terminator wiring that follows.
             let node_drain_enabled = node_drain_config.enabled;
+            let fails_gone_node_stopped_residents =
+                node_drain_config.fail_gone_node_stopped_residents;
+            // Read the switch once, for both of v1's loops below.
+            let drain_writers =
+                DrainWriters::from_environment(&pplx_space_env_vars::ProcessEnvironment);
+            tracing::info!(
+                v1_drain_writers = node_drain_enabled && drain_writers.runs_v1(),
+                node_drain_enabled,
+                "resolved the drain engines whose writers run: v1's node-drain loop and \
+                 drained-node terminator run only with SPACE_DRAIN_V2_ENABLED off; the v2 \
+                 loop runs wherever the node drain does"
+            );
             // Resolved once, here, because the sink and the reconciler have to
             // agree on it — except that only one of them ends up reading it.
             // The sink decides whether `stopped` rows are listed at all. The
@@ -611,50 +909,85 @@ pub async fn run_reconcilers(
             // WARN is the one place that also reads the raw flag, to tell the
             // operator which half of the pair is missing.
             let evacuates_stopped_residents = node_drain_config.evacuates_stopped_residents();
-            if node_drain_config.evacuate_stopped_residents && !evacuates_stopped_residents {
-                // Worth a WARN rather than silence: the operator asked for a
-                // behaviour they are not getting, and the reason is another
-                // flag rather than anything they can see in this one. Left
-                // unstated, the symptom is a fleet where nothing changes and
-                // no log says why.
-                tracing::warn!(
-                    termination_blocking_gate = node_drain_config.termination_blocking_gate,
+            // Only v1's loop reads these settings, so with the switch on they
+            // aren't logged.
+            if drain_writers.runs_v1() {
+                if node_drain_config.evacuate_stopped_residents && !evacuates_stopped_residents {
+                    // Worth a WARN rather than silence: the operator asked for a
+                    // behaviour they are not getting, and the reason is another
+                    // flag rather than anything they can see in this one. Left
+                    // unstated, the symptom is a fleet where nothing changes and
+                    // no log says why.
+                    tracing::warn!(
+                        termination_blocking_gate = node_drain_config.termination_blocking_gate,
+                        replace_stopped_evacuations = node_drain_config.replace_stopped_evacuations,
+                        "SPACE_NODE_DRAIN_EVACUATE_STOPPED_RESIDENTS is set but \
+                         SPACE_NODE_DRAIN_TERMINATION_BLOCKING_GATE or \
+                         SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS is not; stopped-resident \
+                         evacuation stays off. It needs the termination-blocking gate, so draining \
+                         nodes holding stopped residents stay in view, and re-placement, so an \
+                         evacuated sandbox can be placed again; enable both first"
+                    );
+                }
+                tracing::info!(
+                    evacuate_stopped_residents = evacuates_stopped_residents,
                     replace_stopped_evacuations = node_drain_config.replace_stopped_evacuations,
-                    "SPACE_NODE_DRAIN_EVACUATE_STOPPED_RESIDENTS is set but \
-                     SPACE_NODE_DRAIN_TERMINATION_BLOCKING_GATE or \
-                     SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS is not; stopped-resident \
-                     evacuation stays off. It needs the termination-blocking gate, so draining \
-                     nodes holding stopped residents stay in view, and re-placement, so an \
-                     evacuated sandbox can be placed again; enable both first"
+                    fail_gone_node_stopped_residents = fails_gone_node_stopped_residents,
+                    "resolved stopped-resident evacuation for the node-drain reconciler"
                 );
             }
-            tracing::info!(
-                evacuate_stopped_residents = evacuates_stopped_residents,
-                replace_stopped_evacuations = node_drain_config.replace_stopped_evacuations,
-                "resolved stopped-resident evacuation for the node-drain reconciler"
-            );
             if node_drain_enabled {
                 let kind = TerminatorKind::from_env()?;
-                tracing::info!(
-                    terminator = kind.as_str(),
-                    "starting node-drain reconciler with selected terminator backend"
-                );
+                if drain_writers.runs_v1() {
+                    tracing::info!(
+                        terminator = kind.as_str(),
+                        "starting v1's node-drain loop and the v2 drain loop with the \
+                         selected terminator backend"
+                    );
+                } else {
+                    tracing::info!(
+                        terminator = kind.as_str(),
+                        "SPACE_DRAIN_V2_ENABLED is on; starting the v2 drain loop with the \
+                         selected terminator backend, and not v1's node-drain loop"
+                    );
+                }
                 let node_drain_token = shutdown_token.child_token();
+                let backend = TerminatorBackend::load(kind).await;
+                // The v2 drain's loop, beside v1's when v1's runs: it acts
+                // only on the rows `:drain {engine: v2}` marked, which v1's
+                // writers skip. It runs whether or not new v2 drains are
+                // admitted, so a persisted one is still drained or
+                // cancelled; it terminates a node only through EC2
+                // ([`TerminatorBackend::v2_terminator`]).
+                handles.push(tokio::spawn(node_drain::v2::run(
+                    node_drain::V2Sink::new(pool.clone(), kube.clone()),
+                    backend.v2_terminator(),
+                    node_drain_config.tick,
+                    // Each bound's test hook shrinks it in a test-hooks build;
+                    // a release build reads the defaults.
+                    node_drain::v2::V2LoopConfig::from_environment(
+                        &pplx_space_env_vars::ProcessEnvironment,
+                    ),
+                    shutdown_token.child_token(),
+                )));
                 // The sink needs the gate too: the completion-edge write's
                 // residency guard is scoped by it, so a sink built without it
                 // would enforce the term the flag withholds.
-                let node_drain_sink = node_drain::SubstrateSink::new(
-                    pool.clone(),
-                    kube.clone(),
-                    residency_evidence,
-                    node_drain_config.termination_blocking_gate,
-                    evacuates_stopped_residents,
-                    node_drain_config.replace_stopped_evacuations,
-                );
-                match kind {
-                    TerminatorKind::Aws => {
-                        let aws_config =
-                            aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                let node_drain_sink = drain_writers.runs_v1().then(|| {
+                    node_drain::SubstrateSink::new(
+                        pool.clone(),
+                        kube.clone(),
+                        residency_evidence,
+                        node_drain_config.termination_blocking_gate,
+                        evacuates_stopped_residents,
+                        node_drain_config.replace_stopped_evacuations,
+                    )
+                    .with_fail_gone_node_stopped_residents(fails_gone_node_stopped_residents)
+                });
+                match (node_drain_sink, backend) {
+                    // Logged above: the switch is on, and v1's loop doesn't start.
+                    (None, _) => {}
+                    (Some(node_drain_sink), TerminatorBackend::Aws(aws_config)) => {
                         let autoscaling_client =
                             pplx_space_aws_client::autoscaling::Client::from_config(&aws_config);
                         let terminator = node_drain::Ec2InstanceTerminator::new(
@@ -684,7 +1017,7 @@ pub async fn run_reconcilers(
                             node_drain_token,
                         )));
                     }
-                    TerminatorKind::KubeDelete => {
+                    (Some(node_drain_sink), TerminatorBackend::KubeDelete) => {
                         let terminator = node_drain::KubeNodeDeleteTerminator::new(
                             pool.clone(),
                             kube.k8s.client.clone(),
@@ -697,7 +1030,7 @@ pub async fn run_reconcilers(
                             node_drain_token,
                         )));
                     }
-                    TerminatorKind::Noop => {
+                    (Some(node_drain_sink), TerminatorBackend::Noop) => {
                         let terminator = node_drain::NoopInstanceTerminator::new();
                         handles.push(tokio::spawn(node_drain::run(
                             node_drain_config,
@@ -738,6 +1071,12 @@ pub async fn run_reconcilers(
                 );
                 drained_terminator_config.enabled = false;
             }
+            let drained_terminator_kind =
+                if drain_writers.runs_v1() && drained_terminator_config.enabled {
+                    Some(TerminatorKind::from_env()?)
+                } else {
+                    None
+                };
             // Orphaned-nodes reconciler. Sibling to `orphaned_sandboxes`:
             // hard-deletes `nodes` rows whose backing EC2 instance was
             // force-terminated outside the drain path (manual `terminate-
@@ -756,10 +1095,21 @@ pub async fn run_reconcilers(
                 let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
                 let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
                 let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
+                let drain_handoff_presence = drained_terminator_kind
+                    .filter(|&kind| {
+                        orphaned_nodes_drains_gone_workers(
+                            drain_writers,
+                            orphaned_nodes_config.forced_drain_enabled,
+                            drained_terminator_config.enabled,
+                            kind,
+                        )
+                    })
+                    .map(|_| reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone()));
                 handles.push(tokio::spawn(orphaned_nodes::run(
                     orphaned_nodes_config,
                     sink,
                     lookup,
+                    drain_handoff_presence,
                     shutdown_token.child_token(),
                 )));
             } else {
@@ -846,44 +1196,53 @@ pub async fn run_reconcilers(
                 );
             }
 
-            let drained_terminator_sink =
-                drained_node_terminator::NodeDbStore::new(pool.clone(), residency_evidence);
-            let drained_annotation_lookup = drained_node_terminator::KubeAnnotationLookup::new(
-                pool.clone(),
-                kube.k8s.client.clone(),
-            );
-            // EC2 cross-check for the KubeNodeGone recovery path. Only the
-            // real-EC2 (`aws`) terminator deploy can meaningfully query EC2;
-            // on `kube-delete` / `noop` substrates (kind / Tilt / smokes)
-            // there is no EC2, so we leave the cross-check unconfigured and
-            // the reconciler preserves its fail-safe "park for manual review"
-            // behavior on a missing k8s Node. Gated on the terminator already
-            // being enabled so we skip AWS SDK init when the reconciler is
-            // dormant (force-disabled above when node-drain is off).
-            let drained_instance_lookup: Option<
-                Arc<dyn drained_node_terminator::InstanceStateLookup>,
-            > = if drained_terminator_config.enabled
-                && TerminatorKind::from_env()? == TerminatorKind::Aws
-            {
-                let aws_config =
-                    aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-                let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
-                Some(Arc::new(
-                    drained_node_terminator::Ec2InstanceStateLookup::new(
+            // v1's writer of `drained` rows: not started with the switch on.
+            if drain_writers.runs_v1() {
+                let drained_terminator_sink =
+                    drained_node_terminator::NodeDbStore::with_fail_gone_node_stopped_residents(
                         pool.clone(),
-                        Arc::new(ec2_client),
-                    ),
-                ))
+                        residency_evidence,
+                        fails_gone_node_stopped_residents,
+                    );
+                let drained_annotation_lookup = drained_node_terminator::KubeAnnotationLookup::new(
+                    pool.clone(),
+                    kube.k8s.client.clone(),
+                );
+                // EC2 cross-check for the KubeNodeGone recovery path. Only the
+                // real-EC2 (`aws`) terminator deploy can meaningfully query EC2;
+                // on `kube-delete` / `noop` substrates (kind / Tilt / smokes)
+                // there is no EC2, so we leave the cross-check unconfigured and
+                // the reconciler preserves its fail-safe "park for manual review"
+                // behavior on a missing k8s Node. Gated on the terminator already
+                // being enabled so we skip AWS SDK init when the reconciler is
+                // dormant (force-disabled above when node-drain is off).
+                let drained_instance_lookup: Option<
+                    Arc<dyn drained_node_terminator::InstanceStateLookup>,
+                > = if drained_terminator_kind == Some(TerminatorKind::Aws) {
+                    let aws_config =
+                        aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                    let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
+                    Some(Arc::new(
+                        drained_node_terminator::Ec2InstanceStateLookup::new(
+                            pool.clone(),
+                            Arc::new(ec2_client),
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                handles.push(tokio::spawn(drained_node_terminator::run(
+                    drained_terminator_config,
+                    drained_terminator_sink,
+                    drained_annotation_lookup,
+                    drained_instance_lookup,
+                    shutdown_token.child_token(),
+                )));
             } else {
-                None
-            };
-            handles.push(tokio::spawn(drained_node_terminator::run(
-                drained_terminator_config,
-                drained_terminator_sink,
-                drained_annotation_lookup,
-                drained_instance_lookup,
-                shutdown_token.child_token(),
-            )));
+                tracing::info!(
+                    "SPACE_DRAIN_V2_ENABLED is on; not starting the drained-node terminator"
+                );
+            }
         }
     }
 

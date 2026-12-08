@@ -4,6 +4,26 @@ use pplx_space_metrics_emit::{
     counter, distribution, elapsed_ms, gauge, metric_vocabulary, tag, timing_ms,
 };
 
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// Which sandbox cgroup tree supplied the memory event counters.
+    OomCgroup {
+        Vm => "vm",
+        Sidecar => "sidecar",
+    }
+);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cgroup_oom_events(cgroup: OomCgroup, kills: u64, group_kills: u64) {
+    let tags = [tag("cgroup", cgroup)];
+    if kills > 0 {
+        counter("node_memory.cgroup.oom_kills", kills, &tags);
+    }
+    if group_kills > 0 {
+        counter("node_memory.cgroup.oom_group_kills", group_kills, &tags);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestUdp443Action {
     Observe,
@@ -51,6 +71,38 @@ pub fn lifecycle_rejected(method: &'static str, reason: &'static str) {
         "node_mgr.lifecycle.rejected",
         1,
         &[tag("method", method), tag("reason", reason)],
+    );
+}
+
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// Why the firewall launch gate refused a sandbox launch.
+    LaunchRefusal {
+        /// An acceptance held or waited for the order past the launch's wait.
+        AcceptanceRunning => "acceptance_running",
+        /// The binding's worker ended.
+        BindingEnded => "binding_ended",
+        /// The node-wide pass was still running at the end of the wait.
+        PassRunning => "pass_running",
+        /// The assignment record could not be read or confirmed.
+        StoreUnavailable => "store_unavailable",
+        /// The launch's own slot did not read back as a conclusive match.
+        Unverified => "unverified",
+        /// The launcher would open a namespace other than the one verified.
+        OtherNamespace => "other_namespace",
+    }
+);
+
+/// Each launch the firewall launch gate refused, only while the binding is on,
+/// even after its request timed out. Against the count of
+/// `node_mgr.lifecycle.handler_ms{method:LaunchSandbox}` it shows a worker
+/// that refuses every launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_launch_refused(reason: LaunchRefusal) {
+    counter(
+        "node_mgr.firewall_rules.launch_refused",
+        1,
+        &[tag("reason", reason)],
     );
 }
 
@@ -226,7 +278,7 @@ pub fn balloon_snapshot_probe_failed(probe: BalloonSnapshotProbe) {
 /// `node_mgr.balloon.guest_free_mib` the guest's free memory, when the guest
 /// has reported it.
 pub fn balloon_snapshot_statistics(
-    mode: pplx_space_common_core::types::BalloonMode,
+    mode: pplx_space_execution_spec::BalloonMode,
     actual_mib: u64,
     guest_free_mib: Option<u64>,
 ) {
@@ -313,4 +365,28 @@ pub fn execution_policy_record_unreadable(unreadable: bool) {
 /// sandbox or environment identifiers are metric tags.
 pub fn execution_consumer_fallback() {
     counter("node_mgr.execution.consumer_fallback", 1, &[]);
+}
+
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// How trying a firewall ruleset before acceptance ended.
+    FirewallTrial {
+        Holds => "holds",
+        /// nft or the kernel refused it, or it lists as other rules.
+        Refused => "refused",
+        Untested => "untested",
+    }
+);
+
+/// Firewall rulesets tried before acceptance, by outcome.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::Trial) {
+    use crate::firewall::rules::trial::Trial;
+    let outcome = match trial {
+        Trial::Holds => FirewallTrial::Holds,
+        Trial::Refused(_) => FirewallTrial::Refused,
+        Trial::Untested(_) => FirewallTrial::Untested,
+    };
+    let tags = [tag("outcome", outcome)];
+    counter("node_mgr.firewall_rules.assignment_trial", 1, &tags);
 }

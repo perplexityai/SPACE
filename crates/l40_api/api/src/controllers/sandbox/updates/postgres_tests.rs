@@ -1,83 +1,84 @@
-//! End-to-end coverage for the PATCH update path: an `UpdateSandboxRequest`
-//! through `SandboxController::update`, into the sandbox store's
-//! `update_desired_state`, and back out through the api's read path.
-//!
-//! Scope note: only the `metadata` branch is reachable here. The resources
-//! branch calls `control_runtime_client` and drives the guest before it
-//! persists, so it needs a live runtime or a substrate mock — its column
-//! behaviour is covered at the store verb instead, and its vCPU allocation
-//! across a cold restart in the `kubernetes` submodule, against a simulated
-//! worker. `auto_lifecycle` and `network_policy` are untouched by this
-//! migration and keep their own SQL.
+//! Postgres coverage for the access-idle timeout update, and the update-path
+//! sandbox fixtures that `update_request`'s tests share.
 
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_common_core::types::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::SandboxMetadata;
+use sqlx::PgPool;
 
 use super::*;
-use crate::models::{SandboxMetadata, SandboxMetadataValue, User};
-use pplx_space_db_test_fixtures::pg_test_db;
+use crate::models::User;
 use pplx_space_feature_flags::{FeatureFlagClient, SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
-async fn insert_actor(pool: &PgPool) -> TestResult<User> {
+pub(in crate::controllers::sandbox) async fn insert_actor(pool: &PgPool) -> TestResult<User> {
     let org_id = OrgId::new();
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Sandbox Update Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("sandbox-update-{org_id}"))
-    .execute(pool)
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id: org_id,
+            name: "Sandbox Update Test".to_string(),
+            slug: format!("sandbox-update-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    Ok(sqlx::query_as::<_, User>(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Sandbox Update Test', $3, 'member')
-         RETURNING id, email, password_hash, display_name, org_id, role, owner_source,
-                   created_at, updated_at"
-    ))
-    .bind(user_id)
-    .bind(format!("sandbox-update-{user_id}@example.com"))
-    .bind(org_id)
-    .fetch_one(pool)
+    Ok(pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("sandbox-update-{user_id}@example.com"),
+            password_hash: "unused".to_string(),
+            display_name: "Sandbox Update Test".to_string(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?)
 }
 
-/// Seed a sandbox and return it as the controller sees it.
-async fn seed_sandbox(pool: &PgPool, actor: &User) -> TestResult<Sandbox> {
-    let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-             (id, name, user_id, org_id, managed_by, lifecycle, placement,
-              vcpu, memory_mib, network_policy_generation)
-         VALUES ($1, 'update-path', $2, $3, 'k8s', 'started', 'unplaced', 2, 512, 1)"
-    ))
-    .bind(id)
-    .bind(actor.id)
-    .bind(actor.org_id)
-    .execute(pool)
-    .await?;
-    Ok(fetch_sandbox(pool, id)
-        .await?
-        .expect("seeded sandbox must be readable"))
-}
-
-fn metadata_request(metadata: Option<SandboxMetadata>) -> UpdateSandboxRequest {
-    UpdateSandboxRequest {
-        metadata,
-        vcpu: None,
-        memory_mib: None,
-        pids_max: None,
-        auto_lifecycle: None,
-        network_policy: None,
+/// The update path's sandbox, `update-path` with 2 vCPU and 512 MiB unless
+/// `resources` says otherwise, owned by `actor`.
+pub(in crate::controllers::sandbox) fn update_path_create<'a>(
+    id: SandboxId,
+    actor: &User,
+    managed_by: &'a str,
+    resources: (i32, i32),
+    policy: &'a AutoLifecyclePolicy,
+) -> sandbox_store::SandboxCreate<'a> {
+    static ENV: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    static METADATA: SandboxMetadata = SandboxMetadata::new();
+    let (vcpu, memory_mib) = resources;
+    sandbox_store::SandboxCreate {
+        id,
+        name: Some("update-path"),
+        user_id: actor.id,
+        org_id: actor.org_id,
+        managed_by,
+        template: "seed",
+        content_hash: "hash-seed",
+        vcpu: Some(vcpu),
+        memory_mib: Some(memory_mib),
+        disk_mib: None,
+        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+        env: &ENV,
+        metadata: &METADATA,
+        auto_lifecycle: policy,
+        network_policy_override_json: None,
+        egress_profiles: &[],
+        activating_client_id: None,
     }
 }
 
-#[cfg(feature = "kubernetes")]
-mod kubernetes;
-
 // Runtime tests seed their Direct route and simulated worker explicitly.
-fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
+pub(in crate::controllers::sandbox) fn direct_sandbox_controller(
+    pool: &PgPool,
+) -> SandboxController {
     SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
         crate::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
     ))
@@ -85,48 +86,102 @@ fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
 
 /// Seeds a sandbox in `lifecycle` with `policy` stored. With a worker, the row
 /// is a placed Direct sandbox with route identity and execution generation 7,
-/// running on that simulated worker. Without one, it is `seed_sandbox`'s
-/// evidence-free unplaced row on `managed_by`.
+/// running on that simulated worker. Without one, a Direct row `started`,
+/// `paused` or `stopped` is adopted onto a Direct node of its own (no
+/// Direct writer leaves those lifecycles with no node: a start or resume
+/// places the row, and a stop keeps its node), and any other row is an
+/// unplaced row on `managed_by`, inserted `creating` as a create does.
 async fn seed_timeout_sandbox(
     pool: &PgPool,
     actor: &User,
     lifecycle: &str,
     policy: &AutoLifecyclePolicy,
-    managed_by: pplx_space_common_core::types::SubstrateKind,
+    managed_by: pplx_space_node_model::SubstrateKind,
     running_on: Option<(
-        pplx_space_common_core::types::NodeId,
+        pplx_space_accounts::NodeId,
         &pplx_space_node_api_sim::SimWorkerHarness,
     )>,
 ) -> TestResult<Sandbox> {
-    let sandbox = seed_sandbox(pool, actor).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = $2, auto_lifecycle_json = $3,
-            active_node_id = $4, placement = $5, managed_by = $6 WHERE id = $1"
-    ))
-    .bind(sandbox.id)
-    .bind(lifecycle)
-    .bind(sqlx::types::Json(policy))
-    .bind(running_on.map(|(node, _)| node))
-    .bind(if running_on.is_some() {
-        "on_node"
-    } else {
-        "unplaced"
-    })
-    .bind(managed_by)
-    .execute(pool)
-    .await?;
-    if let Some((node, worker)) = running_on {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind,
-              execution_generation, activation_attempt_id)
-             VALUES ($1, 7, $2, 'space', 7, $3)"
-        ))
-        .bind(sandbox.id)
-        .bind(node)
-        .bind(uuid::Uuid::now_v7())
-        .execute(pool)
+    let id = SandboxId::new();
+    let create = update_path_create(id, actor, managed_by.as_str(), (2, 512), policy);
+    let direct_on_node = managed_by == pplx_space_node_model::SubstrateKind::Space
+        && matches!(lifecycle, "started" | "paused" | "stopped");
+    let seeded = if let Some((node, _)) = running_on {
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
+        "paused"
+    } else if direct_on_node {
+        let node = pplx_space_accounts::NodeId::new();
+        pplx_space_node_registration_store::direct::registry::register_node(
+            pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("10.0.0.2"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
+        sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, Some(node)).await?;
+        "paused"
+    } else {
+        sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;
+        "creating"
+    };
+    use sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    let stamp = |stamp| stamp_action_lifecycle(pool, id, stamp);
+    let moved = match (seeded, lifecycle) {
+        (_, lifecycle) if lifecycle == seeded => true,
+        ("creating", "created") => {
+            sandbox_store::create::finalize_created(
+                pool, id, "created", "unplaced", None, true, None,
+            )
+            .await?
+        }
+        ("creating" | "paused", "started") => stamp(ActionStamp::Resume).await?,
+        ("paused", "stopped") => stamp(ActionStamp::Stop).await?,
+        ("creating", "paused") => stamp(ActionStamp::Pause).await?,
+        ("creating", "stopped") => stamp(ActionStamp::Stop).await?,
+        ("creating", "suspended") if managed_by == pplx_space_node_model::SubstrateKind::Space => {
+            stamp(ActionStamp::Suspend).await?
+        }
+        ("creating", "deleting") => {
+            sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, id).await?;
+            true
+        }
+        _ => {
+            // Values no verb chain reaches on this row (transient values,
+            // claims and give-ups whose writers also write leases, markers or
+            // executions, and the tombstone) keep one raw lifecycle write.
+            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, id, lifecycle).await?;
+            true
+        }
+    };
+    if !moved {
+        return Err(format!("the seeded {seeded} row moves to {lifecycle}").into());
+    }
+    let sandbox = fetch_sandbox(pool, id)
+        .await?
+        .ok_or("seeded sandbox must be readable")?;
+    if let Some((node, worker)) = running_on {
+        let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+            sandbox.id,
+            pplx_space_sandbox_model::RouteGeneration::new(7)?,
+            node,
+            pplx_space_node_model::NodeManagedBy::Space,
+            pplx_space_sandbox_model::ExecutionGeneration::new(7)?,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(uuid::Uuid::now_v7()),
+            None,
+        )?;
+        if !pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *pool.acquire().await?,
+            &route,
+        )
+        .await?
+        {
+            return Err("a sandbox with no stored route accepts its first".into());
+        }
         let id = sandbox.id.to_string();
         worker.state().ensure_default_running(&id).await?;
         worker
@@ -139,6 +194,18 @@ async fn seed_timeout_sandbox(
             .await?;
     }
     Ok(sandbox)
+}
+
+/// The sandbox's response row. A write to any `sandboxes` column bumps
+/// `updated_at` (the `sandboxes_set_updated_at` trigger), except one that
+/// changes only the idle-tracking columns it ignores, and the response row
+/// carries `updated_at` and each of those.
+async fn row_snapshot(pool: &PgPool, id: SandboxId) -> TestResult<serde_json::Value> {
+    Ok(serde_json::to_value(
+        fetch_sandbox(pool, id)
+            .await?
+            .ok_or("seeded sandbox missing")?,
+    )?)
 }
 
 /// Runs one timeout update while another transaction holds the sandbox row
@@ -173,7 +240,7 @@ async fn timeout_update_under_row_lock(
         async {
             let result = controller
                 .set_access_idle_timeout(
-                    pool,
+                    &Db::from(pool.clone()),
                     sandbox,
                     timeout_secs,
                     prost_types::Timestamp {
@@ -228,12 +295,12 @@ struct TimeoutLockFixture {
     absent: FeatureFlagClient,
     controller: SandboxController,
     policy: AutoLifecyclePolicy,
-    node: pplx_space_common_core::types::NodeId,
+    node: pplx_space_accounts::NodeId,
     worker: pplx_space_node_api_sim::SimWorkerHarness,
 }
 
 async fn timeout_lock_fixture() -> TestResult<TimeoutLockFixture> {
-    use pplx_space_common_core::types::SubstrateKind;
+    use pplx_space_node_model::SubstrateKind;
     // The lock holder, the lock-wait observer and the update each need a
     // connection.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
@@ -245,25 +312,32 @@ async fn timeout_lock_fixture() -> TestResult<TimeoutLockFixture> {
     let absent = FeatureFlagClient::disabled();
     let controller = direct_sandbox_controller(&db.pool).with_feature_flags(enabled.clone());
     let policy = crate::e2b::auto_lifecycle_policy(90, true, false);
-    let node = pplx_space_common_core::types::NodeId::new();
+    let node = pplx_space_accounts::NodeId::new();
     let worker = pplx_space_node_api_sim::SimWorkerHarness::builder(node.to_string())
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', $2, 'registered')"
-    ))
-    .bind(node)
-    .bind(SubstrateKind::Space)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: SubstrateKind::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &serde_json::json!({}),
+        },
+    )
     .await?;
     Ok(TimeoutLockFixture {
         db,
@@ -288,7 +362,7 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
     #[case] lifecycle: &str,
     #[case] decision: &str,
 ) -> TestResult {
-    use pplx_space_common_core::types::SubstrateKind;
+    use pplx_space_node_model::SubstrateKind;
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -311,11 +385,7 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
         started.then_some((node, &worker)),
     )
     .await?;
-    let before: serde_json::Value =
-        sqlx::query_scalar(sql!("SELECT to_jsonb(s) FROM sandboxes s WHERE id = $1"))
-            .bind(sandbox.id)
-            .fetch_one(&db.pool)
-            .await?;
+    let before = row_snapshot(&db.pool, sandbox.id).await?;
     // Runtime requests encode whole seconds; keep their budget above one
     // second while the stored-only lock check uses 500ms.
     let budget = if started {
@@ -334,11 +404,7 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
         matches!(result?, AccessIdleTimeoutOutcome::Applied),
         started
     );
-    let after: serde_json::Value =
-        sqlx::query_scalar(sql!("SELECT to_jsonb(s) FROM sandboxes s WHERE id = $1"))
-            .bind(sandbox.id)
-            .fetch_one(&db.pool)
-            .await?;
+    let after = row_snapshot(&db.pool, sandbox.id).await?;
     assert_eq!(after, before);
     if started {
         let record = worker.state().get(&sandbox.id.to_string()).await?;
@@ -406,7 +472,7 @@ async fn an_ineligible_timeout_update_waits_for_the_row_lock(
     #[case] call: Call,
     #[case] decision: &str,
 ) -> TestResult {
-    use pplx_space_common_core::types::SubstrateKind;
+    use pplx_space_node_model::SubstrateKind;
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -486,211 +552,5 @@ async fn an_ineligible_timeout_update_waits_for_the_row_lock(
             "{case}: the worker must not be reached"
         );
     }
-    Ok(())
-}
-
-/// The whole path: request in, row written, and the value visible through
-/// the api's own read. Every metadata value variant is exercised, because
-/// the document is an untagged enum and this is the layer where a number or
-/// boolean would silently become a string.
-#[tokio::test(flavor = "current_thread")]
-async fn update_persists_metadata_and_reads_it_back() -> TestResult {
-    let db = pg_test_db().await?;
-    let actor = insert_actor(&db.pool).await?;
-    let sandbox = seed_sandbox(&db.pool, &actor).await?;
-    let controller = direct_sandbox_controller(&db.pool);
-
-    let metadata: SandboxMetadata = [
-        (
-            "team".to_string(),
-            SandboxMetadataValue::String("core".to_string()),
-        ),
-        ("retries".to_string(), SandboxMetadataValue::Number(3)),
-        ("pinned".to_string(), SandboxMetadataValue::Bool(true)),
-    ]
-    .into_iter()
-    .collect();
-
-    let generation = controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(metadata.clone())),
-            None,
-        )
-        .await?;
-    assert!(
-        generation.is_none(),
-        "a metadata-only patch must not touch the network policy generation"
-    );
-
-    let reread = fetch_sandbox(&db.pool, sandbox.id)
-        .await?
-        .expect("sandbox still present");
-    assert_eq!(reread.metadata.0, metadata);
-    // The patch names metadata only; the seeded resources must not move.
-    assert_eq!(reread.vcpu, Some(2));
-    assert_eq!(reread.memory_mib, Some(512));
-    Ok(())
-}
-
-/// An empty request writes nothing at all — no branch of `update` runs.
-#[tokio::test(flavor = "current_thread")]
-async fn update_with_no_fields_leaves_the_row_alone() -> TestResult {
-    let db = pg_test_db().await?;
-    let actor = insert_actor(&db.pool).await?;
-    let sandbox = seed_sandbox(&db.pool, &actor).await?;
-    let controller = direct_sandbox_controller(&db.pool);
-
-    let before = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    controller
-        .update(&db.pool, &sandbox, sandbox.id, metadata_request(None), None)
-        .await?;
-
-    let after = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    assert_eq!(after.metadata.0, before.metadata.0);
-    assert_eq!(after.vcpu, before.vcpu);
-    assert_eq!(after.memory_mib, before.memory_mib);
-    assert_eq!(
-        after.updated_at, before.updated_at,
-        "a request with no fields must not stamp updated_at"
-    );
-    Ok(())
-}
-
-/// The `updated_at` behaviour change, asserted at the layer callers see.
-/// The replaced inline SQL wrote `updated_at = NOW()`, which made
-/// `sandboxes_set_updated_at` return early and stamp the row even when the
-/// document was identical. Leaving the column to the trigger means an
-/// idempotent PATCH no longer moves it, while a real edit still does.
-#[tokio::test(flavor = "current_thread")]
-async fn update_metadata_bumps_updated_at_only_on_a_real_change() -> TestResult {
-    let db = pg_test_db().await?;
-    let actor = insert_actor(&db.pool).await?;
-    let sandbox = seed_sandbox(&db.pool, &actor).await?;
-    let controller = direct_sandbox_controller(&db.pool);
-
-    let metadata: SandboxMetadata = [(
-        "team".to_string(),
-        SandboxMetadataValue::String("core".to_string()),
-    )]
-    .into_iter()
-    .collect();
-
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(metadata.clone())),
-            None,
-        )
-        .await?;
-    let first = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-
-    // Same document again.
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(metadata)),
-            None,
-        )
-        .await?;
-    let repeated = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    assert_eq!(
-        repeated.updated_at, first.updated_at,
-        "an idempotent PATCH must not bump updated_at"
-    );
-
-    // A genuine edit.
-    let changed: SandboxMetadata = [(
-        "team".to_string(),
-        SandboxMetadataValue::String("platform".to_string()),
-    )]
-    .into_iter()
-    .collect();
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(changed)),
-            None,
-        )
-        .await?;
-    let edited = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    assert!(
-        edited.updated_at > first.updated_at,
-        "a real change must bump updated_at"
-    );
-    Ok(())
-}
-
-/// Metadata replaces wholesale rather than merging, and an empty document is
-/// a value a caller can actually write.
-#[tokio::test(flavor = "current_thread")]
-async fn update_metadata_replaces_the_whole_document() -> TestResult {
-    let db = pg_test_db().await?;
-    let actor = insert_actor(&db.pool).await?;
-    let sandbox = seed_sandbox(&db.pool, &actor).await?;
-    let controller = direct_sandbox_controller(&db.pool);
-
-    let seeded: SandboxMetadata = [
-        (
-            "team".to_string(),
-            SandboxMetadataValue::String("core".to_string()),
-        ),
-        (
-            "env".to_string(),
-            SandboxMetadataValue::String("prod".to_string()),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(seeded)),
-            None,
-        )
-        .await?;
-
-    let replacement: SandboxMetadata = [(
-        "team".to_string(),
-        SandboxMetadataValue::String("platform".to_string()),
-    )]
-    .into_iter()
-    .collect();
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(replacement.clone())),
-            None,
-        )
-        .await?;
-    let after = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    assert_eq!(
-        after.metadata.0, replacement,
-        "the patch replaces the document; `env` must be gone, not merged"
-    );
-
-    controller
-        .update(
-            &db.pool,
-            &sandbox,
-            sandbox.id,
-            metadata_request(Some(SandboxMetadata::new())),
-            None,
-        )
-        .await?;
-    let cleared = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
-    assert!(cleared.metadata.0.is_empty());
     Ok(())
 }

@@ -254,8 +254,14 @@ run_timed_side_check() {
 # long as nextest, so neither outlasts it. Once both lanes have ended, each
 # check's log is printed whole, doctests first. Every check runs even when
 # another fails; the first failure in that order is returned.
+#
+# Every nextest run here uses the side-checks profile (.config/nextest.toml).
+# Under the default one it would write target/nextest/default/junit.xml
+# whatever CARGO_TARGET_DIR says, and a side run ending after the workspace
+# run would replace the report the duration check reads next.
 run_side_checks() {
     local target_dir="$1"
+    local -x NEXTEST_PROFILE=side-checks
     local isolation_job
     local doctest_status=0
     local m1_status=0

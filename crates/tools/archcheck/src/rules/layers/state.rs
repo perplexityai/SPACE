@@ -94,6 +94,11 @@ impl<'a> State<'a> {
         }
         let mut owners: Declarers<'a> = BTreeMap::new();
         for member in graph.members.values() {
+            // A coordinator owns no tables: `layers.coordinators` reports its
+            // declaration, which leaves an unowned table unowned.
+            if member.is_coordinator() {
+                continue;
+            }
             let Some(declarations) = &member.krate.state else {
                 continue;
             };
@@ -208,11 +213,9 @@ impl StoreWrite<'_> {
 }
 
 /// Whether `member` is a storage helper: an `l10_foundation` crate that
-/// `[rules.layers.storage] helpers` lists and `legacy` doesn't.
+/// `[rules.layers.storage] helpers` lists.
 fn is_helper(layers: &LayersConfig, member: &Member<'_>) -> bool {
-    member.layer == Some(Layer::Foundation)
-        && layers.storage.helpers.contains(member.name())
-        && !layers.legacy.contains(member.name())
+    member.layer == Some(Layer::Foundation) && layers.storage.helpers.contains(member.name())
 }
 
 /// Every write head in each store's and storage helper's production Rust
@@ -333,7 +336,7 @@ fn qualified((namespace, table): &Key) -> String {
 
 /// `db/<catalog>`, the catalog directory of `namespace`.
 fn catalog_dir(namespace: &str) -> String {
-    let catalog = namespace.strip_prefix("sqlite.").unwrap_or(namespace);
+    let catalog = namespace.trim_prefix("sqlite.");
     format!("{CATALOGS_DIR}/{catalog}")
 }
 
@@ -343,9 +346,22 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
     };
     let mut findings = Vec::new();
     for member in graph.members.values() {
+        // A coordinator owns no tables; `layers.coordinators` reports its
+        // declaration.
+        if member.is_coordinator() {
+            continue;
+        }
         let is_store = member.layer == Some(Layer::Storage);
         let Some(declarations) = &member.krate.state else {
             if is_store {
+                // A near miss of a test-fixtures crate's name.
+                let rename = if member.name().ends_with("-fixtures") {
+                    " If it holds only test fixtures, rename it \
+                     pplx-space-<area>-test-fixtures, at <area>/test/fixtures, and archcheck \
+                     checks it as test support."
+                } else {
+                    ""
+                };
                 findings.push(finding(
                     member,
                     member.krate.name_line,
@@ -355,7 +371,7 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
                          reaches and the tables it owns there, as `{POSTGRES} = [\"<table>\"]` \
                          or `sqlite.<database> = [\"<table>\"]`: an empty list for a database \
                          whose tables it doesn't own, or an empty table for a store without a \
-                         database.",
+                         database.{rename}",
                         member.name()
                     ),
                 ));
@@ -363,19 +379,24 @@ fn declarations(mode: Mode, graph: &Graph<'_>, state: &State<'_>) -> Vec<Finding
             continue;
         };
         if !is_store {
-            let layer = member
-                .layer
-                .map_or("no layer".to_owned(), |layer| layer.to_string());
-            findings.push(finding(
-                member,
-                declarations.line,
+            let detail = if member.is_test_fixtures() {
+                format!(
+                    ": {} has a [package.metadata.space.state], but {}. Remove it.",
+                    member.name(),
+                    member.layer_text("which declares no state", "")
+                )
+            } else {
+                let layer = member
+                    .layer
+                    .map_or("no layer".to_owned(), |layer| layer.to_string());
                 format!(
                     ": {} ({layer}) has a [package.metadata.space.state], but only l30_storage \
-                     crates own tables. Move the declaration, with the SQL that \
-                     writes those tables, into the store that owns them, or remove it.",
+                     crates own tables. Move the declaration, with the SQL that writes those \
+                     tables, into the store that owns them, or remove it.",
                     member.name()
-                ),
-            ));
+                )
+            };
+            findings.push(finding(member, declarations.line, detail));
             continue;
         }
         for namespace in declarations.namespaces() {
@@ -474,27 +495,37 @@ fn store_write_findings(mode: Mode, state: &State<'_>, writes: &[StoreWrite<'_>]
         } else {
             declared
         };
-        if candidates.iter().any(|key| state.may_write(key, name)) {
+        if !write.member.is_coordinator() && candidates.iter().any(|key| state.may_write(key, name))
+        {
             continue;
         }
         let Some(key) = candidates.first() else {
             continue;
         };
         let owners = list(&state.owner_names(key), 5);
-        let whose = if undeclared {
+        let detail = if write.member.is_coordinator() {
+            // A coordinator holds no SQL: no declaration or grant lets it
+            // write a store's table.
             format!(
-                "a table {owners} owns in a database {name} doesn't declare, and {name} is not \
-                 its co-writer"
+                ": {name} writes {} here ({} {}), but {owners} owns that table, and a coordinator \
+                 holds no SQL. Move the statement into {owners} as a verb, and call it from \
+                 {name}'s transaction. See {GUIDE}.",
+                qualified(key),
+                write.head,
+                key.1,
             )
         } else {
-            format!("but {owners} owns that table, and {name} is neither its owner nor a co-writer")
-        };
-        findings.push(Finding {
-            rule: RULE,
-            instance: Some("state".to_owned()),
-            behaviour: "writes",
-            path: write.path.to_owned(),
-            detail: format!(
+            let whose = if undeclared {
+                format!(
+                    "a table {owners} owns in a database {name} doesn't declare, and {name} is \
+                     not its co-writer"
+                )
+            } else {
+                format!(
+                    "but {owners} owns that table, and {name} is neither its owner nor a co-writer"
+                )
+            };
+            format!(
                 ": {name} writes {} here ({} {}), {whose}. Move the statement into {owners} and \
                  call it from there; or, for an approved co-writer, add \"{name}\" to {} in \
                  [rules.{RULE}.state.co_writers.{}] in {CONFIG_FILE}, a policy change that \
@@ -504,7 +535,14 @@ fn store_write_findings(mode: Mode, state: &State<'_>, writes: &[StoreWrite<'_>]
                 key.1,
                 key.1,
                 key.0,
-            ),
+            )
+        };
+        findings.push(Finding {
+            rule: RULE,
+            instance: Some("state".to_owned()),
+            behaviour: "writes",
+            path: write.path.to_owned(),
+            detail,
             mode,
             location: Location {
                 path: write.path.to_owned(),
@@ -586,12 +624,16 @@ fn stale_grants(
             } else {
                 match graph.member(store) {
                     None => "no workspace member has this name".to_owned(),
-                    Some(member) if member.layer != Some(Layer::Storage) => {
-                        let layer = member
-                            .layer
-                            .map_or("no layer".to_owned(), |layer| layer.to_string());
-                        format!("it is not a store: its layer is {layer}, not l30_storage")
+                    Some(member) if member.is_coordinator() => {
+                        "it is a coordinator, which owns and writes no tables".to_owned()
                     }
+                    Some(member) if member.layer != Some(Layer::Storage) => format!(
+                        "it is not a store: {}",
+                        member.layer_text(
+                            "whose SQL the state checks don't read",
+                            ", not l30_storage"
+                        )
+                    ),
                     Some(_) if !state.owners.contains_key(&key) => {
                         format!("no store owns {}", qualified(&key))
                     }

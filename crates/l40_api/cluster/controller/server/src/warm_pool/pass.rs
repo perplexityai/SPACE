@@ -8,9 +8,9 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfigStage {
     DeleteMismatchedOpenSlots,
+    EvictSlotsOnCordonedNodes,
     ObserveReadySlots,
     ObserveWarmingSlots,
-    EvictSlotsOnCordonedNodes,
     DeleteExcessOpenSlots,
     SlotCounts,
 }

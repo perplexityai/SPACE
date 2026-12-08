@@ -3,8 +3,6 @@
 
 use std::fmt;
 
-use crate::db::{Connection, Result};
-use rusqlite::params;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Value, ValueRef};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,80 +81,6 @@ pub(super) fn diagnostic_column(row: &rusqlite::Row<'_>, index: usize) -> rusqli
     diagnostic_text(value).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(index, data_type, Box::new(InvalidTimestamp))
     })
-}
-
-/// Convert the only manager table historically written with SQLite's UTC text
-/// default. A fixed rowid ceiling prevents new scopes extending a sweep forever;
-/// malformed evidence is retained and cannot prevent later rows being visited.
-#[derive(Debug)]
-pub struct RestoreScopeTimestampScan {
-    next: i64,
-    through: Option<i64>,
-}
-
-impl Default for RestoreScopeTimestampScan {
-    fn default() -> Self {
-        Self {
-            next: i64::MIN,
-            through: None,
-        }
-    }
-}
-
-impl RestoreScopeTimestampScan {
-    pub fn next_batch(&mut self, conn: &Connection) -> Result<usize> {
-        let result = self.normalize_batch(conn);
-        if result.is_err() {
-            *self = Self::default();
-        }
-        result
-    }
-
-    fn normalize_batch(&mut self, conn: &Connection) -> Result<usize> {
-        let tx = super::immediate_transaction(conn)?;
-        if self.through.is_none() {
-            self.through = tx.query_row(
-                "SELECT MAX(rowid) FROM sandbox_restore_transfer_scopes",
-                [],
-                |row| row.get(0),
-            )?;
-        }
-        let Some(through) = self.through else {
-            return Ok(0);
-        };
-        let rows = {
-            let mut statement = tx.prepare_cached(
-                "SELECT rowid, created_at FROM sandbox_restore_transfer_scopes
-                 WHERE rowid >= ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128",
-            )?;
-            statement
-                .query_map(params![self.next, through], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Value>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut changed = 0;
-        for (rowid, raw) in &rows {
-            // Decimal TEXT already uses the right units. Do not rewrite it for
-            // cosmetic differences such as leading zeroes or storage affinity.
-            if let Value::Text(text) = raw
-                && text.contains('-')
-                && let Ok(timestamp) = EpochSeconds::decode(raw)
-            {
-                changed += tx.execute(
-                    "UPDATE sandbox_restore_transfer_scopes SET created_at = ?1
-                     WHERE rowid = ?2 AND created_at IS ?3",
-                    params![timestamp.get(), rowid, raw],
-                )?;
-            }
-        }
-        tx.commit()?;
-        match rows.last() {
-            Some((last, _)) if rows.len() == 128 && *last < through => self.next = last + 1,
-            _ => *self = Self::default(),
-        }
-        Ok(changed)
-    }
 }
 
 #[cfg(test)]

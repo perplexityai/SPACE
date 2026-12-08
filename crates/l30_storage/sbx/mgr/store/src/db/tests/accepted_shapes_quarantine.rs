@@ -9,19 +9,19 @@
 //! adoption statement itself.
 
 use crate::db::Connection;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, LocalArtifactId, SandboxCleanupEpisodeId, SandboxId,
-    SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
-    TransferScopeId,
+use pplx_space_sandbox_model::{
+    SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
+    SandboxQuarantineSource,
 };
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, TransferScopeId};
 use rusqlite::params;
 
 use super::state_write_fixtures::{
     Cell, ExpectedDiff, NULL, as_synthetic_orphan, assert_accepts, backdate, decorate,
-    execution_metadata, generation, insert_row, int, pinned, quarantine_history_entered,
-    quarantine_state_entered, receipt_cleared, restore_source, seed_receipt, seed_runtime,
-    seed_teardown_job, set_suspend_pin, snapshot_path, suspend_artifact_inserted,
-    teardown_job_failed, text, with_sandbox_params,
+    execution_metadata, generation, insert_row, int, pinned, quarantine_state_entered,
+    receipt_cleared, restore_source, seed_receipt, seed_runtime, seed_teardown_job,
+    set_suspend_pin, snapshot_path, suspend_artifact_inserted, teardown_job_failed, text,
+    with_sandbox_params,
 };
 use crate::db::{
     ClaimedQuarantineRecoveryCandidate, PauseFailedRecoveryTarget, PlanRejectionRunEffect,
@@ -70,15 +70,6 @@ fn claim_only_candidate(conn: &Connection) -> ClaimedQuarantineRecoveryCandidate
         .unwrap()
 }
 
-fn quarantine_id(conn: &Connection, id: &str) -> String {
-    conn.query_row(
-        "SELECT quarantine_id FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
-        params![id],
-        |row| row.get(0),
-    )
-    .unwrap()
-}
-
 #[test]
 fn entering_quarantine_records_the_episode_and_clears_transition_evidence() {
     let conn = test_conn();
@@ -123,10 +114,6 @@ fn entering_quarantine_records_the_episode_and_clears_transition_evidence() {
             .inserted(
                 "sandbox_quarantine_state",
                 quarantine_state_entered(&started, "started", reason, "probe failed"),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&started, reason, "probe failed"),
             ),
     );
 
@@ -159,42 +146,11 @@ fn entering_quarantine_records_the_episode_and_clears_transition_evidence() {
                 "launch failed",
             )
         },
-        ExpectedDiff::new()
-            .sandbox(&restoring, cells)
-            .inserted(
-                "sandbox_quarantine_state",
-                quarantine_state_entered(&restoring, "restoring", launch, "launch failed"),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&restoring, launch, "launch failed"),
-            ),
+        ExpectedDiff::new().sandbox(&restoring, cells).inserted(
+            "sandbox_quarantine_state",
+            quarantine_state_entered(&restoring, "restoring", launch, "launch failed"),
+        ),
     );
-}
-
-fn history_recorded(
-    id: &str,
-    quarantine_id: &str,
-    action: &str,
-    reason: SandboxQuarantineReasonCode,
-    message: &str,
-) -> Vec<(&'static str, Cell)> {
-    vec![
-        ("id", Cell::Fresh),
-        ("quarantine_id", text(quarantine_id)),
-        ("sandbox_id", text(id)),
-        ("occurred_at", Cell::NowText),
-        ("source", text("sbx_manager")),
-        ("action", text(action)),
-        ("reason_code", text(reason.as_str())),
-        ("message", text(message)),
-        ("next_action", NULL),
-        ("next_action_after", NULL),
-        ("attempt_count", NULL),
-        ("claim_token", NULL),
-        ("evidence_json", text("{}")),
-        ("error", NULL),
-    ]
 }
 
 #[test]
@@ -209,7 +165,6 @@ fn pause_failure_recovery_settles_the_row_and_retires_its_episode() {
         quarantine(&conn, &id, SandboxState::Pausing, reason, "pause failed");
         seed_receipt(&conn, &id, SandboxState::Started);
         backdate(&conn, &id);
-        let quarantine_id = quarantine_id(&conn, &id);
         assert_accepts(
             action,
             &conn,
@@ -233,17 +188,7 @@ fn pause_failure_recovery_settles_the_row_and_retires_its_episode() {
                         ("updated_at", Cell::NowText),
                     ],
                 )
-                .deleted("sandbox_quarantine_state", ("sandbox_id", &id))
-                .inserted(
-                    "sandbox_quarantine_history",
-                    history_recorded(
-                        &id,
-                        &quarantine_id,
-                        action,
-                        reason,
-                        "runtime state became definitive after pause failure",
-                    ),
-                ),
+                .deleted("sandbox_quarantine_state", ("sandbox_id", &id)),
         );
     }
 }
@@ -446,16 +391,7 @@ fn adopted_recovery_completion_settles_suspended_and_retires_the_quarantine() {
         QuarantineAdoptionOutcome::Adopted
     );
     backdate(&conn, &id);
-    let quarantine_id = quarantine_id(&conn, &id);
     let reason = SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
-    let mut history = history_recorded(
-        &id,
-        &quarantine_id,
-        "recovered_to_suspended",
-        reason,
-        "canonical suspend artifact validated after runtime cleanup",
-    );
-    history[0].1 = text(cleanup_id.to_string());
     // The full suspend pin keeps the generation as the restore's proof.
     assert_accepts(
         "adopted completion",
@@ -485,7 +421,6 @@ fn adopted_recovery_completion_settles_suspended_and_retires_the_quarantine() {
                 ],
             )
             .deleted("sandbox_cleanup_episodes", ("sandbox_id", &id))
-            .deleted("sandbox_quarantine_state", ("sandbox_id", &id))
-            .inserted("sandbox_quarantine_history", history),
+            .deleted("sandbox_quarantine_state", ("sandbox_id", &id)),
     );
 }

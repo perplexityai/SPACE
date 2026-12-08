@@ -2,8 +2,8 @@
 //! WebSocket and SSE paths share.
 
 use super::*;
-use pplx_space_common_core::types::SandboxLifecycle;
-use pplx_space_public_api::SandboxLifecycleState;
+use pplx_space_public_api::{CommandStartField, SandboxLifecycleState};
+use pplx_space_sandbox_model::SandboxLifecycle;
 
 /// What the attach that may start a process can do with its input.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub(super) fn is_missing_guest_process(error: &StreamBridgeError) -> bool {
         error,
         StreamBridgeError::BackendStatus(status)
             if status.code() == tonic::Code::NotFound
-                && pplx_space_common_grpc::is_terminal_guest_process_error(status)
+                && pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
     )
 }
 
@@ -70,7 +70,11 @@ pub(super) async fn initial_process_stream(
         // start succeeded earlier and its binding was never persisted. The
         // process id is derived rather than discovered, so recovery does not
         // depend on that binding: connect to the existing process instead of
-        // running the command a second time.
+        // running the command a second time. A guest that predates assigned
+        // ids mints its own and never answers this, so for it only a
+        // persisted binding, or its own handling of the start's idempotency
+        // key (the session id), keeps a repeated start from running the
+        // command again.
         Err(StreamBridgeError::BackendStatus(status))
             if status.code() == tonic::Code::AlreadyExists =>
         {
@@ -111,7 +115,7 @@ pub(super) fn process_not_retained(error: StreamBridgeError) -> StreamBridgeErro
     match error {
         StreamBridgeError::BackendStatus(status)
             if status.code() == tonic::Code::NotFound
-                && pplx_space_common_grpc::is_terminal_guest_process_error(&status) =>
+                && pplx_space_rpc_status_protocol::is_terminal_guest_process_error(&status) =>
         {
             StreamBridgeError::ProcessNotRetained
         }
@@ -199,14 +203,14 @@ pub(super) fn guest_storage_full(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::ResourceExhausted
         && status
             .metadata()
-            .get(pplx_space_common_core::spaced::ERROR_REASON_METADATA_KEY)
+            .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
             .and_then(|value| value.to_str().ok())
-            == Some(pplx_space_common_core::spaced::GUEST_STORAGE_FULL)
+            == Some(pplx_space_guest_process::status::GUEST_STORAGE_FULL)
 }
 
 /// The refusal when the backend would not start work because the sandbox is
 /// not running and this attach may not wake it (see
-/// [`pplx_space_common_grpc::mark_sandbox_not_running`]).
+/// [`pplx_space_rpc_status_protocol::mark_sandbox_not_running`]).
 fn sandbox_not_running(
     error: &StreamBridgeError,
     sandbox_id: SandboxId,
@@ -214,7 +218,7 @@ fn sandbox_not_running(
     let StreamBridgeError::BackendStatus(status) = error else {
         return None;
     };
-    let state = pplx_space_common_grpc::sandbox_not_running_state(status)?;
+    let state = pplx_space_rpc_status_protocol::sandbox_not_running_state(status)?;
     // A node-local state the cluster has no name for (cleanup) is a sandbox
     // that will not run again.
     let state = state
@@ -233,7 +237,7 @@ pub(super) fn forget_route_of_refused_sandbox(
     error: &StreamBridgeError,
 ) {
     if let StreamBridgeError::BackendStatus(status) = error
-        && pplx_space_common_grpc::sandbox_not_running_state(status).is_some()
+        && pplx_space_rpc_status_protocol::sandbox_not_running_state(status).is_some()
     {
         route_cache.forget_native_session(session_id);
     }
@@ -257,8 +261,23 @@ pub(super) fn file_watch_stream_start_http_error(
         "file-watch stream is not available",
         true,
         ResponseOrigin::Node,
-        ResponseKind::BackendTransport,
+        stream_unavailable_kind(error),
     )
+}
+
+/// How an attach that falls through to `503 stream unavailable` is counted.
+/// A status the node answered, such as a refusal while the sandbox suspends,
+/// is a backend status; only a failure before any status came back, the
+/// channel or its transport, is a backend transport failure.
+pub(super) fn stream_unavailable_kind(error: &StreamBridgeError) -> ResponseKind {
+    match error {
+        StreamBridgeError::BackendStatus(status)
+            if crate::state::backend_transport_reset_reason(status).is_none() =>
+        {
+            ResponseKind::BackendStatus
+        }
+        _ => ResponseKind::BackendTransport,
+    }
 }
 
 pub(super) fn process_stream_start_http_error(
@@ -268,7 +287,7 @@ pub(super) fn process_stream_start_http_error(
     if let Some(response) = backend_refusal_http_error(error) {
         return response;
     }
-    if matches!(error, StreamBridgeError::ProcessNotRetained) {
+    if matches!(error, StreamBridgeError::ProcessNotRetained) || process_replay_expired(error) {
         return data_plane_http_error(
             StatusCode::NOT_FOUND,
             DataPlaneHttpErrorCode::NotFound,
@@ -301,38 +320,24 @@ pub(super) fn process_stream_start_http_error(
     // Guest spawn failures are terminal for this command. Retrying a missing
     // executable or working directory cannot repair it; route identity repair
     // and transport failures must keep their existing retry contract.
-    let permanent = match error {
-        StreamBridgeError::BackendStatus(status)
-            if pplx_space_common_grpc::is_terminal_guest_process_error(status) =>
-        {
-            match status.code() {
-                tonic::Code::NotFound => {
-                    Some((StatusCode::NOT_FOUND, DataPlaneHttpErrorCode::NotFound))
-                }
-                tonic::Code::InvalidArgument
-                | tonic::Code::OutOfRange
-                | tonic::Code::FailedPrecondition
-                | tonic::Code::ResourceExhausted => Some((
-                    StatusCode::BAD_REQUEST,
-                    DataPlaneHttpErrorCode::InvalidRequest,
-                )),
-                tonic::Code::PermissionDenied => {
-                    Some((StatusCode::FORBIDDEN, DataPlaneHttpErrorCode::Forbidden))
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    if let Some((status, code)) = permanent {
-        return data_plane_http_error(
-            status,
-            code,
-            "command could not be started",
-            false,
+    if let Some(not_started) = CommandNotStarted::from_error(error) {
+        observe_data_plane_http_error(
+            StatusCode::BAD_REQUEST,
             ResponseOrigin::Node,
-            ResponseKind::BackendTransport,
+            ResponseKind::BackendStatus,
         );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(DataPlaneHttpErrorEnvelope {
+                error: DataPlaneHttpError {
+                    code: DataPlaneHttpErrorCode::InvalidRequest,
+                    message: not_started.message(),
+                    retryable: false,
+                    details: not_started.details(),
+                },
+            }),
+        )
+            .into_response();
     }
     data_plane_http_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -340,8 +345,119 @@ pub(super) fn process_stream_start_http_error(
         "process event stream is not available",
         true,
         ResponseOrigin::Node,
-        ResponseKind::BackendTransport,
+        stream_unavailable_kind(error),
     )
+}
+
+/// The guest answered a repeated start whose process it no longer holds. The
+/// command may have run, so this is the process no longer being retained,
+/// not a start that failed. Guests from older templates send it untagged,
+/// and it then reads as [`CommandNotStarted`].
+fn process_replay_expired(error: &StreamBridgeError) -> bool {
+    matches!(
+        error,
+        StreamBridgeError::BackendStatus(status)
+            if status.code() == tonic::Code::FailedPrecondition
+                && status
+                    .metadata()
+                    .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+                    .and_then(|value| value.to_str().ok())
+                    == Some(pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED)
+    )
+}
+
+/// A command the sandbox refused to start for good: its executable, working
+/// directory or user cannot be used. It is the caller's request to fix, so it
+/// answers `invalid_request`, never `not_found` (which reads as the session)
+/// or `forbidden` (which reads as the token). The guest's own wording stays in
+/// the logs; the message names the cause from the field the guest tags and
+/// the status code, which guests from older templates send untagged.
+pub(super) struct CommandNotStarted {
+    field: Option<CommandStartField>,
+    code: tonic::Code,
+}
+
+impl CommandNotStarted {
+    pub(super) fn from_error(error: &StreamBridgeError) -> Option<Self> {
+        let StreamBridgeError::BackendStatus(status) = error else {
+            return None;
+        };
+        if !pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
+            || process_replay_expired(error)
+        {
+            return None;
+        }
+        let code = status.code();
+        if !matches!(
+            code,
+            tonic::Code::NotFound
+                | tonic::Code::InvalidArgument
+                | tonic::Code::OutOfRange
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::PermissionDenied
+        ) {
+            return None;
+        }
+        let field = match status
+            .metadata()
+            .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+            .and_then(|value| value.to_str().ok())
+        {
+            Some(pplx_space_guest_process::status::PROCESS_START_COMMAND) => {
+                Some(CommandStartField::Command)
+            }
+            Some(pplx_space_guest_process::status::PROCESS_START_CWD) => {
+                Some(CommandStartField::Cwd)
+            }
+            Some(pplx_space_guest_process::status::PROCESS_START_USER) => {
+                Some(CommandStartField::User)
+            }
+            _ => None,
+        };
+        Some(Self { field, code })
+    }
+
+    pub(super) fn message(&self) -> String {
+        let cause = match (self.field, self.code) {
+            (Some(CommandStartField::User), _) => "the user does not exist",
+            (Some(CommandStartField::Cwd), _) => {
+                "the working directory does not exist or is not a directory"
+            }
+            (Some(CommandStartField::Command), tonic::Code::NotFound) => {
+                "the executable was not found"
+            }
+            (Some(CommandStartField::Command), _) => "the executable cannot be run",
+            (None, tonic::Code::NotFound) => "the executable or working directory was not found",
+            (None, tonic::Code::PermissionDenied) => "permission denied",
+            (None, tonic::Code::FailedPrecondition) => {
+                "the executable or working directory cannot be used"
+            }
+            (None, _) => "the command, user, working directory or environment is invalid",
+        };
+        format!("command could not be started: {cause}")
+    }
+
+    pub(super) fn details(&self) -> Vec<pplx_space_public_api::PublicErrorDetail> {
+        [
+            Some((
+                pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY,
+                pplx_space_public_api::INVALID_REQUEST_REASON_COMMAND_NOT_STARTED,
+            )),
+            self.field.map(|field| {
+                (
+                    pplx_space_public_api::INVALID_REQUEST_FIELD_DETAIL_KEY,
+                    field.as_str(),
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| pplx_space_public_api::PublicErrorDetail {
+            key: key.to_string(),
+            value: value.to_string(),
+        })
+        .collect()
+    }
 }
 
 /// Public messages for the error frames that report a backend or internal
@@ -361,6 +477,22 @@ pub(super) fn stream_start_error_frame(
     if let Some(refusal) = sandbox_not_running(error, sandbox_id) {
         return refusal.frame();
     }
+    if process_replay_expired(error) {
+        return DataPlaneServerFrame::Error {
+            code: DataPlaneErrorCode::BackendStreamError,
+            message: PROCESS_NOT_RETAINED_MESSAGE.to_string(),
+            retryable: false,
+            details: Vec::new(),
+        };
+    }
+    if let Some(not_started) = CommandNotStarted::from_error(error) {
+        return DataPlaneServerFrame::Error {
+            code: DataPlaneErrorCode::BackendStreamError,
+            message: not_started.message(),
+            retryable: false,
+            details: not_started.details(),
+        };
+    }
     // A refusal made before anything started is retryable here as on SSE.
     if let StreamBridgeError::BackendStatus(status) = error
         && pplx_space_common_grpc::is_refused_before_start(status)
@@ -375,7 +507,7 @@ pub(super) fn stream_start_error_frame(
     let retryable = matches!(
         error,
         StreamBridgeError::BackendStatus(status)
-            if !pplx_space_common_grpc::is_terminal_guest_process_error(status)
+            if !pplx_space_rpc_status_protocol::is_terminal_guest_process_error(status)
                 && backend_stream_status_retryable(status)
     );
     // The bridge logs the error.

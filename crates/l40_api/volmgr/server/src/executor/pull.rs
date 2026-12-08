@@ -3,20 +3,6 @@
 
 use super::*;
 
-pub(super) struct DestinationPullGuard {
-    pub(super) locks: DestinationPullLocks,
-    pub(super) path: PathBuf,
-    pub(super) guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for DestinationPullGuard {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.locks
-            .remove_if(&self.path, |_path, lock| Arc::strong_count(lock) == 1);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullExistingPolicy {
@@ -75,26 +61,13 @@ pub(super) async fn cleanup_cancelled_pull_temp_paths(local_path: &Path) -> Resu
 }
 
 impl TransferExecutor {
-    pub(super) async fn lock_pull_destination(&self, local_path: &Path) -> DestinationPullGuard {
-        let path = local_path.to_path_buf();
-        let lock = self
-            .destination_pull_locks
-            .entry(path.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let guard = lock.lock_owned().await;
-        DestinationPullGuard {
-            locks: Arc::clone(&self.destination_pull_locks),
-            path,
-            guard: Some(guard),
-        }
-    }
-
     pub(super) async fn cleanup_cancelled_pull_path(
         &self,
         local_path: &Path,
     ) -> Result<(), JobError> {
-        let _destination_guard = self.lock_pull_destination(local_path).await;
+        let destination = local_path.to_path_buf();
+        let gate = self.destination_pull_locks.gate(&destination);
+        let _destination_guard = gate.lock().await;
         cleanup_cancelled_pull_temp_paths(local_path).await
     }
 
@@ -107,7 +80,9 @@ impl TransferExecutor {
         options: PullExecutionOptions<'_>,
     ) -> Result<i64, JobError> {
         let local_path = Path::new(&p.local_path);
-        let _destination_guard = self.lock_pull_destination(local_path).await;
+        let destination = local_path.to_path_buf();
+        let gate = self.destination_pull_locks.gate(&destination);
+        let _destination_guard = gate.lock().await;
         self.execute_pull_locked(job, p, creds, target, options)
             .await
     }

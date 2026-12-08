@@ -10,12 +10,12 @@
 //! inventory, including the broker-wrapped blob when applicable, race-safe via
 //! the partial unique active-KEK index.
 
-use pplx_space_sql_locator::sql;
 use std::sync::Arc;
 
-use pplx_space_common_core::{
-    types::KekProvider, types::MasterKeyIdentifier, types::OrgId, types::SandboxId,
-};
+use pplx_space_accounts::OrgId;
+use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier};
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
 use crate::intermediate_key_broker::{IntermediateKeyBrokerApi, ProviderError};
@@ -28,7 +28,7 @@ pub enum ProvisionError {
     #[error(transparent)]
     KekStore(#[from] KekStoreError),
     #[error("provisioning transaction failed: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[from] DbError),
     #[error("provisioning raced a concurrent writer and no active KEK is visible; retry")]
     LostRaceWithoutWinner,
 }
@@ -47,13 +47,13 @@ pub trait KekProvisioner: Send + Sync + 'static {
 /// [`KekProvisioner`] for [`KekProvider::IntermediateKeyBroker`]: mints a
 /// intermediate key at the broker and persists the KEK row + wrapped blob.
 pub struct IntermediateKeyProvisioner {
-    pool: sqlx::PgPool,
+    pool: Db,
     kek_store: PgKekStore,
     provider: Arc<dyn IntermediateKeyBrokerApi>,
 }
 
 impl IntermediateKeyProvisioner {
-    pub fn new(pool: sqlx::PgPool, provider: Arc<dyn IntermediateKeyBrokerApi>) -> Self {
+    pub fn new(pool: Db, provider: Arc<dyn IntermediateKeyBrokerApi>) -> Self {
         Self {
             kek_store: PgKekStore::new(pool.clone()),
             pool,
@@ -83,28 +83,22 @@ impl KekProvisioner for IntermediateKeyProvisioner {
             .await?;
 
         let mut tx = self.pool.begin().await?;
-        let inserted: Option<Uuid> = sqlx::query_scalar(sql!(
-            "INSERT INTO org_master_keys (org_id, provider, key_identifier) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (org_id) WHERE retired_at IS NULL DO NOTHING \
-             RETURNING id"
-        ))
-        .bind(org.as_uuid())
-        .bind(KekProvider::IntermediateKeyBroker.as_str())
-        .bind(issued.key_id.as_str())
-        .fetch_optional(&mut *tx)
+        let inserted: Option<Uuid> = pplx_space_byok_store::insert_active_master_key(
+            &mut tx,
+            org,
+            KekProvider::IntermediateKeyBroker,
+            &issued.key_id,
+        )
         .await?;
 
         match inserted {
             Some(cmk_id) => {
-                sqlx::query(sql!(
-                    "INSERT INTO org_branching_keys (cmk_id, org_id, wrapped_key) \
-                     VALUES ($1, $2, $3)"
-                ))
-                .bind(cmk_id)
-                .bind(org.as_uuid())
-                .bind(&issued.wrapped_key)
-                .execute(&mut *tx)
+                pplx_space_byok_store::insert_branching_key(
+                    &mut tx,
+                    cmk_id,
+                    org,
+                    &issued.wrapped_key,
+                )
                 .await?;
                 tx.commit().await?;
                 tracing::info!(
@@ -141,13 +135,13 @@ impl KekProvisioner for IntermediateKeyProvisioner {
 /// opt-in; keeping the database write here ensures API services never become
 /// key authorities, even in local development.
 pub struct InMemoryKekProvisioner {
-    pool: sqlx::PgPool,
+    pool: Db,
     kek_store: PgKekStore,
     key_identifier: MasterKeyIdentifier,
 }
 
 impl InMemoryKekProvisioner {
-    pub fn new(pool: sqlx::PgPool, key_identifier: MasterKeyIdentifier) -> Self {
+    pub fn new(pool: Db, key_identifier: MasterKeyIdentifier) -> Self {
         Self {
             kek_store: PgKekStore::new(pool.clone()),
             pool,
@@ -167,16 +161,12 @@ impl KekProvisioner for InMemoryKekProvisioner {
             return Ok(existing);
         }
 
-        let inserted: Option<Uuid> = sqlx::query_scalar(sql!(
-            "INSERT INTO org_master_keys (org_id, provider, key_identifier) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (org_id) WHERE retired_at IS NULL DO NOTHING \
-             RETURNING id"
-        ))
-        .bind(org.as_uuid())
-        .bind(KekProvider::InMemory.as_str())
-        .bind(self.key_identifier.as_str())
-        .fetch_optional(&self.pool)
+        let inserted: Option<Uuid> = pplx_space_byok_store::insert_active_master_key(
+            &self.pool,
+            org,
+            KekProvider::InMemory,
+            &self.key_identifier,
+        )
         .await?;
 
         match inserted {

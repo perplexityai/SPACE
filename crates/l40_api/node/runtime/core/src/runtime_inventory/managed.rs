@@ -4,7 +4,7 @@ use crate::artifact_store::{
     release_directory, release_directory_names,
 };
 use crate::catalog::InitialEnvironment;
-use pplx_space_common_core::types::{ArtifactComponentRoleParseError, ArtifactFormatParseError};
+use pplx_space_execution_spec::{ArtifactComponentRoleParseError, ArtifactFormatParseError};
 
 impl RuntimeInventory {
     /// Build an executable snapshot from external layouts and the sole managed
@@ -16,6 +16,32 @@ impl RuntimeInventory {
         assets: &Path,
         kernels: &Path,
     ) -> Result<Self, RuntimeInventoryError> {
+        Self::discover_with_store_hook(store, initial, vendor, assets, kernels, || {})
+    }
+
+    fn discover_with_store_hook(
+        store: &ArtifactStore,
+        initial: &InitialEnvironment,
+        vendor: &Path,
+        assets: &Path,
+        kernels: &Path,
+        before_custom_kernels: impl FnOnce(),
+    ) -> Result<Self, RuntimeInventoryError> {
+        let pre_kernels = super::PathFingerprint::directory(kernels)?;
+        let k_imgs: Vec<_> = match &pre_kernels {
+            super::PathFingerprint::DirectoryEntries(Some(es)) => es
+                .iter()
+                .filter(|n| super::kernel_candidate_version(n).is_some())
+                .map(|n| kernels.join(n).join(KERNEL_IMAGE))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let fixed = ["default/vmlinux.bin", "legacy-default/vmlinux.bin"]
+            .map(|s| kernels.join(s))
+            .into_iter()
+            .chain([assets.join("default/kernel/vmlinux.bin")]);
+        let m_fp = super::PathFingerprint::metadata;
+        let pre_files: Vec<_> = fixed.chain(k_imgs).map(|p| (p.clone(), m_fp(&p))).collect();
         let mut inventory = Self::discover(
             [RuntimeInstallationRoot::new(
                 RuntimeKind::Firecracker,
@@ -100,6 +126,7 @@ impl RuntimeInventory {
         // ancestor must invalidate the cached observation too.
         watched.extend(cache_parent.ancestors().map(Path::to_path_buf));
         watched.extend(inventory.components.iter().map(|entry| entry.path.clone()));
+        watched.extend(pre_files.iter().map(|(p, _)| p.clone()));
         // A broken preferred copy never silently selects a fallback copy.
         inventory
             .runtimes
@@ -224,7 +251,16 @@ impl RuntimeInventory {
             component.default_for_new = is_initial;
             component.legacy_default = is_initial && stock_legacy;
         }
+        before_custom_kernels();
+        let mut stage_files = Vec::new();
+        let dirs = (assets, kernels, cache_parent);
+        inventory.stage_custom_kernels(store, initial, dirs, (&mut watched, &mut stage_files));
         inventory.remember_paths(watched);
+        inventory
+            .fingerprints
+            .push((kernels.to_path_buf(), pre_kernels));
+        inventory.fingerprints.extend(pre_files);
+        inventory.fingerprints.extend(stage_files);
         Ok(inventory)
     }
 
@@ -349,7 +385,7 @@ impl RuntimeInventory {
                                 .find(|(_, component, _)| component.digest == kernel.sha256)
                             {
                                 let parsed_format = format.parse().map_err(
-                                    |source: pplx_space_common_core::types::ArtifactFormatParseError| {
+                                    |source: pplx_space_execution_spec::ArtifactFormatParseError| {
                                         RuntimeInventoryError::InvalidStaticIdentifier {
                                             field: "boot format",
                                             value: format.to_owned(),
@@ -360,6 +396,7 @@ impl RuntimeInventory {
                                 installation.metadata.format = Some(parsed_format);
                             }
                             installation.integrity = image.integrity;
+                            installation.verity = image.verity;
                             Ok::<_, RuntimeInventoryError>(installation)
                         })();
                         component.map_err(|error| {
@@ -381,6 +418,10 @@ impl RuntimeInventory {
         // A failed managed binding cannot remove or borrow a legacy installation.
         // Keep a failed entry too, so explicit requests cannot fall back to it.
         let installed = InstalledEnvironment {
+            pinned_guest_stock_kernel: environment
+                .definition()
+                .allows_pinned_guest_kernel()
+                .then(|| environment.kernel().map(|k| k.sha256)),
             runtime: runtime.map(|mut runtime| {
                 runtime.guest = environment.definition().descriptor().spec().guest;
                 runtime
@@ -394,11 +435,74 @@ impl RuntimeInventory {
                 })
             }),
         };
+        use super::PathFingerprint::{DirectoryEntries, Metadata, SymlinkMetadata};
+        use std::collections::BTreeSet;
+        let m_root = cache_parent.join("managed");
+        let in_m = |p: &&Path| p.starts_with(&m_root);
+        let prior: BTreeSet<_> = self.paths().filter(in_m).map(Path::to_path_buf).collect();
+        let rt_p = installed.runtime.iter().flat_map(|rt| rt.files.paths());
+        let cp_p = installed
+            .components
+            .iter()
+            .flatten()
+            .map(|c| c.path.as_path());
+        let par2 = |a: &&Path| a.parent().and_then(Path::parent) == Some(&m_root);
+        let root_of = |p: &Path| p.ancestors().find(par2).map(Path::to_path_buf);
+        let is_new = |p: &&Path| p.starts_with(&m_root) && !prior.contains(*p);
+        let staged_roots: Vec<_> = rt_p
+            .chain(cp_p)
+            .filter(is_new)
+            .filter_map(root_of)
+            .collect();
         self.environments
             .insert(environment.definition().reference(), installed);
-        let previous = std::mem::take(&mut self.fingerprints);
-        self.remember_paths(watched);
-        self.fingerprints.extend(previous);
+        let anc4 = |p: PathBuf| {
+            p.ancestors()
+                .take(4)
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        };
+        let env_paths: BTreeSet<_> = watched.into_iter().flat_map(anc4).collect();
+        for (p, fp) in &mut self.fingerprints {
+            let is_dir = std::fs::symlink_metadata(&*p).is_ok_and(|m| m.is_dir());
+            if p.starts_with(&m_root) && matches!(fp, SymlinkMetadata(None)) && is_dir {
+                *fp = super::PathFingerprint::symlink_metadata(p);
+            }
+        }
+        self.fingerprints.retain(|(p, fp)| {
+            let stale = matches!(fp, Metadata(None)) && p.is_dir();
+            let staged = matches!(fp, Metadata(_)) && staged_roots.iter().any(|r| p.starts_with(r));
+            !(p.starts_with(&m_root) && (stale || staged))
+        });
+        for p in env_paths {
+            if !self
+                .fingerprints
+                .iter()
+                .any(|(ep, fp)| ep == &p && matches!(fp, Metadata(_)))
+            {
+                self.fingerprints
+                    .push((p.clone(), super::PathFingerprint::metadata(&p)));
+            }
+        }
+        if let Some(k) = kernel {
+            self.custom_kernels.remove(&k.sha256);
+            let mk = m_root.join("kernels");
+            let sp = ArtifactStore::execution_kernel_path(cache_parent, k).ok();
+            let sd = sp.and_then(|s| s.parent().map(Path::to_path_buf));
+            let s_dir = sd.filter(|d| staged_roots.contains(d));
+            if let Some((_, DirectoryEntries(es))) = self
+                .fingerprints
+                .iter_mut()
+                .find(|(ep, fp)| ep == &mk && matches!(fp, DirectoryEntries(_)))
+            {
+                if mk.is_dir() && es.is_none() {
+                    *es = Some(BTreeSet::new());
+                }
+                if let Some(n) = s_dir.as_deref().and_then(Path::file_name) {
+                    es.get_or_insert_default().insert(n.to_owned());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -461,6 +565,7 @@ impl RuntimeInventory {
                     },
                     path: staged.path,
                     integrity: staged.integrity,
+                    verity: staged.verity,
                     default_for_new: false,
                     legacy_default: false,
                 })
@@ -540,9 +645,227 @@ impl RuntimeInventory {
             true,
         );
         installation.integrity = staged.integrity;
+        installation.verity = staged.verity;
         self.components.push(installation);
         Ok(())
     }
+
+    /// Stage external guest kernels into the sealed cache and rediscover sealed copies for `E1`+.
+    fn stage_custom_kernels(
+        &mut self,
+        store: &ArtifactStore,
+        initial: &InitialEnvironment,
+        (assets, kernels, cache_parent): (&Path, &Path, &Path),
+        (watched, pre_files): (&mut Vec<PathBuf>, &mut PreFiles),
+    ) {
+        let is_ext = |p: &Path| p.starts_with(kernels) || p.starts_with(assets);
+        let init_sha = initial.kernel().sha256;
+        let to_cand = |e: &ArtifactComponentInstallation| {
+            let ok = e.metadata.kind == ArtifactComponentKind::Kernel && is_ext(&e.path);
+            ok.then_some(())?;
+            let (v, d) = (e.metadata.version.clone()?, e.metadata.digest?);
+            let ok_v = d != init_sha && crate::artifact_store::store_version(&v);
+            ok_v.then(|| (v, d, e.path.clone()))
+        };
+        let candidates: Vec<_> = self.components.iter().filter_map(to_cand).collect();
+        let compiled_pins = crate::catalog::compiled_kernel_pins().unwrap_or(&[]);
+        let ctx = (store, initial, cache_parent);
+        for (ver, digest, path) in candidates {
+            let origin = CustomKernelOrigin::External(&path);
+            self.add_custom_kernel(ctx, (watched, pre_files), &ver, digest, origin);
+        }
+        use super::PathFingerprint::DirectoryEntries;
+        let (s_root, c_root) = (
+            store.kernels_root().to_path_buf(),
+            cache_parent.join("managed/kernels"),
+        );
+        for (root, is_cache) in [(s_root, false), (c_root, true)] {
+            watched.push(root.clone());
+            upsert_nofollow(&root, pre_files);
+            let read_err = |source| RuntimeInventoryError::ReadDir {
+                path: root.clone(),
+                source,
+            };
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    pre_files.push((root, DirectoryEntries(None)));
+                    continue;
+                }
+                Err(s) => {
+                    self.record_custom_kernel_cache_error(&root, None, read_err(s));
+                    continue;
+                }
+            };
+            let (mut names, mut complete) = (std::collections::BTreeSet::new(), true);
+            for entry in entries {
+                let Ok(entry) = entry.map_err(|s| {
+                    complete = false;
+                    self.record_custom_kernel_cache_error(&root, None, read_err(s));
+                }) else {
+                    continue;
+                };
+                let fname = entry.file_name();
+                names.insert(fname.clone());
+                let Some(dir) = fname
+                    .to_str()
+                    .and_then(|n| n.parse::<crate::catalog::ManagedDirectoryName>().ok())
+                else {
+                    continue;
+                };
+                let v_ok = ArtifactVersion::parse(dir.label()).ok();
+                let Some(ver) = v_ok.filter(crate::artifact_store::store_version) else {
+                    continue;
+                };
+                let is_init = ver == initial.kernel().version && dir.matches_digest(init_sha);
+                let match_pin = |k: &crate::catalog::PinnedKernel| {
+                    k.version == ver && dir.matches_digest(k.sha256)
+                };
+                let c_img = entry.path().join(KERNEL_IMAGE);
+                if is_init
+                    || compiled_pins.iter().any(match_pin)
+                    || pre_files.iter().any(|(p, _)| p == &c_img)
+                {
+                    continue;
+                }
+                upsert_nofollow(&c_img, pre_files);
+                let fp = super::PathFingerprint::symlink_metadata(&c_img);
+                let computed = match store.inspect_custom_kernel(&c_img) {
+                    Ok(computed) => computed,
+                    Err(crate::artifact_store::StageExecutionError::Verity {
+                        source: crate::verity::VerityError::Io { source, .. },
+                        ..
+                    }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        self.record_custom_kernel_cache_error(&c_img, Some(dir), e.into());
+                        continue;
+                    }
+                };
+                if !fp.matches(&c_img) {
+                    let s = std::io::Error::other("custom kernel changed during inspection");
+                    self.record_custom_kernel_cache_error(&c_img, Some(dir), probe_err(&c_img, s));
+                    continue;
+                }
+                let digest = computed.content_digest;
+                if !dir.matches_digest(digest) {
+                    let err = crate::artifact_store::VerifyError::InvalidFile {
+                        path: c_img.clone(),
+                        problem: "custom kernel digest does not match its directory",
+                    };
+                    self.record_custom_kernel_cache_error(&c_img, Some(dir), err.into());
+                    continue;
+                }
+                let origin = if is_cache {
+                    CustomKernelOrigin::Cache(&c_img)
+                } else {
+                    CustomKernelOrigin::Store(&c_img)
+                };
+                self.add_custom_kernel(ctx, (watched, pre_files), &ver, digest, origin);
+            }
+            if complete {
+                pre_files.push((root, DirectoryEntries(Some(names))));
+            }
+        }
+    }
+
+    fn record_custom_kernel_cache_error(
+        &mut self,
+        path: &Path,
+        directory: Option<crate::catalog::ManagedDirectoryName>,
+        error: RuntimeInventoryError,
+    ) {
+        tracing::warn!(path = %path.display(), %error, "managed custom kernel cache unavailable");
+        if directory.is_none() {
+            let backoff = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            self.retry_after.get_or_insert(backoff);
+        }
+        let error = self.binding_error(error);
+        self.unavailable
+            .push(UnavailableArtifact::CustomKernelCache { directory, error });
+    }
+
+    fn add_custom_kernel(
+        &mut self,
+        (store, initial, cache_parent): (&ArtifactStore, &InitialEnvironment, &Path),
+        (watched, pre_files): (&mut Vec<PathBuf>, &mut PreFiles),
+        version: &ArtifactVersion,
+        digest: Digest,
+        origin: CustomKernelOrigin<'_>,
+    ) {
+        if digest == initial.kernel().sha256 || !crate::artifact_store::store_version(version) {
+            return;
+        }
+        match crate::catalog::is_compiled_kernel_digest(digest) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                let st_err = crate::artifact_store::StageExecutionError::Catalog(e);
+                let err = self.binding_error(st_err.into());
+                self.custom_kernels.insert(digest, Err(err));
+                return;
+            }
+        }
+        let has_v = |l: &Vec<ArtifactComponentInstallation>| {
+            l.iter()
+                .any(|i| i.metadata.version.as_ref() == Some(version))
+        };
+        if self
+            .custom_kernels
+            .get(&digest)
+            .is_some_and(|r| r.as_ref().is_ok_and(has_v))
+        {
+            return;
+        }
+        if let Ok(c) = ArtifactStore::execution_custom_kernel_path(cache_parent, version, digest) {
+            watched.push(c);
+        }
+        let staged = (|| {
+            let ext;
+            let (resolved, src) = match origin {
+                CustomKernelOrigin::External(p) => {
+                    ext = std::fs::canonicalize(p).map_err(|s| probe_err(p, s))?;
+                    (ext.as_path(), KernelSource::External(&ext))
+                }
+                CustomKernelOrigin::Store(p) => (p, KernelSource::Store(p)),
+                CustomKernelOrigin::Cache(p) => (p, KernelSource::ExecutionCache(p)),
+            };
+            upsert_nofollow(resolved, pre_files);
+            let (s, fp) = custom_kernel_from_source((store, cache_parent), (version, digest), src)?;
+            let meta = kernel_metadata(version.clone(), digest)?;
+            let mut inst = kernel_installation(meta, s.path, false, false);
+            (inst.integrity, inst.verity) = (s.integrity, s.verity);
+            Ok::<_, RuntimeInventoryError>((inst, fp))
+        })();
+        match staged {
+            Ok((inst, fp)) => {
+                upsert_nofollow(&inst.path, pre_files);
+                set_fp(&inst.path, fp, pre_files);
+                if let Some(Ok(c)) = self.custom_kernels.get_mut(&digest) {
+                    c.push(inst);
+                } else {
+                    self.custom_kernels.insert(digest, Ok(vec![inst]));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%digest, %error, "custom guest kernel unavailable for bound execution");
+                let error = self.binding_error(error);
+                let up = |r: &super::CustomKernelsResult| {
+                    r.as_ref()
+                        .is_err_and(|p| !p.is_transient() && error.is_transient())
+                };
+                if self.custom_kernels.get(&digest).is_none_or(up) {
+                    self.custom_kernels.insert(digest, Err(error));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CustomKernelOrigin<'a> {
+    External(&'a Path),
+    Store(&'a Path),
+    Cache(&'a Path),
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +932,30 @@ fn runtime_from_source(
 struct StagedBootFile {
     path: PathBuf,
     integrity: ExecutionSourceIntegrity,
+    verity: Option<crate::verity::VerityDigest>,
+}
+
+impl StagedBootFile {
+    fn of(path: PathBuf, verity: Option<crate::verity::VerityDigest>) -> Self {
+        use ExecutionSourceIntegrity::{CatalogSha256, FsVerity};
+        let integrity = if verity.is_some() {
+            FsVerity
+        } else {
+            CatalogSha256
+        };
+        Self {
+            path,
+            integrity,
+            verity,
+        }
+    }
+}
+
+fn probe_err(path: &Path, source: std::io::Error) -> RuntimeInventoryError {
+    RuntimeInventoryError::ProbeInventoryPath {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 fn boot_artifact_from_source(
@@ -616,15 +963,15 @@ fn boot_artifact_from_source(
     pin: &crate::catalog::PinnedBootArtifact,
     cache_parent: &Path,
 ) -> Result<StagedBootFile, RuntimeInventoryError> {
-    if crate::catalog::compiled_verity_digest(pin.identity().digest)
+    if let Some(verity) = crate::catalog::compiled_verity_digest(pin.identity().digest)
         .map_err(crate::artifact_store::StageExecutionError::Catalog)?
-        .is_some()
     {
         match store.stage_sealed_boot_artifact(pin, cache_parent) {
             Ok(path) => {
                 return Ok(StagedBootFile {
                     path,
                     integrity: ExecutionSourceIntegrity::FsVerity,
+                    verity: Some(verity),
                 });
             }
             Err(error) if error.is_unsupported() => {
@@ -639,6 +986,7 @@ fn boot_artifact_from_source(
             .path
             .join(crate::artifact_store::BOOT_ARTIFACT_IMAGE),
         integrity: ExecutionSourceIntegrity::CatalogSha256,
+        verity: None,
     })
 }
 
@@ -648,15 +996,15 @@ fn kernel_from_source(
     source: KernelSource<'_>,
     cache_parent: &Path,
 ) -> Result<StagedBootFile, RuntimeInventoryError> {
-    if crate::catalog::compiled_verity_digest(pin.sha256)
+    if let Some(verity) = crate::catalog::compiled_verity_digest(pin.sha256)
         .map_err(crate::artifact_store::StageExecutionError::Catalog)?
-        .is_some()
     {
         match store.stage_sealed_kernel_at(pin, source, cache_parent) {
             Ok(path) => {
                 return Ok(StagedBootFile {
                     path,
                     integrity: ExecutionSourceIntegrity::FsVerity,
+                    verity: Some(verity),
                 });
             }
             Err(error) if error.is_unsupported() => {
@@ -670,7 +1018,7 @@ fn kernel_from_source(
             let cache = store.prepare_execution_cache(cache_parent)?;
             store.stage_kernel(pin, &cache)?.path.join(KERNEL_IMAGE)
         }
-        KernelSource::ExecutionCache(image) => {
+        KernelSource::ExecutionCache(image) | KernelSource::External(image) => {
             store.verify_kernel_at(pin, image)?;
             image.to_owned()
         }
@@ -678,9 +1026,59 @@ fn kernel_from_source(
     Ok(StagedBootFile {
         path,
         integrity: ExecutionSourceIntegrity::CatalogSha256,
+        verity: None,
     })
 }
 
+type PreFiles = Vec<(PathBuf, super::PathFingerprint)>;
+
+fn set_fp(p: &Path, fp: super::PathFingerprint, pre: &mut PreFiles) {
+    if let Some((_, s)) = pre.iter_mut().find(|(ep, _)| ep == p) {
+        *s = fp;
+    } else {
+        pre.push((p.to_path_buf(), fp));
+    }
+}
+
+fn upsert_nofollow(p: &Path, pre: &mut PreFiles) {
+    for a in p.ancestors() {
+        set_fp(a, super::PathFingerprint::symlink_metadata(a), pre);
+    }
+}
+
+fn custom_kernel_from_source(
+    (store, parent): (&ArtifactStore, &Path),
+    (ver, sha): (&ArtifactVersion, Digest),
+    src: KernelSource<'_>,
+) -> Result<(StagedBootFile, super::PathFingerprint), RuntimeInventoryError> {
+    use crate::artifact_store::StageExecutionError::Verity;
+    let stable = |p: &Path, fp: &super::PathFingerprint| {
+        let s = std::io::Error::other("custom kernel changed during verification");
+        fp.matches(p).then_some(()).ok_or_else(|| probe_err(p, s))
+    };
+    match store.stage_sealed_custom_kernel_at(ver, sha, src, parent) {
+        Ok((path, verity)) => {
+            let fp = super::PathFingerprint::symlink_metadata(&path);
+            let f = store.open_verified_custom_kernel(&path)?;
+            let p = path.clone();
+            crate::verity::check(&f, verity).map_err(|source| Verity { path: p, source })?;
+            stable(&path, &fp)?;
+            return Ok((StagedBootFile::of(path, Some(verity)), fp));
+        }
+        Err(e) if e.is_unsupported() => {
+            tracing::warn!(integrity = "catalog-sha256", %e, "custom kernel fs-verity unavailable; using SHA-256 authentication");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let path = store.stage_unsealed_custom_kernel_at(ver, sha, src, parent)?;
+    let fp = super::PathFingerprint::symlink_metadata(&path);
+    store.verify_custom_kernel_at(sha, &path)?;
+    stable(&path, &fp)?;
+    Ok((StagedBootFile::of(path, None), fp))
+}
+
+#[cfg(test)]
+mod custom_kernel_tests;
 #[cfg(test)]
 mod tests;
 

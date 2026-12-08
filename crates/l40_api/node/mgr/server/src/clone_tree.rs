@@ -2,18 +2,22 @@
 //! Pin directories and regular source files without following links, create
 //! outputs exclusively, and keep every mutation relative to those descriptors.
 //! No recursive permission command or caller-controlled pathname reaches root.
+//! The cache and run roots open through `trusted_paths::open_directory`, which
+//! follows no symlinked component below the installation root: `O_NOFOLLOW` on
+//! the full path would check only the last one.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use nix::fcntl::{OFlag, open, openat};
+use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::{Mode, fchmod, mkdirat};
 use nix::unistd::{Gid, fchown};
 
 use crate::proto::CloneDirectoryIdentity;
-use pplx_space_common_core::types::SandboxArtifactMetadata;
+use crate::service::trusted_paths;
+use pplx_space_artifact_model::SandboxArtifactMetadata;
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -42,7 +46,7 @@ impl CloneTree {
         target: &str,
         expected: &CloneDirectoryIdentity,
     ) -> io::Result<Self> {
-        let cache = File::from(open(cache, DIRECTORY, Mode::empty())?);
+        let cache = trusted_paths::open_directory(cache).map_err(trusted_paths::io_error)?;
         let target_name = target.to_owned();
         let target = directory(&cache, target)?;
         {
@@ -94,7 +98,7 @@ impl CloneTree {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let run = File::from(open(run, DIRECTORY, Mode::empty())?);
+        let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
         Ok(Self {
             cache,
             target_name,
@@ -189,7 +193,7 @@ fn regular_file(parent: &File, name: &str) -> io::Result<File> {
 
 fn copy_file(source: &File, parent: &File, name: &str, gid: u32) -> io::Result<()> {
     let output = new_file(parent, name)?;
-    crate::contained_copy::copy_on_descriptors(source, &output, source.metadata()?.len())?;
+    pplx_space_reflink::copy_on_descriptors(source, &output, source.metadata()?.len())?;
     permissions(&output, gid, 0o660)?;
     output.sync_all()
 }

@@ -10,19 +10,18 @@
 //! arming after activation writes nothing here; other tests cover arming.
 
 use crate::db::Connection;
-use pplx_space_common_core::types::{
-    LocalArtifactId, SandboxActivationAttemptId, SandboxCleanupEpisodeId,
-    SandboxQuarantineReasonCode,
+use pplx_space_sandbox_model::{
+    SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxQuarantineReasonCode,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
 use rusqlite::params;
 
 use super::state_write_fixtures::{
     Cell, ExpectedDiff, NULL, apply_edge, assert_accepts, backdate, decorate, generation,
     insert_creating, insert_creating_with, insert_row, insert_suspended_with_artifact, int,
-    quarantine_history_entered, quarantine_state_entered, receipt_cleared, runtime_cleared,
-    seed_receipt, seed_runtime, snapshot_path, suspend_artifact_inserted, text,
+    quarantine_state_entered, receipt_cleared, runtime_cleared, seed_receipt, seed_runtime,
+    snapshot_path, suspend_artifact_inserted, text,
 };
-use crate::db::transfer::complete_import;
 use crate::db::{
     ActivationKind, ActivationRouteAdmission, CleanupCompletion, CleanupEpisode,
     CleanupEpisodeRequestOutcome, CompleteRowIntentCleanupDisposition,
@@ -350,30 +349,6 @@ fn activation_completion_publishes_the_target_and_retires_its_episode() {
             )
             .deleted("sandbox_cleanup_episodes", ("sandbox_id", &clone)),
     );
-
-    for suspended in [false, true] {
-        let (import, import_cleanup) = insert_creating(&conn, CleanupCompletion::DeleteRow);
-        seed_receipt(&conn, &import, SandboxState::Started);
-        backdate(&conn, &import);
-        let target = if suspended { "suspended" } else { "stopped" };
-        assert_accepts(
-            &format!("import completed as {target}"),
-            &conn,
-            || assert!(complete_import(&conn, &import, import_cleanup, suspended).unwrap()),
-            ExpectedDiff::new()
-                .sandbox(
-                    &import,
-                    [
-                        ("state", text(target)),
-                        ("cleanup_completion", NULL),
-                        ("cleanup_keep_filesystem", NULL),
-                        ("state_changed_at", Cell::NowText),
-                        ("updated_at", Cell::NowText),
-                    ],
-                )
-                .deleted("sandbox_cleanup_episodes", ("sandbox_id", &import)),
-        );
-    }
 }
 
 #[test]
@@ -634,10 +609,6 @@ fn cleanup_request_failure_and_quarantine_advance_the_episode_and_the_row() {
             .inserted(
                 "sandbox_quarantine_state",
                 quarantine_state_entered(&restoring, "cleanup_required", reason, quarantine_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&restoring, reason, quarantine_reason),
             ),
     );
 
@@ -678,10 +649,6 @@ fn cleanup_request_failure_and_quarantine_advance_the_episode_and_the_row() {
             .inserted(
                 "sandbox_quarantine_state",
                 quarantine_state_entered(&clone, "cleanup_failed", reason, clone_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&clone, reason, clone_reason),
             ),
     );
 
@@ -858,7 +825,7 @@ fn row_intent_completion_applies_the_owned_intent() {
     );
 
     let suspending = insert_row(&conn, SandboxState::Paused);
-    assert!(begin_suspend(&conn, &suspending).unwrap());
+    assert!(begin_suspend(&conn, &suspending, LocalArtifactId::new()).unwrap());
     seed_runtime(&conn, &suspending);
     conn.execute(
         "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?2 WHERE id = ?1",
@@ -869,6 +836,8 @@ fn row_intent_completion_applies_the_owned_intent() {
     let artifact = LocalArtifactId::new();
     let mut cells = vec![
         ("state", text("suspended")),
+        ("suspend_attempt_artifact_id", NULL),
+        ("suspend_attempt_started_at", NULL),
         ("failure_reason", NULL),
         ("current_local_artifact_id", text(artifact.to_string())),
         ("current_local_artifact_kind", text("full")),
@@ -901,7 +870,7 @@ fn row_intent_completion_applies_the_owned_intent() {
     // Without a published or registered artifact the suspend cannot settle:
     // the row is quarantined instead.
     let lost = insert_row(&conn, SandboxState::Paused);
-    assert!(begin_suspend(&conn, &lost).unwrap());
+    assert!(begin_suspend(&conn, &lost, LocalArtifactId::new()).unwrap());
     seed_runtime(&conn, &lost);
     decorate(&conn, &lost, SandboxState::Suspended);
     let lost_reason = crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE;
@@ -923,16 +892,10 @@ fn row_intent_completion_applies_the_owned_intent() {
                 CompleteRowIntentCleanupDisposition::Quarantined
             )
         },
-        ExpectedDiff::new()
-            .sandbox(&lost, cells)
-            .inserted(
-                "sandbox_quarantine_state",
-                quarantine_state_entered(&lost, "suspending", publication, lost_reason),
-            )
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&lost, publication, lost_reason),
-            ),
+        ExpectedDiff::new().sandbox(&lost, cells).inserted(
+            "sandbox_quarantine_state",
+            quarantine_state_entered(&lost, "suspending", publication, lost_reason),
+        ),
     );
 
     // Startup recovery's quarantine intent: `cleanup_required` with no
@@ -979,11 +942,7 @@ fn row_intent_completion_applies_the_owned_intent() {
         },
         ExpectedDiff::new()
             .sandbox(&held, cells)
-            .inserted("sandbox_quarantine_state", state)
-            .inserted(
-                "sandbox_quarantine_history",
-                quarantine_history_entered(&held, probe, "probe failed"),
-            ),
+            .inserted("sandbox_quarantine_state", state),
     );
 
     let deleting = insert_row(&conn, SandboxState::Deleting);

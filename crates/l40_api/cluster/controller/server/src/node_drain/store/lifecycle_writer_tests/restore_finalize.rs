@@ -30,10 +30,20 @@ use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use uuid::Uuid;
 
-use pplx_space_common_core::kubernetes::{
+use pplx_space_sandbox_pod::{
     SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_STOPPED_MATERIALIZATION_ARTIFACT_ID_ANNOTATION,
     SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION, STOPPED_MATERIALIZATION_CHECKPOINT,
 };
+
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
+use pplx_space_db_test_fixtures::SEED_ORG_ID;
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sandbox_store::k8s_executions::active_execution;
+use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot};
 
 use super::*;
 use crate::lifecycle_writer_test_support::{
@@ -56,6 +66,36 @@ struct SucceedingWake {
 
 #[tonic::async_trait]
 impl WorkerApiInternal for SucceedingWake {
+    async fn drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn preview_drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "a restore runs no runtime upgrade",
+        ))
+    }
+
     async fn get_runtime_upgrade(
         &self,
         _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
@@ -121,6 +161,36 @@ struct StoppedWake {
 
 #[tonic::async_trait]
 impl WorkerApiInternal for StoppedWake {
+    async fn drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<tonic::Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn preview_drain_node(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test"))
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented(
+            "a restore runs no runtime upgrade",
+        ))
+    }
+
     async fn get_runtime_upgrade(
         &self,
         _request: tonic::Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
@@ -219,6 +289,57 @@ async fn start_node_api(wake: impl WorkerApiInternal) -> TestResult<NodeApi> {
     })
 }
 
+/// Register a ready full snapshot of `sandbox_id`, from `source_node_id`, with
+/// its storage location, stamped now: after the row's last lifecycle change,
+/// which the seed dates an hour back.
+async fn register_ready_snapshot(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    source_node_id: Option<NodeId>,
+) -> TestResult {
+    let snapshot_id = SnapshotId::new();
+    let storage_uri = ExactStorageUri::parse(&format!(
+        "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
+    ))?;
+    let snapshot = NewSnapshot::new(
+        snapshot_id,
+        sandbox_id,
+        SnapshotKind::Full,
+        SnapshotState::Ready,
+        OrgId::from_uuid(SEED_ORG_ID),
+        storage_uri,
+    )
+    .with_source_node_id(source_node_id);
+    let (_, outcome) =
+        pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &snapshot).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot_id} was already registered").into());
+    }
+    Ok(())
+}
+
+/// Register the worker [`WORKER_NODE`] as `node_id`, `ready` at `pod_ip`, as
+/// kube node sync does. A registration that changes nothing writes nothing.
+async fn register_worker(pool: &PgPool, node_id: NodeId, pod_ip: Ipv4Addr) -> TestResult {
+    let address = pod_ip.to_string();
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: WORKER_NODE,
+            uid: "uid-worker",
+            role: NodeRole::Worker,
+            address: Some(&address),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    Ok(())
+}
+
 /// A marked `suspended` row resident on the worker node at `pod_ip`, with a
 /// ready full snapshot, its running generation-1 execution and the Running
 /// pod that backs it. Returns the pod object.
@@ -236,43 +357,21 @@ async fn insert_resident_suspended(
             .marked("paused"),
     )
     .await?;
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'ready', $3,
-                 (SELECT lifecycle_changed_at + INTERVAL '1 second'
-                    FROM sandboxes WHERE id = $2))"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(format!(
-        "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
-    ))
-    .execute(pool)
-    .await?;
+    register_ready_snapshot(pool, sandbox_id, Some(node_id)).await?;
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
     let pod_uid = format!("{pod_name}-uid");
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active,
-              route_activation_id)
-         VALUES ($1, 1, $2, $3, $4, $5::INET, 'running', TRUE, $6)"
-    ))
-    .bind(sandbox_id)
-    .bind(&pod_name)
-    .bind(KUBERNETES_NAMESPACE)
-    .bind(&pod_uid)
-    .bind(pod_ip.to_string())
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    insert_first_generation(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        &ClaimedSlotBindSource {
+            pod_name: pod_name.clone(),
+            pod_namespace: KUBERNETES_NAMESPACE.to_owned(),
+            pod_uid: Some(pod_uid.clone()),
+            pod_ip: Some(pod_ip.to_string()),
+            k8s_node_name: None,
+        },
+        Uuid::now_v7(),
+    )
     .await?;
     Ok(serde_json::json!({
         "apiVersion": "v1",
@@ -316,15 +415,7 @@ async fn restore_finalize_moves_only_a_row_still_restoring(
         .chain(StoredSandboxLifecycle::all_as_str().map(Some));
     for concurrent_lifecycle in landed.skip(shard).step_by(3) {
         let pod_ip = Ipv4Addr::LOCALHOST;
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, $2::INET, 'worker', 'k8s', 'ready')
-             ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address"
-        ))
-        .bind(node_id)
-        .bind(pod_ip.to_string())
-        .execute(pool)
-        .await?;
+        register_worker(pool, node_id, pod_ip).await?;
         let sandbox_id = SandboxId::new();
         let pod = insert_resident_suspended(pool, sandbox_id, node_id, pod_ip).await?;
         let node_api = start_node_api(SucceedingWake {
@@ -401,7 +492,7 @@ async fn restore_finalize_moves_only_a_row_still_restoring(
 /// network namespace. And the node answering with no route identity, as a real
 /// stopped materialization does, must still count as success. The shim's half
 /// runs in neither double; its own tests and the kind scenario
-/// `native.forced_drain_re_places_stopped_sandbox` cover it.
+/// `native.forced_drain_re_drains_restarted_re_placed_stopped_sandbox` cover it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_released_stopped_evacuation_is_re_placed_stopped() -> TestResult {
     if !enter_node_api_client_process()? {
@@ -432,12 +523,14 @@ async fn a_released_stopped_evacuation_is_re_placed_stopped() -> TestResult {
         matches!(outcome, RestoreOutcome::Restored),
         "the re-placement must report a completed restore"
     );
-    let row: (String, String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, placement, evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the re-placed sandbox must have a row")?;
+    let row = (
+        record.lifecycle,
+        record.placement,
+        record.evacuation_restore_target,
+    );
     assert_eq!(
         row,
         ("stopped".to_owned(), "on_node".to_owned(), None),
@@ -445,13 +538,11 @@ async fn a_released_stopped_evacuation_is_re_placed_stopped() -> TestResult {
     );
     // Nothing was activated, so no node receipt will release the attempt the
     // re-placement claimed; left set, it refuses the owner's next `start`.
-    let attempts: Vec<Option<Uuid>> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(pool)
-    .await?;
+    let attempts: Vec<Option<SandboxActivationAttemptId>> = active_execution(pool, sandbox_id, 0)
+        .await?
+        .map(|execution| execution.activation_attempt_id)
+        .into_iter()
+        .collect();
     assert_eq!(
         attempts,
         vec![None],
@@ -513,6 +604,59 @@ async fn a_released_stopped_evacuation_is_re_placed_stopped() -> TestResult {
             None
         ),
         "the node must be sent the pinned artifact by URI and id, and no source node"
+    );
+    Ok(())
+}
+
+/// **A re-placement already claimed when
+/// `SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS` goes off still proceeds.**
+///
+/// The flag-off gate refuses only a stopped re-placement no attempt has
+/// claimed yet. One claimed before the flag went off (the row is `restoring`,
+/// marked `stopped`, its disk durable) passes it: refusing it would leave the
+/// sandbox on no node, unstartable until the flag came back.
+#[tokio::test(flavor = "current_thread")]
+async fn with_re_placement_off_a_claimed_re_placement_still_proceeds() -> TestResult {
+    if !enter_node_api_client_process()? {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let StoppedReplacement {
+        sandbox_id,
+        mut sink,
+        _node_api,
+        ..
+    } = released_stopped_evacuation(pool, &[]).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        60,
+        60,
+        Some(SandboxLifecycle::Stopped),
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}: the re-placement claim refused"))?;
+    sink.replace_stopped_evacuations = false;
+
+    let result = Box::pin(sink.restore_evacuated_sandbox(
+        sandbox_id,
+        SandboxLifecycle::Stopped,
+        PositiveDuration::new(Duration::from_secs(10)).expect("non-zero"),
+        None,
+    ))
+    .await;
+
+    assert!(
+        !matches!(&result, Err(EvacuateError::Restore(message))
+            if message.contains("SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS")),
+        "a claimed re-placement must pass the flag-off gate, got {}",
+        describe(&result)
+    );
+    assert!(
+        matches!(result, Ok(RestoreOutcome::Restored)),
+        "the claimed re-placement must complete, got {}",
+        describe(&result)
     );
     Ok(())
 }
@@ -607,12 +751,10 @@ async fn a_re_placement_every_worker_excludes_waits_unschedulable_and_backs_off(
         "an unschedulable re-placement must fail, not converge: {}",
         describe(&first)
     );
-    let row: (String, Option<String>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, evacuation_restore_target FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the re-placement must have a row")?;
+    let row = (record.lifecycle, record.evacuation_restore_target);
     assert_eq!(
         row,
         ("restoring".to_owned(), Some("stopped".to_owned())),
@@ -627,17 +769,12 @@ async fn a_re_placement_every_worker_excludes_waits_unschedulable_and_backs_off(
         )
         .await?;
     assert_eq!(attempts, Some(1), "the failure must arm the backoff");
-    let sweep = restore_pending_evacuations_query(true);
-    let swept: Vec<(SandboxId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql!(sweep.as_str())))
-        .fetch_all(pool)
-        .await?;
+    let swept = pplx_space_sandbox_store::evacuation_restores::pending(pool, true).await?;
     assert!(
-        !swept.iter().any(|(id, _)| *id == sandbox_id),
+        !swept.iter().any(|row| row.id == sandbox_id),
         "the backoff must keep the re-placement out of the next sweep: {swept:?}"
     );
-    let pending: i64 = sqlx::query_scalar(stopped_replacements_pending_query())
-        .fetch_one(pool)
-        .await?;
+    let pending = pplx_space_sandbox_store::stopped_replacements::pending(pool).await?;
     assert_eq!(
         pending, 1,
         "the pending gauge must count the stuck re-placement"
@@ -717,22 +854,16 @@ async fn a_re_placement_retried_after_its_lease_expires_stays_a_stopped_re_place
         "fixture precondition: the first attempt left its activation attempt to expire"
     );
 
-    let attempt_before: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let attempt_before = active_execution(pool, sandbox_id, 0)
+        .await?
+        .ok_or("the re-placement must have an active execution")?
+        .activation_attempt_id;
 
     let retried = restore().await;
-    let attempt_after: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let attempt_after = active_execution(pool, sandbox_id, 0)
+        .await?
+        .ok_or("the re-placement must have an active execution")?
+        .activation_attempt_id;
     assert!(
         attempt_after.is_some() && attempt_after != attempt_before,
         "the retry must take an activation attempt of its own rather than join the expired \
@@ -856,13 +987,18 @@ async fn a_stopped_re_placement_that_never_confirms_backs_off_out_of_the_only_sl
         (1, 0),
         "the first sweep's only slot goes to the stuck re-placement"
     );
-    let backoff: (i32, bool) = sqlx::query_as(sql!(
-        "SELECT restore_attempt_count, COALESCE(next_restore_attempt_at > NOW(), FALSE)
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(stuck)
-    .fetch_one(pool)
-    .await?;
+    let record = pplx_space_sandbox_store::get(pool, stuck)
+        .await?
+        .ok_or("the sandboxes row is missing")?;
+    // The clock is read after the row, so a retry still ahead of it was
+    // ahead of the row read too.
+    let now = database_now(pool).await?;
+    let backoff = (
+        record.restore_attempt_count,
+        record
+            .next_restore_attempt_at
+            .is_some_and(|next_attempt_at| next_attempt_at > now),
+    );
     assert_eq!(
         backoff,
         (1, true),
@@ -918,16 +1054,35 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
             None,
         ))
     };
+    // Per active execution, whether its activation attempt is held with a
+    // lease that hasn't ended (or has no end). The database clock is read on
+    // both sides of the execution read: `Some(true)` when the lease is live
+    // even at the later reading, `Some(false)` when it isn't even at the
+    // earlier one, `None` when it ended between them.
     let live_attempts = || async {
-        sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT activation_attempt_id IS NOT NULL
-                    AND COALESCE(activation_attempt_expires_at > NOW(), TRUE)
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .fetch_all(pool)
-        .await
+        let before = database_now(pool).await?;
+        let executions =
+            pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id).await?;
+        let after = database_now(pool).await?;
+        TestResult::Ok(
+            executions
+                .into_iter()
+                .filter(|execution| execution.active)
+                .map(|execution| {
+                    let held = execution.activation_attempt_id.is_some();
+                    let live_at = |now: time::OffsetDateTime| {
+                        held && execution
+                            .activation_attempt_expires_at
+                            .is_none_or(|expires_at| expires_at > now)
+                    };
+                    match (live_at(before), live_at(after)) {
+                        (_, true) => Some(true),
+                        (false, _) => Some(false),
+                        (true, false) => None,
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
     };
 
     stalled_wakes
@@ -942,17 +1097,14 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
     );
     assert_eq!(
         live_attempts().await?,
-        vec![true],
+        vec![Some(true)],
         "fixture precondition: the timed-out wait leaves its attempt inside its lease, so the \
          retry joins it rather than taking its own"
     );
-    let left_behind: Uuid = sqlx::query_scalar(sql!(
-        "SELECT activation_attempt_id FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let left_behind = active_execution(pool, sandbox_id, 0)
+        .await?
+        .and_then(|execution| execution.activation_attempt_id)
+        .ok_or("the timed-out wait must leave its activation attempt")?;
 
     stalled_wakes.lock().expect("stalled wakes").clear();
     let retried = restore().await;
@@ -989,7 +1141,7 @@ async fn a_re_placement_that_succeeds_on_a_retry_releases_the_attempt_it_joined(
     );
     assert_eq!(
         live_attempts().await?,
-        vec![false],
+        vec![Some(false)],
         "the settled re-placement must leave no attempt on its execution, joined or owned"
     );
     Ok(())
@@ -1018,27 +1170,53 @@ async fn insert_released_suspended_evacuation(
         &SandboxSeed::new("suspended", "k8s").marked(target),
     )
     .await?;
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp)
-         VALUES ($1, $2, 'full', 'ready',
-                 (SELECT lifecycle_changed_at + INTERVAL '1 second'
-                    FROM sandboxes WHERE id = $2))"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-         VALUES ($1, $2)"
-    ))
-    .bind(snapshot_id)
-    .bind(format!(
-        "s3://synthetic-bucket/{snapshot_id}?region=us-east-1"
-    ))
-    .execute(pool)
-    .await?;
+    register_ready_snapshot(pool, sandbox_id, None).await
+}
+
+/// One earlier execution of `sandbox_id`, through the verbs its life ran:
+/// claimed `creating` at the next generation under the row lock, its pod's
+/// UID recorded, the node its pod bound to recorded (none for a pod that
+/// never bound), then retired `terminated`. `generation` is the one the
+/// claim must mint.
+async fn retire_prior_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    generation: i64,
+    host: Option<&str>,
+) -> TestResult {
+    use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
+    let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    let minted = claim::mint_generation(&mut *tx, sandbox_id).await?;
+    if minted != generation {
+        return Err(format!("expected generation {generation}, minted {minted}").into());
+    }
+    claim::insert_creating_claim(
+        &mut *tx,
+        sandbox_id,
+        generation,
+        &pod_name,
+        KUBERNETES_NAMESPACE,
+    )
+    .await?
+    .ok_or("the claim must insert the execution")?;
+    tx.commit().await?;
+    let pod_uid = format!("uid-prior-{generation}");
+    if !materialize::record_pod_metadata(pool, sandbox_id, generation, Some(&pod_uid), None).await?
+    {
+        return Err("the pod watcher must record the pod's UID".into());
+    }
+    if let Some(host) = host
+        && !materialize::record_node_name(pool, sandbox_id, host).await?
+    {
+        return Err("the pod's node must be recorded on the active execution".into());
+    }
+    if !retire::finish_active(pool, sandbox_id, "terminated").await? {
+        return Err("the execution must retire".into());
+    }
     Ok(())
 }
 
@@ -1067,14 +1245,7 @@ async fn released_stopped_evacuation(
 ) -> TestResult<StoppedReplacement> {
     let pod_ip = Ipv4Addr::LOCALHOST;
     let node_id = pplx_space_k8s_node_id::space_k8s_node_id(WORKER_NODE, "worker");
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .bind(pod_ip.to_string())
-    .execute(pool)
-    .await?;
+    register_worker(pool, node_id, pod_ip).await?;
 
     let sandbox_id = SandboxId::new();
     insert_sandbox(
@@ -1084,23 +1255,7 @@ async fn released_stopped_evacuation(
     )
     .await?;
     for (generation, host) in (1_i64..).zip(prior_hosts) {
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name,
-                  state, active, terminated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'terminated', FALSE, NOW())"
-        ))
-        .bind(sandbox_id)
-        .bind(generation)
-        .bind(format!(
-            "space-sbx-{}-g{generation}",
-            sandbox_id.as_uuid().simple()
-        ))
-        .bind(KUBERNETES_NAMESPACE)
-        .bind(format!("uid-prior-{generation}"))
-        .bind(*host)
-        .execute(pool)
-        .await?;
+        retire_prior_execution(pool, sandbox_id, generation, *host).await?;
     }
     let pin = LocalArtifactId::new();
     let storage_uri = format!("s3://synthetic-bucket/{}?region=us-east-1", Uuid::now_v7());
@@ -1164,4 +1319,12 @@ fn describe(result: &Result<RestoreOutcome, EvacuateError>) -> String {
         Ok(RestoreOutcome::Converging { detail, .. }) => format!("converging: {detail}"),
         Err(error) => error.to_string(),
     }
+}
+
+/// The database clock now, to compare a stored lease or backoff with the
+/// `NOW()` its writers and readers use.
+async fn database_now(pool: &PgPool) -> TestResult<time::OffsetDateTime> {
+    Ok(sqlx::query_scalar(sql!("SELECT NOW()"))
+        .fetch_one(pool)
+        .await?)
 }

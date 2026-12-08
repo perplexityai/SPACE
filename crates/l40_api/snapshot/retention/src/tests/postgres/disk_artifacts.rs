@@ -5,6 +5,8 @@
 
 use super::super::{FakeBackend, Reconciler, config, registry_with};
 use super::*;
+use pplx_space_accounts::NodeId;
+use pplx_space_snapshot_model::SnapshotName;
 
 /// A stopped sandbox's catalog shape: a `ready` `stop` disk snapshot carrying
 /// its artifact identity, dated `age_secs` in the past, with a usable
@@ -27,20 +29,129 @@ async fn insert_unpinned_stop_disk(
     insert_stop_disk(pool, sandbox_id, age_secs, Uuid::now_v7()).await
 }
 
-/// Move the sandbox to `lifecycle` and pin `artifact_id` the way node drain
-/// does for a stopped evacuation.
+/// A Kubernetes sandbox, `creating`: the substrate whose nodes
+/// [`stop_on_node`] registers, so it can be placed and stopped there.
+async fn insert_k8s_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    create_sandbox(
+        pool,
+        sandbox_id,
+        pplx_space_node_model::NODE_MANAGED_BY_K8S,
+        None,
+    )
+    .await?;
+    Ok(sandbox_id)
+}
+
+/// Start `sandbox_id` on a new worker node and stop it there, as the node
+/// publishes it. Returns the node.
+async fn stop_on_node(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    let name = format!("worker-{node_id}");
+    let mut conn = pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("{name}-uid"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    drop(conn);
+    pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the create did not finish")?;
+    let stopped = pplx_space_sandbox_store::ingest::converge_published_stopped(
+        pool,
+        node_id,
+        serde_json::json!([{ "sandbox_id": sandbox_id, "published_lifecycle": "stopped" }]),
+    )
+    .await?;
+    if stopped != [sandbox_id] {
+        return Err("the node's stopped publish did not converge".into());
+    }
+    Ok(node_id)
+}
+
+/// Stop the sandbox and pin `artifact_id` the way node drain does for a
+/// stopped evacuation. Returns the node it stopped on.
 async fn pin_stop_disk(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    lifecycle: &str,
     artifact_id: Uuid,
-) -> TestResult {
-    sqlx::query("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1")
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
-    pin_artifact(pool, sandbox_id, artifact_id, STOP_DISK).await
+) -> TestResult<NodeId> {
+    let node_id = stop_on_node(pool, sandbox_id).await?;
+    pin_artifact(pool, sandbox_id, artifact_id, STOP_DISK).await?;
+    Ok(node_id)
+}
+
+/// Evacuate stopped `sandbox_id` off a force-drained node with its disk
+/// pinned at `artifact_id`, and claim its re-placement: `restoring`, marked
+/// for a stopped re-placement.
+async fn evacuate_stopped(pool: &PgPool, sandbox_id: SandboxId, artifact_id: Uuid) -> TestResult {
+    use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase};
+    use pplx_space_node_registration_store::drain_write::{
+        DrainColumnsUpdate, update_drain_columns,
+    };
+    use pplx_space_sandbox_store::drain::claim_stopped_evacuation;
+
+    let node_id = stop_on_node(pool, sandbox_id).await?;
+    update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(NodeDrainPhase::Draining.as_str()),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
+    .await?
+    .then_some(())
+    .ok_or("the node is not registered")?;
+    if !claim_stopped_evacuation(pool, sandbox_id, node_id, true, None)
+        .await?
+        .holds()
+    {
+        return Err("the drain did not claim the stopped evacuation".into());
+    }
+    pin_artifact(pool, sandbox_id, artifact_id, STOP_DISK).await?;
+    let mut tx = pool.begin().await?;
+    let released = pplx_space_sandbox_store::pod_tracking::release_published_stopped_evacuation(
+        &mut *tx, sandbox_id, node_id,
+    )
+    .await?;
+    tx.commit().await?;
+    if !released {
+        return Err("the drain did not release the evacuated node".into());
+    }
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        300,
+        60,
+        Some(pplx_space_sandbox_model::SandboxLifecycle::Stopped),
+    )
+    .await?
+    .ok_or("the restore sweep did not claim the re-placement")?;
+    Ok(())
 }
 
 /// The `(kind, origin)` a stopped sandbox's disk artifact carries.
@@ -65,7 +176,7 @@ async fn sweep_keeps_pinned_and_young_disk_rows_and_prunes_the_superseded_ones()
         return Ok(());
     };
     let pool = &db.pool;
-    let sandbox = insert_sandbox(pool).await?;
+    let sandbox = insert_k8s_sandbox(pool).await?;
     // Oldest-first: four superseded evacuations, two backup attempts of the
     // pinned artifact, and a young unpinned row. With keep_n = 5 a disk
     // keep-N floor would keep two of the superseded rows; there is none.
@@ -79,7 +190,7 @@ async fn sweep_keeps_pinned_and_young_disk_rows_and_prunes_the_superseded_ones()
         insert_stop_disk(pool, sandbox, 5000, pinned_artifact).await?,
     ];
     let young = insert_unpinned_stop_disk(pool, sandbox, 1800).await?;
-    pin_stop_disk(pool, sandbox, "stopped", pinned_artifact).await?;
+    pin_stop_disk(pool, sandbox, pinned_artifact).await?;
 
     let backend = FakeBackend::new();
     let mut policy = config(100);
@@ -87,7 +198,7 @@ async fn sweep_keeps_pinned_and_young_disk_rows_and_prunes_the_superseded_ones()
     policy.min_age = Some(std::time::Duration::from_secs(3600));
     let mut reconciler = Reconciler::new(
         policy,
-        SnapshotRetentionDbStore::new(pool.clone()),
+        SnapshotRetentionDbStore::new(Db::from(pool.clone())),
         registry_with(backend.clone()),
     );
     let report = reconciler.tick().await;
@@ -111,7 +222,7 @@ async fn sweep_keeps_pinned_and_young_disk_rows_and_prunes_the_superseded_ones()
             "disk row {kept} must survive the sweep"
         );
     }
-    let store = SnapshotRetentionDbStore::new(pool.clone());
+    let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
     for id in pinned {
         assert_eq!(
             store.claim_prune(id, 5).await?,
@@ -132,26 +243,19 @@ async fn restoring_stopped_evacuation_keeps_its_pinned_disk_source() -> TestResu
         return Ok(());
     };
     let pool = &db.pool;
-    let sandbox = insert_sandbox(pool).await?;
+    let sandbox = insert_k8s_sandbox(pool).await?;
     let before = insert_unpinned_stop_disk(pool, sandbox, 9000).await?;
     let pinned_artifact = Uuid::now_v7();
     let pinned = [
         insert_stop_disk(pool, sandbox, 5000, pinned_artifact).await?,
         insert_stop_disk(pool, sandbox, 4500, pinned_artifact).await?,
     ];
-    pin_stop_disk(pool, sandbox, "restoring", pinned_artifact).await?;
-    sqlx::query(
-        "UPDATE sandboxes
-            SET evacuation_restore_target = 'stopped',
-                lifecycle_changed_at = NOW() - make_interval(secs => 4000)
-          WHERE id = $1",
-    )
-    .bind(sandbox)
-    .execute(pool)
-    .await?;
+    evacuate_stopped(pool, sandbox, pinned_artifact).await?;
+    // Time passing: the re-placement was claimed 4000s ago.
+    backdate_sandbox_clocks(pool, sandbox, Some(4000), None).await?;
     let after = insert_unpinned_stop_disk(pool, sandbox, 900).await?;
 
-    let store = SnapshotRetentionDbStore::new(pool.clone());
+    let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
     assert_eq!(
         candidate_ids(&store, 1).await?,
         vec![before, after],
@@ -177,33 +281,42 @@ async fn named_fork_and_markerless_disk_rows_stay_unswept() -> TestResult {
     };
     let pool = &db.pool;
     let sandbox = insert_sandbox(pool).await?;
-    let named = insert_snapshot(pool, sandbox, "disk", "ready", 9000).await?;
-    sqlx::query(
-        "UPDATE snapshots
-            SET local_artifact_id = $2,
-                artifact_kind = 'disk',
-                artifact_origin = 'snapshot',
-                artifact_snapshot_name = 'user-named'
-          WHERE id = $1",
+    let named = SnapshotId::new();
+    insert_snapshot_as(
+        pool,
+        sandbox,
+        named,
+        "disk",
+        "ready",
+        9000,
+        Some(SnapshotArtifact::new(
+            Some(LocalArtifactId::from_uuid(Uuid::now_v7())),
+            ArtifactKind::Disk,
+            ArtifactOrigin::Snapshot,
+            Some(SnapshotName::parse("user-named")?),
+        )?),
     )
-    .bind(named)
-    .bind(Uuid::now_v7())
-    .execute(pool)
     .await?;
-    let fork = insert_snapshot(pool, sandbox, "disk", "ready", 8500).await?;
-    sqlx::query(
-        "UPDATE snapshots
-            SET artifact_kind = 'disk',
-                artifact_origin = 'fork'
-          WHERE id = $1",
+    let fork = SnapshotId::new();
+    insert_snapshot_as(
+        pool,
+        sandbox,
+        fork,
+        "disk",
+        "ready",
+        8500,
+        Some(SnapshotArtifact::new(
+            None,
+            ArtifactKind::Disk,
+            ArtifactOrigin::Fork,
+            None,
+        )?),
     )
-    .bind(fork)
-    .execute(pool)
     .await?;
     let markerless = insert_snapshot(pool, sandbox, "disk", "ready", 8000).await?;
     let stop = insert_unpinned_stop_disk(pool, sandbox, 7500).await?;
 
-    let store = SnapshotRetentionDbStore::new(pool.clone());
+    let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
     assert_eq!(
         candidate_ids(&store, 1).await?,
         vec![stop],
@@ -240,7 +353,7 @@ async fn full_keep_n_is_unchanged_by_disk_rows() -> TestResult {
         disk.push(insert_unpinned_stop_disk(pool, sandbox, age).await?);
     }
 
-    let store = SnapshotRetentionDbStore::new(pool.clone());
+    let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
     assert_eq!(candidate_ids(&store, 2).await?, disk);
     for id in full {
         assert_eq!(
@@ -274,13 +387,10 @@ async fn a_claimed_disk_row_pages_through_recovery() -> TestResult {
     let sandbox = insert_sandbox(pool).await?;
     // Only a `stop` disk row can be claimed, so park one.
     let parked = insert_unpinned_stop_disk(pool, sandbox, 300).await?;
-    sqlx::query("UPDATE snapshots SET state = 'deleting' WHERE id = $1")
-        .bind(parked)
-        .execute(pool)
-        .await?;
+    claim_snapshot(pool, parked).await?;
     insert_unpinned_stop_disk(pool, sandbox, 100).await?;
 
-    let store = SnapshotRetentionDbStore::new(pool.clone());
+    let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
     let epoch = store
         .claimed_scan_epoch()
         .await?

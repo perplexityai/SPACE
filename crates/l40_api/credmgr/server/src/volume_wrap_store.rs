@@ -9,9 +9,10 @@
 //! the entire KEK→DEK chain lives behind the credential service — callers
 //! never see a KEK or a wrap, only the resolved plaintext.
 
-use pplx_space_common_core::types::{OrgId, SandboxId};
-
-use pplx_space_sql_locator::sql;
+use pplx_space_accounts::OrgId;
+use pplx_space_byok_store::VolumeWrapRecord;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
 /// A resolved `sandbox_volume_encryption` row, narrowed to what the unwrap
@@ -34,7 +35,13 @@ pub struct VolumeWrap {
 #[derive(Debug, thiserror::Error)]
 pub enum VolumeWrapStoreError {
     #[error("sandbox volume wrap query failed: {0}")]
-    Query(#[from] sqlx::Error),
+    Query(#[from] DbError),
+    /// The row this transaction just inserted, or the concurrent winner's,
+    /// was not visible to the read that followed in the same transaction.
+    #[error(
+        "sandbox volume wrap query failed: no rows returned by a query that expected to return at least one row"
+    )]
+    StoredRowMissing,
 }
 
 /// Read and first-writer-wins persistence of per-sandbox volume DEK wraps. A
@@ -60,11 +67,11 @@ pub trait VolumeWrapStore: Send + Sync + 'static {
 }
 
 pub struct PgVolumeWrapStore {
-    pool: sqlx::PgPool,
+    pool: Db,
 }
 
 impl PgVolumeWrapStore {
-    pub fn new(pool: sqlx::PgPool) -> Self {
+    pub fn new(pool: Db) -> Self {
         Self { pool }
     }
 }
@@ -72,18 +79,9 @@ impl PgVolumeWrapStore {
 #[tonic::async_trait]
 impl VolumeWrapStore for PgVolumeWrapStore {
     async fn get(&self, sandbox_id: SandboxId) -> Result<Option<VolumeWrap>, VolumeWrapStoreError> {
-        let row: Option<(OrgId, Uuid, Vec<u8>)> = sqlx::query_as(sql!(
-            "SELECT org_id, master_key_id, wrapped_dek \
-             FROM sandbox_volume_encryption WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|(org_id, cmk_id, wrapped_dek)| VolumeWrap {
-            org_id,
-            cmk_id,
-            wrapped_dek,
-        }))
+        Ok(pplx_space_byok_store::volume_wrap(&self.pool, sandbox_id)
+            .await?
+            .map(VolumeWrap::from))
     }
 
     async fn insert_if_absent(
@@ -99,28 +97,22 @@ impl VolumeWrapStore for PgVolumeWrapStore {
         // the read cannot observe a state between a different writer's insert
         // and its commit.
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            sql!("INSERT INTO sandbox_volume_encryption (sandbox_id, org_id, master_key_id, wrapped_dek) \
-             VALUES ($1, $2, $3, $4) ON CONFLICT (sandbox_id) DO NOTHING"),
-        )
-        .bind(sandbox_id)
-        .bind(org_id)
-        .bind(cmk_id)
-        .bind(wrapped_dek)
-        .execute(&mut *tx)
-        .await?;
-        let (org_id, cmk_id, wrapped_dek): (OrgId, Uuid, Vec<u8>) = sqlx::query_as(sql!(
-            "SELECT org_id, master_key_id, wrapped_dek \
-             FROM sandbox_volume_encryption WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        pplx_space_byok_store::insert_volume_wrap(&mut tx, sandbox_id, org_id, cmk_id, wrapped_dek)
+            .await?;
+        let stored = pplx_space_byok_store::volume_wrap(&mut tx, sandbox_id)
+            .await?
+            .ok_or(VolumeWrapStoreError::StoredRowMissing)?;
         tx.commit().await?;
-        Ok(VolumeWrap {
-            org_id,
-            cmk_id,
-            wrapped_dek,
-        })
+        Ok(stored.into())
+    }
+}
+
+impl From<VolumeWrapRecord> for VolumeWrap {
+    fn from(record: VolumeWrapRecord) -> Self {
+        Self {
+            org_id: record.org_id,
+            cmk_id: record.master_key_id,
+            wrapped_dek: record.wrapped_dek,
+        }
     }
 }

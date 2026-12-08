@@ -12,10 +12,11 @@ use uuid::Uuid;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 64 * 1024;
-/// Maximum byte length of an `Idempotency-Key` HTTP header, which every API
-/// route that takes one checks with [`IdempotencyKey::parse_header`].
-pub const MAX_IDEMPOTENCY_KEY_HEADER_BYTES: usize = 1024;
+pub use pplx_space_idempotency_key::{
+    IdempotencyKey, IdempotencyKeyHeaderError, IdempotencyKeyParseError, MAX_IDEMPOTENCY_KEY_BYTES,
+    MAX_IDEMPOTENCY_KEY_HEADER_BYTES, generated_idempotency_key,
+};
+
 const MAX_UNIX_SIGNAL_NUMBER: i32 = 64;
 pub const MAX_PROCESS_ID_BYTES: usize = 128;
 /// Bound on a guest user name, shared by the runtime parser and the
@@ -372,165 +373,6 @@ impl ProcessSignal {
     pub const fn as_i32(self) -> i32 {
         self.0.get()
     }
-}
-
-/// Why an `Idempotency-Key` header value was rejected.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum IdempotencyKeyHeaderError {
-    #[error("Idempotency-Key must not be empty")]
-    Empty,
-    #[error("Idempotency-Key exceeds {MAX_IDEMPOTENCY_KEY_HEADER_BYTES} bytes")]
-    TooLong,
-    #[error("Idempotency-Key must contain only printable ASCII characters, spaces and tabs")]
-    InvalidEncoding,
-}
-
-/// Client-provided idempotency key for mutating process APIs.
-///
-/// Use this to deduplicate retries without treating the key as a process ID or
-/// credential. Endpoint-specific code owns compatibility caps; use
-/// [`IdempotencyKey::ensure_len_at_most`] at that boundary. The parser still
-/// enforces a generous outer cap so accidental unbounded persistence or logging
-/// cannot accept arbitrarily large request values.
-///
-/// # Examples
-///
-/// ```rust
-/// # use pplx_space_guest_process::*;
-/// let key = IdempotencyKey::parse("create-process-123").unwrap();
-/// assert_eq!(key.as_str(), "create-process-123");
-/// ```
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct IdempotencyKey(String);
-
-impl IdempotencyKey {
-    /// Parses a non-empty, NUL-free idempotency key within the outer safety cap.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use pplx_space_guest_process::*;
-    /// assert!(IdempotencyKey::parse("request-1").is_ok());
-    /// assert!(IdempotencyKey::parse("").is_err());
-    /// ```
-    pub fn parse(value: impl Into<String>) -> Result<Self, ProcessParseError> {
-        let value = value.into();
-        non_empty_no_nul(&value)?;
-        if value.len() > MAX_IDEMPOTENCY_KEY_BYTES {
-            return Err(ProcessParseError("idempotency key is too long"));
-        }
-        Ok(Self(value))
-    }
-
-    /// Parses an `Idempotency-Key` HTTP header value: 1 to
-    /// [`MAX_IDEMPOTENCY_KEY_HEADER_BYTES`] bytes of printable ASCII, space or
-    /// tab, which is what an HTTP header value can carry as text, without
-    /// obs-text. API routes use this rule; [`IdempotencyKey::parse`] keeps its
-    /// wider cap for keys that are already stored or travel between services.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use pplx_space_guest_process::*;
-    /// assert!(IdempotencyKey::parse_header(b"request-1").is_ok());
-    /// assert_eq!(
-    ///     IdempotencyKey::parse_header("r\u{e9}quest".as_bytes()),
-    ///     Err(IdempotencyKeyHeaderError::InvalidEncoding)
-    /// );
-    /// ```
-    pub fn parse_header(value: &[u8]) -> Result<Self, IdempotencyKeyHeaderError> {
-        if value.is_empty() {
-            return Err(IdempotencyKeyHeaderError::Empty);
-        }
-        if value.len() > MAX_IDEMPOTENCY_KEY_HEADER_BYTES {
-            return Err(IdempotencyKeyHeaderError::TooLong);
-        }
-        if !value
-            .iter()
-            .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t'))
-        {
-            return Err(IdempotencyKeyHeaderError::InvalidEncoding);
-        }
-        let value =
-            std::str::from_utf8(value).map_err(|_| IdempotencyKeyHeaderError::InvalidEncoding)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Returns this key only if it is within an endpoint-owned length cap.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use pplx_space_guest_process::*;
-    /// let key = IdempotencyKey::parse("request-1").unwrap();
-    /// assert!(key.clone().ensure_len_at_most(9).is_ok());
-    /// assert!(key.ensure_len_at_most(8).is_err());
-    /// ```
-    pub fn ensure_len_at_most(self, max_len: usize) -> Result<Self, ProcessParseError> {
-        if self.0.len() > max_len {
-            Err(ProcessParseError("idempotency key is too long"))
-        } else {
-            Ok(self)
-        }
-    }
-
-    /// Returns the validated idempotency key string.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use pplx_space_guest_process::*;
-    /// let key = IdempotencyKey::parse("request-1").unwrap();
-    /// assert_eq!(key.as_str(), "request-1");
-    /// ```
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for IdempotencyKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl FromStr for IdempotencyKey {
-    type Err = ProcessParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value)
-    }
-}
-
-impl TryFrom<String> for IdempotencyKey {
-    type Error = ProcessParseError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(value)
-    }
-}
-
-impl From<IdempotencyKey> for String {
-    fn from(value: IdempotencyKey) -> Self {
-        value.0
-    }
-}
-
-/// A fresh idempotency key for a request whose caller supplied none: a
-/// UUIDv7.
-///
-/// # Examples
-///
-/// ```rust
-/// # use pplx_space_guest_process::*;
-/// let key = generated_idempotency_key();
-/// assert_ne!(key, generated_idempotency_key());
-/// ```
-pub fn generated_idempotency_key() -> IdempotencyKey {
-    IdempotencyKey::parse(Uuid::now_v7().to_string())
-        .expect("UUIDv7 string is a valid idempotency key")
 }
 
 fn non_empty_no_nul(value: &str) -> Result<(), ProcessParseError> {

@@ -1,6 +1,7 @@
 //! Pin privileged inputs before mutating or mounting them. Path validation alone
 //! does not protect a subsequent pathname lookup from replacement.
 use std::fs::File;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -8,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::{Gid, Uid, fchown};
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 use tonic::Status;
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -52,6 +53,21 @@ pub(super) fn validate_snapshot_volume(id: &str, path: &str) -> Result<(), Statu
         Path::new(super::CACHE_DIR)
             .join(id.to_string())
             .join("snapshot-vol"),
+    )
+}
+
+/// A refusal from this module for filesystem code that reports `io::Error`:
+/// a `NotFound` status stays `NotFound`; any other status, including an
+/// absent or unsafe installation root, becomes `PermissionDenied`. The status
+/// is kept as the source.
+pub(crate) fn io_error(error: Status) -> io::Error {
+    io::Error::new(
+        if error.code() == tonic::Code::NotFound {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::PermissionDenied
+        },
+        error,
     )
 }
 
@@ -156,7 +172,7 @@ pub(super) fn permission_inode(path: &Path) -> Result<File, Status> {
     Ok(file)
 }
 
-pub(super) fn open_regular_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
+pub(crate) fn open_regular_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
     open_regular_file_with_flags(directory, name, OFlag::O_RDONLY)
 }
 

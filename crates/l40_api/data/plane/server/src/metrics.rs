@@ -1,8 +1,10 @@
 //! Ingress preparation emits outcome/count and duration before forwarding; waiter
 //! rejection and completion inactivity timeouts have separate counters. Established
 //! stream lifetime is excluded from preparation latency. No sandbox ID labels.
-//! `data_plane.upload.rejected{scope,reason}` counts `POST /files` requests the
-//! upload admission limiter answered with 429, by the budget that ran out.
+//! `data_plane.upload.rejected{surface,scope,reason}` counts uploads the upload
+//! admission limiter answered with 429, by the budget that ran out: ECW
+//! `POST /files` (`surface:ecw`), and Native `files:write` and
+//! `files:write_batch` (`surface:native`).
 //! `data_plane.upload.stalled` counts admitted uploads ended for arriving below
 //! the minimum body rate, and `data_plane.upload.timed_out` HTTP/2 uploads
 //! ended for running past their time limit, and `data_plane.upload.over_rate`
@@ -24,6 +26,11 @@
 //! marks a 429 relayed from a sandbox service rather than produced by a
 //! data-plane limit. Upload admission rejections also count in
 //! `data_plane.upload.rejected`, so don't sum the two.
+//! `data_plane.stream.output_truncated{kind,transport}` counts Native process
+//! streams whose `process_exited` reported `output_truncated: true`, having
+//! skipped output the guest no longer retained, by session `kind` and
+//! `transport` (`sse` or `websocket`). It is counted as the frame is built,
+//! so a client that is gone by then may not receive it.
 //! `data_plane.upload.in_flight` and `data_plane.upload.in_flight_bytes` are
 //! per-pod gauges of ECW `POST /files` uploads that resolved their route,
 //! passed request validation, and passed upload admission when it's on, with
@@ -325,11 +332,29 @@ metric_vocabulary!(
     }
 );
 
-pub fn upload_rejected(scope: UploadAdmissionScope, reason: UploadRejectReason) {
+metric_vocabulary!(
+    /// Which API's upload the admission limiter rejected.
+    UploadSurface {
+        /// ECW `POST /files`.
+        Ecw => "ecw",
+        /// Native `files:write` and `files:write_batch`.
+        Native => "native",
+    }
+);
+
+pub fn upload_rejected(
+    surface: UploadSurface,
+    scope: UploadAdmissionScope,
+    reason: UploadRejectReason,
+) {
     counter(
         "data_plane.upload.rejected",
         1,
-        &[tag("scope", scope.as_str()), tag("reason", reason.as_str())],
+        &[
+            tag("surface", surface.as_str()),
+            tag("scope", scope.as_str()),
+            tag("reason", reason.as_str()),
+        ],
     );
 }
 
@@ -367,6 +392,24 @@ pub fn stream_closed(kind: &str, result: &str) {
         "data_plane.stream.closed",
         1,
         &[tag("kind", kind), tag("result", result)],
+    );
+}
+
+metric_vocabulary!(
+    /// How a Native process stream reaches its client: the `transport` tag.
+    StreamTransport {
+        Sse => "sse",
+        WebSocket => "websocket",
+    }
+);
+
+/// A Native process stream reported `output_truncated: true` in its
+/// `process_exited`.
+pub fn stream_output_truncated(kind: &str, transport: StreamTransport) {
+    counter(
+        "data_plane.stream.output_truncated",
+        1,
+        &[tag("kind", kind), tag("transport", transport.as_str())],
     );
 }
 

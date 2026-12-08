@@ -1,9 +1,11 @@
 pub mod admin;
-pub(crate) mod authz;
+pub(crate) use pplx_space_accounts_auth::authz;
 mod debug;
 pub mod e2b;
 mod ecw_credential_epoch;
+pub(crate) mod hidden_operations;
 mod metrics;
+pub(crate) mod mirror;
 pub(crate) mod public;
 mod public_docs;
 mod session_auth;
@@ -16,7 +18,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_http_server::{HttpServerMakeSpan, HttpSpanMetadata, http_trace_layer};
-use sqlx::PgPool;
+use pplx_space_postgres_pool::Db;
 use std::borrow::Cow;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::cors::CorsLayer;
@@ -29,11 +31,12 @@ pub fn validate_public_cursor_secret() -> Result<(), String> {
 pub struct AppState {
     /// General-purpose pool connected as `space_user`, which holds no grants
     /// on the credential-fenced tables.
-    pub pool: PgPool,
+    pub pool: Db,
     /// Pool pinned to `space_creds`, the login holding grants on the
-    /// credential-fenced tables (`user_credentials`, `org_credentials`,
-    /// `org_master_keys`). Fenced statements — and any transaction that
-    /// mixes them with unfenced ones — must run here instead of `pool`.
+    /// credential-fenced tables (such as `org_master_keys` and the
+    /// `*_encrypted_fields` sidecars). Fenced statements — and any
+    /// transaction that mixes them with unfenced ones — must run here
+    /// instead of `pool`.
     pub credentials_pool: pplx_space_postgres_pool::CredentialsPool,
     pub sandbox_controller: crate::controllers::sandbox::SandboxController,
     pub template_controller: crate::controllers::template::TemplateController,
@@ -50,6 +53,9 @@ pub struct AppState {
     /// fresh replica does not receive traffic with a cold cache.
     pub readiness: crate::controllers::substrate::ReflectorReady,
     pub drain_signal: pplx_space_service_lifecycle::DrainSignal,
+    /// The API's task tracker: graceful shutdown waits for request work
+    /// spawned on it to finish, after its request is gone.
+    pub task_tracker: TaskTracker,
     /// Claimed operations this process executes itself instead of leaving
     /// them to the dispatcher. See [`crate::inline_operations`].
     pub inline_operations: crate::inline_operations::InlineOperations,
@@ -69,17 +75,41 @@ pub struct AppState {
     pub command_stream: Option<crate::command_stream::CommandStreamProxy>,
     pub feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     /// Orgs the environment enables for hidden native operations; see
-    /// [`public::hidden_operations`].
-    pub native_hidden_operations: public::hidden_operations::HiddenOperationsGate,
+    /// [`hidden_operations`].
+    pub native_hidden_operations: hidden_operations::HiddenOperationsGate,
     pub ecw_credential_keyring: std::sync::Arc<pplx_space_ecw_credential::EcwCredentialKeyring>,
+    /// Campaign kinds the admin API starts runtime upgrade campaigns for:
+    /// those a cluster-controller driver moves. See
+    /// [`admin::RUNTIME_UPGRADE_DRIVEN_KINDS`].
+    pub runtime_upgrade_driven_kinds:
+        &'static [pplx_space_runtime_upgrade_campaign_store::CampaignKind],
+    /// Whether `:drain` may start a v2 drain (`SPACE_DRAIN_V2_ENABLED`, read
+    /// once at startup).
+    pub drain_v2_enabled: bool,
+    /// How many nodes v2 drains may evacuate at once, which `:drain` counts
+    /// when it starts one (`SPACE_DRAIN_V2_MAX_EVACUATING_NODES`, read once
+    /// at startup).
+    pub drain_v2_max_evacuating: usize,
+    /// The node call the admin API makes of a v2 node: the `PreviewDrainNode`
+    /// call `GET /nodes/{node_id}/drain-v2-preview` and `:drain`'s up-front
+    /// stopped-sandbox check make.
+    pub v2_drain_probe: std::sync::Arc<dyn admin::nodes::V2DrainProbe>,
+    /// Whether `:drop-memory` and `PUT .../memory` (`action: retire`) are enabled.
+    /// Read from the same switch the cluster controller's executor
+    /// reads; see [`crate::controllers::sandbox::memory_drop`].
+    pub memory_drop_enabled: bool,
+    /// Endpoint policy for checkpoint memory-drop coverage checks (read once at startup).
+    pub memory_drop_endpoint_policy:
+        pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy,
+    /// Whether worker cold-boot restore from a `disk`-pinned `suspended` sandbox is supported.
+    pub disk_pinned_restore_supported: bool,
+    /// Which workers `POST /firewall-rollouts` and its rollback target
+    /// (`SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`, read once at startup).
+    pub firewall_enrollment: pplx_space_firewall_rules_model::Enrollment,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppStateError {
-    #[error(transparent)]
-    TlsInterceptionExemptions(
-        #[from] crate::tls_interception_exemptions::TlsInterceptionExemptionsConfigError,
-    ),
     #[error(transparent)]
     EgressProfiles(#[from] crate::egress_profiles::EgressProfilesConfigError),
     #[error("federated identity configuration failed: {0}")]
@@ -97,7 +127,30 @@ pub enum AppStateError {
     #[error(transparent)]
     CommandStream(#[from] crate::command_stream::CommandStreamConfigError),
     #[error(transparent)]
-    NativeHiddenOperations(#[from] public::hidden_operations::HiddenOperationsConfigError),
+    NativeHiddenOperations(#[from] hidden_operations::HiddenOperationsConfigError),
+    #[error("{0}")]
+    DrainV2MaxEvacuatingNodes(String),
+}
+
+/// A failed [`AppState::session_user`] lookup, for this crate's database
+/// error classification. It displays as the [`AuthLookupError`] it wraps.
+///
+/// [`AuthLookupError`]: crate::auth::AuthLookupError
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct AuthLookupFailure(#[from] pub(crate) crate::auth::AuthLookupError);
+
+/// Classified by the [`AuthLookupError`]'s own methods.
+///
+/// [`AuthLookupError`]: crate::auth::AuthLookupError
+impl crate::controllers::DbErrorLike for AuthLookupFailure {
+    fn is_lock_contention(&self) -> bool {
+        self.0.is_lock_contention()
+    }
+
+    fn is_lock_not_available(&self) -> bool {
+        self.0.is_lock_not_available()
+    }
 }
 
 impl AppState {
@@ -133,7 +186,7 @@ impl AppState {
     pub(crate) async fn session_user(
         &self,
         raw_token: &str,
-    ) -> Result<Option<(crate::models::User, crate::models::Organization)>, sqlx::Error> {
+    ) -> Result<Option<(crate::models::User, crate::models::Organization)>, AuthLookupFailure> {
         let Some((user, organization)) =
             crate::auth::get_session_user(&self.pool, raw_token).await?
         else {
@@ -152,7 +205,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub async fn from_pool(pool: PgPool) -> Result<Self, AppStateError> {
+    pub async fn from_pool(pool: sqlx::PgPool) -> Result<Self, AppStateError> {
         let route_ed25519_authority =
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_from_env()?
                 .map(std::sync::Arc::new);
@@ -163,12 +216,13 @@ impl AppState {
             CancellationToken::new(),
             TaskTracker::new(),
             route_ed25519_authority,
+            None,
         )
         .await
     }
 
     pub async fn from_pools_with_lifecycle(
-        pool: PgPool,
+        pool: impl Into<Db>,
         credentials_pool: pplx_space_postgres_pool::CredentialsPool,
         drain_signal: pplx_space_service_lifecycle::DrainSignal,
         shutdown_token: CancellationToken,
@@ -176,16 +230,22 @@ impl AppState {
         route_ed25519_authority: Option<
             std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
         >,
+        tls_interception_exemptions: Option<
+            crate::tls_interception_exemptions::TlsInterceptionExemptions,
+        >,
     ) -> Result<Self, AppStateError> {
         let route_signing = route_ed25519_authority.is_some();
-        let federated_identity = crate::federated_identity::FederatedIdentityConfig::from_env()?;
-        let egress_profiles = crate::egress_profiles::EgressProfiles::from_env()?;
-        let tls_interception_exemptions =
-            crate::tls_interception_exemptions::TlsInterceptionExemptions::from_env()?;
+        let federated_identity = crate::federated_identity::FederatedIdentityConfig::from_env(
+            cfg!(feature = "federated-identity"),
+        )?;
+        let egress_profiles = crate::egress_profiles::from_env()?;
         let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
-        let native_hidden_operations = public::hidden_operations::HiddenOperationsGate::from_env()?;
+        let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;
+        // Every holder of the app pool, the substrate first, gets this `Db`,
+        // which wraps that same pool.
+        let pool: Db = pool.into();
         // Cloned into the substrate, which consumes both, so the limiter
         // heartbeats below can still be spawned from the originals.
         let substrate = crate::controllers::substrate::Substrate::from_env_with_lifecycle(
@@ -209,6 +269,9 @@ impl AppState {
             .with_route_ed25519_authority(route_ed25519_authority)
             .with_federated_grant_audience(federated_identity.policy.grant_audience.clone())
             .with_egress_profiles(egress_profiles)
+            .with_fork_egress_profile_additions(
+                crate::egress_profiles::fork_additions_enabled_from_env(),
+            )
             .with_tls_interception_exemptions(tls_interception_exemptions);
         let template_controller =
             crate::controllers::template::TemplateController::new(substrate.clone(), pool.clone());
@@ -237,8 +300,9 @@ impl AppState {
             crate::public_operation_driver::OperationExecutionConfig::from_env(),
             route_signing,
         );
+        crate::routes::public::sandboxes::log_inline_configuration(&inline_operations);
         task_tracker.spawn(inline_operations.report_slots(shutdown_token.child_token()));
-        let inline_lifecycle = crate::inline_operations::InlineLifecycle::with_native_executors(
+        let inline_lifecycle = crate::public_sandbox_operations::inline::with_native_executors(
             inline_operations.clone(),
             crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
                 pool.clone(),
@@ -253,6 +317,16 @@ impl AppState {
         let ecw_credential_keyring =
             std::sync::Arc::new(pplx_space_ecw_credential::EcwCredentialKeyring::load_from_env()?);
 
+        let drain_v2_enabled =
+            pplx_space_env_vars::env_flag_var(admin::nodes::DRAIN_V2_ENABLED_ENV, false);
+        let drain_v2_max_evacuating = admin::nodes::drain_v2_max_evacuating_nodes(
+            drain_v2_enabled,
+            std::env::var(admin::nodes::DRAIN_V2_MAX_EVACUATING_NODES_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(AppStateError::DrainV2MaxEvacuatingNodes)?;
+        let firewall_enrollment = pplx_space_firewall_rules_model::Enrollment::from_env();
         Ok(Self {
             pool,
             credentials_pool,
@@ -263,6 +337,7 @@ impl AppState {
             native_sandbox_limits,
             readiness,
             drain_signal,
+            task_tracker,
             inline_operations,
             inline_lifecycle,
             template_build_state,
@@ -273,6 +348,18 @@ impl AppState {
             feature_flags,
             native_hidden_operations,
             ecw_credential_keyring,
+            runtime_upgrade_driven_kinds: admin::RUNTIME_UPGRADE_DRIVEN_KINDS,
+            drain_v2_enabled,
+            drain_v2_max_evacuating,
+            v2_drain_probe: std::sync::Arc::new(admin::nodes::NodeApiV2DrainProbe),
+            memory_drop_enabled: pplx_space_env_vars::env_flag_var(
+                crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
+                false,
+            ),
+            memory_drop_endpoint_policy:
+                crate::controllers::sandbox::memory_drop::MemoryDrop::endpoint_policy_from_env(),
+            disk_pinned_restore_supported: admin::DISK_PINNED_RESTORE_SUPPORTED,
+            firewall_enrollment,
         })
     }
 

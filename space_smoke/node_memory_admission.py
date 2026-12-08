@@ -267,7 +267,7 @@ class NodeMemoryAdmissionAssertions:
         started = time.monotonic()
         thread.start()
         try:
-            attempt = self._fixture.sandboxes.attempt_create(definitive_statuses=(503,))
+            attempt = self._fixture.sandboxes.attempt_create(refused_statuses=(503,))
         finally:
             # Before join, so a sampler mid-listing doesn't add to the create's time.
             elapsed = time.monotonic() - started

@@ -5,6 +5,9 @@ use pplx_space_events::{
 };
 
 pub(super) mod endpoint_proof_flights;
+mod guest_call;
+
+pub(super) use guest_call::GuestWake;
 
 pub(super) async fn launch_spaced_host_via_node(
     node_client: &mut NodeManagerGrpcClient,
@@ -24,7 +27,7 @@ pub(super) async fn launch_spaced_host_via_node(
         .launch(LaunchRequest {
             execution_fence: Some(execution_fence.into()),
             sandbox_id: sandbox_id.to_string(),
-            program: pplx_space_common_core::host::linux::paths::SPACED_HOST_SVC_BIN.to_string(),
+            program: pplx_space_host_layout::paths::SPACED_HOST_SVC_BIN.to_string(),
             args: vec![
                 "--socket".to_string(),
                 spaced_host_socket_path(sandbox_id),
@@ -40,6 +43,7 @@ pub(super) async fn launch_spaced_host_via_node(
             uid,
             gid: uid,
             env: crate::sidecar_env::telemetry_env_for_service("space-spaced-host"),
+            replace_gateway_pid: None,
         })
         .instrument(tracing::info_span!(
             "sbxmgr.start.node.launch_spaced_host",
@@ -58,7 +62,7 @@ pub(super) async fn launch_spaced_host_via_node(
                 SandboxEventDetails::default()
                     .boot_type(boot_type)
                     .pid(response.pid.to_string())
-                    .program(pplx_space_common_core::host::linux::paths::SPACED_HOST_SVC_BIN),
+                    .program(pplx_space_host_layout::paths::SPACED_HOST_SVC_BIN),
             );
             Ok(response)
         }
@@ -69,7 +73,7 @@ pub(super) async fn launch_spaced_host_via_node(
                 SandboxEventSource::SbxManager,
                 SandboxEventDetails::default()
                     .boot_type(boot_type)
-                    .program(pplx_space_common_core::host::linux::paths::SPACED_HOST_SVC_BIN)
+                    .program(pplx_space_host_layout::paths::SPACED_HOST_SVC_BIN)
                     .error(error.to_string()),
             );
             Err(Status::internal(format!(
@@ -146,6 +150,14 @@ impl SandboxManagerService {
             return Ok(client);
         }
 
+        if sandbox.spaced_endpoint_proof.is_none()
+            && sandbox.state.is_unowned(SandboxState::Starting)
+            && endpoint_proof_after_readiness(sandbox)?
+        {
+            return Err(Status::unavailable(
+                "activation has not published its ready endpoint proof",
+            ));
+        }
         let runtime = spaced_endpoint_runtime_identity(sandbox)?;
         let mut node_client = self.node_manager.lazy();
         let proof = match sandbox.spaced_endpoint_proof.clone() {
@@ -231,7 +243,7 @@ pub(super) enum ActivationEndpointProofRequirement {
 }
 
 pub(super) fn activation_endpoint_proof_requirement(
-    route_identity: &pplx_space_common_core::types::SpaceApiRouteIdentity,
+    route_identity: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
     pool_template: Option<&str>,
 ) -> ActivationEndpointProofRequirement {
     if pool_template.is_some() && route_identity.is_absent() {
@@ -268,14 +280,14 @@ fn spaced_endpoint_runtime_identity(
 
 pub(super) fn endpoint_runtime_identity_for_activation(
     sandbox_id: &str,
-    route_identity: &pplx_space_common_core::types::SpaceApiRouteIdentity,
+    route_identity: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
     spaced_host_pid: u32,
     runtime_pid: u32,
     sandbox_uid: u32,
     guest_cid: u32,
     vsock_path: &str,
 ) -> Result<crate::endpoint_proof::SpacedEndpointRuntimeIdentity, Status> {
-    use pplx_space_common_core::types::{LinuxPid, LinuxUid, VsockCid};
+    use pplx_space_linux_ids::{LinuxPid, LinuxUid, VsockCid};
 
     Ok(crate::endpoint_proof::SpacedEndpointRuntimeIdentity {
         sandbox_id: sandbox_id.parse().map_err(|error| {
@@ -452,7 +464,7 @@ fn endpoint_proof_error_status(error: crate::endpoint_proof::SpacedEndpointProof
 }
 
 fn node_endpoint_proof_status(
-    sandbox_id: pplx_space_common_core::types::SandboxId,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
     command: &'static str,
     error: Status,
 ) -> Status {
@@ -586,7 +598,7 @@ async fn connect_spaced_host_live(
         .with_socket_path(socket_path);
     match pplx_space_spaced_host_client::SpacedHostClient::new_with_config_and_expected_peer(
         config,
-        pplx_space_spaced_common::ExpectedUdsPeer::new(
+        pplx_space_spaced_client::ExpectedUdsPeer::new(
             i32::try_from(spaced_host_pid)
                 .map_err(|_| Status::failed_precondition("spaced-host pid is invalid"))?,
             uid,
@@ -749,10 +761,10 @@ pub(super) fn spaced_version_info(
 pub(super) fn stat_to_file_info(
     stat: host_proto::StatResponse,
 ) -> Result<SpacedStatResponse, Status> {
-    let info = stat
-        .info
-        .ok_or_else(|| Status::internal("spaced host omitted stat file info"))?;
-    Ok(SpacedStatResponse { info: Some(info) })
+    if stat.info.is_none() {
+        return Err(Status::internal("spaced host omitted stat file info"));
+    }
+    Ok(stat)
 }
 
 pub(super) fn file_event_to_spaced(
@@ -771,98 +783,37 @@ pub(super) fn file_event_kind_to_spaced(kind: i32) -> Result<i32, Status> {
     Ok(kind)
 }
 
-pub(super) fn write_batch_entry_to_host(
-    entry: SpacedWriteBatchEntry,
-) -> host_proto::WriteBatchEntry {
-    host_proto::WriteBatchEntry {
-        path: entry.path,
-        data: entry.data,
-        append: entry.append,
+pub(super) fn process_info_to_spaced(mut info: host_proto::ProcessInfo) -> SpacedProcessInfo {
+    // Unlike a stream's exit event, a listed exit without an outcome is
+    // reported as unknown: prost decodes an outcome added by a newer guest
+    // as none, and one record must not fail the whole list.
+    if let Some(exit) = &mut info.exit {
+        exit.outcome
+            .get_or_insert(crate::proto::spaced_process_exit::Outcome::Unknown(
+                SpacedProcessUnknown {},
+            ));
     }
-}
-
-pub(super) fn process_info_to_spaced(info: host_proto::ProcessInfo) -> SpacedProcessInfo {
-    SpacedProcessInfo {
-        process_id: info.process_id,
-        pid: info.pid,
-        command: info.command,
-        cwd: info.cwd,
-        env: info.env,
-        user: info.user,
-        tag: info.tag,
-        pty: info.pty,
-        // Unlike a stream's exit event, a listed exit without an outcome is
-        // reported as unknown: prost decodes an outcome added by a newer guest
-        // as none, and one record must not fail the whole list.
-        exit: info.exit.map(|exit| SpacedProcessExit {
-            outcome: Some(exit.outcome.map_or(
-                crate::proto::spaced_process_exit::Outcome::Unknown(SpacedProcessUnknown {}),
-                process_outcome_to_spaced,
-            )),
-        }),
-        ended_at: info.ended_at,
-    }
+    info
 }
 
 // Decode boundary: reject structurally missing wire data (unset oneofs) as a
-// protocol error. An explicit `HostOutcome::Unknown` is a valid wire value a
-// server may set on purpose and is forwarded as `SpacedOutcome::Unknown`;
-// genuinely unknown future oneof variants would decode to `None` under prost
-// and hit the same error path, which is the desired behavior here.
+// protocol error. An explicit `Outcome::Unknown` is a valid wire value a
+// server may set on purpose and is forwarded as is; genuinely unknown future
+// oneof variants would decode to `None` under prost and hit the same error
+// path, which is the desired behavior here.
 pub(super) fn process_event_to_spaced(
     event: host_proto::ProcessEvent,
 ) -> Result<SpacedProcessEvent, Status> {
-    use crate::proto::spaced_process_event::Event as SpacedEvent;
-    use host_proto::process_event::Event as HostEvent;
+    use host_proto::process_event::Event;
 
-    let host_event = event
-        .event
-        .ok_or_else(|| Status::internal("spaced host returned process event without payload"))?;
-    let event_payload = match host_event {
-        HostEvent::Started(started) => SpacedEvent::Started(SpacedProcessStarted {
-            start_time: started.start_time,
-        }),
-        HostEvent::Connected(connected) => SpacedEvent::Connected(SpacedProcessConnected {
-            output_cursor: connected.output_cursor,
-        }),
-        HostEvent::Stdout(output) => SpacedEvent::Stdout(SpacedProcessOutput { data: output.data }),
-        HostEvent::Stderr(output) => SpacedEvent::Stderr(SpacedProcessOutput { data: output.data }),
-        HostEvent::Exit(exit) => SpacedEvent::Exit(process_exit_to_spaced(exit)?),
-    };
-
-    Ok(SpacedProcessEvent {
-        process_id: event.process_id,
-        pid: event.pid,
-        event: Some(event_payload),
-    })
-}
-
-fn process_exit_to_spaced(exit: host_proto::ProcessExit) -> Result<SpacedProcessExit, Status> {
-    let host_outcome = exit
-        .outcome
-        .ok_or_else(|| Status::internal("spaced host returned exit event without outcome"))?;
-    Ok(SpacedProcessExit {
-        outcome: Some(process_outcome_to_spaced(host_outcome)),
-    })
-}
-
-fn process_outcome_to_spaced(
-    outcome: host_proto::process_exit::Outcome,
-) -> crate::proto::spaced_process_exit::Outcome {
-    use crate::proto::spaced_process_exit::Outcome as SpacedOutcome;
-    use host_proto::process_exit::Outcome as HostOutcome;
-
-    match outcome {
-        HostOutcome::Exited(exited) => SpacedOutcome::Exited(SpacedProcessExited {
-            exit_code: exited.exit_code,
-        }),
-        HostOutcome::Signaled(signaled) => SpacedOutcome::Signaled(SpacedProcessSignaled {
-            signal: signaled.signal,
-        }),
-        HostOutcome::TimedOut(timed_out) => SpacedOutcome::TimedOut(SpacedProcessTimedOut {
-            signal: timed_out.signal,
-        }),
-        HostOutcome::Unknown(_) => SpacedOutcome::Unknown(SpacedProcessUnknown {}),
+    match &event.event {
+        None => Err(Status::internal(
+            "spaced host returned process event without payload",
+        )),
+        Some(Event::Exit(exit)) if exit.outcome.is_none() => Err(Status::internal(
+            "spaced host returned exit event without outcome",
+        )),
+        Some(_) => Ok(event),
     }
 }
 
@@ -1333,6 +1284,81 @@ where
         }
     });
     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// Only the qualified Windows viosock boot replaces the initial CH listener.
+/// Other profiles retain their existing activation ordering.
+pub(super) fn endpoint_proof_after_readiness(
+    sandbox: &crate::db::SandboxRow,
+) -> Result<bool, Status> {
+    endpoint_proof_after_readiness_for(sandbox, &sandbox.space_api_route_identity)
+}
+
+pub(super) fn endpoint_proof_after_readiness_for(
+    sandbox: &crate::db::SandboxRow,
+    route_identity: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
+) -> Result<bool, Status> {
+    use pplx_space_execution_spec::{RuntimeKind, guest_image::QualifiedGuestAgent};
+    Ok(sandbox
+        .execution_metadata
+        .as_ref()
+        .is_some_and(|execution| execution.runtime().kind == RuntimeKind::CloudHypervisor)
+        && super::guest_image::profile_for_sandbox(sandbox)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?
+            .agent_protocol()
+            == QualifiedGuestAgent::WindowsV1
+        && activation_endpoint_proof_requirement(route_identity, sandbox.pool_template.as_deref())
+            == ActivationEndpointProofRequirement::Required)
+}
+
+pub(super) async fn publish_ready_endpoint_proof(
+    db: &crate::db::SharedConnection,
+    sandbox_id: &str,
+    cleanup_id: Option<SandboxCleanupEpisodeId>,
+) -> Result<(), Status> {
+    let read = |conn: &crate::db::Connection| -> Result<crate::db::SandboxRow, Status> {
+        let row = crate::db::read::sandbox(conn, sandbox_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("activation sandbox disappeared"))?;
+        let episode = crate::db::read::sandbox_view(conn, sandbox_id)
+            .cleanup_episode()
+            .strict()
+            .map_err(|error| Status::internal(error.to_string()))?;
+        if !row.state.is_unowned(SandboxState::Starting)
+            || !matches!((cleanup_id, episode), (Some(id), Some(episode)) if episode.id == id && episode.requested_at.is_none())
+        {
+            return Err(Status::aborted("endpoint activation ownership changed"));
+        }
+        Ok(row)
+    };
+    let initial = {
+        let conn = crate::node_state_sync::connection_or_signal_failure(db)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        // Preserve ordinary and legacy activations, including test callers
+        // without an armed cleanup episode, before applying the Windows gate.
+        let row = crate::db::read::sandbox(&conn, sandbox_id)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| Status::not_found("activation sandbox disappeared"))?;
+        if !endpoint_proof_after_readiness(&row)? || row.spaced_endpoint_proof.is_some() {
+            return Ok(());
+        }
+        read(&conn)?
+    };
+    let runtime = spaced_endpoint_runtime_identity(&initial)?;
+    let mut node = crate::node_manager_transport::NodeManagerConnector::host().lazy();
+    let proof = capture_spaced_endpoint_proof_for_activation(&mut node, runtime.clone()).await?;
+    let conn = crate::node_state_sync::connection_or_signal_failure(db)
+        .map_err(|error| Status::internal(error.to_string()))?;
+    let current = read(&conn)?;
+    if current.node_execution_id != initial.node_execution_id
+        || !crate::db::persist_spaced_endpoint_proof_if_missing(&conn, &runtime, &proof)
+            .map_err(|error| Status::internal(error.to_string()))?
+    {
+        return Err(Status::aborted(
+            "endpoint activation changed during proof capture",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

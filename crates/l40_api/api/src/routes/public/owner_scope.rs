@@ -3,7 +3,7 @@
 //! ECW's legacy-org bridge is intentionally not part of this contract.
 
 use crate::routes::public::error::database_error;
-use pplx_space_common_core::types::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, UserId};
 
 use axum::{
     extract::{FromRequestParts, Path, Request, State},
@@ -11,7 +11,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use pplx_space_common_core::types::SandboxOwnerSource;
+use pplx_space_accounts::SandboxOwnerSource;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::PublicSandboxId;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -47,7 +48,7 @@ pub(crate) struct AuthorizedSandbox(Sandbox);
 /// missing or foreign row is the same 404.
 pub(super) async fn authorized_sandbox(
     authorized: Option<axum::Extension<AuthorizedSandbox>>,
-    pool: &sqlx::PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<Sandbox, PublicApiError> {
@@ -57,7 +58,7 @@ pub(super) async fn authorized_sandbox(
         {
             sandbox
         }
-        _ => fetch_sandbox(pool, sandbox_id.into())
+        _ => fetch_sandbox(db, sandbox_id.into())
             .await
             .map_err(database_error)?
             .ok_or_else(|| PublicApiError::not_found("sandbox not found"))?,
@@ -114,9 +115,12 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
             .extensions
             .get::<axum::extract::MatchedPath>()
             .is_some_and(|path| path.as_str().ends_with("/sandboxes"))
-        && !crate::auth::org_has_local_owner(&state.pool, org_id)
-            .await
-            .map_err(database_error)?
+        && !pplx_space_accounts_store::organizations::organization_has_local_owner(
+            &state.pool,
+            org_id,
+        )
+        .await
+        .map_err(database_error)?
     {
         return Err(PublicApiError::forbidden(
             "federated sandbox creation requires an asserted owner and grant",
@@ -299,7 +303,7 @@ fn namespace_idempotency_key(
     }
     // Check the caller's key before it is replaced by its hash, so a
     // federated caller meets the same header limits as every other caller.
-    let key = super::sandboxes::idempotency_key(headers)?;
+    let key = crate::routes::mirror::idempotency_key(headers)?;
     let key = key.as_str();
     // The existing store namespace is org + route + key. Add the durable
     // materialized subject without a schema change; never hash mutable flags.

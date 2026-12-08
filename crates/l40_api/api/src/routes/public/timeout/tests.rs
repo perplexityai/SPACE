@@ -4,14 +4,31 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use pplx_space_common_core::{
-    sql,
-    types::{AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakeSource, NodeId, SandboxId},
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
+use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
+use pplx_space_auto_lifecycle::{
+    AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
+    AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakeSource,
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_api_sim::SimWorkerHarness;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sandbox_model::{SandboxId, SandboxTransitionTargetState};
+use pplx_space_sandbox_store::{
+    SandboxCreate,
+    action_stamp::{ActionStamp, stamp_action_lifecycle},
+    create::finalize_created,
+    delete::mark_deleting,
+    ingest, insert_unplaced, pod_tracking, quarantine,
+};
+use pplx_space_state_reconciliation::FACET_NETWORK_POLICY;
 use serde_json::{Value, json};
-use sqlx::{PgPool, types::Json as SqlJson};
+use sqlx::PgPool;
 use tower::ServiceExt;
 
 const KEY: &str = "timeout-test-client-key";
@@ -31,19 +48,28 @@ fn deadline_allows_five_seconds_of_skew_and_never_precedes_observation() {
 }
 
 async fn app(pool: &PgPool) -> TestDbResult<Router> {
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'timeout-test', $3, ARRAY['native'])"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(pool)
-    .await?;
+    insert_creatorless_key(pool).await?;
     let state = AppState::from_pool(pool.clone()).await?;
     Ok(Router::new()
         .nest("/v1", crate::routes::public::v1_router(state.clone()))
         .with_state(state))
+}
+
+/// `id`'s row as the admin debug view reads it.
+async fn stored_record(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestDbResult<pplx_space_sandbox_store::debug_reads::SandboxDebugRecord> {
+    Ok(pplx_space_sandbox_store::debug_reads::record(pool, id)
+        .await?
+        .ok_or("the sandbox is recorded")?)
+}
+
+/// `id`'s stored auto-lifecycle policy.
+async fn stored_policy(pool: &PgPool, id: SandboxId) -> TestDbResult<AutoLifecyclePolicy> {
+    Ok(pplx_space_sandbox_store::auto_lifecycle_policy(pool, id)
+        .await?
+        .ok_or("the sandbox is recorded")?)
 }
 
 async fn send(
@@ -75,32 +101,271 @@ async fn send(
     Ok((status, serde_json::from_slice(&bytes)?))
 }
 
+/// A Native key for `KEY` with no creator, as a key whose creating user was
+/// deleted has: `api_keys.created_by` is `ON DELETE SET NULL`.
+async fn insert_creatorless_key(pool: &PgPool) -> TestDbResult<()> {
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let creator = UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: creator,
+            email: format!("timeout-test-{creator}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: "Timeout Test".to_string(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    api_keys::create_api_key(
+        pool,
+        CreateApiKey {
+            id: ApiKeyId::from_uuid(uuid::Uuid::now_v7()),
+            org_id,
+            name: "timeout-test",
+            key_hash: &crate::auth::hash_token(KEY),
+            created_by: creator,
+            allowed_surfaces: &[ApiSurface::Native],
+        },
+    )
+    .await?;
+    if !users::delete_user(pool, creator).await? {
+        return Err("the key's creator is missing".into());
+    }
+    Ok(())
+}
+
+async fn register_node(pool: &PgPool) -> TestDbResult<NodeId> {
+    let node = NodeId::new();
+    registry::register_node(
+        pool,
+        node,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    Ok(node)
+}
+
+/// A Kubernetes worker node, as the cluster controller's node sync
+/// registers it.
+async fn register_kubernetes_node(pool: &PgPool) -> TestDbResult<NodeId> {
+    let node = NodeId::new();
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id: node,
+            name: &format!("node-{node}"),
+            uid: &format!("uid-{node}"),
+            role: NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    Ok(node)
+}
+
+/// `node`'s publication of `id`'s idle deadline, `at` Unix seconds.
+async fn publish_idle_deadline(
+    pool: &PgPool,
+    node: NodeId,
+    id: SandboxId,
+    at: i64,
+) -> TestDbResult<()> {
+    let at = OffsetDateTime::from_unix_timestamp(at)?
+        .format(&time::format_description::well_known::Rfc3339)?;
+    ingest::record_published_idle_deadlines(
+        pool,
+        node,
+        json!([{ "sandbox_id": id, "next_auto_event_at": at }]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// A sandbox of `user_id` in `org_id` with `policy`, created and started on
+/// `node`, whose node then published an idle deadline 100 seconds ago.
+async fn seed_started(
+    pool: &PgPool,
+    org_id: OrgId,
+    user_id: UserId,
+    managed_by: &str,
+    policy: &AutoLifecyclePolicy,
+    node: NodeId,
+) -> TestDbResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id,
+            org_id,
+            managed_by,
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: policy,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+        return Err(format!("sandbox {id}: the create's finalize was refused").into());
+    }
+    publish_idle_deadline(
+        pool,
+        node,
+        id,
+        OffsetDateTime::now_utc().unix_timestamp() - 100,
+    )
+    .await?;
+    Ok(id)
+}
+
+/// A seed-org sandbox with `policy`, started on `node` (a newly registered
+/// one when `None`) as [`seed_started`] leaves it, then brought to
+/// `lifecycle` by the write production makes for it. A `failed` row is a
+/// Kubernetes one, the only substrate whose node publication fails a row.
 async fn seed(
     pool: &PgPool,
     lifecycle: &str,
     policy: &AutoLifecyclePolicy,
     node: Option<NodeId>,
 ) -> TestDbResult<SandboxId> {
-    let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, active_node_id,
-             auto_lifecycle_json, next_auto_event_at, template_id, network_policy_generation)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'seed', 1)"
-    ))
-    .bind(id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(lifecycle)
-    .bind(if node.is_some() {
-        "on_node"
+    let managed_by = if lifecycle == "failed" {
+        "k8s"
     } else {
-        "unplaced"
-    })
-    .bind(node)
-    .bind(SqlJson(policy))
-    .bind(OffsetDateTime::now_utc().unix_timestamp() - 100)
-    .execute(pool)
+        "space"
+    };
+    let node = match node {
+        Some(node) => node,
+        None if managed_by == "k8s" => register_kubernetes_node(pool).await?,
+        None => register_node(pool).await?,
+    };
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user_id = UserId::from_uuid(SEED_USER_ID);
+    let id = seed_started(pool, org_id, user_id, managed_by, policy, node).await?;
+    let moved = match lifecycle {
+        "started" => true,
+        "paused" => stamp_action_lifecycle(pool, id, ActionStamp::Pause).await?,
+        "stopped" => stamp_action_lifecycle(pool, id, ActionStamp::Stop).await?,
+        "suspended" => stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?,
+        "deleting" => {
+            mark_deleting(&mut *pool.acquire().await?, id).await?;
+            true
+        }
+        "failed" => {
+            ingest::mark_published_failed(
+                pool,
+                node,
+                json!([{ "sandbox_id": id, "published_lifecycle": "failed" }]),
+            )
+            .await?
+                == [(id, "started".to_string())]
+        }
+        "quarantined" => {
+            ingest::mark_published_quarantined(
+                pool,
+                node,
+                json!([{ "sandbox_id": id, "from_lifecycle": "started" }]),
+            )
+            .await?
+                == [id]
+        }
+        "deleted" => {
+            // The census prune reports nothing; read the tombstone back.
+            ingest::prune_census_absent_sandboxes(
+                &mut *pool.acquire().await?,
+                node,
+                &[id],
+                FACET_NETWORK_POLICY,
+            )
+            .await?;
+            pplx_space_sandbox_store::get(pool, id)
+                .await?
+                .is_some_and(|stored| stored.lifecycle == "deleted")
+        }
+        other => return Err(format!("no seed reaches lifecycle {other}").into()),
+    };
+    if !moved {
+        return Err(format!("sandbox {id}: the write to {lifecycle} was refused").into());
+    }
+    Ok(id)
+}
+
+/// A seed-org Kubernetes sandbox with `policy` that reads `started` after
+/// its pod's teardown unplaced it: no node, no execution, and the idle
+/// deadline its node last published.
+async fn seed_unplaced_kubernetes_started(
+    pool: &PgPool,
+    policy: &AutoLifecyclePolicy,
+) -> TestDbResult<SandboxId> {
+    let node = register_kubernetes_node(pool).await?;
+    let id = seed_started(
+        pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+        "k8s",
+        policy,
+        node,
+    )
     .await?;
+    if !pod_tracking::unplace_after_pod_teardown(&mut *pool.acquire().await?, id).await? {
+        return Err(format!("sandbox {id}: the pod teardown's unplace was refused").into());
+    }
+    Ok(id)
+}
+
+/// A seed-org Kubernetes sandbox with `policy` in `created`: started on its
+/// node as [`seed_started`] leaves it, idle deadline included, until the node
+/// rolled back its first activation, which unplaces it. Only a Kubernetes
+/// activation rollback converges a row to `created`.
+async fn seed_rolled_back_created(
+    pool: &PgPool,
+    policy: &AutoLifecyclePolicy,
+) -> TestDbResult<SandboxId> {
+    let node = register_kubernetes_node(pool).await?;
+    let id = seed_started(
+        pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+        "k8s",
+        policy,
+        node,
+    )
+    .await?;
+    if !quarantine::converge_activation_rollback(
+        &mut *pool.acquire().await?,
+        node,
+        id,
+        SandboxTransitionTargetState::Created,
+        false,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {id}: the activation rollback was refused").into());
+    }
     Ok(id)
 }
 
@@ -134,15 +399,26 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "invalid_request");
     }
-    let foreign = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
-         VALUES ($1, $2, '00000000-0000-0000-0000-000000000002', 'suspended', 1)"
-    ))
-    .bind(foreign)
-    .bind(SEED_USER_ID)
-    .execute(&db.pool)
+    let foreign_org = OrgId::from_uuid(uuid::Uuid::from_u128(2));
+    let foreign_user = UserId::new();
+    users::create_user(
+        &db.pool,
+        NewUser {
+            id: foreign_user,
+            email: format!("timeout-foreign-{foreign_user}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: "Timeout Foreign".to_string(),
+            org_id: foreign_org,
+            role: UserRole::Member,
+        },
+    )
     .await?;
+    let node = register_node(&db.pool).await?;
+    let foreign =
+        seed_started(&db.pool, foreign_org, foreign_user, "space", &default, node).await?;
+    if !stamp_action_lifecycle(&db.pool, foreign, ActionStamp::Suspend).await? {
+        return Err("the foreign sandbox's suspend stamp was refused".into());
+    }
     for target in [foreign, SandboxId::new()] {
         let (status, body) = send(
             &app,
@@ -166,10 +442,18 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         .values_mut()
         .next()
         .unwrap()
-        .activity_source =
-        Some(pplx_space_common_core::types::AutoLifecycleActivitySource::Command);
-    let mut custom_wake = default.clone();
-    custom_wake.wake.on = vec![AutoLifecycleWakeSource::Command];
+        .activity_source = Some(pplx_space_auto_lifecycle::AutoLifecycleActivitySource::Command);
+    // A reset would restart the command-idle clock too, so this stays refused.
+    let mut command_stage = default.clone();
+    command_stage.condition_sets.insert(
+        AutoLifecycleConditionSetId::CommandIdle,
+        AutoLifecycleConditionSet::command_idle(),
+    );
+    command_stage.stages.push(AutoLifecycleStage {
+        condition_set: AutoLifecycleConditionSetId::CommandIdle,
+        at: 30_000,
+        action: AutoLifecycleIdleAction::Delete,
+    });
     for (lifecycle, policy, expected) in [
         ("deleting", default.clone(), StatusCode::PRECONDITION_FAILED),
         ("failed", default.clone(), StatusCode::PRECONDITION_FAILED),
@@ -187,7 +471,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         ),
         ("suspended", multi, StatusCode::PRECONDITION_FAILED),
         ("suspended", non_access, StatusCode::PRECONDITION_FAILED),
-        ("suspended", custom_wake, StatusCode::PRECONDITION_FAILED),
+        ("suspended", command_stage, StatusCode::PRECONDITION_FAILED),
     ] {
         let id = seed(&db.pool, lifecycle, &policy, None).await?;
         let (status, body) =
@@ -201,30 +485,21 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
                 "failed_precondition"
             }
         );
-        let SqlJson(stored): SqlJson<AutoLifecyclePolicy> = sqlx::query_scalar(sql!(
-            "SELECT auto_lifecycle_json FROM sandboxes WHERE id = $1"
-        ))
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?;
+        let stored = stored_policy(&db.pool, id).await?;
         assert_eq!(stored, policy);
     }
     let id = seed(&db.pool, "suspended", &default, None).await?;
     let sandbox = fetch_sandbox(&db.pool, id).await?.unwrap();
     let mut replacement = default.clone();
     replacement.wake.on = vec![AutoLifecycleWakeSource::Command];
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET auto_lifecycle_json = $2 WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(SqlJson(&replacement))
-    .execute(&db.pool)
-    .await?;
+    if !pplx_space_sandbox_store::set_auto_lifecycle_policy(&db.pool, id, &replacement).await? {
+        return Err("the replacement policy was refused".into());
+    }
     let state = AppState::from_pool(db.pool.clone()).await?;
     let error = state
         .sandbox_controller
         .set_access_idle_timeout(
-            &db.pool,
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
             &sandbox,
             90,
             prost_types::Timestamp {
@@ -237,12 +512,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         .await
         .expect_err("a concurrent policy change must not be simplified");
     assert_eq!(error.status(), StatusCode::PRECONDITION_FAILED);
-    let SqlJson(stored): SqlJson<AutoLifecyclePolicy> = sqlx::query_scalar(sql!(
-        "SELECT auto_lifecycle_json FROM sandboxes WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(&db.pool)
-    .await?;
+    let stored = stored_policy(&db.pool, id).await?;
     assert_eq!(stored, replacement);
     Ok(())
 }
@@ -259,15 +529,11 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
         ("suspended", true, true, u64::from(u32::MAX) + 1),
     ] {
         let policy = crate::e2b::access_idle_policy(initial_timeout, pause, resume);
-        let id = seed(&db.pool, lifecycle, &policy, None).await?;
-        if lifecycle == "started" {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET managed_by = 'k8s' WHERE id = $1"
-            ))
-            .bind(id)
-            .execute(&db.pool)
-            .await?;
-        }
+        let id = match lifecycle {
+            "started" => seed_unplaced_kubernetes_started(&db.pool, &policy).await?,
+            "created" => seed_rolled_back_created(&db.pool, &policy).await?,
+            _ => seed(&db.pool, lifecycle, &policy, None).await?,
+        };
         let key = id.to_string();
         let (status, first) = send(&app, "POST", id, Some(&key), json!({"timeout":"1.5m"})).await?;
         assert_eq!(status, StatusCode::OK, "{first}");
@@ -280,13 +546,9 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
             public["idle_action"],
             if pause { "suspend" } else { "delete" }
         );
-        let (stored_lifecycle, SqlJson(stored)): (String, SqlJson<AutoLifecyclePolicy>) =
-            sqlx::query_as(sql!(
-                "SELECT lifecycle, auto_lifecycle_json FROM sandboxes WHERE id = $1"
-            ))
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await?;
+        let record = stored_record(&db.pool, id).await?;
+        let stored_lifecycle = record.lifecycle;
+        let stored: AutoLifecyclePolicy = serde_json::from_value(record.auto_lifecycle)?;
         assert_eq!(stored_lifecycle, lifecycle);
         assert_eq!(stored.wake, policy.wake);
         let (_, retry) = send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
@@ -295,6 +557,67 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
             send(&app, "POST", id, Some(&key), json!({"timeout":"91s"})).await?;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["code"], "idempotency_conflict");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_keeps_trailing_delete_stage() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let app = app(&db.pool).await?;
+    let policy = crate::e2b::access_idle_policy_with_delete(900, true, true, Some(3_600));
+    let id = seed(&db.pool, "suspended", &policy, None).await?;
+    let (_, public) = send(&app, "GET", id, None, json!(null)).await?;
+    assert_eq!(public["idle_timeout"], "900s");
+    assert_eq!(public["idle_action"], "suspend");
+    let (status, response) = send(
+        &app,
+        "POST",
+        id,
+        Some(&id.to_string()),
+        json!({"timeout":"90s"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (_, public) = send(&app, "GET", id, None, json!(null)).await?;
+    assert_eq!(public["idle_timeout"], "90s");
+    assert_eq!(public["idle_action"], "suspend");
+    assert_eq!(
+        stored_policy(&db.pool, id).await?,
+        crate::e2b::access_idle_policy_with_delete(90, true, true, Some(3_600)).normalized()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_keeps_wake_sources_and_condition_settings() -> TestDbResult<()> {
+    use AutoLifecycleWakeSource::{Access, Command};
+    let db = pg_test_db().await?;
+    let app = app(&db.pool).await?;
+    let mut wake_on_command = crate::e2b::access_idle_policy(21_600, true, true);
+    wake_on_command.wake.on = vec![Access, Command];
+    let mut trailing_delete =
+        crate::e2b::access_idle_policy_with_delete(900, true, false, Some(3_600));
+    trailing_delete.wake.on = vec![Command];
+    let mut delete_with_wake = crate::e2b::access_idle_policy(900, false, false);
+    delete_with_wake.wake.on = vec![Access];
+    for current in [wake_on_command, trailing_delete, delete_with_wake] {
+        let id = seed(&db.pool, "suspended", &current, None).await?;
+        let (status, response) = send(
+            &app,
+            "POST",
+            id,
+            Some(&id.to_string()),
+            json!({"timeout":"90s"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{current:?}: {response}");
+        let stored = stored_policy(&db.pool, id).await?;
+        assert_eq!(stored.wake, current.wake);
+        assert_eq!(stored.condition_sets, current.condition_sets);
+        let mut expected = current.stages.clone();
+        expected[0].at = 90;
+        assert_eq!(stored.stages, expected);
     }
     Ok(())
 }
@@ -310,29 +633,48 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
         .with_internal_api()
         .start()
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-    ))
-    .bind(node)
-    .execute(&db.pool)
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &json!({}),
+        },
+    )
     .await?;
     let app = app(&db.pool).await?;
     for (pause, initial_timeout) in [(false, 300), (true, 90)] {
         let policy = crate::e2b::auto_lifecycle_policy(initial_timeout, pause, pause);
         let id = seed(&db.pool, "started", &policy, Some(node)).await?;
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind, execution_generation, activation_attempt_id)
-             VALUES ($1, 7, $2, 'space', 7, $3)"
-        )).bind(id).bind(node).bind(uuid::Uuid::now_v7()).execute(&db.pool).await?;
+        let route = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
+            id,
+            pplx_space_sandbox_model::RouteGeneration::new(7)?,
+            node,
+            pplx_space_node_model::NodeManagedBy::Space,
+            pplx_space_sandbox_model::ExecutionGeneration::new(7)?,
+            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            None,
+        )?;
+        pplx_space_direct_store::route_identities::accept_receipt(
+            &mut *db.pool.acquire().await?,
+            &route,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the sandbox's first direct route is accepted")?;
         let key = id.to_string();
         worker.state().ensure_default_running(&key).await?;
         worker
@@ -361,13 +703,7 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
         assert_eq!(applied.stages[0].action, policy.stages[0].action);
         assert_eq!(applied.wake, policy.wake);
         let published = OffsetDateTime::now_utc().unix_timestamp() + 90;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET next_auto_event_at = $2 WHERE id = $1"
-        ))
-        .bind(id)
-        .bind(published)
-        .execute(&db.pool)
-        .await?;
+        publish_idle_deadline(&db.pool, node, id, published).await?;
         let (_, public) = send(&app, "GET", id, None, json!(null)).await?;
         assert_eq!(public["idle_timeout"], "90s");
         assert_eq!(
@@ -375,6 +711,11 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
             if pause { "suspend" } else { "delete" }
         );
         assert_ne!(public["expires_at"], before["expires_at"]);
+        let public_expires = OffsetDateTime::parse(
+            public["expires_at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )?;
+        assert_eq!(public_expires.unix_timestamp(), published);
         assert!(expires.unix_timestamp() <= published);
         worker
             .state()

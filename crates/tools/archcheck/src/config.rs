@@ -25,9 +25,10 @@ use crate::{
 mod layers;
 
 pub use layers::{
-    CoWriters, DomainFences, DomainFencesError, Drivers, DriversError, DuplicateGrantError,
-    DuplicatePackageError, EdgeBehaviours, Entries, Layer, LayersConfig, LayersPolicy, PackageSet,
-    StateConfig, StorageConfig, StoragePolicy, UnknownLayerError, Unmoved, UnmovedError,
+    CoWriters, CodecFacade, DomainFences, DomainFencesError, Drivers, DriversError,
+    DuplicateGrantError, DuplicatePackageError, EdgeBehaviours, Entries, Layer, LayersConfig,
+    LayersPolicy, PackageSet, StateConfig, StorageConfig, StoragePolicy, UnknownLayerError,
+    Unmoved, UnmovedError,
 };
 
 pub const CONFIG_FILE: &str = "ARCHITECTURE.toml";
@@ -49,6 +50,9 @@ pub struct RulesConfig {
     /// `[rules.layers]`; the rule checks nothing when absent.
     #[serde(default)]
     pub layers: Option<LayersConfig>,
+    /// `[rules.test_features]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub test_features: Option<TestFeaturesConfig>,
 }
 
 /// One named instance of `pattern_ratchet`.
@@ -291,6 +295,14 @@ impl AllowedNames {
     pub fn iter(&self) -> impl Iterator<Item = &String> {
         self.0.iter()
     }
+}
+
+/// `[rules.test_features]`. A feature of a workspace crate whose name starts
+/// with `test-` is test-only.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestFeaturesConfig {
+    pub normal_edges: BehaviourConfig,
 }
 
 /// `[rules.crate_names]` as `crate_names.policy_changed` compares it: each

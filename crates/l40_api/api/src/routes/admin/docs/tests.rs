@@ -101,3 +101,82 @@ fn the_drain_stub_states_what_forced_mode_destroys() {
         "the body description must cover the already-draining edge; got {body:?}"
     );
 }
+
+/// The `:drain` stub declares the v2 drain's fields: `engine`'s values,
+/// `hold_seconds`'s type and bounds, and no `deadline`, and its `409` names
+/// the two stable codes callers match on.
+#[test]
+fn the_drain_stub_declares_the_v2_fields() {
+    let spec = admin_openapi_value();
+    let drain = &spec["paths"]["/nodes/{node_id}:drain"]["post"];
+    let properties = &drain["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!(
+        properties["engine"]["enum"],
+        serde_json::json!(["v1", "v2"])
+    );
+    assert!(properties.get("deadline").is_none());
+    let hold = &properties["hold_seconds"];
+    assert_eq!(hold["type"], "integer");
+    assert_eq!(hold["minimum"], 0);
+    assert_eq!(hold["maximum"], 31_536_000);
+    let conflict = drain["responses"]["409"]["description"]
+        .as_str()
+        .expect("the 409 description");
+    for code in ["drain_v2_node_heartbeat_stale", "drain_v2_evacuation_cap"] {
+        assert!(conflict.contains(code), "{code:?}: {conflict:?}");
+    }
+}
+
+/// The node routes that can answer a 5xx declare it, and never a 502 or 504:
+/// an edge proxy in front of the console may replace those with its own page.
+/// The node actions' 503 names the post-commit body's fields, which a caller
+/// reads to tell what committed.
+#[test]
+fn the_node_routes_declare_their_5xx_and_never_502_or_504() {
+    let spec = admin_openapi_value();
+    let paths = &spec["paths"];
+    let actions = [":drain", ":undrain", ":cordon", ":uncordon"]
+        .map(|action| (format!("/nodes/{{node_id}}{action}"), "post", &["503"][..]));
+    let maintenance = [
+        ("/nodes".to_string(), "post", &["500", "501", "503"][..]),
+        (
+            "/nodes/{node_id}".to_string(),
+            "patch",
+            &["500", "501", "503"][..],
+        ),
+        (
+            "/nodes/{node_id}/template-pulls".to_string(),
+            "post",
+            &["500", "501", "503"][..],
+        ),
+        (
+            "/nodes/{node_id}/templates/{template_name}".to_string(),
+            "delete",
+            &["500", "501", "503"][..],
+        ),
+    ];
+    for (path, method, statuses) in actions.into_iter().chain(maintenance) {
+        let responses = &paths[&path][method]["responses"];
+        for status in statuses {
+            assert!(
+                responses[*status]["description"].is_string(),
+                "{method} {path} must declare {status}"
+            );
+        }
+        for status in ["502", "504"] {
+            assert!(
+                responses.get(status).is_none(),
+                "{method} {path} must not declare {status}"
+            );
+        }
+    }
+    for action in [":drain", ":undrain", ":cordon", ":uncordon"] {
+        let unavailable = paths[format!("/nodes/{{node_id}}{action}")]["post"]["responses"]["503"]
+            ["description"]
+            .as_str()
+            .unwrap_or_default();
+        for field in ["db_state", "reconciler_will_retry"] {
+            assert!(unavailable.contains(field), "{action}: {unavailable:?}");
+        }
+    }
+}
