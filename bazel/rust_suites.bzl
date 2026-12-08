@@ -70,6 +70,7 @@ REDIS_BACKED_RUST_TESTS = [
     "//crates/l10_foundation/redis/limiter:unit_test",
     "//crates/l30_storage/sandbox/admission/store:unit_test",
     "//crates/l40_api/api:unit_test",
+    "//crates/l40_api/data/plane/server:unit_test",
     "//crates/l40_api/request/rate/limit:unit_test",
     "//crates/l40_api/sandbox/admission:unit_test",
 ]
