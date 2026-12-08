@@ -3406,6 +3406,56 @@ class TcpTarget:
 
 
 @dataclass(frozen=True)
+class NodeServiceContainer:
+    """A node service's pod and container as the kubelet reports them.
+
+    `container_id` drops the runtime scheme; the `last_*` fields are the
+    container's previous run, and `liveness_*` its probe, if any.
+    """
+
+    pod: str
+    pod_uid: str
+    container_id: str
+    restart_count: int
+    ready: bool
+    last_container_id: str | None
+    last_exit_code: int | None
+    last_reason: str | None
+    liveness_period_seconds: int | None
+    liveness_failure_threshold: int | None
+
+    @property
+    def identity(self) -> tuple[str, str, int]:
+        return self.pod_uid, self.container_id, self.restart_count
+
+
+@dataclass(frozen=True)
+class HeldProcesses:
+    """Processes a hold SIGSTOPped on a Kind node, `main` among `pids`, at the node clock's `stopped_at`."""
+
+    node_name: str
+    main: int
+    pids: tuple[int, ...]
+    stopped_at: float
+    detail: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class FirewallRulesReadback:
+    """One `nft -j list table ip space_firewall_rules` in a slot's network namespace.
+
+    `netns` is the name the node's lookup found; `exit_code`, `stdout` and
+    `stderr` are nft's own.
+    """
+
+    node_name: str
+    netns: str
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
 class TcpProbe:
     """Whether a TCP connect from one network namespace completed.
 
