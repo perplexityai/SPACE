@@ -331,6 +331,9 @@ impl Reconciler {
             return Ok(TickReport::default());
         }
 
+        // Duplicates and failures don't spend the budget, so enqueue attempts
+        // are bounded too, as the snapshot-retention sweeper bounds its candidates.
+        let max_attempts = u64::from(limits.max_per_tick).saturating_mul(2);
         let mut cursor = if self.config.dry_run {
             self.dry_run_cursor
         } else {
@@ -387,7 +390,7 @@ impl Reconciler {
                     }
                 }
 
-                if handled_due >= budget {
+                if handled_due >= budget || report.due >= max_attempts {
                     hit_cap = true;
                     break;
                 }

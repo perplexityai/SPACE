@@ -250,6 +250,16 @@ async fn pages_due_sandboxes_and_bounds_by_active_delete_backlog() -> TestResult
 
     let t3 = reconciler.tick().await?;
     assert_eq!((t3.scanned, t3.due, t3.enqueued), (1, 1, 1));
+
+    // With every delete already enqueued, attempts stop at twice max_per_tick.
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'succeeded', completed_at = NOW()"
+    ))
+    .execute(pool)
+    .await?;
+    reconciler.config.max_per_tick = 1;
+    let t4 = reconciler.tick().await?;
+    assert_eq!((t4.scanned, t4.due, t4.enqueued), (2, 2, 0));
     Ok(())
 }
 
