@@ -258,8 +258,8 @@ field in the fork body, in the same format, for example
 with the source's suspend on timeout standing in for `autoPause`: the source
 must suspend on timeout, and the window must be longer than the fork's
 `timeout`. Without the field, the fork keeps the source's window, if it has
-one; if the fork's `timeout` is at or past that window, the new sandbox
-deletes one second after its timeout instead. The source's policy is
+one; if the fork's `timeout` is at or past that window, the new sandbox's
+window is one second longer than its timeout instead. The source's policy is
 unchanged. If the source stops suspending on timeout before the fork runs,
 the fork fails rather than create a sandbox without the window. An older API
 or cluster controller ignores the field and forks without the window, so send
