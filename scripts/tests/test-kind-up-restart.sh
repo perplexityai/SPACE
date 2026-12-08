@@ -150,7 +150,7 @@ shadow_stub install-fc-vendor.sh "if [[ \"\${1:-}\" == --check ]]; then
 else
   touch '$work/restaged'
 fi"
-for check in check-postgres-data.sh check-object-store-transition.sh check-kind-node-image.sh check-node-layout.sh; do
+for check in check-postgres-data.sh check-object-store-transition.sh check-kind-node-image.sh check-node-layout.sh host-udev-mask.sh; do
     shadow_stub "$check" 'exit 0'
 done
 

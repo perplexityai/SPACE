@@ -58,6 +58,12 @@ elif command -v dnf >/dev/null 2>&1; then
 
   sudo dnf --releasever="$AL2023_RELEASEVER" install -y "${DNF_PACKAGES[@]}"
 
+  # SPACE nodes use no LVM, and the EKS base image installs lvm2. rpm -e (not
+  # dnf remove) fails the bake if anything on the image still requires lvm2.
+  if rpm -q lvm2 >/dev/null 2>&1; then
+    sudo rpm -e lvm2
+  fi
+
   # Images are patched during the bake. Runtime package updates are managed by
   # image replacement, not unattended package mutation on the node.
   sudo systemctl disable --now dnf-automatic.timer dnf-automatic-install.timer 2>/dev/null || true

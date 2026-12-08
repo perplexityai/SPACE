@@ -356,6 +356,16 @@ fi
 # Refusals (no sudo, no KVM, a missing tool, a loopback resolver) print here,
 # not into a log.
 kind_bench_preflight
+# Each bench runs in its own PID namespace, where the host's udev daemon is not
+# visible, so the host check runs here and every bench inherits its result
+# (bench_env). Inside a container it accepts SPACE_KIND_HOST_UDEV_CHECKED=1 as
+# the shared bring-up does.
+host_udev_rc=0
+bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || host_udev_rc=$?
+case "$host_udev_rc:${SPACE_KIND_HOST_UDEV_CHECKED:-}" in
+  0:* | 3:1) ;;
+  *) die "mask the host's LVM and md RAID udev rules first: sudo bash infra/space/kind/scripts/host-udev-mask.sh (docs/installation.md)" ;;
+esac
 
 # Default N: the smallest of what the host's CPUs, available memory, free disk
 # and the bench volume's write throughput allow, at most 6. A bench is one
@@ -853,6 +863,7 @@ bench_env() {
     printf 'SPACE_KIND_OBSERVABILITY_LAYOUT=%s\n' "${SPACE_KIND_OBSERVABILITY_LAYOUT:-ci}"
     smoke_selection_env
     printf 'SPACE_KIND_RUST_ARTIFACTS=prebuilt\n'
+    printf 'SPACE_KIND_HOST_UDEV_CHECKED=1\n'
     printf 'SPACE_KIND_BUILD_CACHE_REPOSITORY=%s\n' "$LAYER_CACHE"
     local name
     # The lanes' settings (README: release build, Direct substrate) too.
