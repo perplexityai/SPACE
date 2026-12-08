@@ -233,7 +233,11 @@ key, so it does not appear in the sandbox's stored metadata.
 
 The window is an idle deadline of its own and does not wait for the suspend to
 have completed. A sandbox whose suspend has not happened by then, for example
-because it kept failing, can be deleted without having been suspended.
+because it kept failing, can be deleted without having been suspended. The
+cluster's idle-delete reconciler (`SPACE_IDLE_DELETE_DRY_RUN` in
+[Configuration](configuration.md)) counts the window from the suspend instead,
+so a deletion it makes comes later than the idle deadline by however long the
+sandbox ran before it was suspended.
 
 Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
 change only the suspend timeout and keep the delete window. A timeout at or
