@@ -2491,8 +2491,7 @@ impl DirectSubstrate {
                     }
                     DirectDeleteProbe::Present
                         if slot.is_worker_delete_admitted()
-                            || (!slot.has_in_flight_ambiguous_dispatch()
-                                && slot.uncertain_dispatch_remaining().is_none()) => {}
+                            || slot.uncertain_dispatch_remaining().is_none() => {}
                     DirectDeleteProbe::Present | DirectDeleteProbe::Inconclusive => {
                         return Err(SubstrateError::NodeDeleteNotAdmitted {
                             message: format!(
@@ -2549,27 +2548,37 @@ impl DirectSubstrate {
                 let worker_refused =
                     pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
                         || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err);
-                let pre_adm = matches!(
-                    err.code(),
-                    TC::InvalidArgument
-                        | TC::Unauthenticated
-                        | TC::PermissionDenied
-                        | TC::Unimplemented
-                );
-                let may_still_admit = timed_out
-                    || std::error::Error::source(&err).is_some()
+                let never_sent_or_pre_adm = pplx_space_common_grpc::is_client_connect_failure(&err)
+                    || pplx_space_common_grpc::is_refused_before_start(&err)
                     || matches!(
                         err.code(),
-                        TC::DeadlineExceeded | TC::Cancelled | TC::Unknown
-                    )
-                    || err
-                        .message()
-                        .to_ascii_lowercase()
-                        .contains("transport error");
+                        TC::InvalidArgument
+                            | TC::Unauthenticated
+                            | TC::PermissionDenied
+                            | TC::Unimplemented
+                    );
+                let may_still_admit = !never_sent_or_pre_adm
+                    && (timed_out
+                        || pplx_space_common_grpc::is_client_transport_failure(&err)
+                        || matches!(
+                            err.code(),
+                            TC::DeadlineExceeded | TC::Cancelled | TC::Unknown
+                        )
+                        || err
+                            .message()
+                            .to_ascii_lowercase()
+                            .contains("transport error"));
                 if worker_refused {
                     slot.clear_fence_serialized_uncertain_dispatch();
-                } else if pre_adm {
+                } else if never_sent_or_pre_adm {
                     slot.clear_unconfirmed_dispatch();
+                    if slot.blocks_claim_release() {
+                        return Err(SubstrateError::NodeDeleteNotAdmitted {
+                            message: format!(
+                                "sandbox {sandbox_id} direct delete retry deferred before admission: {err}"
+                            ),
+                        });
+                    }
                 } else {
                     match Self::probe_direct_delete_state(&mut client, sandbox_id).await {
                         DirectDeleteProbe::Missing => {

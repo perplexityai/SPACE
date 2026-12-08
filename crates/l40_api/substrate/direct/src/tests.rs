@@ -5022,7 +5022,11 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     }
     let (nid_unc, nid_st) = (probe_nodes[0].1, probe_nodes[3].1);
     let unauth = SR::Status(tonic::Status::unauthenticated("tok"));
-    let (_w_unauth, nid_unauth) = reg_w(SWC::new([("WorkerApi/DeleteSandbox", unauth)])).await?;
+    let (w_unauth, nid_unauth) = reg_w(SWC::new([("WorkerApi/DeleteSandbox", unauth)])).await?;
+    let slot_pre = Slot::new();
+    del_d!(fast_sub, nid_unauth, &slot_pre).await.unwrap_err();
+    assert!(!slot_pre.blocks_claim_release());
+    assert_eq!(w_unauth.received("WorkerApi/SandboxState").len(), 0);
     let slot_win = Slot::new();
     del_d!(slow_sub, nid_unc, &slot_win).await.unwrap_err();
     assert!(del_d!(slow_sub, nid_st, &slot_win).await.is_err() && slot_win.blocks_claim_release());
@@ -5035,34 +5039,72 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     slot_exp.mark_worker_delete_admitted();
     assert!(del_d!(fast_sub, nid_st, &slot_exp).await.is_err() && slot_exp.blocks_claim_release());
     assert!(slot_exp.is_worker_delete_admitted());
+    probe_nodes.push((w_unauth, nid_unauth));
 
     let miss_msg = StateResponse {
         sandboxes: vec![],
         missing_ids: vec![sbx_d.to_string()],
     };
-    for delete_first in [true, false] {
+    let del_ok = pplx_space_sbx_mgr_client::proto::DeleteResponse {
+        deleted_ids: vec![sbx_d.to_string()],
+    };
+    let ord_sub = sub
+        .clone()
+        .with_rollback_delete_timeout(Duration::from_millis(80));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OrderCase {
+        AdmitBeforeProbe,
+        AdmitAfterProbe,
+        NeverAdmittedRetry,
+    }
+    for case in [
+        OrderCase::AdmitBeforeProbe,
+        OrderCase::AdmitAfterProbe,
+        OrderCase::NeverAdmittedRetry,
+    ] {
         use std::sync::{Arc, Mutex as StdMutex};
         use tokio::sync::Notify;
         let w_db = Arc::new(StdMutex::new(SandboxLifecycleState::Started));
         let obs_probe_lc = Arc::new(StdMutex::new(Vec::new()));
-        let (st_seen, bg_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let (db_d, st_d, bg_d) = (
+        let (del_arrived, st_seen, bg_done) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        let (arr_d, db_d, st_d, bg_d) = (
+            Arc::clone(&del_arrived),
             Arc::clone(&w_db),
             Arc::clone(&st_seen),
             Arc::clone(&bg_done),
         );
         let del_obs: sw::CallObserver = Arc::new(move || {
-            let (db_d, st_d, bg_d) = (Arc::clone(&db_d), Arc::clone(&st_d), Arc::clone(&bg_d));
+            let (arr_d, db_d, st_d, bg_d) = (
+                Arc::clone(&arr_d),
+                Arc::clone(&db_d),
+                Arc::clone(&st_d),
+                Arc::clone(&bg_d),
+            );
             Box::pin(async move {
-                if delete_first {
-                    *db_d.lock().unwrap() = SandboxLifecycleState::Deleting;
-                    bg_d.notify_one();
-                } else {
-                    tokio::spawn(async move {
-                        st_d.notified().await;
+                arr_d.notify_one();
+                match case {
+                    OrderCase::AdmitBeforeProbe => {
                         *db_d.lock().unwrap() = SandboxLifecycleState::Deleting;
                         bg_d.notify_one();
-                    });
+                    }
+                    OrderCase::AdmitAfterProbe => {
+                        tokio::spawn(async move {
+                            if tokio::time::timeout(Duration::from_secs(2), st_d.notified())
+                                .await
+                                .is_ok()
+                            {
+                                *db_d.lock().unwrap() = SandboxLifecycleState::Deleting;
+                            }
+                            bg_d.notify_one();
+                        });
+                    }
+                    OrderCase::NeverAdmittedRetry => {
+                        bg_d.notify_one();
+                    }
                 }
             })
         });
@@ -5077,48 +5119,88 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             st_s.notify_one();
             Box::pin(async {})
         });
-        let seq = if delete_first {
-            SR::Sequence(Arc::from([SR::message(&del_msg), SR::message(&miss_msg)]))
-        } else {
-            SR::Sequence(Arc::from([
+        let seq = match case {
+            OrderCase::AdmitBeforeProbe => {
+                SR::Sequence(Arc::from([SR::message(&del_msg), SR::message(&miss_msg)]))
+            }
+            OrderCase::AdmitAfterProbe => SR::Sequence(Arc::from([
                 SR::message(&st_msg),
                 SR::message(&del_msg),
                 SR::message(&miss_msg),
-            ]))
+            ])),
+            OrderCase::NeverAdmittedRetry => SR::Sequence(Arc::from([
+                SR::message(&st_msg),
+                SR::message(&st_msg),
+                SR::message(&st_msg),
+            ])),
         };
+        let del_seq = SR::Sequence(Arc::from([SR::Hang, SR::message(&del_ok)]));
         let mut cfg = SWC::new([
-            ("WorkerApi/DeleteSandbox", SR::Hang),
+            ("WorkerApi/DeleteSandbox", del_seq),
             ("WorkerApi/SandboxState", seq),
         ]);
         cfg.observers.insert("WorkerApi/DeleteSandbox", del_obs);
         cfg.observers.insert("WorkerApi/SandboxState", st_obs);
         let (w_ord, nid_ord) = reg_w(cfg).await?;
         let slot_ord = Slot::new();
-        let r_first = del_d!(fast_sub, nid_ord, &slot_ord).await;
+        let (r_first, arrived) = tokio::join!(del_d!(ord_sub, nid_ord, &slot_ord), async {
+            tokio::time::timeout(Duration::from_secs(2), del_arrived.notified()).await
+        });
+        arrived.expect("worker must receive DeleteSandbox before timeout");
         assert!(matches!(
             r_first,
             Err(SubstrateError::NodeDeleteNotAdmitted { .. })
         ));
         assert!(slot_ord.blocks_claim_release());
-        assert_eq!(slot_ord.is_worker_delete_admitted(), delete_first);
+        assert_eq!(
+            slot_ord.is_worker_delete_admitted(),
+            case == OrderCase::AdmitBeforeProbe
+        );
         let first_seen = obs_probe_lc.lock().unwrap()[0];
-        let exp_seen = if delete_first {
+        let exp_seen = if case == OrderCase::AdmitBeforeProbe {
             SandboxLifecycleState::Deleting
         } else {
             SandboxLifecycleState::Started
         };
         assert_eq!(first_seen, exp_seen);
-        bg_done.notified().await;
-        if !delete_first {
-            let r_adm = del_d!(fast_sub, nid_ord, &slot_ord).await;
-            assert!(matches!(
-                r_adm,
-                Err(SubstrateError::NodeDeleteNotAdmitted { .. })
-            ));
-            assert!(slot_ord.is_worker_delete_admitted());
+        tokio::time::timeout(Duration::from_secs(2), bg_done.notified())
+            .await
+            .expect("observer background step must finish");
+        match case {
+            OrderCase::AdmitBeforeProbe => {
+                assert!(
+                    del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
+                );
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+            }
+            OrderCase::AdmitAfterProbe => {
+                let r_adm = del_d!(ord_sub, nid_ord, &slot_ord).await;
+                assert!(matches!(
+                    r_adm,
+                    Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+                ));
+                assert!(slot_ord.is_worker_delete_admitted());
+                assert!(
+                    del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
+                );
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+            }
+            OrderCase::NeverAdmittedRetry => {
+                let r_wait = del_d!(ord_sub, nid_ord, &slot_ord).await;
+                assert!(matches!(
+                    r_wait,
+                    Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+                ));
+                assert!(slot_ord.blocks_claim_release());
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                assert!(slot_ord.blocks_claim_release());
+                assert!(
+                    del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
+                );
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 2);
+            }
         }
-        assert!(del_d!(fast_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed());
-        assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
         probe_nodes.push((w_ord, nid_ord));
     }
 

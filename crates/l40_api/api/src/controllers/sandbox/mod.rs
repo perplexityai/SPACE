@@ -547,11 +547,21 @@ impl SandboxController {
                 substrate,
                 cluster_admission: None,
                 feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
+                rollback_settle_base_delay: std::time::Duration::from_millis(50),
             },
             twin_worker_reader,
             route_ed25519_authority: None,
             list_page_max_bytes: list_page::MAX_SANDBOX_LIST_PAGE_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rollback_settle_base_delay(
+        mut self,
+        base_delay: std::time::Duration,
+    ) -> Self {
+        self.lifecycle.rollback_settle_base_delay = base_delay;
+        self
     }
 
     pub fn with_cluster_admission(

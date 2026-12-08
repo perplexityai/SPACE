@@ -391,7 +391,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     };
     use std::sync::{Arc, Mutex};
 
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
@@ -783,21 +783,23 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             DirectSubstrate::new(dbh.clone())
                 .with_rollback_delete_timeout(Duration::from_millis(20)),
         );
-        let dir_ctrl = SandboxController::new(dir_sub);
+        let dir_ctrl = SandboxController::new(dir_sub)
+            .with_rollback_settle_base_delay(Duration::from_millis(1));
         {
             let dir_rb = rb_f!(dir_ctrl, sbx_dir, dir_f);
             tokio::pin!(dir_rb);
             tokio::select! { () = dir_entered.notified() => {}, _ = &mut dir_rb => panic!("early") }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while get_sbx(db_ref, sbx_dir).await?.is_some() {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "direct recovery timed out"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(w_dir.received("WorkerApi/DeleteSandbox").len(), 1);
+        assert_eq!(w_dir.received("WorkerApi/SandboxState").len(), 10);
     }
     Ok(())
 }

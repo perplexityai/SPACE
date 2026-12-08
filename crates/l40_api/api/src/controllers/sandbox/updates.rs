@@ -1006,15 +1006,15 @@ impl super::lifecycle_controller::LifecycleController {
         async fn settle_confirmed_rollback(
             substrate: crate::controllers::substrate::Substrate,
             db: Db,
-            sandbox_id: SandboxId,
-            fence: Option<CreateRollbackFence>,
+            (sandbox_id, fence): (SandboxId, Option<CreateRollbackFence>),
             claimed: Arc<CreateRollbackClaimSlot>,
             mut live_cap: Option<LiveCapPair>,
+            base_delay: std::time::Duration,
             mut done_tx: Option<tokio::sync::oneshot::Sender<Result<bool, CleanupErr>>>,
         ) {
             let recovery_deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_secs(900);
-            let mut delay = std::time::Duration::from_millis(50);
+            let mut delay = base_delay;
             let mut attempt = 0u32;
             loop {
                 let res =
@@ -1084,11 +1084,7 @@ impl super::lifecycle_controller::LifecycleController {
                     delay
                 };
                 tokio::time::sleep(wait).await;
-                let max_delay = if attempt >= 8 {
-                    std::time::Duration::from_secs(5)
-                } else {
-                    std::time::Duration::from_secs(2)
-                };
+                let max_delay = base_delay.saturating_mul(if attempt >= 8 { 100 } else { 40 });
                 delay = (delay * 2).min(max_delay);
             }
         }
@@ -1100,6 +1096,7 @@ impl super::lifecycle_controller::LifecycleController {
             fence: Option<CreateRollbackFence>,
             claimed: Arc<CreateRollbackClaimSlot>,
             live_cap: Option<LiveCapPair>,
+            settle_base_delay: std::time::Duration,
             in_flight: Option<tokio::task::JoinHandle<Result<bool, SubstrateError>>>,
             settled: bool,
         }
@@ -1124,7 +1121,12 @@ impl super::lifecycle_controller::LifecycleController {
                         self.db.clone(),
                         Arc::clone(&self.claimed),
                     );
-                    let (id, fence, live_cap) = (self.id, self.fence, self.live_cap.take());
+                    let (id, fence, live_cap, base_delay) = (
+                        self.id,
+                        self.fence,
+                        self.live_cap.take(),
+                        self.settle_base_delay,
+                    );
                     handle.spawn(async move {
                         let res = match in_flight.take() {
                             Some(h) => h.await.ok(),
@@ -1134,19 +1136,29 @@ impl super::lifecycle_controller::LifecycleController {
                             c.mark_teardown_confirmed();
                         }
                         if c.blocks_claim_release() || matches!(res, Some(Ok(true))) {
-                            settle_confirmed_rollback(s, d, id, fence, c, live_cap, None).await;
+                            settle_confirmed_rollback(
+                                s,
+                                d,
+                                (id, fence),
+                                c,
+                                live_cap,
+                                base_delay,
+                                None,
+                            )
+                            .await;
                             return;
                         }
                         let Some(f) = fence.filter(|_| !c.is_empty()) else {
                             return;
                         };
-                        let mut delay = std::time::Duration::from_millis(50);
+                        let mut delay = base_delay;
+                        let max_delay = base_delay.saturating_mul(40);
                         for _ in 0..8 {
                             if release_create_rollback_claim(&d, id, f, &c).await {
                                 return;
                             }
                             tokio::time::sleep(delay).await;
-                            delay = (delay * 2).min(std::time::Duration::from_secs(2));
+                            delay = (delay * 2).min(max_delay);
                         }
                         tracing::warn!(sandbox_id = %id, "exhausted create-rollback claim release retries");
                     });
@@ -1195,6 +1207,7 @@ impl super::lifecycle_controller::LifecycleController {
             fence,
             claimed: Arc::clone(&claimed),
             live_cap: self.cluster_admission.clone().zip(teardown),
+            settle_base_delay: self.rollback_settle_base_delay,
             in_flight: Some(in_flight),
             settled: false,
         };
@@ -1238,10 +1251,10 @@ impl super::lifecycle_controller::LifecycleController {
         tokio::spawn(settle_confirmed_rollback(
             substrate.clone(),
             db.clone(),
-            sandbox_id,
-            fence,
+            (sandbox_id, fence),
             Arc::clone(&claimed),
             live_cap,
+            self.rollback_settle_base_delay,
             await_settlement.then_some(done_tx),
         ));
         guard.settled = true;
