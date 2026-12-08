@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::records::{
-    FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig, SavedWarmPoolPolicy,
+use super::{
+    rebuild::RebuildState,
+    records::{
+        FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig,
+        SavedWarmPoolPolicy,
+    },
 };
 
 pub(super) const STATE_SCHEMA_VERSION: u32 = 1;
@@ -136,11 +140,8 @@ pub(super) struct UpgradeState {
     pub(super) release_environments: BTreeMap<Uuid, EnvironmentReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) pending_builds: Vec<PendingBuildJob>,
-    #[serde(
-        default,
-        skip_serializing_if = "super::rebuild::RebuildState::is_empty"
-    )]
-    pub(super) rebuild: super::rebuild::RebuildState,
+    #[serde(default, skip_serializing_if = "RebuildState::is_empty")]
+    pub(super) rebuild: RebuildState,
 }
 
 impl UpgradeState {
@@ -166,7 +167,7 @@ impl UpgradeState {
             drill_release_ids: Vec::new(),
             release_environments: BTreeMap::new(),
             pending_builds: Vec::new(),
-            rebuild: super::rebuild::RebuildState::default(),
+            rebuild: RebuildState::default(),
         }
     }
 
@@ -264,6 +265,10 @@ pub(crate) enum StateFileError {
     UnsupportedSchema { path: PathBuf, version: u64 },
     #[error("invalid rollback state file {path}: {reason}")]
     Malformed { path: PathBuf, reason: String },
+    #[error(
+        "rollback state file {0} has pending rebuild-templates recovery; re-run `rebuild-templates{1}` first"
+    )]
+    PendingRebuildRecovery(PathBuf, String),
     #[error(
         "another runtime upgrade command holds the lock for rollback state file {path}; wait for it to finish before retrying"
     )]
@@ -580,8 +585,19 @@ impl UpgradeStateStore {
 
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
+        let chk = |st: Option<&UpgradeState>| {
+            let Some(s) = st.filter(|s| s.rebuild.has_pending_recovery()) else {
+                return Ok(());
+            };
+            let mut h = s
+                .target_environment
+                .map_or_else(String::new, |e| format!(" --environment {e}"));
+            h.push_str(&format_state_file_flag(self.custom_path, &self.path));
+            Err(StateFileError::PendingRebuildRecovery(self.path.clone(), h))
+        };
         if self.dry_run {
             let existing = self.load()?;
+            chk(existing.as_ref())?;
             if let Some(state) = &existing
                 && !state.pending_builds.is_empty()
             {
@@ -598,6 +614,7 @@ impl UpgradeStateStore {
         }
         let lock = acquire_state_lock(&self.path, file_name)?;
         let existing = self.load_with_lock(Some(&lock))?;
+        chk(existing.as_ref())?;
         if let Some(state) = &existing
             && !state.pending_builds.is_empty()
         {
