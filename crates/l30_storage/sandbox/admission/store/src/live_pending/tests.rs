@@ -646,3 +646,101 @@ async fn a_lapsed_member_is_never_revived_past_the_cap() -> TestResult {
     assert_eq!(verdict, ReserveVerdict::Refused);
     Ok(())
 }
+
+/// Mixed-version Redis safety:
+/// 1) A pending entry written without a `:memory` hash field (as an older
+///    replica does) is counted at `fallback_memory_mib` by a newer replica.
+/// 2) A leftover `:memory` hash field whose member was removed from the
+///    pending sorted set (as when an older replica drops an entry a newer
+///    replica wrote) is ignored by both `read_with_memory` and
+///    `reserve_with_memory`.
+#[tokio::test]
+async fn mixed_version_legacy_entry_uses_fallback_and_stale_memory_hash_is_ignored() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, key) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+
+    // Simulate an older replica writing a pending entry (count-only reserve
+    // writes no `:memory` hash entry).
+    let legacy = SandboxId::new();
+    let read = set.read(&ids).await?;
+    assert_eq!(
+        set.reserve(&ids, &read, &member(legacy, "old"), 10, 0, LONG)
+            .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Simulate a leftover `:memory` hash field from a sandbox that an older
+    // replica already removed from `members` without `HDEL`ing `:memory`.
+    let orphan = SandboxId::new();
+    let mut conn = redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let _: () = redis::cmd("HSET")
+        .arg(format!("{key}:memory"))
+        .arg(orphan.to_string())
+        .arg(8192u64)
+        .query_async(&mut conn)
+        .await?;
+
+    // `read_with_memory` returns only the live member (no `:memory` entry yet)
+    // and ignores the orphaned hash field.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.members(), &HashSet::from([legacy]));
+    assert_eq!(read.memory_mib(&legacy), None);
+    assert_eq!(read.memory_mib(&orphan), None);
+
+    // At 1024 (legacy fallback) + 1024 (incoming) == 2048 cap -> admitted.
+    let at_cap = SandboxId::new();
+    let check_fit = MemoryCapCheck {
+        cap_mib: 2048,
+        visible_mib: 0,
+        incoming_mib: 1024,
+        fallback_mib: 1024,
+    };
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(at_cap, "new-1"),
+            None,
+            0,
+            Some(check_fit),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // One more 512 MiB sandbox would reach 2560 > 2048 -> refused by memory cap.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&at_cap), Some(1024));
+    let check_over = MemoryCapCheck {
+        cap_mib: 2048,
+        visible_mib: 0,
+        incoming_mib: 512,
+        fallback_mib: 1024,
+    };
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "new-2"),
+            None,
+            0,
+            Some(check_over),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::RefusedMemory
+    );
+    Ok(())
+}
