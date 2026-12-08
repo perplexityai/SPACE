@@ -886,10 +886,15 @@ impl SandboxManagerService {
         };
 
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
+        let effective_shape = super::create_support::effective_shape_from_sandbox(
+            std::path::Path::new(CACHE_DIR),
+            &sandbox,
+        );
         Ok(Response::new(WakeResponse {
             sandbox_id,
             transition: transition as i32,
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+            effective_shape,
         }))
     }
 

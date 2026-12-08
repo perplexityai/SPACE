@@ -456,8 +456,13 @@ impl SandboxManagerService {
             mark_sandbox_dirty(&self.db, &sandbox_id);
         }
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
+        let effective_shape = crate::service::create_support::effective_shape_from_sandbox(
+            std::path::Path::new(CACHE_DIR),
+            &sandbox,
+        );
         Ok(Response::new(ResumeResponse {
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+            effective_shape,
         }))
     }
 
@@ -772,6 +777,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 transition: WakeTransition::Restore as i32,
                 route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+                effective_shape: None,
             }));
         }
 
@@ -808,11 +814,17 @@ impl SandboxManagerService {
         // point the wake lock has been released, and a suspend parked on it
         // would acquire the lock and run its superseded-by-wake check before
         // a record written here became visible.
+        let mut wake_details =
+            SandboxEventDetails::default().target_state(target_state.to_string());
+        if let Some(shape) = response.get_ref().effective_shape {
+            wake_details =
+                wake_details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
+        }
         emit_sandbox_event(
             &sandbox_id,
             SandboxEventType::WakeCompleted,
             SandboxEventSource::SbxManager,
-            SandboxEventDetails::default().target_state(target_state.to_string()),
+            wake_details,
         );
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);

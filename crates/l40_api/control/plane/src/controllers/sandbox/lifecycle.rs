@@ -1443,6 +1443,7 @@ impl super::lifecycle_controller::LifecycleController {
             // substrate call, so a wake that reserves once it commits keeps
             // counting.
             let mut suspend_teardown = None;
+            let mut effective_shape = None;
             let result: Result<
                 (Option<SandboxLifecycleStatus>, serde_json::Value),
                 ControllerError,
@@ -1498,6 +1499,7 @@ impl super::lifecycle_controller::LifecycleController {
                     self.substrate
                         .complete_activation_lease(typed_id, execution.lease_completion)
                         .await;
+                    effective_shape = execution.effective_shape;
                     Ok((Some(SandboxLifecycleStatus::Started), body))
                 }
                 SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
@@ -1686,14 +1688,17 @@ impl super::lifecycle_controller::LifecycleController {
                     // 'started'` on the row we just CAS'd.
                     self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
-                    emit_api_sandbox_event(
-                        typed_id,
-                        action.completed_event(),
-                        action,
-                        SandboxEventDetails::default()
-                            .with_to_state("started")
-                            .placement("on_node"),
-                    );
+                    let mut details = SandboxEventDetails::default()
+                        .with_to_state("started")
+                        .placement("on_node");
+                    if let Some(shape) = execution.effective_shape {
+                        details = details.with_effective_shape(
+                            shape.vcpu,
+                            shape.memory_mib,
+                            shape.disk_mib,
+                        );
+                    }
+                    emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
                     Ok((None, body))
                 }
                 SandboxAction::Restore => {
@@ -1994,7 +1999,13 @@ impl super::lifecycle_controller::LifecycleController {
                             client
                                 .resume_sandbox(request)
                                 .await
-                                .map(|_| (Some(SandboxLifecycleStatus::Started), body))
+                                .map(|resp| {
+                                    effective_shape =
+                                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                                            resp.into_inner().effective_shape,
+                                        );
+                                    (Some(SandboxLifecycleStatus::Started), body)
+                                })
                                 .map_err(ControllerError::from)
                         }
                         SandboxAction::Checkpoint => {
@@ -2060,12 +2071,12 @@ impl super::lifecycle_controller::LifecycleController {
                     self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
                 }
-                emit_api_sandbox_event(
-                    typed_id,
-                    action.completed_event(),
-                    action,
-                    SandboxEventDetails::default().with_to_state(status.as_str()),
-                );
+                let mut details = SandboxEventDetails::default().with_to_state(status.as_str());
+                if let Some(shape) = effective_shape {
+                    details =
+                        details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
+                }
+                emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
             }
             Ok(body)
         })
