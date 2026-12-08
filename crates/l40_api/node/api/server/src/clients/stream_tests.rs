@@ -70,6 +70,7 @@ fn clients_with_channel(channel: tonic::transport::Channel) -> BackendClients {
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "stream-test-token")
             .unwrap(),
         sbx_successor: None,
+        write_handoff: Default::default(),
     }
 }
 fn wire_request(method: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
@@ -419,4 +420,62 @@ async fn a_write_sandbox_manager_answered_unavailable_is_not_marked() {
 
     assert_eq!(response_code(&response), tonic::Code::Unavailable);
     assert!(!marked_for_successor(&response));
+}
+
+/// A server answering every call with `code`, `RESTART_RETRY_ON_SUCCESSOR`
+/// set when `marked`.
+async fn answering(code: tonic::Code, marked: bool) -> tonic::transport::Channel {
+    let backend = axum::Router::new().fallback(move || async move {
+        let mut response = http::Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", (code as i32).to_string());
+        if marked {
+            response = response.header(
+                pplx_space_sbx_mgr_client::RESTART_RETRY_ON_SUCCESSOR_METADATA,
+                "true",
+            );
+        }
+        response.body(axum::body::Body::empty()).unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// The draining predecessor sends no GOAWAY, so the shared stream connection
+/// stays on it. Once it has refused a write, the caller's resend goes out on
+/// a fresh connection, which reaches the successor.
+#[tokio::test]
+async fn a_write_resent_after_a_handoff_refusal_reaches_the_successor() {
+    let predecessor = answering(tonic::Code::Unavailable, true).await;
+    let successor = answering(tonic::Code::NotFound, false).await;
+    let clients = clients_with_channel(predecessor).with_sbx_successor(successor);
+    let mut service = WorkerApiService::new(clients).into_grpc_service();
+
+    let refused = service.call(served_spaced_write()).await.unwrap();
+    assert_eq!(response_code(&refused), tonic::Code::Unavailable);
+    assert!(marked_for_successor(&refused));
+
+    let resent = service.call(served_spaced_write()).await.unwrap();
+    assert_eq!(response_code(&resent), tonic::Code::NotFound);
+}
+
+/// Until a write is refused for the successor, writes keep the shared stream
+/// connection.
+#[tokio::test]
+async fn a_write_keeps_the_shared_stream_connection_without_a_refusal() {
+    let shared = answering(tonic::Code::NotFound, false).await;
+    let successor = answering(tonic::Code::Unavailable, true).await;
+    let clients = clients_with_channel(shared).with_sbx_successor(successor);
+    let mut service = WorkerApiService::new(clients).into_grpc_service();
+
+    for _ in 0..2 {
+        let response = service.call(served_spaced_write()).await.unwrap();
+        assert_eq!(response_code(&response), tonic::Code::NotFound);
+    }
 }

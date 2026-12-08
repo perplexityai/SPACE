@@ -1085,7 +1085,8 @@ impl WorkerApi for WorkerApiService {
             .uds_per_sandbox_limiter
             .acquire_with_node("SpacedWrite", &sandbox_id, node_permit)
             .await?;
-        let mut client = self.clients.sbx_streams();
+        let mut client = crate::restart_handoff::sbx_streams_for_write(&self.clients).await?;
+        let clients = self.clients.clone();
         crate::client_stream::forward(
             input,
             Some(first),
@@ -1101,10 +1102,14 @@ impl WorkerApi for WorkerApiService {
             move |stream| async move {
                 let mut request = Request::new(stream);
                 *request.metadata_mut() = metadata;
-                client
+                let result = client
                     .spaced_write(request)
                     .await
-                    .map_err(crate::restart_handoff::mark_unsent_for_successor)
+                    .map_err(crate::restart_handoff::mark_unsent_for_successor);
+                if let Err(status) = &result {
+                    crate::restart_handoff::note_write_refusal(&clients, status);
+                }
+                result
             },
         )
         .await

@@ -252,6 +252,48 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
     }
 }
 
+/// The sandbox-manager connection a client-streamed write goes out on.
+///
+/// node-api cannot replay a streamed write, so its caller resends one the
+/// restart drain refused. The shared stream connection can stay pinned to the
+/// draining predecessor, which keeps refusing it, so for one handoff budget
+/// after a refusal each write dials the socket afresh, as the unary replay
+/// does, to reach whichever process owns it now. The dial is the shared
+/// single-flight one, begun after that refusal. A dial that fails sent
+/// nothing, so it returns marked for the successor.
+pub(crate) async fn sbx_streams_for_write(
+    clients: &BackendClients,
+) -> Result<SandboxManagerGrpcClient, Status> {
+    let refused_at = *clients
+        .write_handoff()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(refused_at) =
+        refused_at.filter(|at| at.elapsed() < PEER_RESTART_RETRY_POLICY.max_elapsed)
+    else {
+        return Ok(clients.sbx_streams());
+    };
+    #[cfg(test)]
+    if let Some(successor) = clients.sbx_successor_for_tests() {
+        return Ok(successor);
+    }
+    let (_, result) = production_dialer(SbxConnection::Streams)
+        .fresh_client(0, Some(refused_at), &dial_fresh)
+        .await;
+    result.map_err(mark_restart_retry_on_successor)
+}
+
+/// Record a client-streamed write the restart drain refused, so the resend
+/// [`sbx_streams_for_write`] routes dials the successor.
+pub(crate) fn note_write_refusal(clients: &BackendClients, status: &Status) {
+    if is_restart_retry_on_successor(status) {
+        *clients
+            .write_handoff()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+    }
+}
+
 /// Forward one sandbox-manager RPC, replaying it only across a restart
 /// handoff.
 ///
