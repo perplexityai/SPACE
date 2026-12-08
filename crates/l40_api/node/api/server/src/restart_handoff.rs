@@ -259,8 +259,12 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
 /// draining predecessor, which keeps refusing it, so for one handoff budget
 /// after a refusal each write dials the socket afresh, as the unary replay
 /// does, to reach whichever process owns it now. The dial is the shared
-/// single-flight one, begun after that refusal. A dial that fails sent
-/// nothing, so it returns marked for the successor.
+/// single-flight one, and any dial it made within [`SHARED_DIAL_TTL`] is
+/// reused even if a later refusal came in after it, so every write on this
+/// node-api dials at most about twice per second however often the
+/// predecessor refuses. A reused dial that still reaches the predecessor
+/// is only refused again before dispatch, and its caller resends. A dial
+/// that fails sent nothing, so it returns marked for the successor.
 pub(crate) async fn sbx_streams_for_write(
     clients: &BackendClients,
 ) -> Result<SandboxManagerGrpcClient, Status> {
@@ -268,9 +272,7 @@ pub(crate) async fn sbx_streams_for_write(
         .write_handoff()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(refused_at) =
-        refused_at.filter(|at| at.elapsed() < PEER_RESTART_RETRY_POLICY.max_elapsed)
-    else {
+    if !refused_at.is_some_and(|at| at.elapsed() < PEER_RESTART_RETRY_POLICY.max_elapsed) {
         return Ok(clients.sbx_streams());
     };
     #[cfg(test)]
@@ -278,7 +280,7 @@ pub(crate) async fn sbx_streams_for_write(
         return Ok(successor);
     }
     let (_, result) = production_dialer(SbxConnection::Streams)
-        .fresh_client(0, Some(refused_at), &dial_fresh)
+        .fresh_client(0, None, &dial_fresh)
         .await;
     result.map_err(mark_restart_retry_on_successor)
 }
