@@ -1023,11 +1023,11 @@ mod later_sends {
         let authorized = fetch_sandbox(&db, id).await?.ok_or("seeded sandbox")?;
 
         assert!(charges_a_wake(
-            &sandbox_for_send(&db, &authorized, false).await?
+            &*sandbox_for_send(&db, &authorized, false).await?
         ));
         // The first send was refused before it woke anything.
         assert!(charges_a_wake(
-            &sandbox_for_send(&db, &authorized, true).await?
+            &*sandbox_for_send(&db, &authorized, true).await?
         ));
 
         // The first send's wake started the sandbox; the request's row still
@@ -1043,7 +1043,7 @@ mod later_sends {
         }
         assert!(charges_a_wake(&authorized));
         assert!(!charges_a_wake(
-            &sandbox_for_send(&db, &authorized, true).await?
+            &*sandbox_for_send(&db, &authorized, true).await?
         ));
         Ok(())
     }
