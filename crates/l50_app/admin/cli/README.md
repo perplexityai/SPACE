@@ -468,15 +468,18 @@ What doesn't help:
 
 `warm-pool create` creates or updates a cluster warm-pool config through
 `PUT /admin/api/v1/warm-pools`; `warm-pool add` is an alias. The API upserts by
-resolved template release, `vcpu`, `memory_mib`, `disk_mib`, and `encryptable`.
+resolved template release, `vcpu`, `memory_mib`, and `encryptable`; `disk_mib`
+and slot targets update that shape's config in place.
 
 Omit `--content-hash` and `--template-release-id` to resolve the template's
 current `latest` release at the time the command runs. The stored pool config is
 pinned to the resolved `template_release_id`, so later `latest` promotions don't
 move that config. Pass `--content-hash` to pin a build's original release by
-digest, or `--template-release-id <uuid>` to target a specific release row
-directly (such as a twin in another execution environment) without changing the
-original or other twins.
+digest, or `--template-release-id <uuid>` to select a specific release row:
+naming a twin release UUID updates only that twin without changing the original
+or other twins, whereas naming an original release UUID still mirrors the upsert
+to the twin that creates currently resolve to (use `warm-pool retire` to retire
+an original release's config without cascading to twins).
 
 Pass `--disk-mib` to set a rootfs size override; omitting it preserves any
 existing override on that shape, while `--reset-disk-to-template-default`

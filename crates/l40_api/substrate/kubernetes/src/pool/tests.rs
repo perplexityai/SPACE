@@ -1722,84 +1722,86 @@ async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
 /// disable still goes through.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pool_write_on_a_template_being_deleted_takes_no_template_lock() -> TestResult {
-    // The delete's transaction and the disable's.
-    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
-    let slot = insert_ready_pool_slot(&db.pool).await?;
-    let store = K8sStore::new(
-        db.pool.clone(),
-        "sandboxes".to_string(),
-        pplx_space_substrate::ActivationClientAttribution::Enabled,
-    );
-    let config = upsert_pool_config(
-        &store,
-        ClusterPoolConfigRequest {
-            template_name: "seed".to_string(),
-            content_hash: Some("sha256:newer-untagged".to_string()),
-            template_release_id: None,
-            vcpu: 4,
-            memory_mib: 2048,
-            disk_mib: None,
-            reset_disk_to_template_default: false,
-            target_ready_slots: 1,
-            refill_per_tick: 1,
-            max_warming_slots: 1,
-            namespace: None,
-            enabled: true,
-            encryptable: false,
-        },
-        true,
-    )
-    .await?;
-    // The delete an operator requested: its operation, then the mark. The
-    // operation row holds what the admin API's template delete writes: its
-    // `admin` API product and its `{"template": …}` payload.
-    let template = pplx_space_template_model::TemplateName::parse("seed")?;
-    let operation_id = pplx_space_public_api::OperationId::new();
-    pplx_space_public_operation_store::operations::insert(
-        &db.pool,
-        pplx_space_public_operation_store::operations::NewOperation {
-            operation_id,
-            org_id: slot.org_id,
-            actor_user_id: Some(slot.user_id),
-            api_product: "admin",
-            kind: pplx_space_public_api::OperationKind::DeleteTemplate,
-            target_type: Some(&pplx_space_public_api::OperationTargetType::Template),
-            target_id: Some(template.as_str()),
-            payload_json: serde_json::json!({ "template": template.as_str() }),
-            gc_after_days: 7,
-            traceparent: None,
-        },
-    )
-    .await?;
-    let marked = pplx_space_template_store::templates::request_delete(
-        &db.pool,
-        &template,
-        slot.user_id,
-        operation_id.as_uuid(),
-        None,
-    )
-    .await?;
-    if marked != 1 {
-        return Err("the template delete request marked nothing".into());
-    }
-    let mut delete = db.pool.begin().await?;
-    pplx_space_template_store::templates::lock_visibility(&mut *delete, template.as_str())
-        .await?
-        .ok_or("no template row to lock")?;
+    for &scope in PoolConfigDisableScope::ALL {
+        // The delete's transaction and the disable's.
+        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+        let slot = insert_ready_pool_slot(&db.pool).await?;
+        let store = K8sStore::new(
+            db.pool.clone(),
+            "sandboxes".to_string(),
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
+        );
+        let config = upsert_pool_config(
+            &store,
+            ClusterPoolConfigRequest {
+                template_name: "seed".to_string(),
+                content_hash: Some("sha256:newer-untagged".to_string()),
+                template_release_id: None,
+                vcpu: 4,
+                memory_mib: 2048,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 1,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: None,
+                enabled: true,
+                encryptable: false,
+            },
+            true,
+        )
+        .await?;
+        // The delete an operator requested: its operation, then the mark. The
+        // operation row holds what the admin API's template delete writes: its
+        // `admin` API product and its `{"template": …}` payload.
+        let template = pplx_space_template_model::TemplateName::parse("seed")?;
+        let operation_id = pplx_space_public_api::OperationId::new();
+        pplx_space_public_operation_store::operations::insert(
+            &db.pool,
+            pplx_space_public_operation_store::operations::NewOperation {
+                operation_id,
+                org_id: slot.org_id,
+                actor_user_id: Some(slot.user_id),
+                api_product: "admin",
+                kind: pplx_space_public_api::OperationKind::DeleteTemplate,
+                target_type: Some(&pplx_space_public_api::OperationTargetType::Template),
+                target_id: Some(template.as_str()),
+                payload_json: serde_json::json!({ "template": template.as_str() }),
+                gc_after_days: 7,
+                traceparent: None,
+            },
+        )
+        .await?;
+        let marked = pplx_space_template_store::templates::request_delete(
+            &db.pool,
+            &template,
+            slot.user_id,
+            operation_id.as_uuid(),
+            None,
+        )
+        .await?;
+        if marked != 1 {
+            return Err("the template delete request marked nothing".into());
+        }
+        let mut delete = db.pool.begin().await?;
+        pplx_space_template_store::templates::lock_visibility(&mut *delete, template.as_str())
+            .await?
+            .ok_or("no template row to lock")?;
 
-    let disabled = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        disable_pool_config(&store, config.id, PoolConfigDisableScope::SingleConfig),
-    )
-    .await
-    .map_err(|_| "the disable waited on the deleting template's row")??;
-    assert_eq!(disabled.id, config.id);
-    assert!(
-        !disabled.enabled,
-        "the disable applied while the delete held the row"
-    );
-    assert_eq!(disabled.target_ready_slots, 0);
-    delete.rollback().await?;
+        let disabled = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            disable_pool_config(&store, config.id, scope),
+        )
+        .await
+        .map_err(|_| "the disable waited on the deleting template's row")??;
+        assert_eq!(disabled.id, config.id, "{scope}");
+        assert!(
+            !disabled.enabled,
+            "the {scope} disable applied while the delete held the row"
+        );
+        assert_eq!(disabled.target_ready_slots, 0, "{scope}");
+        delete.rollback().await?;
+    }
     Ok(())
 }
 

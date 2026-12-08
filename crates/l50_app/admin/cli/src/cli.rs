@@ -832,7 +832,7 @@ pub(crate) struct WarmPoolConfigArgs {
     /// Exact template release content hash. Omit to use the template's latest tag.
     #[arg(long)]
     pub(crate) content_hash: Option<String>,
-    /// Exact template release UUID to target (e.g. a specific twin or original release).
+    /// Exact template release UUID to target (a twin UUID updates only that twin; an original UUID also mirrors to the resolved twin).
     #[arg(long)]
     pub(crate) template_release_id: Option<Uuid>,
     /// Sandbox vCPU count for slots in this pool.
@@ -875,7 +875,7 @@ pub(crate) struct WarmPoolUpdateArgs {
     /// Exact template reference (`my-template@sha256:...`), or bare `my-template` when `--template-release-id` is set.
     #[arg(long)]
     pub(crate) template: String,
-    /// Exact template release UUID to target (e.g. a specific twin or original release).
+    /// Exact template release UUID to target (a twin UUID updates only that twin; an original UUID also mirrors to the resolved twin).
     #[arg(long)]
     pub(crate) template_release_id: Option<Uuid>,
     /// Sandbox vCPU count for slots in this pool.
