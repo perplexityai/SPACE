@@ -35,6 +35,8 @@ space-admin-cli runtime campaign resume <campaign> --reason TEXT [--retry-failed
 space-admin-cli runtime campaign abort <campaign> --reason TEXT [--if-generation N] [--json]
 space-admin-cli runtime campaign show <campaign> [--json]
 space-admin-cli runtime campaign list [--unfinished] [--json]
+space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry-run] | --reset [--dry-run]] [--state-file FILE] [--json]
+space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -110,6 +112,36 @@ because the catalog certifies no upgrade edge from the source environment to
 the target. A finished campaign moves nothing more and shows 0. `list` follows every page in creation order; `--unfinished` keeps
 only `canary`, `rolling` and `paused` campaigns, and `--json` prints every
 page's campaigns in one `campaigns` array.
+
+`runtime upgrade` verifies Admin API readiness before a runtime transition and
+manages the local `0600` per-cluster rollback state file (Unix only). `state`
+queries `/admin/api/v1/cluster` and resolves the rollback state file at
+`$XDG_STATE_HOME/space-admin-cli/runtime-upgrade/<cluster-id>.json` (falling
+back to `$HOME/.local/state/...`, or `--state-file FILE`). `state` refuses
+symlinked state files or parent directories (allowing only `uid 0` system
+ancestor symlinks such as `/var -> /private/var`), untrusted parent directories,
+files owned by another UID or cluster (including across reused localhost port
+forwards), hardlinked files, and files whose permissions aren't `0600`;
+mutating `--capture` and `--reset` runs also refuse symlinked or foreign
+`<state-file>.lock` entries and serialize via a non-blocking `flock` on
+`<state-file>.lock`. `--capture` atomically snapshots the cluster's baseline
+runtime environment policy once (re-confirming cluster identity after the policy
+read) and optionally binds `--target <environment>` (refusing a different target
+until `--reset`); `--dry-run` previews `--capture` or `--reset` without touching
+disk. `preflight --from <environment> --to <environment>` is read-only over
+`/admin/api/v1/cluster`, `/runtime-environments`, every page of
+`/runtime-environments/nodes`, `/nodes?include_occupancy=false`, and
+`/runtime-environments/population`: it verifies cluster identity before and
+after the read sweep, checks policy generation consistency, default and
+source/target states, worker presence, runtime-node reachability, heartbeat and
+independent `policy_received_at` freshness, inventory consistency across
+`/nodes` and `/runtime-environments/nodes`, applied-generation conformance
+(`cluster`-role nodes don't collect execution inventory and are ignored),
+per-node allowlists where cluster policy hasn't narrowed them out, and
+unknown-environment population bindings. It exits 1 when any gate fails unless
+`--report-only` is passed, and still prints the full report or `--json` payload
+on stdout. Deployment-side configuration outside those Admin API endpoints isn't
+checked here.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

@@ -326,6 +326,14 @@ pub(crate) enum CliError {
         content_hash: Option<pplx_space_content_digest::ContentHash>,
         error: String,
     },
+    /// `runtime upgrade preflight` found one or more readiness gate failures.
+    /// Carries the rendered report (formatted text or `--json`) for stdout
+    /// alongside the concise summary for stderr.
+    #[error("{summary}")]
+    Preflight { output: String, summary: String },
+    /// Local per-cluster rollback state file validation or I/O failed.
+    #[error(transparent)]
+    StateFile(#[from] crate::runtime::upgrade::StateFileError),
 }
 
 /// Everything `list_nodes` does after the fetch: apply the skew guard, then

@@ -181,6 +181,61 @@ pub(crate) enum RuntimeCommands {
         #[command(subcommand)]
         command: RuntimeCampaignCommands,
     },
+    /// Verify runtime upgrade readiness and manage local per-cluster rollback
+    /// state.
+    Upgrade {
+        #[command(subcommand)]
+        command: RuntimeUpgradeCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RuntimeUpgradeCommands {
+    /// Inspect, capture or reset the local `0600` per-cluster rollback state
+    /// file.
+    State {
+        /// Save the cluster's baseline runtime environment policy into the
+        /// rollback state file if none is saved yet.
+        #[arg(long, conflicts_with = "reset")]
+        capture: bool,
+        /// Bind the rollback state file to this target environment (requires
+        /// `--capture`). Refuses if the file is already bound to another target.
+        #[arg(long, value_name = "ENVIRONMENT", requires = "capture")]
+        target: Option<EnvironmentReference>,
+        /// Remove this cluster's rollback state file. Refuses if the file
+        /// belongs to another cluster.
+        #[arg(long)]
+        reset: bool,
+        /// Override the local rollback state file path. Defaults to
+        /// `$XDG_STATE_HOME/space-admin-cli/runtime-upgrade/<cluster-id>.json`
+        /// (or `$HOME/.local/state/space-admin-cli/runtime-upgrade/<cluster-id>.json`).
+        #[arg(long, value_name = "FILE")]
+        state_file: Option<std::path::PathBuf>,
+        /// Preview `--capture` or `--reset` without writing or deleting the
+        /// state file.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only readiness check over `/admin/api/v1/runtime-environments`,
+    /// `/nodes` and `/population`.
+    Preflight {
+        /// Source environment work moves off.
+        #[arg(long = "from", value_name = "ENVIRONMENT")]
+        from: EnvironmentReference,
+        /// Target environment work moves to.
+        #[arg(long = "to", value_name = "ENVIRONMENT")]
+        to: EnvironmentReference,
+        /// Exit 0 even when gate checks fail, reporting every failure in the
+        /// output.
+        #[arg(long)]
+        report_only: bool,
+        /// Emit structured JSON instead of a formatted report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
