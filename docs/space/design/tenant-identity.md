@@ -74,6 +74,8 @@ One migration, no runtime code.
   `org_id` when the insert leaves it NULL:
   `SELECT COALESCE(upstream_org_id, id::text) FROM organizations WHERE id = NEW.org_id`.
   A NULL `org_id` (generic templates, shared node groups) leaves it NULL.
+  A writer that sets `tenant_id` itself must match that value, or the insert
+  is refused, so the two columns can't disagree while both exist.
   - Every writer is covered with no code change: the sandbox store's
     `insert_unplaced_at` and `insert_pooled`, the template store, the node
     group store and `scripts/bootstrap-templates.sh`. Binaries older than the
