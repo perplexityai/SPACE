@@ -10191,21 +10191,8 @@ class KindHarness:
     #
     # Each knob is captured literally and put back verbatim. node-manager's
     # reserve is a command flag (it has no env), so its whole container
-    # `command` is captured and restored.
-
-    def acquire_node_manager_mutation(self) -> Callable[[], None]:
-        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
-        ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-node-manager-{context_hash}", "worker node-manager DaemonSet mutation"
-        )
-        self._node_manager_lease_ownership = ownership
-
-        def release() -> None:
-            self._release_lease(ownership)
-            if self._node_manager_lease_ownership is ownership:
-                self._node_manager_lease_ownership = None
-
-        return release
+    # `command` is captured and restored, under the node-manager DaemonSet
+    # mutation Lease (`acquire_node_manager_mutation`).
 
     def _node_manager_container(self) -> tuple[int, dict[str, Any]]:
         daemonset = json.loads(
