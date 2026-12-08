@@ -263,9 +263,11 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
 /// [`SHARED_DIAL_TTL`] is reused even if a later refusal came in after it,
 /// so every write on this node-api dials at most about twice per second
 /// however often the predecessor refuses. A reused dial that still reaches
-/// the predecessor is only refused again before dispatch, and its caller
-/// resends. A dial that fails sent nothing, so it returns marked for the
-/// successor.
+/// a draining predecessor is refused again before dispatch, marked, and
+/// resent. One whose connection the predecessor has since closed fails
+/// unmarked, and the Native resend helper does not resend that failure, as
+/// the write may have been dispatched. A dial that fails sent nothing, so it
+/// returns marked for the successor.
 pub(crate) async fn sbx_streams_for_write(
     clients: &BackendClients,
 ) -> Result<SandboxManagerGrpcClient, Status> {
