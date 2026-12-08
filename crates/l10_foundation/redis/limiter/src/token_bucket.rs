@@ -1,8 +1,12 @@
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use redis::Script;
+use redis::cluster::ClusterClient;
+use redis::cluster_async::ClusterConnection;
+use tokio::sync::{Notify, OnceCell};
 use tracing::Instrument as _;
 
 use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
@@ -16,6 +20,12 @@ mod tests;
 /// returning an error it can fail open on. Redis token-bucket ops are
 /// sub-millisecond in-region, so this is generous.
 const CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bound on opening the cluster connection: discovering the shards and
+/// connecting to each takes several round trips, which a short per-take
+/// timeout must not cut off. The setup runs in its own task under this bound,
+/// so a take that gives up waiting leaves it running for the next take.
+const CLUSTER_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Outcome of a single atomic token-bucket consume against Redis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +48,8 @@ pub enum BucketError {
     Parse(String),
     #[error("redis consume timed out after {0:?}")]
     Timeout(Duration),
+    #[error("redis cluster connection setup failed: {0}")]
+    ClusterSetup(String),
 }
 
 /// A shared, cluster-wide token bucket backed by a single Redis key.
@@ -49,8 +61,86 @@ pub enum BucketError {
 /// caller fails open.
 #[derive(Clone)]
 pub struct RedisTokenBucket {
-    pool: Pool,
+    backend: Backend,
     endpoint: RedisEndpoint,
+    timeout: Duration,
+}
+
+#[derive(Clone)]
+enum Backend {
+    /// A standalone or replication-group primary, through a pool.
+    Standalone(Pool),
+    /// A cluster-mode-enabled cluster. Each key's slot picks its shard; the
+    /// one multiplexed connection is opened on first use and shared.
+    Cluster(Arc<ClusterState>),
+}
+
+/// The cluster client and its one multiplexed connection, opened by a setup
+/// task that a take's timeout cannot cancel.
+struct ClusterState {
+    client: ClusterClient,
+    connection: OnceCell<ClusterConnection>,
+    /// A setup task is running; takes wait for it rather than start another.
+    connecting: AtomicBool,
+    /// Signalled when a setup task ends, connected or not.
+    setup_done: Notify,
+    /// Why the last setup failed, for the takes that waited on it.
+    last_setup_error: std::sync::Mutex<Option<String>>,
+    setup_timeout: Duration,
+}
+
+impl ClusterState {
+    /// The connection, opening it first if needed. The opening runs in a
+    /// spawned task bounded by `setup_timeout`, so a caller that times out
+    /// while waiting does not cancel it: the next take finds it connected
+    /// instead of starting again under the same short bound.
+    async fn connection(self: &Arc<Self>) -> Result<ClusterConnection, BucketError> {
+        if let Some(connection) = self.connection.get() {
+            return Ok(connection.clone());
+        }
+        let mut done = std::pin::pin!(self.setup_done.notified());
+        done.as_mut().enable();
+        if !self.connecting.swap(true, Ordering::AcqRel) {
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                let outcome =
+                    tokio::time::timeout(state.setup_timeout, state.client.get_async_connection())
+                        .await;
+                let error = match outcome {
+                    Ok(Ok(connection)) => {
+                        let _ = state.connection.set(connection);
+                        None
+                    }
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(_) => Some(format!("timed out after {:?}", state.setup_timeout)),
+                };
+                if let Some(error) = &error {
+                    tracing::warn!(%error, "redis cluster connection setup failed");
+                }
+                *state
+                    .last_setup_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+                state.connecting.store(false, Ordering::Release);
+                state.setup_done.notify_waiters();
+            });
+        }
+        // A setup that finished between the first check and `enable` has
+        // already notified; look again before waiting.
+        if self.connection.get().is_none() && self.connecting.load(Ordering::Acquire) {
+            done.await;
+        }
+        match self.connection.get() {
+            Some(connection) => Ok(connection.clone()),
+            None => Err(BucketError::ClusterSetup(
+                self.last_setup_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .unwrap_or_else(|| "not connected".to_string()),
+            )),
+        }
+    }
 }
 
 // The Lua source lives in a sibling `token_bucket.lua` (KEYS/ARGV contract
@@ -72,7 +162,41 @@ impl RedisTokenBucket {
     pub fn from_url(url: &str) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
         let pool = RedisPoolConfig::from_url(url).create_pool(Some(Runtime::Tokio1))?;
-        Ok(Self { pool, endpoint })
+        Ok(Self {
+            backend: Backend::Standalone(pool),
+            endpoint,
+            timeout: CONSUME_TIMEOUT,
+        })
+    }
+
+    /// Like [`Self::from_url`], for a cluster-mode-enabled cluster reached
+    /// through its configuration endpoint (or any one node). The client
+    /// discovers the shards and follows `MOVED`/`ASK` redirections, so each
+    /// bucket key is served by the shard owning its slot. The connection is
+    /// opened on first use.
+    pub fn from_cluster_url(url: &str) -> Result<Self, BucketError> {
+        let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
+        let client = ClusterClient::new([url]).map_err(BucketError::Endpoint)?;
+        Ok(Self {
+            backend: Backend::Cluster(Arc::new(ClusterState {
+                client,
+                connection: OnceCell::new(),
+                connecting: AtomicBool::new(false),
+                setup_done: Notify::new(),
+                last_setup_error: std::sync::Mutex::new(None),
+                setup_timeout: CLUSTER_SETUP_TIMEOUT,
+            })),
+            endpoint,
+            timeout: CONSUME_TIMEOUT,
+        })
+    }
+
+    /// The same bucket with each consume bounded by `timeout` instead of
+    /// 500 ms. A caller on a latency-sensitive path picks a short bound so a
+    /// stalled Redis costs it little before it fails open.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Delete `key` so a test starts from an unconsumed bucket. The
@@ -81,11 +205,18 @@ impl RedisTokenBucket {
     /// the previous attempt's consumed tokens.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn clear(&self, key: &str) -> Result<(), BucketError> {
-        let mut conn = self.pool.get().await?;
-        deadpool_redis::redis::cmd("DEL")
-            .arg(key)
-            .query_async::<()>(&mut conn)
-            .await?;
+        let mut command = redis::cmd("DEL");
+        command.arg(key);
+        match &self.backend {
+            Backend::Standalone(pool) => {
+                let mut conn = pool.get().await?;
+                command.query_async::<()>(&mut conn).await?;
+            }
+            Backend::Cluster(state) => {
+                let mut conn = state.connection().await?;
+                command.query_async::<()>(&mut conn).await?;
+            }
+        }
         Ok(())
     }
 
@@ -94,8 +225,8 @@ impl RedisTokenBucket {
     ///
     /// `refill_rps` and `burst` must be positive: the script sets the key's
     /// TTL to `ceil(burst / refill_rps) + 10` seconds. The whole call, pool
-    /// checkout included, is bounded by 500 ms and returns
-    /// [`BucketError::Timeout`] past it.
+    /// checkout included, is bounded by 500 ms (or [`Self::with_timeout`])
+    /// and returns [`BucketError::Timeout`] past it.
     pub async fn consume(
         &self,
         key: &str,
@@ -109,11 +240,11 @@ impl RedisTokenBucket {
             // surfaces as an error the caller fails open on, rather than
             // hanging the caller.
             let result = tokio::time::timeout(
-                CONSUME_TIMEOUT,
+                self.timeout,
                 self.consume_inner(key, refill_rps, burst, requested),
             )
             .await
-            .unwrap_or(Err(BucketError::Timeout(CONSUME_TIMEOUT)));
+            .unwrap_or(Err(BucketError::Timeout(self.timeout)));
             record_redis_result(&tracing::Span::current(), result.as_ref().map(|_| ()));
             result
         }
@@ -128,14 +259,18 @@ impl RedisTokenBucket {
         burst: f64,
         requested: f64,
     ) -> Result<ConsumeOutcome, BucketError> {
-        let mut conn = self.pool.get().await?;
-        let (allowed, remaining): (i64, String) = TOKEN_BUCKET_SCRIPT
-            .key(key)
-            .arg(refill_rps)
-            .arg(burst)
-            .arg(requested)
-            .invoke_async(&mut conn)
-            .await?;
+        let mut invocation = TOKEN_BUCKET_SCRIPT.key(key);
+        invocation.arg(refill_rps).arg(burst).arg(requested);
+        let (allowed, remaining): (i64, String) = match &self.backend {
+            Backend::Standalone(pool) => {
+                let mut conn = pool.get().await?;
+                invocation.invoke_async(&mut conn).await?
+            }
+            Backend::Cluster(state) => {
+                let mut conn = state.connection().await?;
+                invocation.invoke_async(&mut conn).await?
+            }
+        };
         let remaining = remaining
             .parse::<f64>()
             .map_err(|_| BucketError::Parse(remaining))?;

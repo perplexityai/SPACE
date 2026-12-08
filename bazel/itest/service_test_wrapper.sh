@@ -49,6 +49,11 @@ if [[ -n "${SPACE_ITEST_REDIS_LABEL:-}" ]]; then
   export SPACE_TEST_REDIS_URL="redis://127.0.0.1:${redis_port}"
 fi
 
+if [[ -n "${SPACE_ITEST_REDIS_CLUSTER_LABEL:-}" ]]; then
+  redis_cluster_port="$(lookup_port "${SPACE_ITEST_REDIS_CLUSTER_LABEL}")"
+  export SPACE_TEST_REDIS_CLUSTER_URL="redis://127.0.0.1:${redis_cluster_port}"
+fi
+
 if [[ -n "${SPACE_ITEST_POSTGRES_LABEL:-}" ]]; then
   pg_port="$(lookup_port "${SPACE_ITEST_POSTGRES_LABEL}")"
   export SPACE_TEST_POSTGRES_ADMIN_URL="postgres://postgres@127.0.0.1:${pg_port}/postgres?sslmode=disable"
