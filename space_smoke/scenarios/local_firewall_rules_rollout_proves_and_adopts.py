@@ -19,6 +19,8 @@ REVISION_C = ruleset(
 )
 
 
+TIMEOUT_MINUTES = 105
+
 # Turns the firewall rules path on for the run and puts it back
 # (`space_smoke/firewall_rules.py`). Ends inconclusive, naming the reason,
 # with fewer than two live workers, an unfinished rollout already on the
@@ -35,15 +37,14 @@ REVISION_C = ruleset(
         "inconclusive, as the other worker no longer launches unchecked."
     ),
     test_hooks="SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT",
-    # Node readbacks aren't access; guests made during A's canary must not
-    # idle out before the rollback reads them back.
-    sandbox=smoke.SandboxConfig(timeout=1800),
+    # Node readbacks aren't access; no guest may idle out within the run.
+    sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
     # About 13 minutes on an idle bench: fourteen workload rollouts (six
     # each way and two for the withheld report, about 80 s per direction),
     # four canaries and three completions at the run's controller timings,
     # four creates, the probes and the holds. The 75 minutes before cleanup's 30
     # absorb a few slow rollouts or waits, not every bound at once.
-    timeout_minutes=105,
+    timeout_minutes=TIMEOUT_MINUTES,
     # Cleanup may have to own the settings' six rollouts back.
     cleanup_timeout_seconds=1800,
 )

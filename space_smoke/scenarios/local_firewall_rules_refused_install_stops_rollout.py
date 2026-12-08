@@ -14,6 +14,8 @@ REFUSED = ruleset(
 )
 
 
+TIMEOUT_MINUTES = 90
+
 # Turns the firewall rules path on for the run and puts it back, as
 # `local.firewall_rules_rollout_proves_and_adopts` does, and ends
 # inconclusive for the same preflight reasons.
@@ -24,12 +26,11 @@ REFUSED = ruleset(
         "Rolls the Internal API, every worker node-manager and node-ctl, the cluster controller and "
         "the public APIs to turn the firewall rules path on, and back."
     ),
-    # Node readbacks aren't access; the first guest must not idle out
-    # before its last readback.
-    sandbox=smoke.SandboxConfig(timeout=1800),
+    # Node readbacks aren't access; no guest may idle out within the run.
+    sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
     # About 8 minutes: twelve workload rollouts, two canaries, a
     # completion, two creates and a hold.
-    timeout_minutes=90,
+    timeout_minutes=TIMEOUT_MINUTES,
     # Cleanup may have to own the settings' six rollouts back.
     cleanup_timeout_seconds=1800,
 )

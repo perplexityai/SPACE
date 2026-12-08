@@ -7,6 +7,8 @@ from space_smoke.firewall_rules import NODE_CTL, NODE_MANAGER
 from space_smoke.firewall_rules_faults import case_revision
 
 
+TIMEOUT_MINUTES = 100
+
 # Turns the firewall rules path on for the run and puts it back, as
 # `local.firewall_rules_rollout_proves_and_adopts` does, and ends
 # inconclusive for the same preflight reasons, or when a fault never lands at
@@ -20,8 +22,9 @@ from space_smoke.firewall_rules_faults import case_revision
         "twice, and cuts a worker's node-api for over ten minutes; it can't share the bench with "
         "another firewall rules scenario."
     ),
-    sandbox=smoke.SandboxConfig(timeout=1800),
-    timeout_minutes=100,
+    # Node readbacks aren't access; no guest may idle out within the run.
+    sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
+    timeout_minutes=TIMEOUT_MINUTES,
     cleanup_timeout_seconds=1800,
 )
 def firewall_rules_controller_and_wakeup_faults_are_safe(test: smoke.KindAdmin) -> None:

@@ -96,6 +96,10 @@ COMPLETION_TIMEOUT_SECONDS = 300.0
 # A node's pass over its slots, after a fetch and sync.
 RULES_TIMEOUT_SECONDS = 120.0
 POLL_SECONDS = 2.0
+# A push whose reply was lost or failed may still commit: its handler runs on.
+RECOVER_SECONDS = 60.0
+# nft's answer for a namespace with no table ip space_firewall_rules.
+TABLE_ABSENT = "Error: No such file or directory"
 # A drop is a SYN that never returns; a connect to the listener takes
 # milliseconds.
 PROBE_TIMEOUT_SECONDS = 4
@@ -173,6 +177,8 @@ class FirewallRulesControl(AdminApi, Protocol):
 
     def firewall_rules_assignment_recorded(self, node_name: str) -> bool: ...
 
+    def smoke_traffic_rules(self, node_name: str) -> list[str]: ...
+
     def acquire_worker_cordon_mutation(self) -> Callable[[], None]: ...
 
     def cordon_kube_node(self, node_name: str) -> None: ...
@@ -218,7 +224,6 @@ class FirewallRulesAssertions:
         self._wait = wait
         self._clock = clock
         self._restore: Compensation | None = None
-        self._cordon_lock: Compensation | None = None
         self._aborts: dict[str, Compensation] = {}
         self._workers: list[Worker] = []
         self._services: dict[tuple[str, str], tuple[str, str, int]] = {}
@@ -277,6 +282,10 @@ class FirewallRulesAssertions:
             raise InconclusiveSmoke(
                 f"privilege is denied: the Internal API's ClusterApi allowlist doesn't name {NODE_CTL_ACCOUNT}"
             )
+        # A killed run's traffic cut has no record to repair it from.
+        left = {worker.name: rules for worker in live if (rules := self._control.smoke_traffic_rules(worker.name))}
+        if left:
+            raise SmokeConfigurationError(f"an earlier run left smoke netfilter rules on {left}; remove them and rerun")
         self._workers = sorted(live, key=lambda worker: worker.node_id)
         return self._workers
 
@@ -428,6 +437,9 @@ class FirewallRulesAssertions:
         self._fixture.record(f"push_{reason}", {"status": response.status, "body": response.body})
         if response.status in (502, 503, 504):
             return self._recover(reason, revision, response.body)
+        if response.status == 500:
+            # A failed audit write answers 500 after the rollout committed: own it, then fail.
+            self._find_started(reason, revision, response.body)
         if response.status == 403:
             raise InconclusiveSmoke(f"privilege is denied: the admin API refuses POST {path}")
         self._fixture.verify(
@@ -506,12 +518,26 @@ class FirewallRulesAssertions:
         raise SmokeConfigurationError(f"could not abort firewall rollout {rollout_id}: {response.status} {response.body!r:.300}")
 
     def _recover(self, reason: str, revision: Mapping[str, Any], cause: object) -> Pushed:
-        unfinished = self.unfinished()
-        ours = [entry for entry in unfinished if entry.get("reason") == reason]
+        found = self._find_started(reason, revision, cause)
+        if found is None:
+            # The push may never have reached the API; that proves nothing.
+            raise InconclusiveSmoke(
+                f"a firewall rules push got no answer, and no rollout with its reason appeared in "
+                f"{RECOVER_SECONDS:.0f} s: {cause!r:.300}"
+            )
+        return found
+
+    def _find_started(self, reason: str, revision: Mapping[str, Any], cause: object) -> Pushed | None:
+        """The rollout the push with `reason` started, owned once it appears; None if none did in time."""
+
+        deadline = self._clock() + RECOVER_SECONDS
+        while not (ours := [entry for entry in self.unfinished() if entry.get("reason") == reason]):
+            if self._clock() >= deadline:
+                break
+            self._wait(POLL_SECONDS)
         self._fixture.record("push_recovery", {"cause": repr(cause)[:300], "found": ours})
         if not ours:
-            # The push may never have reached the API; that proves nothing.
-            raise InconclusiveSmoke(f"a firewall rules push got no answer and started no rollout: {cause!r:.300}")
+            return None
         self._fixture.verify(len(ours) == 1, "one push must start one rollout", found=ours)
         return self._started(Pushed(
             rollout_id=str(ours[0]["id"]),
@@ -631,7 +657,12 @@ class FirewallRulesAssertions:
             )
         expected = [f"space-firewall-rule:{rule_id}" for rule_id in rule_ids(pushed.revision)]
         self._fixture.verify(
-            len(readbacks) == 1 and rule_comments(readbacks[0]) != expected,
+            len(readbacks) == 1, f"the sandbox on {worker.name} must run in one namespace", readbacks=[vars(r) for r in readbacks]
+        )
+        self._require_readable(readbacks[0], f"the sandbox on {worker.name}")
+        self._fixture.verify(
+            (readbacks[0].exit_code == 0 or TABLE_ABSENT in readbacks[0].stderr)
+            and rule_comments(readbacks[0]) != expected,
             f"a sandbox launched on {worker.name}, which has accepted nothing, must not enforce the canary's revision",
             readbacks=[vars(r) for r in readbacks],
         )
@@ -775,8 +806,8 @@ class FirewallRulesAssertions:
                 rollout=rollout,
             )
             self._fixture.verify(
-                len(withheld) == 1 and withheld[0].get("phase") != "done" and withheld[0].get("issued"),
-                f"{worker.name}'s item must be issued and never done without its report",
+                len(withheld) == 1 and withheld[0].get("phase") not in ("done", "failed") and withheld[0].get("issued"),
+                f"{worker.name}'s item must be issued and stay unfinished without its report",
                 items=items,
             )
             self._fixture.verify(
@@ -791,21 +822,22 @@ class FirewallRulesAssertions:
     def create_guest(self, on: Worker) -> Ecw:
         """A sandbox placed on `on`, with every other worker cordoned while it's created."""
 
-        if self._cordon_lock is None:
-            release = self._control.acquire_worker_cordon_mutation()
-            self._cordon_lock = self._scope.defer("release the worker cordon mutation", release, critical=True)
-        others = [worker.name for worker in self._workers if worker != on]
-        uncordons = [
-            self._scope.defer(f"uncordon {name}", lambda name=name: self._control.uncordon_kube_node(name), critical=True)
-            for name in others
-        ]
+        # Held per create: the Lease isn't renewed, and a run can outlast it.
+        lock = self._scope.defer(
+            "release the worker cordon mutation", self._control.acquire_worker_cordon_mutation(), critical=True
+        )
+        uncordons: list[Compensation] = []
         try:
-            for name in others:
+            for name in [worker.name for worker in self._workers if worker != on]:
+                uncordons.append(self._scope.defer(
+                    f"uncordon {name}", lambda name=name: self._control.uncordon_kube_node(name), critical=True
+                ))
                 self._control.cordon_kube_node(name)
             guest = self._create_sandbox()
         finally:
             for uncordon in uncordons:
                 uncordon.release()
+            lock.release()
         placement = self._control.sandbox_pod_placement(guest.sandbox.sandbox_id)
         self._fixture.verify(
             placement is not None and placement.node_name == on.name,
@@ -856,29 +888,38 @@ class FirewallRulesAssertions:
 
     # --- readbacks ------------------------------------------------------------------
 
-    def _judge_readback(self, readback: FirewallRulesReadback, expected: Sequence[str], what: str) -> None:
-        evidence = vars(readback)
-        self._fixture.record(f"readback_{readback.node_name}_{readback.netns}", evidence)
+    @staticmethod
+    def _require_readable(readback: FirewallRulesReadback, what: str) -> None:
         failure = readback.stderr.lower()
         if "operation not permitted" in failure or "permission denied" in failure:
             raise InconclusiveSmoke(f"privilege is denied reading back {what}'s rules: {readback.stderr.strip()}")
         if readback.exit_code == 127:
             raise InconclusiveSmoke(f"no ruleset readback is possible on {readback.node_name}: nft is missing")
+
+    def _judge_readback(self, readback: FirewallRulesReadback, revision: Mapping[str, Any], what: str) -> None:
+        evidence = vars(readback)
+        self._fixture.record(f"readback_{readback.node_name}_{readback.netns}", evidence)
+        self._require_readable(readback, what)
         self._fixture.verify(readback.exit_code == 0, f"{what} must hold table ip space_firewall_rules", readback=evidence)
         entries = [entry for entry in json.loads(readback.stdout).get("nftables") or () if isinstance(entry, dict)]
         chains = [entry["chain"] for entry in entries if "chain" in entry]
         comments = rule_comments(readback)
+        # Each rule ends in its revision rule's comparisons, in order, then a drop.
+        wanted = [[*({"match": dict(c)} for c in rule["all_of"]), {"drop": None}] for rule in revision["rules"]]
+        exprs = [entry["rule"].get("expr") or [] for entry in entries if entry.get("rule", {}).get("chain") == "guest_drop"]
         self._fixture.verify(
             [chain.get("name") for chain in chains] == ["guest_drop"]
-            and comments == [f"space-firewall-rule:{rule_id}" for rule_id in expected],
+            and comments == [f"space-firewall-rule:{rule_id}" for rule_id in rule_ids(revision)]
+            and [expr[-len(want):] for expr, want in zip(exprs, wanted)] == wanted,
             f"{what} must enforce chain guest_drop with one rule per revision rule, in order",
-            expected=list(expected),
+            expected=rule_ids(revision),
             chains=chains,
             comments=comments,
+            exprs=exprs,
         )
 
-    def expect_rules(self, guest: Ecw, on: Worker, revision: Mapping[str, Any]) -> None:
-        """The guest's slot namespace, found on the node, enforces exactly `revision`'s rules."""
+    def guest_readback(self, guest: Ecw, on: Worker) -> FirewallRulesReadback:
+        """The readback of the guest's slot namespace, found on the node; none found is inconclusive."""
 
         sandbox_id = guest.sandbox.sandbox_id
         readbacks = self._control.firewall_rules_readbacks(on.name, sandbox_id)
@@ -887,7 +928,12 @@ class FirewallRulesAssertions:
                 f"no ruleset readback is possible: {on.name} names no network namespace for sandbox {sandbox_id}"
             )
         self._fixture.verify(len(readbacks) == 1, f"sandbox {sandbox_id} must run in one namespace", readbacks=[vars(r) for r in readbacks])
-        self._judge_readback(readbacks[0], rule_ids(revision), f"sandbox {sandbox_id}'s namespace")
+        return readbacks[0]
+
+    def expect_rules(self, guest: Ecw, on: Worker, revision: Mapping[str, Any]) -> None:
+        """The guest's slot namespace, found on the node, enforces exactly `revision`'s rules."""
+
+        self._judge_readback(self.guest_readback(guest, on), revision, f"sandbox {guest.sandbox.sandbox_id}'s namespace")
 
     def await_rules(self, guest: Ecw, on: Worker, revision: Mapping[str, Any]) -> None:
         """Wait until the guest's namespace enforces `revision`, then judge it: a pass follows the sync."""
@@ -907,7 +953,7 @@ class FirewallRulesAssertions:
         readbacks = self._control.firewall_rules_readbacks(on.name, None)
         self._fixture.verify(bool(readbacks), f"{on.name} must keep an idle slot", worker=on.name)
         for readback in readbacks:
-            self._judge_readback(readback, rule_ids(revision), f"idle slot {readback.netns} on {on.name}")
+            self._judge_readback(readback, revision, f"idle slot {readback.netns} on {on.name}")
 
 
 def rule_comments(readback: FirewallRulesReadback) -> list[str]:

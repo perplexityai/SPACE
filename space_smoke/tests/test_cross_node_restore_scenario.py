@@ -254,6 +254,12 @@ class OrphanedCordonRecovery(unittest.TestCase):
             )
         )
 
+    def test_taking_over_an_expired_lease_uncordons_every_recorded_node(self) -> None:
+        kubectl = _ScriptedKubectl(_expired_lease(cordoned_node="space-local-worker,space-local-worker2"))
+        KindHarness(kubectl, KindConfig()).acquire_worker_cordon_mutation()
+        uncordoned = [c[6] for c in kubectl.calls if c[5] == "uncordon"]
+        self.assertEqual(uncordoned, ["space-local-worker", "space-local-worker2"])
+
     def test_losing_the_takeover_race_repairs_nothing(self) -> None:
         kubectl = _ScriptedKubectl(
             _expired_lease(cordoned_node="space-local-worker"), fail_patch=True

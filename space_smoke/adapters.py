@@ -1155,8 +1155,8 @@ KIND_BUILDER_SERVICE = "space-builder-node-api"
 BUILDER_ROUTING_LABEL = "space.pplx.net/routing-smoke"
 OCI_BUILD_CACHE_DIR = "/space/cache/firecracker/builds/oci"
 CONTAINERD_BUILDS_NAMESPACE = "space-builds"
-# The worker-cordon Lease records which node its holder cordoned, so the next
-# holder can uncordon it if that holder never did. Nothing in SPACE itself ever
+# The worker-cordon Lease records which nodes its holder cordoned, comma-separated,
+# so the next holder can uncordon them if that holder never did. Nothing in SPACE itself ever
 # uncordons.
 CORDONED_NODE_ANNOTATION = "space.pplx.net/smoke-cordoned-node"
 # The public-API mutation Lease records what the rate-limiter scenario is about
@@ -1270,6 +1270,8 @@ FIREWALL_RULES_DESTINATION_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
 FIREWALL_RULES_ASSIGNMENT_RECORD = "/space/run/node-manager/firewall-assignment.json"
 # The bounded session that holds firewall assignment rows (`hold_firewall_rules_assignments`).
 FIREWALL_RULES_HOLD_APPLICATION = "space-smoke-firewall-hold"
+# How long the hold may wait for its rows before Postgres ends it.
+FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS = 30
 FIREWALL_RULES_NODE_ROUND_SQL = """\
 SELECT coalesce((
     SELECT json_build_object(
@@ -1917,12 +1919,20 @@ class NodeManagerWatch:
 
         try:
             out, err = self._process.communicate(timeout=self._timeout)
+        except subprocess.TimeoutExpired:
+            # The cancel undoes any stop it made, reported or not.
+            self.cancel()
+            raise SmokeConfigurationError(
+                f"the node-manager watch on {self._node_name} didn't end in {self._timeout} s"
+            ) from None
         finally:
             self.cancel()
-        lines = [line for line in (out or "").splitlines() if line.startswith("{")]
         held = None
-        if lines:
-            report = json.loads(lines[-1])
+        for line in reversed([line for line in (out or "").splitlines() if line.startswith("{")]):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                continue
             held = HeldProcesses(
                 node_name=self._node_name,
                 main=int(report["main"]),
@@ -1930,6 +1940,7 @@ class NodeManagerWatch:
                 stopped_at=float(report["at"]),
                 detail=report,
             )
+            break
         if self._process.returncode not in (0, 2) and not self._cancelled:
             if held is not None:
                 self._harness.continue_held(held)
@@ -3148,21 +3159,14 @@ class KindHarness:
             # undo it. This runs only after we own the Lease, and re-checks
             # that ownership right before the write, so a contender that lost
             # the takeover can never uncordon the winner's fault.
-            metadata = previous.get("metadata")
-            annotations = (
-                metadata.get("annotations") if isinstance(metadata, dict) else None
-            )
-            recorded = (
-                annotations.get(CORDONED_NODE_ANNOTATION)
-                if isinstance(annotations, dict)
-                else None
-            )
-            if isinstance(recorded, str) and recorded:
+            recorded = _cordoned_nodes(previous.get("metadata"))
+            for node in recorded:
                 self._assert_lease_owned(ownership, "an orphaned-cordon repair")
                 _require_ok(
-                    self.kubectl("uncordon", _kube_node_name(recorded), timeout=30),
-                    f"uncordon kube node {recorded} orphaned by an expired smoke Lease",
+                    self.kubectl("uncordon", _kube_node_name(node), timeout=30),
+                    f"uncordon kube node {node} orphaned by an expired smoke Lease",
                 )
+            if recorded:
                 self._annotate_lease(name, CORDONED_NODE_ANNOTATION, None)
 
         ownership = self._acquire_named_mutation_lease(
@@ -3184,10 +3188,11 @@ class KindHarness:
                 "refusing a worker cordon without the caller's live mutation Lease"
             )
         node = _kube_node_name(node_name)
-        self._assert_lease_owned(ownership, f"cordoning {node}")
+        metadata, _ = self._assert_lease_owned(ownership, f"cordoning {node}")
         # Record first: if we die between here and the patch, the next holder
         # over-cleans (uncordon is idempotent) rather than leaving a node stuck.
-        self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, node)
+        recorded = _cordoned_nodes(metadata)
+        self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, ",".join(dict.fromkeys([*recorded, node])))
         _require_ok(self.kubectl("cordon", node, timeout=30), f"cordon kube node {node}")
 
     def uncordon_kube_node(self, node_name: str) -> None:
@@ -3197,7 +3202,11 @@ class KindHarness:
         )
         ownership = self._cordon_lease_ownership
         if ownership is not None:
-            self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, None)
+            lease = _require_ok(
+                self.kubectl("get", "lease", ownership.name, "-o", "json", timeout=15), f"read Lease {ownership.name}"
+            )
+            left = [n for n in _cordoned_nodes(_lease_parts(_lease_document(lease))[0]) if n != node]
+            self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, ",".join(left) or None)
 
     def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None:
         """Read the sandbox pod's bound kube node and execution generation."""
@@ -5382,12 +5391,14 @@ class KindHarness:
     def hold_firewall_rules_assignments(self, node_ids: Sequence[str], *, seconds: int) -> Callable[[], None]:
         """Hold the nodes' firewall assignment rows FOR SHARE in a session bounded by `seconds`; the release.
 
-        Issuance's upsert waits behind it. The session ends itself at the
-        bound, and with its connection.
+        Issuance's upsert waits behind it. Postgres ends the session if its
+        rows take longer than FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS to lock;
+        it ends itself at the bound, and with its connection.
         """
 
         self._require_isolated_kind("a firewall assignment row hold")
-        if not node_ids or not 0 < seconds <= 300:
+        # The lock wait is bounded too, so the session ends within 300 s of its start.
+        if not node_ids or not 0 < seconds <= 300 - FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS:
             raise ValueError(f"refusing a firewall assignment hold of {list(node_ids)} for {seconds} s")
         ids = _sql_uuid_list(node_ids)
         rows = self._psql(
@@ -5407,7 +5418,7 @@ class KindHarness:
         )
         assert process.stdin is not None
         process.stdin.write(
-            "BEGIN;\n"
+            f"BEGIN;\nSET LOCAL lock_timeout = '{FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS}s';\n"
             f"SELECT count(*) FROM (SELECT 1 FROM firewall_rules_node_assignments WHERE node_id IN ({ids}) FOR SHARE) held;\n"
             f"SELECT pg_sleep({seconds});\nROLLBACK;\n"
         )
@@ -5427,12 +5438,15 @@ class KindHarness:
                 time.sleep(0.5)
             raise SmokeConfigurationError("the firewall assignment hold outlived its end")
 
-        deadline = time.monotonic() + 30
-        while self._psql(FIREWALL_RULES_HOLD_HELD_SQL, action="read the firewall assignment hold", timeout=30) != "t":
-            if process.poll() is not None or time.monotonic() > deadline:
-                release()
-                raise SmokeConfigurationError("the firewall assignment hold never took its rows")
-            time.sleep(0.5)
+        deadline = time.monotonic() + FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS
+        try:
+            while self._psql(FIREWALL_RULES_HOLD_HELD_SQL, action="read the firewall assignment hold", timeout=30) != "t":
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise SmokeConfigurationError("the firewall assignment hold never took its rows")
+                time.sleep(0.5)
+        except BaseException:
+            release()
+            raise
         return release
 
     def firewall_rules_hold_blocked(self) -> list[dict[str, object]]:
@@ -5520,13 +5534,21 @@ class KindHarness:
                 f"nsenter -t 1 -n -- setsid perl -MIO::Socket::INET -e {shlex.quote(server)} {ip} {port} "
                 "</dev/null >/dev/null 2>&1 &"
             )
-        lines += ["sleep 1", f"pgrep -f '^{FIREWALL_RULES_LISTENER_NAME}' | wc -l"]
+        # perl names itself before it binds: wait on the listening sockets.
+        lines += [
+            "for _ in $(seq 100); do",
+            f"  n=$(nsenter -t 1 -n -- ss -Hltn src {ip} | wc -l)",
+            f'  [ "$n" -ge {len(ports)} ] && break',
+            "  sleep 0.1",
+            "done",
+            'echo "$n"',
+        ]
         output = _require_ok(
             self._node_shell_exec(node_name, "\n".join(lines) + "\n", timeout=60),
             f"start the firewall rules destinations on {node_name}",
         )
         if output.strip().splitlines()[-1:] != [str(len(ports))]:
-            raise SmokeConfigurationError(f"{node_name} runs {output.strip()!r} listeners, not {len(ports)}")
+            raise SmokeConfigurationError(f"{node_name} has {output.strip()!r} listening sockets, not {len(ports)}")
 
     def stop_firewall_rules_destinations(self, node_name: str) -> None:
         script = (
@@ -12307,6 +12329,18 @@ def marked(name):
     )
     return out.returncode == 0 and marker in out.stdout
 
+stopping = []
+
+def undo(*_):
+    # A cancel (pkill's SIGTERM) continues what it stopped, reported or not.
+    for pid in stopping:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+    os._exit(3)
+
+signal.signal(signal.SIGTERM, undo)
 first = None
 while time.time() < deadline:
     child, ino = None, None
@@ -12329,7 +12363,8 @@ while time.time() < deadline:
         if child is None:
             continue
     stopped = []
-    for pid in ([child] if child else []) + [nm]:
+    stopping[:] = ([child] if child else []) + [nm]
+    for pid in stopping:
         try:
             os.kill(pid, signal.SIGSTOP)
             stopped.append(pid)
@@ -13377,6 +13412,14 @@ class _LeaseOwnership:
     holder: str
     subject: str
     clear_annotations: tuple[str, ...] = ()
+
+
+def _cordoned_nodes(metadata: object) -> list[str]:
+    """The nodes a cordon Lease records, comma-separated under CORDONED_NODE_ANNOTATION."""
+
+    annotations = metadata.get("annotations") if isinstance(metadata, dict) else None
+    recorded = annotations.get(CORDONED_NODE_ANNOTATION) if isinstance(annotations, dict) else None
+    return [node for node in recorded.split(",") if node] if isinstance(recorded, str) else []
 
 
 def _kube_node_name(value: str) -> str:

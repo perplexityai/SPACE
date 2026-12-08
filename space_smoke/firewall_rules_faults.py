@@ -28,6 +28,7 @@ from space_smoke.firewall_rules import (
     BLOCKED_PORT,
     NODE_CTL,
     NODE_MANAGER,
+    TABLE_ABSENT,
     FirewallRulesAssertions,
     FirewallRulesControl,
     Pushed,
@@ -130,8 +131,6 @@ class FirewallRulesFaultControl(FirewallRulesControl, Protocol):
 
     def unblock_node_traffic(self, node_name: str, path: str) -> None: ...
 
-    def smoke_traffic_rules(self, node_name: str) -> list[str]: ...
-
     def stopped_node_services(self, node_name: str) -> list[str]: ...
 
 
@@ -186,6 +185,12 @@ class FirewallRulesFaults:
         finally:
             if resume := self._resumes.pop(key, None):
                 resume.release()
+
+    def resume(self, held: HeldProcesses) -> None:
+        """Continue `held` now, spending its continue on the way out."""
+
+        if resume := self._resumes.pop((held.node_name, held.main), None):
+            resume.release()
 
     def kill(self, held: HeldProcesses, container_id: str) -> float:
         """SIGKILL `held`; its continue is then disarmed. The node clock after."""
@@ -313,15 +318,20 @@ class FirewallRulesFaults:
 
         found: dict[str, list[str]] = {}
         for guest in guests:
-            readbacks = self._control.firewall_rules_readbacks(on.name, guest.sandbox.sandbox_id)
-            self._fixture.verify(len(readbacks) == 1, f"guest {guest.sandbox.sandbox_id} must run in one namespace")
-            found[readbacks[0].netns] = rule_comments(readbacks[0])
+            readback = self._firewall.guest_readback(guest, on)
+            found[readback.netns] = rule_comments(readback)
         for readback in self._control.firewall_rules_readbacks(on.name, None):
             found[readback.netns] = rule_comments(readback)
         return found
 
+    @staticmethod
+    def leased_hold(slots: Mapping[str, list[str]], leased: Sequence[str], revision: Mapping[str, Any]) -> bool:
+        """In one sweep's `slots`, every `leased` slot holds `revision`."""
+
+        return all(slots[netns] == expected(revision) for netns in leased)
+
     def leased(self, on: Worker, guests: Sequence[Any]) -> list[str]:
-        return [self._control.firewall_rules_readbacks(on.name, g.sandbox.sandbox_id)[0].netns for g in guests]
+        return [self._firewall.guest_readback(g, on).netns for g in guests]
 
     def await_slots(self, on: Worker, guests: Sequence[Any], revision: Mapping[str, Any], *, timeout: float = 120.0) -> None:
         """Every slot on `on`, idle ones included, reads back `revision`: no false match."""
@@ -355,9 +365,9 @@ class FirewallRulesFaults:
         self._firewall.await_canary_done(pushed)
         self.await_slots(on, guests, pushed.revision)
         self.expect_issued_once(pushed, before)
-        self.expect_launch_checked(on, pushed.revision)
+        guest = self.expect_launch_checked(on, pushed.revision)
         self.expect_traffic(guests[0])
-        self.abort_back(pushed, before, on, guests, default=default)
+        self.abort_back(pushed, before, on, [*guests, guest], default=default)
 
     def abort_back(self, pushed: Pushed, before: Mapping[str, int], on: Worker, guests: Sequence[Any], *, default: Pushed) -> None:
         self._firewall.abort(pushed, adopted=default.revision_id)
@@ -445,7 +455,7 @@ class FirewallRulesFaults:
                 )
                 self._fixture.record(f"mid_pass_{attempt}", {"held": vars(held), "rules": rules, "round": round_, "item": item})
                 if not (fresh and stale and len(fresh) + len(stale) == len(rules) and unasked):
-                    self._control.continue_held(held)
+                    self.resume(held)
                     self._retry(pushed, before, on, guests, default, f"not half-applied and unasked: {rules} {round_}")
                     continue
                 pids = {g.sandbox.sandbox_id: self._control.firecracker_pid(on.name, g.sandbox.sandbox_id) for g in guests}
@@ -453,11 +463,11 @@ class FirewallRulesFaults:
                 with self.blocked(on, NODE_CTL_INTERNAL_API):
                     self.crash(on, NODE_MANAGER, held)
                     deadline = self._clock() + CONVERGE_TIMEOUT_SECONDS
-                    while not all(self.slots(on, guests)[netns] == expected(revision) for netns in leased):
+                    while not self.leased_hold(slots := self.slots(on, guests), leased, revision):
                         self._fixture.verify(
                             self._clock() < deadline,
                             "with no delivery possible, the restarted node-manager must re-apply every leased slot",
-                            slots=self.slots(on, guests),
+                            slots=slots,
                         )
                         self._wait(POLL_SECONDS)
                     after = {g.sandbox.sandbox_id: self._control.firecracker_pid(on.name, g.sandbox.sandbox_id) for g in guests}
@@ -527,10 +537,10 @@ class FirewallRulesFaults:
         self._firewall.expect_rules(guest, on, revision)
         self.expect_traffic(guest)
         launched = self.leased(on, [guest])[0]
-        empty = self._control.firewall_rules_readbacks(on.name, guests[0].sandbox.sandbox_id)[0]
+        empty = self._firewall.guest_readback(guests[0], on)
         self._fixture.verify(
             (launched in idle or launched not in now)
-            and empty.exit_code != 0 and "Error: No such file or directory" in empty.stderr,
+            and empty.exit_code != 0 and TABLE_ABSENT in empty.stderr,
             "the launch's slot held no rules before it, and no pass ran: the dropped leased slot has no table",
             launched=launched,
             dropped=[*idle, witness],
@@ -573,7 +583,7 @@ class FirewallRulesFaults:
                         break
                     self._wait(0.5)
                 if asked is None:
-                    self._control.continue_held(held)
+                    self.resume(held)
                     self._retry(pushed, before, on, guests, default, f"no round asked and woken while stopped: {round_}")
                     continue
                 self._fixture.record(f"mid_check_{attempt}", {"held": vars(held), "round": asked, "item": item})
@@ -622,7 +632,7 @@ class FirewallRulesFaults:
                 if held.detail.get("links") != ["lo"] or still != recorded or not slots or any(
                     s["state"] in ("creating", "resetting") for s in slots
                 ):
-                    self._control.continue_held(held)
+                    self.resume(held)
                     self._retry(pushed, before, on, guests, default, "not stopped in the trial before the accept")
                     continue
                 with self.blocked(on, NODE_API):
@@ -632,7 +642,7 @@ class FirewallRulesFaults:
                     leased = self.leased(on, guests)
                     while not (
                         self._control.firewall_rules_recorded_generation(on.name) == generation
-                        and all(self.slots(on, guests)[netns] == expected(revision) for netns in leased)
+                        and self.leased_hold(self.slots(on, guests), leased, revision)
                     ):
                         self._fixture.verify(
                             self._clock() < deadline,
@@ -660,13 +670,19 @@ class FirewallRulesFaults:
                     partial(self._firewall.push, revision, expected=default.revision_id, reason=reason),
                     self._firewall.workers,
                 )
-                canary = self._firewall.await_canary_done(pushed)
-                other = next(worker for worker in self._firewall.workers if worker != canary)
+            except _Missed as missed:
+                self._fixture.record(f"missed_mid_issue_{attempt}", str(missed))
+                self._firewall.abort(missed.pushed, adopted=default.revision_id)
+                continue
+            canary = self._firewall.await_canary_done(pushed)
+            other = next(worker for worker in self._firewall.workers if worker != canary)
+            try:
                 self._issue_killed(partial(self._promoted, pushed), [other])
             except _Missed as missed:
                 self._fixture.record(f"missed_mid_issue_{attempt}", str(missed))
-                if not self._firewall.rollout(missed.pushed.rollout_id).get("finished_at"):
-                    self._firewall.abort(missed.pushed, adopted=default.revision_id)
+                # Every target issued, it completes; the next attempt pushes against it.
+                self._firewall.await_completed(pushed)
+                default = pushed
                 continue
             self._firewall.await_completed(pushed)
             self.expect_issued_once(pushed, before)
@@ -744,7 +760,7 @@ class FirewallRulesFaults:
             self._fixture.verify(self._clock() < deadline, "the next controller must take the lapsed lease back and issue", item=item)
             self._wait(POLL_SECONDS)
         if not landed:
-            # Issued, so the retry's abort moves it back.
+            # Issued, so the retry can abort it back, or let it complete.
             raise _Missed(pushed, f"the controller moved on before it was stopped: {lease} -> {after}")
         self._fixture.verify(
             _stamp(item["issued"]["issued_at"]) >= _stamp(lease["lease_expires_at"]),
@@ -822,7 +838,7 @@ class FirewallRulesFaults:
             leased = self.leased(on, guests)
             while not (
                 self._control.firewall_rules_recorded_generation(on.name) == generation
-                and all(self.slots(on, guests)[netns] == expected(revision) for netns in leased)
+                and self.leased_hold(self.slots(on, guests), leased, revision)
             ):
                 still()
                 self._fixture.verify(self._clock() < deadline, "node-ctl's fetch at its start must deliver the revision")

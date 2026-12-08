@@ -7,6 +7,8 @@ from space_smoke.firewall_rules import NODE_CTL, NODE_MANAGER
 from space_smoke.firewall_rules_faults import case_revision
 
 
+TIMEOUT_MINUTES = 90
+
 # Turns the firewall rules path on for the run and puts it back, as
 # `local.firewall_rules_rollout_proves_and_adopts` does, and ends
 # inconclusive for the same preflight reasons, or when a fault never lands at
@@ -19,9 +21,9 @@ from space_smoke.firewall_rules_faults import case_revision
         "the public APIs to turn the firewall rules path on, and back, and kills node-manager on a "
         "worker; it can't share the bench with another firewall rules scenario."
     ),
-    # Node readbacks aren't access; the guests must outlive the run.
-    sandbox=smoke.SandboxConfig(timeout=1800),
-    timeout_minutes=90,
+    # Node readbacks aren't access; no guest may idle out within the run.
+    sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
+    timeout_minutes=TIMEOUT_MINUTES,
     # Cleanup may have to own the settings' six rollouts back.
     cleanup_timeout_seconds=1800,
 )
