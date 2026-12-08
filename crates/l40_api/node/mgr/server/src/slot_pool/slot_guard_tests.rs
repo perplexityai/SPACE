@@ -210,7 +210,9 @@ async fn releasing_an_owner_leaves_a_colliding_resets_queued_wakeup() {
         let owner = kind.acquire(&pool, 0).unwrap();
         // A colliding reset queues its wakeup while the owner still holds the slot.
         let (teardown, teardowns) = refusing_teardown!();
-        reset_slot_with(pool.clone(), 0, teardown).await;
+        let (reset_in_place, _) = refusing_reset!();
+        let (cleanup, _) = refusing_cleanup!();
+        reset_slot_with_in_place(pool.clone(), 0, teardown, reset_in_place, cleanup).await;
         assert_eq!(teardowns.load(Ordering::SeqCst), 0, "{kind:?}");
         assert_eq!(record(&pool, 0).state, SlotState::Dirty, "{kind:?}");
         if let Owner::Reset(claim) = &owner {

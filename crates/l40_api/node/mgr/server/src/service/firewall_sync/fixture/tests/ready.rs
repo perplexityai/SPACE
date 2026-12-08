@@ -335,6 +335,27 @@ async fn a_slot_whose_namespace_cannot_be_opened_goes_ready_only_once_installed(
     assert_eq!(census(&bound, 1, 12).await, verified);
 }
 
+// Catches a revalidation whose install never pins the namespace retrying the
+// slot every cycle without charging its retries, so it's never rebuilt.
+#[tokio::test]
+async fn a_slot_whose_namespace_never_opens_is_marked_for_rebuild() {
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    degraded(pool, 0);
+    for attempt in 1.. {
+        assert!(attempt <= 10, "never marked for rebuild");
+        bound.host.unpinnable.store(true, Ordering::SeqCst);
+        if !revalidate(pool, recoverable(pool)).await {
+            break;
+        }
+    }
+    let error = pool.all_records().unwrap()[0].last_error.clone().unwrap();
+    assert!(
+        error.contains("cannot pin the sandbox network namespace"),
+        "{error}"
+    );
+}
+
 // Catches a slot revalidated after a restart's pass listed that is written
 // healthy without the accepted ruleset, or on one superseded mid-install, or
 // an install into a slot other work holds, as a lease can a missing one.
