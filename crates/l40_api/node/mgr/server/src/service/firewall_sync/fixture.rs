@@ -741,10 +741,14 @@ impl FirewallSync {
         Some(accepted.node_id)
     }
 
-    /// Records `attempt` in its generation's refusal memory, if that is armed.
+    /// Records `attempt` in its node and generation's refusal memory, if that
+    /// is armed.
     fn remember_attempt(&self, attempt: &SlotFirewallAttempt) {
         self.wanted.send_if_modified(|wanted| match wanted {
-            Some(wanted) if wanted.generation == attempt.assignment_generation => {
+            Some(wanted)
+                if (wanted.node_id, wanted.generation)
+                    == (attempt.node_id, attempt.assignment_generation) =>
+            {
                 remember(&mut wanted.refused, attempt)
             }
             _ => false,

@@ -582,3 +582,58 @@ async fn a_start_remembers_a_refused_install() {
         .unwrap_err();
     assert_eq!(census(3).await, [refused, verified]);
 }
+
+// Catches a dropped start's refused install remembered in the pass a reread
+// armed meanwhile for another node at the same generation.
+#[tokio::test]
+async fn a_dropped_start_remembers_its_refusal_only_for_its_node() {
+    use crate::slot_pool::SlotOutcome;
+    use crate::slot_pool::firewall_rules::observe::Failure;
+    let bound = bind_all(None, Some(12)).await;
+    let (binding, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        &bound.service.pool,
+    );
+    let lease = pooled(&bound.service).await;
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .remove(&bound.namespaces[0]);
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
+    let (entered, release) = gate(&bound.host.installed);
+    let (service, leased, link) = (bound.service.clone(), lease.clone(), bound.host.link(0));
+    let starting = tokio::spawn(async move { start(&service, &leased, &link).await });
+    bounded(entered).await.unwrap();
+    starting.abort();
+    assert!(bounded(starting).await.unwrap_err().is_cancelled());
+
+    // While its job holds slot 0, a reread record names another node at 12.
+    *bound.host.fault.lock().unwrap() = None;
+    make_unavailable(&binding.assignments);
+    std::fs::remove_file(&bound.path).unwrap();
+    let other = NodeId::from_uuid(Uuid::from_u128(2));
+    let document = document(12);
+    let incoming = IncomingAssignment {
+        node_id: other,
+        ..incoming(12, &document)
+    };
+    let store = FirewallAssignments::open(&bound.path).unwrap();
+    store.accept(other, incoming).unwrap();
+    let request = SyncFirewallRulesRequest {
+        node_id: other.to_string(),
+        ..delivery(12)
+    };
+    sync(&bound.service, request).await.unwrap();
+    passed(&bound.service, 12).await.unwrap();
+    release.send(()).unwrap();
+    applied(&bound.service).await;
+
+    let round = bounded(binding.observe(pool, 12, 1).unwrap()).await;
+    let slots = &round.answer.as_ref().unwrap().slots;
+    assert_eq!(
+        slots[0].outcome,
+        SlotOutcome::Failed(Failure::RulesMismatch)
+    );
+}
