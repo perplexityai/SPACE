@@ -101,6 +101,7 @@ mod ingress_lifetime;
 pub mod metrics;
 mod native;
 mod native_files;
+mod rate_limit;
 use ingress_lifetime::{Completion, IngressIo, Progress};
 pub use native_files::{
     NativeFileAccessConfigError, NativeFilesMode, NativeUploadAdmissionArgs,
@@ -323,6 +324,9 @@ struct DataPlaneState {
     /// would be cancelled by the very signal the drain outlives.
     stream_shutdown_token: CancellationToken,
     upgrade_tasks: TaskTracker,
+    /// Per-sandbox and cluster-wide request-rate limits, checked in front of every route but
+    /// the probes. See [`rate_limit`].
+    request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter,
 }
 
 #[derive(Clone)]
@@ -450,6 +454,8 @@ pub enum RunDataPlaneError {
     },
     #[error("data-plane HTTP server failed: {0}")]
     Serve(#[source] std::io::Error),
+    #[error("request rate limit configuration failed: {0}")]
+    RequestRateLimit(#[source] pplx_space_request_rate_limit::RateLimitConfigError),
 }
 
 /// Serve until `stop.shutdown` is cancelled, then drain. `stop.forced`, a
@@ -517,6 +523,10 @@ pub async fn run(
         drain_started,
         stream_shutdown_token: stream_shutdown_token.clone(),
         upgrade_tasks: upgrade_tasks.clone(),
+        request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter::from_env(
+            pplx_space_request_rate_limit::RateLimitedService::DataPlane,
+        )
+        .map_err(RunDataPlaneError::RequestRateLimit)?,
     };
 
     tracing::info!(
@@ -807,6 +817,12 @@ fn router(state: DataPlaneState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             route_ecw_service_port_requests,
+        ))
+        // Outside service-port forwarding, so sandbox app traffic is limited
+        // too, and inside the traffic accounting, so its 429s are counted.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::limit_request_rate,
         ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state.ecw_hosts),
