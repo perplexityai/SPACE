@@ -1149,7 +1149,11 @@ pub(super) async fn validate_and_apply_recoverable_idle_records(
                 let validated = validate_recoverable_idle_record(&installer, &config, record).await;
                 let result = match validated {
                     RecoverableValidationResult::Update(update) => {
-                        ValidationTaskResult::Update(install_validated(&installer, update).await)
+                        match install_validated(&installer, update).await {
+                            Ok(update) => ValidationTaskResult::Update(update),
+                            // Charged as a probe fault, so a slot it keeps failing is rebuilt.
+                            Err(error) => ValidationTaskResult::Transient(error.to_string()),
+                        }
                     }
                     RecoverableValidationResult::Transient(error) => {
                         ValidationTaskResult::Transient(error)
@@ -1199,16 +1203,16 @@ pub(super) async fn validate_recoverable_idle_record(
 }
 
 /// Installs the accepted ruleset in a slot validated healthy, before it is
-/// written Ready.
+/// written Ready; `Err` when the install couldn't pin the namespace.
 async fn install_validated(
     pool: &std::sync::Arc<NetworkPool>,
     mut update: ReadyValidationUpdate,
-) -> ReadyValidationUpdate {
+) -> Result<ReadyValidationUpdate, RulesNotStarted> {
     // With nothing wanted, as with sync off, the write's check catches a
     // ruleset accepted meanwhile; at shutdown, it skips the write if one is.
     let wanted = pool.ready_rules_wanted();
     if wanted.is_none() || pool.shutdown_token.is_cancelled() {
-        return update;
+        return Ok(update);
     }
     if let ReadyValidationUpdate::Healthy {
         slot_id,
@@ -1225,13 +1229,9 @@ async fn install_validated(
             None => Ok(None),
         };
         let job = pool.task_tracker.spawn_blocking(install).await;
-        // Not started, the write is skipped and the next cycle revalidates.
-        *installed = tried(slot_id, wanted, job).unwrap_or_else(|error| {
-            tracing::warn!(slot_id, %error, "firewall rule install not started; slot revalidates next cycle");
-            None
-        });
+        *installed = tried(slot_id, wanted, job)?;
     }
-    update
+    Ok(update)
 }
 
 pub(super) async fn validate_recoverable_idle_record_with<Validate>(
