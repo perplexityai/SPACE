@@ -5050,6 +5050,7 @@ dependencies = [
  "pplx-space-public-operation-engine",
  "pplx-space-public-operation-store",
  "pplx-space-public-operation-test-fixtures",
+ "pplx-space-request-rate-limit",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
