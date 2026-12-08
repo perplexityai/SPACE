@@ -5320,14 +5320,25 @@ mod kubernetes_tests {
                 SET active = FALSE, state = 'replaced', pod_ip = NULL, updated_at = NOW()
               WHERE sandbox_id = $1 AND active"
         );
-        // The re-drive gives the restore up a little after it took over: it
+        // The seeded lease has lapsed, so the owner claims the restore without
+        // a follower wait: the first restore wait it opens is the takeover
+        // join's.
+        let takeover_join_waiting = Arc::new(tokio::sync::Notify::new());
+        let _tracing = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanOpened {
+                span_name: "substrate.restore_waiter.wait",
+                entered: Arc::clone(&takeover_join_waiting),
+            }))
+        };
+        // The re-drive gives the restore up once the owner is joining it: it
         // retires its execution and reverts the row to `suspended`, its lease
         // lapsed.
         let re_drive_reverts = async {
-            while !restore_leased_to(&pool, sandbox_id, winner).await? {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            takeover_join_waiting.notified().await;
+            if !restore_leased_to(&pool, sandbox_id, winner).await? {
+                return Err("the owner joined a restore that was never taken over".into());
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
             let mut tx = pool.begin().await?;
             sqlx::query(sqlx::AssertSqlSafe(sql!(retire_execution.as_str())))
                 .bind(sandbox_id.as_uuid())
@@ -5363,7 +5374,7 @@ mod kubernetes_tests {
             },
             tokio::time::timeout(Duration::from_secs(10), re_drive_reverts),
         );
-        re_drive.map_err(|_| "the takeover never happened")??;
+        re_drive.map_err(|_| "the owner never joined the takeover")??;
         let (result, elapsed) = result;
 
         // Assert.
