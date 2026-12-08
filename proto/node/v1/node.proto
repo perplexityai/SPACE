@@ -850,9 +850,9 @@ message NetworkPoolStatusResponse {
   uint64 sandbox_cgroup_total_memory_mib = 19;
   // The node's bound on the summed configured vCPUs of its active leases.
   // 0 when unbounded; both vCPU fields are then 0.
-  uint32 vcpu_admission_max_configured_vcpus = 20;
+  uint32 vcpu_admission_max_configured_vcpus = 22;
   // Configured vCPUs charged to the node's active leases.
-  uint64 vcpu_admission_configured_vcpus = 21;
+  uint64 vcpu_admission_configured_vcpus = 23;
 }
 
 message ListNetworkLeasesRequest {}

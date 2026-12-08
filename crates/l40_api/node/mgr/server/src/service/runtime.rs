@@ -165,20 +165,22 @@ impl NodeManagerService {
             .unwrap_or(crate::cgroup::DEFAULT_VCPU_COUNT)
     }
 
-    /// Charges a launched sandbox the vCPUs it launched with, which can differ
-    /// from its `Allocate` charge when the allocate request named none. The
-    /// charge is recorded, never refused.
-    pub(super) fn record_launched_vcpus(&self, sandbox_id: &str, vcpus: Option<u32>) {
+    /// Charges a launched sandbox its VM cgroup `cpu.max`, which can differ
+    /// from its `Allocate` charge when the allocate request named no count.
+    /// The cgroup, not the launch request, is the authority: a launch that
+    /// adopts a running VM leaves that VM's limits as they were. The charge is
+    /// recorded, never refused, and left as it was when the cgroup cannot be
+    /// read.
+    pub(super) async fn record_launched_vcpus(&self, sandbox_id: &str) {
         if self.vcpu_admission_config.bound().is_none() {
             return;
         }
         let Ok(sandbox_id) = sandbox_id.parse::<SandboxId>() else {
             return;
         };
-        self.vcpu_ledger.record(
-            sandbox_id,
-            vcpus.unwrap_or_else(|| self.default_sandbox_vcpus()),
-        );
+        self.vcpu_ledger
+            .recharge_from_cgroup(sandbox_id, &self.memory_admission_sources)
+            .await;
     }
 
     /// Configured vCPUs of the node's active leases, or `None` when the
@@ -350,9 +352,11 @@ impl NodeManagerService {
             let sandbox_cgroup_memory_mib = self
                 .sandbox_cgroup_config
                 .allocation_memory_mib(req.sandbox_cgroup_memory_mib)?;
-            let sandbox_vcpus = req
-                .vcpu_count
-                .unwrap_or_else(|| self.default_sandbox_vcpus());
+            let sandbox_vcpus = match req.vcpu_count {
+                Some(0) => return Err(Status::invalid_argument("vcpu_count must be positive")),
+                Some(vcpus) => vcpus,
+                None => self.default_sandbox_vcpus(),
+            };
             self.allocate_new_lease(
                 typed_sandbox_id,
                 pod_netns.as_deref(),

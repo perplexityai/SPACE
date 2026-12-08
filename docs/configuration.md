@@ -181,7 +181,8 @@ the configured vCPUs of the node's active leases plus its own (`AllocateRequest.
 or `[sandbox_cgroup].vcpu_count` when unset) would exceed it. The refusal is
 `RESOURCE_EXHAUSTED` prefixed `node vcpu admission refused:`, handled like a
 memory admission refusal, and is counted by `node_cpu.vcpu_admission.decisions`.
-A successful `LaunchSandbox` recharges the lease the vCPUs it launched with.
+A successful `LaunchSandbox` recharges the lease its VM cgroup `cpu.max`, so a
+launch that adopts a running VM is charged that VM's limit, not the request's.
 Leases admitted before a node-manager restart are charged their VM cgroup
 `cpu.max` at that point, or the node default when the VM has not launched.
 `UpdateCgroup` never raises a VM above its launch budget, but it does not change

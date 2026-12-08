@@ -29,7 +29,7 @@ fn write_cpu_max(sources: &MemoryAdmissionSources, sandbox_id: SandboxId, cpu_ma
     let path = sources
         .firecracker_cgroup_base()
         .join(sandbox_id.to_string());
-    std::fs::create_dir(&path).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
     std::fs::write(path.join("cpu.max"), cpu_max).unwrap();
 }
 
@@ -112,5 +112,13 @@ async fn leases_admitted_before_a_restart_are_charged_their_cgroup_cpu_max() {
             .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
             .await,
         16 + 2 + u64::from(DEFAULT_VCPUS) * 2
+    );
+    write_cpu_max(&sources, launched, "200000 100000\n");
+    assert_eq!(
+        ledger
+            .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
+            .await,
+        16 + 2 + u64::from(DEFAULT_VCPUS) * 2,
+        "a recovered charge is kept, not read again"
     );
 }

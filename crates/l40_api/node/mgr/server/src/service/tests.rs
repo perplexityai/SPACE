@@ -682,7 +682,7 @@ pub(super) mod service_tests {
     }
 
     #[tokio::test]
-    async fn launch_recharges_a_lease_its_launched_vcpus() {
+    async fn launch_recharges_a_lease_its_vm_cgroup_vcpus() {
         let root = tempfile::tempdir().unwrap();
         let meminfo_path = root.path().join("meminfo");
         std::fs::write(
@@ -696,18 +696,31 @@ pub(super) mod service_tests {
         let mut service = service_for_unit_tests().await;
         service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(4));
         service.pool.set_all_slots_ready_for_test();
-        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        service.memory_admission_sources =
+            MemoryAdmissionSources::new(meminfo_path, cgroup_base.clone());
         service = service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
             max_configured_vcpus: 20,
         });
         let launched = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
         let next = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        let default_vcpus = service.default_sandbox_vcpus();
 
         service
-            .allocate_new_lease(launched, None, 1024, service.default_sandbox_vcpus())
+            .allocate_new_lease(launched, None, 1024, default_vcpus)
             .await
             .unwrap();
-        service.record_launched_vcpus(&launched.to_string(), Some(8));
+        service.record_launched_vcpus(&launched.to_string()).await;
+        assert_eq!(
+            service.configured_vcpus_for_status().await,
+            Some(u64::from(default_vcpus)),
+            "an unreadable cgroup leaves the charge as it was"
+        );
+        // The VM runs with 8 vCPUs whatever the launch request resolved, as
+        // when a launch adopts an already running VM.
+        let vm_cgroup = cgroup_base.join(launched.to_string());
+        std::fs::create_dir(&vm_cgroup).unwrap();
+        std::fs::write(vm_cgroup.join("cpu.max"), "800000 100000\n").unwrap();
+        service.record_launched_vcpus(&launched.to_string()).await;
         assert_eq!(service.configured_vcpus_for_status().await, Some(8));
         assert!(matches!(
             service.allocate_new_lease(next, None, 1024, 13).await,

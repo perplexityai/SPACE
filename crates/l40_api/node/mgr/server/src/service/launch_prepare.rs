@@ -694,8 +694,6 @@ impl NodeManagerService {
         } else {
             None
         };
-        let launch_limits = self.launch_cgroup_limits(req);
-        let launch_vcpus = launch_limits.vcpu_count;
         let request = pplx_space_node_runtime_core::proto::LaunchRuntimeRequest {
             sandbox_id: sandbox_id.to_string(),
             execution_id: req
@@ -713,7 +711,7 @@ impl NodeManagerService {
             log_path: fc_log,
             metrics_path: fc_metrics,
             console_path: fc_console,
-            resource_limits: Some(launch_limits),
+            resource_limits: Some(self.launch_cgroup_limits(req)),
             verified_runtime,
         };
         if self
@@ -725,7 +723,7 @@ impl NodeManagerService {
                 .await?;
         }
         let launched = self.launch_admitted_runtime(&lease, request).await?;
-        self.record_launched_vcpus(sandbox_id, launch_vcpus);
+        self.record_launched_vcpus(sandbox_id).await;
         let fc_pid = launched.pid;
         if let Err(error) = self.pool.set_pid(sandbox_id, fc_pid) {
             tracing::error!(

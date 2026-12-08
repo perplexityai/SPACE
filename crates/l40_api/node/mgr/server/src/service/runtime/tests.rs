@@ -174,6 +174,7 @@ enum AllocateRefusal {
     UnnamedPodNetns,
     MissingPodNetns,
     MissingMemoryDemand,
+    ZeroVcpuDemand,
     ClosedLimiter,
     UnreadableNodeMemory,
     InsufficientNodeMemory,
@@ -222,6 +223,11 @@ enum AllocateRefusal {
     AllocateRefusal::MissingMemoryDemand,
     Code::InvalidArgument,
     "sandbox_cgroup_memory_mib is required"
+)]
+#[case::zero_vcpu_demand(
+    AllocateRefusal::ZeroVcpuDemand,
+    Code::InvalidArgument,
+    "vcpu_count must be positive"
 )]
 #[case::closed_limiter(
     AllocateRefusal::ClosedLimiter,
@@ -299,6 +305,7 @@ async fn allocate_refusal_grants_no_lease(
             node.service.pool.set_draining(true).unwrap();
         }
         AllocateRefusal::MissingMemoryDemand => request.sandbox_cgroup_memory_mib = 0,
+        AllocateRefusal::ZeroVcpuDemand => request.vcpu_count = Some(0),
         AllocateRefusal::ClosedLimiter => node.service.lifecycle_limiter.close(),
         AllocateRefusal::UnreadableNodeMemory => node.set_node_memory(None),
         AllocateRefusal::InsufficientNodeMemory => {

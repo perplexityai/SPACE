@@ -72,6 +72,18 @@ impl VcpuLedger {
         self.lock().insert(sandbox_id, vcpus);
     }
 
+    /// Replaces `sandbox_id`'s charge with its VM cgroup `cpu.max`, keeping
+    /// the current charge when that cannot be read.
+    pub(crate) async fn recharge_from_cgroup(
+        &self,
+        sandbox_id: SandboxId,
+        sources: &MemoryAdmissionSources,
+    ) {
+        if let Some(vcpus) = read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id)).await {
+            self.record(sandbox_id, vcpus);
+        }
+    }
+
     /// Drops sandboxes that no longer hold an active lease. Callers hold the
     /// admission lock, so no lease can be claimed between the read of
     /// `active_leases` and this prune.
@@ -85,7 +97,8 @@ impl VcpuLedger {
 
     /// Sums the configured vCPUs of `active_leases`. A lease this process
     /// did not admit, such as one that predates a restart, is charged its VM
-    /// cgroup `cpu.max`, or `default_vcpus` when that cannot be read.
+    /// cgroup `cpu.max`, or `default_vcpus` when that cannot be read, and
+    /// keeps that charge so later calls do not read the cgroup again.
     pub(crate) async fn configured_vcpus(
         &self,
         active_leases: &[ActiveLeaseMemoryReservation],
@@ -100,18 +113,16 @@ impl VcpuLedger {
                 .collect()
         };
         let mut total = 0u64;
-        for (sandbox_id, vcpus) in charged {
-            let vcpus = match vcpus {
+        for (sandbox_id, vcpus_known) in charged {
+            let vcpus = match vcpus_known {
                 Some(vcpus) => vcpus,
-                None => read_cgroup_vcpus(
-                    &sources
-                        .firecracker_cgroup_base()
-                        .join(sandbox_id.to_string())
-                        .join("cpu.max"),
-                )
-                .await
-                .unwrap_or(default_vcpus),
+                None => read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id))
+                    .await
+                    .unwrap_or(default_vcpus),
             };
+            if vcpus_known.is_none() {
+                self.lock().entry(sandbox_id).or_insert(vcpus);
+            }
             total = total.saturating_add(u64::from(vcpus));
         }
         total
@@ -120,6 +131,13 @@ impl VcpuLedger {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SandboxId, u32>> {
         self.charged.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn cgroup_cpu_max(sources: &MemoryAdmissionSources, sandbox_id: SandboxId) -> std::path::PathBuf {
+    sources
+        .firecracker_cgroup_base()
+        .join(sandbox_id.to_string())
+        .join("cpu.max")
 }
 
 /// Reads whole vCPUs from a `cpu.max` of the form `<quota> <period>`.
