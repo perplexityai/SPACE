@@ -165,6 +165,11 @@ impl PendingBuildJob {
     fn release_template_name(&self) -> TemplateName {
         TemplateName::from(self.template_name)
     }
+
+    pub(super) fn has_live_idempotency_window(&self) -> bool {
+        let age = Timestamp::now().duration_since(self.submitted_at);
+        !age.is_negative() && has_live_replay_window(self.submitted_at)
+    }
 }
 
 impl UpgradeState {
@@ -234,7 +239,7 @@ async fn fetch_releases_before_deadline(
     }
 }
 
-fn extract_conflict_job_id(body: &str) -> Option<BuildRunId> {
+pub(super) fn extract_conflict_job_id(body: &str) -> Option<BuildRunId> {
     let parsed = serde_json::from_str::<Value>(body).ok()?;
     let detail_value = parsed
         .get("details")

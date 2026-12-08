@@ -1,40 +1,55 @@
 //! Custom manual `disk_io` seeding, replacement warm-pool staging, and
 //! readiness polling.
-
+use super::{
+    Ctx, POOL_POLL, PolRows, PoolRows, RebuildTemplatesModeArg, RebuiltTemplateRelease, RelRows,
+    Res, SEED_BARRIER_WAIT,
+    build::{fmt_dur, has_sibling_fc_digest},
+    guards::{
+        WireWarmPoolPolicy, default_disk_io, policy_shape_key, pool_matches_unencrypted,
+        retention_floor,
+    },
+    prior_latest_for,
+};
+use crate::{
+    admin_client::{CliError, WarmPoolConfigOwner, WarmPoolConfigResponse},
+    runtime::upgrade::{guards::SavedWarmPoolPolicy, state::UpgradeState},
+};
+use jiff::Timestamp;
+use pplx_space_content_digest::ContentHash;
+use pplx_space_template_model::TemplateName;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     str::FromStr,
     time::Duration,
 };
-
-use jiff::Timestamp;
-use pplx_space_content_digest::ContentHash;
-use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-
-use super::{
-    InitialSnapshot, POOL_POLL, PoolActionSummary, RebuildCtx, RebuildTemplatesModeArg,
-    RebuiltTemplateRelease, SEED_BARRIER_WAIT, SavedWarmPoolPolicy,
-    build::has_sibling_fc_digest,
-    guards::{
-        PolicyDiskIoSource, WarmPoolOwner, WireTemplateRelease, WireWarmPoolConfig,
-        WireWarmPoolPolicy, default_disk_io, policy_shape_key, policy_upsert_json,
-    },
-};
-use crate::{admin_client::CliError, runtime::upgrade::state::UpgradeState};
-
+type RebuiltMap = BTreeMap<String, RebuiltTemplateRelease>;
+type Shape = (String, u32, u32);
+type PoolRef<'a> = &'a WarmPoolConfigResponse;
+type ManualsMap<'a> = BTreeMap<Shape, Vec<PoolRef<'a>>>;
+type SibCheck = ((u32, u32), Option<Timestamp>, bool);
+type StrVec = Vec<String>;
+type StageOut = (Vec<Value>, Vec<WaitTarget>);
+type StgRes = Res<StageOut>;
+type LivePP<'a> = (PoolRows<'a>, PolRows<'a>);
+type LiveRP<'a> = (RelRows<'a>, PoolRows<'a>);
+type WaitDl = (Duration, Instant);
+type SeedPair<'a> = (&'a SeedEnv<'a>, &'a RebuiltMap);
+type StagePair<'a> = (LivePP<'a>, &'a RebuiltMap);
+type Waits<'a> = &'a [WaitTarget];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::runtime::upgrade) enum PoolStageAction {
+pub(super) enum PoolStageAction {
     CloneManual,
     PinAutoscaleManual,
     UnfenceAutoscaleManual,
     KeepZeroMinFencedDisabled,
     AwaitAutoscaler,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::runtime::upgrade) struct SeedBarrier {
@@ -42,7 +57,6 @@ pub(in crate::runtime::upgrade) struct SeedBarrier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) min_updated_at: Option<String>,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::runtime::upgrade) struct SeededDiskIo {
@@ -50,7 +64,6 @@ pub(in crate::runtime::upgrade) struct SeededDiskIo {
     pub(super) max_iops: u64,
     pub(super) max_bw_mib_per_sec: u64,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CustomManualDiskIoEntry {
@@ -60,334 +73,275 @@ pub(super) struct CustomManualDiskIoEntry {
     pub(super) pool_id: Option<Uuid>,
     pub(super) template_release_id: Option<Uuid>,
     pub(super) content_hash: Option<ContentHash>,
-    pub(super) disk_io_max_operations_per_sec: u64,
-    pub(super) disk_io_max_bandwidth_mib_per_sec: u64,
+    #[serde(rename = "disk_io_max_operations_per_sec")]
+    pub(super) ops: u64,
+    #[serde(rename = "disk_io_max_bandwidth_mib_per_sec")]
+    pub(super) bw: u64,
 }
-
 impl CustomManualDiskIoEntry {
-    fn limits(&self) -> (u64, u64) {
-        (
-            self.disk_io_max_operations_per_sec,
-            self.disk_io_max_bandwidth_mib_per_sec,
-        )
-    }
-
-    fn match_limits(
-        &self,
-        src: &WireWarmPoolConfig,
-        m: bool,
-    ) -> Result<Option<(u64, u64)>, CliError> {
+    fn match_limits(&self, src: &WarmPoolConfigResponse, multi: bool) -> Res<Option<(u64, u64)>> {
         let (pid, rid, ch) = (self.pool_id, self.template_release_id, self.content_hash);
         if pid.is_none() && rid.is_none() && ch.is_none() {
             let (t, v, mb) = (&self.template_name, self.vcpu, self.memory_mib);
-            return (!m)
-                .then_some(Some(self.limits()))
-                .ok_or_else(|| CliError::Argument(format!("disk_io {t}@{v}x{mb} omits selector")));
+            if multi {
+                let m = format!("disk_io {t}@{v}x{mb} omits selector");
+                return Err(CliError::Argument(m));
+            }
+            return Ok(Some((self.ops, self.bw)));
         }
         let sh = ContentHash::from_str(&src.content_hash).ok();
         let ok =
             pid.is_none_or(|i| i == src.id) && rid.is_none_or(|i| i == src.template_release_id);
-        Ok((ok && ch.is_none_or(|h| sh == Some(h))).then_some(self.limits()))
+        Ok((ok && ch.is_none_or(|h| sh == Some(h))).then_some((self.ops, self.bw)))
     }
 }
-
-fn pool_upsert_json(
-    r: &RebuiltTemplateRelease,
-    sh: (u32, u32, Option<u32>),
-    sl: (u32, u32, u32),
-) -> serde_json::Value {
+pub(super) struct SeedEnv<'a> {
+    pub(super) releases: RelRows<'a>,
+    pub(super) pools: PoolRows<'a>,
+    pub(super) policies: PolRows<'a>,
+    pub(super) init_policies: PolRows<'a>,
+    pub(super) custom_io: &'a [CustomManualDiskIoEntry],
+    pub(super) caps: (u64, u64),
+    pub(super) floors: &'a BTreeMap<String, u32>,
+    pub(super) deadline: Instant,
+}
+type UpShape = ((u32, u32, Option<u32>), (u32, u32, u32));
+fn pool_upsert_json(r: &RebuiltTemplateRelease, (sh, sl): UpShape) -> Value {
     let rf = sl.1.max(1);
-    let mut val = serde_json::json!({
-        "template_name": r.template_name, "vcpu": sh.0, "memory_mib": sh.1,
-        "reset_disk_to_template_default": sh.2.is_none(), "target_ready_slots": sl.0,
-        "refill_per_tick": rf, "max_warming_slots": sl.2.max(rf), "enabled": true,
-        "encryptable": false, "template_release_id": r.release_id,
-    });
+    let mut val = json!({ "template_name": r.template_name, "template_release_id": r.release_id, "vcpu": sh.0, "memory_mib": sh.1, "reset_disk_to_template_default": sh.2.is_none(), "target_ready_slots": sl.0, "refill_per_tick": rf, "max_warming_slots": sl.2.max(rf), "enabled": true, "encryptable": false });
     if let (Some(d), Some(m)) = (sh.2, val.as_object_mut()) {
         m.insert("disk_mib".into(), d.into());
     }
     val
 }
-
 #[derive(Clone, Debug)]
 pub(super) enum WaitTarget {
     Pool(String, u32, Uuid),
     Autoscale(String, u32, RebuiltTemplateRelease, u32, u32),
 }
-
 enum StageExec {
-    Upsert(serde_json::Value),
-    Disable(Uuid),
+    Upsert(Value),
+    Retire(Uuid),
     WaitAutoscale(RebuiltTemplateRelease),
     Noop,
 }
-
-pub(super) fn load_custom_disk_io_file(p: &Path) -> Result<Vec<CustomManualDiskIoEntry>, CliError> {
+pub(super) fn load_custom_disk_io_file(p: &Path) -> Res<Vec<CustomManualDiskIoEntry>> {
     let d = p.display();
     let raw =
         std::fs::read_to_string(p).map_err(|e| CliError::Argument(format!("read {d}: {e}")))?;
     serde_json::from_str(&raw).map_err(|e| CliError::Argument(format!("invalid {d}: {e}")))
 }
-
 struct SibTracker(BTreeMap<(Uuid, u32, u32), (String, u8)>);
-
 impl SibTracker {
-    fn new(base: &[WireWarmPoolConfig]) -> Self {
+    fn new(base: PoolRows<'_>) -> Self {
         let mut m = BTreeMap::new();
         for p in base {
-            if p.managed_by == WarmPoolOwner::Autoscaler && !p.encryptable {
+            if p.managed_by == WarmPoolConfigOwner::Autoscaler && !p.encryptable {
                 m.insert((p.id, p.vcpu, p.memory_mib), (p.updated_at.clone(), 0));
             }
         }
         Self(m)
     }
-
-    fn check(
-        &mut self,
-        pools: &[WireWarmPoolConfig],
-        r: &RebuiltTemplateRelease,
-        sh: (u32, u32),
-        min_ts: Option<Timestamp>,
-        fresh: bool,
-    ) -> Result<(), CliError> {
+    fn check(&mut self, pools: PoolRows<'_>, r: &RebuiltTemplateRelease, a: SibCheck) -> Res<()> {
+        let (sh, min_ts, fresh) = a;
         for p in pools {
-            let is_auto_sib =
-                p.enabled && p.managed_by == WarmPoolOwner::Autoscaler && !p.encryptable;
+            let is_auto =
+                p.enabled && p.managed_by == WarmPoolConfigOwner::Autoscaler && !p.encryptable;
             let same_tpl = p.template_name == r.template_name && (p.vcpu, p.memory_mib) == sh;
-            let sib_hash = p.template_release_id != r.release_id
+            let sib = p.template_release_id != r.release_id
                 && p.content_hash.parse().ok() == Some(r.content_hash);
-            if !(is_auto_sib && same_tpl && sib_hash) {
+            if !(is_auto && same_tpl && sib) {
                 continue;
             }
-            let key = (p.id, sh.0, sh.1);
-            let count = if let Some((l, n)) = self.0.get_mut(&key) {
-                if *l != p.updated_at {
-                    l.clone_from(&p.updated_at);
-                    *n = n.saturating_add(1);
+            let k = (p.id, sh.0, sh.1);
+            let count = match self.0.get_mut(&k) {
+                Some((l, n)) => {
+                    if *l != p.updated_at {
+                        (*l, *n) = (p.updated_at.clone(), n.saturating_add(1));
+                    }
+                    *n
                 }
-                *n
-            } else {
-                let n = u8::from(fresh) + 1;
-                self.0.insert(key, (p.updated_at.clone(), n));
-                n
+                None => {
+                    let n = u8::from(fresh) + 1;
+                    self.0.insert(k, (p.updated_at.clone(), n));
+                    n
+                }
             };
             let ok = min_ts.is_none_or(|t| p.updated_at.parse::<Timestamp>().is_ok_and(|u| u >= t));
             if ok && count >= 2 {
                 let (tpl, h) = (&r.template_name, r.content_hash);
-                let (sib, id) = (p.template_release_id, r.release_id);
-                let msg = format!("{tpl}@{h} digest twin resolved to {sib}; cannot target {id}");
-                return Err(CliError::Unsupported(msg));
+                let (sid, id) = (p.template_release_id, r.release_id);
+                let m = format!("{tpl}@{h} digest twin resolved to {sid}; cannot target {id}");
+                return Err(CliError::Unsupported(m));
             }
         }
         Ok(())
     }
 }
-
-const fn twin_sfx(t: bool) -> &'static str {
-    if t {
-        " (digest twin sibling exists)"
-    } else {
-        ""
-    }
-}
-
 fn parse_shape(raw: &str) -> Option<(&str, u32, u32)> {
     let (tpl, rest) = raw.split_once(':')?;
     let (v, m) = rest.split_once(':')?;
     Some((tpl, v.parse().ok()?, m.parse().ok()?))
 }
+fn disk_io_ts(pol: &WireWarmPoolPolicy, init: PolRows<'_>) -> String {
+    let io = |s: &SavedWarmPoolPolicy| {
+        let o = s.disk_io_max_operations_per_sec;
+        (s.enabled, o, s.disk_io_max_bandwidth_mib_per_sec)
+    };
+    let s = &pol.spec;
+    let name = s.template_name.as_str();
+    let m = init
+        .iter()
+        .find(|p| p.matches_fc(name, s.vcpu, s.memory_mib) && io(&p.spec) == io(s));
+    m.unwrap_or(pol).updated_at.clone()
+}
 
-pub(super) async fn apply_custom_disk_io_seeds(
-    ctx: &RebuildCtx<'_>,
-    state: &mut UpgradeState,
-    snap: &InitialSnapshot,
-    live: (&[WireTemplateRelease], &[WireWarmPoolConfig]),
-    floors: &BTreeMap<String, u32>,
-    pool_deadline: Instant,
-    rebuilt_map: &BTreeMap<String, RebuiltTemplateRelease>,
-) -> Result<Vec<String>, CliError> {
-    let (planned, mut existing_barriers, pending_seeded) =
-        plan_custom_disk_io_seeds(state, snap, floors, rebuilt_map)?;
+pub(super) async fn apply_seeds(c: Ctx<'_>, s: &mut UpgradeState, sp: SeedPair<'_>) -> Res<StrVec> {
+    let (ctx, st, (env, rmap)) = (c, s, sp);
+    let (planned, mut existing_barriers, pending_seeded) = plan_seeds(st, env, rmap)?;
     if ctx.mode == RebuildTemplatesModeArg::GuestKernel {
-        let manuals = manual_pools_by_shape(&snap.pools, state, rebuilt_map);
-        for pol in &snap.policies {
+        let manuals = manuals_by_shape(env.pools, st, rmap);
+        for pol in env.policies {
             let s = &pol.spec;
-            let sh = (s.template_name.clone(), s.vcpu, s.memory_mib);
+            let sh = (s.template_name.to_string(), s.vcpu, s.memory_mib);
             let want = s.enabled && pol.runtime == "fc" && policy_has_custom_disk_io(s);
-            if want && rebuilt_map.contains_key(&sh.0) && !manuals.contains_key(&sh) {
-                existing_barriers.insert(sh, Some(pol.updated_at.clone()));
+            if want && rmap.contains_key(&sh.0) && !manuals.contains_key(&sh) {
+                existing_barriers.insert(sh, Some(disk_io_ts(pol, env.init_policies)));
             }
         }
     }
-    let patched = &state.rebuild.patched_pool_ids;
+    let patched = &st.rebuild.patched_pool_ids;
     existing_barriers.retain(|(tpl, v, m), _| {
-        let Some(r) = rebuilt_map.get(tpl) else {
-            return true;
-        };
-        !snap.pools.iter().any(|p| {
-            let man = p.managed_by == WarmPoolOwner::Manual && patched.contains(&p.id);
-            man && p.matches_unencrypted(r.release_id, *v, *m)
+        let Some(r) = rmap.get(tpl) else { return true };
+        !env.pools.iter().any(|p| {
+            let man = p.managed_by == WarmPoolConfigOwner::Manual && patched.contains(&p.id);
+            man && pool_matches_unencrypted(p, (r.release_id, *v, *m))
         })
     });
     if ctx.dry_run {
         return Ok(planned.into_iter().map(|(k, _, _)| k).collect());
     }
-
     let mut seeded_keys = Vec::new();
     for (key, enable_put, restore) in planned {
         ctx.check_interrupted()?;
-        ctx.stash_policy(state, key.clone(), restore)?;
-        let up: WireWarmPoolPolicy = ctx.admin_put("/warm-pool-policies", &enable_put).await?;
+        ctx.stash_policy(st, key.clone(), restore)?;
+        let up: WireWarmPoolPolicy = ctx.put("/warm-pool-policies", &enable_put).await?;
         let ts = up.updated_at.parse().unwrap_or_else(|_| Timestamp::now());
-        upsert_barrier(state, key.clone(), Some(ts.to_string()), true);
-        ctx.save_state(state)?;
+        set_bar(st, (key.clone(), Some(ts.to_string())), true);
+        ctx.save_state(st)?;
         seeded_keys.push(key);
     }
     for ((tpl, vcpu, mem), min_ts) in existing_barriers {
-        if upsert_barrier(state, policy_shape_key(&tpl, vcpu, mem), min_ts, false) {
-            ctx.save_state(state)?;
+        if set_bar(st, (policy_shape_key(&tpl, vcpu, mem), min_ts), false) {
+            ctx.save_state(st)?;
         }
     }
-
-    if !state.rebuild.seed_barriers.is_empty() {
+    if !st.rebuild.seed_barriers.is_empty() {
         ctx.check_interrupted()?;
-        let mut sibs = SibTracker::new(live.1);
+        let mut sibs = SibTracker::new(env.pools);
         if !seeded_keys.is_empty() {
             ctx.sleep(SEED_BARRIER_WAIT).await?;
         }
         loop {
             ctx.check_interrupted()?;
-            let live_pools: Vec<WireWarmPoolConfig> = ctx.admin_get("/warm-pools").await?;
-            let ready = |b: &SeedBarrier| barrier_ready(b, &live_pools, rebuilt_map);
-            if state.rebuild.seed_barriers.iter().all(ready) {
-                state.rebuild.seeded_disk_io_shapes.extend(pending_seeded);
-                state.rebuild.seed_barriers.clear();
-                ctx.save_state(state)?;
+            let live_pools: Vec<WarmPoolConfigResponse> = ctx.admin_get("/warm-pools").await?;
+            let ready = |b: &SeedBarrier| barrier_ready(b, &live_pools, rmap);
+            if st.rebuild.seed_barriers.iter().all(ready) {
+                st.rebuild.seeded_disk_io_shapes.extend(pending_seeded);
+                st.rebuild.seed_barriers.clear();
+                ctx.save_state(st)?;
                 break;
             }
-            for b in &state.rebuild.seed_barriers {
+            for b in &st.rebuild.seed_barriers {
                 if !ready(b)
                     && let Some((tpl, v, m)) = parse_shape(&b.shape)
-                    && let Some(r) = rebuilt_map.get(tpl)
+                    && let Some(r) = rmap.get(tpl)
                 {
                     let min_ts = b.min_updated_at.as_deref().and_then(|s| s.parse().ok());
-                    sibs.check(
-                        &live_pools,
-                        r,
-                        (v, m),
-                        min_ts,
-                        seeded_keys.contains(&b.shape),
-                    )?;
+                    let a = ((v, m), min_ts, seeded_keys.contains(&b.shape));
+                    sibs.check(&live_pools, r, a)?;
                 }
             }
-            if Instant::now() >= pool_deadline {
+            if Instant::now() >= env.deadline {
                 let is_twin = |b: &SeedBarrier| {
-                    let r = parse_shape(&b.shape).and_then(|(t, _, _)| rebuilt_map.get(t));
-                    !ready(b) && r.is_some_and(|r| has_sibling_fc_digest(live.0, r))
+                    let r = parse_shape(&b.shape).and_then(|(t, _, _)| rmap.get(t));
+                    !ready(b) && r.is_some_and(|r| has_sibling_fc_digest(env.releases, r))
                 };
-                let sfx = twin_sfx(state.rebuild.seed_barriers.iter().any(is_twin));
-                return Err(CliError::Unsupported(format!(
-                    "timed out waiting for autoscaler disk_io seed{sfx}"
-                )));
+                let has_t = st.rebuild.seed_barriers.iter().any(is_twin);
+                let sfx = if has_t {
+                    " (digest twin sibling exists)"
+                } else {
+                    ""
+                };
+                let m = format!("timed out waiting for autoscaler disk_io seed{sfx}");
+                return Err(CliError::Unsupported(m));
             }
             ctx.sleep(POOL_POLL.min(SEED_BARRIER_WAIT)).await?;
         }
     }
     Ok(seeded_keys)
 }
-
-fn upsert_barrier(
-    st: &mut UpgradeState,
-    shape: String,
-    min_updated_at: Option<String>,
-    rep: bool,
-) -> bool {
-    if !rep && st.rebuild.seed_barriers.iter().any(|b| b.shape == shape) {
+fn set_bar(st: &mut UpgradeState, b: (String, Option<String>), r: bool) -> bool {
+    if !r && st.rebuild.seed_barriers.iter().any(|x| x.shape == b.0) {
         return false;
     }
-    st.rebuild.seed_barriers.retain(|b| b.shape != shape);
+    st.rebuild.seed_barriers.retain(|x| x.shape != b.0);
     st.rebuild.seed_barriers.push(SeedBarrier {
-        shape,
-        min_updated_at,
+        shape: b.0,
+        min_updated_at: b.1,
     });
     true
 }
-
 fn policy_has_custom_disk_io(s: &SavedWarmPoolPolicy) -> bool {
-    let (def_iops, def_bw) = default_disk_io();
-    let custom_ops = s
-        .disk_io_max_operations_per_sec
-        .is_some_and(|v| v != def_iops);
-    let custom_bw = s
-        .disk_io_max_bandwidth_mib_per_sec
-        .is_some_and(|v| v != def_bw);
-    s.disk_io_source == Some(PolicyDiskIoSource::WarmPool) || custom_ops || custom_bw
+    s.disk_io_max_operations_per_sec.is_some() || s.disk_io_max_bandwidth_mib_per_sec.is_some()
 }
-
-fn barrier_ready(
-    b: &SeedBarrier,
-    live_pools: &[WireWarmPoolConfig],
-    rebuilt_map: &BTreeMap<String, RebuiltTemplateRelease>,
-) -> bool {
-    let r = parse_shape(&b.shape).and_then(|(t, v, m)| Some((rebuilt_map.get(t)?, v, m)));
+fn barrier_ready(b: &SeedBarrier, live: PoolRows<'_>, rmap: &RebuiltMap) -> bool {
+    let r = parse_shape(&b.shape).and_then(|(t, v, m)| Some((rmap.get(t)?, v, m)));
     let Some((rebuilt, v, m)) = r else {
         return true;
     };
     let min_ts = b.min_updated_at.as_deref().and_then(|s| s.parse().ok());
-    live_pools.iter().any(|p| {
+    live.iter().any(|p| {
         p.enabled
-            && p.managed_by == WarmPoolOwner::Autoscaler
-            && p.matches_unencrypted(rebuilt.release_id, v, m)
+            && p.managed_by == WarmPoolConfigOwner::Autoscaler
+            && pool_matches_unencrypted(p, (rebuilt.release_id, v, m))
             && min_ts.is_none_or(|ts| p.updated_at.parse::<Timestamp>().is_ok_and(|t| t >= ts))
     })
 }
-
-type PlanSeedsOut = (
-    Vec<(String, serde_json::Value, SavedWarmPoolPolicy)>,
-    BTreeMap<(String, u32, u32), Option<String>>,
-    BTreeMap<String, SeededDiskIo>,
-);
-
-fn plan_custom_disk_io_seeds(
-    state: &UpgradeState,
-    snap: &InitialSnapshot,
-    floors: &BTreeMap<String, u32>,
-    rebuilt_map: &BTreeMap<String, RebuiltTemplateRelease>,
-) -> Result<PlanSeedsOut, CliError> {
-    if snap.custom_io.is_empty() {
+type PlanEntry = (String, Value, SavedWarmPoolPolicy);
+type BarMap = BTreeMap<Shape, Option<String>>;
+type SeedMap = BTreeMap<String, SeededDiskIo>;
+type PlanOut = (Vec<PlanEntry>, BarMap, SeedMap);
+fn plan_seeds(st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<PlanOut> {
+    if env.custom_io.is_empty() {
         return Ok((Vec::new(), BTreeMap::new(), BTreeMap::new()));
     }
-    let ((max_iops, max_bw), (def_iops, def_bw)) = (snap.disk_io_caps, default_disk_io());
-    let manuals_map = manual_pools_by_shape(&snap.pools, state, rebuilt_map);
-    let mut grouped: BTreeMap<(String, u32, u32), Vec<&CustomManualDiskIoEntry>> = BTreeMap::new();
-    for row in &snap.custom_io {
-        let sh = (row.template_name.clone(), row.vcpu, row.memory_mib);
-        grouped.entry(sh).or_default().push(row);
+    let ((max_iops, max_bw), (def_iops, def_bw)) = (env.caps, default_disk_io());
+    let manuals_map = manuals_by_shape(env.pools, st, rmap);
+    let mut grouped: BTreeMap<Shape, Vec<&CustomManualDiskIoEntry>> = BTreeMap::new();
+    for row in env.custom_io {
+        let k = (row.template_name.clone(), row.vcpu, row.memory_mib);
+        grouped.entry(k).or_default().push(row);
     }
-
     let (mut planned, mut existing_barriers, mut pending_seeded) =
         (Vec::new(), BTreeMap::new(), BTreeMap::new());
     for ((tpl, vcpu, mem), rows) in grouped {
-        let Some(rebuilt) = rebuilt_map.get(&tpl) else {
+        let Some(rebuilt) = rmap.get(&tpl) else {
             continue;
         };
+        let tpl_name = TemplateName::parse(&tpl).map_err(|e| CliError::Argument(e.to_string()))?;
         for r in &rows {
-            let (ops, bw) = r.limits();
-            if ops == 0 || bw == 0 || ops > max_iops || bw > max_bw {
-                let msg = format!(
-                    "custom manual disk_io for {tpl}@{vcpu}x{mem} ({ops}/{bw}) out of range"
-                );
-                return Err(CliError::Argument(msg));
+            if r.ops == 0 || r.bw == 0 || r.ops > max_iops || r.bw > max_bw {
+                let (o, b) = (r.ops, r.bw);
+                let m =
+                    format!("custom manual disk_io for {tpl}@{vcpu}x{mem} ({o}/{b}) out of range");
+                return Err(CliError::Argument(m));
             }
         }
-        let prior_hash = state
-            .rebuild
-            .prior_latest_releases
-            .get(&tpl)
-            .map(|s| s.content_hash);
-        let cand_opt = manuals_map.get(&(tpl.clone(), vcpu, mem));
-        let picked =
-            cand_opt.and_then(|m| Some((pick_preferred_manual_pool(m, prior_hash)?, m.len() > 1)));
+        let prior_hash = prior_latest_for(st, &tpl).map(|s| s.content_hash);
+        let picked = manuals_map
+            .get(&(tpl.clone(), vcpu, mem))
+            .and_then(|m| Some((pick_manual(m, prior_hash)?, m.len() > 1)));
         let Some((src, multi)) = picked else { continue };
         let mut matched = BTreeSet::new();
         for r in &rows {
@@ -397,181 +351,151 @@ fn plan_custom_disk_io_seeds(
             continue;
         };
         if matched.len() > 1 {
-            let msg = format!("conflicting custom manual disk_io limits for {tpl}@{vcpu}x{mem}");
-            return Err(CliError::Argument(msg));
+            let m = format!("conflicting custom manual disk_io limits for {tpl}@{vcpu}x{mem}");
+            return Err(CliError::Argument(m));
         }
-
         let key = policy_shape_key(&tpl, vcpu, mem);
         let desired = SeededDiskIo {
             release_id: rebuilt.release_id,
             max_iops: ops,
             max_bw_mib_per_sec: bw,
         };
-        let is_man_repl = |p: &&WireWarmPoolConfig| {
-            p.matches_unencrypted(rebuilt.release_id, vcpu, mem)
-                && p.managed_by == WarmPoolOwner::Manual
+        let is_man_repl = |p: &&WarmPoolConfigResponse| {
+            pool_matches_unencrypted(p, (rebuilt.release_id, vcpu, mem))
+                && p.managed_by == WarmPoolConfigOwner::Manual
         };
-        if let Some(repl) = snap.pools.iter().find(is_man_repl) {
-            if state.rebuild.seeded_disk_io_shapes.get(&key) == Some(&desired) {
+        if let Some(repl) = env.pools.iter().find(is_man_repl) {
+            if st.rebuild.seeded_disk_io_shapes.get(&key) == Some(&desired) {
                 continue;
             }
-            let rid = repl.id;
-            let msg = format!(
-                "replacement pool {rid} for {key} is already manual without seeded disk_io ({ops}/{bw})"
-            );
-            return Err(CliError::Unsupported(msg));
+            let id = repl.id;
+            let m = format!("pool {id} ({key}) already manual without disk_io ({ops}/{bw})");
+            return Err(CliError::Unsupported(m));
         }
         pending_seeded.insert(key.clone(), desired);
-        let existing = snap.policies.iter().find(|p| p.matches_fc(&tpl, vcpu, mem));
+        let existing = env.policies.iter().find(|p| p.matches_fc(&tpl, vcpu, mem));
         if let Some(ex) = existing.filter(|ex| {
             let cur_ops = ex.spec.disk_io_max_operations_per_sec.unwrap_or(def_iops);
             let cur_bw = ex.spec.disk_io_max_bandwidth_mib_per_sec.unwrap_or(def_bw);
             ex.spec.enabled && (cur_ops, cur_bw) == (ops, bw)
         }) {
-            existing_barriers.insert((tpl, vcpu, mem), Some(ex.updated_at.clone()));
+            existing_barriers.insert((tpl, vcpu, mem), Some(disk_io_ts(ex, env.init_policies)));
             continue;
         }
-        let mut base = SavedWarmPoolPolicy::default();
-        (base.template_name, base.vcpu, base.memory_mib) = (tpl, vcpu, mem);
-        (
-            base.refill_per_tick,
-            base.max_warming_slots,
-            base.retain_releases,
-        ) = (1, 1, 1);
-        let tmp = state.rebuild.temp_policy_restores.get(&key);
-        let restore = tmp
-            .or_else(|| existing.map(|p| &p.spec))
-            .cloned()
-            .unwrap_or_else(|| base.clone());
         let ex_en = existing.filter(|p| p.spec.enabled);
-        let seed_min = src
-            .target_ready_slots
-            .max(ex_en.map_or(0, |p| p.spec.min_ready_slots));
+        let pol_min = ex_en.map_or(0, |p| p.spec.min_ready_slots);
+        let seed_min = src.target_ready_slots.max(pol_min);
         let seed_max = seed_min.max(ex_en.map_or(0, |p| p.spec.max_ready_slots));
-        let refill = src.refill_per_tick.max(1);
-        let def_ret = u32::from(prior_hash.is_some()) + 1;
-        let min_ret = ex_en.map_or(def_ret, |p| p.spec.retain_releases.saturating_add(1).max(2));
-        let retain = min_ret.max(floors.get(&key).copied().unwrap_or(0));
-        let mut seed = base;
-        (seed.disk_mib, seed.enabled, seed.retain_releases) = (src.disk_mib, true, retain);
-        (seed.min_ready_slots, seed.max_ready_slots) = (seed_min, seed_max);
-        (seed.refill_per_tick, seed.max_warming_slots) =
-            (refill, src.max_warming_slots.max(refill));
-        planned.push((key, policy_upsert_json(&seed, Some((ops, bw))), restore));
+        let (refill, c_hash) = (src.refill_per_tick.max(1), Some(rebuilt.content_hash));
+        let req_ret = retention_floor(env.releases, &tpl, (prior_hash, c_hash));
+        let pol_ret = ex_en.map_or(0, |p| p.spec.retain_releases.saturating_add(1).max(2));
+        let fl_ret = env.floors.get(&key).copied().unwrap_or(0);
+        let retain = req_ret.max(pol_ret).max(fl_ret);
+        let seed = SavedWarmPoolPolicy {
+            template_name: tpl_name,
+            vcpu,
+            memory_mib: mem,
+            disk_mib: src.disk_mib,
+            min_ready_slots: seed_min,
+            max_ready_slots: seed_max,
+            refill_per_tick: refill,
+            max_warming_slots: src.max_warming_slots.max(refill),
+            retain_releases: retain,
+            disk_io_max_operations_per_sec: Some(ops),
+            disk_io_max_bandwidth_mib_per_sec: Some(bw),
+            enabled: true,
+        };
+        let saved = st.rebuild.temp_policy_restores.get(&key);
+        let saved_res = saved.or_else(|| existing.map(|p| &p.spec));
+        let restore = saved_res.cloned().unwrap_or_else(|| {
+            let mut o = seed.clone();
+            (o.disk_mib, o.min_ready_slots, o.max_ready_slots, o.enabled) = (None, 0, 0, false);
+            (o.refill_per_tick, o.max_warming_slots, o.retain_releases) = (1, 1, 1);
+            o.disk_io_max_operations_per_sec = None;
+            o.disk_io_max_bandwidth_mib_per_sec = None;
+            o
+        });
+        planned.push((key, seed.to_restore_request(), restore));
     }
     Ok((planned, existing_barriers, pending_seeded))
 }
-
 fn excluded_pool_ids(st: &UpgradeState) -> BTreeSet<Uuid> {
-    let rb = &st.rebuild;
-    rb.pinned_autoscale_manual_pool_ids
-        .iter()
-        .chain(&rb.fenced_autoscale_pool_ids)
-        .copied()
-        .collect()
+    let (a, b) = (
+        &st.rebuild.pinned_autoscale_manual_pool_ids,
+        &st.rebuild.fenced_autoscale_pool_ids,
+    );
+    a.iter().chain(b).copied().collect()
 }
-
-fn manual_pools_by_shape<'a>(
-    pools: &'a [WireWarmPoolConfig],
-    state: &UpgradeState,
-    rebuilt: &BTreeMap<String, RebuiltTemplateRelease>,
-) -> BTreeMap<(String, u32, u32), Vec<&'a WireWarmPoolConfig>> {
-    let excluded = excluded_pool_ids(state);
-    let mut map: BTreeMap<(String, u32, u32), Vec<&'a WireWarmPoolConfig>> = BTreeMap::new();
-    for p in pools {
-        if p.managed_by == WarmPoolOwner::Manual
-            && p.enabled
-            && !p.encryptable
-            && !excluded.contains(&p.id)
-            && rebuilt.contains_key(&p.template_name)
-        {
-            map.entry((p.template_name.clone(), p.vcpu, p.memory_mib))
-                .or_default()
-                .push(p);
+fn manuals_by_shape<'a>(p: PoolRows<'a>, st: &UpgradeState, r: &RebuiltMap) -> ManualsMap<'a> {
+    let excluded = excluded_pool_ids(st);
+    let mut map: ManualsMap<'a> = BTreeMap::new();
+    for x in p {
+        let ok = x.managed_by == WarmPoolConfigOwner::Manual && x.enabled && !x.encryptable;
+        if ok && !excluded.contains(&x.id) && r.contains_key(&x.template_name) {
+            let k = (x.template_name.clone(), x.vcpu, x.memory_mib);
+            map.entry(k).or_default().push(x);
         }
     }
     for ((tpl, _, _), vec) in &mut map {
-        if let Some(r) = rebuilt.get(tpl) {
-            let is_p = |p: &&WireWarmPoolConfig| {
-                p.template_release_id == r.release_id
-                    && state.rebuild.patched_pool_ids.contains(&p.id)
+        if let Some(rel) = r.get(tpl) {
+            let is_p = |x: &&WarmPoolConfigResponse| {
+                x.template_release_id == rel.release_id
+                    && st.rebuild.patched_pool_ids.contains(&x.id)
             };
-            if vec.iter().any(|p| !is_p(p)) {
-                vec.retain(|p| !is_p(p));
+            if vec.iter().any(|x| !is_p(x)) {
+                vec.retain(|x| !is_p(x));
             }
         }
     }
     map
 }
-
-fn pick_preferred_manual_pool<'a>(
-    candidates: &[&'a WireWarmPoolConfig],
-    prior_hash: Option<ContentHash>,
-) -> Option<&'a WireWarmPoolConfig> {
-    candidates.iter().copied().max_by_key(|p| {
-        let m = prior_hash.is_some() && p.content_hash.parse().ok() == prior_hash;
+fn pick_manual<'a>(cands: &[PoolRef<'a>], prior: Option<ContentHash>) -> Option<PoolRef<'a>> {
+    cands.iter().copied().max_by_key(|p| {
+        let m = prior.is_some() && p.content_hash.parse().ok() == prior;
         let ts = p.created_at.parse::<Timestamp>().unwrap_or(Timestamp::MIN);
         (m, ts, p.id)
     })
 }
-
-pub(super) async fn stage_replacement_pools(
-    ctx: &RebuildCtx<'_>,
-    state: &mut UpgradeState,
-    live: (&[WireWarmPoolConfig], &[WireWarmPoolPolicy]),
-    rebuilt_map: &BTreeMap<String, RebuiltTemplateRelease>,
-) -> Result<(Vec<PoolActionSummary>, Vec<WaitTarget>), CliError> {
-    let (pools, policies) = live;
+pub(super) async fn stage_pools(ctx: Ctx<'_>, s: &mut UpgradeState, sp: StagePair<'_>) -> StgRes {
+    let ((pools, pols), rmap) = sp;
     if !ctx.dry_run {
         for p in pools {
-            if p.managed_by == WarmPoolOwner::Autoscaler {
-                state.rebuild.pinned_autoscale_manual_pool_ids.remove(&p.id);
-                state.rebuild.fenced_autoscale_pool_ids.remove(&p.id);
+            if p.managed_by == WarmPoolConfigOwner::Autoscaler {
+                s.rebuild.pinned_autoscale_manual_pool_ids.remove(&p.id);
+                s.rebuild.fenced_autoscale_pool_ids.remove(&p.id);
             }
         }
     }
-    let excluded = excluded_pool_ids(state);
-    let manuals_map = manual_pools_by_shape(pools, state, rebuilt_map);
+    let excluded = excluded_pool_ids(s);
+    let manuals_map = manuals_by_shape(pools, s, rmap);
     let mut stages = Vec::new();
-
     for ((tpl, vcpu, mem), candidates) in &manuals_map {
-        let prior = state
-            .rebuild
-            .prior_latest_releases
-            .get(tpl)
-            .map(|s| s.content_hash);
-        let Some(rebuilt) = rebuilt_map.get(tpl) else {
-            continue;
-        };
-        let Some(src) = pick_preferred_manual_pool(candidates, prior) else {
-            continue;
-        };
-        let co_pol = policies
-            .iter()
-            .find(|p| p.spec.enabled && p.matches_fc(tpl, *vcpu, *mem));
-        let min_s = co_pol.map_or(0, |p| p.spec.min_ready_slots);
-        let target = src.target_ready_slots.max(min_s);
-        let slots = (target, src.refill_per_tick, src.max_warming_slots);
-        let up = pool_upsert_json(rebuilt, (*vcpu, *mem, src.disk_mib), slots);
-        let sh = (tpl.as_str(), *vcpu, *mem, target);
-        stages.push((PoolStageAction::CloneManual, sh, StageExec::Upsert(up)));
-    }
-
-    for pol in policies {
-        let s = &pol.spec;
-        let sh = (s.template_name.clone(), s.vcpu, s.memory_mib);
-        if s.enabled
-            && pol.runtime == "fc"
-            && !manuals_map.contains_key(&sh)
-            && let Some(rebuilt) = rebuilt_map.get(&s.template_name)
-            && let Some((act, target, exec)) =
-                stage_autoscale_policy(s, rebuilt, ctx.mode, pools, &excluded)
-        {
-            let k = (s.template_name.as_str(), s.vcpu, s.memory_mib, target);
-            stages.push((act, k, exec));
+        let prior = prior_latest_for(s, tpl).map(|x| x.content_hash);
+        let src = pick_manual(candidates, prior);
+        if let (Some(rebuilt), Some(src)) = (rmap.get(tpl), src) {
+            let co = pols
+                .iter()
+                .find(|p| p.spec.enabled && p.matches_fc(tpl, *vcpu, *mem));
+            let pol_min = co.map_or(0, |p| p.spec.min_ready_slots);
+            let target = src.target_ready_slots.max(pol_min);
+            let sl = (target, src.refill_per_tick, src.max_warming_slots);
+            let up = pool_upsert_json(rebuilt, ((*vcpu, *mem, src.disk_mib), sl));
+            let sh = (tpl.as_str(), *vcpu, *mem, target);
+            stages.push((PoolStageAction::CloneManual, sh, StageExec::Upsert(up)));
         }
     }
-
+    for pol in pols {
+        let sp = &pol.spec;
+        let name = sp.template_name.as_str();
+        if sp.enabled
+            && pol.runtime == "fc"
+            && !manuals_map.contains_key(&(name.to_string(), sp.vcpu, sp.memory_mib))
+            && let Some(r) = rmap.get(name)
+            && let Some((act, target, exec)) = stage_auto((sp, r), ctx.mode, (pools, &excluded))
+        {
+            stages.push((act, (name, sp.vcpu, sp.memory_mib, target), exec));
+        }
+    }
     let (mut actions, mut wait_targets) = (Vec::new(), Vec::new());
     for (action, (tpl, vcpu, mem, target), exec) in stages {
         let (label, mut pool_id) = (format!("{tpl}@{vcpu}x{mem}"), None);
@@ -583,23 +507,22 @@ pub(super) async fn stage_replacement_pools(
             };
             match &exec {
                 StageExec::Upsert(req) => {
-                    let c: WireWarmPoolConfig = ctx.admin_put("/warm-pools", req).await?;
+                    let c: WarmPoolConfigResponse = ctx.put("/warm-pools", req).await?;
                     pool_id = Some(c.id);
-                    state.rebuild.patched_pool_ids.insert(c.id);
+                    s.rebuild.patched_pool_ids.insert(c.id);
                     if action != PoolStageAction::CloneManual {
-                        mark_auto(&mut state.rebuild, c.id);
+                        mark_auto(&mut s.rebuild, c.id);
                     }
-                    ctx.save_state(state)?;
+                    ctx.save_state(s)?;
                     if target > 0 {
                         wait_targets.push(WaitTarget::Pool(label, target, c.id));
                     }
                 }
-                StageExec::Disable(id) => {
-                    let path = format!("/warm-pools/{id}");
-                    ctx.admin_delete(&path).await?;
+                StageExec::Retire(id) => {
+                    ctx.admin_retire_pool(*id).await?;
                     pool_id = Some(*id);
-                    mark_auto(&mut state.rebuild, *id);
-                    ctx.save_state(state)?;
+                    mark_auto(&mut s.rebuild, *id);
+                    ctx.save_state(s)?;
                 }
                 StageExec::WaitAutoscale(r) if target > 0 => {
                     wait_targets.push(WaitTarget::Autoscale(label, target, r.clone(), vcpu, mem));
@@ -607,34 +530,27 @@ pub(super) async fn stage_replacement_pools(
                 StageExec::WaitAutoscale(_) | StageExec::Noop => {}
             }
         }
-        actions.push(PoolActionSummary {
-            action,
-            template_name: tpl.into(),
-            vcpu,
-            memory_mib: mem,
-            target_ready_slots: target,
-            pool_id,
-        });
+        let mut item = json!({ "action": action, "template_name": tpl, "vcpu": vcpu, "memory_mib": mem, "target_ready_slots": target });
+        if let (Some(id), Some(m)) = (pool_id, item.as_object_mut()) {
+            m.insert("pool_id".into(), json!(id));
+        }
+        actions.push(item);
     }
     Ok((actions, wait_targets))
 }
-
-fn stage_autoscale_policy(
-    s: &SavedWarmPoolPolicy,
-    rebuilt: &RebuiltTemplateRelease,
-    mode: RebuildTemplatesModeArg,
-    pools: &[WireWarmPoolConfig],
-    excluded: &BTreeSet<Uuid>,
-) -> Option<(PoolStageAction, u32, StageExec)> {
+type AutoPol<'a> = (&'a SavedWarmPoolPolicy, &'a RebuiltTemplateRelease);
+type ExclPools<'a> = (PoolRows<'a>, &'a BTreeSet<Uuid>);
+type AutoOut = Option<(PoolStageAction, u32, StageExec)>;
+fn stage_auto((s, r): AutoPol<'_>, mode: RebuildTemplatesModeArg, ep: ExclPools<'_>) -> AutoOut {
     use PoolStageAction::{
         AwaitAutoscaler, KeepZeroMinFencedDisabled, PinAutoscaleManual, UnfenceAutoscaleManual,
     };
-    let ex = pools
-        .iter()
-        .find(|p| p.matches_unencrypted(rebuilt.release_id, s.vcpu, s.memory_mib));
+    let (pools, excl) = ep;
+    let k = (r.release_id, s.vcpu, s.memory_mib);
+    let ex = pools.iter().find(|p| pool_matches_unencrypted(p, k));
     let mk = |act, tgt| {
-        let slots = (tgt, s.refill_per_tick, s.max_warming_slots);
-        let up = pool_upsert_json(rebuilt, (s.vcpu, s.memory_mib, s.disk_mib), slots);
+        let sl = (tgt, s.refill_per_tick, s.max_warming_slots);
+        let up = pool_upsert_json(r, ((s.vcpu, s.memory_mib, s.disk_mib), sl));
         Some((act, tgt, StageExec::Upsert(up)))
     };
     match mode {
@@ -646,88 +562,85 @@ fn stage_autoscale_policy(
         }
         RebuildTemplatesModeArg::LatestRefresh => {
             if let Some(row) = ex.filter(|p| {
-                p.managed_by == WarmPoolOwner::Manual && (excluded.contains(&p.id) || !p.enabled)
+                p.managed_by == WarmPoolConfigOwner::Manual && (excl.contains(&p.id) || !p.enabled)
             }) {
                 return if s.min_ready_slots > 0 {
                     mk(UnfenceAutoscaleManual, s.min_ready_slots)
                 } else {
-                    let op = row.enabled.then_some(StageExec::Disable(row.id));
+                    let op = row.enabled.then_some(StageExec::Retire(row.id));
                     Some((KeepZeroMinFencedDisabled, 0, op.unwrap_or(StageExec::Noop)))
                 };
             }
-            let wait = StageExec::WaitAutoscale(rebuilt.clone());
+            let wait = StageExec::WaitAutoscale(r.clone());
             (s.min_ready_slots > 0).then_some((AwaitAutoscaler, s.min_ready_slots, wait))
         }
     }
 }
 
-pub(super) async fn wait_for_replacement_pools(
-    ctx: &RebuildCtx<'_>,
-    live: (&[WireTemplateRelease], &[WireWarmPoolConfig]),
-    targets: &[WaitTarget],
-    timeout: Duration,
-    deadline: Instant,
-) -> Result<(), CliError> {
+pub(super) async fn wait_pools(
+    c: Ctx<'_>,
+    l: LiveRP<'_>,
+    targets: Waits<'_>,
+    wd: WaitDl,
+) -> Res<()> {
     if targets.is_empty() {
         return Ok(());
     }
-    let mut sibs = SibTracker::new(live.1);
+    let (mut sibs, (tmo, dl)) = (SibTracker::new(l.1), wd);
     loop {
-        ctx.check_interrupted()?;
-        let pools: Vec<WireWarmPoolConfig> = ctx.admin_get("/warm-pools").await?;
-        let pending: Vec<_> = targets
-            .iter()
-            .filter_map(|t| check_target(t, ctx.mode, &pools))
-            .collect();
+        c.check_interrupted()?;
+        let pools: Vec<WarmPoolConfigResponse> = c.admin_get("/warm-pools").await?;
+        let mut pending = Vec::new();
+        for t in targets {
+            pending.extend(check_target(t, c.mode, &pools));
+        }
         if pending.is_empty() {
             return Ok(());
         }
-        let has_pool = |id, v, m| {
+        let has_p = |id, v, m| {
             pools
                 .iter()
-                .any(|p| p.enabled && p.matches_unencrypted(id, v, m))
+                .any(|p| p.enabled && pool_matches_unencrypted(p, (id, v, m)))
         };
-        if ctx.mode == RebuildTemplatesModeArg::LatestRefresh {
+        if c.mode == RebuildTemplatesModeArg::LatestRefresh {
             for t in targets {
                 if let WaitTarget::Autoscale(_, _, r, v, m) = t
-                    && !has_pool(r.release_id, *v, *m)
+                    && !has_p(r.release_id, *v, *m)
                 {
-                    sibs.check(&pools, r, (*v, *m), None, false)?;
+                    sibs.check(&pools, r, ((*v, *m), None, false))?;
                 }
             }
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= dl {
             let twin = targets.iter().any(|t| {
                 matches!(t, WaitTarget::Autoscale(_, _, r, v, m)
-                    if !has_pool(r.release_id, *v, *m) && has_sibling_fc_digest(live.0, r))
+                    if !has_p(r.release_id, *v, *m) && has_sibling_fc_digest(l.0, r))
             });
-            let dur = pplx_space_durations::format_simple_duration(timeout);
-            let (sfx, list) = (twin_sfx(twin), pending.join(", "));
-            let msg =
+            let sfx = if twin {
+                " (digest twin sibling exists)"
+            } else {
+                ""
+            };
+            let (dur, list) = (fmt_dur(tmo), pending.join(", "));
+            let m =
                 format!("timed out after {dur} waiting for replacement warm pools{sfx}: {list}");
-            return Err(CliError::Unsupported(msg));
+            return Err(CliError::Unsupported(m));
         }
-        ctx.sleep(POOL_POLL).await?;
+        c.sleep(POOL_POLL).await?;
     }
 }
-
-fn check_target(
-    t: &WaitTarget,
-    mode: RebuildTemplatesModeArg,
-    pools: &[WireWarmPoolConfig],
-) -> Option<String> {
-    let slots = |f: &dyn Fn(&WireWarmPoolConfig) -> bool| {
-        pools
-            .iter()
-            .find(|p| p.enabled && f(p))
-            .map_or(0, |p| p.ready_slots)
+fn check_target(t: &WaitTarget, m: RebuildTemplatesModeArg, p: PoolRows<'_>) -> Option<String> {
+    let slots = |f: &dyn Fn(&WarmPoolConfigResponse) -> bool| {
+        p.iter()
+            .find(|x| x.enabled && f(x))
+            .map_or(0, |x| x.ready_slots)
     };
     let (label, min, ready, detail) = match t {
-        WaitTarget::Pool(l, min, id) => (l, *min, slots(&|p| p.id == *id), id.to_string()),
-        WaitTarget::Autoscale(l, min, rel, v, m)
-            if mode == RebuildTemplatesModeArg::LatestRefresh =>
+        WaitTarget::Pool(l, min, id) => (l, *min, slots(&|x| x.id == *id), id.to_string()),
+        WaitTarget::Autoscale(l, min, rel, v, mb)
+            if m == RebuildTemplatesModeArg::LatestRefresh =>
         {
-            let r = slots(&|p| p.matches_unencrypted(rel.release_id, *v, *m));
+            let r = slots(&|x| pool_matches_unencrypted(x, (rel.release_id, *v, *mb)));
             (l, *min, r, format!("autoscaler {}", rel.release_id))
         }
         WaitTarget::Autoscale(..) => return None,
