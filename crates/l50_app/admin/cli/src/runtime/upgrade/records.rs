@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::admin_client::{CliError, WarmPoolConfigResponse};
 
-pub(super) fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let signed: SignedDuration = raw
         .parse()
         .map_err(|err| format!("invalid '{raw}': {err}"))?;

@@ -20,9 +20,8 @@ use crate::{
 pub(crate) mod build_runner;
 pub(crate) mod guards;
 mod records;
-mod rebuild;
+pub(crate) mod rebuild;
 mod state;
-pub(crate) use rebuild::{ExtraRebuiltSpec, RebuildTemplatesModeArg};
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
