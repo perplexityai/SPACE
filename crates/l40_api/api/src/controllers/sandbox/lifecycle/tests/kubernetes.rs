@@ -737,8 +737,12 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             probe_err(),
             miss,
         ]));
+        let del_seq = SR::Sequence(Arc::from([
+            SR::Hang,
+            SR::message(&pplx_space_sbx_mgr_client::proto::DeleteResponse::default()),
+        ]));
         let mut dir_cfg = SWC::new([
-            ("WorkerApi/DeleteSandbox", SR::Hang),
+            ("WorkerApi/DeleteSandbox", del_seq),
             ("WorkerApi/SandboxState", st_seq),
         ]);
         let obs: CallObserver = Arc::new(move || {
@@ -798,7 +802,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(w_dir.received("WorkerApi/DeleteSandbox").len(), 1);
+        assert_eq!(w_dir.received("WorkerApi/DeleteSandbox").len(), 2);
         assert_eq!(w_dir.received("WorkerApi/SandboxState").len(), 10);
     }
     Ok(())

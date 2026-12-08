@@ -2475,12 +2475,7 @@ impl DirectSubstrate {
         if let Some(slot) = claim_slot {
             if slot.has_uncertain_dispatch() || slot.is_worker_delete_admitted() {
                 match Self::probe_direct_delete_state(&mut client, sandbox_id).await {
-                    DirectDeleteProbe::Missing => {
-                        slot.mark_teardown_confirmed();
-                        return self
-                            .clear_direct_route_identity_up_to(sandbox_id, max_generation)
-                            .await;
-                    }
+                    DirectDeleteProbe::Missing => {}
                     DirectDeleteProbe::Deleting => {
                         slot.mark_worker_delete_admitted();
                         return Err(SubstrateError::NodeDeleteNotAdmitted {
@@ -2582,10 +2577,11 @@ impl DirectSubstrate {
                 } else {
                     match Self::probe_direct_delete_state(&mut client, sandbox_id).await {
                         DirectDeleteProbe::Missing => {
-                            slot.mark_teardown_confirmed();
-                            return self
-                                .clear_direct_route_identity_up_to(sandbox_id, max_generation)
-                                .await;
+                            slot.mark_in_flight_uncertain_dispatch(Duration::ZERO);
+                            let message = format!(
+                                "sandbox {sandbox_id} direct delete pending cache check: {err}"
+                            );
+                            return Err(SubstrateError::NodeDeleteNotAdmitted { message });
                         }
                         DirectDeleteProbe::Deleting => {
                             slot.mark_worker_delete_admitted();

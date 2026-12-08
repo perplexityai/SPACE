@@ -5030,9 +5030,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let slot_win = Slot::new();
     del_d!(slow_sub, nid_unc, &slot_win).await.unwrap_err();
     assert!(del_d!(slow_sub, nid_st, &slot_win).await.is_err() && slot_win.blocks_claim_release());
-    let slot_exp = Slot::new();
+    let slot_exp = Slot::new_paused_for_tests();
     assert!(del_d!(fast_sub, nid_unc, &slot_exp).await.is_err() && slot_exp.blocks_claim_release());
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    slot_exp.advance_clock_for_tests(Duration::from_millis(45));
     let ua_err = del_d!(fast_sub, nid_unauth, &slot_exp).await.is_err();
     assert!(ua_err && slot_exp.blocks_claim_release());
     assert!(del_d!(fast_sub, nid_st, &slot_exp).await.is_err() && !slot_exp.blocks_claim_release());
@@ -5142,7 +5142,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         cfg.observers.insert("WorkerApi/DeleteSandbox", del_obs);
         cfg.observers.insert("WorkerApi/SandboxState", st_obs);
         let (w_ord, nid_ord) = reg_w(cfg).await?;
-        let slot_ord = Slot::new();
+        let slot_ord = Slot::new_paused_for_tests();
         let (r_first, arrived) = tokio::join!(del_d!(ord_sub, nid_ord, &slot_ord), async {
             tokio::time::timeout(Duration::from_secs(2), del_arrived.notified()).await
         });
@@ -5171,7 +5171,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 assert!(
                     del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
                 );
-                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 2);
             }
             OrderCase::AdmitAfterProbe => {
                 let r_adm = del_d!(ord_sub, nid_ord, &slot_ord).await;
@@ -5180,10 +5180,11 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                     Err(SubstrateError::NodeDeleteNotAdmitted { .. })
                 ));
                 assert!(slot_ord.is_worker_delete_admitted());
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
                 assert!(
                     del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
                 );
-                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+                assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 2);
             }
             OrderCase::NeverAdmittedRetry => {
                 let r_wait = del_d!(ord_sub, nid_ord, &slot_ord).await;
@@ -5193,7 +5194,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 ));
                 assert!(slot_ord.blocks_claim_release());
                 assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
-                tokio::time::sleep(Duration::from_millis(90)).await;
+                slot_ord.advance_clock_for_tests(Duration::from_millis(90));
                 assert!(slot_ord.blocks_claim_release());
                 assert!(
                     del_d!(ord_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed()
@@ -5202,6 +5203,93 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             }
         }
         probe_nodes.push((w_ord, nid_ord));
+    }
+
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Notify;
+        let sbx_cache = SandboxId::new();
+        insert_creating_sandbox(pool, sbx_cache, SubstrateKind::Space, None).await?;
+        let cache_del_arrived = Arc::new(Notify::new());
+        let cache_calls = Arc::new(AtomicUsize::new(0));
+        let cache_dir_holder = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let (arr_c, cnt_c, dir_c) = (
+            Arc::clone(&cache_del_arrived),
+            Arc::clone(&cache_calls),
+            Arc::clone(&cache_dir_holder),
+        );
+        let cache_del_obs: sw::CallObserver = Arc::new(move || {
+            let (arr_c, cnt_c, dir_c) =
+                (Arc::clone(&arr_c), Arc::clone(&cnt_c), Arc::clone(&dir_c));
+            Box::pin(async move {
+                let n = cnt_c.fetch_add(1, Ordering::SeqCst) + 1;
+                arr_c.notify_one();
+                let maybe_dir = (n == 3).then(|| dir_c.lock().unwrap().clone()).flatten();
+                if let Some(p) = maybe_dir {
+                    let _ = tokio::fs::remove_dir_all(p).await;
+                }
+            })
+        });
+        let cache_del_ok = pplx_space_sbx_mgr_client::proto::DeleteResponse {
+            deleted_ids: vec![sbx_cache.to_string()],
+        };
+        let cache_del_seq = SR::Sequence(Arc::from([
+            SR::Hang,
+            SR::Status(tonic::Status::internal("inspect sandbox cache: EIO")),
+            SR::message(&cache_del_ok),
+        ]));
+        let cache_miss = StateResponse {
+            sandboxes: vec![],
+            missing_ids: vec![sbx_cache.to_string()],
+        };
+        let mut cache_cfg = SWC::new([
+            ("WorkerApi/DeleteSandbox", cache_del_seq),
+            ("WorkerApi/SandboxState", SR::message(&cache_miss)),
+        ]);
+        cache_cfg
+            .observers
+            .insert("WorkerApi/DeleteSandbox", cache_del_obs);
+        let (w_cache, nid_cache) = reg_w(cache_cfg).await?;
+        seed_route_identity(pool, sbx_cache, nid_cache, 1, 1, uuid::Uuid::now_v7()).await?;
+        let cache_path = w_cache.sim.fs().sandbox_root(&sbx_cache.to_string())?;
+        tokio::fs::create_dir_all(&cache_path).await?;
+        *cache_dir_holder.lock().unwrap() = Some(cache_path.clone());
+        let slot_cache = Slot::new_paused_for_tests();
+        let (r_c1, c_arr) = tokio::join!(
+            ord_sub.delete_created_execution(sbx_cache, Some(nid_cache), None, Some(&slot_cache)),
+            async {
+                tokio::time::timeout(Duration::from_secs(2), cache_del_arrived.notified()).await
+            }
+        );
+        c_arr.expect("worker must receive cache-only DeleteSandbox before timeout");
+        assert!(matches!(
+            r_c1,
+            Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+        ));
+        assert!(slot_cache.blocks_claim_release() && !slot_cache.is_teardown_confirmed());
+        assert!(cache_path.is_dir() && route_identities::get(pool, sbx_cache).await?.is_some());
+        let r_c2 = ord_sub
+            .delete_created_execution(sbx_cache, Some(nid_cache), None, Some(&slot_cache))
+            .await;
+        assert!(matches!(
+            r_c2,
+            Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+        ));
+        assert!(slot_cache.blocks_claim_release() && !slot_cache.is_teardown_confirmed());
+        assert!(cache_path.is_dir() && route_identities::get(pool, sbx_cache).await?.is_some());
+        assert_eq!(w_cache.received("WorkerApi/DeleteSandbox").len(), 2);
+        assert!(
+            ord_sub
+                .delete_created_execution(sbx_cache, Some(nid_cache), None, Some(&slot_cache))
+                .await?
+                && slot_cache.is_teardown_confirmed()
+        );
+        assert!(!cache_path.exists() && route_identities::get(pool, sbx_cache).await?.is_none());
+        assert_eq!(w_cache.received("WorkerApi/DeleteSandbox").len(), 3);
+        probe_nodes.push((w_cache, nid_cache));
     }
 
     let sbx_c = SandboxId::new();

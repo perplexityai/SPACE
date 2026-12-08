@@ -59,15 +59,43 @@ struct ClaimSlotState {
 /// Shared slot recording confirmed and in-flight [`CreateRollbackDeleteClaim`]
 /// witnesses across retry attempts and asynchronous caller cancellation.
 #[derive(Debug, Default)]
-pub struct CreateRollbackClaimSlot(std::sync::Mutex<ClaimSlotState>);
+pub struct CreateRollbackClaimSlot {
+    state: std::sync::Mutex<ClaimSlotState>,
+    #[cfg(any(test, feature = "test-support"))]
+    clock: Option<std::sync::Mutex<std::time::Instant>>,
+}
 
 impl CreateRollbackClaimSlot {
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_paused_for_tests() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ClaimSlotState::default()),
+            clock: Some(std::sync::Mutex::new(std::time::Instant::now())),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_clock_for_tests(&self, delta: std::time::Duration) {
+        if let Some(clock) = &self.clock {
+            let mut now = clock.lock().unwrap_or_else(|p| p.into_inner());
+            *now += delta;
+        }
+    }
+
+    fn now(&self) -> std::time::Instant {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.clock {
+            return *clock.lock().unwrap_or_else(|p| p.into_inner());
+        }
+        std::time::Instant::now()
+    }
+
     fn inner(&self) -> std::sync::MutexGuard<'_, ClaimSlotState> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -123,34 +151,34 @@ impl CreateRollbackClaimSlot {
     }
 
     pub fn mark_uncertain_dispatch(&self, window: std::time::Duration) {
-        let (dl, mut s) = (std::time::Instant::now() + window, self.inner());
+        let (dl, mut s) = (self.now() + window, self.inner());
         (s.dispatched, s.uncertain_until) =
             (false, Some(s.uncertain_until.map_or(dl, |d| d.max(dl))));
     }
 
     pub fn mark_in_flight_uncertain_dispatch(&self, window: std::time::Duration) {
-        let (dl, mut s) = (std::time::Instant::now() + window, self.inner());
+        let (dl, mut s) = (self.now() + window, self.inner());
         s.dispatched = false;
         s.in_flight_ambiguous = true;
         s.uncertain_until = Some(s.uncertain_until.map_or(dl, |d| d.max(dl)));
     }
 
     pub fn clear_expired_uncertain_dispatch(&self) {
-        let (now, mut s) = (std::time::Instant::now(), self.inner());
+        let (now, mut s) = (self.now(), self.inner());
         if !s.in_flight_ambiguous && s.uncertain_until.is_some_and(|d| now >= d) {
             (s.uncertain_until, s.dispatched) = (None, false);
         }
     }
 
     pub fn clear_fence_serialized_uncertain_dispatch(&self) {
-        let (now, mut s) = (std::time::Instant::now(), self.inner());
+        let (now, mut s) = (self.now(), self.inner());
         if s.uncertain_until.is_none_or(|d| now >= d) {
             (s.uncertain_until, s.in_flight_ambiguous, s.dispatched) = (None, false, false);
         }
     }
 
     pub fn uncertain_dispatch_remaining(&self) -> Option<std::time::Duration> {
-        let (now, u) = (std::time::Instant::now(), self.inner().uncertain_until);
+        let (now, u) = (self.now(), self.inner().uncertain_until);
         u.and_then(|d| d.checked_duration_since(now))
             .filter(|d| !d.is_zero())
     }
