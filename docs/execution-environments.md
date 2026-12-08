@@ -1574,11 +1574,12 @@ warming slots; retiring an original's config through
 `POST /admin/api/v1/warm-pools/{pool_id}:retire` (`warm-pool retire <uuid>`)
 disables only that config row so active twins keep warming while the older
 environment's release drains; disabling a twin's config changes only that
-config, though without a policy the twin's cold creates then take the original's
-shape while the original's config remains enabled, or fall back to the
-request's or template build's shape once both configs are disabled. An
-autoscaler-owned config that's disabled while an enabled policy still selects
-its release is enabled again on the autoscaler's next pass.
+config, though without an enabled policy or another enabled plaintext config on
+the twin, fallthrough cold creates take an enabled plaintext config on the
+original while one remains, or fall back to the template build's shape once
+neither release has an enabled plaintext config. An autoscaler-owned config
+that's disabled while an enabled policy still selects its release is enabled
+again on the autoscaler's next pass.
 
 ### Template runtime upgrade campaigns
 
@@ -1707,10 +1708,12 @@ For each item, the driver:
    first, so a cascading disable or an original upsert either lands before the
    copy reads the original's configs or sees the committed twin and changes its
    config too, while a single-config retire serializes after an in-flight copy
-   before retiring only the named config. Cascading across twins holds for an
-   edit or `DELETE` disable of an original release's config; an upsert named by
-   a twin's release ID changes only that twin's config, so after a later
-   campaign, name the newest twin's release ID to change its pool.
+   before retiring only the named config. A `DELETE` disable of an original
+   release's config disables that shape across every twin, whereas an original
+   upsert (when creates boot twins) mirrors only to the single twin creates
+   currently resolve to; an upsert named by a twin's release ID changes only
+   that twin's config, so after a later campaign, name the newest twin's
+   release ID to change its pool.
    The original's configs stay enabled, so a rollback that moves the default
    back finds its pools warm; until an operator retires them with
    `POST /admin/api/v1/warm-pools/{pool_id}:retire` (`warm-pool retire <uuid>`),
