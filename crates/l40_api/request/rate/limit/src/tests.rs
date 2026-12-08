@@ -144,6 +144,9 @@ fn invalid_limits_are_refused() {
         r#"{"default": 0}"#,
         r#"{"default": -5}"#,
         r#"{"post_/v1/sandboxes": -1}"#,
+        // Below MIN_RPS: the bucket's expiry would overflow the store's.
+        r#"{"post_/v1/sandboxes": 0.0005}"#,
+        r#"{"default": 1e-300}"#,
         r#"{"post_/v1/sandboxes": "10"}"#,
         r#"{"post_/v1/sandboxes": {"rps": 10}}"#,
         r#"{" ": 10}"#,
@@ -155,13 +158,92 @@ fn invalid_limits_are_refused() {
 }
 
 #[test]
-fn the_mode_defaults_to_observe() {
-    let parse = |value| RateLimitMode::parse("SPACE_API_RATE_LIMIT_MODE", value);
-    assert_eq!(parse(None), RateLimitMode::Observe);
-    assert_eq!(parse(Some("")), RateLimitMode::Observe);
-    assert_eq!(parse(Some("bogus")), RateLimitMode::Observe);
-    assert_eq!(parse(Some("enforce")), RateLimitMode::Enforce);
-    assert_eq!(parse(Some(" off ")), RateLimitMode::Off);
+fn the_smallest_limit_is_accepted() {
+    let raw = format!(r#"{{"default": {MIN_RPS}}}"#);
+    assert_eq!(
+        parse_limits(&raw).map(|limits| limits.default_rps),
+        Ok(MIN_RPS)
+    );
+}
+
+#[test]
+fn unset_the_api_observes_and_the_data_plane_is_off() {
+    for (service, unset) in [
+        (RateLimitedService::Api, RateLimitMode::Observe),
+        (RateLimitedService::DataPlane, RateLimitMode::Off),
+    ] {
+        let parse = |value| RateLimitMode::parse(service.mode_env(), value, service.default_mode());
+        assert_eq!(parse(None), unset, "{service:?}");
+        assert_eq!(parse(Some("")), unset, "{service:?}");
+        assert_eq!(parse(Some("bogus")), RateLimitMode::Observe, "{service:?}");
+        assert_eq!(
+            parse(Some("observe")),
+            RateLimitMode::Observe,
+            "{service:?}"
+        );
+        assert_eq!(
+            parse(Some("enforce")),
+            RateLimitMode::Enforce,
+            "{service:?}"
+        );
+        assert_eq!(parse(Some(" off ")), RateLimitMode::Off, "{service:?}");
+    }
+}
+
+#[test]
+fn methods_are_charged_as_axum_dispatches_them() {
+    for (method, charged) in [
+        ("GET", "GET"),
+        ("HEAD", "GET"),
+        ("POST", "POST"),
+        ("PUT", "PUT"),
+        ("PATCH", "PATCH"),
+        ("DELETE", "DELETE"),
+        ("OPTIONS", "OPTIONS"),
+        // Axum matches methods case-sensitively: these reach only the
+        // method fallback, and share one bucket however many there are.
+        ("get", "OTHER"),
+        ("Post", "OTHER"),
+        ("TRACE", "OTHER"),
+        ("FOO", "OTHER"),
+    ] {
+        assert_eq!(limit_method(method), charged, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_store_opens_the_breaker_and_stops_costing_the_timeout() -> TestResult {
+    // A peer that accepts and never answers: every take runs to its timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("redis://{}", listener.local_addr()?);
+    let _peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let limiter = RequestRateLimiter::with_bucket(
+        RateLimitedService::Api,
+        RateLimitMode::Enforce,
+        limits(0.001, vec![slow_limit(CONNECT)]),
+        RequestRateBucket::from_url(&url)?.with_timeout(TAKE_TIMEOUT),
+    );
+    for _ in 0..BREAKER_FAILURES {
+        let started = Instant::now();
+        assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
+        assert!(started.elapsed() >= TAKE_TIMEOUT, "{:?}", started.elapsed());
+    }
+    // Open: admitted without waiting on the store.
+    for _ in 0..10 {
+        let started = Instant::now();
+        assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
+        assert!(
+            started.elapsed() < TAKE_TIMEOUT / 5,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

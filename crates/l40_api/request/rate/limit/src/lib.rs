@@ -38,7 +38,9 @@
 //!   for every endpoint not listed. Unset or empty means the built-in default
 //!   for every endpoint; so does an invalid value, which is logged.
 //! - `SPACE_API_RATE_LIMIT_MODE` / `SPACE_DATA_PLANE_RATE_LIMIT_MODE`:
-//!   `observe` (the default), `enforce` or `off`. `observe` charges the
+//!   `observe`, `enforce` or `off`. Unset, space-api observes and
+//!   space-data-plane is off: its service-port traffic would charge one key
+//!   on one shard, so it starts only when set. `observe` charges the
 //!   buckets and reports what it would refuse, but admits everything, so a
 //!   limit can be checked against real traffic before it is enforced.
 //!   Because it charges exactly as `enforce` would, its rejected count is the
@@ -49,7 +51,14 @@
 //!   shards, and the two services' keys never collide. Unset means no limits.
 //!
 //! Like the admission limiters it fails open: with no usable store, on any
-//! store error, or when a take exceeds [`TAKE_TIMEOUT`], it admits.
+//! store error, or when a take exceeds [`TAKE_TIMEOUT`], it admits. After
+//! [`BREAKER_FAILURES`] such failures in a row it stops asking the store for
+//! [`BREAKER_OPEN`] and admits at once, so a stalled shard neither adds the
+//! take timeout to every request nor gets a queue of takes it cannot serve.
+//!
+//! The resource name's method is the one axum dispatches: `HEAD` is charged
+//! to `GET`, whose handler serves it, and any method outside the standard set
+//! to `OTHER`, so a caller cannot mint a bucket per invented method.
 //!
 //! Each decision emits the service's decision counter
 //! (`sandbox.api.rate_limit.decision` or `data_plane.rate_limit.decision`),
@@ -61,8 +70,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use pplx_space_sandbox_admission_store::{RequestRateBucket, TokenOutcome, request_rate_key};
@@ -106,6 +118,16 @@ impl RateLimitedService {
         }
     }
 
+    /// The mode when its variable is unset. space-data-plane's service-port
+    /// traffic charges one key, which one shard serves, so it must be turned
+    /// on deliberately.
+    const fn default_mode(self) -> RateLimitMode {
+        match self {
+            Self::Api => RateLimitMode::Observe,
+            Self::DataPlane => RateLimitMode::Off,
+        }
+    }
+
     const fn decision_metric(self) -> &'static str {
         match self {
             Self::Api => "sandbox.api.rate_limit.decision",
@@ -118,6 +140,28 @@ impl RateLimitedService {
 /// store must cost little before the request is admitted anyway; an
 /// in-region take is well under a millisecond.
 pub const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Store failures in a row, timeouts included, that open the breaker.
+pub const BREAKER_FAILURES: u32 = 3;
+/// How long an open breaker admits without asking the store. The first take
+/// after it probes the store again.
+pub const BREAKER_OPEN: Duration = Duration::from_secs(1);
+
+/// The method a request's bucket is charged to: the one axum dispatches it
+/// to. `HEAD` runs the `GET` handler; a method outside the standard set
+/// reaches only the method fallback, and axum matches methods
+/// case-sensitively, so `get` is one of them. Those share `OTHER`.
+pub fn limit_method(method: &str) -> &'static str {
+    match method {
+        "GET" | "HEAD" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
 
 /// Normalize a route the way Datadog normalizes tag values, so a resource
 /// name copied from Datadog (`post_/v2/sandboxes/_sandboxid_/connect`) and
@@ -160,9 +204,10 @@ impl RateLimitMode {
         }
     }
 
-    fn parse(env: &str, value: Option<&str>) -> Self {
+    fn parse(env: &str, value: Option<&str>, unset: Self) -> Self {
         match value.map(str::trim).filter(|value| !value.is_empty()) {
-            None | Some("observe") => Self::Observe,
+            None => unset,
+            Some("observe") => Self::Observe,
             Some("enforce") => Self::Enforce,
             Some("off") => Self::Off,
             Some(other) => {
@@ -184,6 +229,11 @@ const CLUSTER_SCOPE: &str = "cluster";
 /// not listed. No resource name collides with it: they all start with the
 /// method.
 pub const DEFAULT_KEY: &str = "default";
+
+/// The smallest limit accepted. A bucket's key lives for its refill time plus
+/// ten seconds, and a slower limit would push that past what the store can
+/// expire.
+pub const MIN_RPS: f64 = 0.001;
 
 /// Each endpoint's limit when neither it nor `default` is listed.
 pub const DEFAULT_RPS: f64 = 1000.0;
@@ -246,6 +296,7 @@ impl RequestRateLimitConfig {
             mode: RateLimitMode::parse(
                 service.mode_env(),
                 std::env::var(service.mode_env()).ok().as_deref(),
+                service.default_mode(),
             ),
             limits,
             redis_url: std::env::var(STORE_URL_ENV)
@@ -270,8 +321,10 @@ pub fn parse_limits(raw: &str) -> Result<RateLimits, String> {
     let mut limits = RateLimits::default();
     let mut endpoints = BTreeMap::new();
     for (listed, rps) in specs {
-        if !(rps.is_finite() && rps > 0.0) {
-            return Err(format!("{listed}: the limit must be a positive number"));
+        if !(rps.is_finite() && rps >= MIN_RPS) {
+            return Err(format!(
+                "{listed}: the limit must be a number of at least {MIN_RPS}"
+            ));
         }
         if listed == DEFAULT_KEY {
             limits.default_rps = rps;
@@ -316,6 +369,45 @@ struct Limits {
     bucket: RequestRateBucket,
     /// The bucket keys' scope segment; tests use their own to share a Redis.
     scope: String,
+    breaker: Breaker,
+}
+
+/// Process start, the origin of [`Breaker::open_until`].
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_nanos() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Stops asking a failing store: [`BREAKER_FAILURES`] failures in a row open
+/// it for [`BREAKER_OPEN`]. One per limiter, so one per replica.
+#[derive(Default)]
+struct Breaker {
+    failures: AtomicU32,
+    /// While [`now_nanos`] is below this the breaker is open; 0 when closed.
+    open_until: AtomicU64,
+}
+
+impl Breaker {
+    fn is_open(&self) -> bool {
+        now_nanos() < self.open_until.load(Ordering::Relaxed)
+    }
+
+    fn succeeded(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Records a failure; returns whether this one opened the breaker.
+    fn failed(&self) -> bool {
+        if self.failures.fetch_add(1, Ordering::Relaxed) + 1 < BREAKER_FAILURES {
+            return false;
+        }
+        self.failures.store(0, Ordering::Relaxed);
+        let open_for = u64::try_from(BREAKER_OPEN.as_nanos()).unwrap_or(u64::MAX);
+        self.open_until
+            .store(now_nanos().saturating_add(open_for), Ordering::Relaxed);
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -402,6 +494,7 @@ impl RequestRateLimiter {
                     .collect(),
                 bucket,
                 scope: scope.to_string(),
+                breaker: Breaker::default(),
             })),
         }
     }
@@ -428,8 +521,26 @@ impl RequestRateLimiter {
             .get(request.route)
             .copied()
             .unwrap_or(limits.default_rps);
+        if limits.breaker.is_open() {
+            metrics::decision(
+                limits.service,
+                request.route,
+                limits.mode,
+                metrics::Decision::StoreUnavailable,
+            );
+            return Ok(());
+        }
         let key = bucket_key(limits.service, &limits.scope, request.route);
-        let (decision, refused) = match limits.bucket.take(&key, rps, burst(rps)).await {
+        let outcome = limits.bucket.take(&key, rps, burst(rps)).await;
+        match &outcome {
+            Ok(_) => limits.breaker.succeeded(),
+            Err(error) => {
+                if limits.breaker.failed() {
+                    tracing::warn!(%error, open_for = ?BREAKER_OPEN, "request rate limit store keeps failing; admitting without it");
+                }
+            }
+        }
+        let (decision, refused) = match outcome {
             Ok(TokenOutcome::Admitted { .. }) => (metrics::Decision::Admitted, None),
             Ok(TokenOutcome::RateLimited { remaining }) => (
                 metrics::Decision::Rejected,

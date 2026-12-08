@@ -14,4 +14,6 @@ pub use error::{
     with_retry_after_hint,
 };
 pub use json::PublicJson;
-pub use request_id::{current_request_id, scope_request_id, with_public_request_id};
+pub use request_id::{
+    current_request_id, respond_with_public_request_id, scope_request_id, with_public_request_id,
+};

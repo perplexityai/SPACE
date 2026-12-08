@@ -17,7 +17,7 @@ use axum::{
 };
 use pplx_space_http_server::HttpSpanMetadata;
 use pplx_space_public_api::DataPlaneHttpErrorCode;
-use pplx_space_request_rate_limit::{RateLimitRequest, RateLimited, normalize_route};
+use pplx_space_request_rate_limit::{RateLimitRequest, RateLimited, limit_method, normalize_route};
 
 use crate::metrics::{ResponseKind, ResponseOrigin, TooManyRequestsReason};
 use crate::native::{data_plane_http_error, insert_retry_after};
@@ -66,7 +66,9 @@ pub(super) async fn limit_request_rate(
     }
 }
 
-/// The request's Datadog resource name, normalized: the same
+/// The request's Datadog resource name, normalized, with its method as
+/// [`limit_method`] charges it (`HEAD` as `GET`, nonstandard methods as
+/// `OTHER`): the same
 /// `"{method} {http.route}"` the `http.server` span records as its resource,
 /// so `POST /process.Process/Start` becomes `post_/process.process/start`, as
 /// Datadog shows it. Service-port traffic is [`SERVICE_PORT_ROUTE`].
@@ -84,7 +86,7 @@ pub(super) fn resource_name(
         return UNMATCHED_ROUTE.to_string();
     };
     let (_, route) = metadata.span_path_and_route(method, headers, raw_path, Some(matched));
-    normalize_route(&format!("{method} {route}"))
+    normalize_route(&format!("{} {route}", limit_method(method.as_str())))
 }
 
 /// A refusal in the error shape of the client the request came from: ECW for

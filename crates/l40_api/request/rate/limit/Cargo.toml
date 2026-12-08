@@ -27,7 +27,7 @@ pplx-space-sandbox-admission-store = { workspace = true }
 [dev-dependencies]
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["redis"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
 
 # internal
 pplx-space-db-test-fixtures = { workspace = true }

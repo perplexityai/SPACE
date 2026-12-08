@@ -202,6 +202,87 @@ pub async fn try_redis_url() -> TestDbResult<Option<(Option<ContainerAsync<Redis
     Ok(Some((Some(node), format!("redis://127.0.0.1:{port}"))))
 }
 
+/// The image [`try_redis_cluster_url`] starts: Redis 7, because setting the
+/// announced port at runtime, which the published host port needs, arrived
+/// after the 5.0 that [`redis_image_ref`] defaults to.
+const DEFAULT_REDIS_CLUSTER_IMAGE: &str = "public.ecr.aws/docker/library/redis:7.4";
+
+/// A cluster-mode Redis URL for a test, plus an optional container handle
+/// that must be kept alive for as long as the URL is used.
+///
+/// Prefers `SPACE_TEST_REDIS_CLUSTER_URL`, which the nextest `redis` setup
+/// script publishes when CI runs a cluster beside the job; otherwise starts a
+/// one-node cluster that owns every slot, from
+/// `TESTCONTAINERS_REDIS_CLUSTER_IMAGE` or Redis 7. A cluster client follows
+/// the slot map to the node's announced address, so the node announces the
+/// published host port. Returns `None` only when neither is available and the
+/// run opted out of required test dependencies (see
+/// [`report_unavailable_dependency`]).
+pub async fn try_redis_cluster_url() -> TestDbResult<Option<(Option<ContainerAsync<Redis>>, String)>>
+{
+    if let Ok(url) = std::env::var("SPACE_TEST_REDIS_CLUSTER_URL")
+        && !url.trim().is_empty()
+    {
+        return Ok(Some((None, url.trim().to_string())));
+    }
+    let (image_name, image_tag) = test_image_ref(
+        "TESTCONTAINERS_REDIS_CLUSTER_IMAGE",
+        DEFAULT_REDIS_CLUSTER_IMAGE,
+    )?;
+    let node = match Redis::default()
+        .with_name(image_name)
+        .with_tag(image_tag)
+        .with_cmd([
+            "redis-server",
+            "--cluster-enabled",
+            "yes",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+        ])
+        .start()
+        .await
+    {
+        Ok(node) => node,
+        Err(error) => {
+            report_unavailable_dependency("redis cluster", &error)?;
+            return Ok(None);
+        }
+    };
+    let port = node.get_host_port_ipv4(6379).await?;
+    let host = match node.get_host().await?.to_string().as_str() {
+        "localhost" => "127.0.0.1".to_string(),
+        host => host.to_string(),
+    };
+    let setup = format!(
+        "redis-cli config set cluster-announce-ip {host} >/dev/null \\
+         && redis-cli config set cluster-announce-port {port} >/dev/null \\
+         && redis-cli cluster addslotsrange 0 16383 >/dev/null"
+    );
+    node.exec(testcontainers::core::ExecCommand::new(["sh", "-c", &setup]))
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut info = node
+            .exec(testcontainers::core::ExecCommand::new([
+                "redis-cli",
+                "cluster",
+                "info",
+            ]))
+            .await?;
+        let info = String::from_utf8_lossy(&info.stdout_to_vec().await?).into_owned();
+        if info.contains("cluster_state:ok") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the one-node Redis cluster did not come up: {info}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(Some((Some(node), format!("redis://{host}:{port}"))))
+}
+
 pub struct TestDb {
     pub pool: PgPool,
     pub database_url: String,

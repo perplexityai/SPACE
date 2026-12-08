@@ -63,6 +63,22 @@ fn requests_are_keyed_by_their_datadog_resource_name() {
             Some("/files"),
             "get_/files",
         ),
+        // HEAD runs the GET handler and spends its bucket; invented methods
+        // share one.
+        (
+            Method::HEAD,
+            host(ECW_ENVD_PORT),
+            "/files",
+            Some("/files"),
+            "get_/files",
+        ),
+        (
+            Method::from_bytes(b"FROBNICATE").expect("method"),
+            host(ECW_ENVD_PORT),
+            "/files",
+            Some("/files"),
+            "other_/files",
+        ),
         // A Native session, by route template, never by session id.
         (
             Method::GET,

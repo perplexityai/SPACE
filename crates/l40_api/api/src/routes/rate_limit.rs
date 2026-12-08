@@ -5,14 +5,14 @@
 
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::Method,
+    http::{HeaderMap, Method},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use pplx_space_http_server::HttpSpanMetadata;
-use pplx_space_public_api_http::PublicApiError;
+use pplx_space_public_api_http::{PublicApiError, respond_with_public_request_id};
 use pplx_space_request_rate_limit::{
-    RateLimitRequest, RateLimited, RequestRateLimiter, normalize_route,
+    RateLimitRequest, RateLimited, RequestRateLimiter, limit_method, normalize_route,
 };
 
 use super::ApiHttpSpanMetadata;
@@ -41,11 +41,13 @@ pub(super) async fn limit_request_rate(
     );
     match limiter.check(&RateLimitRequest { route: &route }).await {
         Ok(()) => next.run(request).await,
-        Err(refused) => refused_response(request.uri().path(), refused),
+        Err(refused) => refused_response(request.headers(), request.uri().path(), refused),
     }
 }
 
-/// The request's Datadog resource name, normalized: the same
+/// The request's Datadog resource name, normalized, with its method as
+/// [`limit_method`] charges it (`HEAD` as `GET`, nonstandard methods as
+/// `OTHER`): the same
 /// `"{method} {http.route}"` the `http.server` span records as its resource,
 /// so `POST /v2/sandboxes/{sandboxID}/connect` becomes
 /// `post_/v2/sandboxes/_sandboxid_/connect`, as Datadog shows it.
@@ -59,21 +61,25 @@ pub(super) fn resource_name(method: &Method, raw_path: &str, matched: Option<&st
         raw_path,
         Some(matched),
     );
-    normalize_route(&format!("{method} {route}"))
+    normalize_route(&format!("{} {route}", limit_method(method.as_str())))
 }
 
 /// A refusal in the error shape of the API the path belongs to: native under
-/// `/v1` and `/api/v1`, ECW everywhere else.
-fn refused_response(raw_path: &str, refused: RateLimited) -> Response {
+/// `/v1` and `/api/v1`, ECW everywhere else. A native refusal never reaches
+/// the native routes' request-id layer, so it is given its id here, as that
+/// layer would.
+fn refused_response(headers: &HeaderMap, raw_path: &str, refused: RateLimited) -> Response {
     let segments = raw_path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
     if normalized_route_segments(&segments).first() == Some(&"v1") {
-        PublicApiError::rate_limited(SERVER_RATE_LIMIT_MESSAGE)
-            .with_retry_after(refused.retry_after)
-            .into_response()
+        respond_with_public_request_id(headers, || {
+            PublicApiError::rate_limited(SERVER_RATE_LIMIT_MESSAGE)
+                .with_retry_after(refused.retry_after)
+                .into_response()
+        })
     } else {
         E2bApiError::server_rate_limited()
             .with_retry_after(refused.retry_after)
