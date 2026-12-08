@@ -130,7 +130,9 @@ fn a_launch_raises_but_never_lowers_a_charge() {
     let undercharged = sandbox_id(2);
     let unreadable = sandbox_id(3);
     let unknown = sandbox_id(4);
+    let unreadable_larger = sandbox_id(5);
     ledger.record(throttled, 8);
+    ledger.record(unreadable_larger, 8);
     ledger.record(undercharged, DEFAULT_VCPUS);
     ledger.record(unreadable, DEFAULT_VCPUS);
 
@@ -138,6 +140,7 @@ fn a_launch_raises_but_never_lowers_a_charge() {
     ledger.charge_launch(undercharged, Some(8), DEFAULT_VCPUS);
     ledger.charge_launch(unreadable, None, 6);
     ledger.charge_launch(unknown, None, 4);
+    ledger.charge_launch(unreadable_larger, None, 4);
 
     let charged = ledger.lock();
     assert_eq!(charged[&throttled], 8, "a throttled VM keeps its charge");
@@ -147,4 +150,8 @@ fn a_launch_raises_but_never_lowers_a_charge() {
         "an unreadable cgroup charges the request"
     );
     assert_eq!(charged[&unknown], 4);
+    assert_eq!(
+        charged[&unreadable_larger], 8,
+        "an unreadable cgroup does not lower a larger charge"
+    );
 }

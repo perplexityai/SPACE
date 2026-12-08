@@ -1126,9 +1126,9 @@ impl NodeManagerService {
         let config = self.pool.config();
         let mut response =
             network_pool_status_response(&counts, draining, &config, self.sandbox_cgroup_config);
+        response.vcpu_admission_max_configured_vcpus =
+            self.vcpu_admission_config.bound().unwrap_or(0);
         if let Some(configured_vcpus) = self.configured_vcpus_for_status().await {
-            response.vcpu_admission_max_configured_vcpus =
-                self.vcpu_admission_config.max_configured_vcpus;
             response.vcpu_admission_configured_vcpus = configured_vcpus;
         }
         Ok(Response::new(response))
