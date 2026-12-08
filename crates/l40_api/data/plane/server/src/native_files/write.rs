@@ -14,7 +14,7 @@ use futures_util::stream;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{
     BatchEntry, FileOperation, decode_write_batch_entries, decode_write_chunks, parse_guest_path,
-    parse_guest_user, shared_spaced_write_requests, spaced_write_requests,
+    parse_guest_user, resend_while_sandbox_manager_hands_over, shared_spaced_write_requests,
     validate_write_batch_shape, write_batch_fingerprint, write_batch_request,
     write_creating_parents, write_fingerprint,
 };
@@ -75,32 +75,37 @@ async fn write(state: &DataPlaneState, request: Request<Body>) -> Result<Respons
     let grant = call.grant();
     let guest_key = grant.guest_key()?;
     let sandbox_id = grant.sandbox_id;
+    // Kept for a resend and for a `parents` write's second attempt; each
+    // attempt copies one chunk at a time. node-api cannot replay a streamed
+    // write across sandbox-manager's restart handoff, so this server, which
+    // holds the whole body, resends it.
+    let chunks: Arc<[Vec<u8>]> = chunks.into();
+    let (call_ref, path_ref, chunks_ref, user_ref) = (&call, &path, &chunks, &user);
+    let attempt = |key: IdempotencyKey| {
+        resend_while_sandbox_manager_hands_over(move || {
+            let requests = shared_spaced_write_requests(
+                sandbox_id,
+                path_ref.clone(),
+                append,
+                key.clone(),
+                Arc::clone(chunks_ref),
+                user_ref.clone(),
+            );
+            send_write(call_ref, stream::iter(requests))
+        })
+    };
     let response = if parents {
-        // Kept for a second attempt; each attempt copies one chunk at a time.
-        let chunks: Arc<[Vec<u8>]> = chunks.into();
         write_creating_parents(
             &guest_key,
             [path.as_str()],
             user.as_ref(),
-            |key| {
-                let requests = shared_spaced_write_requests(
-                    sandbox_id,
-                    path.clone(),
-                    append,
-                    key.clone(),
-                    Arc::clone(&chunks),
-                    user.clone(),
-                );
-                let call = &call;
-                async move { send_write(call, stream::iter(requests)).await }
-            },
+            |key| attempt(key.clone()),
             |request| mkdir_parent(&call, request),
             sandbox_id,
         )
         .await
     } else {
-        let requests = spaced_write_requests(sandbox_id, path, append, guest_key, chunks, user);
-        send_write(&call, stream::iter(requests)).await
+        attempt(guest_key).await
     }
     .map_err(|failure| failure.into_refusal(OPERATION))?;
     Ok(Json(FileWriteResponse {
@@ -169,7 +174,8 @@ async fn write_batch(state: &DataPlaneState, request: Request<Body>) -> Result<R
 }
 
 /// One write stream. Nothing reconnects it, as the API's spaced client does
-/// not: its body may already be partly sent.
+/// not: its body may already be partly sent. Only a refusal made before
+/// dispatch is resent, by [`resend_while_sandbox_manager_hands_over`].
 async fn send_write<S>(
     call: &SandboxCall<'_>,
     requests: S,

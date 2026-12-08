@@ -7073,6 +7073,7 @@ dependencies = [
  "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
+ "pplx-space-service-lifecycle",
  "prost-types",
  "sha2 0.11.0",
  "thiserror 2.0.20",

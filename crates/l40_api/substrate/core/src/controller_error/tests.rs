@@ -125,3 +125,22 @@ async fn db_contention_error_tags_only_contention_with_the_kind_surfaces_branch_
     assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
     Ok(())
 }
+
+/// The handoff refusal node-api passes on for a streamed write survives the
+/// conversion, so the Native write routes can resend the held body; any other
+/// `UNAVAILABLE` may have run and is not marked.
+#[test]
+fn a_restart_handoff_refusal_stays_marked_for_a_resend() {
+    use pplx_space_native_files::FileCallFailure as _;
+
+    let refused = ControllerError::from(
+        pplx_space_sbx_mgr_client::restart_retry_on_successor_status(
+            "sandbox-manager state changes are draining; retry on successor (SpacedWrite)",
+        ),
+    );
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.is_refused_for_successor());
+
+    let unmarked = ControllerError::from(tonic::Status::unavailable("connection reset"));
+    assert!(!unmarked.is_refused_for_successor());
+}

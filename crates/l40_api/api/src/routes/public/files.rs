@@ -16,9 +16,10 @@ use futures_util::{Stream, StreamExt, stream};
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{
     BatchEntry, admit_list_entry, decode_write_batch_entries, decode_write_chunks, guest_key,
-    list_depth, parse_guest_path, parse_guest_user, public_file_info, shared_spaced_write_requests,
-    spaced_write_requests, start_read, validate_modified_filters, validate_read_length,
-    validate_tracking_enabled, validate_write_batch_shape, write_creating_parents,
+    list_depth, parse_guest_path, parse_guest_user, public_file_info,
+    resend_while_sandbox_manager_hands_over, shared_spaced_write_requests, start_read,
+    validate_modified_filters, validate_read_length, validate_tracking_enabled,
+    validate_write_batch_shape, write_creating_parents,
 };
 use pplx_space_node_api_client::NodeApiOperationBudget;
 use pplx_space_public_api::routes::{
@@ -207,40 +208,36 @@ pub async fn write_file(
     let guest_key = guest_key(WRITE_FILE, &idempotency_key, &fingerprint)?;
     bind_request_key(&state, &sandbox, WRITE_FILE, &idempotency_key, &fingerprint).await?;
     let metric = SandboxApiMetricIdentity::native("files_write");
-    if !parents {
-        let response = state
-            .sandbox_controller
-            .spaced_write(
-                &state.pool,
-                &sandbox,
+    // Kept for a resend and for a `parents` write's second attempt; each
+    // attempt copies one chunk at a time. node-api cannot replay a streamed
+    // write across sandbox-manager's restart handoff, so this server, which
+    // holds the whole body, resends it.
+    let chunks: Arc<[Vec<u8>]> = chunks.into();
+    let (state_ref, sandbox_ref, path_ref, chunks_ref, user_ref) =
+        (&state, &sandbox, &path, &chunks, &user);
+    let attempt = |key: IdempotencyKey| {
+        resend_while_sandbox_manager_hands_over(move || {
+            state_ref.sandbox_controller.spaced_write(
+                &state_ref.pool,
+                sandbox_ref,
                 metric,
-                stream::iter(spaced_write_requests(
-                    sandbox.id, path, append, guest_key, chunks, user,
+                stream::iter(shared_spaced_write_requests(
+                    sandbox_ref.id,
+                    path_ref.clone(),
+                    append,
+                    key.clone(),
+                    Arc::clone(chunks_ref),
+                    user_ref.clone(),
                 )),
             )
-            .await
-            .map_err(controller_error)?;
+        })
+    };
+    if !parents {
+        let response = attempt(guest_key).await.map_err(controller_error)?;
         return Ok(Json(FileWriteResponse {
             bytes_written: response.bytes_written,
         }));
     }
-    // Kept for a second attempt; each attempt copies one chunk at a time.
-    let chunks: Arc<[Vec<u8>]> = chunks.into();
-    let attempt = |key: IdempotencyKey| {
-        state.sandbox_controller.spaced_write(
-            &state.pool,
-            &sandbox,
-            metric,
-            stream::iter(shared_spaced_write_requests(
-                sandbox.id,
-                path.clone(),
-                append,
-                key,
-                Arc::clone(&chunks),
-                user.clone(),
-            )),
-        )
-    };
     let response = write_creating_parents(
         &guest_key,
         [path.as_str()],

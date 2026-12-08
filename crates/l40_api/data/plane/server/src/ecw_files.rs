@@ -14,9 +14,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{Stream, StreamExt, stream};
 use http_body_util::BodyExt;
-use pplx_space_common_grpc::GrpcRetryPolicy;
 use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
 use pplx_space_guest_process::{GuestUserName, validate_linux_guest_path_input};
+use pplx_space_native_files::RESTART_HANDOFF_RESEND_POLICY;
 use pplx_space_node_api_client::{
     NodeApiOperationBudget, proto::worker_api_client::WorkerApiClient,
 };
@@ -57,22 +57,6 @@ const E2B_FILE_WRITE_CHUNK_BYTES: usize = 3 * 1024 * 1024;
 const E2B_PROTO_BODY_LIMIT: usize = 1024 * 1024;
 /// Stated as "1 MiB" in `json_file_write_body_too_large_error`.
 const E2B_JSON_FILE_WRITE_BODY_LIMIT_BYTES: usize = 1024 * 1024;
-/// How long a held upload is resent while sandbox-manager's restart drain
-/// refuses it: the predecessor drains its state writers for up to
-/// [`DEFAULT_DRAIN_TIMEOUT`] before its successor serves, the budget node-api
-/// waits out for the calls it can replay itself.
-///
-/// [`DEFAULT_DRAIN_TIMEOUT`]: pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT
-const RESTART_HANDOFF_RESEND_POLICY: GrpcRetryPolicy = GrpcRetryPolicy {
-    max_retries: 64,
-    initial_delay: std::time::Duration::from_millis(100),
-    backoff_multiplier: 2.0,
-    max_delay: std::time::Duration::from_secs(1),
-    max_elapsed: pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT
-        .saturating_add(std::time::Duration::from_secs(5)),
-    jitter_factor: 0.2,
-    max_server_retry_after: std::time::Duration::from_secs(2),
-};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct FileReadQueryE2b {

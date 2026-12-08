@@ -10,6 +10,7 @@
 //! the old ones.
 
 mod failure;
+mod handoff;
 pub mod limits;
 mod operation;
 mod parents;
@@ -22,6 +23,7 @@ pub use failure::{
     FileCallError, FileCallErrorKind, FileCallFailure, WorkerFailure, file_call_error,
     unprotected_mutation_error,
 };
+pub use handoff::{RESTART_HANDOFF_RESEND_POLICY, resend_while_sandbox_manager_hands_over};
 pub use operation::FileOperation;
 pub use parents::{deepest_parent_directories, write_creating_parents, write_parent_directory};
 pub use read::start_read;
