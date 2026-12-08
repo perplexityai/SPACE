@@ -165,6 +165,22 @@ impl NodeManagerService {
             .unwrap_or(crate::cgroup::DEFAULT_VCPU_COUNT)
     }
 
+    /// Charges a launched sandbox the vCPUs it launched with, which can differ
+    /// from its `Allocate` charge when the allocate request named none. The
+    /// charge is recorded, never refused.
+    pub(super) fn record_launched_vcpus(&self, sandbox_id: &str, vcpus: Option<u32>) {
+        if self.vcpu_admission_config.bound().is_none() {
+            return;
+        }
+        let Ok(sandbox_id) = sandbox_id.parse::<SandboxId>() else {
+            return;
+        };
+        self.vcpu_ledger.record(
+            sandbox_id,
+            vcpus.unwrap_or_else(|| self.default_sandbox_vcpus()),
+        );
+    }
+
     /// Configured vCPUs of the node's active leases, or `None` when the
     /// configured-vCPU bound is unset or active leases cannot be read.
     pub(super) async fn configured_vcpus_for_status(&self) -> Option<u64> {

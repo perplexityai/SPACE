@@ -681,6 +681,44 @@ pub(super) mod service_tests {
             .expect("a released lease frees its vCPUs");
     }
 
+    #[tokio::test]
+    async fn launch_recharges_a_lease_its_launched_vcpus() {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       1073741824 kB\nMemAvailable:   1073741824 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(4));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        service = service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+            max_configured_vcpus: 20,
+        });
+        let launched = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let next = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+
+        service
+            .allocate_new_lease(launched, None, 1024, service.default_sandbox_vcpus())
+            .await
+            .unwrap();
+        service.record_launched_vcpus(&launched.to_string(), Some(8));
+        assert_eq!(service.configured_vcpus_for_status().await, Some(8));
+        assert!(matches!(
+            service.allocate_new_lease(next, None, 1024, 13).await,
+            Err(AllocateNewLeaseError::VcpuAdmission(_))
+        ));
+        service
+            .allocate_new_lease(next, None, 1024, 12)
+            .await
+            .expect("exactly at the bound admits");
+    }
+
     pub(in crate::service) fn bind_test_execution(
         service: &NodeManagerService,
         sandbox_id: &str,
