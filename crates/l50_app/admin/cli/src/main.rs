@@ -13,7 +13,7 @@ use admin_client::{AdminClient, CliError, WarmPoolConfigRequest};
 use cli::{Cli, Commands, EnvConfig, WarmPoolCommands, WarmPoolConfigArgs, WarmPoolUpdateArgs};
 use pplx_space_admin_protocol::DrainRequest;
 use pplx_space_node_model::NodeDrainMode;
-use pplx_space_template_model::TemplateReference;
+use pplx_space_template_model::{TemplateName, TemplateReference};
 use std::str::FromStr;
 
 #[tokio::main]
@@ -107,6 +107,7 @@ async fn main() {
             WarmPoolCommands::List { json } => client.list_warm_pools(json).await,
             WarmPoolCommands::Get { pool, json } => client.get_warm_pool(&pool, json).await,
             WarmPoolCommands::Disable { pool, json } => client.disable_warm_pool(&pool, json).await,
+            WarmPoolCommands::Retire { pool, json } => client.retire_warm_pool(&pool, json).await,
         },
     };
 
@@ -126,40 +127,69 @@ async fn main() {
     }
 }
 
-fn warm_pool_config_request(args: WarmPoolConfigArgs) -> WarmPoolConfigRequest {
+pub(crate) fn warm_pool_config_request(args: WarmPoolConfigArgs) -> WarmPoolConfigRequest {
     WarmPoolConfigRequest {
         template_name: args.template,
         content_hash: args.content_hash,
+        template_release_id: args.template_release_id,
         vcpu: args.vcpu,
         memory_mib: args.memory_mib,
+        disk_mib: args.disk_mib,
+        reset_disk_to_template_default: args.reset_disk_to_template_default,
         target_ready_slots: args.target_ready_slots,
         refill_per_tick: args.refill_per_tick,
         max_warming_slots: args.max_warming_slots,
+        namespace: args.namespace,
         enabled: !args.disabled,
+        encryptable: args.encryptable,
     }
 }
 
-fn warm_pool_update_request(args: &WarmPoolUpdateArgs) -> Result<WarmPoolConfigRequest, CliError> {
-    let reference = TemplateReference::from_str(&args.template).map_err(|err| {
-        CliError::Argument(format!(
-            "invalid warm-pool update template reference {:?}: {err}",
-            args.template
-        ))
-    })?;
-    let digest = reference.artifact_digest().ok_or_else(|| {
-        CliError::Argument(
-            "warm-pool update requires an exact content-hash template reference like my-template@sha256:..."
-                .to_string(),
+pub(crate) fn warm_pool_update_request(
+    args: &WarmPoolUpdateArgs,
+) -> Result<WarmPoolConfigRequest, CliError> {
+    let (template_name, content_hash) = if args.template_release_id.is_some()
+        && !args.template.contains(':')
+        && !args.template.contains('@')
+    {
+        let name = TemplateName::from_str(&args.template).map_err(|err| {
+            CliError::Argument(format!(
+                "invalid warm-pool update template name {:?}: {err}",
+                args.template
+            ))
+        })?;
+        (name.as_str().to_string(), None)
+    } else {
+        let reference = TemplateReference::from_str(&args.template).map_err(|err| {
+            CliError::Argument(format!(
+                "invalid warm-pool update template reference {:?}: {err}",
+                args.template
+            ))
+        })?;
+        let digest = reference.artifact_digest().ok_or_else(|| {
+            CliError::Argument(
+                "warm-pool update requires an exact content-hash template reference like my-template@sha256:... (or bare my-template with --template-release-id)"
+                    .to_string(),
+            )
+        })?;
+        (
+            reference.name().as_str().to_string(),
+            Some(digest.to_string()),
         )
-    })?;
+    };
     Ok(WarmPoolConfigRequest {
-        template_name: reference.name().as_str().to_string(),
-        content_hash: Some(digest.to_string()),
+        template_name,
+        content_hash,
+        template_release_id: args.template_release_id,
         vcpu: args.vcpu,
         memory_mib: args.memory_mib,
+        disk_mib: args.disk_mib,
+        reset_disk_to_template_default: args.reset_disk_to_template_default,
         target_ready_slots: args.target_ready_slots,
         refill_per_tick: args.refill_per_tick,
         max_warming_slots: args.max_warming_slots,
+        namespace: args.namespace.clone(),
         enabled: !args.disabled,
+        encryptable: args.encryptable,
     })
 }

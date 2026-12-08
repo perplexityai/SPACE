@@ -1,9 +1,62 @@
 //! The admin API's cluster pool config models, which the substrate's pool
 //! config operations take and return.
 
+use std::{fmt, str::FromStr};
+
 use pplx_space_cluster_pool::PoolConfigOwner;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+const POOL_CONFIG_DISABLE_SCOPE_CASCADE_TWINS: &str = "cascade_twins";
+const POOL_CONFIG_DISABLE_SCOPE_SINGLE_CONFIG: &str = "single_config";
+
+/// Which configs [`crate::SubstrateAdapter::disable_pool_config`] disables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PoolConfigDisableScope {
+    /// Disable `id` and, when its release is in its build's original
+    /// environment, every twin's config for the same shape.
+    CascadeTwins,
+    /// Retire only `id`, leaving every twin's config untouched so active twins
+    /// keep warming and serving creates while the retired release drains.
+    SingleConfig,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+#[error("unsupported pool config disable scope '{0}'")]
+pub struct PoolConfigDisableScopeParseError(String);
+
+impl PoolConfigDisableScope {
+    pub const ALL: &'static [Self] = &[Self::CascadeTwins, Self::SingleConfig];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CascadeTwins => POOL_CONFIG_DISABLE_SCOPE_CASCADE_TWINS,
+            Self::SingleConfig => POOL_CONFIG_DISABLE_SCOPE_SINGLE_CONFIG,
+        }
+    }
+
+    pub const fn cascades_to_twins(self) -> bool {
+        matches!(self, Self::CascadeTwins)
+    }
+}
+
+impl fmt::Display for PoolConfigDisableScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PoolConfigDisableScope {
+    type Err = PoolConfigDisableScopeParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            POOL_CONFIG_DISABLE_SCOPE_CASCADE_TWINS => Ok(Self::CascadeTwins),
+            POOL_CONFIG_DISABLE_SCOPE_SINGLE_CONFIG => Ok(Self::SingleConfig),
+            other => Err(PoolConfigDisableScopeParseError(other.to_string())),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClusterPoolConfigResponse {

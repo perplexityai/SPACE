@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pplx_space_admin_protocol::AdminNodeSort;
 use pplx_space_execution_spec::EnvironmentReference;
 use std::str::FromStr;
+use uuid::Uuid;
 
 /// Operator-facing SPACE CLI. The current command set is a thin wrapper over
 /// the `/admin/api/v1/...` surface (node drain / terminate / list); more SPACE
@@ -792,12 +793,28 @@ pub(crate) enum WarmPoolCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Disable exactly one warm-pool config by its full UUID.
+    /// Disable a warm-pool config by its full UUID.
     ///
-    /// ID prefixes and template references are refused, so the command acts
-    /// only on the config whose ID was passed.
+    /// ID prefixes and template references are refused. When the config belongs
+    /// to a release in its build's original environment, disabling it also
+    /// disables same-shape configs across its twins; use `warm-pool retire` to
+    /// retire one config without cascading to twins.
     #[command(name = "disable")]
     Disable {
+        /// Full pool config UUID, as printed by `warm-pool get --json` or
+        /// `warm-pool list --json`.
+        pool: String,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retire one warm-pool config by its full UUID without cascading to twins.
+    ///
+    /// Disables only the named config (`enabled = false`, `target_ready_slots = 0`,
+    /// preserving `managed_by`), leaving active twin configs for the same shape
+    /// untouched while the retired release drains.
+    #[command(name = "retire")]
+    Retire {
         /// Full pool config UUID, as printed by `warm-pool get --json` or
         /// `warm-pool list --json`.
         pool: String,
@@ -815,12 +832,21 @@ pub(crate) struct WarmPoolConfigArgs {
     /// Exact template release content hash. Omit to use the template's latest tag.
     #[arg(long)]
     pub(crate) content_hash: Option<String>,
+    /// Exact template release UUID to target (e.g. a specific twin or original release).
+    #[arg(long)]
+    pub(crate) template_release_id: Option<Uuid>,
     /// Sandbox vCPU count for slots in this pool.
     #[arg(long)]
     pub(crate) vcpu: u32,
     /// Sandbox memory in MiB for slots in this pool.
     #[arg(long)]
     pub(crate) memory_mib: u32,
+    /// Sandbox rootfs size override in MiB. Omit to keep an existing override or template default.
+    #[arg(long, conflicts_with = "reset_disk_to_template_default")]
+    pub(crate) disk_mib: Option<u32>,
+    /// Clear an existing `disk_mib` override back to the template default.
+    #[arg(long)]
+    pub(crate) reset_disk_to_template_default: bool,
     /// Desired number of ready slots.
     #[arg(long)]
     pub(crate) target_ready_slots: u32,
@@ -830,9 +856,15 @@ pub(crate) struct WarmPoolConfigArgs {
     /// Maximum concurrent warming slots for this pool.
     #[arg(long)]
     pub(crate) max_warming_slots: u32,
+    /// Optional request namespace field (the Kubernetes substrate persists its configured sandbox namespace).
+    #[arg(long)]
+    pub(crate) namespace: Option<String>,
     /// Create/update the config as disabled.
     #[arg(long)]
     pub(crate) disabled: bool,
+    /// Request an encryptable pool config (currently fenced server-side).
+    #[arg(long)]
+    pub(crate) encryptable: bool,
     /// Emit the raw JSON response instead of a formatted view.
     #[arg(long)]
     pub(crate) json: bool,
@@ -840,15 +872,24 @@ pub(crate) struct WarmPoolConfigArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct WarmPoolUpdateArgs {
-    /// Exact template reference, e.g. my-template@sha256:...
+    /// Exact template reference (`my-template@sha256:...`), or bare `my-template` when `--template-release-id` is set.
     #[arg(long)]
     pub(crate) template: String,
+    /// Exact template release UUID to target (e.g. a specific twin or original release).
+    #[arg(long)]
+    pub(crate) template_release_id: Option<Uuid>,
     /// Sandbox vCPU count for slots in this pool.
     #[arg(long)]
     pub(crate) vcpu: u32,
     /// Sandbox memory in MiB for slots in this pool.
     #[arg(long)]
     pub(crate) memory_mib: u32,
+    /// Sandbox rootfs size override in MiB. Omit to keep an existing override or template default.
+    #[arg(long, conflicts_with = "reset_disk_to_template_default")]
+    pub(crate) disk_mib: Option<u32>,
+    /// Clear an existing `disk_mib` override back to the template default.
+    #[arg(long)]
+    pub(crate) reset_disk_to_template_default: bool,
     /// Desired number of ready slots.
     #[arg(long)]
     pub(crate) target_ready_slots: u32,
@@ -858,9 +899,15 @@ pub(crate) struct WarmPoolUpdateArgs {
     /// Maximum concurrent warming slots for this pool.
     #[arg(long)]
     pub(crate) max_warming_slots: u32,
+    /// Optional request namespace field (the Kubernetes substrate persists its configured sandbox namespace).
+    #[arg(long)]
+    pub(crate) namespace: Option<String>,
     /// Update the config as disabled.
     #[arg(long)]
     pub(crate) disabled: bool,
+    /// Request an encryptable pool config (currently fenced server-side).
+    #[arg(long)]
+    pub(crate) encryptable: bool,
     /// Emit the raw JSON response instead of a formatted view.
     #[arg(long)]
     pub(crate) json: bool,

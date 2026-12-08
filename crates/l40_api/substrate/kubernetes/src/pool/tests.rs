@@ -1247,7 +1247,12 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
         register_newer_untagged_twin(&db.pool, &format!("sha256:{}", "8".repeat(64))).await?;
     let superseded_config =
         insert_manual_pool_config(&db.pool, "sandboxes", superseded, 4, 2048, 1, true).await?;
-    disable_pool_config(&store, superseded_config).await?;
+    disable_pool_config(
+        &store,
+        superseded_config,
+        PoolConfigDisableScope::CascadeTwins,
+    )
+    .await?;
     let superseded = config_with_counts(&db.pool, superseded_config).await?;
     let superseded_state = (superseded.enabled, superseded.target_ready_slots);
     assert_eq!(
@@ -1257,7 +1262,12 @@ async fn upsert_pool_config_also_updates_the_twin_bound_to_the_default() -> Test
     );
     assert_eq!(enabled().await?, vec![(original, true), (twin, true)]);
 
-    let disabled = disable_pool_config(&store, original_config).await?;
+    let disabled = disable_pool_config(
+        &store,
+        original_config,
+        PoolConfigDisableScope::CascadeTwins,
+    )
+    .await?;
     assert_eq!(disabled.id, original_config);
     assert_eq!(enabled().await?, vec![(original, false), (twin, false)]);
     Ok(())
@@ -1480,7 +1490,7 @@ async fn another_spellings_release_elsewhere_leaves_the_originals_pool() -> Test
         .collect();
     assert_eq!(targets, vec![(original, 1), (elsewhere, 3)]);
 
-    disable_pool_config(&store, configs[1]).await?;
+    disable_pool_config(&store, configs[1], PoolConfigDisableScope::CascadeTwins).await?;
     let enabled: Vec<(Uuid, bool)> = configs_oldest_first(&db.pool)
         .await?
         .into_iter()
@@ -1554,7 +1564,24 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
     upsert_pool_config(&store, request(2048), true).await?;
     assert_eq!(state(twin_e2, 2048).await?, (true, 2));
 
-    disable_pool_config(&store, config.id).await?;
+    // Retiring only the original's config (`SingleConfig`) disables the
+    // original while keeping every twin's config for the same shape active.
+    let retired =
+        disable_pool_config(&store, config.id, PoolConfigDisableScope::SingleConfig).await?;
+    assert_eq!(retired.id, config.id);
+    assert!(!retired.enabled);
+    assert_eq!(retired.target_ready_slots, 0);
+    assert_eq!(retired.managed_by, PoolConfigOwner::Manual);
+    assert_eq!(state(original, 2048).await?, (false, 0));
+    assert_eq!(state(twin_e1, 2048).await?, (true, 2));
+    assert_eq!(state(twin_e2, 2048).await?, (true, 2));
+
+    // Re-enabling the original and running a cascading disable reaches every
+    // twin for that shape, leaving another shape's config untouched.
+    upsert_pool_config(&store, request(2048), true).await?;
+    assert_eq!(state(original, 2048).await?, (true, 2));
+
+    disable_pool_config(&store, config.id, PoolConfigDisableScope::CascadeTwins).await?;
     assert_eq!(state(original, 2048).await?, (false, 0));
     assert_eq!(
         state(twin_e1, 2048).await?,
@@ -1571,99 +1598,120 @@ async fn disabling_an_original_disables_every_twins_config_for_the_shape() -> Te
 }
 
 /// A campaign's twin insert copies the original's manual configs in the
-/// transaction that makes the twin, holding the template row lock. An
-/// operator's disable of the original that races it waits for that lock, so
-/// it sees the committed twin and disables the twin's copy too, rather than
-/// each missing the other's uncommitted write.
+/// transaction that makes the twin, holding the template row lock. Both
+/// `CascadeTwins` and `SingleConfig` wait for that lock: `CascadeTwins` sees
+/// the committed twin and disables its copy too, while `SingleConfig` lets the
+/// in-flight twin insert copy the pre-retire enabled config and then disables
+/// only the original.
 #[tokio::test(flavor = "current_thread")]
 async fn a_disable_racing_a_twin_insert_reaches_the_twins_copy() -> TestResult {
-    // The campaign's transaction, the disable's and the lock poll's.
-    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
-    insert_ready_pool_slot(&db.pool).await?;
-    let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
-    let e1 = format!("sha256:{}", "7".repeat(64));
-    pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
-        &db.pool, &e1,
-    )
-    .await?;
-    let store = K8sStore::new(
-        db.pool.clone(),
-        "sandboxes".to_string(),
-        pplx_space_substrate::ActivationClientAttribution::Enabled,
-    );
-    let config = upsert_pool_config(
-        &store,
-        ClusterPoolConfigRequest {
-            template_name: "seed".to_string(),
-            content_hash: Some("sha256:newer-untagged".to_string()),
-            template_release_id: None,
-            vcpu: 4,
-            memory_mib: 2048,
-            disk_mib: None,
-            reset_disk_to_template_default: false,
-            target_ready_slots: 1,
-            refill_per_tick: 1,
-            max_warming_slots: 1,
-            namespace: None,
-            enabled: true,
-            encryptable: false,
-        },
-        true,
-    )
-    .await?;
-
-    // The campaign's transaction, as the twin insert makes it: the template
-    // row lock, then the twin.
-    let mut campaign = db.pool.begin().await?;
-    pplx_space_template_store::templates::lock_no_key_update(
-        &mut *campaign,
-        &pplx_space_template_model::TemplateName::parse("seed")?,
-    )
-    .await?;
-    let twin = register_seed_release(&mut campaign, "sha256:newer-untagged", Some(&e1)).await?;
-
-    let holder: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-        .fetch_one(&mut *campaign)
+    for &scope in PoolConfigDisableScope::ALL {
+        // The campaign's transaction, the disable's and the lock poll's.
+        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+        insert_ready_pool_slot(&db.pool).await?;
+        let original = seed_release_at(&db.pool, "sha256:newer-untagged").await?;
+        let e1 = format!("sha256:{}", "7".repeat(64));
+        pplx_space_runtime_environment_policy_store::test_support::set_default_environment(
+            &db.pool, &e1,
+        )
         .await?;
-    // The copy runs only once the disable waits on the template lock, so it
-    // reads the original's config as it was before the disable.
-    let (disabled, copied) = tokio::join!(disable_pool_config(&store, config.id), async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            // Something waits on the campaign's backend: the operator's
-            // write, on the template row.
-            let waiting: bool = sqlx::query_scalar(sql!(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_stat_activity
-                     WHERE $1 = ANY(pg_blocking_pids(pid))
-                 )"
-            ))
-            .bind(holder)
-            .fetch_one(&db.pool)
+        let store = K8sStore::new(
+            db.pool.clone(),
+            "sandboxes".to_string(),
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
+        );
+        let config = upsert_pool_config(
+            &store,
+            ClusterPoolConfigRequest {
+                template_name: "seed".to_string(),
+                content_hash: Some("sha256:newer-untagged".to_string()),
+                template_release_id: None,
+                vcpu: 4,
+                memory_mib: 2048,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 1,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: None,
+                enabled: true,
+                encryptable: false,
+            },
+            true,
+        )
+        .await?;
+
+        // The campaign's transaction, as the twin insert makes it: the template
+        // row lock, then the twin.
+        let mut campaign = db.pool.begin().await?;
+        pplx_space_template_store::templates::lock_no_key_update(
+            &mut *campaign,
+            &pplx_space_template_model::TemplateName::parse("seed")?,
+        )
+        .await?;
+        let twin = register_seed_release(&mut campaign, "sha256:newer-untagged", Some(&e1)).await?;
+
+        let holder: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+            .fetch_one(&mut *campaign)
             .await?;
-            if waiting {
-                break;
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("the disable never waited on the template lock".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let copied =
-            WarmPoolStore::copy_manual_configs_from_releases(&mut *campaign, &[original], twin)
+        // The copy runs only once the disable waits on the template lock, so it
+        // reads the original's config as it was before the disable.
+        let (disabled, copied) =
+            tokio::join!(disable_pool_config(&store, config.id, scope), async {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    // Something waits on the campaign's backend: the operator's
+                    // write, on the template row.
+                    let waiting: bool = sqlx::query_scalar(sql!(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_stat_activity
+                             WHERE $1 = ANY(pg_blocking_pids(pid))
+                         )"
+                    ))
+                    .bind(holder)
+                    .fetch_one(&db.pool)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    if tokio::time::Instant::now() > deadline {
+                        return Err("the disable never waited on the template lock".into());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let copied = WarmPoolStore::copy_manual_configs_from_releases(
+                    &mut *campaign,
+                    &[original],
+                    twin,
+                )
                 .await?;
-        campaign.commit().await?;
-        TestResult::Ok(copied)
-    });
-    assert_eq!(copied?, 1);
-    assert_eq!(disabled?.id, config.id);
-    let enabled: Vec<(Uuid, bool)> = configs_oldest_first(&db.pool)
-        .await?
-        .into_iter()
-        .filter(|config| [original, twin].contains(&config.template_release_id))
-        .map(|config| (config.template_release_id, config.enabled))
-        .collect();
-    assert_eq!(enabled, vec![(original, false), (twin, false)]);
+                campaign.commit().await?;
+                TestResult::Ok(copied)
+            });
+        assert_eq!(copied?, 1, "{scope}");
+        assert_eq!(disabled?.id, config.id, "{scope}");
+        let state: Vec<(Uuid, bool, i32)> = configs_oldest_first(&db.pool)
+            .await?
+            .into_iter()
+            .filter(|config| [original, twin].contains(&config.template_release_id))
+            .map(|config| {
+                (
+                    config.template_release_id,
+                    config.enabled,
+                    config.target_ready_slots,
+                )
+            })
+            .collect();
+        let expected_twin = match scope {
+            PoolConfigDisableScope::CascadeTwins => (twin, false, 0),
+            PoolConfigDisableScope::SingleConfig => (twin, true, 1),
+        };
+        assert_eq!(
+            state,
+            vec![(original, false, 0), expected_twin],
+            "unexpected post-{scope} state"
+        );
+    }
     Ok(())
 }
 
@@ -1741,7 +1789,7 @@ async fn a_pool_write_on_a_template_being_deleted_takes_no_template_lock() -> Te
 
     let disabled = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        disable_pool_config(&store, config.id),
+        disable_pool_config(&store, config.id, PoolConfigDisableScope::SingleConfig),
     )
     .await
     .map_err(|_| "the disable waited on the deleting template's row")??;
@@ -2030,25 +2078,25 @@ async fn upsert_pool_config_preserves_and_explicitly_resets_disk_capacity() -> T
 
 #[tokio::test(flavor = "current_thread")]
 async fn disable_pool_config_preserves_autoscaler_ownership() -> TestResult {
-    // arrange
-    let db = pg_test_db().await?;
-    let slot = insert_ready_pool_slot_owned_by(&db.pool, PoolConfigOwner::Autoscaler).await?;
-    let store = K8sStore::new(
-        db.pool.clone(),
-        "sandboxes".to_string(),
-        pplx_space_substrate::ActivationClientAttribution::Enabled,
-    );
-    let config_id = slot.config_id;
+    for &scope in PoolConfigDisableScope::ALL {
+        let db = pg_test_db().await?;
+        let slot = insert_ready_pool_slot_owned_by(&db.pool, PoolConfigOwner::Autoscaler).await?;
+        let store = K8sStore::new(
+            db.pool.clone(),
+            "sandboxes".to_string(),
+            pplx_space_substrate::ActivationClientAttribution::Enabled,
+        );
+        let config_id = slot.config_id;
 
-    // act
-    disable_pool_config(&store, config_id).await?;
+        let response = disable_pool_config(&store, config_id, scope).await?;
+        assert_eq!(response.managed_by, PoolConfigOwner::Autoscaler, "{scope}");
 
-    // assert
-    let managed_by = config_with_counts(&db.pool, config_id)
-        .await?
-        .managed_by
-        .as_str();
-    assert_eq!(managed_by, "autoscaler");
+        let managed_by = config_with_counts(&db.pool, config_id)
+            .await?
+            .managed_by
+            .as_str();
+        assert_eq!(managed_by, "autoscaler", "{scope}");
+    }
     Ok(())
 }
 

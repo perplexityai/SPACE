@@ -12,7 +12,9 @@ use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
 use pplx_space_substrate::controller_error::{ControllerError, db_contention_error};
-use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+use pplx_space_substrate::models::{
+    ClusterPoolConfigRequest, ClusterPoolConfigResponse, PoolConfigDisableScope,
+};
 use pplx_space_substrate::{
     AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, PooledExecutionClaim,
     PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
@@ -180,18 +182,30 @@ pub(super) async fn upsert_pool_config(
         .ok_or_else(|| ControllerError::internal("cluster pool config missing after upsert"))
 }
 
-/// Disable pool config `id`. An original's disable also disables the config
-/// for the same shape on every one of its twins, in the same transaction.
-/// Creates of the build may resolve to any twin, and claim only that twin's
-/// slots ([`upsert_pool_config`] writes the twin they resolve to when it
-/// runs), and the twin they resolve to can change after an upsert, when the
-/// default moves or the gate leaves `on`. A disable that reached only the
-/// twin resolving now would leave an earlier twin's config warming slots
-/// that nothing disables. Where the build has no twins, it disables only
-/// `id`, as before twins.
+/// Disable pool config `id` according to `scope`.
+///
+/// [`PoolConfigDisableScope::CascadeTwins`] also disables the config for the
+/// same shape on every twin when `id` belongs to a release in its build's
+/// original environment, in the same transaction. Creates of the build may
+/// resolve to any twin and claim only that twin's slots ([`upsert_pool_config`]
+/// writes the twin they resolve to when it runs), and the twin they resolve to
+/// can change after an upsert when the default moves or the gate leaves `on`.
+/// A cascading disable reaches every twin so an earlier twin's config isn't
+/// left warming slots that nothing disables.
+///
+/// [`PoolConfigDisableScope::SingleConfig`] retires only `id` (`enabled = false`,
+/// `target_ready_slots = 0`, preserving `managed_by`), leaving active twins on
+/// the target environment warming and serving creates while the retired
+/// environment's release drains. Both scopes take the template share lock
+/// before touching `id`: an in-flight twin insert holds the template row
+/// `FOR NO KEY UPDATE` while inserting the twin and copying manual configs, so
+/// `CascadeTwins` sees the committed twin and disables its copy too, while
+/// `SingleConfig` lets an in-flight twin insert copy `id`'s pre-retire enabled
+/// settings before `id` is retired.
 pub(super) async fn disable_pool_config(
     store: &K8sStore,
     id: Uuid,
+    scope: PoolConfigDisableScope,
 ) -> Result<ClusterPoolConfigResponse, ControllerError> {
     let disable_error = |err: pplx_space_cluster_pool::PoolError| {
         pool_store_error("failed to disable cluster pool config", &err)
@@ -202,9 +216,9 @@ pub(super) async fn disable_pool_config(
         .await
         .map_err(|err| db_contention_error("failed to start transaction", &err))?;
     // Before the config's row, as the upsert takes it: a twin insert holds
-    // the template's row and then locks the twin's config rows, and a twin
-    // it hasn't committed yet is one this disable's read of the twins below
-    // can't see.
+    // the template's row and then locks the twin's config rows, so taking this
+    // first keeps one lock order across both paths and serializes against an
+    // uncommitted twin insert + manual-config copy.
     if let Some(template_name) = store.pool_config_template(&mut tx, id).await? {
         store
             .lock_template_against_twin_inserts(&mut tx, &template_name)
@@ -214,33 +228,35 @@ pub(super) async fn disable_pool_config(
         .await
         .map_err(disable_error)?
         .ok_or_else(|| ControllerError::not_found("cluster pool config not found"))?;
-    // Only the disable of a release in its build's original environment
-    // reaches the twins, as only such a release's upsert passes its change
-    // on ([`upsert_pool_config`]): a superseded
-    // twin's config, disabled to stop warming slots nobody claims, leaves the
-    // twin creates use and the original alone. The original is the one
-    // resolution picks, across both spellings of the hash.
-    let initial_environment =
-        pplx_space_execution_catalog::catalog::initial_environment_reference();
-    let twin_of = pplx_space_template_release_store::twin_original(
-        &mut tx,
-        disabled.template_release_id,
-        initial_environment,
-    )
-    .await
-    .map_err(|err| db_contention_error("failed to read the release's original", &err))?;
-    if twin_of.is_none() {
-        let twins = pplx_space_template_release_store::twin_releases(
+    if scope.cascades_to_twins() {
+        // Only the disable of a release in its build's original environment
+        // reaches the twins, as only such a release's upsert passes its change
+        // on ([`upsert_pool_config`]): a superseded twin's config, disabled to
+        // stop warming slots nobody claims, leaves the twin creates use and
+        // the original alone. The original is the one resolution picks, across
+        // both spellings of the hash.
+        let initial_environment =
+            pplx_space_execution_catalog::catalog::initial_environment_reference();
+        let twin_of = pplx_space_template_release_store::twin_original(
             &mut tx,
             disabled.template_release_id,
             initial_environment,
         )
         .await
-        .map_err(|err| db_contention_error("failed to read the release's twins", &err))?;
-        for twin in twins {
-            WarmPoolStore::disable_shape_config(&mut tx, twin, &disabled)
-                .await
-                .map_err(disable_error)?;
+        .map_err(|err| db_contention_error("failed to read the release's original", &err))?;
+        if twin_of.is_none() {
+            let twins = pplx_space_template_release_store::twin_releases(
+                &mut tx,
+                disabled.template_release_id,
+                initial_environment,
+            )
+            .await
+            .map_err(|err| db_contention_error("failed to read the release's twins", &err))?;
+            for twin in twins {
+                WarmPoolStore::disable_shape_config(&mut tx, twin, &disabled)
+                    .await
+                    .map_err(disable_error)?;
+            }
         }
     }
     tx.commit()

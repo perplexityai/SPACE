@@ -315,3 +315,100 @@ fn disk_io_capability_rejects_a_partial_cluster_ceiling() {
 
     assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[test]
+fn parse_warm_pool_action_accepts_known_actions_and_classifies_rejections() {
+    let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+    for &action in WarmPoolAction::ALL {
+        let (parsed_id, parsed_action) = parse_warm_pool_action(&format!("{id}:{action}")).unwrap();
+        assert_eq!(parsed_id, id);
+        assert_eq!(parsed_action, action);
+    }
+
+    for (spec, expected_status) in [
+        (
+            "11111111-1111-1111-1111-111111111111",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("not-a-uuid:retire", StatusCode::BAD_REQUEST),
+        (
+            "11111111-1111-1111-1111-111111111111:",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "11111111-1111-1111-1111-111111111111:disable",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, _) = parse_warm_pool_action(spec).unwrap_err();
+        assert_eq!(status, expected_status, "{spec}");
+    }
+}
+
+/// Pins the router delta over `pool::tests`: `POST /warm-pools/{id}:retire`
+/// enforces operator auth before parsing `spec`, `DELETE /warm-pools/{spec}`
+/// rejects action suffixes, Direct answers 501 (`Cluster pool configs` gap row
+/// in `crates/l40_api/substrate/direct/src/lib.rs`), and Kubernetes dispatches
+/// `retire_cluster_pool_config` to `pool::disable_pool_config`.
+#[tokio::test]
+async fn warm_pool_retire_route_enforces_operator_auth_and_dispatches_action() -> TestResult {
+    use crate::routes::admin::test_fixtures::admin_router_harness;
+    use axum::http::Method;
+
+    let Some(h) = admin_router_harness().await? else {
+        return Ok(());
+    };
+    let id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+
+    // Non-operators are refused before path/UUID parsing.
+    h.assert_refused_to_non_operators(Method::POST, "/warm-pools/not-a-uuid:retire", None)
+        .await;
+
+    // `DELETE` on the shared `{spec}` route still requires a bare UUID.
+    let (delete_colon_status, _) = h
+        .as_operator(
+            Method::DELETE,
+            &format!("/warm-pools/{id}:retire"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(delete_colon_status, StatusCode::BAD_REQUEST);
+
+    // `POST` without `:retire` is rejected with 400; `:retire` reaches the
+    // substrate adapter (Direct answers 501 per its `Cluster pool configs` gap).
+    let (bare_post_status, _) = h
+        .as_operator(Method::POST, &format!("/warm-pools/{id}"), &[], None)
+        .await;
+    assert_eq!(bare_post_status, StatusCode::BAD_REQUEST);
+
+    let (retire_status, body) = h
+        .as_operator(Method::POST, &format!("/warm-pools/{id}:retire"), &[], None)
+        .await;
+    assert_eq!(retire_status, StatusCode::NOT_IMPLEMENTED, "{body}");
+
+    #[cfg(feature = "kubernetes")]
+    {
+        use crate::routes::admin::test_fixtures::admin_router_harness_with;
+
+        let Some(k8s_h) = admin_router_harness_with(|state| {
+            let pool = state.pool.clone();
+            let substrate = crate::controllers::substrate::Substrate::from_kubernetes(
+                crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+                    pool.clone(),
+                ),
+            );
+            state.template_controller =
+                crate::controllers::template::TemplateController::new(substrate, pool);
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        let (k8s_status, k8s_body) = k8s_h
+            .as_operator(Method::POST, &format!("/warm-pools/{id}:retire"), &[], None)
+            .await;
+        assert_eq!(k8s_status, StatusCode::NOT_FOUND, "{k8s_body}");
+    }
+    Ok(())
+}

@@ -43,7 +43,7 @@ use time::OffsetDateTime;
 use tonic::transport::Endpoint;
 use uuid::Uuid;
 
-use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+use crate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse, PoolConfigDisableScope};
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
 
 use pplx_space_postgres_pool::{Db, Executor};
@@ -1692,6 +1692,7 @@ pub trait SubstrateAdapter: Send + Sync {
     async fn disable_pool_config(
         &self,
         _id: Uuid,
+        _scope: PoolConfigDisableScope,
     ) -> Result<ClusterPoolConfigResponse, ControllerError> {
         Err(SubstrateError::Unsupported {
             message: "cluster pools are not supported by this substrate".to_string(),

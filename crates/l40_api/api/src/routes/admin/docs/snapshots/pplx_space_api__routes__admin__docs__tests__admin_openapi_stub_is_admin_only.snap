@@ -251,5 +251,8 @@ expression: paths_by_method
   ],
   "/warm-pools/{pool_id}": [
     "delete"
+  ],
+  "/warm-pools/{pool_id}:retire": [
+    "post"
   ]
 }

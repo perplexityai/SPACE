@@ -6,7 +6,7 @@ use pplx_space_node_model::NodeAddress;
 use pplx_space_template_model::TemplateReference;
 use reqwest::{StatusCode, header};
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -232,10 +232,13 @@ impl AdminClient {
         ))
     }
 
-    /// Disable one warm-pool config through
-    /// `DELETE /admin/api/v1/warm-pools/{pool_id}`. `pool_ref` must be the
-    /// config's full UUID (see [`parse_warm_pool_id`]); the server disables
-    /// that one row and returns it, or answers 404 when no config has the ID.
+    /// Disable a warm-pool config through `DELETE /admin/api/v1/warm-pools/{pool_id}`.
+    ///
+    /// `pool_ref` must be the config's full UUID (see [`parse_warm_pool_id`]).
+    /// When the config belongs to a release in its build's original
+    /// environment, the server also disables same-shape configs across its
+    /// twins; use [`Self::retire_warm_pool`] to retire one config without
+    /// cascading to twins.
     pub(crate) async fn disable_warm_pool(
         &self,
         pool_ref: &str,
@@ -256,6 +259,33 @@ impl AdminClient {
         Ok(render_warm_pool_config(
             &config,
             &format!("DELETE {ADMIN_API_PREFIX}/warm-pools/{id}"),
+        ))
+    }
+
+    /// Retire one warm-pool config without cascading to twins through
+    /// `POST /admin/api/v1/warm-pools/{pool_id}:retire`.
+    ///
+    /// `pool_ref` must be the config's full UUID (see [`parse_warm_pool_id`]).
+    pub(crate) async fn retire_warm_pool(
+        &self,
+        pool_ref: &str,
+        json: bool,
+    ) -> Result<String, CliError> {
+        let id = parse_warm_pool_id(pool_ref)?;
+        let body = self
+            .send(self.http.post(warm_pool_retire_url(&self.base_url, id)))
+            .await?;
+        if json {
+            return Ok(body);
+        }
+        let config: WarmPoolConfigResponse = serde_json::from_str(&body).map_err(|err| {
+            CliError::Decode(format!(
+                "could not parse /admin/api/v1/warm-pools/{{pool_id}}:retire response: {err}"
+            ))
+        })?;
+        Ok(render_warm_pool_config(
+            &config,
+            &format!("POST {ADMIN_API_PREFIX}/warm-pools/{id}:retire"),
         ))
     }
 
@@ -559,6 +589,11 @@ pub(crate) fn warm_pools_url(base_url: &str) -> String {
 /// Build `{base}/admin/api/v1/warm-pools/{pool_id}`.
 pub(crate) fn warm_pool_url(base_url: &str, pool_id: Uuid) -> String {
     format!("{}/{pool_id}", warm_pools_url(base_url))
+}
+
+/// Build `{base}/admin/api/v1/warm-pools/{pool_id}:retire`.
+pub(crate) fn warm_pool_retire_url(base_url: &str, pool_id: Uuid) -> String {
+    format!("{}:retire", warm_pool_url(base_url, pool_id))
 }
 
 /// Build `{base}/admin/api/v1/nodes` with the optional list filters appended as
@@ -948,20 +983,75 @@ fn opt_display<T: std::fmt::Display>(value: Option<&T>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-#[derive(Debug, Serialize)]
+/// Who owns a warm-pool config row on `/admin/api/v1/warm-pools`.
+///
+/// Closed enum matching `PoolConfigOwner` on the server so an unrecognized
+/// wire value fails decoding instead of silently folding into a default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WarmPoolConfigOwner {
+    Manual,
+    Autoscaler,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Error)]
+#[error("unsupported warm-pool config owner {0:?}")]
+pub(crate) struct WarmPoolConfigOwnerParseError(String);
+
+impl WarmPoolConfigOwner {
+    #[cfg(test)]
+    pub(crate) const ALL: &'static [Self] = &[Self::Manual, Self::Autoscaler];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Autoscaler => "autoscaler",
+        }
+    }
+}
+
+impl fmt::Display for WarmPoolConfigOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WarmPoolConfigOwner {
+    type Err = WarmPoolConfigOwnerParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "manual" => Ok(Self::Manual),
+            "autoscaler" => Ok(Self::Autoscaler),
+            other => Err(WarmPoolConfigOwnerParseError(other.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct WarmPoolConfigRequest {
     pub(crate) template_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) template_release_id: Option<Uuid>,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disk_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) reset_disk_to_template_default: bool,
     pub(crate) target_ready_slots: u32,
     pub(crate) refill_per_tick: u32,
     pub(crate) max_warming_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) namespace: Option<String>,
     pub(crate) enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) encryptable: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct WarmPoolConfigResponse {
     pub(crate) id: Uuid,
     pub(crate) template_release_id: Uuid,
@@ -969,11 +1059,16 @@ pub(crate) struct WarmPoolConfigResponse {
     pub(crate) content_hash: String,
     pub(crate) vcpu: u32,
     pub(crate) memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disk_mib: Option<u32>,
     pub(crate) target_ready_slots: u32,
     pub(crate) refill_per_tick: u32,
     pub(crate) max_warming_slots: u32,
     pub(crate) namespace: String,
     pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) encryptable: bool,
+    pub(crate) managed_by: WarmPoolConfigOwner,
     pub(crate) warming_slots: u32,
     pub(crate) ready_slots: u32,
     pub(crate) claimed_slots: u32,
@@ -991,18 +1086,21 @@ fn decode_warm_pools(body: &str) -> Result<Vec<WarmPoolConfigResponse>, CliError
 
 /// Render `config` with `endpoint` naming the call that produced it.
 pub(crate) fn render_warm_pool_config(config: &WarmPoolConfigResponse, endpoint: &str) -> String {
-    let fields: [(&str, String); 17] = [
+    let fields: [(&str, String); 20] = [
         ("ID", config.id.to_string()),
         ("Template Release", config.template_release_id.to_string()),
         ("Template", config.template_name.clone()),
         ("Content Hash", config.content_hash.clone()),
         ("vCPU", config.vcpu.to_string()),
         ("Memory MiB", config.memory_mib.to_string()),
+        ("Disk MiB", opt_num(config.disk_mib)),
         ("Target Ready Slots", config.target_ready_slots.to_string()),
         ("Refill Per Tick", config.refill_per_tick.to_string()),
         ("Max Warming Slots", config.max_warming_slots.to_string()),
         ("Namespace", config.namespace.clone()),
         ("Enabled", config.enabled.to_string()),
+        ("Encryptable", config.encryptable.to_string()),
+        ("Managed By", config.managed_by.to_string()),
         ("Warming Slots", config.warming_slots.to_string()),
         ("Ready Slots", config.ready_slots.to_string()),
         ("Claimed Slots", config.claimed_slots.to_string()),
@@ -1029,16 +1127,32 @@ pub(crate) fn render_warm_pool_table(configs: &[WarmPoolConfigResponse]) -> Stri
     let mut table = Table::new();
     table.load_style(UTF8_FULL_CONDENSED);
     table.set_header([
-        "ID", "TEMPLATE", "HASH", "VCPU", "MEM", "TARGET", "WARMING", "READY", "CLAIMED", "REFILL",
-        "MAX WARM", "ENABLED",
+        "ID",
+        "RELEASE",
+        "TEMPLATE",
+        "HASH",
+        "VCPU",
+        "MEM",
+        "DISK",
+        "TARGET",
+        "WARMING",
+        "READY",
+        "CLAIMED",
+        "REFILL",
+        "MAX WARM",
+        "ENABLED",
+        "ENCRYPTABLE",
+        "MANAGED BY",
     ]);
     for config in configs {
         table.add_row([
             short_id(config.id),
+            short_id(config.template_release_id),
             config.template_name.clone(),
             short_hash(&config.content_hash),
             config.vcpu.to_string(),
             config.memory_mib.to_string(),
+            opt_num(config.disk_mib),
             config.target_ready_slots.to_string(),
             config.warming_slots.to_string(),
             config.ready_slots.to_string(),
@@ -1046,6 +1160,8 @@ pub(crate) fn render_warm_pool_table(configs: &[WarmPoolConfigResponse]) -> Stri
             config.refill_per_tick.to_string(),
             config.max_warming_slots.to_string(),
             config.enabled.to_string(),
+            config.encryptable.to_string(),
+            config.managed_by.to_string(),
         ]);
     }
     table.to_string()
@@ -1137,12 +1253,14 @@ fn render_warm_pool_matches(configs: &[&WarmPoolConfigResponse]) -> String {
         .iter()
         .map(|config| {
             format!(
-                "{} {} {} vcpu={} memory_mib={}",
+                "{} release={} {} {} vcpu={} memory_mib={} disk_mib={}",
                 config.id,
+                config.template_release_id,
                 config.template_name,
                 config.content_hash,
                 config.vcpu,
-                config.memory_mib
+                config.memory_mib,
+                opt_num(config.disk_mib),
             )
         })
         .collect::<Vec<_>>()
