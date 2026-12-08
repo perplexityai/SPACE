@@ -886,10 +886,15 @@ impl SandboxManagerService {
         };
 
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
-        let effective_shape = super::create_support::effective_shape_from_sandbox(
-            std::path::Path::new(CACHE_DIR),
-            &sandbox,
-        );
+        let effective_shape =
+            if sandbox.state.is_unowned(SandboxState::Started) && sandbox.pid.is_some() {
+                super::create_support::effective_shape_from_sandbox(
+                    std::path::Path::new(CACHE_DIR),
+                    &sandbox,
+                )
+            } else {
+                None
+            };
         Ok(Response::new(WakeResponse {
             sandbox_id,
             transition: transition as i32,

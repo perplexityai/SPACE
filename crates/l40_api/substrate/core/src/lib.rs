@@ -225,6 +225,32 @@ impl EffectiveSandboxShape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreExecutionOutcome {
+    pub completion: ActivationCompletion,
+    pub effective_shape: Option<EffectiveSandboxShape>,
+}
+
+impl RestoreExecutionOutcome {
+    pub const fn owned(effective_shape: Option<EffectiveSandboxShape>) -> Self {
+        Self {
+            completion: ActivationCompletion::Owned,
+            effective_shape,
+        }
+    }
+
+    pub const fn from_completion(completion: ActivationCompletion) -> Self {
+        Self {
+            completion,
+            effective_shape: None,
+        }
+    }
+
+    pub fn should_finalize_lifecycle(self) -> bool {
+        self.completion.should_finalize_lifecycle()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionActivation {
     pub binding: ExecutionBinding,
@@ -1448,7 +1474,7 @@ pub trait SubstrateAdapter: Send + Sync {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError>;
+    ) -> Result<RestoreExecutionOutcome, SubstrateError>;
 
     /// Verify, and repair where the substrate can, that a `restoring`
     /// sandbox's active execution is routable before a caller converges the
@@ -1703,7 +1729,7 @@ pub trait SubstrateAdapter: Send + Sync {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError>;
+    ) -> Result<Option<EffectiveSandboxShape>, ControllerError>;
 
     async fn list_pool_configs(&self) -> Result<Vec<ClusterPoolConfigResponse>, ControllerError> {
         Err(SubstrateError::Unsupported {

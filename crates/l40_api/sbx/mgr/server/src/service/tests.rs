@@ -6671,17 +6671,6 @@ pub(crate) mod service_tests {
             local_artifact_id: None,
             volume_encryption: false,
         });
-        let shape = effective_shape.expect("resolved effective shape");
-        pplx_space_events::emit_sandbox_event(
-            &sandbox_id,
-            pplx_space_events::SandboxEventType::CreateCompleted,
-            pplx_space_events::SandboxEventSource::Api,
-            pplx_space_events::SandboxEventDetails::default()
-                .vcpu("4")
-                .memory_mib(requested_memory_mib.to_string())
-                .disk_mib("10240")
-                .with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib),
-        );
         drop(guard);
 
         let events = capture.events.lock().unwrap();
@@ -6709,24 +6698,99 @@ pub(crate) mod service_tests {
             activated.get("effective_disk_mib").map(String::as_str),
             Some("10240")
         );
+    }
 
-        let created = events
-            .iter()
-            .find(|event| {
-                event
-                    .get("event_type")
-                    .is_some_and(|value| value == "create_completed")
-            })
-            .expect("create_completed event");
-        assert_eq!(created.get("memory_mib").map(String::as_str), Some("8192"));
+    #[test]
+    fn effective_shape_from_sandbox_uses_measured_disk_and_omits_when_unmeasured() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+        crate::db::insert_sandbox(
+            &conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &uuid8,
+                state: SandboxState::Started.into(),
+                template: "base",
+                template_hash: Some("sha256:test"),
+                user: &TEMPLATE_MANAGER_SANDBOX_OWNER,
+                runtime: RuntimeKind::Firecracker.as_str(),
+                snapshots_enabled: false,
+                rootfs_size_mb: Some(4096),
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+        )
+        .unwrap();
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+
+        // No backing rootfs.ext4 on disk: effective_disk_mib must be omitted
+        // rather than falling back to the requested rootfs_size_mb.
         assert_eq!(
-            created.get("effective_memory_mib").map(String::as_str),
-            Some("3968")
+            super::create_support::effective_shape_from_sandbox(dir.path(), &sandbox),
+            None
         );
-        assert_ne!(
-            created.get("memory_mib"),
-            created.get("effective_memory_mib")
-        );
+
+        // Backing rootfs.ext4 present: effective_disk_mib reports measured size.
+        let instance_dir = dir.path().join(&id).join("instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let rootfs = instance_dir.join("rootfs.ext4");
+        let file = std::fs::File::create(&rootfs).unwrap();
+        file.set_len(6 * 1024 * 1024).unwrap();
+        let shape = super::create_support::effective_shape_from_sandbox(dir.path(), &sandbox)
+            .expect("measured disk size should produce an effective shape");
+        assert_eq!(shape.disk_mib, Some(6));
+        assert_eq!(shape.vcpu, None);
+        assert_eq!(shape.memory_mib, None);
+    }
+
+    #[tokio::test]
+    async fn nonblocking_wake_in_starting_state_omits_effective_shape() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+        crate::db::insert_sandbox(
+            &conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &uuid8,
+                state: SandboxState::Starting.into(),
+                template: "base",
+                template_hash: Some("sha256:test"),
+                user: &TEMPLATE_MANAGER_SANDBOX_OWNER,
+                runtime: RuntimeKind::Firecracker.as_str(),
+                snapshots_enabled: false,
+                rootfs_size_mb: Some(10240),
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+        )
+        .unwrap();
+        let service = service_for_teardown_test(conn);
+        let response = service
+            .wake_with_start_config(id.clone(), None, WakeStartConfig::default(), false, None)
+            .await
+            .expect("nonblocking wake on Starting sandbox should succeed");
+        assert_eq!(response.into_inner().effective_shape, None);
     }
 
     #[test]

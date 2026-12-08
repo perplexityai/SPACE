@@ -388,19 +388,22 @@ impl SandboxManagerService {
                     // Pool members were fully started and paused after readiness before
                     // adoption. Do not spend create --blocking latency on a fresh guest
                     // probe here; resume_sandbox is the handoff point.
-                    self.resume(internal_request(ResumeRequest {
-                        activation_auto_lifecycle: None,
-                        expected_execution_generation: None,
-                        sandbox_id: sbx_id.clone(),
-                        blocking: false,
-                        ready_timeout_secs: None,
-                    }))
-                    .await?;
+                    let resume_resp = self
+                        .resume(internal_request(ResumeRequest {
+                            activation_auto_lifecycle: None,
+                            expected_execution_generation: None,
+                            sandbox_id: sbx_id.clone(),
+                            blocking: false,
+                            ready_timeout_secs: None,
+                        }))
+                        .await?;
                     let sandbox = self.lookup_sandbox(&sbx_id)?;
-                    let effective_shape = super::create_support::effective_shape_from_sandbox(
-                        std::path::Path::new(CACHE_DIR),
-                        &sandbox,
-                    );
+                    let effective_shape = resume_resp.into_inner().effective_shape.or_else(|| {
+                        super::create_support::effective_shape_from_sandbox(
+                            std::path::Path::new(CACHE_DIR),
+                            &sandbox,
+                        )
+                    });
                     let log_path = format!("{RUN_DIR}/{}/fc.log", sbx_id);
                     let namespace = format!("sns-{}", sandbox.uuid8);
                     return Ok(Response::new(CreateResponse {

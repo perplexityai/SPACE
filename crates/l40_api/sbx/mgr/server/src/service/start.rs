@@ -3048,9 +3048,8 @@ impl SandboxManagerService {
         }
         drop(activation_fence);
         drop(activation_lock_owner);
-        let effective_disk_mib = sandbox
-            .rootfs_size_mb
-            .or_else(|| super::cache_cleanup::rootfs_size_mb(std::path::Path::new(CACHE_DIR), id));
+        let effective_disk_mib =
+            super::cache_cleanup::rootfs_size_mb(std::path::Path::new(CACHE_DIR), id);
         let effective_shape = super::create_support::effective_shape_opt(
             Some(vcpu),
             Some(mem_mib),

@@ -1647,7 +1647,7 @@ impl super::lifecycle_controller::LifecycleController {
                             wake_completion::redrive_budget(),
                         ));
                     }
-                    let completion = match self
+                    let restore_outcome = match self
                         .substrate
                         .restore_execution(
                             metric_identity,
@@ -1662,7 +1662,7 @@ impl super::lifecycle_controller::LifecycleController {
                         )
                         .await
                     {
-                        Ok(completion) => completion,
+                        Ok(outcome) => outcome,
                         Err(err) => {
                             completion_guard.defuse();
                             crate::metrics::sandbox::api::lifecycle_error(
@@ -1681,7 +1681,7 @@ impl super::lifecycle_controller::LifecycleController {
                             return Err(ControllerError::from(err));
                         }
                     };
-                    if !completion.should_finalize_lifecycle() {
+                    if !restore_outcome.should_finalize_lifecycle() {
                         completion_guard.defuse();
                         requested_kind = None;
                         return Ok(body);
@@ -1760,9 +1760,7 @@ impl super::lifecycle_controller::LifecycleController {
                         typed_id,
                         action.completed_event(),
                         action,
-                        SandboxEventDetails::default()
-                            .with_to_state("started")
-                            .placement("on_node"),
+                        restore_completed_event_details(restore_outcome.effective_shape),
                     );
                     Ok((None, body))
                 }
@@ -2294,6 +2292,43 @@ mod tests;
 // relies on: a drain-phase node referenced via *either* `active_node_id` or
 // `target_node_id` must surface a 409 / `Some(phase)`. Plain `cargo test` skips
 // these require Docker because the shared fixture starts a Postgres testcontainer.
+fn restore_completed_event_details(
+    effective_shape: Option<pplx_space_substrate::EffectiveSandboxShape>,
+) -> SandboxEventDetails {
+    let mut details = SandboxEventDetails::default()
+        .with_to_state("started")
+        .placement("on_node");
+    if let Some(shape) = effective_shape {
+        details = details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
+    }
+    details
+}
+
+#[cfg(test)]
+mod restore_effective_shape_tests {
+    use super::*;
+
+    #[test]
+    fn restore_completed_details_carries_effective_shape_when_present() {
+        let with_shape =
+            restore_completed_event_details(Some(pplx_space_substrate::EffectiveSandboxShape {
+                vcpu: Some(4),
+                memory_mib: Some(3968),
+                disk_mib: Some(10240),
+            }));
+        assert_eq!(with_shape.to_state.as_deref(), Some("started"));
+        assert_eq!(with_shape.placement.as_deref(), Some("on_node"));
+        assert_eq!(with_shape.effective_vcpu.as_deref(), Some("4"));
+        assert_eq!(with_shape.effective_memory_mib.as_deref(), Some("3968"));
+        assert_eq!(with_shape.effective_disk_mib.as_deref(), Some("10240"));
+
+        let without_shape = restore_completed_event_details(None);
+        assert_eq!(without_shape.effective_vcpu, None);
+        assert_eq!(without_shape.effective_memory_mib, None);
+        assert_eq!(without_shape.effective_disk_mib, None);
+    }
+}
+
 #[cfg(test)]
 mod drain_guard_postgres_tests;
 

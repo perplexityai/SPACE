@@ -640,9 +640,7 @@ pub(super) fn effective_shape_from_sandbox(
         .and_then(|meta| meta.guest_memory)
         .and_then(|mem| u32::try_from(mem.as_mib_floor()).ok())
         .filter(|mib| *mib > 0);
-    let disk_mib = sandbox
-        .rootfs_size_mb
-        .or_else(|| super::cache_cleanup::rootfs_size_mb(cache_dir, &sandbox.id));
+    let disk_mib = super::cache_cleanup::rootfs_size_mb(cache_dir, &sandbox.id);
     effective_shape_opt(vcpu, memory_mib, disk_mib)
 }
 

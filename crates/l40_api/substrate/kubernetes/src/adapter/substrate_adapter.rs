@@ -572,7 +572,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: pplx_space_substrate::RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         // User-API restore is always to `Started` — the HTTP wake/restore
         // contract returns a running sandbox. Only the drain pipeline's
         // `restore_evacuated_execution` opts into `Paused`.
@@ -586,6 +586,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
             ),
         )
         .await
+        .map(pplx_space_substrate::RestoreExecutionOutcome::from_completion)
     }
 
     async fn ensure_routable_execution(
@@ -1015,7 +1016,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
         self.execute_prepare_pooled_execution(
             metric_identity,
             request,
@@ -1025,6 +1026,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
             timeout,
         )
         .await
+        .map(|()| None)
     }
 
     async fn list_pool_configs(&self) -> Result<Vec<ClusterPoolConfigResponse>, ControllerError> {
