@@ -1986,7 +1986,6 @@ class KindHarness:
         self._redis_fault_clear_ready: bool = False
         self._node_ctl_lease_ownership: _LeaseOwnership | None = None
         self._node_manager_lease_ownership: _LeaseOwnership | None = None
-        self._node_manager_lease_ownership: _LeaseOwnership | None = None
         # The public API autoscaler's bounds before `scale_public_api` pinned
         # them: (name, uid, minReplicas, maxReplicas).
         self._public_api_autoscaler_bounds: tuple[str, str, int, int] | None = None

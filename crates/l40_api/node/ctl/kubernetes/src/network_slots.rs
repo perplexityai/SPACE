@@ -57,7 +57,9 @@ pub async fn reconcile_network_slot_capacity(
     memory_clamp: bool,
     applied: &AppliedNetworkSlotCapacity,
 ) -> Result<(), NetworkSlotCapacityReconcileError> {
-    // A timed-out patch leaves `applied` untouched, so the next pass re-applies.
+    // A patch cut off here still leaves `applied` at the value it attempted
+    // (recorded before the request), so the next pass skips only once the
+    // watched Node shows that value, and re-applies otherwise.
     tokio::time::timeout(
         NETWORK_SLOT_CAPACITY_RECONCILE_TIMEOUT,
         reconcile_serialized(kube, node_cache, node_name, memory_clamp, applied),
