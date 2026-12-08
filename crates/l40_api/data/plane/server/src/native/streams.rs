@@ -261,8 +261,23 @@ pub(super) fn file_watch_stream_start_http_error(
         "file-watch stream is not available",
         true,
         ResponseOrigin::Node,
-        ResponseKind::BackendTransport,
+        stream_unavailable_kind(error),
     )
+}
+
+/// How an attach that falls through to `503 stream unavailable` is counted.
+/// A status the node answered, such as a refusal while the sandbox suspends,
+/// is a backend status; only a failure before any status came back, the
+/// channel or its transport, is a backend transport failure.
+pub(super) fn stream_unavailable_kind(error: &StreamBridgeError) -> ResponseKind {
+    match error {
+        StreamBridgeError::BackendStatus(status)
+            if crate::state::backend_transport_reset_reason(status).is_none() =>
+        {
+            ResponseKind::BackendStatus
+        }
+        _ => ResponseKind::BackendTransport,
+    }
 }
 
 pub(super) fn process_stream_start_http_error(
@@ -330,7 +345,7 @@ pub(super) fn process_stream_start_http_error(
         "process event stream is not available",
         true,
         ResponseOrigin::Node,
-        ResponseKind::BackendTransport,
+        stream_unavailable_kind(error),
     )
 }
 

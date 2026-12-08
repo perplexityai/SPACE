@@ -4589,6 +4589,54 @@ async fn a_sandbox_not_running_refusal_is_a_final_conflict_on_both_transports() 
 }
 
 #[tokio::test]
+async fn an_unavailable_stream_counts_a_node_status_apart_from_a_transport_failure() {
+    use http_body_util::BodyExt;
+
+    let mut transport = tonic::Status::unknown("synthetic transport error");
+    transport.set_source(Arc::new(tonic::ConnectError(Box::new(
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset"),
+    ))));
+    for (error, kind) in [
+        (
+            StreamBridgeError::BackendStatus(tonic::Status::failed_precondition(
+                "sandbox is not running (suspended); reconnect before guest access",
+            )),
+            ResponseKind::BackendStatus,
+        ),
+        (
+            StreamBridgeError::BackendStatus(tonic::Status::internal("synthetic guest failure")),
+            ResponseKind::BackendStatus,
+        ),
+        (
+            StreamBridgeError::BackendStatus(transport),
+            ResponseKind::BackendTransport,
+        ),
+        (
+            StreamBridgeError::BackendChannel(crate::state::BackendChannelPoolError::Empty),
+            ResponseKind::BackendTransport,
+        ),
+    ] {
+        assert_eq!(stream_unavailable_kind(&error), kind, "{error}");
+        // The answer itself is unchanged: a retryable stream that is not
+        // available yet.
+        for response in [
+            process_stream_start_http_error(&error, SandboxId::new()),
+            file_watch_stream_start_http_error(&error, SandboxId::new()),
+        ] {
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{error}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "stream_unavailable", "{body}");
+            assert_eq!(body["error"]["retryable"], true, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_route_that_is_not_ready_names_when_to_attach_again() {
     let response = route_resolution_http_error(RouteResolutionError::SessionNotReady);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
