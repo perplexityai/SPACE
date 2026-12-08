@@ -646,6 +646,19 @@ pub(super) mod service_tests {
             .allocate_new_lease(ids[2], None, 1024, room)
             .await
             .expect("exactly at the bound admits");
+        let mut status_request = Request::new(crate::proto::NetworkPoolStatusRequest {});
+        status_request.extensions_mut().insert(PeerIdentity::new(
+            users::SPACE_NODECTL.uid,
+            users::SPACE_NODECTL.primary_group.gid,
+            None,
+        ));
+        let status = service
+            .get_network_pool_status(status_request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.vcpu_admission_max_configured_vcpus, 20);
+        assert_eq!(status.vcpu_admission_configured_vcpus, 20);
         assert!(matches!(
             service.allocate_new_lease(refused, None, 1024, 1).await,
             Err(AllocateNewLeaseError::VcpuAdmission(

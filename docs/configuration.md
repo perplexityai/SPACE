@@ -182,9 +182,14 @@ or `[sandbox_cgroup].vcpu_count` when unset) would exceed it. The refusal is
 `RESOURCE_EXHAUSTED` prefixed `node vcpu admission refused:`, handled like a
 memory admission refusal, and is counted by `node_cpu.vcpu_admission.decisions`.
 Leases admitted before a node-manager restart are charged their VM cgroup
-`cpu.max`. The bound counts configuration, not CPU use, and the scheduler does
-not see it. Releases that predate the setting ignore the TOML section, but
-reject the flag.
+`cpu.max` at that point, or the node default when the VM has not launched. The
+bound counts configuration, not CPU use. It does not follow later `UpdateCgroup`
+quota changes, and the scheduler does not see it. Releases that predate the
+setting ignore the TOML section, but reject the flag. A sandbox-manager that
+predates `AllocateRequest.vcpu_count` is charged the node default for every
+sandbox, so enable the bound only after every sandbox-manager sending to the
+node runs a release that sets it and the allocations started by older ones
+have been released.
 
 A node-local cleanup that owns a sandbox is not a lifecycle state. Sandbox
 manager publishes it as `cleanup.state` (`REQUIRED` or `FAILED`) on `State`,
