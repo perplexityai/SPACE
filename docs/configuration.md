@@ -352,10 +352,11 @@ its declared memory from the `space.pplx.net/memory-mib` annotation
 (deduplicated per sandbox by maximum declared memory across its live pods),
 each in-flight reservation contributes the memory recorded for it in Redis, and
 the incoming activation contributes its own declared memory (from the request's
-`memory_mib`, or for a cold create omitting it, from the template release build
-shape). When declared memory is not available — such as an unannotated pod, a
-pending entry written by an older release, or a fork omitting `memory_mib` — it
-falls back to `1024` MiB. The Direct substrate keeps no per-client inventory,
+`memory_mib`, from the sandbox row's `memory_mib` on wakes/rebuilds, or for a
+create omitting `memory_mib`, from the warm pool's configured memory when
+eligible and otherwise the template release build shape). When declared memory
+is not available — such as an unannotated pod, a pending entry written by an
+older release, or a fork omitting `memory_mib` — it falls back to `1024` MiB. The Direct substrate keeps no per-client inventory,
 so the cap admits there. It counts only while
 `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` is on, since pods carry no
 client label otherwise; with it off, every check admits. A Redis error, a cold

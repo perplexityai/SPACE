@@ -1496,16 +1496,42 @@ impl SandboxController {
                     .as_ref()
                     .is_some_and(|admission| admission.live_cap().has_memory_cap()) =>
             {
-                crate::template_inventory_store::release_build_shape(
-                    db,
-                    &template_name,
-                    &resolved_content_hash,
-                    runtime,
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|shape| shape.memory.as_mib_floor())
+                let pool_memory_mib = if self
+                    .lifecycle
+                    .substrate
+                    .capabilities()
+                    .resolves_cold_create_shape
+                    && runtime == RuntimeKind::Firecracker
+                    && matches!(
+                        boot_mode,
+                        CreateBootMode::Pool | CreateBootMode::Fallthrough
+                    ) {
+                    resolve_kubernetes_pool_configured_resources(
+                        db,
+                        template_name.as_str(),
+                        resolved_template_release_id,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|assignment| assignment.resources.memory_mib)
+                    .map(u64::from)
+                } else {
+                    None
+                };
+                match pool_memory_mib {
+                    Some(mib) => Some(mib),
+                    None => crate::template_inventory_store::release_build_shape(
+                        db,
+                        &template_name,
+                        &resolved_content_hash,
+                        runtime,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|shape| shape.memory.as_mib_floor()),
+                }
             }
             None => None,
         };
