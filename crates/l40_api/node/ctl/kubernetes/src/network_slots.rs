@@ -153,8 +153,8 @@ async fn reconcile_serialized(
 /// then fails a bound pod it has not yet admitted with
 /// an `OutOf<resource>` reason, as memory admission would have
 /// refused it. `None` means no memory count: `max_slots` here, though the
-/// reconcile holds the capacity it last advertised instead when node-manager
-/// reports memory unreadable (see [`held_network_slot_capacity`]).
+/// reconcile holds a capacity instead when node-manager reports memory
+/// unreadable (see [`held_network_slot_capacity`]).
 /// While memory is not the binding limit this returns `max_slots`, so the
 /// Node is not re-patched on every memory fluctuation.
 pub(super) fn desired_network_slot_capacity(
@@ -201,18 +201,19 @@ async fn local_network_pool_status(
 /// caller of [`reconcile_network_slot_capacity`].
 pub(super) type AppliedNetworkSlotCapacity = std::sync::Arc<tokio::sync::Mutex<Option<String>>>;
 
-/// Current when the watched Node shows `desired` and this process's last
-/// apply (if any) was `desired` too: a cache still showing an older value
-/// that happens to equal `desired` must not hide a newer apply.
 /// With the clamp on, node-manager reports `memory_admission_unreadable` when
 /// it can't read node memory or its leases, and its allocate path then
 /// refuses new sandboxes. Falling back to `max_slots` would steer pods onto a
 /// node that refuses them, so while the Node shows an advertisement the
-/// capacity is held until a count arrives: this process's last attempt, else
-/// (a fresh process) what the Node shows. Holding the last attempt rather
-/// than the Node's value means a delayed older patch that overwrote it is
-/// patched back (see [`network_slot_capacity_to_apply`]). A node-manager that returns neither a count nor the signal
-/// doesn't measure, and gets `max_slots` like the clamp off. A Node with no
+/// capacity is held until a count arrives. While unreadable it never raises
+/// the advertised capacity: the held value is the lower of this process's
+/// last attempt and what the Node shows (only the Node's, in a fresh
+/// process), so it lowers the Node back to what it last advertised if the
+/// Node shows more (a delayed older patch), and an increase that never landed
+/// is not pushed. A delayed older patch that lowered the Node is held at that
+/// lower value until memory is readable again.
+/// A node-manager that returns neither a count nor the signal doesn't
+/// measure, and gets `max_slots` like the clamp off. A Node with no
 /// advertisement gets `max_slots` too, even when this process attempted one:
 /// that attempt was rejected or the Node was replaced, and holding would
 /// leave it without the resource.
@@ -226,22 +227,41 @@ fn held_network_slot_capacity<'a>(
     if !memory_clamp || memory_admittable_sandboxes.is_some() || !memory_admission_unreadable {
         return None;
     }
-    cached?;
-    applied.or(cached)
+    let cached = cached?;
+    match applied {
+        Some(applied)
+            if applied
+                .parse::<u32>()
+                .ok()
+                .zip(cached.parse::<u32>().ok())
+                .is_some_and(|(applied, cached)| applied < cached) =>
+        {
+            Some(applied)
+        }
+        _ => Some(cached),
+    }
 }
 
-/// The value to patch onto the Node, or `None` when it is already current:
-/// the held capacity when there is one, else the computed one.
+/// The value to patch onto the Node, or `None` when it already shows it. A
+/// held capacity is compared with the Node alone: it is never above what the
+/// Node shows, so a cache behind the last attempt can't make it raise
+/// capacity. Otherwise the computed capacity, by
+/// [`network_slot_capacity_current`].
 fn network_slot_capacity_to_apply<'a>(
     computed: &'a str,
     held: Option<&'a str>,
     applied: Option<&str>,
     cached: Option<&str>,
 ) -> Option<&'a str> {
-    let desired = held.unwrap_or(computed);
-    (!network_slot_capacity_current(cached, applied, desired)).then_some(desired)
+    if let Some(held) = held {
+        return (cached != Some(held)).then_some(held);
+    }
+    (!network_slot_capacity_current(cached, applied, computed)).then_some(computed)
 }
 
+/// Current when the watched Node shows `desired` and this process's last
+/// apply (if any) was `desired` too: a cache still showing an older value
+/// that happens to equal `desired` must not hide a newer apply.
 fn network_slot_capacity_current(
     cached: Option<&str>,
     applied: Option<&str>,

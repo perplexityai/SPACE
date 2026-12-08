@@ -113,13 +113,20 @@ fn clamped_capacity_is_held_while_memory_is_unreadable() {
 }
 
 #[test]
-fn held_capacity_is_patched_back_over_a_delayed_older_patch() {
+fn held_capacity_is_never_raised_and_is_lowered_back_over_a_delayed_patch() {
     // This process last applied 0; a delayed patch to 40 landed after it.
     // Memory is unreadable, so 0 is held and patched back.
     let held = held_network_slot_capacity(true, None, true, Some("0"), Some("40"));
     assert_eq!(
         network_slot_capacity_to_apply("64", held, Some("0"), Some("40")),
         Some("0")
+    );
+    // This process last attempted 40, which never landed; the Node shows 0.
+    // Memory is unreadable, so capacity is not raised: no patch.
+    let held = held_network_slot_capacity(true, None, true, Some("40"), Some("0"));
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held, Some("40"), Some("0")),
+        None
     );
     // A fresh process has no attempt of its own and holds what the Node shows.
     let held = held_network_slot_capacity(true, None, true, None, Some("40"));
