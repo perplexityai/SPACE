@@ -961,9 +961,8 @@ async fn hold_org_quota_lock(
     Ok(admission)
 }
 
-/// Wait until some backend waits on an advisory lock, as a create queued
-/// on a held quota lock does.
-#[cfg(feature = "kubernetes")]
+/// Wait until some backend waits on an advisory lock, such as a quota or
+/// idempotency-key lock another transaction holds.
 async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestDbResult<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -981,7 +980,7 @@ async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestDbResult<()> {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("no create waited on the quota lock".into());
+            return Err("no backend waited on an advisory lock".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
