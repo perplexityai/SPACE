@@ -1,8 +1,7 @@
 //! System-template builds, release resolution, and `:latest` tag promotion.
 use super::super::build_runner::{BuildEnvelope, PendingBuildJob, extract_conflict_job_id};
 use super::guards::{TRANSIENT_RETRIES, is_transient_error};
-use super::{BUILD_POLL, Ctx, ExtraRebuiltSpec, PendingLatestRollback, RebuiltTemplateRelease};
-use super::{RelRows, Res, bad_arg, env_for, mk_rel, record_rebuilt_release, unsup};
+use super::*;
 use crate::admin_client::{CliError, interpret_response};
 use crate::runtime::decode;
 use crate::runtime::upgrade::guards::{TemplateReleaseRow, api_err, error_is_retryable_conflict};
@@ -42,10 +41,10 @@ fn is_reservation_conflict(body: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return true;
     };
-    let arr = v.get("details").and_then(Value::as_array);
-    let is_res = |d: &Value| d.get("key").and_then(Value::as_str) == Some("reserved_at");
-    let has_res = arr.is_some_and(|a| a.iter().any(is_res));
-    error_is_retryable_conflict(body) || has_res || extract_conflict_job_id(body).is_some()
+    let k = |d: &Value| d.get("key").and_then(Value::as_str) == Some("reserved_at");
+    let a = v.get("details").and_then(Value::as_array);
+    let r = a.is_some_and(|x| x.iter().any(k)) || extract_conflict_job_id(body).is_some();
+    error_is_retryable_conflict(body) || r
 }
 async fn has_active_build(ctx: Ctx<'_>, tpl: SystemTemplate, id: BuildRunId) -> Res<bool> {
     let p1 = format!("/templates/{tpl}/builds/{id}");
@@ -133,22 +132,19 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
     let (tpl, base_hash, timeout) = a;
     ctx.check_interrupted()?;
     let (env, dl) = (ctx.args.environment, Instant::now() + timeout);
-    let parse_b = |h| format!("seed@{h}").parse::<TemplateReference>();
-    let base = base_hash
-        .map(parse_b)
-        .transpose()
-        .map_err(|e| CliError::Argument(e.to_string()))?;
+    let b_tmo = || format!("timed out during {tpl} build");
+    let b_res = base_hash
+        .map(|h| format!("seed@{h}").parse::<TemplateReference>())
+        .transpose();
+    let base = b_res.map_err(|e| CliError::Argument(e.to_string()))?;
     let is_act = |j: &&PendingBuildJob| j.terminal_state.is_none() && j.template == tpl && !j.drill;
+    let ok_r =
+        |e: &PendingBuildJob| (e.environment, &e.base) == (env, &base) && e.publish_tags.is_empty();
     let (mut pending, mut resumed) = match st.pending_build_jobs.iter().find(is_act).cloned() {
-        Some(ex) if (ex.environment, &ex.base) == (env, &base) && ex.publish_tags.is_empty() => {
-            (ex, true)
-        }
-        Some(ex) => {
-            let (ee, eb) = (ex.environment, ex.base);
-            return unsup!("unfinished {tpl} build ({ee}, {eb:?}) conflicts");
-        }
+        Some(ex) if ok_r(&ex) => (ex, true),
+        Some(ex) => return unsup!("unfinished {tpl} build ({}) conflicts", ex.environment),
         None => {
-            let rels: Vec<TemplateReleaseRow> = ctx.admin_get("/template-releases").await?;
+            let rels: Vec<_> = ctx.get_dl("/template-releases", (dl, &b_tmo)).await?;
             ctx.check_interrupted()?;
             let entry = new_job(((tpl, env), base.clone(), &rels));
             st.upsert_pending_build(entry.clone());
@@ -177,7 +173,7 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
                 if let Some(jid) = c_jid
                     && !has_active_build(ctx, tpl, jid).await?
                 {
-                    let rels: Vec<TemplateReleaseRow> = ctx.admin_get("/template-releases").await?;
+                    let rels: Vec<_> = ctx.get_dl("/template-releases", (dl, &b_tmo)).await?;
                     let pr = pending.prior_release_ids.as_deref().unwrap_or(&[]);
                     let n = tpl.as_str();
                     let new_fc = |r: &TemplateReleaseRow| {
@@ -222,15 +218,16 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
                 st.pending_build_jobs.retain(|j| j.idempotency_key != pkey);
                 ctx.save_state(st)?;
                 let error = status.error.unwrap_or_else(|| "no error detail".into());
-                let mk_b = |s| CliError::Build {
-                    job_id: job_id.to_string(),
-                    state: s,
-                    content_hash: status.content_hash,
-                    error,
-                };
+                let ch = status.content_hash;
+                let jid = job_id.to_string();
                 return Err(match bst {
                     Succeeded => CliError::Decode(format!("{tpl} {job_id} omitted content_hash")),
-                    Failed | PublishFailed => mk_b(bst),
+                    Failed | PublishFailed => CliError::Build {
+                        job_id: jid,
+                        state: bst,
+                        content_hash: ch,
+                        error,
+                    },
                     o => CliError::Decode(format!("unexpected state {o}")),
                 });
             };
@@ -240,7 +237,7 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
             ch
         }
     };
-    let after: Vec<TemplateReleaseRow> = ctx.admin_get("/template-releases").await?;
+    let after: Vec<_> = ctx.get_dl("/template-releases", (dl, &b_tmo)).await?;
     let release_id = pick_rel((tpl.as_str(), content_hash), &pending, (&after, st))?;
     st.pending_build_jobs.retain(|j| j.idempotency_key != pkey);
     let sp = ((release_id, content_hash), (env, base_hash), true);
@@ -252,8 +249,8 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
 type PostIn<'a> = (&'a PendingBuildJob, Instant);
 async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<BuildRunId> {
     let (tpl, idem) = (j.template, j.idempotency_key.to_string());
-    let p = format!("/system-templates/{tpl}/builds");
-    let url = ctx.client.admin_url(p);
+    let path = format!("/system-templates/{tpl}/builds");
+    let url = ctx.client.admin_url(path);
     let tmo = || format!("timed out submitting {tpl} build");
     let body = json!({ "environment": j.environment, "base": j.base, "force": j.force, "publish_tags": j.publish_tags });
     loop {
@@ -273,9 +270,8 @@ async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<Buil
             }
             Err(CliError::Api { status: 409, body }) => {
                 *amb |= is_reservation_conflict(&body);
-                if error_is_retryable_conflict(&body)
-                    && let Ok(r) = rem_dl(dl, tmo)
-                {
+                let retry = error_is_retryable_conflict(&body);
+                if retry && let Ok(r) = rem_dl(dl, tmo) {
                     ctx.sleep(BUILD_POLL.min(r)).await?;
                     continue;
                 }
@@ -283,13 +279,12 @@ async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<Buil
             }
             Err(err) => {
                 let is_4xx = matches!(&err, CliError::Api { status, .. } if *status < 500);
-                if is_4xx && !is_transient_error(&err) {
+                let tr = is_transient_error(&err);
+                if is_4xx && !tr {
                     return Err(err);
                 }
                 *amb = true;
-                if is_transient_error(&err)
-                    && let Ok(r) = rem_dl(dl, tmo)
-                {
+                if tr && let Ok(r) = rem_dl(dl, tmo) {
                     ctx.sleep(BUILD_POLL.min(r)).await?;
                     continue;
                 }
@@ -414,23 +409,21 @@ fn known_env_release(ids: &[Uuid], env: Env, st: &UpgradeState) -> Option<Uuid> 
     m.next().is_none().then_some(first)
 }
 type TplHash<'a> = (&'a str, ContentHash);
+const NO_META: &str = "created no release and /template-releases omits execution_metadata";
 fn pick_rel((tpl, hash): TplHash<'_>, p: &PendingBuildJob, (after, st): RelCtx<'_>) -> Res<Uuid> {
     let m = matching_releases(after, tpl, hash);
     let created: Vec<_> = match p.prior_release_ids.as_deref() {
         Some(b) => m.iter().copied().filter(|id| !b.contains(id)).collect(),
         None => Vec::new(),
     };
+    let dup = || format!("multiple new {tpl}@{hash}: {created:?}");
     match created.as_slice() {
         [only] => Ok(*only),
         [] => match known_env_release(&m, p.environment, st) {
             Some(id) => Ok(id),
-            None => unsup![
-                "{tpl}@{hash} created no release and /template-releases omits execution_metadata; pass --extra-rebuilt-spec {tpl}@{hash}=<release-id>"
-            ],
+            None => unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec"),
         },
-        _ => Err(CliError::Decode(format!(
-            "multiple new {tpl}@{hash}: {created:?}"
-        ))),
+        _ => Err(CliError::Decode(dup())),
     }
 }
 type RelVec = Vec<RebuiltTemplateRelease>;
