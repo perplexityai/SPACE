@@ -316,11 +316,8 @@ fn validate_file_path(path: &Path) -> StateResult<&OsStr> {
     let Some(Component::Normal(name)) = path.components().next_back() else {
         return Err(invalid_path(path, "path must name a file, not a directory"));
     };
-    let bytes = name.as_encoded_bytes();
-    if bytes
-        .last_chunk::<5>()
-        .is_some_and(|s| s.eq_ignore_ascii_case(b".lock"))
-    {
+    let sfx = name.as_encoded_bytes().last_chunk::<5>();
+    if sfx.is_some_and(|s| s.eq_ignore_ascii_case(b".lock")) {
         return Err(invalid_path(
             path,
             "path must not use the reserved .lock suffix",
