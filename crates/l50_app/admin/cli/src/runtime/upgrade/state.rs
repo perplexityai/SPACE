@@ -134,6 +134,11 @@ pub(super) struct UpgradeState {
     pub(super) release_environments: BTreeMap<Uuid, EnvironmentReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) pending_builds: Vec<PendingBuildJob>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::rebuild::RebuildState::is_empty"
+    )]
+    pub(super) rebuild: super::rebuild::RebuildState,
 }
 
 impl UpgradeState {
@@ -158,6 +163,7 @@ impl UpgradeState {
             drill_release_ids: Vec::new(),
             release_environments: BTreeMap::new(),
             pending_builds: Vec::new(),
+            rebuild: super::rebuild::RebuildState::default(),
         }
     }
 
@@ -726,6 +732,11 @@ fn check_existing_entry(path: &Path, file_name: &OsStr) -> Result<bool, StateFil
     stat_entry_in(&parent_dir, file_name, path)
 }
 
+#[cfg(not(unix))]
+fn check_existing_entry(_: &Path, _: &OsStr) -> StateResult<bool> {
+    Err(StateFileError::UnsupportedPlatform)
+}
+
 /// Check `lock_name` before `file_name` inside the validated parent directory:
 /// `--capture` creates and locks `<state>.lock` before writing `<state>`, so
 /// seeing neither in that order linearizes cleanly before any later capture.
@@ -739,6 +750,10 @@ fn is_empty_for_reset(path: &Path, file_name: &OsStr) -> Result<bool, StateFileE
     let lock_exists = stat_entry_in(&parent_dir, &lock_name, &lock_path)?;
     let state_exists = stat_entry_in(&parent_dir, file_name, path)?;
     Ok(!lock_exists && !state_exists)
+}
+#[cfg(not(unix))]
+fn is_empty_for_reset(_: &Path, _: &OsStr) -> StateResult<bool> {
+    Err(StateFileError::UnsupportedPlatform)
 }
 
 #[cfg(unix)]
@@ -847,6 +862,14 @@ fn read_existing_state_file(
         .map_err(io_err(path, "read"))?;
     Ok(Some(raw))
 }
+#[cfg(not(unix))]
+fn read_existing_state_file(
+    _: &Path,
+    _: &OsStr,
+    _: Option<&StateFileLock>,
+) -> StateResult<Option<String>> {
+    Err(StateFileError::UnsupportedPlatform)
+}
 
 #[cfg(unix)]
 fn write_state_file_atomic(
@@ -870,6 +893,10 @@ fn write_state_file_atomic(
     )
     .map(|_| ())
     .map_err(|err| io_err(path, "write")(io::Error::other(err)))
+}
+#[cfg(not(unix))]
+fn write_state_file_atomic(_: &Path, _: &OsStr, _: &[u8], _: &StateFileLock) -> StateResult<()> {
+    Err(StateFileError::UnsupportedPlatform)
 }
 
 #[cfg(unix)]
@@ -908,6 +935,10 @@ fn acquire_state_lock(
         Err((_, err)) => Err(nix_err(&lock_path, "lock", err)),
     }
 }
+#[cfg(not(unix))]
+fn acquire_state_lock(_: &Path, _: &OsStr) -> StateResult<StateFileLock> {
+    Err(StateFileError::UnsupportedPlatform)
+}
 
 #[cfg(unix)]
 fn remove_state_file(
@@ -934,31 +965,6 @@ fn remove_state_file(
         .sync_all()
         .map_err(io_err(path, "sync parent directory"))?;
     Ok(removed)
-}
-
-#[cfg(not(unix))]
-fn check_existing_entry(_: &Path, _: &OsStr) -> StateResult<bool> {
-    Err(StateFileError::UnsupportedPlatform)
-}
-#[cfg(not(unix))]
-fn is_empty_for_reset(_: &Path, _: &OsStr) -> StateResult<bool> {
-    Err(StateFileError::UnsupportedPlatform)
-}
-#[cfg(not(unix))]
-fn read_existing_state_file(
-    _: &Path,
-    _: &OsStr,
-    _: Option<&StateFileLock>,
-) -> StateResult<Option<String>> {
-    Err(StateFileError::UnsupportedPlatform)
-}
-#[cfg(not(unix))]
-fn write_state_file_atomic(_: &Path, _: &OsStr, _: &[u8], _: &StateFileLock) -> StateResult<()> {
-    Err(StateFileError::UnsupportedPlatform)
-}
-#[cfg(not(unix))]
-fn acquire_state_lock(_: &Path, _: &OsStr) -> StateResult<StateFileLock> {
-    Err(StateFileError::UnsupportedPlatform)
 }
 #[cfg(not(unix))]
 fn remove_state_file(_: &Path, _: &OsStr, _: &StateFileLock, _: bool) -> StateResult<bool> {

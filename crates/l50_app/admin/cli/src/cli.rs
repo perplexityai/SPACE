@@ -1,9 +1,11 @@
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use pplx_space_admin_protocol::AdminNodeSort;
+use pplx_space_durations::SimpleDuration;
 use pplx_space_execution_spec::EnvironmentReference;
 use std::str::FromStr;
 use uuid::Uuid;
+use crate::runtime::upgrade::{ExtraRebuiltSpec, RebuildTemplatesModeArg};
 
 /// Operator-facing SPACE CLI. The current command set is a thin wrapper over
 /// the `/admin/api/v1/...` surface (node drain / terminate / list); more SPACE
@@ -244,6 +246,39 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Rebuild `seed` and `code-runtime` onto `--environment`, warm pools, and tag `:latest`.
+    RebuildTemplates(RebuildTemplatesArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct RebuildTemplatesArgs {
+    /// Target runtime environment (`firecracker/<fc>/<kernel>`) to build onto.
+    #[arg(long, value_name = "ENVIRONMENT")]
+    pub(crate) environment: EnvironmentReference,
+    /// Pool staging mode (`guest-kernel` pins manual pools; `latest-refresh` awaits autoscaler).
+    #[arg(long, value_enum, default_value_t = RebuildTemplatesModeArg::GuestKernel)]
+    pub(crate) mode: RebuildTemplatesModeArg,
+    /// Derived rebuilt release (`<template>@<digest>[=<release-id>]`) to warm and tag `:latest`.
+    #[arg(long = "extra-rebuilt-spec", value_name = "SPEC")]
+    pub(crate) extra_rebuilt_specs: Vec<ExtraRebuiltSpec>,
+    /// JSON file listing custom manual warm-pool `disk_io_max_*` limits to preserve.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) custom_manual_disk_io_json: Option<std::path::PathBuf>,
+    /// Per-build wait timeout (`s`/`m`/`h`/`d`).
+    #[arg(long, value_name = "DURATION", default_value = "2h")]
+    pub(crate) build_timeout: SimpleDuration,
+    /// Warm-pool ready-slot wait timeout (`s`/`m`/`h`/`d`).
+    #[arg(long, value_name = "DURATION", default_value = "10m")]
+    pub(crate) pool_timeout: SimpleDuration,
+    /// Override the local rollback state file path.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) state_file: Option<std::path::PathBuf>,
+    /// Preview planned builds, policy guards, warm pools, and tags without mutating state.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Emit structured JSON instead of a formatted summary.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Subcommand)]

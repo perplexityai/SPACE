@@ -44,6 +44,8 @@ space-admin-cli runtime upgrade preflight --from <environment> --to <environment
 space-admin-cli runtime upgrade build [seed --environment <environment> [--force] [--drill | [--publish-tag TAG]...] | code-runtime --environment <environment> [--base seed@sha256:...] [--force] [--drill | [--publish-tag TAG]...] | --settle-pending | --clear-pending [--force]] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
+space-admin-cli runtime upgrade rebuild-templates --environment <environment> [--mode <guest-kernel|latest-refresh>] \
+  [--extra-rebuilt-spec <template>@<digest>[=<release-id>]] [--custom-manual-disk-io-json FILE] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -147,8 +149,13 @@ independent `policy_received_at` freshness, inventory consistency across
 per-node allowlists where cluster policy hasn't narrowed them out, and
 unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
-on stdout. Deployment-side configuration outside those Admin API endpoints isn't
-checked here.
+on stdout. `rebuild-templates` runs SPACE's open-source Firecracker template
+rebuilds for `--environment`, promotes `:latest` release tags (redirecting twin
+release IDs to their digest original), preserves custom warm-pool disk-I/O
+settings, and stages replacement warm-pool configs while recording recovery
+state in the local `0600` rollback state file; `--dry-run` previews planned
+actions without mutating cluster or local state. Deployment-side configuration
+outside those endpoints isn't checked here.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

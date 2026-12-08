@@ -13,18 +13,18 @@ use crate::{
 const BUILD_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize, Serialize)]
-struct BuildJob {
-    job_id: BuildRunId,
-    template_name: SystemTemplate,
+pub(crate) struct BuildJob {
+    pub(crate) job_id: BuildRunId,
+    pub(crate) template_name: SystemTemplate,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct BuildStatus {
+pub(crate) struct BuildStatus {
     #[serde(flatten)]
     job: BuildJob,
-    state: BuildState,
-    content_hash: Option<ContentHash>,
-    error: Option<String>,
+    pub(crate) state: BuildState,
+    pub(crate) content_hash: Option<ContentHash>,
+    pub(crate) error: Option<String>,
 }
 
 impl AdminClient {
@@ -131,7 +131,7 @@ impl AdminClient {
         Ok(status)
     }
 
-    async fn wait_for_build(
+    pub(crate) async fn wait_for_build(
         &self,
         job: &BuildJob,
         poll_interval: Duration,
@@ -148,7 +148,8 @@ impl AdminClient {
                 Err(error @ CliError::Transport(_))
                 | Err(
                     error @ CliError::Api {
-                        status: 500..=599, ..
+                        status: 408 | 429 | 500..=599,
+                        ..
                     },
                 ) => {
                     eprintln!("Status temporarily unavailable; retrying: {error}");
