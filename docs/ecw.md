@@ -237,9 +237,9 @@ because it kept failing, can be deleted without having been suspended.
 
 Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
 change only the suspend timeout and keep the delete window. A timeout at or
-past the window moves deletion to one second after the suspend, so deletion
-never comes earlier than the window. A resume with `autoPause=false` deletes on
-timeout instead and drops the window.
+past the window makes the window one second longer than that timeout, so
+deletion never comes earlier than the window. A resume with `autoPause=false`
+deletes on timeout instead and drops the window.
 
 Deploy an API version supporting this key to every replica before callers send
 it. An older version stores the key as ordinary metadata and creates the
