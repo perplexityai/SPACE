@@ -1040,10 +1040,10 @@ replica runs this build.
 `SPACE_ENVIRONMENT_PLACEMENT_GATE` (`off`, `shadow` or `on`; `off` by default)
 decides whether placement reads what nodes publish. Work is bound when
 its record names an environment in `execution_metadata.environment`. For a
-create or a warm-pool adoption that's the binding of the build each
-candidate holds, from its own inventory row, or the template release's when
-the row names none. One content hash can be cached bound to several
-environments (see "Template caches per environment"). Node-ctl publishes one
+create that's the binding of the build each candidate holds, from its own
+inventory row, or the template release's when the row names none. One
+content hash can be cached bound to several environments (see "Template
+caches per environment"). Node-ctl publishes one
 build per template, its legacy-partition build when it has one, and Direct's
 create names no environment, so a node whose legacy-partition build is the
 digest runs the build its row reports. A node whose published build of the
@@ -1091,10 +1091,10 @@ whether the node's snapshot is evidence listing the work's environment in
   base-snapshot create or a restore, so a format 12 environment can place on
   nodes whose legacy inventory lists only format 9. It also replaces the
   legacy runtime and guest projections (`node_runtime_installations`,
-  `node_runtime_guests`), and for a create or a warm-pool adoption the
-  legacy kernel check, since a node publishes a managed environment's kernel
-  only in its evidence, not in `node_artifact_components`. Every other
-  component the build records is still checked. The last-known create
+  `node_runtime_guests`), and for a create the legacy kernel check, since a
+  node publishes a managed environment's kernel only in its evidence, not in
+  `node_artifact_components`. Every other component the build records is
+  still checked. The last-known create
   fallback, which tolerates a missing or stale snapshot, places bound work
   only on a node with evidence. When it refuses every node holding the
   template, a create that names a build and needs neither a base snapshot

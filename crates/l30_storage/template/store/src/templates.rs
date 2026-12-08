@@ -271,8 +271,6 @@ pub struct AdminTemplate<Snapshots> {
     pub runtime_version: Option<String>,
     pub arch: Option<String>,
     pub has_base_snapshot: Option<bool>,
-    pub pool_target: Option<i32>,
-    pub pool_current: Option<i32>,
     pub artifact_size_bytes: Option<i64>,
     pub cache_size_bytes: Option<i64>,
     pub base_snapshot_size_bytes: Option<i64>,
@@ -300,8 +298,6 @@ struct AdminTemplateRow<Snapshots> {
     runtime_version: Option<String>,
     arch: Option<String>,
     has_base_snapshot: Option<bool>,
-    pool_target: Option<i32>,
-    pool_current: Option<i32>,
     artifact_size_bytes: Option<i64>,
     cache_size_bytes: Option<i64>,
     base_snapshot_size_bytes: Option<i64>,
@@ -330,8 +326,6 @@ impl<Snapshots> From<AdminTemplateRow<Snapshots>> for AdminTemplate<Snapshots> {
             runtime_version: row.runtime_version,
             arch: row.arch,
             has_base_snapshot: row.has_base_snapshot,
-            pool_target: row.pool_target,
-            pool_current: row.pool_current,
             artifact_size_bytes: row.artifact_size_bytes,
             cache_size_bytes: row.cache_size_bytes,
             base_snapshot_size_bytes: row.base_snapshot_size_bytes,
@@ -383,16 +377,6 @@ where
                       nti.observed_at DESC,
                       nti.content_hash ASC
          ),
-         pools AS (
-             SELECT nti.template_name,
-                    SUM(nti.pool_target) FILTER (WHERE nti.pool_target IS NOT NULL)::INTEGER AS pool_target,
-                    SUM(nti.pool_current)::INTEGER AS pool_current
-             FROM node_template_inventory nti
-             LEFT JOIN builder_metadata bm ON bm.template_name = nti.template_name
-             WHERE NULLIF(bm.content_hash, '') IS NULL
-                OR nti.content_hash = bm.content_hash
-             GROUP BY nti.template_name
-         ),
          network_policy_status AS (
              SELECT substring(element from 10) AS template_name,
                     MAX(observed_generation) AS observed_network_policy_generation,
@@ -418,8 +402,6 @@ where
                 builder_metadata.runtime_version,
                 builder_metadata.arch,
                 availability.has_base_snapshot,
-                COALESCE(pool_policy.target_count, pools.pool_target) AS pool_target,
-                pools.pool_current,
                 builder_metadata.artifact_size_bytes,
                 availability.cache_size_bytes,
                 availability.base_snapshot_size_bytes,
@@ -438,11 +420,8 @@ where
          JOIN templates t ON t.name = names.name
          LEFT JOIN builder_metadata ON builder_metadata.template_name = names.name
          LEFT JOIN availability ON availability.template_name = names.name
-         LEFT JOIN pools ON pools.template_name = names.name
          LEFT JOIN template_default_auto_lifecycle_policies auto_lifecycle_policy
                 ON auto_lifecycle_policy.template = names.name
-         LEFT JOIN template_pool_policies pool_policy
-                ON pool_policy.template = names.name
          LEFT JOIN network_policy_status ON network_policy_status.template_name = names.name
          ORDER BY names.name"),
     )
@@ -877,8 +856,6 @@ where
                        NULL::TEXT AS runtime_version,
                        NULL::TEXT AS arch,
                        NULL::BOOLEAN AS has_base_snapshot,
-                       NULL::INTEGER AS pool_target,
-                       NULL::INTEGER AS pool_current,
                        NULL::BIGINT AS artifact_size_bytes,
                        NULL::BIGINT AS cache_size_bytes,
                        NULL::BIGINT AS base_snapshot_size_bytes,
@@ -1205,10 +1182,6 @@ pub struct NodeTemplateDesiredState {
     /// The stored desired state, unparsed.
     pub desired_state: String,
     pub default_auto_lifecycle_json: Option<AutoLifecyclePolicy>,
-    pub pool_target: Option<i32>,
-    pub pool_boot_mode: Option<String>,
-    pub pool_vcpu: Option<i32>,
-    pub pool_memory_mib: Option<i32>,
     /// The node has a reason to hold the template, so it is answered.
     pub admitted: bool,
     /// The node's published inventory lists the template.
@@ -1220,10 +1193,6 @@ struct NodeTemplateDesiredStateRow {
     template: String,
     desired_state: String,
     default_auto_lifecycle_json: Option<Json<AutoLifecyclePolicy>>,
-    pool_target: Option<i32>,
-    pool_boot_mode: Option<String>,
-    pool_vcpu: Option<i32>,
-    pool_memory_mib: Option<i32>,
     admitted: bool,
     held_here: bool,
 }
@@ -1234,10 +1203,6 @@ impl From<NodeTemplateDesiredStateRow> for NodeTemplateDesiredState {
             template: row.template,
             desired_state: row.desired_state,
             default_auto_lifecycle_json: row.default_auto_lifecycle_json.map(|json| json.0),
-            pool_target: row.pool_target,
-            pool_boot_mode: row.pool_boot_mode,
-            pool_vcpu: row.pool_vcpu,
-            pool_memory_mib: row.pool_memory_mib,
             admitted: row.admitted,
             held_here: row.held_here,
         }
@@ -1254,7 +1219,8 @@ pub async fn node_desired_states(
     node_id: NodeId,
     role: NodeRole,
 ) -> Result<Vec<NodeTemplateDesiredState>, DbError> {
-    Ok(sqlx::query_as::<_, NodeTemplateDesiredStateRow>(sql!("WITH requested AS (
+    Ok(sqlx::query_as::<_, NodeTemplateDesiredStateRow>(sql!(
+        "WITH requested AS (
                  SELECT DISTINCT UNNEST($1::TEXT[]) AS template
              ),
              private_requested AS (
@@ -1273,43 +1239,10 @@ pub async fn node_desired_states(
                  FROM sandboxes sb
                  WHERE sb.active_node_id = $3
                    AND EXISTS (SELECT 1 FROM private_requested)
-             ),
-             local_inventory AS (
-                 SELECT DISTINCT ON (nti.template_name)
-                        nti.template_name,
-                        nti.vcpu,
-                        nti.memory_mib
-                 FROM node_template_inventory nti
-                 WHERE nti.node_id = $3
-                   AND (nti.vcpu IS NOT NULL OR nti.memory_mib IS NOT NULL)
-                 ORDER BY nti.template_name,
-                          nti.observed_at DESC,
-                          nti.built_at DESC NULLS LAST,
-                          nti.content_hash ASC
              )
              SELECT r.template,
                     t.desired_state,
                     al.default_auto_lifecycle_json,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present'
-                        THEN pp.target_count
-                        ELSE NULL
-                    END AS pool_target,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present'
-                        THEN pp.boot_mode
-                        ELSE NULL
-                    END AS pool_boot_mode,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present' AND pp.boot_mode = 'snapshot'
-                        THEN COALESCE(li.vcpu, bsp.snapshot_vcpu)
-                        ELSE NULL
-                    END AS pool_vcpu,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present' AND pp.boot_mode = 'snapshot'
-                        THEN COALESCE(li.memory_mib, bsp.snapshot_memory_mib)
-                        ELSE NULL
-                    END AS pool_memory_mib,
                     COALESCE(
                         (t.visibility = 'generic' AND t.desired_state = 'present')
                         OR t.name IN (SELECT template_id FROM placed)
@@ -1347,13 +1280,8 @@ pub async fn node_desired_states(
              FROM requested r
              JOIN templates t ON t.name = r.template
              LEFT JOIN template_default_auto_lifecycle_policies al
-                    ON al.template = r.template
-             LEFT JOIN template_pool_policies pp
-                    ON pp.template = r.template
-             LEFT JOIN template_base_snapshot_policies bsp
-                    ON bsp.template = r.template
-             LEFT JOIN local_inventory li
-                    ON li.template_name = r.template"))
+                    ON al.template = r.template"
+    ))
     .bind(templates)
     .bind(role.as_str())
     .bind(node_id)

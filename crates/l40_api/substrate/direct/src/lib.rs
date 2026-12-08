@@ -31,38 +31,37 @@
 //!   node-local teardown.
 //! - The post-action stamps (`action_stamp` in `pplx-space-sandbox-store`)
 //!   refuse `deleting`, `stopping`, `suspending`, `failed`, `quarantined` and
-//!   the tombstones for every action. A resume, pause or suspend stamp, and
-//!   the pooled post-wake update, also refuse `stopped` and `restoring`: none
-//!   begins from a stop, and none claims or joins a restore here, so a
-//!   `restoring` row is a restore lease's. Every start writes over
+//!   the tombstones for every action. A resume, pause or suspend stamp also
+//!   refuses `stopped` and `restoring`: none begins from a stop, and none
+//!   claims or joins a restore here, so a `restoring` row is a restore
+//!   lease's. Every start writes over
 //!   `suspended`, since its node cold-boots a suspended sandbox and the row
 //!   stays `suspended` until the stamp. A start and a stop also write over
 //!   `stopped` and `restoring`, so a start or stop that races a restore lease
 //!   can make the lease's completion miss.
-//! - Warm-pool claims adopt node-side, so `label_adopted_execution` has no
-//!   pod to label and answers `Labeled`.
-//! - Create, pool-adoption and restore candidates evaluate the environment
+//! - Direct claims no warm-pool sandbox (see the gap below): a create is never
+//!   pool-eligible, so it boots on a worker.
+//! - Create and restore candidates evaluate the environment
 //!   placement gate
 //!   (`crates/l40_api/substrate/placement/src/environment_placement.rs`) for bound
 //!   work, by mode: off ignores it, shadow counts and logs the candidates it
 //!   would refuse, and on leaves them out and lets the environment match
 //!   stand in for the state-format major-version check, the legacy runtime
-//!   and guest projections, and for creates and pool adoption the bound
-//!   environment's stock kernel check. Pinned custom guest kernels remain
-//!   checked against `node_artifact_components` across cached, last-known,
-//!   pooled and pull-on-create candidates, and in an environment that allows
-//!   them a worker whose policy allows the environment, whose usable
-//!   environments certify the same managed runtime release digest, and that
-//!   stages the custom kernel SHA-256 is admitted without the stock kernel.
-//!   Those checks survive, for unbound work and while the gate isn't on: the
-//!   format check in the cached-ready and last-known create candidates and the
-//!   source and remote restore candidates, the projections in every candidate
-//!   statement, the kernel check in the two create statements and the pool
-//!   statement. Other recorded components are checked in every mode. The two
-//!   create statements are filtered in Rust, so when on refuses every holder a
-//!   create that may pull (it names a build and needs neither a base snapshot
-//!   nor a pool) goes on to pull-on-create; one no holder was refused for fails
-//!   as off.
+//!   and guest projections, and for creates the bound environment's stock
+//!   kernel check. Pinned custom guest kernels remain checked against
+//!   `node_artifact_components` across cached, last-known and pull-on-create
+//!   candidates, and in an environment that allows them a worker whose policy
+//!   allows the environment, whose usable environments certify the same
+//!   managed runtime release digest, and that stages the custom kernel
+//!   SHA-256 is admitted without the stock kernel. Those checks survive, for
+//!   unbound work and while the gate isn't on: the format check in the
+//!   cached-ready and last-known create candidates and the source and remote
+//!   restore candidates, the projections in every candidate statement, the
+//!   kernel check in the two create statements. Other recorded components are
+//!   checked in every mode. The two create statements are filtered in Rust,
+//!   so when on refuses every holder a create that may pull (it names a build
+//!   and needs neither a base snapshot nor a pool) goes on to pull-on-create;
+//!   one no holder was refused for fails as off.
 //! - With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on
 //!   ([`pplx_space_substrate::ActivationClientAttribution`], read in
 //!   `Substrate::from_env_with_lifecycle`), a create records its activating
@@ -97,15 +96,14 @@
 //! | Forks (restoring a durable fork disk as a new sandbox) | `Unsupported`: the create is refused | ac-pplx | A Direct launch that stages the fork disk on the chosen node |
 //! | Cluster pool configs (`list_pool_configs`, `upsert_pool_config`, `disable_pool_config`) | `Unsupported` from the trait defaults | ac-pplx | Pool-config handling in the core for both substrates |
 //! | Cold create shape ([`SubstrateCapabilities::resolves_cold_create_shape`] is false) | The controller resolves no shape for a create that adopts no warm-pool sandbox, so no such create records a shape source on its `create_completed` event or a compute sample in the requested-size metrics, even one that names both vCPU and memory. A fallthrough create takes neither an enabled, non-encryptable pool config's nor the template's warm-pool policy's vCPU, memory, disk size and disk I/O limits; it asks the worker for a base-snapshot boot, which falls back to a cold boot. A create that leaves vCPU or memory unset keeps them unset on its row. Booting cold, the worker takes unset vCPU and memory from the template's metadata (2 vCPU and 1024 MiB when it has none) and caps memory by the node's memory policy | ac-pplx | Cold create shape resolution in the core for both substrates, after which `resolves_cold_create_shape` is deleted |
-//! | Warm-pool claims with custom vCPU or memory, or with volume encryption | The claim misses and the create boots cold | ac-pplx | Pool members of that shape, or an adoption that applies it |
-//! | Admission-time pool slot claims (`claim_admission_pool_slot`) | Always miss | ac-pplx | A Direct warm-pool slot store the core claims from at admission |
+//! | Warm-pool claims (`claim_pooled_execution`, `claim_admission_pool_slot`) | No Direct create is pool-eligible and both claims miss, so a create boots on a worker and one with `boot_mode=pool` answers 503. `prepare_pooled_execution` and `label_adopted_execution`, which only a claim reaches, return [`SubstrateError::Unsupported`] | ac-pplx | A Direct warm-pool slot store the core claims from at admission |
 //! | Retire fence | `retire_execution` ignores its fence, but still stops the sandbox and clears its routing | ac-pplx | A fence check against the Direct execution it names |
 //! | Stopped-disk backup on retire | `retire_execution` enqueues none; the stopped disk stays on the node (see below) | ac-pplx | A retried Direct retire (next row), then the enqueue |
 //! | Retire retry | Nothing retries a failed Direct retire (see below) | ac-pplx | The sweeper's failed-cleanup retry running for both substrates |
 //! | Drain and evacuation | [`SubstrateCapabilities::supports_node_drain`] is false. Admin `:drain`, `:terminate`, `:cordon`, `:uncordon` and `:force-upload-local-snapshots` return 501 before reading or writing the node. `:undrain` clears a `draining` or `drained` phase an earlier drain left, without a substrate call | ac-pplx | Core drain and evacuation for both substrates over a Direct `set_node_schedulability` |
 //! | Per-client live cap | `DirectSubstrate::live_sandboxes_for_client` answers `Unknown(Unsupported)`: Direct keeps no per-client inventory, so the cap admits every activation (reason `unsupported` while attribution is on). Direct also has no point that reserves for a `ReserveAtClaim` charge or checks a `Check` one, so a restore of a suspended sandbox, and a start or restore that reserved nothing at entry, go uncapped either way | the-gigi-pplx | A per-client count of Direct's live executions from its node records, plus reserving for `ReserveAtClaim` at Direct's restore entry and checking `Check` where Direct launches an execution, with `RecoveryCharge`'s live-cap methods built without the `kubernetes` feature |
 //! | Kubernetes-only state loops (drain, orphan, failed-row repair, node sync and others, listed in the cluster controller's `reconcilers.rs` module doc) | Not started on Direct (below) | ac-pplx | Those loops running for both substrates through the adapter |
-//! | Booting a create's required environment | [`SubstrateCapabilities::boots_required_environment`] is false: a Direct create names no environment, so its worker boots the legacy partition's build, so creates, placement and pools keep the release a tag or digest names rather than a twin | the-gigi-pplx | A Direct create that carries the required environment (`CreateRequest.required_environment`), with direct pools preferring the resolved release's partition |
+//! | Booting a create's required environment | [`SubstrateCapabilities::boots_required_environment`] is false: a Direct create names no environment, so its worker boots the legacy partition's build, so creates and placement keep the release a tag or digest names rather than a twin | the-gigi-pplx | A Direct create that carries the required environment (`CreateRequest.required_environment`) |
 //! | Network-slot headroom (`Substrate::network_slot_headroom`) | Reads `Unknown(Unsupported)`, so the activation limiter's slot check (`SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED`) admits every Direct cold create | ac-pplx | Slot capacity of registered nodes, read by an admission check that runs for both substrates |
 //! | Unscheduled-pod backlog (`Substrate::unscheduled_pod_backlog`) | Reads `Unknown(Unsupported)`: Direct launches VMs directly on registered nodes with no pod or `kube-scheduler` queue, so `SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS` admits every Direct cold create (`backlog:unsupported`) | the-gigi-pplx | Core placement backlog accounting if Direct gains queued placement, or retiring the pod-queue check once pod-less hosting replaces per-sandbox pods |
 //!
@@ -151,7 +149,6 @@ use pplx_space_sbx_mgr_client::proto::{
 };
 use pplx_space_snapshot_model::ArtifactOrigin;
 use tonic::{Code, transport::Endpoint};
-use tracing::Instrument;
 use uuid::Uuid;
 
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
@@ -162,10 +159,9 @@ use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
     ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
-    PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
-    RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient, SandboxResources,
-    SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder, connect_worker,
-    node_api_endpoint, substrate_db_error,
+    PooledExecutionClaimRequest, RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient,
+    SandboxResources, SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder,
+    connect_worker, node_api_endpoint, substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use pplx_space_substrate_placement::environment_placement::{
@@ -236,30 +232,6 @@ impl From<GatedDirectNode> for DirectNode {
         Self {
             id: row.id,
             node_api_endpoint: row.node_api_endpoint,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DirectPoolCandidate {
-    id: NodeId,
-    node_api_endpoint: String,
-    content_hash: String,
-    vcpu: Option<i32>,
-    memory_mib: Option<i32>,
-    /// As [`GatedDirectNode::environment_refusal`].
-    environment_refusal: Option<String>,
-}
-
-impl From<placement_candidates::PooledCandidateRow> for DirectPoolCandidate {
-    fn from(row: placement_candidates::PooledCandidateRow) -> Self {
-        Self {
-            id: row.id,
-            node_api_endpoint: row.node_api_endpoint,
-            content_hash: row.content_hash,
-            vcpu: row.vcpu,
-            memory_mib: row.memory_mib,
-            environment_refusal: row.environment_refusal,
         }
     }
 }
@@ -390,9 +362,8 @@ type WorkerCreateSelection = (
 
 fn direct_create_boot_mode(boot_mode: CreateBootMode) -> Result<i32, SubstrateError> {
     match boot_mode {
-        // API-level pool creation owns pool adoption. If that path misses, the
-        // normal direct create path may still fall through from base-snapshot
-        // to cold, but it must not adopt a different node-local pool member.
+        // Direct asks the worker for no pool sandbox: a fallthrough create may
+        // still fall through from base-snapshot to cold on the worker.
         CreateBootMode::Fallthrough | CreateBootMode::BaseSnapshot => {
             Ok(BootMode::BaseSnapshot.into())
         }
@@ -908,7 +879,6 @@ enum DirectRouteIdentityOperation {
     Create,
     Rollback,
     Start,
-    Resume,
     Wake,
 }
 
@@ -938,7 +908,6 @@ impl DirectRouteIdentityOperation {
             Self::Create => "create",
             Self::Rollback => "rollback",
             Self::Start => "start",
-            Self::Resume => "resume",
             Self::Wake => "wake",
         }
     }
@@ -2083,137 +2052,6 @@ impl DirectSubstrate {
         .map(GatedDirectNode::from)
         .collect();
         Ok(self.take_environment_refusals(EnvironmentPlacementPath::PullCreate, candidates))
-    }
-
-    async fn pooled_worker_candidates(
-        &self,
-        template: &str,
-        content_hash: Option<&str>,
-        runtime: &str,
-    ) -> Result<Vec<DirectPoolCandidate>, ControllerError> {
-        // A candidate is gated by its own inventory row's binding, and by the
-        // release's environment (`work_environment`) when the row names none.
-        let environment = self
-            .work_environment(template, content_hash, BindingScope::Release)
-            .await
-            .map_err(ControllerError::from)?;
-        let release_kernel_digest = self
-            .work_kernel_digest(template, content_hash)
-            .await
-            .map_err(ControllerError::from)?;
-        let candidates: Vec<DirectPoolCandidate> = placement_candidates::pooled_worker_candidates(
-            &self.pool,
-            placement_candidates::PooledCandidateBinds {
-                template,
-                content_hash,
-                runtime,
-                managed_by: SubstrateKind::Space,
-                refuse: self.environment_placement.refuses(),
-                release_environment: environment.as_deref(),
-                release_kernel_digest: release_kernel_digest.as_deref(),
-                catalog: environment_kernels::catalog_binds(),
-            },
-        )
-        .await
-        .map_err(|err| db_contention_error("failed to select direct pool candidates", &err))?
-        .into_iter()
-        .map(DirectPoolCandidate::from)
-        .collect();
-        self.record_environment_refusals(
-            EnvironmentPlacementPath::PoolAdoption,
-            candidates
-                .iter()
-                .map(|candidate| (candidate.id, candidate.environment_refusal.as_deref())),
-        );
-        Ok(candidates)
-    }
-
-    fn pool_resource_value(
-        value: Option<i32>,
-        field: &'static str,
-    ) -> Result<Option<u32>, ControllerError> {
-        value
-            .map(u32::try_from)
-            .transpose()
-            .map_err(|err| ControllerError::internal(format!("pooled {field} is invalid: {err}")))
-    }
-
-    fn pool_candidate_shape(
-        candidate: &DirectPoolCandidate,
-    ) -> Result<Option<PooledExecutionPoolShape>, ControllerError> {
-        let vcpu = Self::pool_resource_value(candidate.vcpu, "vcpu")?;
-        let memory_mib = Self::pool_resource_value(candidate.memory_mib, "memory_mib")?;
-        Ok(match (vcpu, memory_mib) {
-            (Some(vcpu), Some(memory_mib)) => Some(PooledExecutionPoolShape::new(
-                vcpu,
-                memory_mib,
-                pplx_space_execution_spec::DiskIoLimits::default(),
-            )),
-            (None, None) => None,
-            _ => {
-                return Err(ControllerError::internal(
-                    "pooled inventory vcpu and memory_mib must be provided together",
-                ));
-            }
-        })
-    }
-
-    async fn delete_adopted_pool_sandbox_best_effort(
-        endpoint: Endpoint,
-        node_id: NodeId,
-        sandbox_id: &str,
-        reason: &'static str,
-    ) {
-        let mut client = match connect_worker(endpoint).await {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(
-                    node_id = %node_id,
-                    sandbox_id,
-                    reason,
-                    %error,
-                    "failed to connect for cleanup after direct pool adoption error"
-                );
-                return;
-            }
-        };
-
-        match client
-            .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                sandbox_id: sandbox_id.to_string(),
-                template_filter: None,
-                blocking: false,
-                discard_retained_filesystem_reason: None,
-            })
-            .await
-        {
-            Ok(_) => {
-                tracing::warn!(
-                    node_id = %node_id,
-                    sandbox_id,
-                    reason,
-                    "deleted adopted direct pool sandbox after claim construction failed"
-                );
-            }
-            Err(error) if is_idempotent_pool_rollback_delete(&error) => {
-                tracing::debug!(
-                    node_id = %node_id,
-                    sandbox_id,
-                    reason,
-                    %error,
-                    "adopted direct pool sandbox was already gone during cleanup"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(
-                    node_id = %node_id,
-                    sandbox_id,
-                    reason,
-                    %error,
-                    "failed to clean up adopted direct pool sandbox after claim construction failed"
-                );
-            }
-        }
     }
 
     async fn sandbox_node(&self, sandbox_id: SandboxId) -> Result<DirectNode, SubstrateError> {
@@ -3551,367 +3389,28 @@ impl SubstrateAdapter for DirectSubstrate {
         refuse_node_pool_placement(node_pool)
     }
 
-    fn pool_eligible_for_request(
-        &self,
-        boot_mode: CreateBootMode,
-        backend: &str,
-        wait_until_ready: bool,
-        disk_mib: Option<u32>,
-        file_changes_enabled: bool,
-        implicit_wake_enabled: bool,
-    ) -> bool {
-        pplx_space_substrate::default_pool_eligible_for_request(
-            boot_mode,
-            backend,
-            wait_until_ready,
-            disk_mib,
-            file_changes_enabled,
-            implicit_wake_enabled,
-        )
-    }
-
-    /// The direct substrate adopts pool sandboxes via `AdoptPoolSandbox`, which
-    /// carries `env` and has sbx-mgr update `process_env` before resume, so
-    /// env-bearing creates stay pool-eligible here.
-    fn pool_supports_request_env(&self) -> bool {
-        true
-    }
-
-    async fn claim_pooled_execution(
-        &self,
-        request: &PooledExecutionClaimRequest<'_>,
-    ) -> Result<PooledExecutionClaimAttempt, ControllerError> {
-        if request.vcpu.is_some() || request.memory_mib.is_some() {
-            return Ok(PooledExecutionClaimAttempt::missed(None));
-        }
-        // Direct pools have no encryptable partition and AdoptPoolSandbox
-        // cannot apply encryption to a running plaintext member; miss to the
-        // cold path, mirroring the Kubernetes partition filter.
-        if request.volume_encryption {
-            return Ok(PooledExecutionClaimAttempt::missed(None));
-        }
-
-        let adopt_policy = override_request_policy(request.network_policy_override);
-        let candidates = self
-            .pooled_worker_candidates(request.template, request.content_hash, request.runtime)
-            .await?;
-        let mut attempted_pool_shape = None;
-        for candidate in candidates {
-            let pool_shape = match Self::pool_candidate_shape(&candidate) {
-                Ok(pool_shape) => pool_shape,
-                Err(error) => {
-                    tracing::warn!(
-                        node_id = %candidate.id,
-                        content_hash = %candidate.content_hash,
-                        %error,
-                        "skipping direct pool candidate with incomplete shape inventory"
-                    );
-                    continue;
-                }
-            };
-            let (vcpu, memory_mib) = match pool_shape {
-                Some(pool_shape) => (Some(pool_shape.vcpu), Some(pool_shape.memory_mib)),
-                None => (None, None),
-            };
-            attempted_pool_shape = pool_shape;
-            let endpoint =
-                Self::endpoint(&candidate.node_api_endpoint).map_err(ControllerError::from)?;
-            let mut runtime = match connect_worker(endpoint.clone()).await {
-                Ok(client) => client,
-                Err(error) => {
-                    tracing::warn!(
-                        node_id = %candidate.id,
-                        %error,
-                        "direct pool candidate is not reachable; trying another worker"
-                    );
-                    continue;
-                }
-            };
-
-            if let Err(error) = runtime
-                .require_activation_policy_support(DIRECT_NODE_RPC_TIMEOUT)
-                .await
-            {
-                tracing::warn!(node_id = %candidate.id, %error,
-                    "direct pool candidate cannot install activation policy; trying another worker");
-                continue;
-            }
-            let mut client = runtime.internal_client();
-            let response = client
-                .adopt_pool_sandbox(pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest {
-                    template: request.template.to_string(),
-                    owner: request.actor.sandbox_owner.to_string(),
-                    env: request
-                        .env
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                    auto_lifecycle: Some(policy_to_proto(request.auto_lifecycle)),
-                    network_policy: adopt_policy.clone(),
-                    network_policy_generation: request.network_policy_generation,
-                    network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-                    auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
-                    content_hash: request.content_hash.map(ToOwned::to_owned),
-                    template_network_policy: Some(network_policy_to_proto(
-                        request.template_network_policy,
-                    )),
-                    template_network_policy_generation: request.template_network_policy_generation,
-                    template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-                    route_identity: None,
-                })
-                .instrument(tracing::info_span!(
-                    "substrate.direct.pool.adopt",
-                    template = request.template,
-                    content_hash = request.content_hash.unwrap_or(""),
-                    node_id = %candidate.id,
-                ))
-                .await;
-
-            match response {
-                Ok(response) => {
-                    let response = response.into_inner();
-                    let sandbox_id = response.sandbox_id;
-                    let sandbox_uuid = match sandbox_id.parse::<SandboxId>() {
-                        Ok(sandbox_uuid) => sandbox_uuid,
-                        Err(error) => {
-                            Self::delete_adopted_pool_sandbox_best_effort(
-                                endpoint,
-                                candidate.id,
-                                &sandbox_id,
-                                "adopt_pool_sandbox returned invalid sandbox id",
-                            )
-                            .await;
-                            return Err(ControllerError::internal(format!(
-                                "direct pool adopted invalid sandbox id {sandbox_id}: {error}"
-                            )));
-                        }
-                    };
-                    let route_identity = match response
-                        .route_identity
-                        .map(|identity| parse_direct_route_identity(sandbox_uuid, identity))
-                        .transpose()
-                    {
-                        Ok(None) => {
-                            Self::delete_adopted_pool_sandbox_best_effort(
-                                endpoint,
-                                candidate.id,
-                                &sandbox_id,
-                                "pool adoption omitted its route identity",
-                            )
-                            .await;
-                            return Err(ControllerError::internal(
-                                "pool adoption omitted its route identity",
-                            ));
-                        }
-                        Ok(Some(identity)) if identity.current_node_id() == candidate.id => {
-                            identity
-                        }
-                        Ok(Some(identity)) => {
-                            Self::delete_adopted_pool_sandbox_best_effort(
-                                endpoint,
-                                candidate.id,
-                                &sandbox_id,
-                                "pool adoption route receipt targeted another node",
-                            )
-                            .await;
-                            return Err(ControllerError::internal(format!(
-                                "pool adoption route identity targets node {}, expected {}",
-                                identity.current_node_id(),
-                                candidate.id
-                            )));
-                        }
-                        Err(error) => {
-                            Self::delete_adopted_pool_sandbox_best_effort(
-                                endpoint,
-                                candidate.id,
-                                &sandbox_id,
-                                "pool adoption route receipt was invalid",
-                            )
-                            .await;
-                            return Err(ControllerError::internal(error.to_string()));
-                        }
-                    };
-                    let claim = PooledExecutionClaim {
-                        claim_id: Uuid::now_v7(),
-                        pool_slot_id: None,
-                        sandbox_id: sandbox_uuid,
-                        content_hash: candidate.content_hash,
-                        template_release_id: None,
-                        pod_name: sandbox_id.clone(),
-                        pod_uid: None,
-                        execution_generation: route_identity
-                            .execution_generation()
-                            .get()
-                            .cast_unsigned(),
-                        pod_ip: String::new(),
-                        vcpu,
-                        memory_mib,
-                        disk_mib: None,
-                        disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
-                        active_node_id: Some(candidate.id),
-                        route_identity: Some(route_identity),
-                    };
-                    return Ok(match pool_shape {
-                        Some(pool_shape) => PooledExecutionClaimAttempt::claimed(claim, pool_shape),
-                        None => PooledExecutionClaimAttempt {
-                            claim: Some(claim),
-                            pool_shape: None,
-                            refusal: None,
-                        },
-                    });
-                }
-                Err(error) if matches!(error.code(), Code::ResourceExhausted | Code::NotFound) => {
-                    tracing::debug!(
-                        node_id = %candidate.id,
-                        template = request.template,
-                        %error,
-                        "direct pool candidate had stale inventory; trying another worker"
-                    );
-                }
-                Err(error) if should_try_next_worker_candidate(&error) => {
-                    tracing::warn!(
-                        node_id = %candidate.id,
-                        template = request.template,
-                        code = ?error.code(),
-                        %error,
-                        "direct pool candidate adoption failed; trying another worker"
-                    );
-                }
-                Err(error) => {
-                    return Err(ControllerError::internal(format!(
-                        "direct pool adoption failed: {error}"
-                    )));
-                }
-            }
-        }
-
-        Ok(PooledExecutionClaimAttempt::missed(attempted_pool_shape))
-    }
-
-    async fn persist_pooled_execution_claim<C>(
-        &self,
-        tx: &mut C,
-        _request: &PooledExecutionClaimRequest<'_>,
-        claim: &PooledExecutionClaim,
-    ) -> Result<(), ControllerError>
-    where
-        for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
-    {
-        let Some(identity) = claim.route_identity.as_ref() else {
-            return Ok(());
-        };
-        let persisted = persist_monotonic_direct_route_identity(tx, identity)
-            .await
-            .map_err(|error| {
-                db_contention_error("failed to persist pooled direct route identity", &error)
-            })?;
-        if !persisted {
-            return Err(ControllerError::internal(format!(
-                "refused stale pooled direct route identity for sandbox {}",
-                claim.sandbox_id
-            )));
-        }
-        Ok(())
-    }
-
-    async fn prepare_pooled_execution(
-        &self,
-        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
-        _request: &PooledExecutionClaimRequest<'_>,
-        claim: &PooledExecutionClaim,
-        policy: &AutoLifecyclePolicy,
-        wait_until_ready: bool,
-        timeout: Duration,
-    ) -> Result<(), ControllerError> {
-        let sandbox_id = claim.sandbox_id;
-        let (node, _, mut client) = self
-            .worker_client_for_sandbox(sandbox_id)
-            .await
-            .map_err(ControllerError::from)?;
-        client.require_activation_policy_support(timeout).await?;
-        let generation = claim
-            .route_identity
-            .as_ref()
-            .map(|identity| identity.execution_generation())
-            .ok_or_else(|| {
-                ControllerError::service_unavailable("pooled resume has no execution generation")
-            })?;
-        let response = client
-            .resume_sandbox(pplx_space_sbx_mgr_client::proto::ResumeRequest {
-                activation_auto_lifecycle: Some(policy.into()),
-                expected_execution_generation: Some(generation.get()),
-                sandbox_id: sandbox_id.to_string(),
-                blocking: wait_until_ready,
-                ready_timeout_secs: Some(timeout.as_secs() as u32),
-            })
-            .await
-            .map_err(|err| ControllerError::internal(format!("node-api resume error: {err}")))?;
-        self.persist_route_identity_receipt(
-            sandbox_id,
-            node.id,
-            &sandbox_id.to_string(),
-            response.into_inner().route_identity,
-            DirectRouteIdentityOperation::Resume,
-            // The adoption's `insert_pooled` recorded the claiming client.
-            ReceiptRecord::Unchanged,
-        )
-        .await
-        .map_err(ControllerError::from)?;
-        Ok(())
-    }
-
-    /// Direct adopts node-side and has no pod to label.
+    /// Only a pooled claim reaches this, and Direct claims none (the gap
+    /// table's "Warm-pool claims" row).
     async fn label_adopted_execution(
         &self,
         _claim: &PooledExecutionClaim,
         _client_id: Option<&pplx_space_accounts::ClientId>,
         _on_transient: pplx_space_substrate::AdoptionLabelTransient,
     ) -> Result<pplx_space_substrate::AdoptionLabelOutcome, ControllerError> {
-        Ok(pplx_space_substrate::AdoptionLabelOutcome::Labeled)
+        Err(refuse_pooled_execution().into())
     }
 
-    async fn rollback_pooled_execution_claim(
+    /// As [`Self::label_adopted_execution`].
+    async fn prepare_pooled_execution(
         &self,
-        claim: &PooledExecutionClaim,
+        _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        _request: &PooledExecutionClaimRequest<'_>,
+        _claim: &PooledExecutionClaim,
+        _policy: &AutoLifecyclePolicy,
+        _wait_until_ready: bool,
+        _timeout: Duration,
     ) -> Result<(), ControllerError> {
-        let Some(node_id) = claim.active_node_id else {
-            return Ok(());
-        };
-        let node = match self.direct_node_by_id(node_id).await {
-            Ok(node) => node,
-            Err(SubstrateError::Unavailable { message }) => {
-                tracing::warn!(
-                    node_id = %node_id,
-                    sandbox_id = %claim.sandbox_id,
-                    %message,
-                    "direct pool rollback could not resolve adopted worker; treating as best-effort no-op"
-                );
-                return Ok(());
-            }
-            Err(error) => return Err(ControllerError::from(error)),
-        };
-        let (_, mut client) = self
-            .worker_client_for_node(&node)
-            .await
-            .map_err(ControllerError::from)?;
-        if let Err(err) = client
-            .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                sandbox_id: claim.sandbox_id.to_string(),
-                template_filter: None,
-                blocking: false,
-                discard_retained_filesystem_reason: None,
-            })
-            .await
-            && !is_idempotent_pool_rollback_delete(&err)
-        {
-            return Err(ControllerError::internal(format!(
-                "pool claim leaked on node {node_id}: node-api delete adopted pool sandbox failed: {err}"
-            )));
-        }
-        self.clear_direct_route_identity(claim.sandbox_id)
-            .await
-            .map_err(ControllerError::from)?;
-        Ok(())
+        Err(refuse_pooled_execution().into())
     }
 
     async fn create_execution<'a>(
@@ -4012,66 +3511,6 @@ impl SubstrateAdapter for DirectSubstrate {
                 )
                 .await?;
             let execution_generation = receipt_execution_generation(route_identity.as_ref());
-            return Ok(CreateExecutionOutcome {
-                lease_completion: None,
-                sandbox_id,
-                binding: Some(ExecutionBinding {
-                    execution_object_id: sandbox_id.to_string(),
-                    runtime_endpoint: endpoint,
-                    execution_generation,
-                }),
-                initial_lifecycle: "started",
-                initial_placement: "on_node",
-                active_node_id: Some(node.id),
-                command_ready: true,
-            });
-        }
-
-        if boot_mode_used == BootMode::Pool {
-            let resume_result = client
-                .resume_sandbox(pplx_space_sbx_mgr_client::proto::ResumeRequest {
-                    activation_auto_lifecycle: None,
-                    expected_execution_generation: None,
-                    sandbox_id: sandbox_id.to_string(),
-                    blocking: request.wait_until_ready,
-                    ready_timeout_secs: None,
-                })
-                .await;
-            let resume_response = match resume_result {
-                Ok(response) => response.into_inner(),
-                Err(err) => {
-                    if let Err(delete_err) = client
-                        .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                            sandbox_id: sandbox_id.to_string(),
-                            template_filter: None,
-                            blocking: false,
-                            discard_retained_filesystem_reason: None,
-                        })
-                        .await
-                    {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %delete_err,
-                            "best-effort sandbox delete RPC failed after pooled resume failure"
-                        );
-                    }
-                    return Err(SubstrateError::Failed {
-                        message: format!("node-api resume error: {err}"),
-                    });
-                }
-            };
-            let route_identity = self
-                .persist_created_route_identity_or_cleanup(
-                    &mut client,
-                    sandbox_id,
-                    node.id,
-                    &sandbox_id.to_string(),
-                    resume_response.route_identity,
-                    DirectRouteIdentityOperation::Resume,
-                )
-                .await?;
-            let execution_generation = receipt_execution_generation(route_identity.as_ref());
-
             return Ok(CreateExecutionOutcome {
                 lease_completion: None,
                 sandbox_id,
@@ -4739,6 +4178,12 @@ fn refuse_node_pool_placement(node_pool: &NodePoolName) -> Result<(), SubstrateE
     Err(SubstrateError::Unsupported {
         message: format!("node-pool placement {node_pool} requires the Kubernetes substrate"),
     })
+}
+
+fn refuse_pooled_execution() -> SubstrateError {
+    SubstrateError::Unsupported {
+        message: "the direct substrate claims no warm-pool sandbox".to_string(),
+    }
 }
 
 fn ensure_direct_create_supported(fork_disk_restore: bool) -> Result<(), SubstrateError> {

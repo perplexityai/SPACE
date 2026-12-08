@@ -74,12 +74,7 @@ fn a_restore_refused_for_want_of_cold_boot_evidence_has_its_own_label() {
             assert_eq!(refusal_label(path, refusal), refusal.as_str());
         }
     }
-    for path in [
-        Path::CachedCreate,
-        Path::LastKnownCreate,
-        Path::PullCreate,
-        Path::PoolAdoption,
-    ] {
+    for path in [Path::CachedCreate, Path::LastKnownCreate, Path::PullCreate] {
         for refusal in Refusal::ALL {
             assert_eq!(refusal_label(path, refusal), refusal.as_str());
         }

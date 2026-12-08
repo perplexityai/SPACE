@@ -454,15 +454,6 @@ async fn pull_create(substrate: &DirectSubstrate, template: &str) -> TestResult<
         .collect())
 }
 
-async fn pooled(substrate: &DirectSubstrate, template: &str) -> TestResult<BTreeSet<NodeId>> {
-    Ok(substrate
-        .pooled_worker_candidates(template, Some(HASH), "fc")
-        .await?
-        .into_iter()
-        .map(|candidate| candidate.id)
-        .collect())
-}
-
 /// Each create statement's candidates for `template` under `gate`, and what
 /// it counted.
 async fn creates(
@@ -477,7 +468,6 @@ async fn creates(
             cached_create(&substrate, template, CreateBootMode::Cold).await?,
         ),
         ("pull_create", pull_create(&substrate, template).await?),
-        ("pool_adoption", pooled(&substrate, template).await?),
     ]);
     Ok((candidates, counted(&substrate)))
 }

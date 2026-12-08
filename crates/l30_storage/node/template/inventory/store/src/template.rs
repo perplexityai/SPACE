@@ -15,16 +15,6 @@ pub struct ReleaseShape {
     pub memory_mib: Option<i32>,
 }
 
-/// A template's warm pool as its nodes report it.
-#[derive(Debug, Clone, FromRow)]
-pub struct TemplatePoolObserved {
-    pub pool_target: Option<i32>,
-    pub pool_current: i32,
-    pub pool_pending: i32,
-    #[sqlx(json)]
-    pub pool_sandbox_ids: Vec<String>,
-}
-
 /// One cached build variant (template, hash, runtime) of a template, from
 /// the node that reported it last.
 #[derive(Debug, Clone, FromRow)]
@@ -139,56 +129,6 @@ pub async fn agreed_build_environment(
     .bind(content_hash)
     .bind(excluded)
     .fetch_one(executor.into_sqlx())
-    .await?)
-}
-
-/// The warm pool `template_name`'s nodes report, restricted to the build the
-/// newest builder row names when there is one. `None` when no node reports a
-/// pool target.
-pub async fn template_pool_observed(
-    executor: impl Executor<'_>,
-    template_name: &TemplateName,
-) -> Result<Option<TemplatePoolObserved>, DbError> {
-    Ok(sqlx::query_as::<_, TemplatePoolObserved>(sql!(
-        "WITH builder_metadata AS (
-             SELECT nti.content_hash
-             FROM node_template_inventory nti
-             JOIN nodes n ON n.id = nti.node_id
-             WHERE nti.template_name = $1
-               AND n.role = 'builder'
-             ORDER BY nti.observed_at DESC, nti.built_at DESC NULLS LAST, nti.content_hash ASC
-             LIMIT 1
-         ),
-         observed AS (
-             SELECT SUM(nti.pool_target)::INTEGER AS pool_target,
-                    COALESCE(SUM(nti.pool_current), 0)::INTEGER AS pool_current,
-                    COALESCE(SUM(nti.pool_pending), 0)::INTEGER AS pool_pending
-             FROM node_template_inventory nti
-             LEFT JOIN builder_metadata bm ON TRUE
-             WHERE nti.template_name = $1
-               AND nti.pool_target IS NOT NULL
-               AND (NULLIF(bm.content_hash, '') IS NULL OR nti.content_hash = bm.content_hash)
-         )
-         SELECT observed.pool_target,
-                observed.pool_current,
-                observed.pool_pending,
-                COALESCE(
-                    (
-                        SELECT JSONB_AGG(DISTINCT sandbox_id)
-                        FROM node_template_inventory nti2
-                        LEFT JOIN builder_metadata bm ON TRUE
-                        LEFT JOIN LATERAL JSONB_ARRAY_ELEMENTS_TEXT(nti2.pool_sandbox_ids) AS sandbox_id ON TRUE
-                        WHERE nti2.template_name = $1
-                          AND (NULLIF(bm.content_hash, '') IS NULL OR nti2.content_hash = bm.content_hash)
-                          AND sandbox_id IS NOT NULL
-                    ),
-                    '[]'::JSONB
-                ) AS pool_sandbox_ids
-         FROM observed
-         WHERE observed.pool_target IS NOT NULL"
-    ))
-    .bind(template_name.as_str())
-    .fetch_optional(executor.into_sqlx())
     .await?)
 }
 

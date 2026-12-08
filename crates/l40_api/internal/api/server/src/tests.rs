@@ -2331,63 +2331,6 @@ async fn base_snapshot_policy_state_prefers_requesting_node_inventory() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn template_desired_state_omits_pool_policy() -> TestResult {
-    use std::net::{Ipv4Addr, SocketAddr};
-    use tonic::transport::server::TcpConnectInfo;
-
-    let Some(fixture) = cluster_fixture().await? else {
-        return Ok(());
-    };
-    register_template(&fixture.service, "seed").await?;
-    let worker_id = Uuid::now_v7();
-    let worker_addr = Ipv4Addr::new(10, 0, 0, 22);
-
-    seed_node(
-        &fixture.db.pool,
-        NodeId::from_uuid(worker_id),
-        Some(&worker_addr.to_string()),
-        SpaceNodeRole::Worker,
-        SubstrateKind::Space,
-        "ready",
-    )
-    .await?;
-    let seed = pplx_space_template_model::TemplateName::parse("seed")?;
-    if !pplx_space_template_store::pool_policies::upsert_if_present(
-        &fixture.db.pool,
-        &seed,
-        3,
-        "cold",
-    )
-    .await?
-    {
-        return Err("seed is not present".into());
-    }
-
-    let mut request = Request::new(GetNodeTemplateDesiredStateRequest {
-        node_id: worker_id.to_string(),
-        templates: vec!["seed".to_string()],
-        role: Some(ProtoNodeRole::Worker as i32),
-    });
-    request.extensions_mut().insert(TcpConnectInfo {
-        local_addr: None,
-        remote_addr: Some(SocketAddr::from((worker_addr, 49000))),
-    });
-
-    let response = fixture
-        .service
-        .get_node_template_desired_state(request)
-        .await?
-        .into_inner();
-
-    assert_eq!(response.templates.len(), 1);
-    let state = &response.templates[0];
-    assert_eq!(state.template, "seed");
-    assert_eq!(state.present, Some(true));
-    assert_eq!(state.pool, None);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -> TestResult {
     use std::net::{Ipv4Addr, SocketAddr};
     use tonic::transport::server::TcpConnectInfo;

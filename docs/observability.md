@@ -1642,7 +1642,7 @@ while it's `off`.
 | `environment_placement.pending_pods` | `reason` | Gauge, Kubernetes: bound sandbox pods the gate, `on`, holds back, unschedulable because no node carries the environment label they require |
 
 On Direct, `path` names the statement (`cached_create`, `last_known_create`,
-`pull_create`, `pool_adoption`, `restore_source` or `restore_remote`) and
+`pull_create`, `restore_source` or `restore_remote`) and
 `reason` is `no_evidence`, `incomplete`, `stale` or
 `environment_not_usable`, except that a restore candidate whose evidence
 doesn't list the checkpoint's environment counts as

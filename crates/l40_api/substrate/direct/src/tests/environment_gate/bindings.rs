@@ -149,7 +149,6 @@ async fn a_candidates_own_report_doesnt_unbind_a_bound_build() -> TestResult {
         BTreeSet::from([good]),
         "the build's binding gates every candidate"
     );
-    assert_eq!(pooled(&on, BOUND_E1).await?, BTreeSet::from([good]));
     assert_eq!(
         pull_create(&on, BOUND_E1).await?,
         BTreeSet::from([good]),
@@ -213,7 +212,6 @@ async fn without_a_release_binding_each_candidate_is_gated_by_its_own_build() ->
             both,
             "{gate}: each node's own binding gates it, and its evidence lists it"
         );
-        assert_eq!(pooled(&substrate, split).await?, both, "{gate}: pool");
         assert_eq!(
             pull_create(&substrate, split).await?,
             both,
@@ -267,10 +265,6 @@ async fn without_a_release_binding_a_holder_whose_row_names_none_is_unbound() ->
         "the other holder's binding isn't imposed on the unbound build"
     );
     assert_eq!(
-        pooled(&on, template).await?,
-        BTreeSet::from([bound, unbound])
-    );
-    assert_eq!(
         pull_create(&on, template).await?,
         BTreeSet::from([bound, unbound]),
         "a pull gates a holder by the build it holds, as a create does"
@@ -313,7 +307,6 @@ async fn a_candidate_is_gated_by_the_build_it_holds_not_the_releases() -> TestRe
         BTreeSet::from([runs_e0]),
         "each node is checked for the E0 build it would run"
     );
-    assert_eq!(pooled(&on, BOUND_E1).await?, BTreeSet::from([runs_e0]));
     let shadow = gated(&fixture, Shadow);
     cached_create(&shadow, BOUND_E1, CreateBootMode::Cold).await?;
     assert_eq!(
