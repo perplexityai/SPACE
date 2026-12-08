@@ -54,7 +54,14 @@ fn sandbox_artifact_metadata_in(
 /// The guest memory a sandbox's activation recorded on the node, if its
 /// artifact metadata names one.
 pub(super) fn sandbox_guest_memory(sandbox_id: &str) -> Option<pplx_space_byte_size::MemorySize> {
-    sandbox_artifact_metadata_in(std::path::Path::new(CACHE_DIR), sandbox_id)
+    sandbox_guest_memory_in(std::path::Path::new(CACHE_DIR), sandbox_id)
+}
+
+pub(super) fn sandbox_guest_memory_in(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+) -> Option<pplx_space_byte_size::MemorySize> {
+    sandbox_artifact_metadata_in(cache_dir, sandbox_id)
         .ok()
         .flatten()
         .and_then(|metadata| metadata.guest_memory)
