@@ -6754,6 +6754,32 @@ pub(crate) mod service_tests {
         assert_eq!(shape.memory_mib, None);
     }
 
+    fn seed_effective_shape_artifacts(
+        cache_root: &std::path::Path,
+        sandbox: &crate::db::SandboxRow,
+        vcpu: u32,
+        memory_mib: u64,
+        disk_mib: u64,
+    ) {
+        let sandbox_dir = cache_root.join(&sandbox.id);
+        let instance_dir = sandbox_dir.join("instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let mut metadata_sandbox = sandbox.clone();
+        metadata_sandbox.template_hash = None;
+        let metadata_json = super::tail_support::activation_metadata_json(
+            &metadata_sandbox,
+            Some(pplx_space_execution_spec::VcpuCount::new(
+                std::num::NonZeroU32::new(vcpu).unwrap(),
+            )),
+            Some(pplx_space_byte_size::MemorySize::mib(memory_mib).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(sandbox_dir.join("metadata.json"), metadata_json).unwrap();
+        let rootfs = instance_dir.join("rootfs.ext4");
+        let file = std::fs::File::create(&rootfs).unwrap();
+        file.set_len(disk_mib * 1024 * 1024).unwrap();
+    }
+
     #[tokio::test]
     async fn nonblocking_wake_in_starting_state_omits_effective_shape() {
         let conn = crate::db::test_conn();
@@ -6785,12 +6811,40 @@ pub(crate) mod service_tests {
             },
         )
         .unwrap();
-        let service = service_for_teardown_test(conn);
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        seed_effective_shape_artifacts(cache.path(), &sandbox, 4, 3968, 6);
+        let mut service = service_for_teardown_test(conn);
+        service.create_cache_dir = Some(cache.path().to_owned());
         let response = service
             .wake_with_start_config(id.clone(), None, WakeStartConfig::default(), false, None)
             .await
             .expect("nonblocking wake on Starting sandbox should succeed");
         assert_eq!(response.into_inner().effective_shape, None);
+    }
+
+    #[tokio::test]
+    async fn wake_in_started_state_with_pid_reports_effective_shape() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        seed_effective_shape_artifacts(cache.path(), &sandbox, 4, 3968, 6);
+        let mut service = service_for_teardown_test(conn);
+        service.create_cache_dir = Some(cache.path().to_owned());
+        let response = service
+            .wake_with_start_config(id.clone(), None, WakeStartConfig::default(), false, None)
+            .await
+            .expect("wake on unowned Started sandbox with PID should succeed");
+        assert_eq!(
+            response.into_inner().effective_shape,
+            Some(crate::proto::SandboxEffectiveShape {
+                vcpu: Some(4),
+                memory_mib: Some(3968),
+                disk_mib: Some(6),
+            })
+        );
     }
 
     #[test]
