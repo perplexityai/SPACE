@@ -75,7 +75,8 @@ pub(crate) static EXTERNAL_STOP_SINCE_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
         "SELECT CASE
                     WHEN s.last_external_stopped_at >= $4
-                      OR (s.last_external_stopped_at >= $3
+                      OR (s.last_external_stopped_at IS NOT NULL
+                          AND s.last_external_stopped_at >= $3
                           AND (s.last_external_activated_at IS NULL
                                OR s.last_external_activated_at <= s.last_external_stopped_at)
                           AND NOT (s.last_external_activated_at IS NULL
@@ -86,6 +87,7 @@ pub(crate) static EXTERNAL_STOP_SINCE_SQL: LazyLock<String> = LazyLock::new(|| {
                                          AND act.target_id = $2
                                          AND act.kind IN ('{start}', '{wake}', '{res}', '{roll}')
                                          AND act.state = '{ok}'
+                                         AND COALESCE(act.completed_at, act.requested_at) >= $3
                                          AND COALESCE(act.completed_at, act.requested_at) > s.last_external_stopped_at
                                          AND ((act.kind IN ('{start}', '{wake}', '{res}')
                                                AND NOT COALESCE(act.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE))
@@ -178,21 +180,30 @@ pub(crate) static EXTERNAL_ACTIVATION_SINCE_SQL: LazyLock<String> = LazyLock::ne
     let running = OperationState::Running.as_str();
     let ok = OperationState::Succeeded.as_str();
     let (start, wake, res, roll) = (Start.as_str(), Wake.as_str(), Res.as_str(), Roll.as_str());
+    let fallback_probes = [start, wake, res, roll]
+        .into_iter()
+        .map(|kind| {
+            format!(
+                "(SELECT 1 FROM public_operations p \
+                  WHERE p.org_id = s.org_id \
+                    AND p.target_type = '{target}' \
+                    AND p.target_id = $2 \
+                    AND p.kind = '{kind}' \
+                    AND p.state = '{ok}' \
+                    AND COALESCE(p.completed_at, p.requested_at) >= $3 \
+                    AND (p.requested_at >= $3 \
+                         OR NOT COALESCE(p.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE)) \
+                  ORDER BY COALESCE(p.completed_at, p.requested_at) DESC \
+                  LIMIT 1) IS NOT NULL"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
     sql!(format!(
         "SELECT CASE
                     WHEN s.last_external_activated_at >= $3
                       OR (s.last_external_activated_at IS NULL
-                          AND EXISTS (
-                              SELECT 1 FROM public_operations p
-                              WHERE p.org_id = s.org_id
-                                AND p.target_type = '{target}'
-                                AND p.target_id = $2
-                                AND p.kind IN ('{start}', '{wake}', '{res}', '{roll}')
-                                AND p.state = '{ok}'
-                                AND COALESCE(p.completed_at, p.requested_at) >= $3
-                                AND (p.requested_at >= $3
-                                     OR NOT COALESCE(p.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE))
-                          ))
+                          AND ({fallback_probes}))
                     THEN 2::int2
                     WHEN EXISTS (
                         SELECT 1 FROM public_operations p

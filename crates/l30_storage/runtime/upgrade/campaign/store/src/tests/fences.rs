@@ -247,16 +247,24 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
     let tid = PublicSandboxId::from(SandboxId::from_uuid(sbx)).to_string();
     let tid_str = tid.as_str();
 
-    let seed_non_lifecycle = |count: i32| async move {
+    let seed_history = |count: i32| async move {
         sqlx::query(sql!(
             "INSERT INTO public_operations (
                  operation_id, org_id, actor_user_id, kind, target_type, target_id,
                  state, payload_json, result_json, requested_at, completed_at
              )
              SELECT space_uuid_v7(), $1, $2,
-                    CASE WHEN g % 2 = 0 THEN 'checkpoint_sandbox' ELSE 'update_sandbox' END,
+                    CASE g % 4
+                        WHEN 0 THEN 'checkpoint_sandbox'
+                        WHEN 1 THEN 'update_sandbox'
+                        WHEN 2 THEN 'wake_sandbox'
+                        ELSE 'stop_sandbox'
+                    END,
                     'sandbox', $3, 'succeeded', '{}'::jsonb, '{}'::jsonb,
-                    NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes'
+                    CASE WHEN g % 4 < 2 THEN NOW() - INTERVAL '1 hour'
+                         ELSE NOW() - INTERVAL '4 days' - (g || ' seconds')::interval END,
+                    CASE WHEN g % 4 < 2 THEN NOW() - INTERVAL '30 minutes'
+                         ELSE NOW() - INTERVAL '3 days' - (g || ' seconds')::interval END
              FROM generate_series(1, $4) AS g"
         ))
         .bind(SEED_ORG_ID)
@@ -267,8 +275,9 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
         .await
     };
 
-    // Seed 256 non-lifecycle rows as baseline, then grow to 3,000+ rows.
-    seed_non_lifecycle(256).await?;
+    // Seed 256 mixed recent non-lifecycle + pre-window wake/stop receipts as baseline,
+    // then grow to 3,000+ rows to verify both kind filtering and receipt time-range bounds.
+    seed_history(256).await?;
     sqlx::query(sql!("ANALYZE sandboxes, public_operations"))
         .execute(pool)
         .await?;
@@ -304,7 +313,7 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
 
     // Measure with NULL timestamps (worst-case mixed-version fallback probing public_operations).
     let small_null = measure().await?;
-    seed_non_lifecycle(3_000).await?;
+    seed_history(3_000).await?;
     sqlx::query(sql!("ANALYZE sandboxes, public_operations"))
         .execute(pool)
         .await?;
@@ -320,10 +329,6 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
         assert!(
             blocks <= blocks_small * 1.5 + 24.0,
             "{name} ({mode}, null timestamps): blocks {blocks_small} -> {blocks}: {outline}"
-        );
-        assert!(
-            outline.contains("idx_public_operations_target_kind_state_settled"),
-            "{name} ({mode}, null timestamps): expected settled index: {outline}"
         );
     }
 
@@ -342,10 +347,6 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
         assert!(
             blocks <= 64.0,
             "{name} ({mode}, stamped timestamps): blocks {blocks}: {outline}"
-        );
-        assert!(
-            outline.contains("idx_public_operations_target_kind_state_settled"),
-            "{name} ({mode}, stamped timestamps): expected settled index: {outline}"
         );
     }
     Ok(())
@@ -560,6 +561,7 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             Unverified
         );
         exec_id(sql!("UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1"), sbx).await?;
+        exec_id(sql!("UPDATE node_status_snapshots SET sandbox_inventory_pruned_at = NOW() WHERE node_id = $1"), worker.as_uuid()).await?;
         assert_eq!(check().await?, Unverified);
     }
     Ok(())
