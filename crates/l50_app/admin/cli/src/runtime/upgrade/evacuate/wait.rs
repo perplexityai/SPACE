@@ -265,7 +265,6 @@ impl AdminClient {
     ) -> (bool, bool) {
         let mut any_still_draining = false;
         let mut repaired_any = false;
-        let mut repair_containment_checked = false;
         let mut repair_refusal: Option<String> = None;
         let mut repair_timed_out: Option<String> = None;
         for node in reports.iter_mut() {
@@ -343,9 +342,7 @@ impl AdminClient {
                             }));
                         }
                     } else {
-                        if !repair_containment_checked
-                            && let Some((spec, policy, warnings)) = ctx.containment.as_mut()
-                        {
+                        if let Some((spec, policy, warnings)) = ctx.containment.as_mut() {
                             let check = poll_until_deadline(ctx.poll_deadline, async {
                                 Ok(self
                                     .refresh_live_containment_policy(
@@ -359,9 +356,7 @@ impl AdminClient {
                             .await
                             .expect("infallible");
                             match check {
-                                Some(Ok(())) => {
-                                    repair_containment_checked = true;
-                                }
+                                Some(Ok(())) => {}
                                 Some(Err(reason)) => {
                                     let detail = format!("refused cordon repair because {reason}");
                                     ctx.allow_cordon_repair = false;
