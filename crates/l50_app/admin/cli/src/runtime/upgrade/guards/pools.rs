@@ -347,6 +347,7 @@ pub(super) async fn fence_releases(
         for pool in &release.warm_pools {
             let k = (release.id, pool.vcpu, pool.memory_mib);
             if pool.managed_by == WarmPoolConfigOwner::Manual
+                && !pool.encryptable
                 && pending_fences.contains_key(&k)
                 && !saved_manuals.contains(&k)
             {

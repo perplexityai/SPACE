@@ -274,7 +274,6 @@ pub(super) async fn apply_seeds(c: Ctx<'_>, st: &mut UpgradeState, a: SeedIn<'_>
         }
         loop {
             let lp: Vec<PoolCfg> = ctx.get_opt("/warm-pools", Some((dl, &tmo))).await?;
-            let _ = rem_dl(dl, tmo)?;
             let ready = |b: &SeedBarrier| barrier_ready(b, &lp, rmap);
             if st.rebuild.seed_barriers.iter().all(ready) {
                 let mut sds = ps;
@@ -725,8 +724,8 @@ pub(super) async fn wait_pools(c: Ctx<'_>, (l, tgts, wd): WaitIn<'_>) -> Res<()>
         last_p = tgts.iter().filter_map(ct).collect();
         let is_tw = |t: &WaitTarget| matches!(t, WaitTarget::Autoscale(_, _, r, v, m, _) if !has_p(r.release_id, *v, *m) && has_sibling_fc_digest(l.0, r));
         last_t = tgts.iter().any(is_tw);
-        let rem = rem_dl(dl, || fmt_w(last_t, &last_p))?;
         chk!(!last_p.is_empty(), Ok(()));
+        let rem = rem_dl(dl, || fmt_w(last_t, &last_p))?;
         if c.args.mode == RebuildTemplatesModeArg::LatestRefresh {
             for t in tgts {
                 if let WaitTarget::Autoscale(_, _, r, v, m, _) = t {
