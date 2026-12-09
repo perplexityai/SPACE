@@ -347,6 +347,12 @@ pub(super) async fn build_seed(ctx: &mut Ctx<'_>, pol: &UpgradePolicy) -> Res<Se
     let env = ctx.args.environment;
     let dl = Instant::now() + ctx.args.build_timeout;
     let p0 = ctx.state.drill.pending_seed_build.as_ref();
+    if let Some(other) = p0.filter(|p| p.environment != env) {
+        return fail(format!(
+            "pending seed build for {} must be settled or cleared before building for {env}",
+            other.environment
+        ));
+    }
     if let Some(p) = p0.filter(|p| p.environment == env && p.job_id.is_none()) {
         let (ik, fresh) = (p.idempotency_key.clone(), idem_is_fresh(&p.idempotency_key));
         ensure_drill!(fresh, "pending seed key expired; pass --clear-pending");

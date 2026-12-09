@@ -14,9 +14,7 @@ use crate::admin_client::{http_client, is_loopback};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use pplx_space_admin_protocol::AdminNodeResponse;
 use pplx_space_execution_spec::{EnvironmentReference, RuntimeKind};
-use pplx_space_public_api::{
-    DataPlaneProcessExitStatus, DataPlaneServerFrame, OperationState, PublicSnapshotState,
-};
+use pplx_space_public_api::{DataPlaneProcessExitStatus, DataPlaneServerFrame, OperationState};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -392,15 +390,14 @@ pub(super) async fn suspend_and_verify_s3(ctx: &DrillCtx<'_>, sbx: &str) -> Res<
         let s0 = page.pointer("/data/0");
         let cur = s0.and_then(|s| Some((s, jstr(s, "id")?)));
         if let Some((s, id)) = cur.filter(|(_, id)| Some(*id) != prev.as_deref()) {
-            let sv = s.get("state").cloned().unwrap_or_default();
-            let dec_s = |e: serde_json::Error| CliError::Decode(e.to_string());
-            match serde_json::from_value::<PublicSnapshotState>(sv).map_err(dec_s)? {
-                PublicSnapshotState::Ready => break id.to_string(),
-                PublicSnapshotState::Failed => {
+            match jstr(s, "state") {
+                Some("ready") => break id.to_string(),
+                Some("failed") => {
                     let why = jstr(s, "failure_reason").unwrap_or("unknown");
                     return fail(format!("snapshot {id} failed: {why}"));
                 }
-                _ => {}
+                Some(_) => {}
+                None => return Err(CliError::Decode(format!("snapshot {id} missing state"))),
             }
         }
         let to = |_| CliError::Unsupported(format!("snapshot wait timed out on {sbx}"));
@@ -428,6 +425,11 @@ pub(super) async fn suspend_and_verify_s3(ctx: &DrillCtx<'_>, sbx: &str) -> Res<
         let Some(loc) = rec.pointer("/storage/location").and_then(Value::as_str) else {
             return fail(format!("snapshot {snap_id} has no storage"));
         };
+        if loc == "node_local" {
+            let to = |_| CliError::Unsupported(format!("snapshot {snap_id} stayed node_local"));
+            sleep_dl(ctx.poll(), Some(dl)).await.map_err(to)?;
+            continue;
+        }
         let s3_ok = matches!(loc, "object_store" | "both");
         ensure_drill!(s3_ok, "snapshot {snap_id} not in object storage ({loc})");
         return Ok((snap_id, loc.to_string()));
