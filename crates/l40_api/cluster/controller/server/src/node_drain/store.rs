@@ -2398,6 +2398,8 @@ impl SubstrateSink {
             )
             .await;
         let settled_at = Instant::now();
+        // Keep the DB lease on in-flight failures and when a reused Settling reservation
+        // returns Skipped or a retryable error so a prior timed-out RPC finishes before retry takeover.
         let keep_in_flight = matches!(
             removal,
             LeftoverPodRemoval::Failed {
