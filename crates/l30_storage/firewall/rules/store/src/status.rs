@@ -6,10 +6,11 @@
 //! start, whatever nodes are registered now. Done stays done: an item's
 //! evidence age and a later assignment are reported beside it, never
 //! folded into it. A completed rollout's pending items are the ones its
-//! completion skipped, issued or not, their nodes removed (deregistered,
-//! drained or terminating), each saying so in `last_error`.
+//! completion skipped, issued or not, their nodes removed (deregistered, or
+//! fenced for termination by a v2 drain), each saying so in `last_error`.
 
 use std::num::NonZeroU32;
+use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, UserId};
@@ -19,6 +20,7 @@ use time::OffsetDateTime;
 
 use crate::fetch::{non_negative, timestamp};
 use crate::read::StoredStateError;
+use crate::removed::removed;
 use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
 
 #[cfg(test)]
@@ -117,7 +119,8 @@ pub struct RolloutItem {
     pub evidence: Option<Evidence>,
     /// Why an unfinished rollout's pending item isn't leased, where that's
     /// its node. `None` doesn't mean it will be: a pause, slots, the failure
-    /// hold, the canary pin, a draining node passed over as a new canary and
+    /// hold, the canary pin, a node with a drain phase passed over as a new
+    /// canary and
     /// its check's schedule aren't named.
     pub blocker: Option<Blocker>,
 }
@@ -128,7 +131,10 @@ pub enum Blocker {
     /// Its node isn't online as leasing judges it: unreachable, its status
     /// stale, or no status at all.
     NodeOffline,
-    /// Its node is removed: deregistered, drained or terminating. It's never
+    /// Its node is removed: deregistered, or its instance fenced for
+    /// termination by a v2 drain, which only the `aws` terminator does. A
+    /// drained or terminating node that isn't fenced can return, so it isn't
+    /// removed, and its item holds the rollout. A removed one is never
     /// leased, holds no slot, and completion skips it; an issued canary on it
     /// still holds the rollout in canary until the node returns and proves
     /// it, or an operator aborts.
@@ -473,8 +479,10 @@ pub async fn list_rollout_items(
 ) -> Result<Option<ItemPage>, StoredStateError> {
     // Anchored on the header: no row means no rollout, and one row with no
     // node means none of its items is on this page.
-    let rows = sqlx::query_as::<_, ItemRow>(sql!(
-        "SELECT page.node_id, page.phase, page.attempts, page.last_error,
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("i.node_id");
+        sql!(format!(
+            "SELECT page.node_id, page.phase, page.attempts, page.last_error,
                 page.issued_assignment_generation, page.issued_at, page.next_check_at,
                 page.lease_expires_at, page.updated_at, page.assignment_generation,
                 page.revision_id, page.accepted_round, page.accepted_round_issued_at,
@@ -490,10 +498,7 @@ pub async fn list_rollout_items(
                         ::bigint AS age_seconds,
                     -- Leasing's drain and online tests, for an unfinished rollout's
                     -- pending item.
-                    r.finished_at IS NULL AND i.phase = $5
-                        AND NOT (n.id IS NOT NULL
-                                 AND (n.drain_phase IS NULL OR n.drain_phase = 'draining'))
-                        AS removed,
+                    r.finished_at IS NULL AND i.phase = $5 AND {removed} AS removed,
                     r.finished_at IS NULL AND i.phase = $5
                         AND NOT coalesce(nss.reachable AND nss.stale_after > statement_timestamp(),
                                          false) AS offline
@@ -501,7 +506,6 @@ pub async fn list_rollout_items(
              LEFT JOIN firewall_rules_node_assignments a ON a.node_id = i.node_id
              LEFT JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
              LEFT JOIN node_status_snapshots nss ON nss.node_id = i.node_id
-             LEFT JOIN nodes n ON n.id = i.node_id
              WHERE i.rollout_id = r.id
                AND ($2::text IS NULL OR i.phase = $2)
                AND ($3::uuid IS NULL OR i.node_id > $3)
@@ -510,15 +514,17 @@ pub async fn list_rollout_items(
          ) page ON true
          WHERE r.id = $1
          ORDER BY page.node_id"
-    ))
-    .bind(id)
-    .bind(phase.map(ItemPhase::as_str))
-    .bind(after)
-    .bind(i64::from(limit.get()) + 1)
-    .bind(ItemPhase::Pending.as_str())
-    .fetch_all(executor.into_sqlx())
-    .await
-    .map_err(DbError::from)?;
+        ))
+    });
+    let rows = sqlx::query_as::<_, ItemRow>(STATEMENT.as_str())
+        .bind(id)
+        .bind(phase.map(ItemPhase::as_str))
+        .bind(after)
+        .bind(i64::from(limit.get()) + 1)
+        .bind(ItemPhase::Pending.as_str())
+        .fetch_all(executor.into_sqlx())
+        .await
+        .map_err(DbError::from)?;
     if rows.is_empty() {
         return Ok(None);
     }

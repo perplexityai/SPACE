@@ -3,23 +3,25 @@
 //! removed node, makes the rollout's revision the enrollment default, and
 //! finishes the rollout, releasing the slot. Nothing else writes the default.
 //!
-//! A removed node is deregistered (its `nodes` row deleted), drained or
-//! terminating: it runs no sandboxes, and an issued target on it may never
-//! answer. A draining node still serves sandboxes, so it isn't removed.
+//! A removed node ([`crate::removed`]) is deregistered (its `nodes` row
+//! deleted) or fenced for termination by a v2 drain: it never returns as the
+//! same machine, and an issued target on it may never answer. Any other node
+//! can return to service, so its target holds completion until it proves.
 //!
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
 //! it and leaves the targets alone. Any other target holds completion while
 //! its node isn't removed, and an in-flight or failed one even once it is; a
-//! node that registers again or whose drain is cancelled holds it again. The
+//! node that registers again, or whose drain lets it go with its row kept,
+//! holds it again. The
 //! targets it skipped stay pending, issued or not, with
 //! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
 //! Every live worker on the previous default, or with none, it moves to the
 //! new one, one generation up, and wakes, as an abort does; none is asked to
 //! prove it. A skipped target on a live worker it moves from any other
-//! revision, and wakes even if it's already on the new one: a drained or
-//! terminating node keeps its row, and if its drain is cancelled nothing else
-//! would wake it, since node-ctl fetches only at start and on a wake, and an
-//! issued one's delivery may never have been asked. Any other worker already
+//! revision, and wakes even if it's already on the new one: a fenced node
+//! keeps its row, which a new instance registering under it inherits, and its
+//! node-ctl fetches only at start and on a wake, and an issued one's delivery
+//! may never have been asked. Any other worker already
 //! on the new revision, as when a rollback re-rolls the default, it leaves
 //! alone. It leaves the rows of nodes that aren't live workers, which
 //! pile up as nodes are replaced, so its cost follows the live fleet: one
@@ -33,6 +35,8 @@
 //! locks those it skips too), then the woken ones' `nodes` rows (key share)
 //! and their wakeups.
 
+use std::sync::LazyLock;
+
 use pplx_space_accounts::NodeId;
 use pplx_space_node_registration_store::live_workers;
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -42,6 +46,7 @@ use sqlx::{Connection, PgConnection};
 
 use crate::lease::NO_FAILURE_BUDGET;
 use crate::operator::wake_moved;
+use crate::removed::removed;
 use crate::start::lock_control;
 use crate::{
     AdoptedRevision, ItemPhase, MoveWakeup, RevisionId, RolloutId, StoredStateError, roll_back,
@@ -53,10 +58,10 @@ use crate::{
 pub(crate) const SKIPPED_UNREGISTERED: &str =
     "skipped: the node wasn't registered when the rollout completed";
 
-/// The `last_error` of a pending target completion skipped because its node
-/// was drained or terminating.
+/// The `last_error` of a pending target completion skipped because a v2
+/// drain had fenced its node's instance for termination.
 pub(crate) const SKIPPED_REMOVED: &str =
-    "skipped: the node was drained or terminating when the rollout completed";
+    "skipped: the node's instance was fenced for termination when the rollout completed";
 
 /// What [`complete_rollout`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,30 +119,28 @@ async fn targets_done(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (
-                    SELECT 1
-                    FROM firewall_rules_rollout_items
-                    WHERE rollout_id = $1
-                      AND phase = $2)
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM firewall_rules_rollout_items i
-                    WHERE i.rollout_id = $1
-                      AND i.phase <> $2
-                      AND (i.phase <> $3
-                           OR EXISTS (
-                               SELECT 1
-                               FROM nodes n
-                               WHERE n.id = i.node_id
-                                 AND (n.drain_phase IS NULL
-                                      OR n.drain_phase = 'draining'))))"
-    ))
-    .bind(rollout_id)
-    .bind(ItemPhase::Done.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .fetch_one(executor.into_sqlx())
-    .await
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("i.node_id");
+        sql!(format!(
+            "SELECT EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items
+                        WHERE rollout_id = $1
+                          AND phase = $2)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollout_items i
+                        WHERE i.rollout_id = $1
+                          AND i.phase <> $2
+                          AND (i.phase <> $3 OR NOT {removed}))"
+        ))
+    });
+    sqlx::query_scalar::<_, bool>(STATEMENT.as_str())
+        .bind(rollout_id)
+        .bind(ItemPhase::Done.as_str())
+        .bind(ItemPhase::Pending.as_str())
+        .fetch_one(executor.into_sqlx())
+        .await
 }
 
 async fn complete(
@@ -182,7 +185,10 @@ async fn complete(
 /// asked, since issuance leaves a held trigger as it is and relies on a check
 /// to ask once it clears, and no check follows completion. One on another
 /// revision, as an aborted first push leaves its issued nodes, is moved, so
-/// a cancelled drain doesn't return it to service on that one.
+/// a new instance registering under its row doesn't start on that one. The
+/// skipped set is [`targets_done`]'s, fixed under the header lock, not
+/// judged again here: a fenced row let go or registered again since is still
+/// one completion skipped, so it's still moved and woken.
 async fn move_others(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
@@ -277,36 +283,33 @@ impl PhaseStore for Completing<'_> {
 
     /// A pending target on a removed node isn't open.
     async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
-        let (open, failed, any_done) = sqlx::query_as::<_, (bool, i64, bool)>(sql!(
-            "SELECT EXISTS (
-                        SELECT 1
-                        FROM firewall_rules_rollout_items i
-                        WHERE i.rollout_id = $1
-                          AND (i.phase = $3
-                               OR (i.phase = $2
-                                   AND EXISTS (
-                                       SELECT 1
-                                       FROM nodes n
-                                       WHERE n.id = i.node_id
-                                         AND (n.drain_phase IS NULL
-                                              OR n.drain_phase = 'draining'))))),
-                    (SELECT count(*)
-                     FROM firewall_rules_rollout_items
-                     WHERE rollout_id = $1
-                       AND phase = $4),
-                    EXISTS (
-                        SELECT 1
-                        FROM firewall_rules_rollout_items
-                        WHERE rollout_id = $1
-                          AND phase = $5)"
-        ))
-        .bind(self.rollout_id)
-        .bind(ItemPhase::Pending.as_str())
-        .bind(ItemPhase::InFlight.as_str())
-        .bind(ItemPhase::Failed.as_str())
-        .bind(ItemPhase::Done.as_str())
-        .fetch_one(&mut *self.tx)
-        .await?;
+        static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+            let removed = removed("i.node_id");
+            sql!(format!(
+                "SELECT EXISTS (
+                            SELECT 1
+                            FROM firewall_rules_rollout_items i
+                            WHERE i.rollout_id = $1
+                              AND (i.phase = $3 OR (i.phase = $2 AND NOT {removed}))),
+                        (SELECT count(*)
+                         FROM firewall_rules_rollout_items
+                         WHERE rollout_id = $1
+                           AND phase = $4),
+                        EXISTS (
+                            SELECT 1
+                            FROM firewall_rules_rollout_items
+                            WHERE rollout_id = $1
+                              AND phase = $5)"
+            ))
+        });
+        let (open, failed, any_done) = sqlx::query_as::<_, (bool, i64, bool)>(STATEMENT.as_str())
+            .bind(self.rollout_id)
+            .bind(ItemPhase::Pending.as_str())
+            .bind(ItemPhase::InFlight.as_str())
+            .bind(ItemPhase::Failed.as_str())
+            .bind(ItemPhase::Done.as_str())
+            .fetch_one(&mut *self.tx)
+            .await?;
         Ok(Drain {
             open,
             // count(*) is never negative.

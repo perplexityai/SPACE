@@ -165,14 +165,19 @@ Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
 `rollout items` shows `node_offline` as a pending item's blocker while its
 node is offline: the controller doesn't lease it, so it holds the rollout open
 until the node returns or is removed, or the rollout is aborted. It shows
-`node_removed` while its node is removed (its registration deleted, or drained
-or terminating): the controller never leases it, and completion skips it,
-issued or not, except an issued canary, which keeps the rollout in canary until
-its node returns (its drain cancelled or registered again) and its check
-proves it, or the rollout is aborted. A draining node still serves sandboxes, so it's issued and
-checked, but never made the canary; in canary its unissued item shows no
-blocker, so a canary that isn't chosen while every online target is draining
-says nothing about why. Only pending items show a blocker: a failed one,
+`node_removed` while its node is removed (its registration deleted, or its
+instance fenced for termination by a v2 drain): the controller never leases it,
+and completion skips it, issued or not, except an issued canary, which keeps
+the rollout in canary until its node returns (registered again, or let go with
+its registration kept) and its check proves it, or the rollout is aborted. A
+node a drain hasn't fenced (draining, drained, or terminating under v1 or
+before a v2 drain's fence) can still return to service, so it's issued and
+checked and holds the rollout until it proves, but never made a new canary; in
+canary its unissued item shows no blocker, so a canary that isn't chosen while
+every online target has a drain phase says nothing about why. Only the v2
+drain's `aws` terminator fences: under a v1 drain or the `kube-delete` or
+`noop` terminator, a drained or terminating node's item holds the rollout
+until it proves, its registration is deleted, or the rollout is aborted. Only pending items show a blocker: a failed one,
 even once its node is removed, shows none and holds the rollout until it's
 aborted.
 

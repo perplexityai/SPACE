@@ -281,7 +281,14 @@ enum Node {
     Registered,
     Draining,
     Drained,
+    /// A v1 drain's terminating, which never fences.
     Terminating,
+    /// A v2 drain's terminating, before its fence.
+    Unfenced,
+    /// A v2 drain's terminating, its instance fenced.
+    Fenced,
+    /// Fenced, then let go once its instance terminated: the row stays.
+    LetGo,
     /// Drained, then its drain cancelled.
     Undrained,
     Deleted,
@@ -296,6 +303,12 @@ impl Node {
             Self::Draining => drain(pool, node, Some("draining")).await?,
             Self::Drained => drain(pool, node, Some("drained")).await?,
             Self::Terminating => drain(pool, node, Some("terminating")).await?,
+            Self::Unfenced => drain_v2(pool, node, "terminating", false).await?,
+            Self::Fenced => drain_v2(pool, node, "terminating", true).await?,
+            Self::LetGo => {
+                drain_v2(pool, node, "terminating", true).await?;
+                let_go(pool, node).await?;
+            }
             Self::Undrained => {
                 drain(pool, node, Some("drained")).await?;
                 drain(pool, node, None).await?;
@@ -311,15 +324,14 @@ impl Node {
 }
 
 /// Catches the regression where a pending target whose node is removed
-/// (deregistered, drained or terminating), issued or not, holds the rollout
+/// (deregistered, or its instance fenced by a v2 drain), issued or not, holds the rollout
 /// open until an abort, as a target issued to a node its drain had already
 /// terminated did; a completion that leaves the skipped target no reason or
 /// the wrong one, or rewrites the done one; a status read that doesn't count
 /// it as skipped once completed, or counts it before; a skipped target that
-/// returns and whose Fetch keeps it on the previous default; a drained one
+/// returns and whose Fetch keeps it on the previous default; a fenced one
 /// never issued that completion leaves on the previous default or another
-/// revision (as an aborted first push leaves its nodes), or unwoken, so a
-/// cancelled drain, which wakes nothing, leaves it there; and an issued one
+/// revision (as an aborted first push leaves its nodes), or unwoken; and an issued one
 /// moved again, or not woken while its trigger was held at issuance, which
 /// leaves its delivery unasked once no check follows.
 #[tokio::test(flavor = "current_thread")]
@@ -334,9 +346,9 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
     let rows = [
         (Fate::Unissued, Node::Deleted, SKIPPED_UNREGISTERED, false),
         (Fate::Issued, Node::Deleted, SKIPPED_UNREGISTERED, false),
-        (Fate::Unissued, Node::Drained, SKIPPED_REMOVED, false),
-        (Fate::Unissued, Node::Terminating, SKIPPED_REMOVED, true),
-        (Fate::Issued, Node::Terminating, SKIPPED_REMOVED, false),
+        (Fate::Unissued, Node::Fenced, SKIPPED_REMOVED, false),
+        (Fate::Unissued, Node::Fenced, SKIPPED_REMOVED, true),
+        (Fate::Issued, Node::Fenced, SKIPPED_REMOVED, false),
     ];
     for (row, (fate, node, reason, other)) in rows.into_iter().enumerate() {
         let previous = adopted(&db.pool).await?.ok_or("nothing adopted")?;
@@ -427,23 +439,58 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
     Ok(())
 }
 
+/// Catches a removed predicate read once, at issuance or at the first
+/// completion attempt: a target issued while its node terminates unfenced
+/// holds completion, and is skipped once a v2 drain fences its instance.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfenced_terminating_target_is_skipped_once_fenced() -> TestResult {
+    use crate::complete::SKIPPED_REMOVED;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, Fate::Issued]).await?;
+    let node = leased[1].node_id;
+    Node::Unfenced.apply(&db.pool, node).await?;
+    assert!(!all_targets_done(&db.pool, rollout).await?);
+    assert_eq!(
+        completion(&db.pool, rollout).await?,
+        Completion::NotComplete
+    );
+
+    Node::Fenced.apply(&db.pool, node).await?;
+    assert!(all_targets_done(&db.pool, rollout).await?);
+    assert!(matches!(
+        completion(&db.pool, rollout).await?,
+        Completion::Completed { .. }
+    ));
+    assert_eq!(
+        item(&db.pool, rollout, node).await?,
+        ("pending".to_owned(), Some(SKIPPED_REMOVED.to_owned()), true)
+    );
+    Ok(())
+}
+
 /// Catches a completion with a target open, or failed (there's no failure
 /// budget), with no targets (an empty set drains), or of a canary with its
 /// target done; one that skips a removed node's in-flight or failed target,
-/// a draining node's target, which still serves sandboxes, completes with no
-/// done target, or still skips a node registered again or whose drain was
-/// cancelled; a refusal that writes anything; an aborted rollout's unissued
+/// or the target of a node that can still return to service (draining,
+/// drained, terminating under v1, or under v2 before its fence), completes
+/// with no done target, or still skips a node registered again, let go with
+/// its row kept, or whose drain was cancelled; a refusal that writes anything; an aborted rollout's unissued
 /// targets counted as skipped; and a missing control row taken for no
 /// default.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unproven_rollout_completes_nothing() -> TestResult {
     use Fate::{Done, Failed, InFlight, Issued, Unissued};
-    use Node::{Deleted, Drained, Draining, Registered, Returned, Undrained};
+    use Node::{
+        Deleted, Drained, Draining, Fenced, LetGo, Registered, Returned, Terminating, Undrained,
+        Unfenced,
+    };
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     // Whether every saved target is done: a canary's are, but it waits.
-    let rows: [(&str, &[Fate], Node, bool); 13] = [
+    let rows: [(&str, &[Fate], Node, bool); 21] = [
         ("rolling", &[Done, Issued], Registered, false),
         ("rolling", &[Done, InFlight], Registered, false),
         ("rolling", &[Done, Failed], Registered, false),
@@ -451,8 +498,16 @@ async fn an_unproven_rollout_completes_nothing() -> TestResult {
         ("canary", &[Done], Registered, true),
         ("rolling", &[Done, Issued], Draining, false),
         ("rolling", &[Done, Unissued], Undrained, false),
-        ("rolling", &[Done, InFlight], Drained, false),
-        ("rolling", &[Done, Failed], Drained, false),
+        ("rolling", &[Done, Issued], Drained, false),
+        ("rolling", &[Done, Unissued], Drained, false),
+        ("rolling", &[Done, Issued], Terminating, false),
+        ("rolling", &[Done, Unissued], Terminating, false),
+        ("rolling", &[Done, Issued], Unfenced, false),
+        ("rolling", &[Done, Unissued], Unfenced, false),
+        ("rolling", &[Done, Issued], LetGo, false),
+        ("rolling", &[Done, Unissued], LetGo, false),
+        ("rolling", &[Done, InFlight], Fenced, false),
+        ("rolling", &[Done, Failed], Fenced, false),
         ("rolling", &[Done, InFlight], Deleted, false),
         ("rolling", &[Done, Failed], Deleted, false),
         ("rolling", &[Unissued], Deleted, false),

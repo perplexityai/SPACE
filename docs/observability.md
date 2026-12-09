@@ -1648,12 +1648,17 @@ returns doesn't. No rollout or node is a tag.
 As with the censuses above, combine replicas with `max`; under cumulative
 OTLP export a former leader's last value can linger. A target whose node is
 offline is listed with the `node_offline` blocker, and one whose node is
-removed (deregistered, drained or terminating) with `node_removed`
-(`GET /firewall-rollouts/{rollout_id}/items`). A removed node's target still
-counts as `unissued` or `awaiting_proof`, though it holds no slot and
-completion skips it, except an issued canary, which keeps the rollout in
-canary until its node returns (its drain cancelled or registered again) and
-its check proves it, or an operator aborts. Only pending targets are given a
+removed (deregistered, or its instance fenced for termination by a v2
+drain) with `node_removed` (`GET /firewall-rollouts/{rollout_id}/items`). A
+drained or terminating node a drain hasn't fenced can still return to
+service, so its target isn't removed and holds the rollout; only the v2
+drain's `aws` terminator fences, so under a v1 drain or the `kube-delete` or
+`noop` terminator such a target holds until it proves, its registration is
+deleted, or an operator aborts. A removed node's target still counts as
+`unissued` or `awaiting_proof`, though it holds no slot and completion skips
+it, except an issued canary, which keeps the rollout in canary until its node
+returns (registered again, or let go with its registration kept) and its
+check proves it, or an operator aborts. Only pending targets are given a
 blocker: a removed node's target whose check fails, as when it spends its
 last attempt on a fresh mismatch, refusal or unowned census, counts as
 `failed`, shows no blocker and holds completion until an operator aborts.

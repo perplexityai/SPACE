@@ -8,7 +8,8 @@ use uuid::Uuid;
 use super::*;
 use crate::Unproven;
 use crate::tests::{
-    drain, online_nodes, rollout, save_targets, set_phase, set_status, wait_for_lock_waiters,
+    drain, drain_v2, let_go, online_nodes, rollout, save_targets, set_phase, set_status,
+    wait_for_lock_waiters,
 };
 
 fn limit(n: u32) -> NonZeroU32 {
@@ -435,9 +436,11 @@ async fn progress_is_the_latest_header_change_issuance_or_outcome() -> TestResul
 }
 
 /// Catches a blocker named by another test than leasing's (unreachable,
-/// stale, or no status at all; deregistered, drained or terminating), a
-/// removed node named offline, which says it holds the rollout, and one named
-/// on an item that isn't pending or of a finished rollout.
+/// stale, or no status at all; deregistered, or fenced by a v2 drain), a
+/// removed node named offline, which says it holds the rollout; a drained,
+/// terminating unfenced, or let-go node named removed, though it holds the
+/// rollout until it proves or its row is deleted; and one named on an item
+/// that isn't pending or of a finished rollout.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -445,7 +448,7 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
     };
     let pool = &db.pool;
     let rollout = rollout(pool, "rolling").await?;
-    let nodes = online_nodes(pool, 10).await?;
+    let nodes = online_nodes(pool, 12).await?;
     let [
         online,
         unreachable,
@@ -457,6 +460,8 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
         draining,
         drained,
         terminating,
+        fenced,
+        let_go_node,
     ] = nodes[..]
     else {
         unreachable!()
@@ -478,8 +483,14 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
     drain(pool, draining, Some("draining")).await?;
     drain(pool, drained, Some("drained")).await?;
     drain(pool, terminating, Some("terminating")).await?;
-    // Removed and offline: removal is named.
-    set_status(pool, drained, false, 60.0).await?;
+    drain_v2(pool, fenced, "terminating", true).await?;
+    // Its fenced instance terminated: the drain lets the row go, offline.
+    drain_v2(pool, let_go_node, "terminating", true).await?;
+    let_go(pool, let_go_node).await?;
+    // Removed and offline: removal is named. Drained and offline: it holds.
+    for node in [drained, fenced, let_go_node] {
+        set_status(pool, node, false, 60.0).await?;
+    }
 
     let blockers: Vec<_> = items(pool, rollout)
         .await?
@@ -497,8 +508,10 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
         (done, None),
         (failed, None),
         (draining, None),
-        (drained, removed),
-        (terminating, removed),
+        (drained, offline),
+        (terminating, None),
+        (fenced, removed),
+        (let_go_node, offline),
         (unknown, removed),
     ];
     expected.sort_by_key(|(node, _)| node.as_uuid());
