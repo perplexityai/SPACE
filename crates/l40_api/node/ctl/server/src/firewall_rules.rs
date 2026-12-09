@@ -3,8 +3,9 @@
 //! them unchanged to node-manager, and reports node-manager's answer to a
 //! pending round. A wake means "fetch again", never "install this revision",
 //! and stays pending until a Fetch, the Sync it leads to and any Report are
-//! answered: a pass with any of them unanswered is fetched again after a
-//! capped backoff, so a retry delivers current instructions.
+//! answered: its pass with any of them unanswered is fetched again after a
+//! capped backoff, so a retry delivers current instructions. A timer's pass
+//! isn't retried; the next one fetches again.
 //! Within a pass a Report is only ever resent unchanged, after an error that
 //! may hide a stored report or a transient one; one that still fails leaves
 //! its pass unfinished too, and the pass fetched again reports whatever
@@ -44,9 +45,9 @@ const WITHHOLD_REPORT_HOOK: &str = "SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_R
 const K8S_NODE_NAME_ENV: &str = "SPACE_K8S_NODE_NAME";
 
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
-/// After a pass whose Fetch or Sync wasn't answered, or whose Report failed,
-/// the wait before the next: this, doubling up to [`FETCH_RETRY_MAX`]. A wake
-/// ends a wait early.
+/// After a startup or wake pass whose Fetch or Sync wasn't answered, or whose
+/// Report failed, the wait before the next: this, doubling up to
+/// [`FETCH_RETRY_MAX`]. A wake ends a wait early.
 const FETCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 const FETCH_RETRY_MAX: Duration = Duration::from_secs(60);
 const SYNC_BUDGET: Duration = Duration::from_secs(10);
@@ -83,15 +84,13 @@ const REPORT_RESERVE: Duration = REPORT_BUDGET
 /// Seconds between refetches without a wake; `0` turns them off.
 const REFETCH_ENV: &str = "SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS";
 const REFETCH_DEFAULT: Duration = Duration::from_secs(300);
-/// A shorter period would fetch more often than a refused pass retries.
+/// No more often than a wake's pass retries at its cap.
 const REFETCH_FLOOR: Duration = FETCH_RETRY_MAX;
 const REFETCH_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
-/// After a ruleset node-manager refused, a refetch syncs it again only after
-/// this, doubling for the same assignment up to [`REFUSED_RETRY_MAX`], each
-/// wait jittered by a fifth either way so refused workers stay spread out:
-/// each retry reruns node-manager's trial install.
-const REFUSED_RETRY_FIRST: Duration = Duration::from_secs(300);
-const REFUSED_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+/// After a ruleset node-manager refused, the first refetch at least this
+/// later syncs it again, since each retry reruns node-manager's trial
+/// install; the refetches' own jitter keeps refused workers spread out.
+const REFUSED_RETRY: Duration = Duration::from_secs(60 * 60);
 
 /// Wakes the delivery task. At most one wake waits, so a wake during a
 /// delivery causes exactly one more fetch.
@@ -267,7 +266,7 @@ enum Cause {
     /// The startup pass or a wake: syncs whatever it fetched.
     Wake,
     /// [`Refetch`]: syncs only what node-manager hasn't answered for, or a
-    /// refusal due again.
+    /// refusal due again, and isn't retried.
     Timer,
 }
 
@@ -277,10 +276,11 @@ enum Cause {
 /// ruleset node-manager refused, which no round redelivers to a worker that
 /// isn't a rollout target. A refetch fetches like a wake, but syncs an
 /// assignment only once it differs from what node-manager last accepted or
-/// refused, or a refusal's backoff is due, since node-manager restarts its
-/// node-wide pass, which launches wait for, on every delivery. A pending
+/// refused, or [`REFUSED_RETRY`] after a refusal, since node-manager restarts
+/// its node-wide pass, which launches wait for, on every delivery. A pending
 /// round's question about the accepted generation is still asked, alone; one
-/// about another isn't.
+/// about another isn't. A refetch with a hop unanswered isn't retried: the
+/// next refetch, or a wake meanwhile, fetches again.
 ///
 /// Not covered: node-manager losing an accepted record while node-ctl keeps
 /// running. A refetch trusts node-ctl's memory of the acceptance, so only a
@@ -332,44 +332,19 @@ impl Refetch {
         }
     }
 
-    /// When the next refetch is due, if any: a jittered period from now, or
-    /// sooner once a refusal is due again.
-    fn due(self, refused_due: Option<Instant>) -> Option<Instant> {
+    /// When the next refetch is due, if any: a period from now, plus or minus
+    /// up to a quarter of it, uniformly, so workers started together drift
+    /// apart.
+    fn due(self) -> Option<Instant> {
         let Self::Every(period) = self else {
             return None;
         };
-        let due = Instant::now() + jittered(period, 4);
-        // One already past is due at once: no Fetch has been answered since
-        // it fell due, or `refused_due` would have retired it.
-        Some(refused_due.map_or(due, |refused| due.min(refused)))
+        // Whole milliseconds keep this integer-only; the period is at most a day.
+        let spread = u64::try_from((period / 4).as_millis()).unwrap_or(u64::MAX);
+        let early = period.saturating_sub(Duration::from_millis(spread));
+        let jitter = rand::rng().random_range(0..=spread.saturating_mul(2));
+        Some(Instant::now() + early.saturating_add(Duration::from_millis(jitter)))
     }
-
-    /// How long a refetch's unanswered pass waits at most before the next:
-    /// never more often than a wake's, nor less often than refetches.
-    fn retry_max(self) -> Duration {
-        match self {
-            Self::Off => FETCH_RETRY_MAX,
-            Self::Every(period) => period.max(FETCH_RETRY_MAX),
-        }
-    }
-}
-
-/// `period`, plus or minus up to `1 / fraction` of it, uniformly, so workers
-/// started together drift apart.
-fn jittered(period: Duration, fraction: u32) -> Duration {
-    jittered_up_to(period, fraction, Duration::MAX)
-}
-
-/// [`jittered`], drawn only from the part of its range not past `max`, so a
-/// wait at the cap still spreads out below it.
-fn jittered_up_to(period: Duration, fraction: u32, max: Duration) -> Duration {
-    // Whole milliseconds keep this integer-only; the period is at most a day.
-    let spread =
-        Duration::from_millis(u64::try_from((period / fraction).as_millis()).unwrap_or(u64::MAX));
-    let early = period.saturating_sub(spread).min(max);
-    let late = period.saturating_add(spread).min(max);
-    let width = u64::try_from((late - early).as_millis()).unwrap_or(u64::MAX);
-    early.saturating_add(Duration::from_millis(rand::rng().random_range(0..=width)))
 }
 
 /// Start the delivery task, which fetches once at start, on each wake and per
@@ -387,46 +362,36 @@ pub(crate) fn spawn(
     let hops = Remembering::new(hops);
     let delivery = tokio::spawn(async move {
         loop {
-            let due = refetch.due(hops.refused_due());
-            let mut cause = tokio::select! {
+            let cause = tokio::select! {
                 biased;
                 () = notify.notified() => Cause::Wake,
-                () = sleep_until(due) => Cause::Timer,
+                () = sleep_until(refetch.due()) => Cause::Timer,
             };
-            // A wake, or a refetch, stays pending until a pass's hops are
-            // answered.
+            // An unanswered refetch waits for the next, so an outage costs
+            // each worker one Fetch a period and refetches stay spread out.
+            if cause == Cause::Timer {
+                if let Err(Unanswered(hop, error)) = deliver(&hops, reporting, cause).await {
+                    tracing::warn!(hop, %error, "firewall rules refetch unanswered");
+                }
+                continue;
+            }
+            // A wake stays pending until a pass's hops are answered.
             let mut retry_in = FETCH_RETRY_FIRST;
             let mut repeat = false;
             while let Err(Unanswered(hop, error)) = deliver(&hops, reporting, cause).await {
                 // A peer that keeps refusing is retried at the cap; once is
                 // enough to say so.
                 if repeat {
-                    tracing::debug!(hop, %error, ?cause, "firewall rules hop unanswered again");
+                    tracing::debug!(hop, %error, "firewall rules hop unanswered again");
                 } else {
-                    tracing::warn!(hop, %error, ?cause, "firewall rules hop unanswered; retrying");
+                    tracing::warn!(hop, %error, "firewall rules hop unanswered; retrying");
                 }
                 repeat = true;
-                // Refetches retry jittered, and only as often as they come, so
-                // an outage costs each worker one Fetch a period and their
-                // refetches stay spread out; the jitter never waits past the
-                // period.
-                let (wait, retry_max) = match cause {
-                    Cause::Wake => (retry_in, FETCH_RETRY_MAX),
-                    Cause::Timer => {
-                        let retry_max = refetch.retry_max();
-                        (jittered_up_to(retry_in, 5, retry_max), retry_max)
-                    }
-                };
                 tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = notify.notified() => cause = Cause::Wake,
+                    () = tokio::time::sleep(retry_in) => {}
+                    () = notify.notified() => {}
                 }
-                let retry_max = if cause == Cause::Wake {
-                    FETCH_RETRY_MAX
-                } else {
-                    retry_max
-                };
-                retry_in = retry_in.saturating_mul(2).min(retry_max);
+                retry_in = retry_in.saturating_mul(2).min(FETCH_RETRY_MAX);
             }
         }
     });
@@ -464,20 +429,20 @@ impl Synced {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Answer {
     Accepted,
-    /// Its trial refused it; synced again by a refetch only once due.
-    Refused {
-        due: Instant,
-        backoff: Duration,
-    },
+    /// Its trial refused it, at this time; synced again by a refetch only
+    /// [`REFUSED_RETRY`] later, or with a pending round about it.
+    Refused(Instant),
 }
 
 /// Whether a refetch syncs what it fetched.
 #[derive(Debug, Eq, PartialEq)]
 enum Recall {
-    /// node-manager hasn't answered for it, or its refusal is due again.
+    /// node-manager hasn't answered for it, or refused it at least
+    /// [`REFUSED_RETRY`] ago.
     Unanswered,
     Accepted,
-    /// Refused and not due again yet.
+    /// Refused less than [`REFUSED_RETRY`] ago; a refetch syncs it only to
+    /// ask a pending round about it.
     Refused,
 }
 
@@ -488,8 +453,6 @@ enum Recall {
 struct Remembering<H> {
     hops: H,
     last: std::sync::Mutex<Option<(Synced, Answer)>>,
-    /// When the last Fetch was answered.
-    fetched: std::sync::Mutex<Option<Instant>>,
 }
 
 impl<H> Remembering<H> {
@@ -497,7 +460,6 @@ impl<H> Remembering<H> {
         Self {
             hops,
             last: std::sync::Mutex::new(None),
-            fetched: std::sync::Mutex::new(None),
         }
     }
 
@@ -507,36 +469,15 @@ impl<H> Remembering<H> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn fetched(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
-        self.fetched
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn recall(&self, node_id: &str, assignment: &FirewallRulesAssignment) -> Recall {
         match &*self.last() {
             Some((synced, answer)) if *synced == Synced::of(node_id, assignment) => match answer {
                 Answer::Accepted => Recall::Accepted,
-                Answer::Refused { due, .. } if Instant::now() < *due => Recall::Refused,
-                Answer::Refused { .. } => Recall::Unanswered,
+                Answer::Refused(at) if at.elapsed() < REFUSED_RETRY => Recall::Refused,
+                Answer::Refused(_) => Recall::Unanswered,
             },
             _ => Recall::Unanswered,
         }
-    }
-
-    /// When the remembered refusal is due again, until a Fetch is answered
-    /// at or after then, even once it has passed: a Fetch answered just
-    /// before it found it not yet due, and the next is due then, not a period
-    /// later. One answered after it has seen it due, or another assignment.
-    fn refused_due(&self) -> Option<Instant> {
-        // Copied out, so the two locks are never held together.
-        let due = match &*self.last() {
-            Some((_, Answer::Refused { due, .. })) => *due,
-            _ => return None,
-        };
-        self.fetched()
-            .is_none_or(|fetched| fetched < due)
-            .then_some(due)
     }
 
     /// Whether `node_id` and `assignment` differ from the last assignment
@@ -550,12 +491,8 @@ impl<H> Remembering<H> {
 }
 
 impl<H: Hops> Hops for Remembering<H> {
-    async fn fetch(&self) -> Result<FetchFirewallRulesResponse, Status> {
-        let fetched = self.hops.fetch().await;
-        if fetched.is_ok() {
-            *self.fetched() = Some(Instant::now());
-        }
-        fetched
+    fn fetch(&self) -> impl Future<Output = Result<FetchFirewallRulesResponse, Status>> + Send {
+        self.hops.fetch()
     }
 
     async fn sync(
@@ -580,42 +517,21 @@ impl<H: Hops> Hops for Remembering<H> {
             generation: assignment.generation,
             revision_id: assignment.revision_id.clone(),
         };
-        // Taken before the call, since a timeout drops it unanswered.
-        let before = self.last().take();
+        // Forgotten before the call, since a timeout drops it unanswered.
+        *self.last() = None;
         let reply = self.hops.sync(request, budget).await;
         let answer = match &reply {
+            // Logged every time: the worker stays on its last accepted rules,
+            // and only a refetch retries a ruleset no round redelivers.
             Ok(reply) if !reply.install_refused.is_empty() => {
-                let again = match before {
-                    Some((last, Answer::Refused { backoff, .. })) if last == synced => {
-                        Some(backoff)
-                    }
-                    _ => None,
-                };
-                let backoff = again.map_or(REFUSED_RETRY_FIRST, |backoff| {
-                    backoff.saturating_mul(2).min(REFUSED_RETRY_MAX)
-                });
-                // Once per assignment is enough to say so.
-                if again.is_some() {
-                    tracing::debug!(
-                        generation = synced.generation,
-                        install_refused = reply.install_refused,
-                        retry_in_secs = backoff.as_secs(),
-                        "node-manager refused the firewall rules again"
-                    );
-                } else {
-                    tracing::warn!(
-                        generation = synced.generation,
-                        revision_id = synced.revision_id,
-                        install_refused = reply.install_refused,
-                        retry_in_secs = backoff.as_secs(),
-                        "node-manager refused the firewall rules; a refetch retries them"
-                    );
-                }
-                // Only the wait is jittered; the backoff it doubles isn't.
-                Some(Answer::Refused {
-                    due: Instant::now() + jittered(backoff, 5),
-                    backoff,
-                })
+                tracing::error!(
+                    generation = synced.generation,
+                    revision_id = synced.revision_id,
+                    install_refused = reply.install_refused,
+                    retry_after_secs = REFUSED_RETRY.as_secs(),
+                    "node-manager refused the firewall rules; a refetch retries them"
+                );
+                Some(Answer::Refused(Instant::now()))
             }
             Ok(reply) if reply.accepted_generation == Some(synced.generation) => {
                 Some(Answer::Accepted)
@@ -793,7 +709,7 @@ async fn deliver<H: Hops>(
 /// Every refusal is retried: node-manager can come to accept without a wake,
 /// by a restart with its binding on, an upgrade or a deleted record. A
 /// ruleset node-manager tried and refused is an answer, not a refusal: the
-/// control plane's next round, or a [`Refetch`] once its backoff is due,
+/// control plane's next round, or a [`Refetch`] [`REFUSED_RETRY`] later,
 /// delivers it again.
 async fn sync_and_report(
     hops: &impl Hops,
