@@ -718,25 +718,6 @@ impl K8sStore {
         Ok(filled)
     }
 
-    pub(crate) async fn cleanup_replaced_pod_tracking_if_generation(
-        &self,
-        sandbox_id: SandboxId,
-        generation: i64,
-    ) -> Result<bool, SubstrateError> {
-        self.finish_execution_and_clear_pod_tracking_if_generation(
-            sandbox_id,
-            generation,
-            None,
-            GenerationCleanupGuard::Unchecked,
-            "replaced",
-            StartedSuspendRecoveryOperation::StalePodReplacementCleanup,
-            PodTrackingCleanupCause::ExplicitTeardown,
-            PlacementClock::Bump,
-        )
-        .await
-        .map(PodTrackingCleanup::retired)
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn finish_execution_and_clear_pod_tracking_if_generation(
         &self,
@@ -829,64 +810,64 @@ impl K8sStore {
         }
 
         if let GenerationCleanupGuard::MissingPod(observed_row, expected_pod_uid) = cleanup_guard {
-        // Lock the active execution row after `sandboxes` so missing-pod
-        // retirement serializes behind any concurrent pod-tracking write
-        // (`persist_pod_metadata`, `backfill_missing_pod_uid`) that holds
-        // only the execution-row `FOR UPDATE` lock.
-        let locked_pod = self
-            .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
-            .await?;
-        let what = "failed to query pod metadata for missing-pod cleanup";
-        let current_row = pplx_space_sandbox_store::k8s_executions::active_execution_status(
-            &mut tx,
-            sandbox_id,
-            super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-        )
-        .await
-        .db_context(what)?
-        .map(ActiveExecutionStatusRow::try_from)
-        .transpose()
-        .map_err(|error| error.failed(what))?;
-        let Some(current_row) = current_row else {
-            let _ = tx.rollback().await;
-            return Ok(PodTrackingCleanup::Unmatched);
-        };
-        if super::super::is_suspended_lifecycle(&current_row.lifecycle) {
-            let _ = tx.rollback().await;
-            return Ok(PodTrackingCleanup::Unmatched);
+            // Lock the active execution row after `sandboxes` so missing-pod
+            // retirement serializes behind any concurrent pod-tracking write
+            // (`persist_pod_metadata`, `backfill_missing_pod_uid`) that holds
+            // only the execution-row `FOR UPDATE` lock.
+            let locked_pod = self
+                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?;
+            let what = "failed to query pod metadata for missing-pod cleanup";
+            let current_row = pplx_space_sandbox_store::k8s_executions::active_execution_status(
+                &mut tx,
+                sandbox_id,
+                super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+            )
+            .await
+            .db_context(what)?
+            .map(ActiveExecutionStatusRow::try_from)
+            .transpose()
+            .map_err(|error| error.failed(what))?;
+            let Some(current_row) = current_row else {
+                let _ = tx.rollback().await;
+                return Ok(PodTrackingCleanup::Unmatched);
+            };
+            if super::super::is_suspended_lifecycle(&current_row.lifecycle) {
+                let _ = tx.rollback().await;
+                return Ok(PodTrackingCleanup::Unmatched);
+            }
+            let Some(locked_pod) = locked_pod else {
+                let _ = tx.rollback().await;
+                return Ok(PodTrackingCleanup::ExecutionChanged);
+            };
+            let in_flight_create =
+                super::super::support::execution_pod_lookup_in_flight(current_row.state)
+                    && !super::super::support::stale_restore_execution_create(
+                        &current_row.lifecycle,
+                        current_row.state,
+                        current_row.create_age_expired,
+                    );
+            let same_unrecorded_ip =
+                observed_row.pod_uid.is_none() && locked_pod.pod_ip == observed_row.pod_ip;
+            let uid_matches = match locked_pod.pod_uid.as_deref() {
+                Some(cur_uid) => Some(cur_uid) == expected_pod_uid,
+                None => same_unrecorded_ip && locked_pod.updated_at == observed_row.updated_at,
+            };
+            if current_row.generation != observed_row.generation
+                || current_row.pod_name != observed_row.pod_name
+                || current_row.activation_attempt_id != observed_row.activation_attempt_id
+                || current_row.route_activation_id != observed_row.route_activation_id
+                || current_row.records_stopped_runtime_upgrade
+                    != observed_row.records_stopped_runtime_upgrade
+                || current_row.state != observed_row.state
+                || in_flight_create
+                || !uid_matches
+            {
+                let _ = tx.rollback().await;
+                return Ok(PodTrackingCleanup::ExecutionChanged);
+            }
+            guarded_identity = Some((observed_row.activation_attempt_id, locked_pod.pod_uid));
         }
-        let Some(locked_pod) = locked_pod else {
-            let _ = tx.rollback().await;
-            return Ok(PodTrackingCleanup::ExecutionChanged);
-        };
-        let in_flight_create =
-            super::super::support::execution_pod_lookup_in_flight(current_row.state)
-                && !super::super::support::stale_restore_execution_create(
-                    &current_row.lifecycle,
-                    current_row.state,
-                    current_row.create_age_expired,
-                );
-        let same_unrecorded_ip =
-            observed_row.pod_uid.is_none() && locked_pod.pod_ip == observed_row.pod_ip;
-        let uid_matches = match locked_pod.pod_uid.as_deref() {
-            Some(cur_uid) => Some(cur_uid) == expected_pod_uid,
-            None => same_unrecorded_ip && locked_pod.updated_at == observed_row.updated_at,
-        };
-        if current_row.generation != observed_row.generation
-            || current_row.pod_name != observed_row.pod_name
-            || current_row.activation_attempt_id != observed_row.activation_attempt_id
-            || current_row.route_activation_id != observed_row.route_activation_id
-            || current_row.records_stopped_runtime_upgrade
-                != observed_row.records_stopped_runtime_upgrade
-            || current_row.state != observed_row.state
-            || in_flight_create
-            || !uid_matches
-        {
-            let _ = tx.rollback().await;
-            return Ok(PodTrackingCleanup::ExecutionChanged);
-        }
-        guarded_identity = Some((observed_row.activation_attempt_id, locked_pod.pod_uid));
-    }
 
         let finished = if let Some(activation_attempt_id) = activation_attempt_id {
             self.finish_active_execution_generation_attempt_in(
