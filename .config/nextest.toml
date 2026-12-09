@@ -146,7 +146,8 @@ test-group = "state-render"
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
 #
 # Root to create network namespaces and nftables tables: the node-mgr firewall
-# installation tests and the external address read.
+# installation tests, the external address read, and netns's persistent tap
+# lifecycle, which creates a tap in its own namespace to set the tap's owner.
 #
 # Root to mount a private root over the node's fixed paths, as the
 # net-gateway-client test does: sbx-mgr's guest-update driver tests serve a
@@ -212,6 +213,7 @@ or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::test
 or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::reads_real_tables_and_leaves_drift_alone))
 or (package(pplx-space-node-mgr) and test(=net::tests::external_address_is_the_shim_redirect_address))
 or (package(pplx-space-netns) and test(=tests::entering_its_own_namespace_as_root_succeeds))
+or (package(pplx-space-netns) and test(=tests::persistent_tap_ownership_lifecycle))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_start_s_first_guest_traffic_meets_the_accepted_assignment))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_ruleset_nft_or_the_kernel_refuses_never_reaches_a_slot))
 or (package(pplx-space-sbx-mgr) and test(=transfer_directory::tests::distinct_service_uids_can_exchange_downloads))
