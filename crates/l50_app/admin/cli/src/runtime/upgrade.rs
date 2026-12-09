@@ -23,6 +23,7 @@ pub(crate) mod guards;
 pub(crate) mod rebuild;
 mod records;
 mod state;
+pub(crate) use drill::RuntimeUpgradeDrillArgs;
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -446,6 +447,7 @@ impl AdminClient {
             }
             RuntimeUpgradeCommands::Build(args) => self.upgrade_build_command(args).await,
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
+            RuntimeUpgradeCommands::Drill(args) => self.upgrade_drill_command(args).await,
         }
     }
 

@@ -46,6 +46,8 @@ space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-p
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
 space-admin-cli runtime upgrade rebuild-templates --environment <environment> [--mode <guest-kernel|latest-refresh>] \
   [--extra-rebuilt-spec <template>@<digest>[=<release-id>]] [--custom-manual-disk-io-json FILE] [--reconcile-policy-revisions] [--dry-run] [--json]
+space-admin-cli runtime upgrade drill --environment <environment> [--drill-template <name>@sha256:...] \
+  [--data-plane-url URL] [--expected-kernel-prefix PREFIX] [--require-cross-node] [--state-file FILE] [--cleanup-only] [--uncordon-nodes] [--clear-pending] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -149,7 +151,18 @@ independent `policy_received_at` freshness, inventory consistency across
 per-node allowlists where cluster policy hasn't narrowed them out, and
 unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
-on stdout. `rebuild-templates` rebuilds SPACE Firecracker templates for `--environment` (requiring an existing `:latest` tag on each built-in and extra template on fresh and `--dry-run` runs, recorded in `rebuild.run_incumbents` for custom `disk_io` baseline selection, manual staging, and `:latest` tag updates; `Idempotency-Key` build headers require every SPACE Admin API replica to honor the header before starting or resuming a live rebuild, and operators must settle pending submissions before rolling Admin API back to a version that ignores it), updates `:latest` tags (redirecting digest twins to their original), preserves custom warm-pool `disk_io` (`--reconcile-policy-revisions` reconciles a local policy journal entry when its HTTP response was lost and live policy matches the target spec), and records staged pool state in the local `0600` JSON state file (earlier `space-admin-cli` binaries reject unknown `rebuild` and `fenced_pool_shapes[].pool_id` fields via `deny_unknown_fields`, so run `rebuild-templates`, `guards restore-pools`, `guards cleanup`, and `runtime upgrade state --reset` (repeating the same `--state-file` on every follow-up command and the original `--extra-rebuilt-spec` values on `rebuild-templates` reruns) before using an older CLI binary; `--extra-rebuilt-spec` requires `=<release-id>` for built-in system templates, or a unique recorded `--environment` release otherwise); `--dry-run` previews without mutations. Deployment-side configuration outside those endpoints isn't checked here.
+on stdout. `rebuild-templates` rebuilds SPACE Firecracker templates for `--environment` (requiring an existing `:latest` tag on each built-in and extra template on fresh and `--dry-run` runs, recorded in `rebuild.run_incumbents` for custom `disk_io` baseline selection, manual staging, and `:latest` tag updates; `Idempotency-Key` build headers require every SPACE Admin API replica to honor the header before starting or resuming a live rebuild, and operators must settle pending submissions before rolling Admin API back to a version that ignores it), updates `:latest` tags (redirecting digest twins to their original), preserves custom warm-pool `disk_io` (`--reconcile-policy-revisions` reconciles a local policy journal entry when its HTTP response was lost and live policy matches the target spec), and records staged pool state in the local `0600` JSON state file (earlier `space-admin-cli` binaries reject unknown `rebuild` and `fenced_pool_shapes[].pool_id` fields via `deny_unknown_fields`, so run `rebuild-templates`, `guards restore-pools`, `guards cleanup`, and `runtime upgrade state --reset` (repeating the same `--state-file` on every follow-up command and the original `--extra-rebuilt-spec` values on `rebuild-templates` reruns) before using an older CLI binary; `--extra-rebuilt-spec` requires `=<release-id>` for built-in system templates, or a unique recorded `--environment` release otherwise); `--dry-run` previews without mutations. In SPACE's open-source
+`space-admin-cli`, `drill --environment <env>` tests a Firecracker execution
+environment over the public SPACE Admin API and data-plane SSE stream (untagged
+`seed` build or `--drill-template`, guest `uname -r`, snapshot upload, wake,
+and cordoned restore with local state cleanup). To recover an interrupted run,
+pass `runtime upgrade drill --environment <env> --state-file FILE --cleanup-only`
+against the same rollback file (adding `--uncordon-nodes` only after confirming
+no maintenance cordon applies to a recorded worker, and `--clear-pending` only
+when deliberately dropping an unresolvable pending record; `--dry-run` conflicts
+with recovery flags), and retain a drill-capable CLI binary until cleanup finishes
+because older CLI binaries reject non-empty `drill` state. Deployment-side
+configuration outside those endpoints isn't checked here.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules
