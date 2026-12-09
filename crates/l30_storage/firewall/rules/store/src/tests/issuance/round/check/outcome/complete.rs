@@ -315,8 +315,10 @@ impl Node {
 /// open until an abort, as a target issued to a node its drain had already
 /// terminated did; a completion that leaves the skipped target no reason or
 /// the wrong one, or rewrites the done one; a status read that doesn't count
-/// it as skipped once completed, or counts it before; and a skipped target
-/// that returns and whose Fetch keeps it on the previous default.
+/// it as skipped once completed, or counts it before; a skipped target that
+/// returns and whose Fetch keeps it on the previous default; a drained one
+/// never issued that completion leaves on it unwoken, so a cancelled drain,
+/// which wakes nothing, leaves it there; and an issued one moved again.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
     use crate::complete::{SKIPPED_REMOVED, SKIPPED_UNREGISTERED};
@@ -335,7 +337,7 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
         let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
         let (done, skipped_node) = (leased[0].node_id, leased[1].node_id);
         let issued = matches!(fate, Fate::Issued);
-        if row == 0 {
+        if !issued {
             sqlx::query(sql!(
                 "INSERT INTO firewall_rules_node_assignments
                      (node_id, assignment_generation, revision_id)
@@ -347,6 +349,7 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
             .await?;
         }
         node.apply(&db.pool, skipped_node).await?;
+        let assigned = moved(&db.pool, skipped_node).await?;
         let revision = RevisionId(revision_of(&db.pool, rollout).await?);
         let proven = item(&db.pool, rollout, done).await?;
         assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fate:?} {node:?}");
@@ -371,6 +374,14 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
             "{fate:?} {node:?}"
         );
         assert_eq!(skipped(&db.pool, rollout).await?, 1, "{fate:?} {node:?}");
+        let after = moved(&db.pool, skipped_node).await?;
+        match (fate, node) {
+            (Fate::Unissued, Node::Drained) => assert!(
+                matches!(after, (Some((2, r)), Some(_)) if r == revision.0),
+                "{after:?}"
+            ),
+            _ => assert_eq!(after, assigned, "{fate:?} {node:?}"),
+        }
 
         if row == 0 {
             insert_ready_worker_node(&db.pool, skipped_node).await?;

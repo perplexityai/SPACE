@@ -12,15 +12,18 @@
 //! its node isn't removed, and an in-flight or failed one even once it is; a
 //! node that registers again or whose drain is cancelled holds it again. The
 //! targets it skipped stay pending, issued or not, with
-//! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`, and
-//! aren't moved: one that returns is moved by its Fetch, as any node whose
-//! registration was deleted is. Every other live worker on the previous
-//! default, or with none, it moves to the new one, one generation up, and
-//! wakes, as an abort does; none is asked to prove it. One already on it, as
-//! when a rollback re-rolls the default, it leaves alone. It leaves the rows
-//! of nodes that aren't live workers, which pile up as nodes are replaced, so
-//! its cost follows the live fleet: one whose registration was deleted keeps
-//! the previous default until a Fetch after it returns finds it stale and
+//! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
+//! Every live worker on the previous default, or with none, it moves to the
+//! new one, one generation up, and wakes, as an abort does; none is asked to
+//! prove it. That includes a skipped target that was never issued: a drained
+//! or terminating node keeps its row, and if its drain is cancelled nothing
+//! else would wake it, since node-ctl fetches only at start and on a wake. A
+//! skipped target that was issued, like a done one, is already on the new
+//! revision. One already on it, as when a rollback re-rolls the default, it
+//! leaves alone. It leaves the rows of nodes that aren't live workers, which
+//! pile up as nodes are replaced, so its cost follows the live fleet: one
+//! whose registration was deleted keeps the previous default until a Fetch
+//! after it returns finds it stale and
 //! [`assign_default`](crate::assign_default) moves it.
 //!
 //! Locks in start's order: the control row, then the rollout row, then it
@@ -165,11 +168,13 @@ async fn complete(
     })
 }
 
-/// Save each live worker that isn't one of `rollout_id`'s targets on
+/// Save each live worker that isn't one of `rollout_id`'s done targets on
 /// `revision`, one generation up, if it has no assignment or is on a
 /// `previous` that isn't `revision`, returning them. Under the control and
 /// rollout locks no other writer changes these rows. Only live workers: those
-/// are the ones to wake, and a returning one's Fetch moves the rest.
+/// are the ones to wake, and a returning one's Fetch moves the rest. The
+/// pending targets are the skipped ones; an issued one is on `revision`, so
+/// is left alone.
 async fn move_others(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
@@ -189,7 +194,8 @@ async fn move_others(
              SELECT 1
              FROM firewall_rules_rollout_items i
              WHERE i.rollout_id = $1
-               AND i.node_id = node)
+               AND i.node_id = node
+               AND i.phase <> $5)
          ON CONFLICT (node_id) DO UPDATE
          SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
              revision_id = EXCLUDED.revision_id
@@ -201,6 +207,7 @@ async fn move_others(
     .bind(revision)
     .bind(previous)
     .bind(&workers)
+    .bind(ItemPhase::Pending.as_str())
     .fetch_all(&mut *tx)
     .await?)
 }
@@ -319,7 +326,8 @@ impl PhaseStore for Completing<'_> {
         .await?;
         // Every pending target is one `targets_done` skipped, even if its node
         // has registered again or returned to service since, which only the
-        // reason can then misstate.
+        // reason can then misstate. `targets_done` doesn't lock `nodes`, so
+        // such a target is still moved and woken as a skipped one is.
         sqlx::query(sql!(
             "UPDATE firewall_rules_rollout_items i
              SET last_error = CASE
