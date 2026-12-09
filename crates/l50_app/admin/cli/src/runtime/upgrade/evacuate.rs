@@ -463,7 +463,9 @@ impl AdminClient {
                         "post-wave",
                     )
                     .await?;
-                    let ctx = ReconcileCtx::simple(wait_expectation, true, &mut repaired_cordons);
+                    let mut ctx =
+                        ReconcileCtx::simple(wait_expectation, true, &mut repaired_cordons);
+                    ctx.containment = Some((containment, &mut policy, &mut warnings));
                     let (_, repaired_any) = self
                         .reconcile_reports_with_snapshot(&mut node_reports, &snap, ctx)
                         .await;
