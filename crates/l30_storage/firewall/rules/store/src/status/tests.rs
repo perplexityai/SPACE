@@ -127,7 +127,7 @@ async fn progress_counts_the_frozen_targets_by_state() -> TestResult {
     tx.commit().await?;
 
     // A phase a later release may write.
-    set_item(pool, rollout, unissued, "skipped", None, None).await?;
+    set_item(pool, rollout, unissued, "future_phase", None, None).await?;
     let unknown = [
         read_rollout(pool, rollout).await.map(drop),
         list_rollouts(pool, false, None, limit(10)).await.map(drop),
