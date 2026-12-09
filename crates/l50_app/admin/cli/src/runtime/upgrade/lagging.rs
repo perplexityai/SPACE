@@ -3,7 +3,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
     future::Future,
     time::Duration,
 };
@@ -30,6 +29,7 @@ use crate::runtime::short_ref;
 pub(super) enum LaggingNodeFenceStatus {
     DrainedOrTerminating,
     EvacuatingDrainActive,
+    V2DrainSealedHolding,
     V2DrainPendingSeal,
     V2UndrainCancelling,
     CordonedOnly,
@@ -44,6 +44,7 @@ impl LaggingNodeFenceStatus {
         match self {
             Self::DrainedOrTerminating => "drained_or_terminating",
             Self::EvacuatingDrainActive => "evacuating_drain_active",
+            Self::V2DrainSealedHolding => "v2_drain_sealed_holding",
             Self::V2DrainPendingSeal => "v2_drain_pending_seal",
             Self::V2UndrainCancelling => "v2_undrain_cancelling",
             Self::CordonedOnly => "cordoned_only",
@@ -57,6 +58,9 @@ impl LaggingNodeFenceStatus {
     pub(super) const fn gap_note(self, role: NodeRole) -> Option<&'static str> {
         match (self, role) {
             (Self::DrainedOrTerminating | Self::EvacuatingDrainActive, _) => None,
+            (Self::V2DrainSealedHolding, _) => Some(
+                "v2 drain is sealed (refuses new activations), but its hold window is still open and resident VMs remain running until the deadline passes or the hold is shortened",
+            ),
             (Self::V2DrainPendingSeal, _) => Some(
                 "v2 drain is recorded in Postgres (`drain_engine=v2`, `drain_phase=draining`), but the node hasn't reported its activation seal yet (`drain.reported_at` unset)",
             ),
@@ -67,10 +71,10 @@ impl LaggingNodeFenceStatus {
                 "Kubernetes cordon sets spec.unschedulable only; space-builder-node-api Service traffic still reaches running builder DaemonSet pods and no Admin API endpoint fences builders",
             ),
             (Self::CordonedOnly, _) => Some(
-                "Kubernetes cordon stops new pod scheduling only; resident VMs and pinned wakes remain active until drained via `runtime upgrade evacuate`",
+                "Kubernetes cordon stops new pod scheduling only; resident VMs and pinned wakes remain active until drained via `space-admin-cli drain-node <node-id>` (gentle drain waits for resident VMs; add `--forced` for forced evacuation)",
             ),
             (Self::UnfencedDrainSupported, _) => Some(
-                "control-plane placement doesn't exclude policy-lagging workers automatically; drain via `runtime upgrade evacuate --lagging-nodes`",
+                "control-plane placement doesn't exclude policy-lagging workers automatically; drain via `space-admin-cli drain-node <node-id>` (gentle drain waits for resident VMs; add `--forced` for forced evacuation)",
             ),
             (Self::UnfencedBuilderGap, _) => Some(
                 "Admin API has no builder execution fence (`:drain` v2 refuses builders and `:cordon` doesn't remove running builder pods from `space-builder-node-api`)",
@@ -82,12 +86,6 @@ impl LaggingNodeFenceStatus {
                 "node substrate metadata unavailable; verify node fencing outside the Admin API",
             ),
         }
-    }
-}
-
-impl fmt::Display for LaggingNodeFenceStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -116,15 +114,16 @@ impl LaggingRuntimeNode {
     }
 
     pub(super) fn to_issue(&self) -> NodeIssue {
+        let detail = format!(
+            "{} [{}]",
+            self.detail_with_cordon_error(),
+            self.fence_status.as_str()
+        );
         NodeIssue {
             node_id: self.node_id,
             name: self.name.clone(),
             role: self.role,
-            detail: format!(
-                "{} [{}]",
-                self.detail_with_cordon_error(),
-                self.fence_status
-            ),
+            detail,
         }
     }
 }
@@ -195,6 +194,7 @@ pub(super) fn validate_active_target_default(
 fn classify_fence_status(
     role: NodeRole,
     entry: Option<&NodeInventoryEntry>,
+    now: Timestamp,
 ) -> LaggingNodeFenceStatus {
     let Some(entry) = entry else {
         return LaggingNodeFenceStatus::UnfencedUnknown;
@@ -208,10 +208,7 @@ fn classify_fence_status(
     if !managed_by.has_node_drain_reconciler() {
         return LaggingNodeFenceStatus::UnfencedSubstrateUnsupported;
     }
-    // `BuilderApi::build_template` and `build-manager`'s `start_build` don't
-    // inspect `node.drain_phase`, and `space-builder-node-api` Service traffic
-    // keeps reaching running builder DaemonSet pods even when cordoned or under
-    // a v1 drain, so builders always retain their Admin API fence gap.
+    // BuilderApi/build-manager don't inspect drain_phase or remove DaemonSet pods on cordon.
     if role == NodeRole::Builder {
         return if entry.cordoned == Some(true) {
             LaggingNodeFenceStatus::CordonedOnly
@@ -238,13 +235,23 @@ fn classify_fence_status(
         }
         Some(NodeDrain::V2 {
             phase: V2DrainPhase::Draining,
-        }) if entry
-            .drain
-            .as_ref()
-            .and_then(|d| d.reported_at.as_deref())
-            .is_none() =>
-        {
-            LaggingNodeFenceStatus::V2DrainPendingSeal
+        }) => {
+            let Some(drain_info) = entry.drain.as_ref() else {
+                return LaggingNodeFenceStatus::V2DrainPendingSeal;
+            };
+            if drain_info.reported_at.is_none() {
+                LaggingNodeFenceStatus::V2DrainPendingSeal
+            } else if drain_info.pending.iter().any(|p| p.wait == "hold")
+                || drain_info
+                    .deadline
+                    .as_deref()
+                    .and_then(|ts| ts.parse::<Timestamp>().ok())
+                    .is_some_and(|dl| dl > now)
+            {
+                LaggingNodeFenceStatus::V2DrainSealedHolding
+            } else {
+                LaggingNodeFenceStatus::EvacuatingDrainActive
+            }
         }
         Some(d) if d.refuses_activations() => LaggingNodeFenceStatus::EvacuatingDrainActive,
         _ if entry.cordoned == Some(true) => LaggingNodeFenceStatus::CordonedOnly,
@@ -313,22 +320,17 @@ pub(super) fn evaluate_block_nodes(
             summary.evidence_consistent = false;
         }
 
-        let legacy_refused_ok = !node.allows_revoked_legacy_unbound
-            && node
-                .enforced
-                .as_ref()
-                .is_some_and(|p| p.legacy_unbound_allowed == Some(false));
-        if !legacy_refused_ok {
+        let legacy_state = node
+            .enforced
+            .as_ref()
+            .and_then(|p| p.legacy_unbound_allowed);
+        if node.allows_revoked_legacy_unbound || legacy_state != Some(false) {
             let detail = if node.allows_revoked_legacy_unbound {
-                "allows revoked legacy unbound work".to_string()
+                "allows revoked legacy unbound work".into()
             } else {
-                let state = node
-                    .enforced
-                    .as_ref()
-                    .and_then(|p| p.legacy_unbound_allowed);
                 format!(
                     "enforced legacy_unbound_allowed is {}",
-                    describe_legacy(state)
+                    describe_legacy(legacy_state)
                 )
             };
             summary
@@ -344,7 +346,7 @@ pub(super) fn evaluate_block_nodes(
             dry_run,
             &enforced_blocked,
         ) {
-            let fence_status = classify_fence_status(node.role, inv_entry);
+            let fence_status = classify_fence_status(node.role, inv_entry, now);
             let fence_gap = fence_status.gap_note(node.role).map(str::to_string);
             summary.lagging_nodes.push(LaggingRuntimeNode {
                 node_id: node.node_id,
@@ -380,10 +382,10 @@ fn node_lag_reason(
     }
     if !dry_run {
         match node.applied_generation {
-            None => return Some("cluster policy not applied yet".to_string()),
-            Some(generation) if generation < expected_generation => {
+            None => return Some("cluster policy not applied yet".into()),
+            Some(g) if g < expected_generation => {
                 return Some(format!(
-                    "applied generation {generation} lags blocked generation {expected_generation}"
+                    "applied generation {g} lags blocked generation {expected_generation}"
                 ));
             }
             Some(_) => {}
@@ -393,7 +395,7 @@ fn node_lag_reason(
         return Some(node.non_conformance_detail());
     }
     let Some(enforced) = node.enforced.as_ref() else {
-        return Some("enforced policy not reported".to_string());
+        return Some("enforced policy not reported".into());
     };
     let still_allowed: Vec<String> = enforced_blocked
         .iter()
@@ -402,7 +404,7 @@ fn node_lag_reason(
                 || node
                     .executes_outside_policy
                     .iter()
-                    .any(|raw| raw == &env.to_string())
+                    .any(|r| r == &env.to_string())
         })
         .map(|env| short_ref(&env.to_string()))
         .collect();
@@ -419,23 +421,26 @@ pub(super) fn collect_node_scan_consistency_failures(
     command_name: &str,
     gate_failures: &mut Vec<String>,
 ) {
-    if !nodes.generation_consistent {
-        gate_failures.push(format!(
-            "policy generation changed across runtime-environment node pages; re-run `{command_name}`"
-        ));
-    }
-    if !nodes.inventory_consistent {
-        gate_failures.push(format!(
-            "runtime node inventory changed between `/nodes` and `/runtime-environments/nodes`; re-run `{command_name}`"
-        ));
-    }
-    if !nodes.evidence_consistent {
-        gate_failures.push(format!(
-            "runtime node policy evidence changed during verification; re-run `{command_name}`"
-        ));
+    for (ok, msg) in [
+        (
+            nodes.generation_consistent,
+            "policy generation changed across runtime-environment node pages",
+        ),
+        (
+            nodes.inventory_consistent,
+            "runtime node inventory changed between `/nodes` and `/runtime-environments/nodes`",
+        ),
+        (
+            nodes.evidence_consistent,
+            "runtime node policy evidence changed during verification",
+        ),
+    ] {
+        if !ok {
+            gate_failures.push(format!("{msg}; re-run `{command_name}`"));
+        }
     }
     if nodes.worker_nodes == 0 {
-        gate_failures.push("no worker nodes registered in cluster".to_string());
+        gate_failures.push("no worker nodes registered in cluster".into());
     }
 }
 
@@ -443,44 +448,31 @@ pub(super) fn summarize_fence_gaps(
     lagging: &[LaggingRuntimeNode],
     policy: Option<&UpgradePolicy>,
 ) -> Vec<String> {
-    let mut gaps = BTreeSet::new();
-    for node in lagging {
-        if let Some(gap) = &node.fence_gap {
-            gaps.insert(gap.clone());
-        }
-    }
+    let mut gaps: BTreeSet<String> = lagging.iter().filter_map(|n| n.fence_gap.clone()).collect();
     if policy.is_some_and(|p| p.legacy_unbound_allowed != Some(false)) {
-        gaps.insert(
-            "cluster legacy_unbound_allowed isn't `false`; Admin API exposes no endpoint to revoke legacy unbound execution"
-                .to_string(),
-        );
+        gaps.insert("cluster legacy_unbound_allowed isn't `false`; Admin API exposes no endpoint to revoke legacy unbound execution".into());
     }
     gaps.into_iter().collect()
 }
 
 pub(super) fn parse_duration(raw: &str) -> Result<Duration, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("duration must not be empty".to_string());
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("duration must not be empty".into());
     }
-    let (digits, scale_ms) = if let Some(v) = trimmed.strip_suffix("ms") {
-        (v, 1u64)
-    } else if let Some(v) = trimmed.strip_suffix('s') {
-        (v, 1_000)
-    } else if let Some(v) = trimmed.strip_suffix('m') {
-        (v, 60_000)
-    } else if let Some(v) = trimmed.strip_suffix('h') {
-        (v, 3_600_000)
-    } else {
-        (trimmed, 1_000)
-    };
-    let value = digits.parse::<u64>().map_err(|_| {
+    let (digits, scale_ms) = t
+        .strip_suffix("ms")
+        .map(|v| (v, 1u64))
+        .or_else(|| t.strip_suffix('s').map(|v| (v, 1_000)))
+        .or_else(|| t.strip_suffix('m').map(|v| (v, 60_000)))
+        .or_else(|| t.strip_suffix('h').map(|v| (v, 3_600_000)))
+        .unwrap_or((t, 1_000));
+    let v = digits.parse::<u64>().map_err(|_| {
         format!(
             "invalid duration {raw:?}; expected non-negative integer with optional ms/s/m/h suffix"
         )
     })?;
-    value
-        .checked_mul(scale_ms)
+    v.checked_mul(scale_ms)
         .map(Duration::from_millis)
         .ok_or_else(|| format!("duration {raw:?} overflows u64 milliseconds"))
 }
@@ -488,16 +480,12 @@ pub(super) fn parse_duration(raw: &str) -> Result<Duration, String> {
 pub(super) fn parse_positive_duration(raw: &str) -> Result<Duration, String> {
     let parsed = parse_duration(raw)?;
     if parsed.is_zero() {
-        return Err("duration must be greater than zero".to_string());
+        return Err("duration must be greater than zero".into());
     }
     Ok(parsed)
 }
 
-/// Execute one poll step within an end-to-end `deadline`. When `deadline` is
-/// `None` (`--dry-run` or `0s` single-shot checks), `fut` runs under the
-/// client's standard 30-second HTTP timeout. When `Some`, `fut` is capped to
-/// the remaining wall-clock budget and returns `Ok(None)` if `deadline` has
-/// already elapsed or expires mid-flight.
+/// Run one poll step bounded by `deadline` (`None` uses the default client HTTP timeout).
 pub(super) async fn poll_until_deadline<T, F>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
@@ -508,12 +496,12 @@ where
     let Some(deadline) = deadline else {
         return fut.await.map(Some);
     };
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
         return Ok(None);
     }
-    match tokio::time::timeout(remaining, fut).await {
-        Ok(result) => result.map(Some),
+    match tokio::time::timeout(rem, fut).await {
+        Ok(res) => res.map(Some),
         Err(_) => Ok(None),
     }
 }
@@ -576,11 +564,5 @@ impl BlockEnvironmentOutcome {
             Self::RequiresStrand => "requires_strand",
             Self::Failed => "failed",
         }
-    }
-}
-
-impl fmt::Display for BlockEnvironmentOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }

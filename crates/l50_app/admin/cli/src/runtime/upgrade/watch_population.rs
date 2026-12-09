@@ -1,7 +1,7 @@
 //! `space-admin-cli runtime upgrade watch-population`: aggregate population
 //! convergence polling over `GET /admin/api/v1/runtime-environments/population`.
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use clap::ValueEnum;
 use pplx_space_execution_spec::EnvironmentReference;
@@ -61,12 +61,6 @@ impl WatchPopulationTarget {
     }
 }
 
-impl fmt::Display for WatchPopulationTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 struct WatchedBucketSummary {
     bucket: String,
@@ -97,20 +91,14 @@ struct WatchPopulationReport {
     gate_failures: Vec<String>,
 }
 
-/// Lifecycles that unconditionally carry no live Firecracker VM (`created`,
-/// `suspended`, `stopped`, plus terminal `deleted`). `failed` is excluded here
-/// because `runtime_population` counts failed sandboxes with live observations,
-/// PIDs, or active Kubernetes executions as runnable; [`summarize_watched_bucket`]
-/// classifies only the non-runnable `failed` subset (`sandboxes_not_runnable`
-/// minus `deleting`) as dormant. Unknown lifecycles fail closed as active.
+/// Lifecycles with no live Firecracker VM (`created`/`suspended`/`stopped`/`deleted`).
+/// Non-runnable `failed` rows are split out in [`summarize_watched_bucket`]; unknown lifecycles fail closed as active.
 pub(super) fn is_dormant_non_vm_lifecycle(raw: &str) -> bool {
-    if raw.eq_ignore_ascii_case("deleted") {
-        return true;
-    }
-    matches!(
-        raw.parse::<SandboxLifecycle>(),
-        Ok(SandboxLifecycle::Created | SandboxLifecycle::Suspended | SandboxLifecycle::Stopped)
-    )
+    raw.eq_ignore_ascii_case("deleted")
+        || matches!(
+            raw.parse::<SandboxLifecycle>(),
+            Ok(SandboxLifecycle::Created | SandboxLifecycle::Suspended | SandboxLifecycle::Stopped)
+        )
 }
 
 fn summarize_watched_bucket(
@@ -119,40 +107,31 @@ fn summarize_watched_bucket(
     until: WatchPopulationTarget,
     enforced: bool,
 ) -> WatchedBucketSummary {
-    let mut active_sandboxes = 0u64;
-    let mut dormant_sandboxes = 0u64;
-    let mut active_by_lifecycle = BTreeMap::new();
-    let mut dormant_by_lifecycle = BTreeMap::new();
-
-    // In `SANDBOX_POPULATION_QUERY`, `runnable = false` holds only for `deleting`
-    // rows and `failed` rows with no live observation, no live Kubernetes
-    // execution, and no repair-eligible snapshot. Subtracting `deleting` from
-    // `sandboxes_not_runnable` yields the exact count of `failed` rows proven
-    // to have no live VM; any remaining `failed` rows stay active until
-    // teardown clears their live state or repair reverts them to `suspended`.
-    let deleting_total: u64 = counts
+    let (mut active_sandboxes, mut dormant_sandboxes) = (0u64, 0u64);
+    let (mut active_by_lifecycle, mut dormant_by_lifecycle) = (BTreeMap::new(), BTreeMap::new());
+    // Non-runnable minus `deleting` yields `failed` rows proven to have no live VM.
+    let deleting: u64 = counts
         .sandboxes_by_lifecycle
         .iter()
         .filter(|(lc, _)| lc.eq_ignore_ascii_case(SandboxLifecycle::Deleting.as_str()))
         .map(|(_, &c)| c)
         .sum();
-    let mut remaining_dead_failed = counts.sandboxes_not_runnable.saturating_sub(deleting_total);
+    let mut dead_failed = counts.sandboxes_not_runnable.saturating_sub(deleting);
 
     for (lifecycle, &count) in &counts.sandboxes_by_lifecycle {
         if count == 0 {
             continue;
         }
         if lifecycle.eq_ignore_ascii_case(SandboxLifecycle::Failed.as_str()) {
-            let dormant_failed = remaining_dead_failed.min(count);
-            remaining_dead_failed -= dormant_failed;
-            let active_failed = count - dormant_failed;
-            if dormant_failed > 0 {
-                dormant_sandboxes += dormant_failed;
-                dormant_by_lifecycle.insert(lifecycle.clone(), dormant_failed);
+            let dormant = dead_failed.min(count);
+            dead_failed -= dormant;
+            if dormant > 0 {
+                dormant_sandboxes += dormant;
+                dormant_by_lifecycle.insert(lifecycle.clone(), dormant);
             }
-            if active_failed > 0 {
-                active_sandboxes += active_failed;
-                active_by_lifecycle.insert(lifecycle.clone(), active_failed);
+            if count > dormant {
+                active_sandboxes += count - dormant;
+                active_by_lifecycle.insert(lifecycle.clone(), count - dormant);
             }
         } else if is_dormant_non_vm_lifecycle(lifecycle) {
             dormant_sandboxes += count;
@@ -168,7 +147,7 @@ fn summarize_watched_bucket(
     if unaccounted > 0 {
         active_sandboxes += unaccounted;
         *active_by_lifecycle
-            .entry("unclassified".to_string())
+            .entry("unclassified".into())
             .or_default() += unaccounted;
     }
 
@@ -179,7 +158,6 @@ fn summarize_watched_bucket(
             runnable_sandboxes == 0 && counts.template_releases_in_use == 0
         }
     };
-
     WatchedBucketSummary {
         bucket: bucket.into(),
         converged: !enforced || meets_target,
@@ -206,14 +184,32 @@ fn evaluate_population_watch(
 ) -> WatchPopulationReport {
     let mut gate_failures = Vec::new();
     let mut check_bucket = |label: String, counts: &Counts, enforced: bool| {
-        let summary = summarize_watched_bucket(label, counts, until, enforced);
-        if !summary.converged {
-            gate_failures.push(describe_unconverged_bucket(&summary, until));
+        let s = summarize_watched_bucket(label, counts, until, enforced);
+        if !s.converged {
+            let msg = match until {
+                WatchPopulationTarget::NoActive => {
+                    let bd = s
+                        .active_by_lifecycle
+                        .iter()
+                        .map(|(lc, n)| format!("{lc}={n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{} still has {} active/in-flight sandbox(es) ({bd})",
+                        s.bucket, s.active_sandboxes
+                    )
+                }
+                WatchPopulationTarget::ZeroRunnable => format!(
+                    "{} still has {} runnable sandbox(es) and {} in-use template release(s)",
+                    s.bucket, s.runnable_sandboxes, s.template_releases_in_use
+                ),
+            };
+            gate_failures.push(msg);
         }
-        summary
+        s
     };
 
-    let env_summaries = environments
+    let environments = environments
         .iter()
         .map(|&env| check_bucket(env.to_string(), &population.counts_for(env), true))
         .collect();
@@ -223,7 +219,7 @@ fn evaluate_population_watch(
         ("invalid", &population.invalid),
     ]
     .into_iter()
-    .map(|(label, counts)| check_bucket(label.to_string(), counts, include_unattributed))
+    .map(|(l, c)| check_bucket(l.to_string(), c, include_unattributed))
     .collect();
 
     WatchPopulationReport {
@@ -235,33 +231,9 @@ fn evaluate_population_watch(
         cluster_name: cluster.name.clone(),
         policy_generation: population.generation,
         polls,
-        environments: env_summaries,
+        environments,
         unattributed,
         gate_failures,
-    }
-}
-
-fn describe_unconverged_bucket(
-    summary: &WatchedBucketSummary,
-    until: WatchPopulationTarget,
-) -> String {
-    match until {
-        WatchPopulationTarget::NoActive => {
-            let breakdown = summary
-                .active_by_lifecycle
-                .iter()
-                .map(|(lc, n)| format!("{lc}={n}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "{} still has {} active/in-flight sandbox(es) ({breakdown})",
-                summary.bucket, summary.active_sandboxes
-            )
-        }
-        WatchPopulationTarget::ZeroRunnable => format!(
-            "{} still has {} runnable sandbox(es) and {} in-use template release(s)",
-            summary.bucket, summary.runnable_sandboxes, summary.template_releases_in_use
-        ),
     }
 }
 
@@ -316,19 +288,17 @@ impl AdminClient {
                 break report;
             }
             last_report = Some(report);
-            let Some(d) = deadline else {
-                unreachable!("single-shot returned above");
-            };
-            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline
+                .expect("single-shot returned above")
+                .saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break last_report.expect("stored above");
             }
             tokio::time::sleep(args.poll_interval.min(remaining)).await;
         };
 
-        let count = report.gate_failures.len();
+        let (count, polls_done) = (report.gate_failures.len(), report.polls);
         let s = if count == 1 { "" } else { "s" };
-        let polls_done = report.polls;
         finish_upgrade_gate(
             &report,
             report.converged,
@@ -361,10 +331,9 @@ fn render_watch_population_report(report: &WatchPopulationReport) -> String {
         report.cluster_name,
         report.cluster_id,
         report.policy_generation,
-        report.until,
+        report.until.as_str(),
         report.polls,
     );
-
     let mut table = new_condensed_table(&[
         "BUCKET",
         "STATUS",
@@ -375,7 +344,7 @@ fn render_watch_population_report(report: &WatchPopulationReport) -> String {
     ]);
     for b in report.environments.iter().chain(&report.unattributed) {
         let active_cell = if b.active_by_lifecycle.is_empty() {
-            "0".to_string()
+            "0".into()
         } else {
             let lc = b
                 .active_by_lifecycle
@@ -387,7 +356,7 @@ fn render_watch_population_report(report: &WatchPopulationReport) -> String {
         };
         table.add_row(vec![
             b.bucket.clone(),
-            if b.converged { "ok" } else { "pending" }.to_string(),
+            if b.converged { "ok" } else { "pending" }.into(),
             active_cell,
             b.dormant_sandboxes.to_string(),
             b.sandboxes_not_runnable.to_string(),

@@ -879,7 +879,7 @@ fn block_and_watch_cli_parsing_and_duration_bounds() {
     assert!(
         is_dormant_non_vm_lifecycle("deleted") && !is_dormant_non_vm_lifecycle("migrating_future")
     );
-    for (raw, expected) in [
+    for (raw, exp) in [
         ("0s", Some(Duration::ZERO)),
         ("25ms", Some(Duration::from_millis(25))),
         ("15", Some(Duration::from_secs(15))),
@@ -889,14 +889,13 @@ fn block_and_watch_cli_parsing_and_duration_bounds() {
         ("-5s", None),
         ("abc", None),
     ] {
-        assert_eq!(parse_duration(raw).ok(), expected, "raw={raw:?}");
+        assert_eq!(parse_duration(raw).ok(), exp, "raw={raw:?}");
     }
-    parse_positive_duration("0s").unwrap_err();
-    assert_eq!(
-        parse_positive_duration("10ms").unwrap(),
-        Duration::from_millis(10)
+    assert!(
+        parse_positive_duration("0s").is_err()
+            && parse_positive_duration("10ms").unwrap() == Duration::from_millis(10)
     );
-    let cases = [
+    for (raw, ok) in [
         (format!("block --environment {E0} --reason 0-day"), true),
         (
             format!(
@@ -915,9 +914,11 @@ fn block_and_watch_cli_parsing_and_duration_bounds() {
             ),
             true,
         ),
-    ];
-    for (raw, expected) in cases {
-        let parts: Vec<&str> = raw.split_whitespace().collect();
-        assert_eq!(upgrade_parses(&parts), expected, "raw={raw:?}");
+    ] {
+        assert_eq!(
+            upgrade_parses(&raw.split_whitespace().collect::<Vec<_>>()),
+            ok,
+            "raw={raw:?}"
+        );
     }
 }
