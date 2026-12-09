@@ -384,6 +384,8 @@ impl K8sStore {
             activation_attempt_target_state: current_target,
             lease_remaining_secs,
             route_activation_id: route_owner,
+            runtime_upgrade_operation_id: _,
+            runtime_upgrade_target_environment_ref: _,
         }) = current_attempt
         else {
             return Err(SubstrateError::Conflict {

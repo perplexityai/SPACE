@@ -204,6 +204,12 @@ pub struct AttemptOwner {
     /// negative: `0` once the lease expired, or when there is none.
     pub lease_remaining_secs: f64,
     pub route_activation_id: Option<Uuid>,
+    /// The upgrade a stopped sandbox's activation recorded on the execution
+    /// (`runtime_upgrade_operation_id`); see
+    /// [`super::stopped_runtime_upgrade`].
+    pub runtime_upgrade_operation_id: Option<Uuid>,
+    /// Raw `runtime_upgrade_target_environment_ref`, as stored.
+    pub runtime_upgrade_target_environment_ref: Option<String>,
 }
 
 /// Lock the active execution of `sandbox_id` at `generation` `FOR UPDATE`
@@ -222,29 +228,45 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     use time::OffsetDateTime as Ts;
-    type Raw = (Option<Uuid>, Option<String>, Option<Ts>, Option<Uuid>);
+    type Raw = (
+        Option<Uuid>,
+        Option<String>,
+        Option<Ts>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+    );
     let raw = sqlx::query_as::<_, Raw>(sql!(
         "SELECT activation_attempt_id,
-                    activation_attempt_target_state,
-                    activation_attempt_expires_at,
-                    route_activation_id
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = $2 AND active
-              FOR UPDATE"
+                activation_attempt_target_state,
+                activation_attempt_expires_at,
+                route_activation_id,
+                runtime_upgrade_operation_id,
+                runtime_upgrade_target_environment_ref
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = $2 AND active
+          FOR UPDATE"
     ))
     .bind(sandbox_id)
     .bind(generation)
     .fetch_optional((&mut *conn).into_sqlx())
     .await?;
     let row = match raw {
-        Some((id, t, Some(e), r)) => {
+        Some((id, t, Some(e), r, op, env)) => {
             let q = sql!(
                 "SELECT GREATEST(EXTRACT(EPOCH FROM ($1 - GREATEST(NOW(), clock_timestamp()))), 0.0)::float8"
             );
             let c = (&mut *conn).into_sqlx();
-            Some((id, t, sqlx::query_scalar(q).bind(e).fetch_one(c).await?, r))
+            Some((
+                id,
+                t,
+                sqlx::query_scalar(q).bind(e).fetch_one(c).await?,
+                r,
+                op,
+                env,
+            ))
         }
-        Some((id, t, None, r)) => Some((id, t, 0.0, r)),
+        Some((id, t, None, r, op, env)) => Some((id, t, 0.0, r, op, env)),
         None => None,
     };
     Ok(row.map(
@@ -253,11 +275,15 @@ where
             activation_attempt_target_state,
             lease_remaining_secs,
             route_activation_id,
+            runtime_upgrade_operation_id,
+            runtime_upgrade_target_environment_ref,
         )| AttemptOwner {
             activation_attempt_id,
             activation_attempt_target_state,
             lease_remaining_secs,
             route_activation_id,
+            runtime_upgrade_operation_id,
+            runtime_upgrade_target_environment_ref,
         },
     ))
 }
