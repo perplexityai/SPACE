@@ -125,13 +125,12 @@ impl K8sStore {
         generation: i64,
         pod_uid: Option<&str>,
         pod_ip: Option<&str>,
-    ) -> Result<(), SubstrateError> {
+    ) -> Result<bool, SubstrateError> {
         pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
             conn, sandbox_id, generation, pod_uid, pod_ip,
         )
         .await
-        .db_context("failed to persist pod metadata")?;
-        Ok(())
+        .db_context("failed to persist pod metadata")
     }
 
     /// Lock the active execution row of `generation` and return its current

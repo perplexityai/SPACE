@@ -171,6 +171,7 @@ pub(super) struct FencedTeardown {
     /// The node the execution row places it on, which
     /// [`RetireStopRoute::Node`] stops through.
     node_name: Option<String>,
+    observed_updated_at: time::OffsetDateTime,
     /// The pod the check *proved* is there, if any — which is what the delete
     /// carries as its precondition.
     ///
@@ -571,6 +572,7 @@ impl KubernetesSubstrate {
                         .as_deref()
                         .and_then(SandboxPodView::client_id)
                         .as_ref(),
+                    Some(active.updated_at),
                 )
                 .await;
             }
@@ -587,6 +589,7 @@ impl KubernetesSubstrate {
             pod_uid: active.pod_uid.clone(),
             generation: active.generation,
             node_name: active.k8s_node_name,
+            observed_updated_at: active.updated_at,
         })))
     }
 
@@ -711,10 +714,17 @@ impl KubernetesSubstrate {
         identity: &ExecutionIdentity,
         observed_uid: &str,
         observed_client: Option<&pplx_space_accounts::ClientId>,
+        expected_updated_at: Option<time::OffsetDateTime>,
     ) {
         match self
             .store
-            .backfill_missing_pod_uid(sandbox_id, identity, observed_uid, observed_client)
+            .backfill_missing_pod_uid_at(
+                sandbox_id,
+                identity,
+                observed_uid,
+                observed_client,
+                expected_updated_at,
+            )
             .await
         {
             Ok(_) => tracing::info!(
@@ -1053,6 +1063,7 @@ impl KubernetesSubstrate {
                         &fenced.identity,
                         observed_uid,
                         materialized.client_id().as_ref(),
+                        Some(fenced.observed_updated_at),
                     )
                     .await;
                 }

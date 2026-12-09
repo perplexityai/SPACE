@@ -51,6 +51,9 @@ mod environment_placement;
 mod execution_rows;
 mod node_inventory;
 mod pod_placement;
+#[cfg(test)]
+pub(super) use pod_placement::ExpectedExecutionPod;
+pub(super) use pod_placement::ExpectedPodFence;
 mod pod_tracking;
 pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
 mod pool_template_lock;
@@ -83,7 +86,7 @@ pub(super) struct K8sStore {
 }
 
 /// Where a sandbox's pod landed. Groups the identity columns
-/// [`K8sStore::persist_pod_node_placement_after_pod_exists`] writes so adding
+/// [`K8sStore::persist_fenced_pod_node_placement`] writes so adding
 /// the retry disposition keeps its signature under clippy's
 /// `too_many_arguments` ceiling, as `PodProxyWaitTarget` does for the
 /// proxy-reachability wait.
@@ -366,15 +369,45 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) pod_ip: Option<String>,
     pub(super) k8s_node_name: Option<String>,
     pub(super) current_node_id: Option<NodeId>,
+    #[allow(
+        dead_code,
+        reason = "foundation field for the stacked pod-read and wait-ready slice"
+    )]
+    pub(super) pod_node_placed: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) lifecycle: String,
     pub(super) create_age_expired: bool,
+    pub(super) updated_at: time::OffsetDateTime,
     pub(super) activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
     /// Whether this execution records a stay-stopped runtime upgrade.
     pub(super) records_stopped_runtime_upgrade: bool,
+}
+
+impl ActiveExecutionStatusRow {
+    #[allow(
+        dead_code,
+        reason = "foundation helper for the stacked pod-read and wait-ready slice"
+    )]
+    pub(super) fn pod_fence(&self) -> ExpectedPodFence<'_> {
+        ExpectedPodFence(
+            self.pod_uid.as_ref().map(PodUid::as_str),
+            Some(self.updated_at),
+        )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "foundation helper for the stacked pod-read and wait-ready slice"
+    )]
+    pub(super) fn placed_worker_node(&self) -> Option<String> {
+        let node_name = self.k8s_node_name.as_deref()?;
+        let expected_id = super::space_k8s_node_id(node_name, NodeRole::Worker.as_str());
+        (self.pod_node_placed && self.current_node_id == Some(expected_id))
+            .then(|| node_name.to_owned())
+    }
 }
 
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
@@ -400,9 +433,11 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             pod_ip: status.pod_ip,
             k8s_node_name: status.k8s_node_name,
             current_node_id: status.current_node_id,
+            pod_node_placed: status.pod_node_placed,
             state,
             lifecycle: status.lifecycle,
             create_age_expired: status.create_age_expired,
+            updated_at: status.updated_at,
             activation_attempt_id: status.activation_attempt_id,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
