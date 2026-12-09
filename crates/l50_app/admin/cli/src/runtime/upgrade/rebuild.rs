@@ -283,12 +283,17 @@ impl AdminClient {
         let abort_rec = async |st: &mut UpgradeState| -> Res<()> {
             chk!(!args.dry_run && st.pending_rebuild_hint().is_some(), Ok(()));
             for sys in [SystemTemplate::Seed, SystemTemplate::CodeRuntime] {
-                let r = clear_pend(&ctx, st, sys).await;
+                let r = clear_pend(&ctx, st, sys, true).await;
                 let cm = matches!(r, Err(CliError::StateFile(ClusterMismatch { .. })));
                 chk!(!cm, r);
             }
-            settle_pending_upserts(&ctx, st).await?;
-            restore_policies(&ctx, st, false).await
+            let pu = settle_pending_upserts(&ctx, st).await;
+            let cm = matches!(pu, Err(CliError::StateFile(ClusterMismatch { .. })));
+            chk!(!cm, pu);
+            match (pu, restore_policies(&ctx, st, false).await) {
+                (Ok(()), r) | (r, Ok(())) => r,
+                (Err(e1), Err(e2)) => Err(api_err(500, format!("{e1}; restore failed: {e2}"))),
+            }
         };
         let want = (args.environment, PolicyEnvironmentState::Allowed, false);
         let f_e = |e: &PolEnv| (e.environment_ref, e.state, e.memory_retired) == want;
@@ -361,7 +366,7 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         };
         let rel = if let Some(r) = extras.iter().find(|e| e.template_name == name).cloned() {
             if has_pend && !args.dry_run {
-                clear_pend(ctx, state, sys).await?;
+                clear_pend(ctx, state, sys, false).await?;
             }
             (!args.dry_run).then(|| record_rebuilt_release(state, r.clone()));
             (ctx.save_state(state)?, r).1

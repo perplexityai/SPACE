@@ -49,23 +49,35 @@ fn drop_job(st: &mut UpgradeState, k: Uuid) {
     st.pending_builds.retain(|j| j.idempotency_key != k);
     st.rebuild.pending_job_keys.remove(&k);
 }
-pub(super) async fn clear_pend(c: Ctx<'_>, st: &mut UpgradeState, t: SystemTemplate) -> Res<()> {
+pub(super) async fn clear_pend(
+    c: Ctx<'_>,
+    st: &mut UpgradeState,
+    t: SystemTemplate,
+    owned: bool,
+) -> Res<()> {
     let tail = |r: &str| extract_conflict_job_id(r.split_once(": ")?.1);
     let err_j = |r: &str| extract_conflict_job_id(r).or_else(|| tail(r));
-    let is_t = |j: &PJob| j.terminal_state.is_none() && j.template_name == t;
+    let keys = st.rebuild.pending_job_keys.clone();
+    let is_t = |j: &PJob| {
+        j.terminal_state.is_none()
+            && j.template_name == t
+            && (!owned || keys.contains(&j.idempotency_key))
+    };
     for j in st.pending_builds.iter().filter(|j| is_t(j)) {
         let Some(jid) = j.job_id.or_else(|| j.error.as_deref().and_then(err_j)) else {
-            let k = j.idempotency_key;
-            return unsup!("pending {t} {k} lacks job_id; run `build --clear-pending`");
+            return unsup!(
+                "pending {t} {} lacks job_id; run `build --clear-pending`",
+                j.idempotency_key
+            );
         };
         let done = j.content_hash.is_some() || !has_active_build(c, (t, jid, None)).await?;
         chk!(done, unsup!("pending {t} build is still active"));
     }
     st.pending_builds.retain(|j| !is_t(j));
-    let pbs = &st.pending_builds;
-    let act = |j: &PJob| j.terminal_state.is_none();
-    let is_live = |k: &Uuid| pbs.iter().any(|j| act(j) && &j.idempotency_key == k);
-    st.rebuild.pending_job_keys.retain(is_live);
+    let (pbs, act) = (&st.pending_builds, |j: &PJob| j.terminal_state.is_none());
+    st.rebuild
+        .pending_job_keys
+        .retain(|k| pbs.iter().any(|j| act(j) && &j.idempotency_key == k));
     c.save_state(st)
 }
 type SysEnv = (SystemTemplate, Env);

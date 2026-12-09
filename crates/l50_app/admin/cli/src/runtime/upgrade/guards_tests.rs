@@ -407,6 +407,18 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         .as_array_mut()
         .unwrap()
         .push(fm);
+    mock.lock().unwrap().pool_puts.clear();
+    let ambig = err_s(c, g(&format!("fence-release {R_TWIN} {R_SEED}"))).await;
+    assert!(ambig.contains("reconcile explicitly") && mock.lock().unwrap().pool_puts.is_empty());
+    assert!(
+        store.load().unwrap().unwrap().fenced_pool_shapes[0]
+            .pool_id
+            .is_none()
+    );
+    mock.lock().unwrap().releases[0]["warm_pools"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
     let _ = rj(c, g(&format!("fence-release {R_TWIN} {R_SEED}"))).await;
     assert!(
         store.load().unwrap().unwrap().fenced_pool_shapes[0]

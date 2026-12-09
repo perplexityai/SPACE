@@ -211,8 +211,10 @@ pub(super) async fn apply_guards(c: Ctx<'_>, s: &mut UpgradeState, a: GuardIn<'_
 pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bool) -> Res<()> {
     use crate::runtime::upgrade::StateFileError::ClusterMismatch;
     let is_cm = |e: &CliError| matches!(e, CliError::StateFile(ClusterMismatch { .. }));
-    let pj = &st.pending_builds;
-    let active = pj.iter().any(|j| !j.drill && j.terminal_state.is_none());
+    let (pj, keys) = (&st.pending_builds, &st.rebuild.pending_job_keys);
+    let active = pj
+        .iter()
+        .any(|j| !j.drill && j.terminal_state.is_none() && keys.contains(&j.idempotency_key));
     let revert = !ok && !st.rebuild.pending_latest_rollbacks.is_empty();
     let restore = !st.rebuild.temp_policy_restores.is_empty() && !active;
     if !revert && !restore {

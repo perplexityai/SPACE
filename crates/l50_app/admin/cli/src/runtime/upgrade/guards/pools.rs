@@ -345,6 +345,16 @@ pub(super) async fn fence_releases(
         let mut candidate_shapes: BTreeMap<(u32, u32), (Option<u32>, Option<String>)> =
             BTreeMap::new();
         for pool in &release.warm_pools {
+            let k = (release.id, pool.vcpu, pool.memory_mib);
+            if pool.managed_by == WarmPoolConfigOwner::Manual
+                && pending_fences.contains_key(&k)
+                && !saved_manuals.contains(&k)
+            {
+                return Err(CliError::Unsupported(format!(
+                    "manual pool {} on release {} {}x{} matches incomplete fence; reconcile explicitly",
+                    pool.id, release.id, pool.vcpu, pool.memory_mib
+                )));
+            }
             if pool.enabled || pool.target_ready_slots > 0 {
                 if !ctx.dry_run
                     && let Some(conflict) = ctx.client.retire_pool_idempotent(pool.id).await?
@@ -354,15 +364,7 @@ pub(super) async fn fence_releases(
                 disabled_pool_ids.push(pool.id);
             }
             if pool.managed_by == WarmPoolConfigOwner::Manual {
-                let k = (release.id, pool.vcpu, pool.memory_mib);
-                let retry = pending_fences.contains_key(&k)
-                    && !saved_manuals.contains(&k)
-                    && !pool.enabled
-                    && pool.target_ready_slots == 0
-                    && !pool.encryptable;
-                if !retry {
-                    manual_shapes.insert((pool.vcpu, pool.memory_mib));
-                }
+                manual_shapes.insert((pool.vcpu, pool.memory_mib));
             } else if !pool.encryptable {
                 let ns = (!pool.namespace.is_empty()).then(|| pool.namespace.clone());
                 candidate_shapes.insert((pool.vcpu, pool.memory_mib), (pool.disk_mib, ns));
