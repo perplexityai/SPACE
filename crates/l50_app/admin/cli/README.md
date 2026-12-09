@@ -43,6 +43,7 @@ space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
+space-admin-cli runtime upgrade retire-warm-pools --to <environment> [--from <environment>...] [--allow-twinless-disable] [--skip-drain-gate] [--dry-run] [--state-file FILE] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -148,6 +149,15 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
+
+`runtime upgrade retire-warm-pools` checks that each enabled pre-upgrade manual
+warm-pool config has an enabled, ready target twin (`--allow-twinless-disable`
+overrides missing, zero-capacity, or unready twins on verified source pools),
+saves pre-retirement sizing in `saved_warm_pools`, calls non-cascading
+`POST /admin/api/v1/warm-pools/{id}:retire` (failing closed on HTTP `405` rather
+than cascading `DELETE`), and polls until disabled warm slots drain to `0`
+(`--skip-drain-gate` skips polling). `--dry-run` mutates neither the cluster nor
+disk.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

@@ -540,6 +540,8 @@ pub(super) async fn restore_warm_pools(
                 namespace: fenced.namespace.clone(),
                 enabled: true,
                 encryptable: false,
+                retired: false,
+                replacement_twin_pool_id: None,
             });
         }
     }

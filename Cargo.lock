@@ -4916,6 +4916,8 @@ dependencies = [
  "pplx-space-atomic-file",
  "pplx-space-common-cli",
  "pplx-space-content-digest",
+ "pplx-space-durations",
+ "pplx-space-execution-catalog",
  "pplx-space-execution-spec",
  "pplx-space-node-model",
  "pplx-space-template-model",

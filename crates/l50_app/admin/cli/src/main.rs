@@ -115,7 +115,7 @@ async fn main() {
         Ok(body) => {
             println!("{body}");
         }
-        Err(CliError::Preflight { output, summary }) => {
+        Err(CliError::Preflight { output, summary } | CliError::Upgrade { output, summary }) => {
             println!("{output}");
             eprintln!("{summary}");
             std::process::exit(1);

@@ -20,7 +20,7 @@ comfy-table = { workspace = true }
 jiff = { workspace = true }
 pplx-space-admin-protocol = { workspace = true, features = ["serde"] }
 pplx-space-node-model = { workspace = true, features = ["serde"] }
-pplx-space-template-model = { workspace = true }
+pplx-space-template-model = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -31,6 +31,8 @@ uuid = { workspace = true, features = ["serde"] }
 # internal
 pplx-space-common-cli = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-durations = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -21,6 +21,8 @@ pub(crate) mod guards;
 mod records;
 mod rollback;
 mod state;
+mod support;
+mod warm_pools;
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -440,6 +442,9 @@ impl AdminClient {
                     .await
             }
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
+            RuntimeUpgradeCommands::RetireWarmPools(args) => {
+                self.upgrade_retire_warm_pools_command(args).await
+            }
         }
     }
 
@@ -1023,6 +1028,19 @@ fn render_state_report(report: &StateReport) -> String {
         out.push('\n');
         out.push_str(&line);
     }
+    if !state.campaign_ids.is_empty()
+        || !state.created_warm_pool_ids.is_empty()
+        || !state.saved_warm_pools.is_empty()
+        || !state.campaign.is_empty()
+    {
+        out.push_str(&format!(
+            "\nCampaign rollback state: {} campaign(s), {} twin release(s), {} twin pool(s), {} saved pool(s)",
+            state.campaign_ids.len(),
+            state.campaign.twin_release_ids.len(),
+            state.created_warm_pool_ids.len(),
+            state.saved_warm_pools.len(),
+        ));
+    }
     out
 }
 
@@ -1135,3 +1153,5 @@ fn render_preflight_report(report: &PreflightReport) -> String {
 mod guards_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod warm_pools_tests;
