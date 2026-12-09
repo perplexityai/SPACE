@@ -221,10 +221,9 @@ pub async fn unretired_environments(
     .await?)
 }
 
-/// [`unretired_environments`] under a shared transaction-scoped advisory lock on
-/// the catalog aggregate (`CATALOG_AGGREGATE_LOCK_KEY`) plus `FOR SHARE` on
-/// every unretired `runtime_environments` row in `environment_ref` order, both
-/// held until the caller's transaction ends.
+/// [`unretired_environments`] under [`hold_certified_edges_shared`] plus
+/// `FOR SHARE` on every unretired `runtime_environments` row in
+/// `environment_ref` order, both held until the caller's transaction ends.
 ///
 /// An uncommitted [`record_node_certifications`] or [`recompute_all_edges`]
 /// holds the exclusive aggregate lock, forcing this read to wait and observe
@@ -242,13 +241,7 @@ pub async fn unretired_environments_locked<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, $2))"
-    ))
-    .bind(certifications::CATALOG_AGGREGATE_LOCK_KEY)
-    .bind(certifications::CATALOG_AGGREGATE_LOCK_SEED)
-    .execute((&mut *tx).into_sqlx())
-    .await?;
+    certifications::hold_certified_edges_shared(&mut *tx).await?;
     Ok(sqlx::query_as::<_, CatalogEnvironmentRow>(sql!(
         "SELECT environment_ref, runtime, runtime_version, kernel_version,
                 state_format_name, state_format_version, upgrade_edges, memory_edges

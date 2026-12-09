@@ -31,11 +31,11 @@ use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
 
 /// Separates this lock from every other advisory lock on the database.
-pub(crate) const CATALOG_AGGREGATE_LOCK_SEED: i64 = 412_667_309;
+const CATALOG_AGGREGATE_LOCK_SEED: i64 = 412_667_309;
 /// One lock for the whole aggregate: a node's change can move the edges of any
 /// environment it knows, and writers that each lock their own rows would read
 /// each other's certifications before they commit.
-pub(crate) const CATALOG_AGGREGATE_LOCK_KEY: &str = "runtime_environments edges";
+const CATALOG_AGGREGATE_LOCK_KEY: &str = "runtime_environments edges";
 
 /// The catalog columns of an environment, taken from its definition.
 #[derive(Clone, Debug, Eq, PartialEq)]
