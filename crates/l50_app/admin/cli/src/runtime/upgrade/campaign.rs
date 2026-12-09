@@ -2,7 +2,7 @@
 //! (`canary` -> `rolling` -> `completed`, failure budget, silent-hold detection,
 //! and local `0600` rollback state persistence).
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use pplx_space_execution_catalog::catalog::initial_environment_reference;
@@ -325,20 +325,28 @@ impl AdminClient {
         if !args.dry_run && !sources.is_empty() {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
-            let prior_target_work = camps_after.iter().any(|c| c.to_environment_ref == args.to);
+            let prior_target_work = camps_before
+                .iter()
+                .chain(&camps_after)
+                .any(|c| c.to_environment_ref == args.to);
             let concurrent_activity = camps_before.iter().any(|c| c.phase.is_unfinished())
                 || camps_after.iter().any(|c| c.phase.is_unfinished())
                 || campaign_inventory_sig(&camps_before) != campaign_inventory_sig(&camps_after);
-            let skip_baseline = initial_state.campaign.baseline.is_none()
-                && (prior_target_work || concurrent_activity);
+            let need_initial_base = initial_state.campaign.baseline.is_none();
+            let skip_baseline = need_initial_base && prior_target_work;
             if skip_baseline {
-                warnings.push("template campaign activity predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
-            } else if initial_state.campaign.baseline.is_none() && !pop_stable {
+                warnings.push("template campaign activity targeting the destination predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
+            } else if need_initial_base && concurrent_activity {
+                return Err(CliError::Argument(format!(
+                    "unrelated template campaign activity overlapped pre-campaign baseline capture for {}; wait for unfinished campaigns to settle or abort them, then re-run",
+                    args.to
+                )));
+            } else if need_initial_base && !pop_stable {
                 return Err(CliError::Argument(
                     "release inventory changed while capturing pre-campaign baseline; re-run once cluster state stabilizes".into(),
                 ));
             }
-            let baseline = (!skip_baseline).then(|| {
+            let baseline = (need_initial_base && !skip_baseline).then(|| {
                 collect_baseline(
                     &population,
                     args.to,
@@ -407,8 +415,9 @@ impl AdminClient {
                 }
                 continue;
             }
+            let tgt = (&cluster, &store);
             match self
-                .drive_source_campaign(src, initial_obs, &args, &store, lock.as_ref(), dl)
+                .drive_source_campaign(src, initial_obs, &args, tgt, lock.as_ref(), dl)
                 .await
             {
                 Ok((id, attached_existing, campaign, canary_stop)) => {
@@ -499,7 +508,7 @@ impl AdminClient {
         src: EnvironmentReference,
         initial_obs: Option<WireCampaign>,
         args: &RuntimeUpgradeCampaignArgs,
-        store: &UpgradeStateStore,
+        (cluster, store): (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
         dl: UpgradeDeadline,
     ) -> Result<(Uuid, bool, WireCampaign, bool), PollStop> {
@@ -513,9 +522,13 @@ impl AdminClient {
                 ),
             ));
         }
+        let state_path = store.path();
         let (id, attached) = match &initial_obs {
             Some(existing) => (existing.id, true),
-            None => match self.start_or_attach_template_campaign(src, args, dl).await {
+            None => match self
+                .start_or_attach_template_campaign(src, args, cluster, state_path, dl)
+                .await
+            {
                 Ok(pair) => pair,
                 Err(CliError::Transport(detail)) if dl.expired() => {
                     let msg = if detail == PRE_WRITE_TIMEOUT {
@@ -543,7 +556,7 @@ impl AdminClient {
                 err: e.into(),
             })?;
         let (camp, canary_stop) = self
-            .poll_template_campaign(id, attached, initial_obs, args, dl)
+            .poll_template_campaign(id, attached, initial_obs, args, (cluster, state_path), dl)
             .await?;
         Ok((id, attached, camp, canary_stop))
     }
@@ -579,8 +592,13 @@ impl AdminClient {
         &self,
         from: EnvironmentReference,
         args: &RuntimeUpgradeCampaignArgs,
+        cluster: &ClusterIdentity,
+        state_path: &Path,
         dl: UpgradeDeadline,
     ) -> Result<(Uuid, bool), CliError> {
+        let confirm = self.confirm_same_cluster(cluster, state_path);
+        dl.run("confirming cluster identity", confirm).await?;
+        self.confirm_target_default(args.to, dl).await?;
         let body = StartBody {
             kind: "templates",
             from_environment_ref: from.to_string(),
@@ -627,6 +645,7 @@ impl AdminClient {
         attached: bool,
         mut last_observed: Option<WireCampaign>,
         args: &RuntimeUpgradeCampaignArgs,
+        target_ctx: (&ClusterIdentity, &Path),
         dl: UpgradeDeadline,
     ) -> Result<(WireCampaign, bool), PollStop> {
         let poll_interval = args.poll_interval.as_duration();
@@ -699,9 +718,9 @@ impl AdminClient {
                         self.resume_in_poll(
                             attached,
                             &camp,
-                            true,
-                            args.pause_at_canary,
+                            (true, args.pause_at_canary),
                             &reason,
+                            target_ctx,
                             dl,
                         )
                         .await?;
@@ -742,7 +761,8 @@ impl AdminClient {
                         }
                         let reason =
                             format!("{} (canary verified; resume rolling waves)", args.reason);
-                        self.resume_in_poll(attached, &camp, false, false, &reason, dl)
+                        let flags = (false, false);
+                        self.resume_in_poll(attached, &camp, flags, &reason, target_ctx, dl)
                             .await?;
                     }
                 }
@@ -759,15 +779,19 @@ impl AdminClient {
         &self,
         attached: bool,
         camp: &WireCampaign,
-        retry_failed: bool,
-        pause_at_canary: bool,
+        (retry_failed, pause_at_canary): (bool, bool),
         reason: &str,
+        target_ctx: (&ClusterIdentity, &Path),
         dl: UpgradeDeadline,
     ) -> Result<(), PollStop> {
         if dl.expired() {
             let msg = timeout_reason(camp, dl.secs());
             return Err(PollStop::failed(attached, camp.clone(), msg));
         }
+        let confirm = self.confirm_same_cluster(target_ctx.0, target_ctx.1);
+        dl.run("confirming cluster identity", confirm)
+            .await
+            .map_err(|err| poll_write_stop(err, attached, camp, dl))?;
         let url = campaigns_url(&self.base_url, &format!("/{}:resume", camp.id));
         let req = self
             .http

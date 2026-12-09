@@ -398,6 +398,7 @@ async fn cli_validation_source_ranking_twin_discovery_and_pool_origin_invariants
 
 #[derive(Default)]
 struct UpgradeMock {
+    cluster_id: String,
     policy: Value,
     population: Value,
     releases: Vec<Value>,
@@ -418,12 +419,15 @@ struct UpgradeMock {
     retire_status: Option<StatusCode>,
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
     on_complete_spawn_twins: bool,
+    on_poll_default: Option<String>,
+    on_poll_cluster: Option<String>,
 }
 
 impl UpgradeMock {
     fn new(default_env: &str) -> Self {
         let (d0, d1) = (default_env == E0, default_env == E1);
         Self {
+            cluster_id: CLUSTER_ID.into(),
             policy: json!({
                 "generation": 3, "default_environment_ref": default_env, "legacy_unbound_allowed": false,
                 "environments": [
@@ -517,6 +521,12 @@ async fn get_campaign_handler(
         let err = Json(json!({ "error": "poll failed" }));
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
+    if let Some(def) = g.on_poll_default.take() {
+        g.policy["default_environment_ref"] = json!(def);
+    }
+    if let Some(cid) = g.on_poll_cluster.take() {
+        g.cluster_id = cid;
+    }
     if next["phase"] == "completed" && std::mem::replace(&mut g.on_complete_spawn_twins, false) {
         g.releases.extend([
             release_json(R_TWIN, H_CODE, &[]),
@@ -573,7 +583,7 @@ async fn retire_pool_handler(
 
 fn mock_app(state: SharedMock) -> Router {
     Router::new()
-        .route("/admin/api/v1/cluster", get(|| async { Json(json!({ "id": CLUSTER_ID, "name": "alpha" })) }))
+        .route("/admin/api/v1/cluster", get(|State(s): State<SharedMock>| async move { Json(json!({ "id": s.lock().await.cluster_id, "name": "alpha" })) }))
         .route("/admin/api/v1/runtime-environments", get(|State(s): State<SharedMock>| async move { Json(s.lock().await.policy.clone()) }))
         .route("/admin/api/v1/runtime-environments/population", get(|State(s): State<SharedMock>| async move { Json(s.lock().await.population.clone()) }))
         .route("/admin/api/v1/template-releases", get(|State(s): State<SharedMock>| async move {
@@ -670,6 +680,13 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let cap = upgrade_cmd_with_state(&cap_arg, Some(&ctx.state_path));
     ctx.client.runtime_command(cap).await.unwrap();
     state.lock().await.policy["default_environment_ref"] = json!(E1);
+
+    let other_unf = tmpl_camp(CAMP_2, (E2, E3), "canary", 0, (1, 0, 0, 0));
+    state.lock().await.unfinished_pages = vec![(None, vec![other_unf], None)];
+    let ov_err = ctx.err(&format!("campaign --from {E0}")).await;
+    assert!(matches!(ov_err, CliError::Argument(m) if m.contains("overlapped")));
+    assert!(state.lock().await.started_bodies.is_empty());
+    state.lock().await.unfinished_pages = vec![(None, Vec::new(), None)];
 
     let (c_ent, c_rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     state.lock().await.start_pause = Some((Arc::clone(&c_ent), Arc::clone(&c_rel)));
@@ -879,6 +896,38 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     }
     ctx.upgrade_err(&m2_cmd, "no successful items").await;
     assert_eq!(state.lock().await.started_bodies.len(), 1);
+    let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
+    {
+        let mut g = state.lock().await;
+        g.started_bodies.clear();
+        g.on_poll_default = Some(E3.into());
+        g.seed_camp(CAMP_1, Vec::new(), vec![c1_ok.clone()]);
+    }
+    let d_err = ctx.err(&m2_cmd).await;
+    assert!(matches!(d_err, CliError::Argument(m) if m.contains("no longer")));
+    assert_eq!(state.lock().await.started_bodies.len(), 1);
+    let kept_ids = ctx.read_state()["campaign_ids"].clone();
+    for (init, polls, cmd) in [
+        (Vec::new(), vec![c1_ok], m2_cmd.as_str()),
+        (vec![c1_can.clone()], vec![c1_can.clone()], "campaign"),
+    ] {
+        let mut g = state.lock().await;
+        g.policy["default_environment_ref"] = json!(E1);
+        g.cluster_id = CLUSTER_ID.into();
+        g.started_bodies.clear();
+        g.on_poll_cluster = Some(P_CUR.into());
+        g.seed_camp(CAMP_1, init, polls);
+        drop(g);
+        let c_err = ctx.err(cmd).await;
+        assert!(matches!(
+            c_err,
+            CliError::StateFile(StateFileError::ClusterMismatch { .. })
+        ));
+        let g = state.lock().await;
+        assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty());
+        assert_eq!(ctx.read_state()["campaign_ids"], kept_ids);
+    }
+    state.lock().await.cluster_id = CLUSTER_ID.into();
     {
         let mut g = state.lock().await;
         g.population["environments"].as_array_mut().unwrap().pop();
