@@ -33,8 +33,9 @@
 //! lock, so no claim sees a lease lapse that a committing stamp found live.
 //!
 //! A check lease spends an attempt, so repeated lapses can redrive an issued
-//! canary to failed, as [`fail_target`] can fail it. The pin then holds the
-//! rollout in canary, and with no failure budget it never pauses on its own.
+//! canary to failed, unless its node is removed, as [`fail_target`] can fail
+//! it. The pin then holds the rollout in canary, and with no failure budget it
+//! never pauses on its own.
 //!
 //! Rolling has no failure budget. The rolling driver's gate is a failure hold:
 //! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
@@ -487,19 +488,19 @@ impl ClaimStore for Claiming<'_> {
 
     async fn claim(
         &mut self,
-        _canary: &bool,
+        &canary: &bool,
         node_id: NodeId,
         _placement: &(),
         lease_token: uuid::Uuid,
         lease: Duration,
     ) -> Result<Option<LeasedTarget>, sqlx::Error> {
-        // The online, removal and due filters of `candidates` again, since any
-        // can change after the scan; a miss spends no attempt. A canary that
-        // started draining is left to issuance, which refuses it and gives
-        // its attempt back. The canary pin needs no recheck: under the header
-        // lock nothing of this rollout is in flight to issue. The item is
-        // locked first, as renewal does: an update that waited on its row
-        // would recheck on its old snapshot.
+        // The online, removal, draining-canary and due filters of
+        // `candidates` again, since any can change after the scan; a miss
+        // spends no attempt. Issuance still refuses a node removed, or a new
+        // canary that started draining, after this commits. The canary pin
+        // needs no recheck: under the header lock nothing of this rollout is
+        // in flight to issue. The item is locked first, as renewal does: an
+        // update that waited on its row would recheck on its old snapshot.
         sqlx::query(sql!(
             "SELECT 1
              FROM firewall_rules_rollout_items
@@ -532,7 +533,9 @@ impl ClaimStore for Claiming<'_> {
                    WHERE nss.node_id = $2
                      AND nss.reachable
                      AND nss.stale_after > clock_timestamp()
-                     AND (n.drain_phase IS NULL OR n.drain_phase = 'draining'))
+                     AND (n.drain_phase IS NULL
+                          OR (n.drain_phase = 'draining'
+                              AND (NOT $7 OR issued_at IS NOT NULL))))
              RETURNING attempts, issued_assignment_generation, issued_at"
         ))
         .bind(self.rollout_id)
@@ -541,6 +544,7 @@ impl ClaimStore for Claiming<'_> {
         .bind(lease_token)
         .bind(lease.as_secs_f64())
         .bind(ItemPhase::Pending.as_str())
+        .bind(canary)
         .fetch_optional(&mut *self.tx)
         .await?;
         let Some((attempts, generation, issued_at)) = claimed else {
@@ -802,7 +806,10 @@ pub async fn fail_target(
 }
 
 /// Return `rollout_id`'s items whose leases lapsed on the database clock to
-/// pending, or fail issued ones leased `max_attempts` times. An unissued one
+/// pending, or fail issued ones leased `max_attempts` times, unless their
+/// node is removed: failed, it would hold completion for a node that will
+/// never answer, while pending on a removed node it's skipped. One whose node
+/// returns is leased again with its attempts spent. An unissued one
 /// gets its attempt back, as a release does: its claimant may never have
 /// started, as when a tick stops partway through its claim, and no node was
 /// assigned. Their old tokens no longer hold them. Issuance and scheduling
@@ -824,7 +831,17 @@ async fn redrive(
 ) -> Result<RedriveReport, sqlx::Error> {
     let phases = sqlx::query_scalar::<_, String>(sql!(
         "UPDATE firewall_rules_rollout_items
-         SET phase = CASE WHEN issued_at IS NOT NULL AND attempts >= $2 THEN $3 ELSE $4 END,
+         SET phase = CASE
+                 WHEN issued_at IS NOT NULL
+                      AND attempts >= $2
+                      AND EXISTS (
+                          SELECT 1
+                          FROM nodes n
+                          WHERE n.id = node_id
+                            AND (n.drain_phase IS NULL OR n.drain_phase = 'draining'))
+                     THEN $3
+                 ELSE $4
+             END,
              attempts = CASE WHEN issued_at IS NULL THEN GREATEST(attempts - 1, 0)
                              ELSE attempts END,
              last_error = $5,
