@@ -69,8 +69,8 @@ for new callers.
   can already exec into the tenant's running sandboxes and read decrypted data.
   The customer's control is at the key broker: revoking the key stops their
   sandboxes.
-- Every row records the API key that created it, so misuse can be traced to a
-  service.
+- The audit log and request logs record the API key on every call, so misuse
+  can be traced to a service. Rows carry only `tenant_id`.
 
 ### Storage
 
