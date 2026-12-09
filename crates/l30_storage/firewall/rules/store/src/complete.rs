@@ -416,14 +416,17 @@ impl PhaseStore for Completing<'_> {
         // or a fence has landed since, which only the reason can then misstate.
         // `targets_done` doesn't lock `nodes` or the status snapshots, so such
         // a target is still moved and woken as a skipped one is. One whose
-        // node is registered and not removed was offline past the cutoff.
+        // node is registered and not removed was offline past the cutoff,
+        // unless skipping is off or it was issued: only removal skips those,
+        // so one whose fence cleared since is still labelled removed, never
+        // counted as an offline skip.
         static REASONS: LazyLock<String> = LazyLock::new(|| {
             let removed = removed("i.node_id");
             sql!(format!(
                 "UPDATE firewall_rules_rollout_items i
                  SET last_error = CASE
                          WHEN NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $3
-                         WHEN {removed} THEN $4
+                         WHEN {removed} OR $6::bigint IS NULL OR i.issued_at IS NOT NULL THEN $4
                          ELSE $5
                      END
                  WHERE i.rollout_id = $1
@@ -437,6 +440,7 @@ impl PhaseStore for Completing<'_> {
             .bind(SKIPPED_UNREGISTERED)
             .bind(SKIPPED_REMOVED)
             .bind(SKIPPED_OFFLINE)
+            .bind(self.cutoff_secs)
             .fetch_all(&mut *self.tx)
             .await?;
         self.skipped_offline = offline.into_iter().filter(|offline| *offline).count() as u64;

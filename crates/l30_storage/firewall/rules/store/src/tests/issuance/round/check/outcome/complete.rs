@@ -918,6 +918,64 @@ async fn completion_skips_unissued_targets_offline_past_the_cutoff() -> TestResu
     Ok(())
 }
 
+/// Catches a skipped target labelled, and counted, as skipped offline when
+/// only removal could have skipped it (skipping off, or the target issued)
+/// and its fence cleared between completion's read of the targets and its
+/// labelling, as a new instance registering under the node's ID clears it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fence_cleared_mid_completion_is_never_an_offline_skip() -> TestResult {
+    use crate::complete::SKIPPED_REMOVED;
+    for (fate, cutoff) in [(Fate::Issued, Some(CUTOFF)), (Fate::Unissued, None)] {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        adopt(&db.pool, 1, "[]").await?;
+        let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
+        let node = leased[1].node_id;
+        offline_for(&db.pool, node, 700.0).await?;
+        Node::Fenced.apply(&db.pool, node).await?;
+        // Completion writes its header after its last read of the targets
+        // and before it labels them: let the fence go then.
+        for statement in [
+            sql!(
+                "CREATE FUNCTION let_fences_go() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     UPDATE nodes
+                     SET drain_phase = NULL, drain_engine = NULL, drain_status = NULL
+                     WHERE (drain_status->>'terminate_instance') IS NOT NULL;
+                     RETURN NULL;
+                 END $$"
+            ),
+            sql!(
+                "CREATE TRIGGER let_fences_go AFTER UPDATE ON firewall_rules_rollouts
+                     FOR EACH ROW WHEN (NEW.phase = 'completed')
+                     EXECUTE FUNCTION let_fences_go()"
+            ),
+        ] {
+            sqlx::query(statement).execute(&db.pool).await?;
+        }
+
+        assert_eq!(
+            completes_with(&db.pool, rollout, cutoff).await?,
+            Some(0),
+            "{fate:?} {cutoff:?}"
+        );
+        assert_eq!(
+            item(&db.pool, rollout, node).await?.1.as_deref(),
+            Some(SKIPPED_REMOVED),
+            "{fate:?} {cutoff:?}"
+        );
+        let let_go = sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT drain_status IS NULL FROM nodes WHERE id = $1"
+        ))
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(let_go, "the trigger let the fence go");
+    }
+    Ok(())
+}
+
 /// Catches a budget that lets more than a tenth of the targets be skipped as
 /// offline, counts a removed node's skip against it, or skips some of them
 /// when it holds; and reasons mixed up between an offline, a fenced and a
