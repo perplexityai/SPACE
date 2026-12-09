@@ -118,6 +118,19 @@ async fn create_in(
     campaign: &NewCampaign,
 ) -> Result<CampaignId, CreateCampaignError> {
     let count = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    if campaign.kind == CampaignKind::SandboxForceRestarts {
+        // Take an exclusive transaction-scoped advisory lock on this key so
+        // `public_operations` retention's matching shared lock can't select and
+        // purge supersession receipts concurrently with a `sandbox_force_restarts`
+        // campaign being created.
+        sqlx::query(sql!(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+        ))
+        .bind("runtime_upgrade_campaigns/sandbox_force_restarts")
+        .execute((&mut *tx).into_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    }
     if let Some(unfinished) =
         crate::unfinished_from_locked(&mut *tx, campaign.kind, campaign.from).await?
     {

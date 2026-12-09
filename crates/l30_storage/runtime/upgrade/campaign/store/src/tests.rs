@@ -2166,6 +2166,14 @@ fn a_campaign_with_impossible_pacing_or_reason_is_refused_before_the_database() 
         ),
         (
             NewCampaign {
+                include_running: true,
+                ..new_campaign(10, CampaignKind::SandboxForceRestarts)
+            },
+            "include_running on a force-restart campaign",
+            "include_running applies only to sandboxes campaigns",
+        ),
+        (
+            NewCampaign {
                 reason: String::new(),
                 ..new_campaign(10, CampaignKind::Sandboxes)
             },
