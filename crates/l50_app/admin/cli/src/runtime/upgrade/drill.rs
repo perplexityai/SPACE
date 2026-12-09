@@ -556,6 +556,8 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
         dest
     } else {
+        fleet.ensure_node(origin, "same-node")?;
+        ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
         origin
     };
     let mut r = base_report(cl, ctx.store, env, tpl);
@@ -638,7 +640,7 @@ impl AdminClient {
             live_cordoned: None,
         };
         if !ctx.state.drill.is_empty() {
-            let mut prior = cleanup_nodes_and_sandboxes(&mut ctx).await;
+            let mut prior = cleanup_nodes_and_sandboxes(&mut ctx, None).await;
             let pb = ctx.state.drill.pending_seed_build.as_ref();
             let same_v = pb.is_some_and(|p| p.environment == args.environment && p.can_resume());
             let flags_ok =
@@ -680,21 +682,7 @@ impl AdminClient {
                 Err(e) => format!("signal listener failed ({e}); running cleanup"),
             }),
         };
-        if let Some(id) = unsettled_cordon {
-            ctx.state.drill.cordoned_node_ids.retain(|&x| x != id);
-        }
-        let mut errs = cleanup_nodes_and_sandboxes(&mut ctx).await;
-        if let Some(id) = unsettled_cordon {
-            if !ctx.state.drill.cordoned_node_ids.contains(&id) {
-                ctx.state.drill.cordoned_node_ids.push(id);
-            }
-            if let Err(e) = ctx.save() {
-                errs.push(format!("save unsettled cordon {id}: {e}"));
-            }
-            errs.push(format!(
-                "cordon {id} did not settle; re-run with --cleanup-only --uncordon-nodes"
-            ));
-        }
+        let mut errs = cleanup_nodes_and_sandboxes(&mut ctx, unsettled_cordon).await;
         cleanup_remaining(&mut ctx, &mut errs).await;
         match (outcome, errs.is_empty()) {
             (Ok(mut r), true) => {
