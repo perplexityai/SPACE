@@ -723,15 +723,19 @@ The limits after them say what the checks don't prove.
    Docker container it runs in, whose name is the Node's. There, the cluster's
    containers, stopped ones included, that `docker ps -a --filter
    label=io.x-k8s.kind.cluster=CLUSTER` lists stand in for the worker groups'
-   instances. Leave out only a container whose Node exists and isn't one the
-   selector picks: a container with no Node stays in, since a deleted Node can
-   come back while its container lasts. Read a container for an instance, its
-   name for `PrivateDnsName`, its `.State.StartedAt` from `docker inspect` for
-   `LaunchTime`, and its removal for `terminated`. A container restarted since
-   the item's issuance, or created again under the same name since then,
-   fails, as a stopped and started instance does. Skip the suspension, its
-   wait and step 4's resume: there are no Auto Scaling groups, and nothing
-   adds a container but `kind` itself.
+   instances. Leave out only the control-plane container and one whose Node
+   exists and has a `space.pplx.net/node-pool` other than `sandbox`, such as
+   the infra and builder nodes; `infra/space/kind/kind-cluster.yaml.tmpl` sets
+   that label when it creates each node. A sandbox-pool container stays in
+   even if its Node has lost the selector label, and so does one with no Node,
+   since a deleted Node can come back while its container lasts. Read a
+   container for an instance, its name for `PrivateDnsName`, its
+   `.State.StartedAt` from `docker inspect` for `LaunchTime`, and its removal
+   for `terminated`. A container restarted since the item's issuance, or
+   created again under the same name since then, fails, as a stopped and
+   started instance does. Skip the suspension, its wait and step 4's resume:
+   there are no Auto Scaling groups, and nothing adds a container but `kind`
+   itself.
 
    Any other machine isn't covered: it may be left from a deleted
    registration, or have missed the revision, and serve launches on the rules
