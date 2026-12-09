@@ -399,7 +399,11 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
             json!({ "snapshots": { "error": "temporary db timeout", "data": null } })
         }
         ("GET", "/debug/sandbox/sbx_55") => {
-            let loc = ["both", "node_local"][usize::from(g.fault == "node_local")];
+            let loc = match g.fault {
+                "none" => "none",
+                "node_local" => "node_local",
+                _ => "both",
+            };
             json!({ "snapshots": { "snapshots": g.snapshots.iter().map(|id| json!({ "id": id, "storage": { "location": loc } })).collect::<Vec<_>>() } })
         }
         ("GET", p) if p.starts_with("/operations/op_") => {
@@ -625,15 +629,20 @@ async fn failure_paths_preserve_policy_restores_and_recovery_locks() {
     with_server(admin_app(Arc::clone(&mock)), |c| async move {
         let (sp, flags) = (
             &dir.path().join("drill fail state.json"),
-            format!("--environment {E1} --poll-interval 0.005s --operation-timeout 0.2s"),
+            format!("--environment {E1} --poll-interval 0.005s"),
         );
         assert_drill_err(&c, sp, &flags, "restore_failed").await;
         assert_eq!(mock.lock().await.pol.0, [1, 2]);
         let store = test_store(sp, cid);
-        for s in "node_local|stayed node_local;migrate_wake1|same-node wake;ambig_seed|ambiguous seed releases".split(';') {
+        for s in "node_local|stayed node_local;none|not in object storage (none);migrate_wake1|same-node wake;ambig_seed|ambiguous seed releases".split(';') {
             let (flt, msg) = s.split_once('|').unwrap();
             reset_mock(&mock, flt).await;
-            assert_drill_err(&c, sp, &flags, msg).await;
+            let fl = if flt == "node_local" {
+                format!("{flags} --operation-timeout 0.2s")
+            } else {
+                flags.clone()
+            };
+            assert_drill_err(&c, sp, &fl, msg).await;
         }
         assert!(!mock.lock().await.eph.1 && mock.lock().await.pol.0 == [2, 3]);
         upd(&mock, |g| (g.fault, g.step) = ("tag_put_err", 0)).await;
