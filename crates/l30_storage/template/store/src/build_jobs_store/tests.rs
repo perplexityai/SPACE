@@ -214,8 +214,9 @@ async fn deleting_builder_node_keeps_job_for_unpinned_fallback(
         .await?;
 
     // The builder has no drain or sandboxes: an orphan.
+    let mut tx = fixture.db.pool.begin().await?;
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-        &fixture.db.pool,
+        &mut *tx,
         fixture.builder_nodes[0],
         Some(&k8s_builder_uid(fixture.builder_nodes[0])),
     )
@@ -223,6 +224,7 @@ async fn deleting_builder_node_keeps_job_for_unpinned_fallback(
     {
         return Err("the builder node was not deleted".into());
     }
+    tx.commit().await?;
     let job = fixture
         .store
         .lookup_build(TEST_ORG, &template_name, &daemon_job_id.to_string())

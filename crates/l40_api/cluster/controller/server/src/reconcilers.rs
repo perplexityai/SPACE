@@ -1088,28 +1088,28 @@ pub async fn run_reconcilers(
             // disabled so a broken IMDS / missing AWS_REGION can't slow
             // startup or surface confusing errors in environments that
             // don't intend to use this path.
-            let orphaned_nodes_config = orphaned_nodes::ReconcilerConfig::from_env();
+            let mut orphaned_nodes_config = orphaned_nodes::ReconcilerConfig::from_env();
             if orphaned_nodes_config.enabled {
-                let aws_config =
-                    aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-                let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
-                let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
-                let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
-                let drain_handoff_presence = drained_terminator_kind
-                    .filter(|&kind| {
+                orphaned_nodes_config.forced_drain_enabled =
+                    drained_terminator_kind.is_some_and(|kind| {
                         orphaned_nodes_drains_gone_workers(
                             drain_writers,
                             orphaned_nodes_config.forced_drain_enabled,
                             drained_terminator_config.enabled,
                             kind,
                         )
-                    })
-                    .map(|_| reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone()));
+                    });
+                let aws_config =
+                    aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
+                let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
+                let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
+                let presence = reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone());
                 handles.push(tokio::spawn(orphaned_nodes::run(
                     orphaned_nodes_config,
                     sink,
                     lookup,
-                    drain_handoff_presence,
+                    presence,
                     shutdown_token.child_token(),
                 )));
             } else {

@@ -464,8 +464,9 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
     ));
     // No worker stays registered: both rows go through the orphaned-nodes sweep's guarded delete.
     for node in [fixture.worker, worker] {
+        let mut tx = fixture.pool().begin().await?;
         if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-            fixture.pool(),
+            &mut *tx,
             node,
             Some(&pplx_space_node_test_fixtures::ready_worker_node_uid(node)),
         )
@@ -473,6 +474,7 @@ async fn the_plan_holds_until_every_worker_reads_twins() -> TestResult {
         {
             return Err(format!("node {node} was not deleted").into());
         }
+        tx.commit().await?;
     }
     assert_eq!(
         driver.plan(&campaign).await?,
@@ -684,14 +686,33 @@ async fn confirmed_gone_kubernetes_workers_dont_hold_plan_or_commit_while_unveri
         driver.plan(&campaign).await?,
         Plan::Hold("nodes_dont_read_twins")
     );
-    if !delete_if_orphan(fixture.pool(), nameless, None).await? {
+    let mut tx = fixture.pool().begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id: nameless,
+            name: "node-nameless",
+            uid: "uid-nameless",
+            role: NodeRole::Worker,
+            address: Some("10.0.0.99"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    if !delete_if_orphan(&mut *tx, nameless, Some("uid-nameless")).await? {
         return Err("nameless worker was not deleted".into());
     }
+    tx.commit().await?;
 
     // If every remaining worker is confirmed gone (0 live workers left), plan still holds.
-    if !delete_if_orphan(fixture.pool(), fixture.worker, Some("uid-live")).await? {
+    let mut tx = fixture.pool().begin().await?;
+    if !delete_if_orphan(&mut *tx, fixture.worker, Some("uid-live")).await? {
         return Err("fixture.worker was not deleted".into());
     }
+    tx.commit().await?;
     presence.0.lock().expect("stub mutex").live = Some(HashSet::new());
     assert_eq!(
         driver.plan(&campaign).await?,

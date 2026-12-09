@@ -26,17 +26,25 @@
 //!   - [`InstanceLookup`] — EC2 `DescribeInstances`. Production impl in
 //!     [`aws`]; in-process fakes in tests.
 //! - The reconciler walks candidates (`managed_by='k8s'`, `drain_phase IS NULL`,
-//!   no live sandbox placement) and for each one:
-//!   1. Calls `InstanceLookup::lookup_by_private_dns` against
-//!      `node_k8s.k8s_node_name`.
-//!   2. **Fails closed**: anything other than an explicit `terminated` EC2
-//!      state — including unknown / newly-introduced state names — counts as
-//!      live. A live result skips this row.
-//!   3. Calls `OrphanedNodesSink::delete_node_if_orphan` with the
-//!      `(node_id, expected_k8s_node_uid)` we observed. The DELETE re-checks
-//!      the UID under SQL, so a same-private-DNS ASG replacement that landed
-//!      on the same `nodes.id` between candidate-scan and DELETE is detected
-//!      (`node_k8s.k8s_node_uid` flips on the upsert) and the row is left alone.
+//!   empty or only durably-portable `suspended` sandboxes with no in-flight
+//!   uploads) and for each one:
+//!   1. Fails closed when the Kubernetes `Node` reflector is cold or empty, and
+//!      skips any candidate still present in the warm reflector (preventing
+//!      false deletion of live workers whose `k8s_node_name` isn't an EC2
+//!      private-DNS hostname).
+//!   2. Calls `InstanceLookup::lookup_by_private_dns` against
+//!      `node_k8s.k8s_node_name`. **Fails closed**: anything other than an
+//!      explicit `terminated` EC2 state — including unknown / newly-introduced
+//!      state names — counts as live.
+//!   3. Confirms Kubernetes `Node` absence with a bounded direct `Node` GET
+//!      (`KubePresenceDetector::probe_direct`), failing closed on a present
+//!      node, lookup error, or timeout.
+//!   4. Calls `OrphanedNodesSink::delete_node_if_orphan` with the
+//!      `(node_id, expected_k8s_node_uid)` we observed. The DELETE locks
+//!      `nodes` `FOR UPDATE` then `node_k8s` `FOR SHARE` matching the UID, so
+//!      a same-private-DNS ASG replacement that landed on the same `nodes.id`
+//!      between candidate-scan and DELETE is detected (`node_k8s.k8s_node_uid`
+//!      flips on the upsert) and the row is left alone.
 //!
 //! ## Lifecycle scope
 //!
@@ -334,25 +342,20 @@ pub struct Reconciler<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresen
     sink: Arc<S>,
     lookup: Arc<L>,
     scan_after: Option<NodeId>,
-    drain_handoff: Option<DrainHandoff<P>>,
+    drain_handoff: DrainHandoff<P>,
     pinned_scan_after: Option<NodeId>,
     pinned_first: bool,
 }
 
 impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L, P> {
-    pub fn new_with_presence(
-        config: ReconcilerConfig,
-        sink: S,
-        lookup: L,
-        presence: Option<P>,
-    ) -> Self {
+    pub fn new_with_presence(config: ReconcilerConfig, sink: S, lookup: L, presence: P) -> Self {
         let grace = config.absence_grace;
         Self {
             config,
             sink: Arc::new(sink),
             lookup: Arc::new(lookup),
             scan_after: None,
-            drain_handoff: presence.map(|p| DrainHandoff::new(p, grace)),
+            drain_handoff: DrainHandoff::new(presence, grace),
             pinned_scan_after: None,
             pinned_first: false,
         }
@@ -398,6 +401,9 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
         if shutdown_token.is_cancelled() {
             return;
         }
+        if self.drain_handoff.refresh_live().await.is_none() {
+            return;
+        }
         let limit = i64::from(self.config.max_per_tick.saturating_mul(2));
         let Some(list_res) = shutdown_token
             .run_until_cancelled(self.sink.list_candidates(limit, self.scan_after))
@@ -424,6 +430,22 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
             if *actions_taken >= cap {
                 stopped_on_cap = true;
                 report.rate_limited += 1;
+                continue;
+            }
+
+            let Some(fresh_live) = self.drain_handoff.refresh_live().await else {
+                self.scan_after = cursor_before_cap;
+                return;
+            };
+            if fresh_live.contains(&candidate.k8s_node_name) {
+                self.drain_handoff.clear_name(&candidate.k8s_node_name);
+                cursor_before_cap = Some(candidate.node_id);
+                tracing::info!(
+                    node_id = %candidate.node_id,
+                    k8s_node_name = %candidate.k8s_node_name,
+                    "orphaned_nodes: kubernetes node present in warm reflector; skipping"
+                );
+                report.skipped_live += 1;
                 continue;
             }
 
@@ -461,6 +483,36 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
                 continue;
             }
 
+            let gone_candidate = GoneCandidate {
+                node_id: candidate.node_id,
+                k8s_node_name: candidate.k8s_node_name.clone(),
+                k8s_node_uid: candidate.k8s_node_uid.clone(),
+            };
+            let probe_fut = self.drain_handoff.detector.probe_direct(&gone_candidate);
+            let Some(kube_verdict) = shutdown_token.run_until_cancelled(probe_fut).await else {
+                self.scan_after = cursor_before_cap;
+                return;
+            };
+            match kube_verdict {
+                GoneVerdict::Gone => {}
+                GoneVerdict::Live => {
+                    self.drain_handoff.clear_name(&candidate.k8s_node_name);
+                    cursor_before_cap = Some(candidate.node_id);
+                    tracing::info!(
+                        node_id = %candidate.node_id,
+                        k8s_node_name = %candidate.k8s_node_name,
+                        "orphaned_nodes: direct kubernetes node lookup found live node; skipping"
+                    );
+                    report.skipped_live += 1;
+                    continue;
+                }
+                GoneVerdict::Unknown => {
+                    report.lookup_errors += 1;
+                    cursor_before_cap = Some(candidate.node_id);
+                    continue;
+                }
+            }
+
             let delete_fut = self
                 .sink
                 .delete_node_if_orphan(candidate.node_id, candidate.k8s_node_uid.clone());
@@ -471,9 +523,7 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
             cursor_before_cap = Some(candidate.node_id);
             match delete_res {
                 Ok(true) => {
-                    if let Some(handoff) = self.drain_handoff.as_mut() {
-                        handoff.clear_name(&candidate.k8s_node_name);
-                    }
+                    self.drain_handoff.clear_name(&candidate.k8s_node_name);
                     tracing::info!(
                         node_id = %candidate.node_id,
                         k8s_node_name = %candidate.k8s_node_name,
@@ -520,9 +570,7 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
         if !self.config.forced_drain_enabled || shutdown_token.is_cancelled() {
             return;
         }
-        let Some(handoff) = self.drain_handoff.as_mut() else {
-            return;
-        };
+        let handoff = &mut self.drain_handoff;
         let Some(live_set) = handoff.refresh_live().await else {
             self.pinned_scan_after = None;
             return;
@@ -751,7 +799,7 @@ pub async fn run<S, L, P>(
     config: ReconcilerConfig,
     sink: S,
     lookup: L,
-    presence: Option<P>,
+    presence: P,
     shutdown_token: CancellationToken,
 ) where
     S: OrphanedNodesSink,
@@ -772,7 +820,7 @@ pub async fn run<S, L, P>(
     tracing::info!(
         tick_secs = config.tick.as_secs(),
         max_per_tick = config.max_per_tick,
-        forced_drain_enabled = config.forced_drain_enabled && presence.is_some(),
+        forced_drain_enabled = config.forced_drain_enabled,
         "starting orphaned-nodes reconciler"
     );
     let mut reconciler = Reconciler::new_with_presence(config.clone(), sink, lookup, presence);
