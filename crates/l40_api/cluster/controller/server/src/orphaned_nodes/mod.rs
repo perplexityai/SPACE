@@ -202,14 +202,15 @@ pub enum InstanceLookupError {
 /// Postgres-side surface. Production impl: [`NodeDbStore`].
 pub trait OrphanedNodesSink: Send + Sync + 'static {
     /// Return up to `limit` rows that look like orphan candidates:
-    /// `managed_by='k8s'`, `drain_phase IS NULL`, joined `node_k8s` row
-    /// with a non-NULL `k8s_node_name`, and no sandbox in a non-terminal
-    /// lifecycle pointing at this node via `active_node_id` or
-    /// `target_node_id`. Filtered to rows with `nodes.id > after` so the
-    /// reconciler can cursor through the full candidate set across ticks
-    /// without re-checking the same prefix each tick (which would
-    /// permanently starve later candidates whenever the prefix held more
-    /// `Live` rows than `max_per_tick`).  Ordered by `nodes.id` ASC.
+    /// `managed_by='k8s'`, `drain_phase IS NULL`, `drain_engine IS NULL`,
+    /// joined `node_k8s` row with a non-NULL `k8s_node_name`, and unheld by
+    /// sandboxes (`node_unheld_by_sandbox`: empty or only durably-portable
+    /// `suspended` sandboxes with no in-flight snapshot uploads). Filtered to
+    /// rows with `nodes.id > after` so the reconciler can cursor through the
+    /// full candidate set across ticks without re-checking the same prefix
+    /// each tick (which would permanently starve later candidates whenever
+    /// the prefix held more `Live` rows than `max_per_tick`). Ordered by
+    /// `nodes.id` ASC.
     fn list_candidates(
         &self,
         limit: i64,
@@ -271,8 +272,9 @@ pub trait InstanceLookup: Send + Sync + 'static {
 pub struct TickReport {
     pub scanned: usize,
     pub deleted: usize,
-    /// Candidates whose EC2 lookup returned `Live` (any non-`terminated`
-    /// state, including unknown / newly introduced ones).
+    /// Candidates found live in the warm Kubernetes `Node` reflector, EC2
+    /// lookup (any non-`terminated` state, including unknown / newly
+    /// introduced ones), or direct Kubernetes `Node` GET.
     pub skipped_live: usize,
     /// Candidates whose DELETE returned `rows_affected = 0` (UID changed,
     /// drain phase flipped, sandbox got pinned to the row, etc.). The next
@@ -281,8 +283,9 @@ pub struct TickReport {
     /// Candidates that the per-tick cap rate-limited; the next tick picks
     /// them up.
     pub rate_limited: usize,
-    /// EC2 lookup errors. Surface in metrics but don't bail the whole
-    /// tick — one row's failure shouldn't block the rest.
+    /// EC2 or direct Kubernetes `Node` GET lookup errors. Surface in metrics
+    /// but don't bail the whole tick — one row's failure shouldn't block the
+    /// rest.
     pub lookup_errors: usize,
     /// DB DELETE errors. Same shape as `lookup_errors`.
     pub delete_errors: usize,
@@ -402,6 +405,7 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
             return;
         }
         if self.drain_handoff.refresh_live().await.is_none() {
+            self.pinned_scan_after = None;
             return;
         }
         let limit = i64::from(self.config.max_per_tick.saturating_mul(2));
@@ -435,6 +439,7 @@ impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S,
 
             let Some(fresh_live) = self.drain_handoff.refresh_live().await else {
                 self.scan_after = cursor_before_cap;
+                self.pinned_scan_after = None;
                 return;
             };
             if fresh_live.contains(&candidate.k8s_node_name) {

@@ -494,6 +494,13 @@ async fn durable_suspended_orphans_reap_while_local_uploading_active_and_unregis
     assert!(reap(pool, durable_only, Some("uid")).await?);
     assert!(!exists(pool, durable_only).await?);
 
+    // Local-only suspended (no durable ready snapshot): refuses.
+    let local_only = node(pool, None).await?;
+    sandbox(pool, local_only, "suspended", false).await?;
+    assert!(!listed(pool).await?.contains(&local_only));
+    assert!(!reap(pool, local_only, Some("uid")).await?);
+    assert!(exists(pool, local_only).await?);
+
     // Durable suspended WITH an in-flight creating upload from another node: Probe 2's
     // `NOT inflight_suspend_upload_exists` refuses even though Probe 3 doesn't match.
     let uploading_target = node(pool, None).await?;
