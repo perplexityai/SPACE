@@ -840,6 +840,162 @@ impl KubernetesSubstrate {
             }
         }
     }
+
+    pub(crate) async fn live_pod_tracked(&self, id: SandboxId, uid: Option<&str>) -> SubRes<bool> {
+        use {ActiveExecutionState::RecoveryFailed as RF, ActiveExecutionStatusRow as Row};
+        let u = |x: &Row| x.pod_uid.as_ref().map(PodUid::as_str) == uid;
+        let live_lc =
+            |lc: &str| crate::store::is_non_terminal_lc(lc) && !is_suspended_lifecycle(lc);
+        let ok = |x: Row| x.state != RF && u(&x) && live_lc(&x.lifecycle);
+        let cur = self.store.active_execution_status(id).await?;
+        Ok(uid.is_some() && cur.is_some_and(ok))
+    }
+
+    pub(super) async fn persist_redrive_pod(&self, a: RedrivePod<'_>) -> SubRes<Option<()>> {
+        let (skip0, ((id, g, mut ts, lc), own), (pod_name, pod)) = a;
+        let pm = K8sStore::persist_materialized_pod_metadata_owned;
+        let (st, pu, mut cur) = (&self.store, pod.uid(), pod.clone());
+        let mut ip = assigned_pod_ip(&cur)?.map(|x| x.to_string());
+        for step in usize::from(skip0)..3 {
+            if step > 0 {
+                let ok = |s: Option<&str>| ip.as_deref().is_none_or(|w| s == Some(w));
+                let t = match st.redrive_adopt(((id, g, lc), own, pu)).await? {
+                    Some((_, Some(st_ip))) if ok(st_ip.as_deref()) => return Ok(Some(())),
+                    Some((t, _)) => t,
+                    None => return Ok(None),
+                };
+                let f = fetch_sandbox_pod_uncached(&self.k8s, pod_name).await;
+                let live = f.map_err(|e| kube_error_for_substrate("verify pod", e))?;
+                let Some(p) = live.filter(|p| live_pod(p) && pu.is_some() && p.uid() == pu) else {
+                    return Ok(None);
+                };
+                ip = assigned_pod_ip(&p)?.map(|x| x.to_string());
+                (ts, cur) = (t, (*p).clone());
+            }
+            let c = cur.client_id();
+            let pod_meta = (cur.uid(), ip.as_deref(), c.as_ref());
+            let r = pm(st, id, (g, ts), lc, own, pod_meta);
+            if r.await?.is_some() {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn try_delete_fenced_revoked_pod(
+        &self,
+        ((id, g, ft), own): ((SandboxId, i64, Ts), RevOwn),
+        (pn, op, uid): (&str, &'static str, &str),
+    ) -> SubRes<Option<Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError>>> {
+        if !self
+            .store
+            .can_delete_revoked_pod((id, g), uid, ft, own)
+            .await?
+        {
+            return Ok(None);
+        }
+        let res = self
+            .k8s_blocking_delete_sandbox_pod_for_operation(pn, op, Some((uid, None)))
+            .await;
+        Ok(Some(res))
+    }
+
+    /// Fence and delete a pod materialized under revoked ownership.
+    pub(super) async fn fence_del_created(
+        &self,
+        (((id, g, ts), own), ((n, op, pfx), pod)): FenceDelArg<'_>,
+        fin: RevokedFinalizer,
+    ) -> SubRes<Option<FenceDel>> {
+        use K8sBlockingDeleteOutcome as D;
+        let inf = SubstrateError::restore_in_flight;
+        let map_e = |e| {
+            if pfx.is_empty() {
+                e
+            } else {
+                inf(format!("{pfx}{e}"))
+            }
+        };
+        let raw = pod.uid().ok_or_else(|| inf(format!("{pfx}{n} no UID")))?;
+        let uid = PodUid::parse(raw).map_err(|e| inf(format!("{pfx}pod {n} UID: {e}")))?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let hd = (((id, g, ts), own), (n.to_owned(), op, uid.clone()), fin);
+        let (mut guard, st) = (
+            RevokedCleanupGuard::armed(self.clone(), hd, (None, Some(rx))),
+            &self.store,
+        );
+        let Some(ft) = st
+            .revoked_pre(((id, g), (Some(uid.as_str()), ts), own), tx)
+            .await
+            .map_err(map_e)?
+        else {
+            guard.disarm();
+            return Ok(None);
+        };
+        guard.state.0 = Some(ft);
+        let del = self.try_delete_fenced_revoked_pod(((id, g, ft), own), (n, op, uid.as_str()));
+        let Some(res) = del.await.map_err(map_e)? else {
+            guard.disarm();
+            return Ok(None);
+        };
+        match &res {
+            Ok(D::Deleted | D::NotFound) => guard.state.1 = true,
+            Ok(D::PreconditionFailed) => guard.disarm(),
+            Ok(D::TimedOut | D::ObserveError) | Err(_) => {}
+        }
+        Ok(Some((uid, ft, res.map_err(|e| e.to_string()), guard)))
+    }
+
+    pub(in super::super) async fn del_revoked_pod(&self, a: RevokedDel<'_>) -> SubRes<()> {
+        use {K8sBlockingDeleteOutcome as D, SubstrateError as E};
+        let ((((id, name, g), adopt_lc), pod, ts, own), st) = (a, &self.store);
+        if let Some(lc) = adopt_lc {
+            let mut g_ad = pod.uid().and_then(|r| PodUid::parse(r).ok()).map(|uid| {
+                let tgt = (name.into(), "revoked_materialization_cleanup", uid);
+                let hd = (((id, g, ts), own), tgt, RevokedFinalizer::RevokedStep);
+                RevokedCleanupGuard::armed(self.clone(), hd, (Some((lc, pod.clone())), None))
+            });
+            let req = (true, ((id, g, ts, lc), own), (name, pod));
+            let adopted = self.persist_redrive_pod(req).await?;
+            if let Some(ref mut gd) = g_ad {
+                gd.disarm();
+            }
+            if adopted.is_some() {
+                return Ok(());
+            }
+        }
+        let op = ((name, "revoked_materialization_cleanup", ""), pod);
+        let fdel = self.fence_del_created((((id, g, ts), own), op), RevokedFinalizer::RevokedStep);
+        let Some((uid, ft, out, mut guard)) = fdel.await? else {
+            return Ok(());
+        };
+        let keep = |v| format!("{v} revoked pod {name}; keeping tracking");
+        let unav = |message| E::Unavailable { message };
+        match out {
+            Ok(D::PreconditionFailed) => return Ok(()),
+            Ok(D::Deleted | D::NotFound) => {}
+            Ok(D::TimedOut) => {
+                let message = keep("timed out deleting");
+                return Err(E::Timeout {
+                    message,
+                    phase: None,
+                });
+            }
+            Ok(D::ObserveError) => return Err(unav(keep("unconfirmed"))),
+            Err(x) => {
+                let message = format!("delete {name}: {x}");
+                return Err(E::Failed { message });
+            }
+        }
+        let step = st
+            .revoked_step(((id, g), (Some(uid.as_str()), ft), own))
+            .await?;
+        guard.disarm();
+        if matches!(step, PodTrackingCleanup::Deferred(_)) {
+            return Err(unav(keep("deferred finalizing")));
+        }
+        st.clear_revoked_pod(id, g, uid.as_str());
+        Ok(())
+    }
 }
 
 fn terminal_pod_delete_error(
@@ -860,6 +1016,238 @@ fn terminal_pod_delete_error(
         },
     }
 }
+
+#[derive(Clone, Copy)]
+pub(in super::super) enum RevokedFinalizer {
+    RevokedStep,
+}
+type GuardAdopt = (SandboxLifecycle, SandboxPodView);
+type GuardCommitRx = tokio::sync::oneshot::Receiver<Option<Ts>>;
+type GuardTarget = (String, &'static str, PodUid);
+type GuardKey = ((SandboxId, i64, Ts), RevOwn);
+type GuardHead = (GuardKey, GuardTarget, RevokedFinalizer);
+type GuardExtra = (Option<GuardAdopt>, Option<GuardCommitRx>);
+type GuardInner = (KubernetesSubstrate, GuardHead, GuardExtra);
+
+pub(in super::super) struct RevokedCleanupGuard {
+    inner: Option<GuardInner>,
+    span: tracing::Span,
+    state: (Option<Ts>, bool),
+}
+
+impl RevokedCleanupGuard {
+    fn armed(sub: KubernetesSubstrate, hd: GuardHead, ex: GuardExtra) -> Self {
+        let (inner, span) = (Some((sub, hd, ex)), tracing::Span::current());
+        Self {
+            inner,
+            span,
+            state: (None, false),
+        }
+    }
+    pub(in super::super) fn disarm(&mut self) {
+        self.inner = None;
+    }
+}
+
+const CLEANUP_DELAYS: [Duration; 8] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+const CLEANUP_STEADY_DELAY: Duration = Duration::from_secs(30);
+const CLEANUP_FAST_ATTEMPTS: usize = 5;
+
+fn cleanup_delay(store: &crate::store::K8sStore, step: usize) -> Duration {
+    let delay = CLEANUP_DELAYS
+        .get(step)
+        .copied()
+        .unwrap_or(CLEANUP_STEADY_DELAY);
+    #[cfg(test)]
+    if let Some(cap) = store.revoked_cleanup_max_delay {
+        return delay.min(cap);
+    }
+    let _ = store;
+    delay
+}
+
+async fn sleep_cleanup(sub: &KubernetesSubstrate, step: usize, delay: Duration) -> bool {
+    if sub.shutdown_token.is_cancelled()
+        || (step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed())
+    {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = sub.shutdown_token.cancelled() => false,
+        () = tokio::time::sleep(delay) => {
+            !(step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed())
+        }
+    }
+}
+
+async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts>, bool)) {
+    use crate::store::REVOKED_POD_TTL;
+    use {K8sBlockingDeleteOutcome as D, RevokedFinalizer as F};
+    let (sub, (((id, g, cts), own), (pn, op, uid), fin), (adopt, rx)) = inner;
+    let started = std::time::Instant::now();
+    if let Some((lc, ap)) = adopt {
+        let mut adopted = None;
+        for (step, &d) in CLEANUP_DELAYS[..CLEANUP_FAST_ATTEMPTS].iter().enumerate() {
+            if !sleep_cleanup(&sub, step, cleanup_delay(&sub.store, step).min(d)).await {
+                return;
+            }
+            let req = (true, ((id, g, cts, lc), own), (pn.as_str(), &ap));
+            if let Ok(r) = sub.persist_redrive_pod(req).await {
+                adopted = Some(r.is_some());
+                break;
+            }
+        }
+        if adopted != Some(false) {
+            return;
+        }
+    }
+    let (mut ft, mut absent, u) = (fenced_ft, absent0, uid.as_str());
+    if !absent {
+        if let (None, Some(rx)) = (ft, rx) {
+            match rx.await.ok() {
+                Some(Some(c)) => ft = Some(c),
+                Some(None) => return,
+                None => {}
+            }
+        }
+        let mut step = usize::from(fenced_ft.is_some());
+        let mut att = 0usize;
+        while started.elapsed() < REVOKED_POD_TTL {
+            let delay = cleanup_delay(&sub.store, step);
+            if !sleep_cleanup(&sub, step, delay).await {
+                return;
+            }
+            step = step.saturating_add(1);
+            let cur_ft = match ft {
+                Some(f) => f,
+                None => {
+                    let (tx, _) = tokio::sync::oneshot::channel();
+                    match sub
+                        .store
+                        .revoked_pre(((id, g), (Some(u), cts), own), tx)
+                        .await
+                    {
+                        Ok(Some(f)) => *ft.insert(f),
+                        Ok(None) => return,
+                        Err(err) => {
+                            tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, %err, "revoked pod pre-fence retry failed");
+                            att = att.saturating_add(1);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let del = sub.try_delete_fenced_revoked_pod(((id, g, cur_ft), own), (&pn, op, u));
+            match del.await {
+                Ok(None | Some(Ok(D::PreconditionFailed))) => return,
+                Ok(Some(Ok(D::Deleted | D::NotFound))) => {
+                    absent = true;
+                    break;
+                }
+                Ok(Some(Ok(o))) => {
+                    tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, outcome = o.as_str(), "revoked pod delete unconfirmed; retrying")
+                }
+                Ok(Some(Err(err))) => {
+                    tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, %err, "revoked pod delete failed; retrying")
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, %err, "revoked pod fence check failed; retrying")
+                }
+            }
+            att = att.saturating_add(1);
+        }
+        if !absent {
+            tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, "revoked pod cleanup TTL elapsed before deletion confirmed");
+            return;
+        }
+    }
+    let Some(ft) = ft else { return };
+    let mut step = usize::from(absent0);
+    let mut att = 0usize;
+    while started.elapsed() < REVOKED_POD_TTL {
+        let delay = cleanup_delay(&sub.store, step);
+        if !sleep_cleanup(&sub, step, delay).await {
+            return;
+        }
+        step = step.saturating_add(1);
+        let st = &sub.store;
+        let r = match fin {
+            F::RevokedStep => st
+                .revoked_step(((id, g), (Some(u), ft), own))
+                .await
+                .map(|c| !matches!(c, PodTrackingCleanup::Deferred(_))),
+        };
+        match r {
+            Ok(clr) => {
+                if clr {
+                    st.clear_revoked_pod(id, g, u);
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, %err, "revoked pod finalization retry failed");
+                att = att.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl Drop for RevokedCleanupGuard {
+    fn drop(&mut self) {
+        use tracing::Instrument;
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (((id, g, _), _), _, _) = inner.1;
+        let (st, tracker) = (self.state, inner.0.task_tracker.clone());
+        let span = tracing::info_span!(parent: &self.span, "substrate.k8s.revoked_pod_cleanup", sandbox_id = %id, generation = g);
+        tracker.spawn(
+            async move {
+                #[cfg(test)]
+                let notify = std::sync::Arc::clone(&inner.0.store.revoked_cleanup_notify);
+                run_revoked_cleanup(inner, st).await;
+                #[cfg(test)]
+                notify.notify_waiters();
+            }
+            .instrument(span),
+        );
+    }
+}
+pub(super) fn live_pod(p: &SandboxPodView) -> bool {
+    !p.is_deleting() && !p.is_terminal()
+}
+
+type SubRes<T> = Result<T, SubstrateError>;
+type Ts = time::OffsetDateTime;
+pub(super) type RevOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type RedriveCtx = (SandboxId, i64, Ts, SandboxLifecycle);
+pub(super) type RedrivePod<'a> = (bool, (RedriveCtx, RevOwn), (&'a str, &'a SandboxPodView));
+type CreatedDelOp<'a> = ((&'a str, &'static str, &'a str), &'a SandboxPodView);
+type FenceDelArg<'a> = (((SandboxId, i64, Ts), RevOwn), CreatedDelOp<'a>);
+type FenceDel = (
+    PodUid,
+    Ts,
+    Result<K8sBlockingDeleteOutcome, String>,
+    RevokedCleanupGuard,
+);
+type RevHead<'a> = ((SandboxId, &'a str, i64), Option<SandboxLifecycle>);
+type RevokedDel<'a> = (RevHead<'a>, &'a SandboxPodView, Ts, RevOwn);
 #[cfg(test)]
 #[path = "delete/tests.rs"]
 mod tests;

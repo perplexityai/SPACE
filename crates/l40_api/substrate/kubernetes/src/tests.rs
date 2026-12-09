@@ -6594,9 +6594,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: None,
         };
@@ -6670,9 +6672,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 3,
             pod_name: "space-sbx-test-g3".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: Some(operation),
             route_activation_id: Some(route),
         };
@@ -13833,9 +13837,11 @@ mod kubernetes_tests {
         let row = |state, pod_materialized, route_initialized: bool| SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized,
             state,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: route_initialized.then(SandboxActivationAttemptId::new),
         };

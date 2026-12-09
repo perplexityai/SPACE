@@ -122,6 +122,50 @@ async fn hydrate_restored_execution_copies_only_the_apiservers_verified_pod(
         (state.as_str(), pod_uid.as_deref(), pod_ip.as_deref()),
         expected_row
     );
+    let row = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .unwrap();
+    assert!(row.active_node_id.is_none());
+    if matches!(apiserver, HydrationPod::Matching) && initial_state == "creating" {
+        let (rep, rpod) = (SandboxId::new(), "space-sbx-rep-g2");
+        insert_unplaced_k8s_sandbox(&db.pool, rep, "restoring").await?;
+        let seed = ExecutionSeed {
+            generation: 2,
+            pod_uid: Some("prior-uid"),
+            pod_ip: None,
+            k8s_node_name: Some("prior-worker"),
+            state: "created",
+            ..ExecutionSeed::running(rpod, "unused")
+        };
+        insert_execution(&db.pool, rep, seed).await?;
+        let p = sandbox_pod(rpod, "hydrate-uid", rep, 2, "Running", Some("192.0.2.9"));
+        let (rc, _) = scripted_kube_client(move |_| pod_reply(&p));
+        let sub = substrate_with_store_and_client(db.pool.clone(), rc);
+        let out = sub
+            .hydrate_restored_execution(rep, Duration::from_secs(5))
+            .await?;
+        assert_eq!(out, ExecutionHydrationOutcome::Hydrated);
+        let er = debug_reads::executions(&db.pool, rep)
+            .await?
+            .into_iter()
+            .find(|e| e.generation == 2)
+            .unwrap();
+        let u = er.pod_uid.as_ref().map(PodUid::as_str);
+        assert_eq!(
+            (
+                er.state.as_str(),
+                u,
+                er.pod_ip.as_deref(),
+                er.k8s_node_name.as_deref()
+            ),
+            (
+                "running",
+                Some("hydrate-uid"),
+                Some("192.0.2.9"),
+                Some(WORKER_NODE)
+            )
+        );
+    }
     Ok(())
 }
 

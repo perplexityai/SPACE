@@ -207,6 +207,9 @@ impl K8sStore {
         pod_uid: &str,
         pod_ip: PodIp,
     ) -> Result<bool, SubstrateError> {
+        if self.is_revoked_pod(sandbox_id, generation, Some(pod_uid)) {
+            return Ok(false);
+        }
         pplx_space_sandbox_store::k8s_executions::pod_placement::record_confirmed_pod_ip(
             &self.pool,
             sandbox_id,
@@ -328,7 +331,9 @@ impl K8sStore {
         (expected_fence, pod_ip, node_name): PodLocation<'_>,
         pod_client: Option<&ClientId>,
     ) -> Result<Option<ActiveExecutionState>, SubstrateError> {
-        if !matches_expected_pod(tracked, expected_fence, pod_uid, pod_ip) {
+        if !matches_expected_pod(tracked, expected_fence, pod_uid, pod_ip)
+            || self.is_revoked_pod(sandbox_id, generation, pod_uid)
+        {
             return Ok(None);
         }
         let pod_ip = pod_ip_or_recorded(
@@ -407,12 +412,16 @@ impl K8sStore {
         .db_context("failed to persist selected Kubernetes route pod IP")
     }
 
-    pub(crate) async fn claim_active_execution_pod_materialization(
+    pub(crate) async fn claim_active_execution_pod_materialization_owned(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
         expected_lifecycle: SandboxLifecycle,
-    ) -> Result<bool, SubstrateError> {
+        (restore_lease_token, activation_attempt_id): (
+            Option<uuid::Uuid>,
+            Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        ),
+    ) -> Result<Option<time::OffsetDateTime>, SubstrateError> {
         let mut tx = self
             .pool
             .begin()
@@ -421,20 +430,166 @@ impl K8sStore {
 
         Self::lock_sandbox_for_execution_lifecycle_in(&mut tx, sandbox_id, expected_lifecycle)
             .await?;
+        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await? {
+            tx.commit()
+                .await
+                .db_context("failed to commit pod materialization transaction")?;
+            return Ok(None);
+        }
 
         // Clearing the pod UID stamps `pod_materialized_at` first if the row
         // held one, so the record that a pod ran outlives the UID.
         let claimed =
             pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization(
-                &mut tx, sandbox_id, generation, None,
+                &mut tx,
+                sandbox_id,
+                generation,
+                activation_attempt_id,
             )
             .await
             .db_context("failed to claim pod materialization")?;
+        let mut updated_at = None;
+        if claimed {
+            updated_at = self
+                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?
+                .map(|p| p.updated_at);
+        }
 
         tx.commit()
             .await
             .db_context("failed to commit pod materialization transaction")?;
-        Ok(claimed)
+        Ok(updated_at)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn claim_active_execution_pod_materialization_at(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_lifecycle: SandboxLifecycle,
+    ) -> Result<Option<time::OffsetDateTime>, SubstrateError> {
+        self.claim_active_execution_pod_materialization_owned(
+            sandbox_id,
+            generation,
+            expected_lifecycle,
+            (None, None),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(in super::super) async fn claim_active_execution_pod_materialization(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_lifecycle: SandboxLifecycle,
+    ) -> Result<bool, SubstrateError> {
+        Ok(self
+            .claim_active_execution_pod_materialization_at(
+                sandbox_id,
+                generation,
+                expected_lifecycle,
+            )
+            .await?
+            .is_some())
+    }
+
+    pub(crate) async fn persist_materialized_pod_metadata_owned(
+        &self,
+        sandbox_id: SandboxId,
+        (generation, claim_updated_at): (i64, time::OffsetDateTime),
+        expected_lifecycle: SandboxLifecycle,
+        (restore_lease_token, activation_attempt_id): (
+            Option<uuid::Uuid>,
+            Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        ),
+        (pod_uid, pod_ip, pod_client): (Option<&str>, Option<&str>, Option<&ClientId>),
+    ) -> Result<Option<ActiveExecutionState>, SubstrateError> {
+        let pod_uid = normalize_pod_uid(pod_uid);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start pod materialization transaction")?;
+
+        let lifecycle = Self::lock_sandbox_execution_lifecycle_in(&mut tx, sandbox_id).await?;
+        use SandboxLifecycle::{Restoring, Started, Starting};
+        let own_lc = if lifecycle == Some(expected_lifecycle) {
+            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await?
+        } else {
+            false
+        };
+        let s_ok = !own_lc
+            && lifecycle == Some(Started)
+            && matches!(expected_lifecycle, Starting | Restoring);
+        let tracked = if own_lc || s_ok {
+            self.lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?
+        } else {
+            None
+        };
+        let exec_row = if tracked.is_some() && activation_attempt_id.is_some() {
+            self.active_execution_row(&mut tx, sandbox_id)
+                .await?
+                .filter(|r| r.generation == generation)
+        } else {
+            None
+        };
+        let att_ok = match activation_attempt_id {
+            None => true,
+            Some(att) if own_lc => exec_row.as_ref().is_some_and(|r| {
+                r.activation_attempt_id == Some(att)
+                    || (r.activation_attempt_id.is_none() && r.route_activation_id == Some(att))
+            }),
+            Some(att) => exec_row.as_ref().is_some_and(|r| {
+                r.activation_attempt_id.is_none_or(|cur| cur == att)
+                    && r.route_activation_id.is_none_or(|cur| cur == att)
+            }),
+        };
+        let cur_eq = |t: &TrackedPod| {
+            pod_uid.is_some() && normalize_pod_uid(t.pod_uid.as_deref()) == pod_uid
+        };
+        let same_t = |t: &TrackedPod| {
+            t.pod_ip
+                .as_deref()
+                .zip(pod_ip)
+                .is_none_or(|(a, b)| same_pod_ip(Some(a), Some(b)))
+        };
+        let ok_t = |t: &TrackedPod| {
+            att_ok && (!s_ok || (cur_eq(t) && (same_t(t) || t.updated_at == claim_updated_at)))
+        };
+        let Some(tracked) = tracked.filter(ok_t) else {
+            tx.commit()
+                .await
+                .db_context("failed to commit pod materialization transaction")?;
+            return Ok(None);
+        };
+
+        // The `sandboxes` row is already locked, so the record is written in
+        // place.
+        let cur = normalize_pod_uid(tracked.pod_uid.as_deref());
+        let same = cur_eq(&tracked) && same_t(&tracked);
+        let et = if same {
+            tracked.updated_at
+        } else {
+            claim_updated_at
+        };
+        let loc = (
+            Some(ExpectedPodFence(cur.filter(|_| same), Some(et))),
+            pod_ip,
+            None,
+        );
+        let resulting_state = self
+            .write_tracked_pod_in(
+                &mut tx, sandbox_id, generation, &tracked, pod_uid, loc, pod_client,
+            )
+            .await?;
+
+        tx.commit()
+            .await
+            .db_context("failed to commit pod materialization transaction")?;
+        Ok(resulting_state)
     }
 
     pub(crate) async fn persist_materialized_pod_metadata(
@@ -563,17 +718,18 @@ impl K8sStore {
                     let cur_uid = tracked
                         .as_ref()
                         .and_then(|t| normalize_pod_uid(t.pod_uid.as_deref()));
-                    let fence_ok = match (&tracked, cur_uid, observed_uid) {
-                        (Some(_), Some(cur), Some(obs)) => {
-                            cur == obs && exp_uid.is_none_or(|eu| eu == cur)
-                        }
-                        (Some(t), None, Some(_)) => {
-                            exp_uid.is_none()
-                                && t.pod_ip.is_none()
-                                && expected.1.1 == Some(t.updated_at)
-                        }
-                        _ => false,
-                    };
+                    let fence_ok = !self.is_revoked_pod(sandbox_id, expected.0, observed_uid)
+                        && match (&tracked, cur_uid, observed_uid) {
+                            (Some(_), Some(cur), Some(obs)) => {
+                                cur == obs && exp_uid.is_none_or(|eu| eu == cur)
+                            }
+                            (Some(t), None, Some(_)) => {
+                                exp_uid.is_none()
+                                    && t.pod_ip.is_none()
+                                    && expected.1.1 == Some(t.updated_at)
+                            }
+                            _ => false,
+                        };
                     if fence_ok {
                         let recorded = pplx_space_sandbox_store::k8s_executions::materialize::record_node_name_if_generation_compatible_pod_uid(
                             &mut tx,

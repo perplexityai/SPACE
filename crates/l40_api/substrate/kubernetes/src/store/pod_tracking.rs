@@ -6,6 +6,8 @@ use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_store::k8s_executions::pod_tracking as k8s_execution_pod_tracking;
 use pplx_space_sandbox_store::pod_tracking;
 
+use tracing::Instrument;
+
 /// Outcome of cleaning up a stale pod after an ambiguous create error in a
 /// single fenced transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,11 +24,47 @@ pub(crate) enum StalePodCreateErrorCleanup {
     FenceMismatch,
 }
 
+type Ts = time::OffsetDateTime;
+type SubRes<T> = Result<T, SubstrateError>;
+type RevOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type PrepRev<'a> = ((SandboxId, i64), (Option<&'a str>, Ts), RevOwn);
+type CleanRes = SubRes<PodTrackingCleanup>;
+pub(in super::super) const REVOKED_POD_TTL: std::time::Duration =
+    std::time::Duration::from_secs(3600);
+const REVOKED_POD_MAX_ENTRIES: usize = 16_384;
+
 #[derive(Clone, Copy)]
 enum GenerationCleanupGuard<'a> {
     Unchecked,
     PreserveRoutedOrTerminalState,
     MissingPod(&'a ActiveExecutionStatusRow, Option<&'a str>),
+    Revoked((Option<&'a str>, Ts), Option<Uuid>),
+}
+
+pub(in super::super) fn is_non_terminal_lc(lc: &str) -> bool {
+    use SandboxLifecycle as L;
+    match lc.parse::<L>() {
+        Ok(
+            L::Created
+            | L::Creating
+            | L::Starting
+            | L::Started
+            | L::Restoring
+            | L::Pausing
+            | L::Paused
+            | L::Resuming
+            | L::Suspending
+            | L::Suspended
+            | L::Stopping
+            | L::Stopped
+            | L::Checkpointing,
+        ) => true,
+        Ok(L::Deleting | L::Quarantined | L::Failed) | Err(_) => false,
+    }
+}
+
+fn is_lease_fenced_lc(lc: &str) -> bool {
+    matches!(lc.parse(), Ok(SandboxLifecycle::Restoring))
 }
 
 impl K8sStore {
@@ -651,6 +689,9 @@ impl K8sStore {
         else {
             return Ok(false);
         };
+        if self.is_revoked_pod(sandbox_id, generation, Some(pod_uid)) {
+            return Ok(false);
+        }
         let fence_args = (
             Some(generation),
             activation_attempt_id,
@@ -663,29 +704,22 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start pod uid backfill transaction")?;
-        if !self.attribution.is_enabled() {
-            use k8s_execution_pod_tracking::backfill_missing_pod_uid_if_updated_at as bf_uid;
-            let filled = bf_uid(&mut tx, sandbox_id, fence_args)
-                .await
-                .db_context("failed to backfill pod uid")?;
-            if filled {
-                tx.commit()
-                    .await
-                    .db_context("failed to commit pod uid backfill")?;
-            } else {
-                let _ = tx.rollback().await;
-            }
-            return Ok(filled);
-        }
         // `sandboxes` before the execution row, the order multi-row
-        // mutations take, since a fill also writes the record.
-        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
+        // mutations take, since a fill also writes the record. With
+        // attribution off the fill writes only the execution row and takes
+        // no `sandboxes` lock, while still locking the execution row so
+        // `revoked_pre` cannot slip in unnoticed.
+        if self.attribution.is_enabled()
+            && !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await?
+        {
             let _ = tx.rollback().await;
             return Ok(false);
         }
-        let Some(tracked) = self
+        let locked = self
             .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
-            .await?
+            .await?;
+        let Some(tracked) =
+            locked.filter(|_| !self.is_revoked_pod(sandbox_id, generation, Some(pod_uid)))
         else {
             let _ = tx.rollback().await;
             return Ok(false);
@@ -696,6 +730,7 @@ impl K8sStore {
         .await
         .db_context("failed to backfill pod uid")?;
         if filled
+            && self.attribution.is_enabled()
             && let Some(sandbox) = tracked.sandbox.as_ref()
             && !super::super::is_suspended_lifecycle(&sandbox.lifecycle)
             && !matches!(
@@ -716,6 +751,250 @@ impl K8sStore {
             .await
             .db_context("failed to commit pod uid backfill")?;
         Ok(filled)
+    }
+
+    fn rev_map(&self) -> std::sync::MutexGuard<'_, super::RevMap> {
+        use std::sync::PoisonError as P;
+        self.revoked_pods.lock().unwrap_or_else(P::into_inner)
+    }
+
+    pub(in super::super) fn is_revoked_pod(&self, id: SandboxId, g: i64, u: Option<&str>) -> bool {
+        normalize_pod_uid(u).is_some_and(|u| {
+            let mut m = self.rev_map();
+            m.retain(|_, v| v.2.elapsed() < REVOKED_POD_TTL);
+            m.contains_key(&(id, g, u.to_owned()))
+        })
+    }
+
+    pub(in super::super) fn clear_revoked_pod(&self, id: SandboxId, g: i64, u: &str) {
+        if let Some(u) = normalize_pod_uid(Some(u)) {
+            self.rev_map().remove(&(id, g, u.to_owned()));
+        }
+    }
+
+    pub(in super::super) fn is_unadopted_revoked_pod(
+        &self,
+        (id, r): (SandboxId, &SandboxExecutionRow),
+        u: Option<&str>,
+    ) -> bool {
+        normalize_pod_uid(u).is_some_and(|u| {
+            normalize_pod_uid(r.pod_uid.as_deref()) != Some(u)
+                && self.is_revoked_pod(id, r.generation, Some(u))
+        })
+    }
+
+    pub(in super::super) async fn revoked_pre(
+        &self,
+        a: PrepRev<'_>,
+        commit_tx: tokio::sync::oneshot::Sender<Option<Ts>>,
+    ) -> SubRes<Option<Ts>> {
+        use k8s_execution_pod_tracking::backfill_missing_pod_uid as bf;
+        use pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization as cm;
+        use {ActiveExecutionState as S, SandboxLifecycle as L};
+        let fin = |res: Option<Ts>, tx: tokio::sync::oneshot::Sender<Option<Ts>>| {
+            let _ = tx.send(res);
+            Ok(res)
+        };
+        let (((id, g), (_, ts), (tok, att)), Some(u0)) = (a, normalize_pod_uid(a.1.0)) else {
+            return fin(Some(a.1.1), commit_tx);
+        };
+        let key = (id, g, u0.to_owned());
+        let m_eff = |v: &(Ts, Ts, std::time::Instant)| {
+            (v.2.elapsed() < REVOKED_POD_TTL && v.0 == ts).then_some(v.1)
+        };
+        let eff_now = || self.rev_map().get(&key).and_then(m_eff).unwrap_or(ts);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start revoked pod pre-fence transaction")?;
+        let Some((lc, ..)) = Self::lock_sandbox_for_pod_teardown_in(&mut tx, id).await? else {
+            let _ = tx.rollback().await;
+            return fin(Some(eff_now()), commit_tx);
+        };
+        let lease_ok =
+            !is_lease_fenced_lc(&lc) || Self::locked_lease_owner_matches(&mut tx, id, tok).await?;
+        let Some(p) = self.lock_tracked_pod_in(&mut tx, id, g).await? else {
+            let _ = tx.rollback().await;
+            return fin(Some(eff_now()), commit_tx);
+        };
+        let (eff, cur_u) = (eff_now(), normalize_pod_uid(p.pod_uid.as_deref()));
+        let er0 = self.active_execution_row(&mut tx, id).await?;
+        let er = er0.filter(|r| r.generation == g);
+        let s_live = |r: &SandboxExecutionRow| !matches!(r.state, S::Suspended | S::RecoveryFailed);
+        let live = is_non_terminal_lc(&lc) && er.as_ref().is_some_and(s_live);
+        let ea = er.as_ref().and_then(|r| r.activation_attempt_id);
+        let unrec = lease_ok && p.pod_ip.is_none() && (p.updated_at == ts || p.updated_at == eff);
+        let att_ok = att.is_none_or(|x| ea == Some(x));
+        if live && (cur_u == Some(u0) || (cur_u.is_none() && (!unrec || !att_ok))) {
+            let _ = tx.rollback().await;
+            return fin(None, commit_tx);
+        }
+        let cr = matches!(&er, Some(r) if matches!(r.state, S::Creating | S::Recovering));
+        let term_lc = matches!(lc.parse(), Ok(L::Deleting | L::Quarantined | L::Failed));
+        let mut out = eff;
+        if cur_u.is_none() && cr && term_lc {
+            let ra = er.as_ref().and_then(|r| r.route_activation_id);
+            bf(&mut tx, id, Some(g), ea, u0, ra)
+                .await
+                .db_context("failed to backfill terminal revoked pod uid")?;
+        } else if cur_u.is_none() && cr && unrec && att_ok && p.updated_at == ts {
+            cm(&mut tx, id, g, ea)
+                .await
+                .db_context("failed to advance revoked pod claim fence")?;
+            let q = self.lock_tracked_pod_in(&mut tx, id, g).await?;
+            out = q.map_or(ts, |q| q.updated_at);
+        }
+        let now = std::time::Instant::now();
+        let prev = {
+            let mut m = self.rev_map();
+            m.retain(|_, v| v.2.elapsed() < REVOKED_POD_TTL);
+            if m.len() >= REVOKED_POD_MAX_ENTRIES
+                && !m.contains_key(&key)
+                && let Some(oldest) = m.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| k.clone())
+            {
+                m.remove(&oldest);
+            }
+            m.insert(key.clone(), (ts, out, now))
+        };
+        let st_c = self.clone();
+        let fut = async move {
+            let res = tx
+                .commit()
+                .await
+                .db_context("failed to commit revoked pod pre-fence transaction");
+            if res.is_err() {
+                let mut m = st_c.rev_map();
+                if m.get(&key).is_some_and(|v| *v == (ts, out, now)) {
+                    match prev.filter(|p| p.2.elapsed() < REVOKED_POD_TTL) {
+                        Some(p) => _ = m.insert(key, p),
+                        None => _ = m.remove(&key),
+                    }
+                }
+            } else {
+                let _ = commit_tx.send(Some(out));
+            }
+            res
+        };
+        let joined = tokio::spawn(fut.instrument(tracing::Span::current())).await;
+        joined.map_err(|e| SubstrateError::Failed {
+            message: format!("failed to join revoked pod pre-fence commit: {e}"),
+        })??;
+        Ok(Some(out))
+    }
+
+    pub(in super::super) async fn can_delete_revoked_pod(
+        &self,
+        (id, g): (SandboxId, i64),
+        u0: &str,
+        ft: Ts,
+        (tok, att): RevOwn,
+    ) -> SubRes<bool> {
+        use ActiveExecutionState as S;
+        let Some(u0) = normalize_pod_uid(Some(u0)) else {
+            return Ok(false);
+        };
+        let (mut adopted, mut tx) = (
+            false,
+            self.pool
+                .begin()
+                .await
+                .db_context("failed to start revoked pod delete check transaction")?,
+        );
+        let locked = Self::lock_sandbox_for_pod_teardown_in(&mut tx, id).await?;
+        let allow = match locked.filter(|(lc, ..)| is_non_terminal_lc(lc)) {
+            Some((lc, ..)) => {
+                let l_ok = !is_lease_fenced_lc(&lc)
+                    || Self::locked_lease_owner_matches(&mut tx, id, tok).await?;
+                let p = self.lock_tracked_pod_in(&mut tx, id, g).await?;
+                let er = self.active_execution_row(&mut tx, id).await?;
+                let ok_er = er.filter(|r| {
+                    r.generation == g && !matches!(r.state, S::Suspended | S::RecoveryFailed)
+                });
+                match (p, ok_er) {
+                    (Some(p), Some(er)) => match normalize_pod_uid(p.pod_uid.as_deref()) {
+                        Some(u) => !{
+                            adopted = u == u0;
+                            adopted
+                        },
+                        None => {
+                            let a_ok = att.is_none_or(|x| er.activation_attempt_id == Some(x));
+                            l_ok && a_ok && p.pod_ip.is_none() && p.updated_at == ft
+                        }
+                    },
+                    _ => true,
+                }
+            }
+            None => true,
+        };
+        if adopted {
+            self.clear_revoked_pod(id, g, u0);
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit revoked pod delete check transaction")?;
+        Ok(allow)
+    }
+
+    pub(in super::super) async fn revoked_step(&self, a: PrepRev<'_>) -> CleanRes {
+        let ((id, g), (uid, ts), (tok, att)) = a;
+        let guard = GenerationCleanupGuard::Revoked((normalize_pod_uid(uid), ts), tok);
+        self.finish_execution_and_clear_pod_tracking_if_generation(
+            id,
+            g,
+            att,
+            guard,
+            "forgotten",
+            StartedSuspendRecoveryOperation::TerminalPodCleanup,
+            PodTrackingCleanupCause::ExplicitTeardown,
+            PlacementClock::Bump,
+        )
+        .await
+    }
+
+    pub(super) async fn check_rev_in(
+        &self,
+        tx: &mut Tx<'_>,
+        ((id, g), lc): ((SandboxId, i64), Option<&str>),
+        ((pod_uid, claim_ts), (tok, att)): ((Option<&str>, Ts), RevOwn),
+    ) -> SubRes<Result<Option<SandboxActivationAttemptId>, PodTrackingCleanup>> {
+        use {ActiveExecutionState as S, PodTrackingCleanup as C};
+        let lc_s = match lc {
+            Some(s) => s.to_owned(),
+            None => match Self::lock_sandbox_for_pod_teardown_in(tx, id).await? {
+                Some((s, ..)) => s,
+                None => return Ok(Err(C::Unmatched)),
+            },
+        };
+        let l_match =
+            !is_lease_fenced_lc(&lc_s) || Self::locked_lease_owner_matches(tx, id, tok).await?;
+        let Some(p) = self.lock_tracked_pod_in(tx, id, g).await? else {
+            return Ok(Err(C::Unmatched));
+        };
+        let er = self
+            .active_execution_row(tx, id)
+            .await?
+            .filter(|r| r.generation == g);
+        let non_term = is_non_terminal_lc(&lc_s);
+        let keep_state = non_term
+            && er.as_ref().is_some_and(|r| {
+                r.state == S::RecoveryFailed
+                    || (r.state == S::Suspended
+                        && matches!(lc_s.as_str(), "suspending" | "suspended"))
+            });
+        if keep_state {
+            return Ok(Err(C::Unmatched));
+        }
+        let live_er = er.is_some_and(|r| !matches!(r.state, S::Suspended | S::RecoveryFailed));
+        let (live, uid) = (non_term && live_er, normalize_pod_uid(pod_uid));
+        let l_ok = !live || l_match;
+        let uid_ok = normalize_pod_uid(p.pod_uid.as_deref()).map_or(
+            p.pod_ip.is_none() && l_ok && (!live || p.updated_at == claim_ts),
+            |u| l_ok && uid == Some(u),
+        );
+        Ok(uid_ok
+            .then(|| att.filter(|_| live))
+            .ok_or(C::ExecutionChanged))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -806,6 +1085,21 @@ impl K8sStore {
             if exec_state == Some(ActiveExecutionState::RecoveryFailed) || keep_susp || routed {
                 let _ = tx.rollback().await;
                 return Ok(PodTrackingCleanup::Unmatched);
+            }
+        }
+
+        let mut activation_attempt_id = activation_attempt_id;
+        if let GenerationCleanupGuard::Revoked(rev, tok) = cleanup_guard {
+            let kl = ((sandbox_id, generation), Some(lifecycle.as_str()));
+            match self
+                .check_rev_in(&mut tx, kl, (rev, (tok, activation_attempt_id)))
+                .await?
+            {
+                Ok(att) => activation_attempt_id = att,
+                Err(skip) => {
+                    let _ = tx.rollback().await;
+                    return Ok(skip);
+                }
             }
         }
 

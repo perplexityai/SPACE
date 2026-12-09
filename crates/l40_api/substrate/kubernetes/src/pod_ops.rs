@@ -568,8 +568,9 @@ pub(super) struct EvacuationContext<'a> {
 /// Identity of a pod that proves the active execution routable: the values to
 /// hydrate onto the execution row.
 struct RoutablePodIdentity {
-    pod_uid: Option<String>,
+    pod_uid: String,
     pod_ip: String,
+    node_name: String,
 }
 
 struct StartedRecoveryPodReplacement<'a> {

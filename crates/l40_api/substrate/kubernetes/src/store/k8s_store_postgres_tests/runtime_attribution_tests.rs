@@ -344,22 +344,20 @@ async fn materialization_and_uid_fill_attribute_the_new_pod() -> TestResult {
 
     let materialized = SandboxId::new();
     insert_sandbox(&fixture.pool, materialized, "started").await?;
-    let generation = fixture
+    let claim = fixture
         .store
         .ensure_active_execution_claim(materialized)
-        .await?
-        .row
-        .generation;
+        .await?;
+    let generation = claim.row.generation;
     set_record(&fixture.pool, materialized, Some("previous")).await?;
-    fixture
+    let _ = fixture
         .store
-        .persist_materialized_pod_metadata(
+        .persist_materialized_pod_metadata_owned(
             materialized,
-            generation,
+            (generation, claim.row.updated_at),
             SandboxLifecycle::Started,
-            Some("materialized-pod"),
-            None,
-            Some(&client("alpha")),
+            (None, None),
+            (Some("materialized-pod"), None, Some(&client("alpha"))),
         )
         .await?;
     assert_eq!(
