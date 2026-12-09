@@ -639,17 +639,19 @@ The limits after them say what the checks don't prove.
 
    If no live worker remains (the push refuses with `there is no live
    Kubernetes worker to target`), or `firewall rollout list` prints `No
-   rollouts.`, go straight to step 2 and check there that no rollout has
-   started since.
+   rollouts.`, go straight to step 2.
 2. **Turn the public API's off.** Wait until `space-api` and, with
    `admin.enabled`, `space-admin-api` finish rolling out with no old replicas.
-   Then check that `firewall rollout list --unfinished` shows none, that the
-   most recently finished rollout (the latest `finished_at` in `firewall
-   rollout list --json`, not the first row) is still that completed one, and
-   that `firewall rollout show ROLLOUT_ID` reports `Skipped: 0`. Trust
-   `Skipped` only once every replica of both runs a release that counts
-   skipped issued targets; an older one counts only unissued ones. If a check
-   fails, turn the public API's back on and start over.
+   If step 1 completed a rollout, check that `firewall rollout list
+   --unfinished` shows none, that the most recently finished rollout (the
+   latest `finished_at` in `firewall rollout list --json`, not the first row)
+   is still that one, and that `firewall rollout show ROLLOUT_ID` reports
+   `Skipped: 0`. Trust `Skipped` only once every replica of both runs a
+   release that counts skipped issued targets; an older one counts only
+   unissued ones. If you went straight here, check instead that `firewall
+   rollout list`, not `--unfinished`, which leaves out aborted rollouts, shows
+   no rollout started since step 1. If a check fails, turn the public API's
+   back on and start over.
 3. **Check the machines.** `completed` and `Skipped: 0` cover only the
    rollout's targets. They miss a worker deleted before the start, which can
    register again under the same node ID with nothing making its node-ctl
@@ -657,15 +659,14 @@ The limits after them say what the checks don't prove.
    changed after issuance, since proof belongs to the node ID, not the
    instance.
 
-   The worker groups are the Auto Scaling groups `aws eks describe-nodegroup`
-   lists under `nodegroup.resources.autoScalingGroups`, for each node group in
-   `aws eks list-nodegroups --cluster-name CLUSTER` whose labels or launch
-   template set the sandbox selector below. Don't derive them from current
-   Nodes: a group with no Node left can still hold instances.
-
-   Keep new machines out until step 4 is done: suspend `Launch` on each worker
-   group, attach no instance to one, and wait until the second command prints
-   `[]`, since a launch already under way can still add an instance. Machines
+   Keep new machines out until step 4 is done: suspend `Launch` on the Auto
+   Scaling group of every node group in `aws eks list-nodegroups
+   --cluster-name CLUSTER`, which `aws eks describe-nodegroup` lists under
+   `nodegroup.resources.autoScalingGroups`. Take every node group, not just
+   those whose Nodes are selected now: the selector can be set on a single
+   Node, and a group with no Node left can still hold instances. Attach no
+   instance to a group, and wait until the second command prints `[]` for
+   each, since a launch already under way can still add an instance. Machines
    launched before then still have to pass. If you start over, you can resume
    `Launch` meanwhile, then suspend and wait again.
 
@@ -678,16 +679,26 @@ The limits after them say what the checks don't prove.
    Then check that:
 
    - Every Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and
-     `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance in or
-     detached from a worker group that isn't `terminated`, stopped and standby
+     `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance tagged
+     `eks:cluster-name=CLUSTER` that isn't `terminated`, stopped and standby
      ones included, is one `list-nodes --json` lists: a Node by its name as
      `k8s_node_name`, an instance by `instance_id` or, where that's null,
-     through its Node's `providerID`.
+     through its Node's `providerID`. Leave out only an instance whose Node
+     exists and isn't selected, and that has no
+     `/space/run/node-manager/firewall-assignment.json`, so it holds no
+     assignment to serve launches on. A node group's Auto Scaling group tags
+     every instance it launches, and an instance detached from its group keeps
+     the tag.
    - Every listed node with `role` `worker` and `managed_by` `k8s` is a
      target, its `id` among the `node_id`s of `firewall rollout items
      ROLLOUT_ID --json`, and the instance its Node's `providerID` names has a
      `PrivateDnsName` equal to its `k8s_node_name` and a `LaunchTime` before
      the item's `issued.issued_at`.
+
+   ```sh
+   aws ec2 describe-instances --filters Name=tag:eks:cluster-name,Values=CLUSTER \
+     --query "Reservations[].Instances[?State.Name!='terminated'].[InstanceId,PrivateDnsName,LaunchTime]"
+   ```
 
    This ties each proof to one instance: a node ID comes from the Node's name,
    its instance's private DNS name, which the instance keeps until it's
@@ -700,13 +711,13 @@ The limits after them say what the checks don't prove.
    On Kind, a Node's `providerID` is `kind://docker/CLUSTER/NAME`, naming its
    Docker container, which has the Node's name. The containers `docker ps -a
    --filter label=io.x-k8s.kind.cluster=CLUSTER` lists, stopped ones included,
-   stand in for instances: the name for `PrivateDnsName`, `.State.StartedAt`
-   from `docker inspect` for `LaunchTime`, and removal for `terminated`. Leave
-   out only the control-plane container and those whose Node exists with a
-   `space.pplx.net/node-pool` other than `sandbox`, such as infra and builder,
-   which `infra/space/kind/kind-cluster.yaml.tmpl` sets; a container with no
-   Node, or a sandbox one whose Node lost the selector label, stays in. Skip
-   the Auto Scaling steps: only `kind` adds containers.
+   stand in for the tagged instances: the name for `PrivateDnsName`,
+   `.State.StartedAt` from `docker inspect` for `LaunchTime`, and removal for
+   `terminated`. Leave out only the control-plane container and those whose
+   Node exists with a `space.pplx.net/node-pool` other than `sandbox`, such as
+   infra and builder, which `infra/space/kind/kind-cluster.yaml.tmpl` sets; a
+   container with no Node, or a sandbox one whose Node lost the selector
+   label, stays in. Skip the Auto Scaling steps: only `kind` adds containers.
 
    A machine that fails may serve launches on the rules it last accepted,
    however long it was away. An unlisted one passes only once its instance is
@@ -727,7 +738,7 @@ The limits after them say what the checks don't prove.
    it's gone, or once a new rollout targets it: start over.
 4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass. Once
    its Deployment has rolled out with no old replicas, resume `Launch` on each
-   worker group. A machine that joins after that can't fetch, so its
+   group you suspended. A machine that joins after that can't fetch, so its
    node-manager accepts no assignment and its launches go unchecked, as before
    the setting existed.
 
