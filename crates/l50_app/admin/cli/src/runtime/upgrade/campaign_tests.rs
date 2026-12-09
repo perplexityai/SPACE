@@ -377,10 +377,22 @@ async fn cli_validation_source_ranking_twin_discovery_and_pool_origin_invariants
         to_saved_config(&row, Some(uuid(P_TWIN))).unwrap()
     };
     let mut saved_list = Vec::new();
-    assert!(record_saved_warm_pools(&mut saved_list, [saved_cfg(4)]));
-    assert!(record_saved_warm_pools(&mut saved_list, [saved_cfg(8)]));
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(4)],
+        false
+    ));
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(8)],
+        false
+    ));
     assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_SRC)]));
-    assert!(!record_saved_warm_pools(&mut saved_list, [saved_cfg(1)]));
+    assert!(!record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(1)],
+        false
+    ));
     assert_eq!(saved_list[0].target_ready_slots, 8);
 }
 
