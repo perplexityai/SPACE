@@ -200,7 +200,9 @@ async fn blocking_delete_if_uid_disambiguates_stale_predecessor_cached_before_de
 #[tokio::test]
 async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_executions() -> TestResult
 {
-    use crate::store::{ExpectedExecutionPod, PlacementRetryDisposition, PodNodePlacement};
+    use crate::store::{
+        ExpectedExecutionPod, PlacementRetryDisposition, PodNodePlacement, PodTrackingCleanupCause,
+    };
     use pplx_space_sandbox_test_fixtures::{insert_unplaced_k8s_sandbox, matrix::stored_lifecycle};
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let attr = pplx_space_substrate::ActivationClientAttribution::Disabled;
@@ -232,15 +234,41 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     let cu = cur_c.pod_uid.as_ref().map(|u| u.as_str());
     assert_eq!((did_p, cu), (true, Some("adopted-creating-uid")));
     let (dels, del_st) = (AtomicUsize::new(0).into(), AtomicUsize::new(409).into());
-    let (d_seen, s_seen): (Arc<_>, Arc<_>) = (Arc::clone(&dels), Arc::clone(&del_st));
+    let get_p = Arc::new(std::sync::Mutex::new(None::<Pod>));
+    let adopt_on_get = Arc::new(std::sync::Mutex::new(None::<(SandboxId, i64, String)>));
+    let (d_seen, s_seen, g_seen, a_seen): (Arc<_>, Arc<_>, Arc<_>, Arc<_>) = (
+        Arc::clone(&dels),
+        Arc::clone(&del_st),
+        Arc::clone(&get_p),
+        Arc::clone(&adopt_on_get),
+    );
+    let st_get = store.clone();
     let svc = service_fn(move |req: Request<Body>| {
+        let gp = (*req.method() == Method::GET)
+            .then(|| g_seen.lock().unwrap().take())
+            .flatten();
+        let ad = gp
+            .is_some()
+            .then(|| a_seen.lock().unwrap().take())
+            .flatten();
         if *req.method() == Method::DELETE {
             d_seen.fetch_add(1, Ordering::SeqCst);
         }
         let code = StatusCode::from_u16(s_seen.load(Ordering::SeqCst) as u16).unwrap();
+        let st_get = st_get.clone();
         async move {
+            if let Some(p) = gp {
+                if let Some((s, g, u)) = ad {
+                    st_get
+                        .persist_pod_metadata(s, g, Some(&u), Some("10.244.0.8"), None)
+                        .await
+                        .unwrap();
+                }
+                let v = serde_json::to_value(p).unwrap();
+                return Ok::<_, std::convert::Infallible>(json_response(StatusCode::OK, v));
+            }
             let body = serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": code.as_u16()});
-            Ok::<_, std::convert::Infallible>(json_response(code, body))
+            Ok(json_response(code, body))
         }
     });
     let k8s_c = Client::new(svc, "space");
@@ -273,7 +301,30 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     let tv1 = vf(&tr.pod_name, "terminal-uid-1");
     assert!(del_m!(sbx_r, &tr, Some(&tv1), false).await?);
     assert!(is_cont(del_m!(sbx_r, &tr, Some(&tv1), true).await));
+    let cause = PodTrackingCleanupCause::ExplicitTeardown;
+    macro_rules! del_f {
+        ($s:expr, $n:expr, $g:expr) => {
+            sub.delete_pod_and_forget_tracking($s, $n, $g, cause)
+        };
+    }
+    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "terminal-uid-1"));
+    del_f!(sbx_r, &tr.pod_name, g_r).await?;
+    let rf = store
+        .forget_pod_tracking_after_revoked_materialization(sbx_r, g_r, cause)
+        .await?;
+    assert_eq!((rf, del_cnt(), has_r(sbx_r).await?), (false, 2, true));
     del_st.store(404, Ordering::SeqCst);
+    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "revoked-new-uid"));
+    del_f!(sbx_r, &tr.pod_name, g_r).await?;
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
+    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "adopted-mid-get"));
+    *adopt_on_get.lock().unwrap() = Some((sbx_r, g_r, "adopted-mid-get".into()));
+    del_f!(sbx_r, &tr.pod_name, g_r).await?;
+    stored_lifecycle(&db.pool, sbx_r, "suspending").await?;
+    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "adopted-mid-get"));
+    del_f!(sbx_r, &tr.pod_name, g_r).await?;
+    set_m(sbx_r, g_r, Some("terminal-uid-1"), "10.244.0.5").await?;
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
     let mut upg_p = pod_with_uid(&tr.pod_name, "terminal-uid-1");
     let upg_k = SandboxPodKey::RuntimeUpgradeOperationId.as_str().to_owned();
     let ann = upg_p.metadata.annotations.get_or_insert_default();
@@ -281,11 +332,24 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     stored_lifecycle(&db.pool, sbx_r, "stopped").await?;
     let upg_v = SandboxPodView::from(upg_p);
     assert!(!del_m!(sbx_r, &tr, Some(&upg_v), false).await?);
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (2, true));
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
     stored_lifecycle(&db.pool, sbx_r, "started").await?;
     let tv2 = vf(&tr.pod_name, "terminal-uid-2");
     assert!(!del_m!(sbx_r, &tr, Some(&tv2), false).await?);
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (2, false));
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, false));
+    let cs = [("stopped", false, 4, false), ("suspending", true, 5, true)];
+    for (lc, susp, exp_d, exp_r) in cs.into_iter().chain([("restoring", true, 6, false)]) {
+        let g = store.ensure_active_execution_row(sbx_r).await?.generation;
+        let pn = K8sStore::execution_pod_name(sbx_r, g);
+        set_m(sbx_r, g, Some("reused-uid"), "10.244.0.7").await?;
+        if susp {
+            use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state as cas;
+            cas(&db.pool, sbx_r, g, "suspended", "running").await?;
+        }
+        stored_lifecycle(&db.pool, sbx_r, lc).await?;
+        del_f!(sbx_r, &pn, g).await?;
+        assert_eq!((del_cnt(), has_r(sbx_r).await?), (exp_d, exp_r));
+    }
     let sbx_rep = seed_sbx().await?;
     let g_rep = store.ensure_active_execution_row(sbx_rep).await?.generation;
     set_m(sbx_rep, g_rep, Some("uid-old"), "10.244.0.5").await?;
@@ -293,20 +357,17 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     set_m(sbx_rep, g_rep, Some("uid-new"), "10.244.0.6").await?;
     let rep_v = vf(&old_r.pod_name, "uid-new");
     assert!(is_cont(del_m!(sbx_rep, &old_r, Some(&rep_v), false).await));
-    assert_eq!((del_cnt(), has_r(sbx_rep).await?), (2, true));
+    assert_eq!((del_cnt(), has_r(sbx_rep).await?), (6, true));
     for (bf, ret) in [("uid-bf", true), ("live-other", false)] {
         let sbx = seed_sbx().await?;
         let ex = store.ensure_active_execution_row(sbx).await?;
         set_m(sbx, ex.generation, None, "10.244.0.9").await?;
+        del_f!(sbx, &ex.pod_name, ex.generation).await?;
         let pre = store.active_execution_status(sbx).await?.unwrap();
         set_m(sbx, ex.generation, Some(bf), "10.244.0.9").await?;
         let v_bf = vf(&pre.pod_name, "uid-bf");
         let ok = del_m!(sbx, &pre, Some(&v_bf), false).await.is_ok();
-        assert_eq!(
-            (ok, !has_r(sbx).await?, del_cnt()),
-            (ret, ret, 2 + usize::from(ret))
-        );
-        dels.store(2, Ordering::SeqCst);
+        assert_eq!((ok, !has_r(sbx).await?, del_cnt()), (ret, ret, 7));
     }
     Ok(())
 }
@@ -582,5 +643,28 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         .await?
         .is_none()
     );
+    pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
+        &db.pool,
+        sid,
+        row.generation,
+        "suspended",
+        "running",
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
+    ))
+    .bind(sid)
+    .execute(&db.pool)
+    .await?;
+    assert!(
+        sub.try_delete_fenced_revoked_pod(
+            ((sid, row.generation, ts1), (None, None)),
+            (&row.pod_name, "op", "successor-uid"),
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(del_cnt.load(Ordering::SeqCst), 0);
     Ok(())
 }

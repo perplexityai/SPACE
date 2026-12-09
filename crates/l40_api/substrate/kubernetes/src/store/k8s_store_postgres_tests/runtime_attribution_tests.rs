@@ -366,6 +366,30 @@ async fn materialization_and_uid_fill_attribute_the_new_pod() -> TestResult {
         "a materialized pod sets the record"
     );
 
+    let legacy_materialized = SandboxId::new();
+    insert_sandbox(&fixture.pool, legacy_materialized, "started").await?;
+    let legacy_claim = fixture
+        .store
+        .ensure_active_execution_claim(legacy_materialized)
+        .await?;
+    set_record(&fixture.pool, legacy_materialized, Some("previous")).await?;
+    let _ = fixture
+        .store
+        .persist_materialized_pod_metadata(
+            legacy_materialized,
+            legacy_claim.row.generation,
+            SandboxLifecycle::Started,
+            Some("legacy-materialized-pod"),
+            None,
+            Some(&client("alpha")),
+        )
+        .await?;
+    assert_eq!(
+        record(&fixture.pool, legacy_materialized).await?,
+        Some(client("alpha")),
+        "the legacy materialization writer still sets the record"
+    );
+
     let backfilled = SandboxId::new();
     let pod_name = K8sStore::execution_pod_name(backfilled, 1);
     insert_sandbox(&fixture.pool, backfilled, "started").await?;

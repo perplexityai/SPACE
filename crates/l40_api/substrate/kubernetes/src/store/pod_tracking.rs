@@ -41,6 +41,11 @@ enum GenerationCleanupGuard<'a> {
     Revoked((Option<&'a str>, Ts), Option<Uuid>),
 }
 
+fn keeps_revoked_execution_state(lc: &str, state: ActiveExecutionState) -> bool {
+    state == ActiveExecutionState::RecoveryFailed
+        || (state == ActiveExecutionState::Suspended && matches!(lc, "suspending" | "suspended"))
+}
+
 pub(in super::super) fn is_non_terminal_lc(lc: &str) -> bool {
     use SandboxLifecycle as L;
     match lc.parse::<L>() {
@@ -915,22 +920,30 @@ impl K8sStore {
                 let l_ok = !is_lease_fenced_lc(&lc)
                     || Self::locked_lease_owner_matches(&mut tx, id, tok).await?;
                 let p = self.lock_tracked_pod_in(&mut tx, id, g).await?;
-                let er = self.active_execution_row(&mut tx, id).await?;
-                let ok_er = er.filter(|r| {
-                    r.generation == g && !matches!(r.state, S::Suspended | S::RecoveryFailed)
-                });
-                match (p, ok_er) {
-                    (Some(p), Some(er)) => match normalize_pod_uid(p.pod_uid.as_deref()) {
-                        Some(u) => !{
-                            adopted = u == u0;
-                            adopted
+                let er = self
+                    .active_execution_row(&mut tx, id)
+                    .await?
+                    .filter(|r| r.generation == g);
+                if er
+                    .as_ref()
+                    .is_some_and(|r| keeps_revoked_execution_state(&lc, r.state))
+                {
+                    false
+                } else {
+                    let ok_er = er.filter(|r| !matches!(r.state, S::Suspended | S::RecoveryFailed));
+                    match (p, ok_er) {
+                        (Some(p), Some(er)) => match normalize_pod_uid(p.pod_uid.as_deref()) {
+                            Some(u) => !{
+                                adopted = u == u0;
+                                adopted
+                            },
+                            None => {
+                                let a_ok = att.is_none_or(|x| er.activation_attempt_id == Some(x));
+                                l_ok && a_ok && p.pod_ip.is_none() && p.updated_at == ft
+                            }
                         },
-                        None => {
-                            let a_ok = att.is_none_or(|x| er.activation_attempt_id == Some(x));
-                            l_ok && a_ok && p.pod_ip.is_none() && p.updated_at == ft
-                        }
-                    },
-                    _ => true,
+                        _ => true,
+                    }
                 }
             }
             None => true,
@@ -985,11 +998,9 @@ impl K8sStore {
             .filter(|r| r.generation == g);
         let non_term = is_non_terminal_lc(&lc_s);
         let keep_state = non_term
-            && er.as_ref().is_some_and(|r| {
-                r.state == S::RecoveryFailed
-                    || (r.state == S::Suspended
-                        && matches!(lc_s.as_str(), "suspending" | "suspended"))
-            });
+            && er
+                .as_ref()
+                .is_some_and(|r| keeps_revoked_execution_state(&lc_s, r.state));
         if keep_state {
             return Ok(Err(C::Unmatched));
         }

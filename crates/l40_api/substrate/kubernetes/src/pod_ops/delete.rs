@@ -1075,10 +1075,36 @@ fn cleanup_delay(store: &crate::store::K8sStore, step: usize) -> Duration {
     delay
 }
 
-async fn sleep_cleanup(sub: &KubernetesSubstrate, step: usize, delay: Duration) -> bool {
+async fn bounded_cleanup<F: std::future::Future>(
+    sub: &KubernetesSubstrate,
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> Option<F::Output> {
+    if sub.shutdown_token.is_cancelled() || tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = sub.shutdown_token.cancelled() => None,
+        () = tokio::time::sleep_until(deadline) => None,
+        out = fut => Some(out),
+    }
+}
+
+async fn sleep_cleanup(
+    sub: &KubernetesSubstrate,
+    step: usize,
+    delay: Duration,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let now = tokio::time::Instant::now();
     if sub.shutdown_token.is_cancelled()
+        || now >= deadline
         || (step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed())
     {
+        return false;
+    }
+    if delay >= deadline.saturating_duration_since(now) {
         return false;
     }
     if delay.is_zero() {
@@ -1088,7 +1114,8 @@ async fn sleep_cleanup(sub: &KubernetesSubstrate, step: usize, delay: Duration) 
         biased;
         () = sub.shutdown_token.cancelled() => false,
         () = tokio::time::sleep(delay) => {
-            !(step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed())
+            tokio::time::Instant::now() < deadline
+                && !(step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed())
         }
     }
 }
@@ -1097,19 +1124,23 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
     use crate::store::REVOKED_POD_TTL;
     use {K8sBlockingDeleteOutcome as D, RevokedFinalizer as F};
     let (sub, (((id, g, cts), own), (pn, op, uid), fin), (adopt, rx)) = inner;
-    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + REVOKED_POD_TTL;
     if let Some((lc, ap)) = adopt {
         let mut adopted = None;
         let mut step = 0usize;
         let mut att = 0usize;
-        while started.elapsed() < REVOKED_POD_TTL {
+        while tokio::time::Instant::now() < deadline {
             let delay = cleanup_delay(&sub.store, step);
-            if !sleep_cleanup(&sub, step, delay).await {
-                return;
+            if !sleep_cleanup(&sub, step, delay, deadline).await {
+                break;
             }
             step = step.saturating_add(1);
             let req = (true, ((id, g, cts, lc), own), (pn.as_str(), &ap));
-            match sub.persist_redrive_pod(req).await {
+            let Some(res) = bounded_cleanup(&sub, deadline, sub.persist_redrive_pod(req)).await
+            else {
+                return;
+            };
+            match res {
                 Ok(r) => {
                     adopted = Some(r.is_some());
                     break;
@@ -1120,7 +1151,7 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
                 }
             }
         }
-        if adopted.is_none() {
+        if adopted.is_none() && !sub.shutdown_token.is_cancelled() {
             tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, "revoked pod adoption retry TTL elapsed before outcome confirmed");
         }
         if adopted != Some(false) {
@@ -1130,7 +1161,10 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
     let (mut ft, mut absent, u) = (fenced_ft, absent0, uid.as_str());
     if !absent {
         if let (None, Some(rx)) = (ft, rx) {
-            match rx.await.ok() {
+            let Some(recv) = bounded_cleanup(&sub, deadline, rx).await else {
+                return;
+            };
+            match recv.ok() {
                 Some(Some(c)) => ft = Some(c),
                 Some(None) => return,
                 None => {}
@@ -1138,21 +1172,21 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
         }
         let mut step = usize::from(fenced_ft.is_some());
         let mut att = 0usize;
-        while started.elapsed() < REVOKED_POD_TTL {
+        while tokio::time::Instant::now() < deadline {
             let delay = cleanup_delay(&sub.store, step);
-            if !sleep_cleanup(&sub, step, delay).await {
-                return;
+            if !sleep_cleanup(&sub, step, delay, deadline).await {
+                break;
             }
             step = step.saturating_add(1);
             let cur_ft = match ft {
                 Some(f) => f,
                 None => {
                     let (tx, _) = tokio::sync::oneshot::channel();
-                    match sub
-                        .store
-                        .revoked_pre(((id, g), (Some(u), cts), own), tx)
-                        .await
-                    {
+                    let pre = sub.store.revoked_pre(((id, g), (Some(u), cts), own), tx);
+                    let Some(res) = bounded_cleanup(&sub, deadline, pre).await else {
+                        return;
+                    };
+                    match res {
                         Ok(Some(f)) => *ft.insert(f),
                         Ok(None) => return,
                         Err(err) => {
@@ -1164,7 +1198,10 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
                 }
             };
             let del = sub.try_delete_fenced_revoked_pod(((id, g, cur_ft), own), (&pn, op, u));
-            match del.await {
+            let Some(res) = bounded_cleanup(&sub, deadline, del).await else {
+                return;
+            };
+            match res {
                 Ok(None | Some(Ok(D::PreconditionFailed))) => return,
                 Ok(Some(Ok(D::Deleted | D::NotFound))) => {
                     absent = true;
@@ -1183,25 +1220,32 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
             att = att.saturating_add(1);
         }
         if !absent {
-            tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, "revoked pod cleanup TTL elapsed before deletion confirmed");
+            if !sub.shutdown_token.is_cancelled() {
+                tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, "revoked pod cleanup TTL elapsed before deletion confirmed");
+            }
             return;
         }
     }
     let Some(ft) = ft else { return };
     let mut step = usize::from(absent0);
     let mut att = 0usize;
-    while started.elapsed() < REVOKED_POD_TTL {
+    while tokio::time::Instant::now() < deadline {
         let delay = cleanup_delay(&sub.store, step);
-        if !sleep_cleanup(&sub, step, delay).await {
+        if !sleep_cleanup(&sub, step, delay, deadline).await {
             return;
         }
         step = step.saturating_add(1);
         let st = &sub.store;
-        let r = match fin {
-            F::RevokedStep => st
-                .revoked_step(((id, g), (Some(u), ft), own))
-                .await
-                .map(|c| !matches!(c, PodTrackingCleanup::Deferred(_))),
+        let fut = async {
+            match fin {
+                F::RevokedStep => st
+                    .revoked_step(((id, g), (Some(u), ft), own))
+                    .await
+                    .map(|c| !matches!(c, PodTrackingCleanup::Deferred(_))),
+            }
+        };
+        let Some(r) = bounded_cleanup(&sub, deadline, fut).await else {
+            return;
         };
         match r {
             Ok(clr) => {
