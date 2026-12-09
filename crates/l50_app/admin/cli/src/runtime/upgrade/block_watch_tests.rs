@@ -29,7 +29,6 @@ const OBS_AT: &str = "2026-10-26T12:00:50Z";
 const STALE_AT: &str = "2026-10-26T12:03:10Z";
 const HTTP_NOW: &str = "Mon, 26 Oct 2026 12:01:00 GMT";
 type SharedMock = Arc<Mutex<BlockMock>>;
-
 fn err_resp(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
@@ -40,7 +39,6 @@ fn has_fail(r: &Value, needle: &str) -> bool {
         .iter()
         .any(|f| f.as_str().unwrap().contains(needle))
 }
-
 #[derive(Clone, Default)]
 struct MockNode {
     id: &'static str,
@@ -58,6 +56,7 @@ struct MockNode {
 
 impl MockNode {
     fn worker(id: &'static str, current: bool, applied_gen: u64) -> Self {
+        let allowed = if current { vec![E1] } else { vec![E0, E1] };
         Self {
             id,
             role: "worker",
@@ -65,7 +64,7 @@ impl MockNode {
             cordoned: Some(false),
             applied_gen,
             current,
-            allowed: if current { vec![E1] } else { vec![E0, E1] },
+            allowed,
             ..Default::default()
         }
     }
@@ -73,7 +72,6 @@ impl MockNode {
     fn enforced(&self) -> Value {
         json!({"allowed_environment_references": self.allowed, "default_environment_reference": E1, "legacy_unbound_allowed": false, "applied_generation": self.applied_gen})
     }
-
     fn inv(&self) -> Value {
         json!({"id": self.id, "role": self.role, "managed_by": self.managed_by, "cordoned": self.cordoned, "drain_phase": self.drain_phase, "drain_mode": self.drain_mode, "drain_engine": self.drain_engine, "drain": self.drain_info, "status": {"observed_at": OBS_AT, "stale_after": STALE_AT, "reachable": true, "execution_inventory": {"status": "complete", "policy": self.enforced(), "policy_received_at": OBS_AT}}})
     }
@@ -248,7 +246,7 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         let (dry, _) = run_gate_raw(&c, &blk(&format!("--target {E1} --reason cve --dry-run --json"))).await;
         assert!(dry["contained"] == false && dry["environments"][0]["outcome"] == "requires_strand" && mock.lock().await.puts == 0 && !std::path::Path::new(&sf).exists());
         mock.lock().await.fail_500 = Some(E0);
-        assert!(has_fail(&run_gate_raw(&c, &blk(&base)).await.0, "write outcome unconfirmed"));
+        assert!(has_fail(&run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0, "write outcome unconfirmed") && mock.lock().await.cordons.is_empty());
         mock.lock().await.fail_500 = None;
         mock.lock().await.fail_412 = true;
         mock.lock().await.switch_cluster_on_412 = true;

@@ -158,7 +158,7 @@ checked here.
 `runtime upgrade` also provides 0-day containment subcommands:
 
 - `block` sets `--environment` entries to `blocked` (`If-Match` on generation), guards default/`--target`/saved target, requires `--strand` on at-risk work or unfinished `templates` campaigns, captures `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) plus one bounded final check (`min(--wait-timeout, 5s)`), nudges reconcile + refresh once, and optionally cordons lagging Kubernetes nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via `:cordon`/`:drain`, and Direct substrates return `501`.
-- `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
+- `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) plus one bounded final check (`min(--timeout, 5s)`) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules
