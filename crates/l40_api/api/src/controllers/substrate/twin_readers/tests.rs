@@ -472,6 +472,15 @@ async fn in_flight_404_is_not_shared_with_or_cached_for_rotated_uid() {
     ];
     let probed_u2 =
         probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses_u2).await;
+    assert_eq!(
+        probed_u2.get(&(
+            Uuid::from_u128(2),
+            "node-rotated".to_owned(),
+            Some("uid-2".to_owned()),
+        )),
+        Some(&KubernetesWorkerPresence::Live),
+        "U2 must receive Live from its own GET rather than Unknown or U1's 404"
+    );
     let readers_u2 = classify_fenced_kubernetes_workers(statuses_u2, &live, &probed_u2);
     assert_eq!(readers_u2.workers, 2);
     assert_eq!(readers_u2.holding, 1);
@@ -498,7 +507,7 @@ async fn in_flight_404_is_not_shared_with_or_cached_for_rotated_uid() {
             .lock()
             .expect("cache mutex")
             .confirmed_gone
-            .contains(&(
+            .contains_key(&(
                 Uuid::from_u128(2),
                 "node-rotated".to_owned(),
                 "uid-2".to_owned(),
@@ -634,4 +643,42 @@ async fn cancelling_last_waiter_aborts_shared_lookup_and_releases_permit() {
             .confirmed_gone
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn confirmed_gone_cache_evicts_expired_entries_and_reprobes_fresh() {
+    let live = HashSet::from(["node-live".to_owned()]);
+    let fake = Arc::new(FakePresence::new(HashMap::from([(
+        "node-expiring".to_owned(),
+        LookupStub::Exists(false),
+    )])));
+    let presence = Arc::clone(&fake) as Arc<dyn KubernetesNodePresence>;
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_NODE_LOOKUPS));
+    let cache = Arc::new(Mutex::new(ProbeCacheState::default()));
+    let statuses = vec![
+        worker(1, Some("node-live"), Some("uid-live"), true),
+        worker(2, Some("node-expiring"), Some("uid-expiring"), false),
+    ];
+
+    // Cold pass caches ConfirmedGone; an immediate follow-up hits the cache.
+    let _ = probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await;
+    assert_eq!(fake.take_calls(), vec!["node-expiring"]);
+    let _ = probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await;
+    assert!(fake.take_calls().is_empty());
+
+    // Once CONFIRMED_GONE_CACHE_TTL elapses, the entry expires and re-probes fresh.
+    tokio::time::advance(CONFIRMED_GONE_CACHE_TTL + Duration::from_secs(1)).await;
+    fake.set_lookup("node-expiring", LookupStub::Exists(true));
+    let reprobed =
+        probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await;
+    assert_eq!(fake.take_calls(), vec!["node-expiring"]);
+    assert_eq!(
+        reprobed.get(&(
+            Uuid::from_u128(2),
+            "node-expiring".to_owned(),
+            Some("uid-expiring".to_owned()),
+        )),
+        Some(&KubernetesWorkerPresence::Live)
+    );
+    assert!(cache.lock().expect("cache mutex").confirmed_gone.is_empty());
 }

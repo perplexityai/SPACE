@@ -819,8 +819,28 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
         let pool = fixture.pool().clone();
         cold_handles.push(tokio::spawn(async move { reader.prepare(&pool).await }));
     }
-    while presence.0.lock().expect("wave stub mutex").calls.len() < 8 {
-        tokio::task::yield_now().await;
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let recorded = presence.0.lock().expect("wave stub mutex").calls.len();
+        if recorded >= 8 {
+            break;
+        }
+        if let Some(finished_idx) = cold_handles.iter().position(|h| h.is_finished()) {
+            let _ = release_tx.send(true);
+            let outcome = cold_handles.swap_remove(finished_idx).await?;
+            outcome?;
+            return Err(format!(
+                "prepare() finished early before all 8 GETs were recorded (recorded {recorded})"
+            )
+            .into());
+        }
+        if tokio::time::Instant::now() >= wait_deadline {
+            let _ = release_tx.send(true);
+            return Err(
+                format!("timed out waiting for 8 coalesced GETs (recorded {recorded})").into(),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let _ = release_tx.send(true);
     for handle in cold_handles {

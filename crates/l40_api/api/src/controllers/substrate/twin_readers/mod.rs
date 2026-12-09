@@ -49,6 +49,13 @@ const PROBE_PASS_TIMEOUT: Duration = Duration::from_secs(6);
 /// [`TwinWorkerReader`].
 const MAX_CONCURRENT_NODE_LOOKUPS: usize = 32;
 
+/// Maximum lifetime of a cached `ConfirmedGone` (`404`) verdict before a
+/// reflector-absent worker is re-probed against the API server.
+const CONFIRMED_GONE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Hard ceiling on cached `ConfirmedGone` entries per [`TwinWorkerReader`].
+const CONFIRMED_GONE_CACHE_MAX_ENTRIES: usize = 4_096;
+
 /// Observed `(node_id, k8s_node_name, k8s_node_uid)` identity that fences a
 /// pre-probed absence verdict across [`TwinWorkerReader::prepare`] and
 /// [`PreparedTwinReaders::read_in_tx`].
@@ -79,7 +86,7 @@ struct InFlightLookup {
 
 #[derive(Default)]
 struct ProbeCacheState {
-    confirmed_gone: HashSet<ConfirmedGoneKey>,
+    confirmed_gone: HashMap<ConfirmedGoneKey, Instant>,
     in_flight: HashMap<InFlightKey, InFlightLookup>,
     next_in_flight_id: u64,
 }
@@ -375,13 +382,15 @@ struct NameProbePlan {
     all_cacheable: bool,
 }
 
-fn is_fully_cached(state: &ProbeCacheState, plan: &NameProbePlan) -> bool {
+fn is_fully_cached(state: &ProbeCacheState, plan: &NameProbePlan, now: Instant) -> bool {
     plan.all_cacheable
         && !plan.cache_keys.is_empty()
-        && plan
-            .cache_keys
-            .iter()
-            .all(|key| state.confirmed_gone.contains(key))
+        && plan.cache_keys.iter().all(|key| {
+            state
+                .confirmed_gone
+                .get(key)
+                .is_some_and(|expires_at| *expires_at > now)
+        })
 }
 
 fn log_lookup_timeout(name: &str) {
@@ -452,10 +461,11 @@ async fn probe_single_node(
 
     let (mut rx, _waiter) = {
         let mut state = probe_cache.lock().expect("probe cache mutex");
-        if is_fully_cached(&state, &plan) {
+        let now = Instant::now();
+        if is_fully_cached(&state, &plan, now) {
             return KubernetesWorkerPresence::ConfirmedGone;
         }
-        if Instant::now() >= pass_deadline {
+        if now >= pass_deadline {
             log_lookup_timeout(&name);
             return KubernetesWorkerPresence::Unknown;
         }
@@ -509,10 +519,21 @@ async fn probe_single_node(
                         state.in_flight.remove(&task_key);
                         match verdict {
                             KubernetesWorkerPresence::ConfirmedGone => {
-                                state.confirmed_gone.extend(task_key.cache_keys);
+                                let now = Instant::now();
+                                state
+                                    .confirmed_gone
+                                    .retain(|_, expires_at| *expires_at > now);
+                                let expires_at = now + CONFIRMED_GONE_CACHE_TTL;
+                                for key in task_key.cache_keys {
+                                    if state.confirmed_gone.len() < CONFIRMED_GONE_CACHE_MAX_ENTRIES
+                                        || state.confirmed_gone.contains_key(&key)
+                                    {
+                                        state.confirmed_gone.insert(key, expires_at);
+                                    }
+                                }
                             }
                             KubernetesWorkerPresence::Live => {
-                                state.confirmed_gone.retain(|key| key.1 != task_key.name);
+                                state.confirmed_gone.retain(|key, _| key.1 != task_key.name);
                             }
                             KubernetesWorkerPresence::Unknown => {}
                         }
@@ -586,14 +607,15 @@ async fn probe_absent_kubernetes_nodes(
     let mut uncached: Vec<(String, NameProbePlan)> = Vec::new();
     {
         let mut state = probe_cache.lock().expect("probe cache mutex");
-        // Prune any cached entry whose `(node_id, k8s_node_name, k8s_node_uid)`
-        // left `statuses`, rotated UID, or reappeared in `live_names`.
+        let now = Instant::now();
+        // Prune expired entries and any entry whose `(node_id, k8s_node_name,
+        // k8s_node_uid)` left `statuses`, rotated UID, or reappeared in `live_names`.
         state
             .confirmed_gone
-            .retain(|key| eligible_keys.contains(key));
+            .retain(|key, expires_at| *expires_at > now && eligible_keys.contains(key));
 
         for (name, plan) in by_name_plan {
-            if is_fully_cached(&state, &plan) {
+            if is_fully_cached(&state, &plan, now) {
                 by_name.insert(name, KubernetesWorkerPresence::ConfirmedGone);
             } else {
                 uncached.push((name, plan));
