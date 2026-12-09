@@ -821,7 +821,7 @@ async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversi
         Err(E::SchemaNotMigrated)
     ));
     // set_environment_state still works on a pre-migration schema without retired_at.
-    assert!(set_state_committed(p, e4, S::Deprecated).await.is_ok());
+    set_state_committed(p, e4, S::Deprecated).await?;
 
     // Missing singleton policy row -> PolicyRowMissing.
     sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
