@@ -73,7 +73,8 @@ pub(super) async fn clear_pend(
         let done = j.content_hash.is_some() || !has_active_build(c, (t, jid, None)).await?;
         chk!(done, unsup!("pending {t} build is still active"));
     }
-    st.pending_builds.retain(|j| !is_t(j));
+    st.pending_builds
+        .retain(|j| !(is_t(j) && keys.contains(&j.idempotency_key)));
     let (pbs, act) = (&st.pending_builds, |j: &PJob| j.terminal_state.is_none());
     st.rebuild
         .pending_job_keys

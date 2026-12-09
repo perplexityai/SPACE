@@ -313,19 +313,18 @@ latest_refresh_and_tag_rollback_fences_preserve_safety {
     let (sd0, sd_uk) = (fp0(&dp0, SEED_NEW_REL), format!("{SEED_NEW_REL}:2:1024"));
     assert!(sd0["enabled"] == false && sd0["target_ready_slots"] == 0 && dr_st.reset().is_err() && rj("dr.j")["rebuild"]["pending_pool_upserts"][&sd_uk]["request"]["target_ready_slots"] == 3);
     let (orig_pu, mut bad_pu, ex_uk) = (rj("dr.j"), rj("dr.j"), format!("{EXTRA_REL}:2:1024"));
-    let mut sa_pu = orig_pu.clone(); sa_pu["pending_builds"] = json!([{ "idempotency_key": ID0, "template_name": "seed", "environment": E1, "force": true, "submitted_at": T_L, "job_id": ID29 }]); wrj("dr.j", &sa_pu);
-    let (dep_r, dep_m) = rmk(cl_m(&dr_m, |m| m.target_state = "deprecated").await, "", &p("dr.j")).await;
-    let dep_p = fp0(&dep_m.lock().await.pools, SEED_NEW_REL);
-    assert!(dep_r.is_err() && dep_p["enabled"] == true && dep_p["target_ready_slots"] == 3 && rj("dr.j")["pending_builds"].as_array().unwrap().len() == 1 && UpgradeStateStore::new(Some(&p("dr.j")), cid_c, true).unwrap().reset().is_ok());
+    let mut sa_pu = orig_pu.clone(); sa_pu["pending_builds"] = json!([{ "idempotency_key": ID0, "template_name": "seed", "environment": E1, "force": true, "submitted_at": T_L, "job_id": ID29 }]); sa_pu["rebuild"]["temp_policy_restores"] = json!({ "seed:2:1024": sa_pu["saved_warm_pool_policies"][0] }); sa_pu["rebuild"]["policy_written_revisions"] = json!({ "seed:2:1024": "2026-12-07T01:00:10Z" }); wrj("dr.j", &sa_pu);
+    let (dep_r, dep_m) = rmk(cl_m(&dr_m, |m| (m.target_state, m.policies[0]["retain_releases"]) = ("deprecated", json!(3))).await, "", &p("dr.j")).await;
+    let dep_p = fp0(&dep_m.lock().await.pools, SEED_NEW_REL); assert!(dep_r.is_err() && dep_p["enabled"] == true && dep_p["target_ready_slots"] == 3 && dep_m.lock().await.policies[0]["retain_releases"] == 1 && rj("dr.j")["rebuild"].get("temp_policy_restores").is_none() && rj("dr.j")["pending_builds"].as_array().unwrap().len() == 1 && UpgradeStateStore::new(Some(&p("dr.j")), cid_c, true).unwrap().reset().is_ok());
     bad_pu["rebuild"]["pending_pool_upserts"][&ex_uk] = json!({ "request": { "template_name": "worker-app", "vcpu": 2, "memory_mib": 1024 }, "pin_autoscale": false }); wrj("dr.j", &bad_pu);
     assert!(r_err(cl_m(&dr_m, |_| {}).await, "", &p("dr.j")).await.contains("pending pool upsert")); wrj("dr.j", &orig_pu);
     let ((dr_ok, dr_m2), (_, rt_m)) = (rmk(cl_m(&dr_m, |m| m.pools[0]["enabled"] = json!(false)).await, "", &p("dr.j")).await, rmk(rt_in, "", &p("rt.j")).await);
     let (dp, dj) = (dr_m2.lock().await.pools.clone(), rj("dr.j"));
     let (dr_p, rt_p, pins) = (fp0(&dp, SEED_NEW_REL), fp0(&dp, RT_NEW_TWIN_REL), dj["rebuild"]["pinned_autoscale_manual_pool_ids"].as_array().unwrap());
     assert!(dr_ok.is_ok() && dr_p["target_ready_slots"] == 3 && dr_p["disk_mib"] == 4096 && !pins.contains(&rt_p["id"]) && dj["rebuild"].get("pending_pool_upserts").is_none());
-    let (rt_ok, rt_m2) = rmk(cl_m(&rt_m, |m| m.pools[1]["enabled"] = json!(false)).await, "", &p("rt.j")).await;
-    let rt2 = fp0(&rt_m2.lock().await.pools, RT_NEW_TWIN_REL);
-    assert!(rt_ok.is_ok() && rt2["enabled"] == true && rt2["target_ready_slots"] == 3 && rj("rt.j")["rebuild"].get("pending_pool_upserts").is_none());
+    assert!(fp0(&rt_m.lock().await.pools, RT_NEW_TWIN_REL)["enabled"] == false && rj("rt.j")["rebuild"]["pending_pool_upserts"][format!("{RT_NEW_TWIN_REL}:2:2048")]["pin_autoscale"] == false);
+    let (rt_ok, rt_m2) = rmk(cl_m(&rt_m, |m| m.pools.iter_mut().find(|x| x["template_release_id"] == RT_OLD_REL && x["vcpu"] == 2).unwrap()["enabled"] = json!(false)).await, "", &p("rt.j")).await;
+    let rt2 = fp0(&rt_m2.lock().await.pools, RT_NEW_TWIN_REL); assert!(rt_ok.is_ok() && rt2["enabled"] == true && rt2["target_ready_slots"] == 3 && rj("rt.j")["rebuild"].get("pending_pool_upserts").is_none());
     for (f, intr) in [("partial.json", false), ("sig.json", true)] { let (r, mk) = mrun! { |m| { m.flags = if intr { F_INTR_TAG } else { 0 }; (m.err_counts.1, m.fail_on_tag_call) = (usize::from(intr), (!intr).then_some(2)); }, "", &p(f) }; let evs = &mk.lock().await.events; assert!((!intr || (r.unwrap_err().to_string().contains("interrupted by SIGINT") && evs.iter().filter(|&e| e == &rt_t).count() == 1)) && ep(evs, &tn) < ep(evs, &to) && rj(f)["rebuild"].get("pending_latest_rollbacks").is_none()); }
     let (cache_res, cache_mock) = mrun! { |m| m.flags = F_CACHE_HIT, "", &p("c.j") };
     assert!(cache_res.unwrap_err().to_string().contains("omits execution_metadata") && rj("c.j")["pending_builds"][0]["content_hash"] == H_SEED_OLD);
