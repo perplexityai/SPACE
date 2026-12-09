@@ -117,7 +117,8 @@ pub struct RolloutItem {
     pub evidence: Option<Evidence>,
     /// Why an unfinished rollout's pending item isn't leased, where that's
     /// its node. `None` doesn't mean it will be: a pause, slots, the failure
-    /// hold, the canary pin and its check's schedule aren't named.
+    /// hold, the canary pin, a draining node passed over as a new canary and
+    /// its check's schedule aren't named.
     pub blocker: Option<Blocker>,
 }
 

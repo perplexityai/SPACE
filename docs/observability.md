@@ -1651,7 +1651,8 @@ offline is listed with the `node_offline` blocker, and one whose node is
 removed (deregistered, drained or terminating) with `node_removed`
 (`GET /firewall-rollouts/{rollout_id}/items`). A removed node's target still
 counts as `unissued` or `awaiting_proof`, though it holds no slot and
-completion skips it.
+completion skips it, except an issued canary, which keeps the rollout in
+canary until an operator aborts it.
 
 ## Environment placement shadow
 
