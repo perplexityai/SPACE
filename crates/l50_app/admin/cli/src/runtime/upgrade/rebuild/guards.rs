@@ -137,23 +137,35 @@ pub(super) fn retention_floor(rels: RelRows<'_>, tpl: &str, (inc, cand): HashPai
     }
     u32::try_from(slots).unwrap_or(u32::MAX)
 }
-pub(super) fn check_pol_rev(st: &UpgradeState, k: &str, live: PolHit<'_>) -> Res<bool> {
+pub(super) fn check_pol_rev(c: Ctx<'_>, st: &UpgradeState, k: &str, live: PolHit<'_>) -> Res<bool> {
     let rb = &st.rebuild;
     let Some(rest) = rb.temp_policy_restores.get(k) else {
         return Ok(false);
     };
-    let wr = rb.policy_written_revisions.get(k);
+    let (wr, p_sp) = (
+        rb.policy_written_revisions.get(k),
+        rb.pending_policy_specs.get(k),
+    );
     let u = live.map_or("none", |l| &l.updated_at);
-    let l_ok = |l: &WPol| wr.map_or(l.spec == *rest, |e| *u == *e);
-    let ok = live.map_or(!rest.enabled && wr.is_none(), l_ok);
-    chk!(ok, unsup!("policy {k} edited externally ({u})"));
-    Ok(rb.pending_policy_specs.contains_key(k))
+    let ok_l = |l: &WPol| wr.map_or(l.spec == *rest, |e| *u == *e);
+    let auto_ok = live.map_or(!rest.enabled && wr.is_none(), ok_l);
+    let mp = p_sp.is_some_and(|p| live.is_some_and(|l| l.spec == *p));
+    let h = if mp {
+        "; pass --reconcile-policy-revisions"
+    } else {
+        ""
+    };
+    chk! { auto_ok || (c.args.reconcile_policy_revisions && mp), unsup!("policy {k} edited externally ({u}){h}") }
+    Ok(p_sp.is_some())
 }
 type SyncPol<'a> = (&'a str, PolHit<'a>);
 pub(super) async fn sync_pol_rev(c: Ctx<'_>, s: &mut UpgradeState, (k, l): SyncPol<'_>) -> Res<()> {
-    if check_pol_rev(s, k, l)? {
-        s.rebuild.pending_policy_specs.remove(k);
-        c.save_state(s)?;
+    if check_pol_rev(c, s, k, l)? && !c.args.dry_run {
+        if let Some(w) = l.filter(|_| c.args.reconcile_policy_revisions) {
+            let revs = &mut s.rebuild.policy_written_revisions;
+            revs.insert(k.into(), w.updated_at.clone());
+        }
+        _ = (s.rebuild.pending_policy_specs.remove(k), c.save_state(s)?);
     }
     Ok(())
 }

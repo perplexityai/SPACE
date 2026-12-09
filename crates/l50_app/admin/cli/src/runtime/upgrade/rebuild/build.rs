@@ -178,11 +178,10 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
             Err(err) => {
                 drop_job(st, pending.idempotency_key);
                 if ambig {
-                    let b = match &err {
+                    pending.error = Some(match &err {
                         CliError::Api { body, .. } => body.clone(),
                         o => o.to_string(),
-                    };
-                    pending.error = Some(b);
+                    });
                     reg_job(st, pending);
                 }
                 ctx.save_state(st)?;
@@ -197,8 +196,7 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
             let (bst, status) = wait_dl(ctx, ((tpl, job_id), (dl, timeout))).await?;
             let (Succeeded, Some(ch)) = (bst, status.content_hash) else {
                 if matches!(bst, Failed | PublishFailed) {
-                    drop_job(st, pkey);
-                    ctx.save_state(st)?;
+                    _ = (drop_job(st, pkey), ctx.save_state(st)?);
                     let error = status.error.unwrap_or_else(|| "no error detail".into());
                     let (job_id, content_hash) = (job_id.to_string(), status.content_hash);
                     return Err(CliError::Build {
@@ -208,22 +206,23 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
                         error,
                     });
                 }
-                let msg = format!("{tpl} {job_id} unexpected state {bst}");
-                return Err(CliError::Decode(msg));
+                return Err(CliError::Decode(format!(
+                    "{tpl} {job_id} unexpected state {bst}"
+                )));
             };
             pending.content_hash = Some(ch);
             st.upsert_pending_build(pending.clone());
-            ctx.save_state(st)?;
-            ch
+            (ctx.save_state(st)?, ch).1
         }
     };
     let after: Vec<_> = ctx.get_opt("/template-releases", dt).await?;
     let release_id = pick_rel((tpl.as_str(), content_hash), &pending, (&after, st))?;
     drop_job(st, pkey);
-    let sp = ((release_id, content_hash), (env, base_hash), true);
-    let rel = mk_rel(tpl.as_str(), sp);
-    record_rebuilt_release(st, rel.clone());
-    ctx.save_state(st)?;
+    let rel = mk_rel(
+        tpl.as_str(),
+        ((release_id, content_hash), (env, base_hash), true),
+    );
+    _ = (record_rebuilt_release(st, rel.clone()), ctx.save_state(st)?);
     Ok((job_id, rel))
 }
 type PostIn<'a> = (&'a PJob, Instant);

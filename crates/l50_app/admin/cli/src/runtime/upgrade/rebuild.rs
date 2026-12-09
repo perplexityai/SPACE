@@ -3,17 +3,15 @@ use super::build_runner::{PendingBuildJob as PJob, parse_duration_arg};
 use super::guards::{FencedPoolShape, SavedLatestRelease, SavedWarmPoolPolicy};
 use super::guards::{TemplateReleaseRow as RelRow, api_err, jout};
 use super::state::{PolicyEnvironmentState, StateFileLock};
-use super::{ClusterIdentity, UpgradePolicyEnvironment as PolEnv, UpgradeState};
-use super::{UpgradeStateStore, decode, short_ref};
+use super::{ClusterIdentity, UpgradePolicyEnvironment as PolEnv};
+use super::{UpgradeState, UpgradeStateStore, decode, short_ref};
 use crate::admin_client::{AdminClient, CliError, WarmPoolConfigResponse as PoolCfg};
-use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use pplx_space_content_digest::ContentHash;
 use pplx_space_execution_spec::EnvironmentReference as Env;
-use pplx_space_template_model::{BuildRunId, SystemTemplate, TemplateName};
-use serde_json::{Value, json};
-use std::{collections::*, fmt, path::Path, path::PathBuf, str::FromStr};
-use tokio::{sync::watch, time::Duration, time::Instant};
-use {clap::Args, clap::ValueEnum, serde::Deserialize, serde::Serialize, uuid::Uuid};
+use {clap::Args, clap::ValueEnum, comfy_table::Table, comfy_table::presets::UTF8_FULL_CONDENSED};
+use {pplx_space_template_model::*, serde::Deserialize, serde::Serialize, uuid::Uuid};
+use {serde_json::Value, serde_json::json, std::collections::*, std::fmt};
+use {std::path::*, std::str::FromStr, tokio::sync::watch, tokio::time::*};
 mod build;
 mod guards;
 mod pools;
@@ -65,6 +63,8 @@ pub(crate) struct RebuildTemplatesArgs {
     pub(crate) pool_timeout: Duration,
     #[arg(long)]
     pub(crate) state_file: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) reconcile_policy_revisions: bool,
     #[arg(long)]
     pub(crate) dry_run: bool,
     #[arg(long)]
@@ -233,6 +233,9 @@ impl AdminClient {
         (self.run_rebuild(a, rx).await, t.abort()).0
     }
     pub(super) async fn run_rebuild(&self, args: RebuildTemplatesArgs, sig: SigRx) -> Res<String> {
+        if args.dry_run && args.reconcile_policy_revisions {
+            return bad_arg!("--reconcile-policy-revisions conflicts with --dry-run");
+        }
         let mut seen = BTreeSet::new();
         for ExtraRebuiltSpec(tpl, _, rid) in &args.extra_rebuilt_specs {
             let n = tpl.as_str();
@@ -246,22 +249,27 @@ impl AdminClient {
             return bad_arg!("--pool-timeout must exceed {}", fmt_dur(SEED_BARRIER_WAIT));
         }
         let cluster = self.fetch_cluster_identity().await?;
-        let store =
-            UpgradeStateStore::new(args.state_file.as_deref(), cluster.clone(), args.dry_run)?;
+        let sf = args.state_file.as_deref();
+        let store = UpgradeStateStore::new(sf, cluster.clone(), args.dry_run)?;
         let lock = store.lock_for_capture()?;
         let loaded = store.load_with_lock(lock.as_ref())?;
         let mut state = loaded.unwrap_or_else(|| UpgradeState::new(&cluster));
         state.bind_target(store.path(), store.is_custom_path(), args.environment)?;
         let pj = &state.pending_build_jobs;
-        let act_d = pj.iter().any(|j| j.terminal_state.is_none() && j.drill);
-        let ok_d = state.drill_release_ids.is_empty() && !act_d;
-        chk!(ok_d, unsup!("unfinished --drill build in state"));
+        let ok_d = state.drill_release_ids.is_empty()
+            && !pj.iter().any(|j| j.terminal_state.is_none() && j.drill);
+        chk! { ok_d, unsup!("unfinished --drill build in state") }
         let policy = self.fetch_upgrade_policy().await?;
         let mut target_templates = BTreeSet::from(["seed".into(), "code-runtime".into()]);
         target_templates.extend(args.extra_rebuilt_specs.iter().map(|s| s.0.to_string()));
-        let r0 = &state.rebuild.pending_latest_rollbacks;
-        let fk = r0.keys().find(|k| !target_templates.contains(*k));
-        fk.map_or(Ok(()), |k| bad_arg!("pending :latest rollback for {k:?}"))?;
+        let (miss_t, rb0) = (|s: &str| !target_templates.contains(s), &state.rebuild);
+        if let Some(k) = rb0.pending_latest_rollbacks.keys().find(|k| miss_t(k)) {
+            return bad_arg!("pending :latest rollback for {k:?}");
+        }
+        for v in rb0.pending_pool_upserts.values() {
+            let k = pend_req(v).0["template_name"].as_str().unwrap_or("");
+            chk!(!miss_t(k), bad_arg!("pending pool upsert for {k:?}"));
+        }
         let ctx = RebuildCtx {
             client: self,
             io: (&store, lock.as_ref(), &cluster),
@@ -347,17 +355,17 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
                 clear_pend(ctx, state, sys).await?;
             }
             (!args.dry_run).then(|| record_rebuilt_release(state, r.clone()));
-            ctx.save_state(state)?;
-            r
+            (ctx.save_state(state)?, r).1
         } else if let Some(r) = state.rebuild.rebuilt_releases.iter().rfind(ok).cloned() {
             r
         } else if args.dry_run {
-            let z = ((Uuid::nil(), zero), (args.environment, base), false);
-            mk_rel(&name, z)
+            mk_rel(
+                &name,
+                ((Uuid::nil(), zero), (args.environment, base), false),
+            )
         } else {
             let (jid, r) = build_tpl(ctx, state, (sys, base, args.build_timeout)).await?;
-            job_ids.insert(r.template_name.clone(), jid);
-            r
+            (job_ids.insert(r.template_name.clone(), jid), r).1
         };
         (!rel.release_id.is_nil()).then(|| seed_hash.get_or_insert(rel.content_hash));
         rebuilt.insert(rel.template_name.clone(), rel);
@@ -370,6 +378,7 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
     for (k, r) in &rebuilt {
         (!r.release_id.is_nil()).then(|| cands.insert(k.clone(), r.content_hash));
     }
+    check_pending_upserts(state, &rebuilt, args.dry_run)?;
     if !args.dry_run {
         (*init_rels, _, *init_pools, *init_pols) = ctx.fetch_live(None).await?;
         let gc = ((&init_rels[..], &mut init_pols[..]), (&cands, &mut floors));
@@ -395,10 +404,13 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         ctx.reconfirm_dl(None).await?;
         for &name in &ordered_names {
             if let Some(rel) = rebuilt.get(name) {
-                let rolls = &state.rebuild.pending_latest_rollbacks;
-                let fb = rolls.get(name).map(|e| e.previous_release_id);
-                let inc = state.rebuild.run_incumbents.get(name).map(|s| s.release_id);
-                let Some(prev) = inc.or(fb) else {
+                let rb = &state.rebuild;
+                let fb = rb
+                    .pending_latest_rollbacks
+                    .get(name)
+                    .map(|e| e.previous_release_id);
+                let prev = rb.run_incumbents.get(name).map(|s| s.release_id).or(fb);
+                let Some(prev) = prev else {
                     return unsup!("missing :latest for {name}");
                 };
                 let act = promote_tag(ctx, state, (name, rel, prev)).await?;
@@ -458,9 +470,7 @@ fn capture_snaps(st: &mut UpgradeState, s: SnapIn<'_>, tgts: &LatSet) -> Res<Lat
     let is_l = |r: &&RelRow| r.is_firecracker() && r.tags.iter().any(|x| x == "latest");
     let mp = |r: &RelRow| (r.template_name.clone(), sl(r));
     let mk = || rels.iter().filter(is_l).map(mp).collect();
-    let rb = &st.rebuild;
-    let has_sd = !rb.seed_barriers.is_empty() || !rb.seeded_disk_io_shapes.is_empty();
-    let mid = !rb.completed && (has_sd || !rb.patched_pool_ids.is_empty());
+    let mid = !st.rebuild.completed && !st.rebuild.seed_barriers.is_empty();
     (!mid && st.pending_rebuild_hint().is_none()).then(|| st.rebuild.run_incumbents.clear());
     let prior_map = st.prior_latest_releases.get_or_insert_with(mk);
     let mut live_lat = BTreeSet::new();

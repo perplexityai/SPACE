@@ -69,14 +69,38 @@ pub(super) fn check_no_encryptable_manual(pools: PoolRows<'_>, tpls: &BTreeSet<S
     let msg = |p: &PoolCfg| unsup!("encryptable manual warm pool {} cannot be staged", p.id);
     pools.iter().find(bad).map_or(Ok(()), msg)
 }
+pub(super) fn pend_req(v: &Value) -> (&Value, bool) {
+    let fb = |r| (r, v["pin_autoscale"] != false);
+    v.get("request").map_or((v, true), fb)
+}
+fn up_shape(r: &Value) -> (&str, u32, u32, Option<u32>) {
+    let tn = r["template_name"].as_str().unwrap_or("");
+    let (v, m) = (
+        u32_f(r, "vcpu").unwrap_or(0),
+        u32_f(r, "memory_mib").unwrap_or(0),
+    );
+    (tn, v, m, u32_f(r, "disk_mib"))
+}
+pub(super) fn check_pending_upserts(s: &UpgradeState, rmap: &RebuiltMap, dry: bool) -> Res<()> {
+    for (k, raw) in &s.rebuild.pending_pool_upserts {
+        let (tn, v, m, _) = up_shape(pend_req(raw).0);
+        let ok = rmap.get(tn).is_some_and(|r| {
+            (dry && r.release_id.is_nil()) || *k == format!("{}:{v}:{m}", r.release_id)
+        });
+        chk!(ok, unsup!("pending pool upsert {k} mismatches {tn}"));
+    }
+    Ok(())
+}
 fn is_pinned_auto(st: &UpgradeState, p: &PoolCfg) -> bool {
     let (ps, rb) = ((p.template_release_id, p.vcpu, p.memory_mib), &st.rebuild);
-    let pd = rb.patched_pool_ids.contains(&p.id) && pend_tgt(st, ps).is_some();
+    let pk = format!("{}:{}:{}", ps.0, ps.1, ps.2);
+    let pu = rb.pending_pool_upserts.get(&pk);
+    let pd = rb.patched_pool_ids.contains(&p.id) && pu.is_some_and(|j| pend_req(j).1);
     let f = |x: &FencedPoolShape| {
         x.pool_id == Some(p.id) && (x.template_release_id, x.vcpu, x.memory_mib) == ps
     };
-    let ok = st.fenced_pool_shapes.iter().any(f) || pd;
-    let f_ok = !p.enabled && p.target_ready_slots == 0 && ok;
+    let f_ok =
+        !p.enabled && p.target_ready_slots == 0 && (st.fenced_pool_shapes.iter().any(f) || pd);
     rb.pinned_autoscale_manual_pool_ids.contains(&p.id) || f_ok
 }
 fn reconcile_pins(ctx: Ctx<'_>, st: &mut UpgradeState, pools: PoolRows<'_>) -> Res<()> {
@@ -101,7 +125,7 @@ pub(super) enum WaitTarget {
     Autoscale(String, u32, RebuiltTemplateRelease, u32, u32, Option<u32>),
 }
 enum StageExec {
-    Upsert(Value, Uuid, Option<u32>),
+    Upsert(Value, Uuid, Option<u32>, bool),
     Retire(Uuid),
     WaitAutoscale(RebuiltTemplateRelease, Option<u32>),
 }
@@ -166,7 +190,7 @@ pub(super) async fn apply_seeds(c: Ctx<'_>, st: &mut UpgradeState, a: SeedIn<'_>
             sync_pol_rev(ctx, st, (&k, pols.iter().find(is_k))).await?;
         }
     }
-    let (planned, mut existing_barriers, ps) = plan_seeds(st, env, rmap)?;
+    let (planned, mut existing_barriers, ps) = plan_seeds(ctx, st, env, rmap)?;
     if ctx.args.mode == RebuildTemplatesModeArg::GuestKernel {
         let manuals = manuals_by_shape(pools, st, rmap);
         for pol in pols.iter().filter(|p| p.spec.enabled && p.runtime == "fc") {
@@ -299,7 +323,7 @@ fn barrier_ready(b: &SeedBarrier, live: PoolRows<'_>, rmap: &RebuiltMap) -> bool
         })
     })
 }
-fn plan_seeds(st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<PlanOut> {
+fn plan_seeds(c: Ctx<'_>, st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<PlanOut> {
     let ((rels, pools, pols), (init_pols, custom_io), ((max_iops, max_bw), floors, _)) = *env;
     chk!(!custom_io.is_empty(), Ok(Default::default()));
     let (def_iops, def_bw) = default_disk_io();
@@ -319,9 +343,9 @@ fn plan_seeds(st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<Pl
             let ok = o > 0 && b > 0 && o <= max_iops && b <= max_bw;
             chk!(ok, bad_arg!("disk_io {tpl}@{vcpu}x{mem} ({o}/{b})"));
         }
-        let prior_hash = prior_latest_for(st, &tpl).map(|s| s.content_hash);
+        let prior = prior_latest_for(st, &tpl);
         let m_opt = manuals_map.get(&(tpl.clone(), vcpu, mem));
-        let picked = m_opt.and_then(|m| Some((pick_manual(m, prior_hash)?, m.len() > 1)));
+        let picked = m_opt.and_then(|m| Some((pick_manual(m, prior)?, m.len() > 1)));
         let Some((src, multi)) = picked else { continue };
         let raw_m: Res<Vec<_>> = rows.iter().map(|r| r.match_limits(src, multi)).collect();
         let matched: BTreeSet<_> = raw_m?.into_iter().flatten().collect();
@@ -344,7 +368,7 @@ fn plan_seeds(st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<Pl
         }
         pend_seed.insert(key.clone(), desired);
         let existing = pols.iter().find(|p| p.matches_fc(&tpl, vcpu, mem));
-        check_pol_rev(st, &key, existing)?;
+        check_pol_rev(c, st, &key, existing)?;
         let same_io = |ex: &&WireWarmPoolPolicy| {
             let cur_o = ex.spec.disk_io_max_operations_per_sec.unwrap_or(def_iops);
             let cur_b = ex.spec.disk_io_max_bandwidth_mib_per_sec.unwrap_or(def_bw);
@@ -359,7 +383,8 @@ fn plan_seeds(st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMap) -> Res<Pl
         let seed_min = src.target_ready_slots.max(ex_min);
         let seed_max = seed_min.max(ex_en.map_or(0, |p| p.spec.max_ready_slots));
         let refill = src.refill_per_tick.max(1);
-        let req_ret = retention_floor(rels, &tpl, (prior_hash, Some(rb.content_hash)));
+        let hp = (prior.map(|s| s.content_hash), Some(rb.content_hash));
+        let req_ret = retention_floor(rels, &tpl, hp);
         let pol_ret = ex_en.map_or(0, |p| p.spec.retain_releases.saturating_add(1).max(2));
         let fl = floors.get(&key).copied().unwrap_or(0);
         let ret = req_ret.max(pol_ret).max(fl);
@@ -397,10 +422,13 @@ fn manuals_by_shape<'a>(p: PoolRows<'a>, st: &UpgradeState, r: &RebuiltMap) -> M
     }
     map
 }
-fn pick_manual<'a>(cands: &[&'a PoolCfg], prior: Option<ContentHash>) -> Option<&'a PoolCfg> {
+type OptPrior<'a> = Option<&'a SavedLatestRelease>;
+fn pick_manual<'a>(cands: &[&'a PoolCfg], prior: OptPrior<'_>) -> Option<&'a PoolCfg> {
     let key = |p: &&'a PoolCfg| {
-        let m = prior.is_some() && p.content_hash.parse().ok() == prior;
-        (m, p.created_at.parse().unwrap_or(Timestamp::MIN), p.id)
+        let id_m = prior.is_some_and(|s| p.template_release_id == s.release_id);
+        let h_m = prior.is_some_and(|s| p.content_hash.parse().ok() == Some(s.content_hash));
+        let ts = p.created_at.parse().unwrap_or(Timestamp::MIN);
+        (id_m, h_m, ts, p.id)
     };
     cands.iter().copied().max_by_key(key)
 }
@@ -412,8 +440,7 @@ async fn put_cfg(c: Ctx<'_>, s: &mut UpgradeState, (b, pk, dt): PutIn<'_>) -> Re
     match c.put_dl("/warm-pools", b, Some(dt)).await {
         Ok(x) => Ok(x),
         Err(e) => {
-            let clr = matches!(&e, CliError::Api { status, .. } if *status < 500)
-                && !is_transient_error(&e);
+            let clr = matches!(&e, CliError::Api { status: ..500, .. }) && !is_transient_error(&e);
             if clr && let Some(k) = pk.take() {
                 s.rebuild.pinned_autoscale_shapes.remove(&k);
                 c.save_state(s)?;
@@ -427,8 +454,11 @@ fn u32_f(j: &Value, f: &str) -> Option<u32> {
 }
 fn pend_tgt(st: &UpgradeState, (rid, v, m): (Uuid, u32, u32)) -> Option<u32> {
     let pu = &st.rebuild.pending_pool_upserts;
-    let j = pu.get(&format!("{rid}:{v}:{m}"))?;
-    Some(u32_f(j, "target_ready_slots").unwrap_or(0))
+    u32_f(
+        pend_req(pu.get(&format!("{rid}:{v}:{m}"))?).0,
+        "target_ready_slots",
+    )
+    .or(Some(0))
 }
 async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid> {
     let ((req, (pools, pols), ((tpl, v, m, pin), (rid, dm)), dt), mut pk) = (a, None);
@@ -436,19 +466,24 @@ async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid>
     let m_sh = |p: &&PoolCfg| pool_matches_unencrypted(p, (rid, v, m));
     let ex = pools.iter().find(m_sh);
     if pin {
-        if let Some(p) = ex {
-            s.rebuild.pinned_autoscale_manual_pool_ids.insert(p.id);
-        } else {
-            let k = pk.insert(uk.clone()).clone();
-            s.rebuild.pinned_autoscale_shapes.insert(k);
+        let rb = &mut s.rebuild;
+        match ex {
+            Some(p) => _ = rb.pinned_autoscale_manual_pool_ids.insert(p.id),
+            None => {
+                _ = rb
+                    .pinned_autoscale_shapes
+                    .insert(pk.insert(uk.clone()).clone())
+            }
         }
         c.save_state(s)?;
     }
     let rec = |s: &mut UpgradeState, pk: &mut Option<String>, id| -> Res<()> {
-        let ps = &mut s.rebuild.pinned_autoscale_shapes;
-        pk.take().map(|k| ps.remove(&k));
-        s.rebuild.patched_pool_ids.insert(id);
-        pin.then(|| s.rebuild.pinned_autoscale_manual_pool_ids.insert(id));
+        let rb = &mut s.rebuild;
+        _ = (
+            pk.take().map(|k| rb.pinned_autoscale_shapes.remove(&k)),
+            rb.patched_pool_ids.insert(id),
+        );
+        pin.then(|| rb.pinned_autoscale_manual_pool_ids.insert(id));
         c.save_state(s)
     };
     let r_ns = req.get("namespace").and_then(Value::as_str);
@@ -456,24 +491,27 @@ async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid>
     let has_sl = |p: &PoolCfg| p.ready_slots > 0 || p.warming_slots > 0;
     let pb = |p: &WPol| p.spec.enabled && p.matches_fc(tpl, v, m) && p.spec.disk_mib != dm;
     let ex_dr = |p: &PoolCfg| (p.enabled && bad_sh(p)) || (!p.enabled && has_sl(p));
-    let drain = ex.map_or_else(|| pols.iter().any(pb), ex_dr);
-    if drain {
+    if ex.map_or_else(|| pols.iter().any(pb), ex_dr) {
         if ex.is_none_or(|p| p.enabled) {
             let pu = &mut s.rebuild.pending_pool_upserts;
-            pu.entry(uk.clone()).or_insert_with(|| req.clone());
+            pu.entry(uk.clone())
+                .or_insert_with(|| json!({ "request": req, "pin_autoscale": pin }));
             c.save_state(s)?;
             let mut dr = req.clone();
             if let Some(m) = dr.as_object_mut() {
-                m.insert("enabled".into(), false.into());
-                m.insert("target_ready_slots".into(), 0.into());
+                m.extend([
+                    ("enabled".into(), false.into()),
+                    ("target_ready_slots".into(), 0.into()),
+                ]);
             }
             let u = put_cfg(c, s, (&dr, &mut pk, dt)).await?;
             rec(s, &mut pk, u.id)?;
         }
-        while {
+        loop {
             let lp: Vec<PoolCfg> = c.get_opt("/warm-pools", Some(dt)).await?;
-            lp.iter().filter(m_sh).any(has_sl)
-        } {
+            if !lp.iter().filter(m_sh).any(has_sl) {
+                break;
+            }
             c.sleep(POOL_POLL.min(rem_dl(dt.0, dt.1)?)).await?;
         }
     }
@@ -491,7 +529,7 @@ pub(super) async fn stage_pools(c: Ctx<'_>, s: &mut UpgradeState, a: StageIn<'_>
     let manuals_map = manuals_by_shape(pools, s, rmap);
     let mut stages = Vec::new();
     for ((tpl, vcpu, mem), candidates) in &manuals_map {
-        let prior = prior_latest_for(s, tpl).map(|x| x.content_hash);
+        let prior = prior_latest_for(s, tpl);
         if let (Some(rebuilt), Some(src)) = (rmap.get(tpl), pick_manual(candidates, prior)) {
             let is_c = |p: &&WireWarmPoolPolicy| p.spec.enabled && p.matches_fc(tpl, *vcpu, *mem);
             let pol_m = pols.iter().find(is_c).map_or(0, |p| p.spec.min_ready_slots);
@@ -499,31 +537,36 @@ pub(super) async fn stage_pools(c: Ctx<'_>, s: &mut UpgradeState, a: StageIn<'_>
             let target = src.target_ready_slots.max(pol_m).max(pt);
             let sl = (target, src.refill_per_tick, src.max_warming_slots);
             let up = pool_upsert_json(rebuilt, ((*vcpu, *mem, src.disk_mib), sl, &src.namespace));
-            let ex = StageExec::Upsert(up, rebuilt.release_id, src.disk_mib);
+            let ex = StageExec::Upsert(up, rebuilt.release_id, src.disk_mib, false);
             stages.push(("clone_manual", (tpl.as_str(), *vcpu, *mem, target), ex));
         }
     }
     for pol in pols.iter().filter(|p| p.spec.enabled && p.runtime == "fc") {
         let (sp, n) = (&pol.spec, pol.spec.template_name.as_str());
-        let sh_k = (n.to_string(), sp.vcpu, sp.memory_mib);
-        if !manuals_map.contains_key(&sh_k)
-            && let Some(r) = rmap.get(n)
+        let pu = &s.rebuild.pending_pool_upserts;
+        let mp = |r: &RebuiltTemplateRelease| {
+            let uk = format!("{}:{}:{}", r.release_id, sp.vcpu, sp.memory_mib);
+            pu.get(&uk).is_some_and(|j| !pend_req(j).1)
+        };
+        if !manuals_map.contains_key(&(n.into(), sp.vcpu, sp.memory_mib))
+            && let Some(r) = rmap.get(n).filter(|r| !mp(r))
             && let Some((act, t, ex)) = stage_auto(ctx, s, (sp, r), (rels, pools))?
         {
             stages.push((act, (n, sp.vcpu, sp.memory_mib, t), ex));
         }
     }
-    for (k, req) in &s.rebuild.pending_pool_upserts {
-        let tn = req["template_name"].as_str().unwrap_or("");
-        let v = u32_f(req, "vcpu").unwrap_or(0);
-        let m = u32_f(req, "memory_mib").unwrap_or(0);
-        if let Some(r) = rmap.get(tn)
-            && *k == format!("{}:{v}:{m}", r.release_id)
-            && !stages.iter().any(|x| (x.1.0, x.1.1, x.1.2) == (tn, v, m))
-        {
-            let (rk, dm) = (r.release_id, u32_f(req, "disk_mib"));
-            let t = pend_tgt(s, (rk, v, m)).unwrap_or(0);
-            let ex = StageExec::Upsert(req.clone(), rk, dm);
+    check_pending_upserts(s, rmap, ctx.args.dry_run)?;
+    for raw in s.rebuild.pending_pool_upserts.values() {
+        let ((req, pin), (tn, v, m, dm)) = (pend_req(raw), up_shape(pend_req(raw).0));
+        let r = &rmap[tn];
+        if let Some(ex_s) = stages.iter().find(|x| (x.1.0, x.1.1, x.1.2) == (tn, v, m)) {
+            let want = (r.release_id, dm, pin);
+            let u_ok = matches!(&ex_s.2, StageExec::Upsert(_, id, d, p) if (*id, *d, *p) == want);
+            let ok = (ctx.args.dry_run && r.release_id.is_nil()) || u_ok;
+            chk!(ok, unsup!("pending pool upsert conflicts with {tn}"));
+        } else {
+            let t = u32_f(req, "target_ready_slots").unwrap_or(0);
+            let ex = StageExec::Upsert(req.clone(), r.release_id, dm, pin);
             let sh = (r.template_name.as_str(), v, m, t);
             stages.push(("resume_pool_upsert", sh, ex));
         }
@@ -536,9 +579,8 @@ pub(super) async fn stage_pools(c: Ctx<'_>, s: &mut UpgradeState, a: StageIn<'_>
         if !ctx.args.dry_run {
             ctx.check_interrupted()?;
             match &exec {
-                StageExec::Upsert(req, rid, disk_mib) => {
-                    let pin = action != "clone_manual";
-                    let sp = ((tpl, vcpu, mem, pin), (*rid, *disk_mib));
+                StageExec::Upsert(req, rid, disk_mib, pin) => {
+                    let sp = ((tpl, vcpu, mem, *pin), (*rid, *disk_mib));
                     let id = exec_upsert(ctx, s, (req, (pools, pols), sp, (dl, &st_tmo))).await?;
                     pool_id = Some(id);
                     let wt = || WaitTarget::Pool(label, target, id, *disk_mib);
@@ -571,7 +613,8 @@ fn stage_auto(ctx: Ctx<'_>, st: &UpgradeState, (s, r): AutoPol<'_>, lp: LiveRP<'
         let sl = (tgt, s.refill_per_tick, s.max_warming_slots);
         let ns = ex.map_or("", |p| p.namespace.as_str());
         let up = pool_upsert_json(r, ((s.vcpu, s.memory_mib, s.disk_mib), sl, ns));
-        Some((act, tgt, StageExec::Upsert(up, r.release_id, s.disk_mib)))
+        let ex = StageExec::Upsert(up, r.release_id, s.disk_mib, true);
+        Some((act, tgt, ex))
     };
     let pt = pend_tgt(st, k).unwrap_or(0);
     match ctx.args.mode {
