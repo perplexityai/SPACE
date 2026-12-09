@@ -57,7 +57,7 @@ pub(super) struct WireTemplateRelease {
     pub(super) created_at: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PolicyOperation {
     State(EnvironmentReference, PolicyEnvironmentState, bool),
     Memory(EnvironmentReference, bool, bool),
@@ -713,11 +713,20 @@ impl CandidatePoolScope {
             .filter_map(|id| by_id.get(id))
             .map(|r| (&r.template_name, strip_sha256(&r.content_hash)))
             .collect();
+        // A zero-slot `PUT /warm-pools` on a candidate also writes disabled configs to sibling
+        // releases sharing the same `(template_name, content_hash)` (`upsert_manual_config`), so
+        // withhold manual fencing whenever any out-of-scope release shares that digest.
+        let out_of_scope_digests: BTreeSet<(&TemplateName, &str)> = releases
+            .iter()
+            .filter(|r| !explicit_candidates.contains(&r.id))
+            .map(|r| (&r.template_name, strip_sha256(&r.content_hash)))
+            .collect();
         let is_safe_standalone = |id: Uuid| {
             !excluded_release_ids.contains(&id)
                 && !inferred_twin_ids.contains(&id)
                 && !by_id.get(&id).is_some_and(|r| {
-                    excluded_digests.contains(&(&r.template_name, strip_sha256(&r.content_hash)))
+                    let key = (&r.template_name, strip_sha256(&r.content_hash));
+                    excluded_digests.contains(&key) || out_of_scope_digests.contains(&key)
                 })
         };
 

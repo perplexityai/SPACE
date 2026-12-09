@@ -305,6 +305,9 @@ impl UpgradeState {
             if !seen_shapes.insert(key) {
                 continue;
             }
+            if candidate_releases.contains(&fenced.template_release_id) {
+                continue;
+            }
             if let Some(auto_pool) = self.saved_autoscaler_warm_pools.iter().find(|p| {
                 !p.encryptable
                     && (p.template_release_id, p.vcpu, p.memory_mib)
@@ -319,13 +322,11 @@ impl UpgradeState {
                 }
                 continue;
             }
-            if !candidate_releases.contains(&fenced.template_release_id)
-                && let Some(policy) = effective_policies.iter().find(|p| {
-                    p.enabled
-                        && p.template_name == fenced.template_name
-                        && (p.vcpu, p.memory_mib) == (fenced.vcpu, fenced.memory_mib)
-                })
-            {
+            if let Some(policy) = effective_policies.iter().find(|p| {
+                p.enabled
+                    && p.template_name == fenced.template_name
+                    && (p.vcpu, p.memory_mib) == (fenced.vcpu, fenced.memory_mib)
+            }) {
                 if policy.min_ready_slots > 0 {
                     warnings.push(format!(
                         "restoring fenced autoscaler shape {} ({} vCPU / {} MiB) on release {} via warm-pool upsert restores slots under manual ownership because the Admin API exposes no endpoint to return ownership to autoscaler",
@@ -712,66 +713,72 @@ impl AdminClient {
     /// rollback mutation runs (`GET` `Allow` check in `--dry-run`, returning
     /// `Ok(false)` when a `405` omits `Allow`; `:probe` fallback in live mode).
     pub(super) async fn verify_retire_endpoint(&self, dry_run: bool) -> Result<bool, CliError> {
-        let get_url = warm_pool_retire_url(&self.base_url, Uuid::nil());
         let budget = Duration::from_secs(30);
-        let resp = tokio::time::timeout(budget, self.http.get(get_url).timeout(budget).send())
-            .await
-            .map_err(|_| CliError::Transport("warm-pool retire probe timed out".into()))?
-            .map_err(|err| CliError::Transport(err.to_string()))?;
-        let status = resp.status();
-        if status.as_u16() == 404 {
-            return Err(unsupported_retire_error("HTTP 404"));
-        }
-        if status.as_u16() == 405
-            && let Some(allow) = resp
-                .headers()
-                .get(reqwest::header::ALLOW)
-                .and_then(|v| v.to_str().ok())
-        {
-            if allow
-                .split(',')
-                .any(|m| m.trim().eq_ignore_ascii_case("POST"))
+        tokio::time::timeout(budget, async {
+            let get_url = warm_pool_retire_url(&self.base_url, Uuid::nil());
+            let resp = self
+                .http
+                .get(get_url)
+                .send()
+                .await
+                .map_err(|err| CliError::Transport(err.to_string()))?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Err(unsupported_retire_error("HTTP 404"));
+            }
+            if status.as_u16() == 405
+                && let Some(allow) = resp
+                    .headers()
+                    .get(reqwest::header::ALLOW)
+                    .and_then(|v| v.to_str().ok())
             {
+                if allow
+                    .split(',')
+                    .any(|m| m.trim().eq_ignore_ascii_case("POST"))
+                {
+                    return Ok(true);
+                }
+                return Err(unsupported_retire_error(&format!("Allow: {allow}")));
+            }
+            if !status.is_success() && status.as_u16() != 405 {
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|err| CliError::Transport(err.to_string()))?;
+                return Err(CliError::Api {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+            if status.is_success() {
                 return Ok(true);
             }
-            return Err(unsupported_retire_error(&format!("Allow: {allow}")));
-        }
-        if !status.is_success() && status.as_u16() != 405 {
-            let body = tokio::time::timeout(budget, resp.text())
-                .await
-                .map_err(|_| CliError::Transport("warm-pool retire probe timed out".into()))?
-                .map_err(|err| CliError::Transport(err.to_string()))?;
-            return Err(CliError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        if status.is_success() {
-            return Ok(true);
-        }
-        if dry_run {
-            return Ok(false);
-        }
-        let probe_url = format!(
-            "{}{ADMIN_API_PREFIX}/warm-pools/{}:probe",
-            self.base_url,
-            Uuid::nil()
-        );
-        match self
-            .send_write(self.http.post(probe_url), None, WARM_POOL_CHECK)
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(CliError::Api { status: 404, body })
-                if body.contains("unknown warm-pool action") =>
-            {
-                Ok(true)
+            if dry_run {
+                return Ok(false);
             }
-            Err(CliError::Api {
-                status: 404 | 405, ..
-            }) => Err(unsupported_retire_error("action route missing")),
-            Err(other) => Err(other),
-        }
+            let probe_url = format!(
+                "{}{ADMIN_API_PREFIX}/warm-pools/{}:probe",
+                self.base_url,
+                Uuid::nil()
+            );
+            match self
+                .send_write(self.http.post(probe_url), None, WARM_POOL_CHECK)
+                .await
+            {
+                Ok(_) => Ok(true),
+                Err(CliError::Api { status: 404, body })
+                    if body.contains("unknown warm-pool action") =>
+                {
+                    Ok(true)
+                }
+                Err(CliError::Api {
+                    status: 404 | 405, ..
+                }) => Err(unsupported_retire_error("action route missing")),
+                Err(other) => Err(other),
+            }
+        })
+        .await
+        .map_err(|_| CliError::Transport("warm-pool retire probe timed out".into()))?
     }
 }
 

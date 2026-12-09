@@ -17,9 +17,9 @@ use super::{
         tests::{BUILDER_B, CLUSTER_B, E2, WORKER_A, env_ref, new_state, uid},
     },
     plan::{
-        CampaignScope, CandidatePoolScope, WireTemplateRelease, classify_template_campaign_scope,
-        plan_campaigns, plan_policy_restore, plan_template_tags, validate_reason,
-        validate_state_tags,
+        CampaignScope, CandidatePoolScope, PolicyOperation, WireTemplateRelease,
+        classify_template_campaign_scope, plan_campaigns, plan_policy_restore, plan_template_tags,
+        validate_reason, validate_state_tags,
     },
     report::{
         CampaignPhase, RollbackOutcome, RollbackReport, WireCampaign, render_rollback_report,
@@ -232,14 +232,44 @@ fn rollback_validation_policy_and_campaign_planning() {
         assert!(plan_policy_restore(&bad, &live, e1, None, false, &mut vec![]).is_err());
     }
 
-    // Valid policy restore chains unretire -> default -> block target cleanly.
+    // Valid policy restore chains deprecate -> unretire -> default -> block target in order.
+    let live_blocked_retired: UpgradePolicy = serde_json::from_value(json!({
+        "generation": 4,
+        "default_environment_ref": E1,
+        "legacy_unbound_allowed": false,
+        "environments": [
+            { "environment_ref": E0, "state": "blocked", "memory_retired": true },
+            { "environment_ref": E1, "state": "allowed", "memory_retired": false },
+        ]
+    }))
+    .unwrap();
     let baseline = snap(Some(E0), true, &[(E0, Allowed, false)]);
     let mut warnings = Vec::new();
-    let plan = plan_policy_restore(&baseline, &live, e1, None, true, &mut warnings).unwrap();
+    let plan = plan_policy_restore(
+        &baseline,
+        &live_blocked_retired,
+        e1,
+        None,
+        true,
+        &mut warnings,
+    )
+    .unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("legacy_unbound_allowed"));
     assert_eq!(plan.restored_default, Some(env_ref(E0)));
     assert!(plan.blocking_envs().contains(&env_ref(E1)));
+    assert_eq!(
+        plan.pre_tag_ops,
+        vec![
+            PolicyOperation::State(env_ref(E0), Deprecated, false),
+            PolicyOperation::Memory(env_ref(E0), false, false),
+            PolicyOperation::Default(env_ref(E0), true),
+        ]
+    );
+    assert_eq!(
+        plan.post_pool_disable_ops,
+        vec![PolicyOperation::State(env_ref(E1), Blocked, true)]
+    );
     let dry = plan.dry_run_report();
     assert_eq!(dry.outcome, RollbackOutcome::Planned);
     assert_eq!(dry.final_generation, 4 + dry.steps.len() as u64);
@@ -310,6 +340,25 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
     assert_eq!(rest_warnings.len(), 1);
     assert!(rest_warnings[0].contains("manual ownership"));
 
+    // Fenced autoscaler pool on a candidate release is not restored even if captured earlier.
+    let mut cand_auto_st = new_state();
+    cand_auto_st
+        .saved_autoscaler_warm_pools
+        .push(saved_pool(POOL_E1, REL_E1, HASH_E1, 2));
+    cand_auto_st.fenced_pool_shapes.push(FencedPoolShape {
+        template_name: "seed".parse().unwrap(),
+        template_release_id: uid(REL_E1),
+        vcpu: 2,
+        memory_mib: 2048,
+        disk_mib: None,
+        namespace: Some("sandboxes".into()),
+    });
+    let mut cand_warnings = Vec::new();
+    let cand_restorable =
+        cand_auto_st.restorable_warm_pools(&BTreeSet::from([uid(REL_E1)]), &[], &mut cand_warnings);
+    assert!(cand_restorable.is_empty());
+    assert!(cand_warnings.is_empty());
+
     // Scale-from-zero fenced shape emits a warning instead of fabricating a 0-slot restore.
     let mut sfz_st = new_state();
     sfz_st.fenced_pool_shapes.push(FencedPoolShape {
@@ -373,6 +422,21 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
         inferred.release_ids.contains(&uid(REL_TWIN_E1))
             && !inferred.standalone_release_ids.contains(&uid(REL_TWIN_E1))
     );
+    // Original candidate with an unrecorded newer sibling stays eligible for retirement
+    // (`release_ids`) but is withheld from manual fencing (`standalone_release_ids`).
+    let mut orig_cand_st = new_state();
+    orig_cand_st.rebuilt_release_ids = vec![uid(REL_ORIG)];
+    let orig_sc = CandidatePoolScope::from_releases(
+        &orig_cand_st,
+        e1,
+        CampaignScope::default(),
+        &[],
+        &wire_rels,
+    );
+    assert!(
+        orig_sc.release_ids.contains(&uid(REL_ORIG))
+            && !orig_sc.standalone_release_ids.contains(&uid(REL_ORIG))
+    );
 
     // Template tag planning: unchanged on digest match, planned when moved, conflict when temporary tag moved.
     let conflict_rels: Vec<WireTemplateRelease> = serde_json::from_value(json!([
@@ -426,9 +490,14 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
 
 #[tokio::test]
 async fn verify_retire_endpoint_handles_allow_404_and_probe() {
+    use axum::extract::Path;
+
     let app_allow = Router::new().route(
         &format!("{ADMIN_API_PREFIX}/warm-pools/{{id}}"),
-        get(|| async {
+        get(|Path(id): Path<String>| async move {
+            if !id.ends_with(":retire") {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             (
                 StatusCode::METHOD_NOT_ALLOWED,
                 [(ALLOW, HeaderValue::from_static("POST"))],
@@ -443,7 +512,12 @@ async fn verify_retire_endpoint_handles_allow_404_and_probe() {
 
     let app_404 = Router::new().route(
         &format!("{ADMIN_API_PREFIX}/warm-pools/{{id}}"),
-        get(|| async { StatusCode::NOT_FOUND }),
+        get(|Path(id): Path<String>| async move {
+            if !id.ends_with(":retire") {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            StatusCode::NOT_FOUND
+        }),
     );
     with_server(app_404, |client| async move {
         assert!(matches!(
@@ -455,8 +529,18 @@ async fn verify_retire_endpoint_handles_allow_404_and_probe() {
 
     let app_no_allow = Router::new().route(
         &format!("{ADMIN_API_PREFIX}/warm-pools/{{id}}"),
-        get(|| async { StatusCode::METHOD_NOT_ALLOWED })
-            .post(|| async { (StatusCode::NOT_FOUND, "unknown warm-pool action") }),
+        get(|Path(id): Path<String>| async move {
+            if !id.ends_with(":retire") {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            StatusCode::METHOD_NOT_ALLOWED
+        })
+        .post(|Path(id): Path<String>| async move {
+            if !id.ends_with(":probe") {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "unexpected action");
+            }
+            (StatusCode::NOT_FOUND, "unknown warm-pool action")
+        }),
     );
     with_server(app_no_allow, |client| async move {
         assert!(!client.verify_retire_endpoint(true).await.unwrap());
