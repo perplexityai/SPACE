@@ -308,9 +308,26 @@ pub(super) async fn fence_releases(
             ctx.store.path().display()
         )));
     }
-    let drill_ids: BTreeSet<Uuid> = initial_state
+    let st_ref = initial_state.as_ref();
+    let drill_ids: BTreeSet<Uuid> = st_ref
         .into_iter()
-        .flat_map(|s| s.drill_release_ids)
+        .flat_map(|s| s.drill_release_ids.iter().copied())
+        .collect();
+    let saved_manuals: BTreeSet<(Uuid, u32, u32)> = st_ref
+        .into_iter()
+        .flat_map(|s| &s.saved_warm_pools)
+        .map(|p| (p.template_release_id, p.vcpu, p.memory_mib))
+        .collect();
+    let pending_fences: BTreeMap<_, _> = initial_state
+        .into_iter()
+        .flat_map(|s| s.fenced_pool_shapes)
+        .filter(|x| x.pool_id.is_none())
+        .map(|x| {
+            (
+                (x.template_release_id, x.vcpu, x.memory_mib),
+                (x.disk_mib, x.namespace),
+            )
+        })
         .collect();
     let releases = ctx.client.fetch_template_releases().await?;
     let policies = ctx.client.fetch_saved_policies().await?;
@@ -337,7 +354,15 @@ pub(super) async fn fence_releases(
                 disabled_pool_ids.push(pool.id);
             }
             if pool.managed_by == WarmPoolConfigOwner::Manual {
-                manual_shapes.insert((pool.vcpu, pool.memory_mib));
+                let k = (release.id, pool.vcpu, pool.memory_mib);
+                let retry = pending_fences.contains_key(&k)
+                    && !saved_manuals.contains(&k)
+                    && !pool.enabled
+                    && pool.target_ready_slots == 0
+                    && !pool.encryptable;
+                if !retry {
+                    manual_shapes.insert((pool.vcpu, pool.memory_mib));
+                }
             } else if !pool.encryptable {
                 let ns = (!pool.namespace.is_empty()).then(|| pool.namespace.clone());
                 candidate_shapes.insert((pool.vcpu, pool.memory_mib), (pool.disk_mib, ns));
@@ -361,6 +386,13 @@ pub(super) async fn fence_releases(
                 candidate_shapes
                     .entry((policy.vcpu, policy.memory_mib))
                     .or_insert((policy.disk_mib, None));
+            }
+        }
+        for (&(rid, vcpu, memory_mib), (disk_mib, ns)) in &pending_fences {
+            if rid == release.id {
+                candidate_shapes
+                    .entry((vcpu, memory_mib))
+                    .or_insert((*disk_mib, ns.clone()));
             }
         }
         let warm_pools_url = ctx.client.admin_url("/warm-pools");

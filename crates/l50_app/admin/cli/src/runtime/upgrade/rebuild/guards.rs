@@ -78,10 +78,10 @@ pub(super) fn is_transient_error(err: &CliError) -> bool {
 type ReqFn<'a> = &'a mut dyn FnMut() -> RequestBuilder;
 type ValVec = Vec<Value>;
 impl RebuildCtx<'_> {
-    pub(super) async fn retry(&self, m: bool, dl: Option<GetDl<'_>>, mk: ReqFn<'_>) -> Res<String> {
+    pub(super) async fn retry(&self, m: u8, dl: Option<GetDl<'_>>, mk: ReqFn<'_>) -> Res<String> {
         for attempt in 0..=TRANSIENT_RETRIES {
             self.check_interrupted()?;
-            if m {
+            if m > 0 {
                 Box::pin(self.reconfirm_dl(dl)).await?;
             }
             let res = match dl {
@@ -90,6 +90,7 @@ impl RebuildCtx<'_> {
             };
             match res {
                 Ok(raw) => return Ok(raw),
+                Err(CliError::Api { status: 404, .. }) if m == 2 => return Ok(String::new()),
                 Err(e) if attempt < TRANSIENT_RETRIES && is_transient_error(&e) => {
                     let rem = dl.map_or(Ok(BUILD_POLL), |(d, t)| rem_dl(d, t))?;
                     self.sleep(BUILD_POLL.min(rem)).await?;
@@ -102,7 +103,7 @@ impl RebuildCtx<'_> {
     pub(super) async fn get_opt<T: De>(&self, p: &str, dl: OptDl<'_>) -> Res<T> {
         let u = self.client.admin_url(p);
         let mut mk = || self.client.http.get(&u);
-        decode(&self.retry(false, dl, &mut mk).await?, p)
+        decode(&self.retry(0, dl, &mut mk).await?, p)
     }
     pub(super) async fn put_1<B: Serialize, T: De>(&self, p: &str, b: &B) -> Res<T> {
         self.check_interrupted()?;
@@ -113,7 +114,7 @@ impl RebuildCtx<'_> {
     pub(super) async fn put_dl<B: Serialize, T: De>(&self, p: &str, b: &B, d: OptDl<'_>) -> Res<T> {
         let u = self.client.admin_url(p);
         let mut mk = || self.client.http.put(&u).json(b);
-        decode(&self.retry(true, d, &mut mk).await?, p)
+        decode(&self.retry(1, d, &mut mk).await?, p)
     }
     pub(super) async fn write_pol(&self, s: &mut UpgradeState, a: PolWrite<'_>) -> Res<WPol> {
         let (k, (r, w), d) = a;
@@ -130,10 +131,7 @@ impl RebuildCtx<'_> {
     pub(super) async fn retire_dl(&self, id: Uuid, dl: OptDl<'_>) -> Res<()> {
         let u = warm_pool_retire_url(&self.client.base_url, id);
         let mut mk = || self.client.http.post(&u);
-        match self.retry(true, dl, &mut mk).await {
-            Ok(_) | Err(CliError::Api { status: 404, .. }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.retry(2, dl, &mut mk).await.map(|_| ())
     }
 }
 pub(super) fn retention_floor(rels: RelRows<'_>, tpl: &str, (inc, cand): HashPair) -> u32 {
