@@ -183,6 +183,11 @@ pub(crate) static EXTERNAL_ACTIVATION_SINCE_SQL: LazyLock<String> = LazyLock::ne
     let fallback_probes = [start, wake, res, roll]
         .into_iter()
         .map(|kind| {
+            let kind_filter = if kind == roll {
+                " AND COALESCE(p.payload_json #> '{rollback,auto_restart}' = 'true'::jsonb, FALSE)"
+            } else {
+                ""
+            };
             format!(
                 "(SELECT 1 FROM public_operations p \
                   WHERE p.org_id = s.org_id \
@@ -192,7 +197,7 @@ pub(crate) static EXTERNAL_ACTIVATION_SINCE_SQL: LazyLock<String> = LazyLock::ne
                     AND p.state = '{ok}' \
                     AND COALESCE(p.completed_at, p.requested_at) >= $3 \
                     AND (p.requested_at >= $3 \
-                         OR NOT COALESCE(p.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE)) \
+                         OR NOT COALESCE(p.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE)){kind_filter} \
                   ORDER BY COALESCE(p.completed_at, p.requested_at) DESC \
                   LIMIT 1) IS NOT NULL"
             )

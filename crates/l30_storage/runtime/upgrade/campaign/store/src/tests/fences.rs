@@ -59,7 +59,7 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
         (Start, OkSt, disp, &j0, &j0, None, OpNone, OpOk),
         (Stop, OkSt, mid, &j0, &jd, None, OpNone, OpNone),
         (Roll, OkSt, mid, &ja, &j0, None, OpNone, OpOk),
-        (Roll, OkSt, mid, &j0, &j0, None, OpOk, OpOk),
+        (Roll, OkSt, mid, &j0, &j0, None, OpOk, OpNone),
         (Stop, OkSt, mid, &j0, &j0, Some(&j0), OpNone, OpOk),
         (Stop, OkSt, mid, &j0, &j0, Some(&jd), OpOk, OpOk),
         (Del, OkSt, disp, &j0, &j0, None, OpOk, OpNone),
