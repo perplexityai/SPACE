@@ -351,6 +351,17 @@ impl KubernetesSubstrate {
         tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
             .await
             .db_context("failed to set node-held settlement pool cleanup statement timeout")?;
+        // Lock `sandboxes` before checking `sandbox_k8s_executions` and
+        // deleting claimed warm-pool slots so a concurrent activation cannot
+        // insert a new active execution and claim a slot between the check and
+        // the delete, preserving `sandboxes -> sandbox_k8s_executions ->
+        // kubernetes_pool_slots` lock order.
+        let _lifecycle_lock =
+            pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut tx, candidate.sandbox_id)
+                .await
+                .db_context(
+                    "failed to lock sandbox lifecycle before node-held settlement pool cleanup",
+                )?;
         let has_active_execution = k8s_executions::exists(&mut tx, candidate.sandbox_id)
             .await
             .map_err(|SandboxStoreError::Database(error)| error)
