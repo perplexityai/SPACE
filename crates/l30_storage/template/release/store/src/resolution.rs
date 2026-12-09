@@ -118,7 +118,7 @@ pub fn resolved_release_sql(template_name: &str, hash: &str, initial_environment
                      WHERE resolve_any.template_name = resolve_r.template_name
                        AND resolve_any.hash IN {candidate_spellings}))
             AND resolve_s.state IS DISTINCT FROM 'blocked'
-            AND resolve_s.retired_at IS NULL
+            AND (to_jsonb(resolve_s) ->> 'retired_at') IS NULL
             AND (resolve_k.is_default
                  OR resolve_k.is_original
                  OR resolve_s.state IN ('allowed', 'deprecated'))

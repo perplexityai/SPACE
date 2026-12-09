@@ -771,5 +771,28 @@ async fn retirement_reads_follow_runtime_environment_states() -> TestResult {
         .map(|row| row.environment_ref)
         .collect();
     assert_eq!(unretired, vec![active.to_string()]);
+
+    // Pre-migration schema (before runtime_environment_states.retired_at exists):
+    // every read degrades cleanly and treats rows as unretired.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_states
+         DROP COLUMN retired_at, DROP COLUMN retired_by_user_id, DROP COLUMN retired_reason"
+    ))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        list_unretired_within(&db.pool, None).await?,
+        vec![active, state_retired]
+    );
+    assert_eq!(
+        upgrade_edges_certified(&db.pool, &[(active, target), (state_retired, target)]).await?,
+        [true, true]
+    );
+    assert!(
+        retired_among(&db.pool, &[active.to_string(), state_retired.to_string()])
+            .await?
+            .is_empty()
+    );
+    assert_eq!(unretired_environments(&db.pool).await?.len(), 2);
     Ok(())
 }

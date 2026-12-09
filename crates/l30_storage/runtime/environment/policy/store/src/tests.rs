@@ -754,11 +754,22 @@ async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversi
         retire_committed(p, e3, "retire unknown").await,
         Err(E::UnknownState { environment, .. }) if environment == e3
     ));
+    sqlx::query(sql!(
+        "DELETE FROM runtime_environment_states WHERE environment_ref = $1"
+    ))
+    .bind(e3.to_string())
+    .execute(p)
+    .await?;
 
     // Blocked + memory_retired = true -> succeeds, stamps metadata, bumps generation.
     let gen_before = set_state_committed(p, e1, S::Blocked).await?;
+    let state_change_before = get_record(p).await?.environment_changes[&e1].clone();
     let gen_after = retire_committed(p, e1, "eol retirement").await?;
     assert_eq!(gen_after, gen_before + 1);
+    assert_eq!(
+        get_record(p).await?.environment_changes[&e1],
+        state_change_before
+    );
 
     let (retired_at, retired_by, retired_reason): (
         Option<time::OffsetDateTime>,
@@ -809,6 +820,8 @@ async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversi
         retire_committed(p, e4, "pre-migration").await,
         Err(E::SchemaNotMigrated)
     ));
+    // set_environment_state still works on a pre-migration schema without retired_at.
+    assert!(set_state_committed(p, e4, S::Deprecated).await.is_ok());
 
     // Missing singleton policy row -> PolicyRowMissing.
     sqlx::query(sql!("DELETE FROM runtime_environment_policy"))

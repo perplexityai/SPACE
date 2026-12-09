@@ -114,7 +114,7 @@ pub async fn list_unretired_within(
          FROM runtime_environments re
          LEFT JOIN runtime_environment_states s
            ON s.environment_ref = re.environment_ref
-         WHERE s.retired_at IS NULL
+         WHERE (to_jsonb(s) ->> 'retired_at') IS NULL
            AND ($1::TEXT[] IS NULL OR re.environment_ref = ANY($1::TEXT[]))
          ORDER BY re.environment_ref"
     ))
@@ -158,7 +158,7 @@ pub async fn upgrade_edges_certified(
              LEFT JOIN runtime_environment_states s
                ON s.environment_ref = re.environment_ref
              WHERE re.environment_ref = edge.source
-               AND s.retired_at IS NULL
+               AND (to_jsonb(s) ->> 'retired_at') IS NULL
                AND edge.target = ANY(re.upgrade_edges)
          )"
     ))
@@ -185,9 +185,9 @@ pub async fn retired_among(
     environments: &[String],
 ) -> Result<BTreeSet<String>, DbError> {
     let retired = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT environment_ref
-         FROM runtime_environment_states
-         WHERE environment_ref = ANY($1) AND retired_at IS NOT NULL"
+        "SELECT s.environment_ref
+         FROM runtime_environment_states s
+         WHERE s.environment_ref = ANY($1) AND (to_jsonb(s) ->> 'retired_at') IS NOT NULL"
     ))
     .bind(environments)
     .fetch_all(executor.into_sqlx())
@@ -221,7 +221,7 @@ pub async fn unretired_environments(
            FROM runtime_environments re
            LEFT JOIN runtime_environment_states s
              ON s.environment_ref = re.environment_ref
-          WHERE s.retired_at IS NULL
+          WHERE (to_jsonb(s) ->> 'retired_at') IS NULL
           ORDER BY re.environment_ref"
     ))
     .fetch_all(executor.into_sqlx())

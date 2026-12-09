@@ -883,7 +883,7 @@ fn environment_gate_sql(refusal: &str, refs_param: &str, runtime_digests_param: 
                     WHEN base_gate.refusal IS NULL
                     THEN NULL
                     WHEN bound_env.environment = ANY(COALESCE(nss.known_environment_refs, ARRAY[]::TEXT[]))
-                         AND res.retired_at IS NULL
+                         AND (to_jsonb(res) ->> 'retired_at') IS NULL
                          AND nss.execution_policy IS NOT NULL
                          AND nss.execution_policy_received_at + (nss.stale_after - nss.observed_at) > NOW()
                          AND nss.execution_policy->'schema_version' IN ('1'::jsonb, '2'::jsonb)
