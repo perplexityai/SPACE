@@ -587,6 +587,12 @@ async fn settle_pending_builds(
             continue;
         }
         if ctx.dry_run {
+            if job.job_id.is_none() && !job.has_live_idempotency_window() {
+                return Err(CliError::Argument(format!(
+                    "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and run --clear-pending --force",
+                    job.idempotency_key
+                )));
+            }
             settled_count += 1;
             continue;
         }
@@ -721,6 +727,11 @@ async fn clear_pending_builds(
                 {
                     return Err(CliError::Argument(format!("active build {job_id}")));
                 }
+                if env.state == Some(TemplateBuildJobState::Succeeded) && !force {
+                    return Err(CliError::Argument(format!(
+                        "build {job_id} succeeded; run --settle-pending to record its release before clearing, or pass --clear-pending --force to discard"
+                    )));
+                }
             } else if status != 404 {
                 return Err(api_error(status, body));
             }
@@ -790,7 +801,14 @@ async fn run_build(
                 pending_jobs.len()
             )));
         }
-        if matched_existing.is_none() {
+        if let Some(matched) = &matched_existing {
+            if matched.job_id.is_none() && !matched.has_live_idempotency_window() {
+                return Err(CliError::Argument(format!(
+                    "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and run --clear-pending --force",
+                    matched.idempotency_key
+                )));
+            }
+        } else {
             ensure_no_live_builds(ctx, &job.release_template_name()).await?;
         }
         let resumed_existing = matched_existing.is_some();
@@ -826,9 +844,7 @@ async fn run_build(
         }
     }
     let release_name = job.release_template_name();
-    if matched_existing.is_none() {
-        ensure_no_live_builds(ctx, &release_name).await?;
-    }
+    ensure_no_live_builds(ctx, &release_name).await?;
     let prior_release_ids: Vec<Uuid> = fetch_releases_before_deadline(ctx)
         .await?
         .into_iter()
