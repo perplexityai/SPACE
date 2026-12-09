@@ -244,6 +244,11 @@ fn rollback_validation_policy_and_campaign_planning() {
     }))
     .unwrap();
     let baseline = snap(Some(E0), true, &[(E0, Allowed, false)]);
+    let mut no_row_warnings = Vec::new();
+    let no_row_plan =
+        plan_policy_restore(&baseline, &live, e1, None, true, &mut no_row_warnings).unwrap();
+    assert_eq!(no_row_plan.restored_default, Some(env_ref(E0)));
+    assert!(no_row_plan.blocking_envs().contains(&env_ref(E1)));
     let mut warnings = Vec::new();
     let plan = plan_policy_restore(
         &baseline,
