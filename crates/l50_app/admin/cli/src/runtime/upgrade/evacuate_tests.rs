@@ -83,7 +83,9 @@ struct EvacMock {
     advance_drains_on_poll: bool,
     undrain_a_on_nodes_call: Option<usize>,
     undrain_a_on_cordon_d: bool,
-    reallow_e0_after_first_drain: bool,
+    reallow_e0_on_nodes_call: Option<usize>,
+    uncordon_d_on_nodes_call: Option<usize>,
+    drain_returns_replacing: bool,
     v2_only: bool,
     fail_d_drain_409: bool,
     cordon_returns_gentle_v1: bool,
@@ -122,6 +124,15 @@ fn evac_router(state: SharedMock) -> Router {
                 && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
             {
                 a.drain_phase = None;
+            }
+            if g.reallow_e0_on_nodes_call == Some(call) {
+                g.e0_state = "allowed";
+                g.generation += 1;
+            }
+            if g.uncordon_d_on_nodes_call == Some(call)
+                && let Some(d) = g.nodes.iter_mut().find(|n| n.id == WORKER_D)
+            {
+                d.cordoned = Some(false);
             }
             let rows: Vec<Value> = g.nodes.iter().map(EvacNode::inv).collect();
             ([(header::DATE, HTTP_NOW)], Json(rows)).into_response()
@@ -168,14 +179,13 @@ fn evac_router(state: SharedMock) -> Router {
                     if g.fail_d_drain_409 && id == WORKER_D {
                         return err_resp(StatusCode::CONFLICT, "heartbeat stale", None);
                     }
-                    let dec = parsed.get("replace_after_terminate") == Some(&json!(false));
+                    let mut dec = parsed.get("replace_after_terminate") == Some(&json!(false));
+                    if std::mem::take(&mut g.drain_returns_replacing) {
+                        dec = false;
+                    }
                     let eng = parsed.get("engine").and_then(Value::as_str).unwrap_or("v1");
                     let mode = parsed.get("mode").and_then(Value::as_str).unwrap_or("forced");
                     g.drain_calls.push((id.to_string(), parsed.clone()));
-                    if g.reallow_e0_after_first_drain && g.drain_calls.len() == 1 {
-                        g.e0_state = "allowed";
-                        g.generation += 1;
-                    }
                     if let Some(n) = g.nodes.iter_mut().find(|n| n.id == id) {
                         n.drain_phase = Some("draining");
                         n.drain_mode = Some(if mode == "gentle" { "gentle" } else { "forced" });
@@ -290,7 +300,18 @@ async fn evacuate_dry_run_gate_v2_fallback_and_cordon_intent() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|n| n["node_id"] == WORKER_A && n["engine"] == "v2")
+                .any(|n| n["node_id"] == WORKER_A
+                    && n["engine"] == "v2"
+                    && n["outcome"] == "started_drain")
+        );
+        assert!(
+            mock.lock()
+                .await
+                .drain_calls
+                .iter()
+                .any(|(id, body)| id == WORKER_A
+                    && body["engine"] == "v2"
+                    && body["hold_seconds"] == 0)
         );
         assert!(
             fb["nodes"]
@@ -298,6 +319,31 @@ async fn evacuate_dry_run_gate_v2_fallback_and_cordon_intent() {
                 .unwrap()
                 .iter()
                 .any(|n| n["node_id"] == WORKER_D && n["outcome"] == "cordoned_fallback")
+        );
+
+        // `:drain` echoing `terminate_decrement_capacity=false` fails `--no-replace-after-terminate`.
+        {
+            let mut g = mock.lock().await;
+            g.v2_only = false;
+            g.fail_d_drain_409 = false;
+            g.nodes[0].drain_phase = None;
+            g.nodes[0].drain_engine = None;
+            g.nodes[0].drain_mode = None;
+            g.drain_returns_replacing = true;
+        }
+        let (dr_rep, _) = run_gate_raw(
+            &c,
+            &format!(
+                "evacuate --node {WORKER_A} --no-replace-after-terminate --environment {E0} --json"
+            ),
+        )
+        .await;
+        assert_eq!(dr_rep["nodes"][0]["outcome"], "failed");
+        assert!(
+            dr_rep["nodes"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("replace_after_terminate")
         );
     })
     .await;
@@ -340,25 +386,31 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         assert_eq!(mock.lock().await.drain_calls[0].0, WORKER_A);
 
         // Post-wave reconciliation verifies containment BEFORE any `:cordon` repair POST.
+        // Call 1: initial selection; Call 2: pre-wave 1; Call 3: pre-wave 2; Call 4: post-wave refresh.
         {
             let mut g = mock.lock().await;
             g.undrain_a_on_nodes_call = None;
             g.advance_drains_on_poll = true;
-            g.reallow_e0_after_first_drain = true;
-            g.nodes[0].drain_phase = Some("drained");
-            g.nodes[0].cordoned = Some(false);
+            g.reallow_e0_on_nodes_call = Some(4);
+            g.uncordon_d_on_nodes_call = Some(4);
+            g.nodes_calls = 0;
+            g.nodes[0].drain_phase = None;
+            g.nodes[0].cordoned = Some(true);
             g.nodes[1].drain_phase = None;
             g.nodes[1].cordoned = Some(true);
             g.drain_calls.clear();
             g.cordon_calls.clear();
         }
         let (pw, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_D} --node {WORKER_A} --max-parallel 1 --environment {E0} --json")).await;
+        assert_eq!(pw["waves"], 2);
+        assert_eq!(pw["selected_nodes"], 2);
         assert!(pw["evacuated"] == false && mock.lock().await.cordon_calls.is_empty());
 
         // Whole-wave read-only recheck after `:cordon` repair catches WORKER_A undrained while WORKER_D's `:cordon` is in flight.
         {
             let mut g = mock.lock().await;
-            g.reallow_e0_after_first_drain = false;
+            g.reallow_e0_on_nodes_call = None;
+            g.uncordon_d_on_nodes_call = None;
             g.e0_state = "blocked";
             g.advance_drains_on_poll = false;
             g.nodes[0].drain_engine = Some("v2");
