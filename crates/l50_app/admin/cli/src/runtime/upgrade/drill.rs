@@ -286,6 +286,9 @@ impl UpgradeStateStore {
 
     #[allow(dead_code)]
     pub(super) fn hold_drill_locks(&mut self) -> Result<(), StateFileError> {
+        if self.dry_run {
+            return Ok(());
+        }
         if self.cluster_lock.is_none() {
             let allow = Some(self.path());
             self.cluster_lock = Some(lock_cluster_drill(self, false, allow)?);

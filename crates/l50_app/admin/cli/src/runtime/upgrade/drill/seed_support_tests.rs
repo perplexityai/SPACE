@@ -1,4 +1,12 @@
-use std::{ffi::OsStr, path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -13,12 +21,17 @@ use uuid::Uuid;
 use super::{
     DrillCtx, DrillState, PendingDrillSeedBuild, RuntimeUpgradeDrillArgs, cluster_drill_path_with,
     is_drill_marker, parse_op_ids,
-    seed::{normalize_digest, settle_pending_seed_build},
-    support::{idem_is_fresh, resolve_events_url, validate_data_plane_origin},
+    seed::{build_seed, normalize_digest, settle_pending_seed_build},
+    support::{
+        idem_is_fresh, resolve_events_url, suspend_and_verify_s3, validate_data_plane_origin,
+    },
 };
 use crate::{
     admin_client::AdminClient,
-    runtime::upgrade::state::{ClusterIdentity, StateFileError, UpgradeState, UpgradeStateStore},
+    runtime::upgrade::{
+        UpgradePolicy,
+        state::{ClusterIdentity, StateFileError, UpgradeState, UpgradeStateStore},
+    },
 };
 
 fn test_cluster(id: Uuid) -> ClusterIdentity {
@@ -253,5 +266,123 @@ async fn settle_pending_seed_build_recovers_job_id_from_non_retryable_409() {
 
     assert!(ctx.state.drill.pending_seed_build.is_none());
     assert_eq!(ctx.state.drill.ephemeral_release_ids, vec![rel_id]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn build_seed_cross_env_guard_snapshot_polling_and_dry_run_locks() {
+    let cid = Uuid::now_v7();
+    let dir = tempfile::tempdir().unwrap();
+    let sf = dir.path().join("drill.json");
+    let mut dry_store = UpgradeStateStore::new(Some(&sf), test_cluster(cid), true).unwrap();
+    dry_store.hold_drill_locks().unwrap();
+    let mut live_store = UpgradeStateStore::new(Some(&sf), test_cluster(cid), false).unwrap();
+    live_store.hold_drill_locks().unwrap();
+
+    let snap_id = Uuid::now_v7();
+    let snap_polls = Arc::new(AtomicUsize::new(0));
+    let dbg_polls = Arc::new(AtomicUsize::new(0));
+    let (sp, dp) = (Arc::clone(&snap_polls), Arc::clone(&dbg_polls));
+    let app = Router::new().fallback(any(move |method: Method, uri: Uri| {
+        let (sp, dp) = (Arc::clone(&sp), Arc::clone(&dp));
+        async move {
+            let path = uri.path();
+            if method == Method::GET && path.ends_with("/sandboxes/sbx_1/snapshots") {
+                let n = sp.fetch_add(1, Ordering::SeqCst);
+                let data = match n {
+                    0 => json!([]),
+                    1 => json!([{ "id": format!("snap_{snap_id}"), "state": "uploading" }]),
+                    _ => json!([{ "id": format!("snap_{snap_id}"), "state": "ready" }]),
+                };
+                return (StatusCode::OK, Json(json!({ "data": data }))).into_response();
+            }
+            if method == Method::POST && path.ends_with("/sandboxes/sbx_1:force-suspend") {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(json!({ "sandbox_id": "sbx_1", "operation_id": "op_1", "state": "succeeded" })),
+                )
+                    .into_response();
+            }
+            if method == Method::GET && path.ends_with("/operations/op_1") {
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "operation_id": "op_1", "state": "succeeded" })),
+                )
+                    .into_response();
+            }
+            if method == Method::GET && path.ends_with("/debug/sandbox/sbx_1") {
+                let loc = if dp.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "node_local"
+                } else {
+                    "object_store"
+                };
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "snapshots": {
+                            "snapshots": [{ "id": snap_id.to_string(), "storage": { "location": loc } }]
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" }))).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = AdminClient::new(&format!("http://{addr}"), "test-token").unwrap();
+    let env_a: EnvironmentReference =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+    let env_b: EnvironmentReference =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .parse()
+            .unwrap();
+    let mut state = UpgradeState::new(&test_cluster(cid));
+    let other_key = Uuid::now_v7().to_string();
+    state.drill.pending_seed_build = Some(PendingDrillSeedBuild::new(
+        other_key.clone(),
+        env_b,
+        Some(Vec::new()),
+    ));
+    let args = test_args(env_a);
+    let mut ctx = DrillCtx {
+        client: &client,
+        store: &live_store,
+        state: &mut state,
+        args: &args,
+        allow_clear: false,
+        cleared_pending: false,
+        live_cordoned: None,
+    };
+    let pol: UpgradePolicy = serde_json::from_value(json!({
+        "generation": 1,
+        "default_environment_ref": env_a,
+        "allowed_environment_refs": [env_a],
+        "environments": []
+    }))
+    .unwrap();
+    let err = build_seed(&mut ctx, &pol).await.unwrap_err().to_string();
+    assert!(err.contains(&env_b.to_string()));
+    assert_eq!(
+        ctx.state
+            .drill
+            .pending_seed_build
+            .as_ref()
+            .map(|p| p.idempotency_key.as_str()),
+        Some(other_key.as_str())
+    );
+
+    let (got_id, got_loc) = suspend_and_verify_s3(&ctx, "sbx_1").await.unwrap();
+    assert_eq!(got_id, format!("snap_{snap_id}"));
+    assert_eq!(got_loc, "object_store");
+    assert!(snap_polls.load(Ordering::SeqCst) >= 3);
+    assert!(dbg_polls.load(Ordering::SeqCst) >= 2);
     server.abort();
 }
