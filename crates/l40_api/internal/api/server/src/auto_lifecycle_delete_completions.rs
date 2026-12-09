@@ -581,6 +581,7 @@ async fn apply_receipt(
             &[
                 SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact,
                 SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
+                SandboxQuarantineReasonCode::OrphanNodeHoldsLocalCopy,
             ],
         )
         .await;

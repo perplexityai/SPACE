@@ -1,0 +1,195 @@
+use std::time::Duration;
+
+use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+use crate::k8s_executions::ownership_test_fixture::{
+    execution_state, insert_execution, insert_sandbox,
+};
+
+const STOP: &[&str] = &["failed", "quarantined", "deleted"];
+const LIVE: &[&str] = &["started"];
+const PENDING: &[&str] = &["creating", "starting"];
+
+async fn insert_k8s_node(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '127.0.0.1', 'worker', 'k8s', 'registered')"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(node_id)
+}
+
+async fn observe_sandbox(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult<()> {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
+         VALUES ($1, $2, 'running')"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn k8s_candidates_paginate_in_id_order_and_current_state_tracks_observation() -> TestResult<()>
+{
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = insert_k8s_node(pool).await?;
+    let other_node = insert_k8s_node(pool).await?;
+
+    let mut expected_ids = Vec::new();
+    for _ in 0..3 {
+        let id = insert_sandbox(pool, "started").await?;
+        observe_sandbox(pool, id, node_id).await?;
+        expected_ids.push(id);
+    }
+    expected_ids.sort_unstable();
+
+    let first_page =
+        list_k8s_candidates_after(pool, LIVE, PENDING, Duration::from_mins(5), None, 2).await?;
+    assert_eq!(first_page.len(), 2);
+    assert_eq!(first_page[0].sandbox_id, expected_ids[0]);
+    assert_eq!(first_page[1].sandbox_id, expected_ids[1]);
+
+    let second_page = list_k8s_candidates_after(
+        pool,
+        LIVE,
+        PENDING,
+        Duration::from_mins(5),
+        Some(first_page[1].sandbox_id),
+        2,
+    )
+    .await?;
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0].sandbox_id, expected_ids[2]);
+
+    assert!(
+        current_k8s_state(pool, expected_ids[0], node_id)
+            .await?
+            .is_some()
+    );
+    assert!(
+        current_k8s_state(pool, expected_ids[0], other_node)
+            .await?
+            .is_none(),
+        "a node that does not observe the sandbox yields None"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = insert_k8s_node(pool).await?;
+
+    // Suspend winning + losing cases on an active execution.
+    let sbx_suspend = insert_sandbox(pool, "started").await?;
+    observe_sandbox(pool, sbx_suspend, node_id).await?;
+    let exec = insert_execution(pool, sbx_suspend, 1, "started", true, Some("uid-1")).await?;
+    let uid = PodUid::parse("uid-1").expect("valid pod uid");
+    let wrong_uid = PodUid::parse("uid-other").expect("valid pod uid");
+    let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
+
+    let mut tx = pool.begin().await?;
+    let lost = suspend_node_held_orphan(
+        &mut *tx,
+        sbx_suspend,
+        STOP,
+        SandboxLifecycle::Started,
+        node_id,
+        NodeHeldOrphanGuard::ActiveExecution {
+            pod_name: &exec.pod_name,
+            pod_uid: Some(&wrong_uid),
+            pending_pod_lifecycles: PENDING,
+            pending_stale_after: Duration::from_mins(5),
+        },
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?;
+    assert!(lost.is_none(), "mismatched pod UID must lose the guard");
+
+    let won = suspend_node_held_orphan(
+        &mut *tx,
+        sbx_suspend,
+        STOP,
+        SandboxLifecycle::Started,
+        node_id,
+        NodeHeldOrphanGuard::ActiveExecution {
+            pod_name: &exec.pod_name,
+            pod_uid: Some(&uid),
+            pending_pod_lifecycles: PENDING,
+            pending_stale_after: Duration::from_mins(5),
+        },
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(won.is_some());
+    assert_eq!(
+        execution_state(pool, exec.id).await?,
+        (false, "suspended".to_string())
+    );
+    let (lifecycle, active_node, target_node): (String, Option<NodeId>, Option<NodeId>) =
+        sqlx::query_as(sql!(
+            "SELECT lifecycle, active_node_id, target_node_id
+               FROM sandboxes
+              WHERE id = $1"
+        ))
+        .bind(sbx_suspend)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(lifecycle, "suspended");
+    assert_eq!(active_node, None);
+    assert_eq!(target_node, Some(node_id));
+
+    // Quarantine pins `active_node_id = holding_node_id` so node termination
+    // keeps refusing while the holding node reports the local copy.
+    let sbx_quarantine = insert_sandbox(pool, "started").await?;
+    observe_sandbox(pool, sbx_quarantine, node_id).await?;
+    let mut tx = pool.begin().await?;
+    let quarantined = quarantine_node_held_orphan(
+        &mut *tx,
+        sbx_quarantine,
+        STOP,
+        SandboxLifecycle::Started,
+        node_id,
+        NodeHeldOrphanGuard::NoActiveExecution {
+            expected_active_node_id: None,
+            pending_pod_lifecycles: PENDING,
+            pending_stale_after: Duration::from_mins(5),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(quarantined.is_some());
+    let (q_lifecycle, q_active_node): (String, Option<NodeId>) = sqlx::query_as(sql!(
+        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sbx_quarantine)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(q_lifecycle, "quarantined");
+    assert_eq!(q_active_node, Some(node_id));
+    Ok(())
+}

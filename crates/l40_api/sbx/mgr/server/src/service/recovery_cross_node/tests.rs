@@ -2371,7 +2371,8 @@ fn _all_reasons_listed(reason: pplx_space_sandbox_model::SandboxQuarantineReason
         | Reason::SnapshotRollbackCleanupFailed
         | Reason::NodePublishedQuarantined
         | Reason::OrphanedExecutionMissingArtifact
-        | Reason::OrphanedExecutionLegacyDeletingState => {}
+        | Reason::OrphanedExecutionLegacyDeletingState
+        | Reason::OrphanNodeHoldsLocalCopy => {}
     }
 }
 
@@ -2415,6 +2416,7 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
         Reason::NodePublishedQuarantined,
         Reason::OrphanedExecutionMissingArtifact,
         Reason::OrphanedExecutionLegacyDeletingState,
+        Reason::OrphanNodeHoldsLocalCopy,
     ];
     let mut mismatches = Vec::new();
     for reason in reasons {

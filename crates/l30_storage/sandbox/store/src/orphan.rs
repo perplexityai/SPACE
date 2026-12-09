@@ -21,15 +21,15 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-
 use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::{
     orphan_recovery_revert_eligibility, started_restore_source_absent,
 };
 use pplx_space_sandbox_residency::node_observes_sandbox;
 use pplx_space_sql_locator::sql;
 
+pub mod node_hold;
 pub mod plan;
 
 /// Stable namespace for the per-sandbox advisory transaction lock that

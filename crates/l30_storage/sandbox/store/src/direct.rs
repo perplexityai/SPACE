@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 pub mod adoption;
 pub mod node_endpoints;
+pub mod node_hold;
 pub mod restore_candidates;
 pub mod route_reads;
 pub mod sandbox_listing;

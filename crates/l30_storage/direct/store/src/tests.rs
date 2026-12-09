@@ -369,3 +369,63 @@ async fn test_support_provenance_reads_each_sandboxes_stored_generations() -> Te
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    let holding_node = NodeId::new();
+    let other_node = NodeId::new();
+    let stored = identity(sandbox_id, 2, holding_node, 3, 1);
+    assert!(store(pool, &stored).await?);
+
+    // Losing case 1: wrong holding node leaves the route untouched.
+    let mut tx = pool.begin().await?;
+    assert!(!route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, other_node).await?);
+    tx.commit().await?;
+    assert_eq!(
+        route_identities::get(pool, sandbox_id).await?,
+        Some(row(&stored))
+    );
+
+    // Losing case 2: placed sandbox (`active_node_id IS NOT NULL`) leaves the route untouched.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET active_node_id = $2,
+                placement = 'on_node'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(holding_node.as_uuid())
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    assert!(
+        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+    );
+    tx.commit().await?;
+    assert_eq!(
+        route_identities::get(pool, sandbox_id).await?,
+        Some(row(&stored))
+    );
+
+    // Winning case: once unplaced (`active_node_id IS NULL`), the matching node's route clears.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET active_node_id = NULL,
+                placement = 'unplaced'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    assert!(
+        route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+    );
+    tx.commit().await?;
+    assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
+    Ok(())
+}

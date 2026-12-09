@@ -7,6 +7,7 @@
 //! `sandboxes` row's lifecycle and placement stay with
 //! `pplx-space-sandbox-store`.
 
+use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxRouteIdentity};
 use pplx_space_sql_locator::sql;
@@ -174,4 +175,37 @@ pub async fn delete(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Resul
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// Guarded write: deletes `sandbox_id`'s route identity when it still points
+/// at `holding_node_id` and `sandboxes.active_node_id` is `NULL`. Returns
+/// whether a row was deleted.
+///
+/// Used after node-held orphan settlement unplaces a Direct sandbox so a
+/// concurrent wake or adoption that already re-placed the row keeps its route.
+/// The caller must pass its open transaction.
+pub async fn delete_if_unplaced_on_node<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    holding_node_id: NodeId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let result = sqlx::query(sql!(
+        "DELETE FROM sandbox_direct_route_identities
+          WHERE sandbox_id = $1
+            AND current_node_id = $2
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandboxes s
+                 WHERE s.id = $1
+                   AND s.active_node_id IS NOT NULL
+            )"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(holding_node_id.as_uuid())
+    .execute(tx.into_sqlx())
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
