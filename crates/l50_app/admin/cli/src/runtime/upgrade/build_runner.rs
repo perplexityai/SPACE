@@ -36,8 +36,10 @@ const MAX_CONFLICT_RETRIES: usize = 5;
 // keep a 1-hour safety margin so an expired reservation is never misread as "never submitted".
 const IDEMPOTENCY_TTL_SAFETY: SignedDuration = SignedDuration::from_hours(23);
 
+const MAX_BUILD_LIST_LIMIT: usize = 50;
+
 #[derive(Args)]
-#[command(group(ArgGroup::new("pending_op").args(["settle_pending", "clear_pending"]).conflicts_with_all(["template", "environment", "base", "publish_tags", "force", "drill"])))]
+#[command(group(ArgGroup::new("pending_op").args(["settle_pending", "clear_pending"]).conflicts_with_all(["template", "environment", "base", "publish_tags", "drill"])))]
 pub(crate) struct RuntimeUpgradeBuildArgs {
     #[arg(required_unless_present = "pending_op")]
     pub(crate) template: Option<SystemTemplate>,
@@ -47,7 +49,7 @@ pub(crate) struct RuntimeUpgradeBuildArgs {
     pub(crate) base: Option<TemplateReference>,
     #[arg(long = "publish-tag")]
     pub(crate) publish_tags: Vec<TemplateTag>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "settle_pending")]
     pub(crate) force: bool,
     #[arg(long)]
     pub(crate) drill: bool,
@@ -354,7 +356,7 @@ async fn poll_until_terminal(
                 let Some(state) = env.state.filter(|_| matches) else {
                     return Err(CliError::Decode("build status mismatch".into()));
                 };
-                if !is_in_flight(state) {
+                if !is_in_flight(state) && state != TemplateBuildJobState::Unspecified {
                     return Ok((state, env));
                 }
             }
@@ -525,7 +527,13 @@ async fn drive_to_completion(
                 .prior_release_ids
                 .as_ref()
                 .is_some_and(|priors| !priors.contains(&release_id));
-        ctx.store.update(|state| {
+        let lock = ctx.store.lock_for_capture()?;
+        if let Some(mut state) = ctx.store.load_with_lock(lock.as_ref())?
+            && state
+                .pending_builds
+                .iter()
+                .any(|e| e.idempotency_key == key && e.job_id == Some(job_id))
+        {
             if !job.drill {
                 state.drill_release_ids.retain(|id| *id != release_id);
                 if !state.rebuilt_release_ids.contains(&release_id) {
@@ -539,10 +547,20 @@ async fn drive_to_completion(
             }
             state.release_environments.insert(release_id, target_env);
             state.pending_builds.retain(|e| e.idempotency_key != key);
-        })?;
+            ctx.store.save(&state, lock.as_ref())?;
+        }
         return Ok(release_id);
     }
-    ctx.store.update(|s| s.upsert_pending_build(job.clone()))?;
+    let lock = ctx.store.lock_for_capture()?;
+    if let Some(mut state) = ctx.store.load_with_lock(lock.as_ref())?
+        && state
+            .pending_builds
+            .iter()
+            .any(|e| e.idempotency_key == key && e.job_id == Some(job_id))
+    {
+        state.upsert_pending_build(job.clone());
+        ctx.store.save(&state, lock.as_ref())?;
+    }
     let error = final_env
         .error
         .unwrap_or_else(|| "template build failed".into());
@@ -624,9 +642,9 @@ async fn ensure_no_live_builds(
     ctx: &BuildRunnerContext<'_>,
     template_name: &TemplateName,
 ) -> Result<(), CliError> {
-    let list_url = ctx
-        .client
-        .admin_url(format!("/templates/{template_name}/builds?limit=50"));
+    let list_url = ctx.client.admin_url(format!(
+        "/templates/{template_name}/builds?limit={MAX_BUILD_LIST_LIMIT}"
+    ));
     let rows: Vec<BuildEnvelope> = match send_before_deadline(
         ctx.client,
         ctx.client.http.get(list_url),
@@ -639,24 +657,45 @@ async fn ensure_no_live_builds(
         (status, body) => return Err(api_error(status, body)),
     };
     let is_live = |state| is_in_flight(state) || state == TemplateBuildJobState::Unspecified;
-    for row in rows {
+    for row in &rows {
         if row.state.is_none_or(is_live) {
             return Err(CliError::Argument(format!("active job {}", row.job_id)));
         }
     }
+    if rows.len() >= MAX_BUILD_LIST_LIMIT {
+        return Err(CliError::Argument(format!(
+            "cannot verify no active {template_name} builds: server returned {MAX_BUILD_LIST_LIMIT} recent jobs (page limit)"
+        )));
+    }
     Ok(())
 }
 
-async fn clear_pending_builds(ctx: &BuildRunnerContext<'_>) -> Result<usize, CliError> {
+async fn clear_pending_builds(
+    ctx: &BuildRunnerContext<'_>,
+    force: bool,
+) -> Result<(usize, usize), CliError> {
     let lock = ctx.store.lock_for_capture()?;
     let mut state = ctx
         .store
         .load_with_lock(lock.as_ref())?
         .unwrap_or_else(|| UpgradeState::new(ctx.store.cluster()));
+    let mut unverified_count = 0;
     for job in &state.pending_builds {
         let resolved_job_id = match job.job_id {
             Some(existing_id) => Some(existing_id),
-            None if ctx.dry_run => None,
+            None if !job.has_live_idempotency_window() => {
+                if !force {
+                    return Err(CliError::Argument(format!(
+                        "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and re-run with --clear-pending --force",
+                        job.idempotency_key
+                    )));
+                }
+                None
+            }
+            None if ctx.dry_run => {
+                unverified_count += 1;
+                None
+            }
             None => match probe_reservation(ctx, None, job).await? {
                 KeyProbeOutcome::NotSubmitted => None,
                 KeyProbeOutcome::Accepted(id) | KeyProbeOutcome::Unresolved(Some(id)) => Some(id),
@@ -676,7 +715,10 @@ async fn clear_pending_builds(ctx: &BuildRunnerContext<'_>) -> Result<usize, Cli
                 send_before_deadline(ctx.client, ctx.client.http.get(url), ctx.deadline).await?;
             if (200..300).contains(&status) {
                 let env: BuildEnvelope = decode(&body, "build status")?;
-                if env.state.is_none_or(is_in_flight) {
+                if env
+                    .state
+                    .is_none_or(|st| is_in_flight(st) || st == TemplateBuildJobState::Unspecified)
+                {
                     return Err(CliError::Argument(format!("active build {job_id}")));
                 }
             } else if status != 404 {
@@ -690,7 +732,7 @@ async fn clear_pending_builds(ctx: &BuildRunnerContext<'_>) -> Result<usize, Cli
         state.pending_builds.clear();
         ctx.store.save(&state, lock.as_ref())?;
     }
-    Ok(cleared_count)
+    Ok((cleared_count, unverified_count))
 }
 
 fn verify_target_environment(
@@ -747,6 +789,9 @@ async fn run_build(
                 "refusing build: {} pending (settle or clear first)",
                 pending_jobs.len()
             )));
+        }
+        if matched_existing.is_none() {
+            ensure_no_live_builds(ctx, &job.release_template_name()).await?;
         }
         let resumed_existing = matched_existing.is_some();
         return render_build_report(
@@ -842,7 +887,9 @@ impl AdminClient {
         &self,
         args: RuntimeUpgradeBuildArgs,
     ) -> Result<String, CliError> {
-        let deadline = Instant::now() + args.timeout;
+        let deadline = Instant::now().checked_add(args.timeout).ok_or_else(|| {
+            CliError::Argument(format!("--timeout {:?} exceeds clock range", args.timeout))
+        })?;
         let (dry_run, json_output) = (args.common.dry_run, args.common.json);
         let (status, body) =
             send_before_deadline(self, self.http.get(self.admin_url("/cluster")), deadline).await?;
@@ -873,12 +920,22 @@ impl AdminClient {
             );
         }
         if args.clear_pending {
-            let cleared = clear_pending_builds(&ctx).await?;
+            let (cleared, unverified) = clear_pending_builds(&ctx, args.force).await?;
+            let summary = if dry_run && unverified > 0 {
+                format!(
+                    "would clear {cleared} pending build record(s) ({unverified} unverified without reservation probe)"
+                )
+            } else {
+                format!("cleared {cleared} pending build record(s)")
+            };
             return render_guard_result(
                 json_output,
                 dry_run,
-                json!({ "cleared_pending_builds": cleared }),
-                format!("cleared {cleared} pending build record(s)"),
+                json!({
+                    "cleared_pending_builds": cleared,
+                    "unverified_pending_builds": unverified,
+                }),
+                summary,
             );
         }
         run_build(&ctx, PendingBuildJob::from_args(&args)?, json_output).await
