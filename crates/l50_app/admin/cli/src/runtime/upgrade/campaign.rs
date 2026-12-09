@@ -796,6 +796,9 @@ impl AdminClient {
         dl.run("confirming cluster identity", confirm)
             .await
             .map_err(|err| poll_write_stop(err, attached, camp, dl))?;
+        self.confirm_target_default(camp.to_environment_ref, dl)
+            .await
+            .map_err(|err| poll_write_stop(err, attached, camp, dl))?;
         let url = campaigns_url(&self.base_url, &format!("/{}:resume", camp.id));
         let req = self
             .http

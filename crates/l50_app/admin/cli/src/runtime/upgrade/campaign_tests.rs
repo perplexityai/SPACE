@@ -642,6 +642,15 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     {
         let g = state.lock().await;
         assert_eq!((g.started_bodies.len(), g.resumed_calls.len()), (1, 1));
+        let sb = &g.started_bodies[0];
+        assert_eq!(
+            (
+                &sb["kind"],
+                &sb["from_environment_ref"],
+                &sb["to_environment_ref"]
+            ),
+            (&json!("templates"), &json!(E0), &json!(E1))
+        );
         assert_eq!(g.resumed_calls[0].1.as_deref(), Some("0"));
         assert_eq!(g.resumed_calls[0].2["retry_failed"], false);
     }
@@ -757,28 +766,32 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ctx.upgrade_err(&m2_cmd, "no successful items").await;
     assert_eq!(state.lock().await.started_bodies.len(), 1);
     let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
-    {
-        let mut g = state.lock().await;
-        g.started_bodies.clear();
-        g.on_poll_default = Some(E3.into());
-        g.seed_camp(CAMP_1, Vec::new(), vec![c1_ok.clone()]);
-    }
-    let d_err = ctx.err(&m2_cmd).await;
-    assert!(matches!(d_err, CliError::Argument(m) if m.contains("no longer")));
-    assert_eq!(state.lock().await.started_bodies.len(), 1);
+    let e0_cmd = format!("campaign --from {E0}");
     let kept_ids = ctx.read_state()["campaign_ids"].clone();
     for (init, polls, cmd) in [
         (Vec::new(), vec![c1_ok], m2_cmd.as_str()),
-        (vec![c1_can.clone()], vec![c1_can.clone()], "campaign"),
+        (vec![c1_can.clone()], vec![c1_can.clone()], e0_cmd.as_str()),
     ] {
-        let mut g = state.lock().await;
-        g.policy["default_environment_ref"] = json!(E1);
-        g.cluster_id = CLUSTER_ID.into();
-        g.started_bodies.clear();
-        g.release_gets = 0;
-        g.on_poll_cluster = Some(P_CUR.into());
-        g.seed_camp(CAMP_1, init, polls);
-        drop(g);
+        {
+            let mut g = state.lock().await;
+            g.policy["default_environment_ref"] = json!(E1);
+            g.cluster_id = CLUSTER_ID.into();
+            g.started_bodies.clear();
+            g.on_poll_default = Some(E3.into());
+            g.seed_camp(CAMP_1, init.clone(), polls.clone());
+        }
+        let d_err = ctx.err(cmd).await;
+        assert!(matches!(d_err, CliError::Argument(m) if m.contains("no longer")));
+        {
+            let mut g = state.lock().await;
+            assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty());
+            g.policy["default_environment_ref"] = json!(E1);
+            g.cluster_id = CLUSTER_ID.into();
+            g.started_bodies.clear();
+            g.release_gets = 0;
+            g.on_poll_cluster = Some(P_CUR.into());
+            g.seed_camp(CAMP_1, init, polls);
+        }
         let c_err = ctx.err(cmd).await;
         assert!(matches!(
             c_err,
@@ -791,7 +804,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     }
     state.lock().await.cluster_id = CLUSTER_ID.into();
 
-    // `409` start-attach fallback + `412` benign `:resume` race succeed; `409` unadvanced `:resume` surfaces API error.
+    // `409` start-attach fallback + `412` benign `:resume` race succeed; unadvanced `409`/`412` `:resume` surfaces API error.
     let c1_roll = tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (0, 1, 1, 0));
     let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     {
@@ -814,19 +827,19 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         ),
         (&json!(true), &json!(true))
     );
-    {
+    for code in [StatusCode::CONFLICT, StatusCode::PRECONDITION_FAILED] {
         let mut g = state.lock().await;
-        g.resume_race_status = Some(StatusCode::CONFLICT);
+        g.resume_race_status = Some(code);
         g.seed_camp(
             CAMP_1,
             vec![c1_can.clone()],
             vec![c1_can.clone(), c1_can.clone()],
         );
+        drop(g);
+        let err = ctx.err("campaign").await;
+        assert!(matches!(err, CliError::Api { status, .. } if status == code.as_u16()));
+        assert_eq!(state.lock().await.resumed_calls.len(), 1);
     }
-    assert!(matches!(
-        ctx.err("campaign").await,
-        CliError::Api { status: 409, .. }
-    ));
     {
         let mut g = state.lock().await;
         g.started_bodies.clear();
