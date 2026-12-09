@@ -828,7 +828,7 @@ impl KubernetesSubstrate {
         let already_admitted = pod_fence.is_some()
             && mode == ExecutionTeardown::Delete
             && claim_slot.is_some_and(|s| s.is_worker_delete_admitted());
-        let mut unfenced_node = None;
+        let mut unfenced_resolved = None;
         let pod_ip = match &fenced {
             Some(_) if pods_deleted || already_admitted => None,
             Some(fenced) => self
@@ -836,7 +836,7 @@ impl KubernetesSubstrate {
                 .await
                 .map_err(|err| runtime_unconfirmed(mode, err))?,
             None => match self
-                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route, &mut unfenced_node)
+                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route, &mut unfenced_resolved)
                 .await
             {
                 Ok(pod_ip) => pod_ip,
@@ -886,12 +886,23 @@ impl KubernetesSubstrate {
                 // sandbox, reads the execution's node here.
                 let execution_node = match (&fenced, node_name) {
                     (Some(_), node) => node.map(str::to_owned),
-                    (None, _) if unfenced_node.is_some() => unfenced_node,
-                    (None, _) => self
-                        .store
-                        .active_execution_status(sandbox_id)
-                        .await?
-                        .and_then(|active| active.k8s_node_name),
+                    (None, _) => {
+                        let active = self.store.active_execution_status(sandbox_id).await?;
+                        match (active, unfenced_resolved) {
+                            (Some(active), Some((g, r_uid, r_node)))
+                                if active.generation == g
+                                    && !crate::is_suspended_lifecycle(&active.lifecycle)
+                                    && !active.records_stopped_runtime_upgrade
+                                    && (active.pod_uid.is_none() || active.pod_uid == r_uid)
+                                    && (active.k8s_node_name.is_none()
+                                        || r_node.is_none()
+                                        || active.k8s_node_name == r_node) =>
+                            {
+                                active.k8s_node_name.or(r_node)
+                            }
+                            _ => None,
+                        }
+                    }
                 };
                 if let Some(node) = execution_node.as_deref() {
                     let unreachable = worker.as_ref().err().cloned().unwrap_or_default();

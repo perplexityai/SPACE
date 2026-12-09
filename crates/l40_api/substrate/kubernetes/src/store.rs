@@ -8,7 +8,7 @@
 //! statement here should need; a bare `SubstrateError::Failed` on a database
 //! result is a call site that will report a lost lock race as permanent.
 //!
-//! Two deliberate departures remain: `persist_pod_node_placement_after_pod_exists`
+//! Two deliberate departures remain: `persist_fenced_pod_node_placement`
 //! demotes a contention error to `Failed` where a retry would duplicate the
 //! execution (`SubstrateError::demoted_after_side_effect`), and best-effort
 //! statements, such as releasing a finished activation, log their error

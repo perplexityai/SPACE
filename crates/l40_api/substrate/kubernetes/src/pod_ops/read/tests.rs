@@ -900,5 +900,91 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
             .pod_uid
             .is_none()
     );
+    let ((db3, sbx3, (g3, name3)), st3) = seeded_exec("uid-conf", Some("10.244.0.10")).await?;
+    let (step3, path3) = (Arc::new(AtomicUsize::new(0)), pod_path(&name3));
+    let (st3c, s3c, n3c, p3c) = (st3.clone(), Arc::clone(&step3), name3.clone(), path3);
+    let (client3, _) = scripted_kube_client_async(move |req| {
+        let (sc, stp, nm, pt) = (st3c.clone(), Arc::clone(&s3c), n3c.clone(), p3c.clone());
+        async move {
+            if req.path != pt {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
+            match stp.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => {
+                    let f = sc.persist_pod_metadata(
+                        sbx3,
+                        g3,
+                        Some("uid-conf"),
+                        Some("10.244.0.20"),
+                        None,
+                    );
+                    f.await.unwrap();
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.11"))
+                }
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20"))
+                }
+                3 => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+                4 | 6 => {
+                    let f = sc.persist_pod_metadata(
+                        sbx3,
+                        g3,
+                        Some("uid-conf"),
+                        Some("10.244.0.30"),
+                        None,
+                    );
+                    f.await.unwrap();
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20"))
+                }
+                5 => pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20")),
+                _ => pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.30")),
+            }
+        }
+    });
+    let (mut sub3, _) =
+        substrate_with_pod_cache_feed(db3.pool.clone(), client3, 9090, vec![], true);
+    sub3.budgets.reflector_wait = Duration::from_millis(5);
+    set_lc(&db3.pool, sbx3, "stopping").await?;
+    let tgt3 = PodProxyWaitTarget {
+        pod_name: &name3,
+        pod_uid: Some("uid-conf"),
+        generation: g3,
+    };
+    let (obs_tx3, _) = tokio::sync::watch::channel(None);
+    let pmt_dl = Instant::now() + Duration::from_secs(1);
+    let pmt3 = sub3
+        .readiness_fallback_gate
+        .acquire_until(pmt_dl)
+        .await
+        .unwrap();
+    for (ms, exp_to) in [(120, true), (1000, false)] {
+        if !exp_to {
+            st3.persist_pod_metadata(sbx3, g3, Some("uid-conf"), Some("10.244.0.10"), None)
+                .await?;
+        }
+        let (mut fs3, mut ud3, dl) = (None, false, Instant::now() + Duration::from_millis(ms));
+        let args = (dl, true, true, None);
+        let (fb, _) = sub3
+            .fallback_resolve_pod_ip_for_readiness(
+                sbx3,
+                &tgt3,
+                args,
+                &pmt3,
+                &obs_tx3,
+                (&mut fs3, &mut ud3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches!(fb, ReadinessFallback::TimedOut { .. }), exp_to);
+        assert_eq!(matches!(fb, ReadinessFallback::TerminalOrAbsent), !exp_to);
+    }
+    assert_eq!(step3.load(Ordering::SeqCst), 4);
+    set_lc(&db3.pool, sbx3, "started").await?;
+    assert_eq!(sub3.resolve_pod_ip_settled(sbx3).await?, None);
+    st3.persist_pod_metadata(sbx3, g3, Some("uid-conf"), Some("10.244.0.20"), None)
+        .await?;
+    let got_ip = sub3.resolve_pod_ip_settled(sbx3).await?;
+    assert_eq!(got_ip, Some(PodIp::parse("10.244.0.30")?));
     Ok(())
 }

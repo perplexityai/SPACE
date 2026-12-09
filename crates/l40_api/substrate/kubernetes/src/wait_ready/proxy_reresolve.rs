@@ -170,6 +170,7 @@ impl KubernetesSubstrate {
         deadline: Instant,
         pod: &SandboxPodView,
         state: &mut PostIpProxyState,
+        held_permit: Option<&super::ReadinessFallbackPermit>,
     ) -> Result<bool, SubstrateError> {
         state.verified_terminal_or_absent = false;
         state.missing_checked_alive = false;
@@ -201,14 +202,14 @@ impl KubernetesSubstrate {
         let had_prior_uid = uid_changed && state.tracked_uid.is_some();
         let mut unpersisted_updated_at = None;
         let generation = target.generation;
+        let row_live = |r: &crate::store::ActiveExecutionStatusRow| {
+            r.generation == generation
+                && !crate::is_suspended_lifecycle(&r.lifecycle)
+                && !r.records_stopped_runtime_upgrade
+                && r.state != ActiveExecutionState::RecoveryFailed
+        };
         if need_place || uid_changed || need_ts_for_ip {
             let mut place_fence = None;
-            let row_live = |r: &crate::store::ActiveExecutionStatusRow| {
-                r.generation == generation
-                    && !crate::is_suspended_lifecycle(&r.lifecycle)
-                    && !r.records_stopped_runtime_upgrade
-                    && r.state != ActiveExecutionState::RecoveryFailed
-            };
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
                     if row_live(&row)
@@ -226,10 +227,26 @@ impl KubernetesSubstrate {
                         state.tracked_uid = next_uid;
                         state.placed_node = placed;
                     }
-                    state.known_updated_at = Some(row.updated_at);
-                    if state.allows_placement && state.placed_node.as_deref() != node && need_place
-                    {
-                        place_fence = Some((row.pod_uid.map(|u| u.to_string()), row.updated_at));
+                    let cand_ip = (!had_prior_uid)
+                        .then_some(state.candidate)
+                        .flatten()
+                        .filter(|(_, s)| *s == PodIpSource::Published)
+                        .map(|(ip, _)| ip);
+                    let ip_agrees = row.pod_ip.as_deref().is_none_or(|rip| {
+                        pub_ip.is_none_or(|ip| rip == ip.to_string())
+                            || cand_ip.is_some_and(|ip| rip == ip.to_string())
+                    });
+                    if ip_agrees {
+                        state.known_updated_at = Some(row.updated_at);
+                        if state.allows_placement
+                            && state.placed_node.as_deref() != node
+                            && need_place
+                        {
+                            place_fence =
+                                Some((row.pod_uid.map(|u| u.to_string()), row.updated_at));
+                        }
+                    } else {
+                        state.known_updated_at = None;
                     }
                 }
                 Ok(Ok(Some(row)))
@@ -341,11 +358,7 @@ impl KubernetesSubstrate {
         if matches!(outcome, Ok(Ok((None, _)))) {
             state.known_updated_at = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
-                Ok(Ok(Some(row)))
-                    if row.generation == generation
-                        && !crate::is_suspended_lifecycle(&row.lifecycle)
-                        && row.state != ActiveExecutionState::RecoveryFailed =>
-                {
+                Ok(Ok(Some(row))) if row_live(&row) => {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
                     let same_uid = pod.uid().is_some()
@@ -357,7 +370,7 @@ impl KubernetesSubstrate {
                         || (still_creating && unpersisted_updated_at != Some(row.updated_at));
                     let can_retry = if need_fresh {
                         let r = self
-                            .confirm_live_pod(target.pod_name, pod.uid(), deadline)
+                            .confirm_live_pod(target.pod_name, pod.uid(), deadline, held_permit)
                             .await;
                         match r.or_else(|e| {
                             is_transient_reresolve_error(&e).then_some(None).ok_or(e)
@@ -379,7 +392,11 @@ impl KubernetesSubstrate {
                                 fresh_pod = Some(fp);
                                 true
                             }
-                            Some(None) => false,
+                            Some(None) => {
+                                state.candidate = None;
+                                state.unconfirmed_cached_uid = Some(pod.uid().map(str::to_owned));
+                                return Ok(true);
+                            }
                             None => return Ok(false),
                         }
                     } else {
@@ -505,7 +522,14 @@ impl KubernetesSubstrate {
                         drop(held_permit.take());
                     }
                     let needs_reconfirm = self
-                        .observe_alive_cached_pod_post_ip(sandbox_id, target, deadline, &pod, state)
+                        .observe_alive_cached_pod_post_ip(
+                            sandbox_id,
+                            target,
+                            deadline,
+                            &pod,
+                            state,
+                            held_permit.as_ref(),
+                        )
                         .await?;
                     if needs_reconfirm {
                         let key = pod_term_key(&pod);

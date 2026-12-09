@@ -10,12 +10,12 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         mode: ExecutionTeardown,
         stop_route: RetireStopRoute,
-        unfenced_node: &mut Option<String>,
+        unfenced_resolved: &mut Option<(i64, Option<PodUid>, Option<String>)>,
     ) -> Result<Option<PodIp>, SubstrateError> {
         let Some(pod) = self.resolve_pod_instance_settled(sandbox_id).await? else {
             return Ok(None);
         };
-        unfenced_node.clone_from(&pod.node_name);
+        *unfenced_resolved = Some((pod.generation, pod.pod_uid.clone(), pod.node_name.clone()));
         let node_name = match pod.source {
             PodIpSource::Published => None,
             PodIpSource::NodeReported => pod.node_name,

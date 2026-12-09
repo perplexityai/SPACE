@@ -618,8 +618,9 @@ impl K8sStore {
         Ok(placed)
     }
 
-    /// [`Self::persist_pod_node_placement`], demoting the whole result when the
-    /// calling operation's retry would not converge.
+    /// [`Self::persist_pod_node_placement`], fenced when `expected` is `Some`
+    /// and demoting the whole result when the calling operation's retry would
+    /// not converge.
     ///
     /// This function only ever runs once the pod exists — recording its node
     /// placement is the point. Where the operation that reached here mints a
@@ -635,15 +636,6 @@ impl K8sStore {
     /// sandbox the caller already names, so their retry converges on the same
     /// row and a bounded lock wait should stay a 503. Demoting those too would
     /// turn the bound this change exists to make safe back into a 500.
-    #[cfg(test)]
-    pub(crate) async fn persist_pod_node_placement_after_pod_exists(
-        &self,
-        placement: PodNodePlacement<'_>,
-        retry: PlacementRetryDisposition,
-    ) -> Result<(), SubstrateError> {
-        demote_for_retry_disposition(self.persist_pod_node_placement(placement).await, retry)
-    }
-
     pub(in super::super) async fn persist_fenced_pod_node_placement(
         &self,
         placement: PodNodePlacement<'_>,

@@ -10309,7 +10309,7 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
         .ok_or("the sandboxes row is missing")?;
 
     let persist = |retry| {
-        store.persist_pod_node_placement_after_pod_exists(
+        store.persist_fenced_pod_node_placement(
             PodNodePlacement {
                 sandbox_id,
                 node_name: "ip-10-0-0-1.ec2.internal",
@@ -10319,6 +10319,8 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
                 address: Some("10.0.0.1"),
                 instance_id: None,
             },
+            None,
+            None,
             retry,
         )
     };

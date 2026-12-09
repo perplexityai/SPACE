@@ -55,6 +55,7 @@ enum ReadinessLookupMode<'a> {
     TeardownSettled,
     SettledOrGet {
         deadline: Option<(Instant, Option<&'a PodProxyWaitTarget<'a>>)>,
+        permit: Option<&'a ReadinessFallbackPermit>,
     },
     CachedPrecheck {
         deadline: Instant,
@@ -75,7 +76,7 @@ impl<'a> ReadinessLookupMode<'a> {
     fn deadline_and_target(self) -> Option<(Instant, Option<&'a PodProxyWaitTarget<'a>>)> {
         match self {
             Self::TeardownSettled => None,
-            Self::SettledOrGet { deadline } => deadline,
+            Self::SettledOrGet { deadline, .. } => deadline,
             Self::CachedPrecheck { deadline, target }
             | Self::ImmediateGetFallback {
                 deadline, target, ..
@@ -86,7 +87,8 @@ impl<'a> ReadinessLookupMode<'a> {
     fn held_permit(self) -> Option<&'a ReadinessFallbackPermit> {
         match self {
             Self::ImmediateGetFallback { permit, .. } => Some(permit),
-            Self::TeardownSettled | Self::SettledOrGet { .. } | Self::CachedPrecheck { .. } => None,
+            Self::SettledOrGet { permit, .. } => permit,
+            Self::TeardownSettled | Self::CachedPrecheck { .. } => None,
         }
     }
 }
@@ -728,6 +730,7 @@ impl KubernetesSubstrate {
     ) -> Result<PodGet, SubstrateError> {
         let mode = ReadinessLookupMode::SettledOrGet {
             deadline: deadline.map(|d| (d, None)),
+            permit: None,
         };
         self.get_pod_for_mode(pod_name, mode, kind, error_context, &mut None)
             .await
@@ -738,11 +741,14 @@ impl KubernetesSubstrate {
         pod_name: &str,
         want: Option<&str>,
         deadline: Instant,
+        permit: Option<&ReadinessFallbackPermit>,
     ) -> Result<Option<Option<Arc<SandboxPodView>>>, SubstrateError> {
         let mode = ReadinessLookupMode::SettledOrGet {
             deadline: Some((deadline, None)),
+            permit,
         };
-        self.confirm_live_pod_for_mode(pod_name, want, mode).await
+        self.confirm_live_pod_for_mode(pod_name, want, mode, &mut None)
+            .await
     }
 
     async fn confirm_live_pod_for_mode(
@@ -750,16 +756,14 @@ impl KubernetesSubstrate {
         pod_name: &str,
         want: Option<&str>,
         mode: ReadinessLookupMode<'_>,
+        obs: &mut Option<&mut ReadinessResolveObs>,
     ) -> Result<Option<Option<Arc<SandboxPodView>>>, SubstrateError> {
         let Some(u) = want else {
             return Ok(Some(None));
         };
         let kind = ResolutionGetKind::FreshConfirmation;
         let why = "failed to confirm Kubernetes sandbox pod";
-        match self
-            .get_pod_for_mode(pod_name, mode, kind, why, &mut None)
-            .await
-        {
+        match self.get_pod_for_mode(pod_name, mode, kind, why, obs).await {
             Ok(super::super::wait_ready::PodGet::Observed(Some(fp)))
                 if fp.uid() == Some(u)
                     && !fp.is_deleting()
@@ -1213,7 +1217,10 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<PodIp>, SubstrateError> {
-        let mode = ReadinessLookupMode::SettledOrGet { deadline: None };
+        let mode = ReadinessLookupMode::SettledOrGet {
+            deadline: None,
+            permit: None,
+        };
         Ok(self
             .resolve_pod_instance_inner(sandbox_id, mode, None, CacheTrustPolicy::SettledOnly)
             .await?
@@ -1234,6 +1241,7 @@ impl KubernetesSubstrate {
     ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
         let mode = ReadinessLookupMode::SettledOrGet {
             deadline: Some((deadline, Some(target))),
+            permit: None,
         };
         self.resolve_pod_ip_recording_handoff(sandbox_id, target, mode, handoff)
             .await
@@ -1361,7 +1369,10 @@ impl KubernetesSubstrate {
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
         self.resolve_pod_instance_inner(
             sandbox_id,
-            ReadinessLookupMode::SettledOrGet { deadline: None },
+            ReadinessLookupMode::SettledOrGet {
+                deadline: None,
+                permit: None,
+            },
             None,
             CacheTrustPolicy::SettledOrHealthyWatch,
         )
@@ -1984,7 +1995,12 @@ impl KubernetesSubstrate {
                         true
                     } else if same_uid || fresh_creating {
                         match self
-                            .confirm_live_pod_for_mode(&cur.pod_name, pod_uid.as_deref(), mode)
+                            .confirm_live_pod_for_mode(
+                                &cur.pod_name,
+                                pod_uid.as_deref(),
+                                mode,
+                                &mut obs,
+                            )
                             .await
                             .inspect_err(|_| clear_observed())?
                         {
@@ -1993,7 +2009,16 @@ impl KubernetesSubstrate {
                                 pod = fp;
                                 true
                             }
-                            Some(None) | None => false,
+                            Some(None) => {
+                                clear_observed();
+                                return Ok(None);
+                            }
+                            None => {
+                                if let Some(o) = obs {
+                                    o.timed_out = true;
+                                }
+                                return Ok(None);
+                            }
                         }
                     } else {
                         false
@@ -2037,7 +2062,43 @@ impl KubernetesSubstrate {
                     note_live_obs(obs, latest_live.as_ref());
                     return Ok(None);
                 };
-                (st, res) = (row_state(cur), resolve_for(&pod, cur)?);
+                let mut next_res = resolve_for(&pod, cur)?;
+                if let (Some(rec_ip), Some((ip, _))) = (cur.pod_ip.as_deref(), next_res)
+                    && ip.to_string() != rec_ip
+                {
+                    let conf = self
+                        .confirm_live_pod_for_mode(
+                            &cur.pod_name,
+                            pod_uid.as_deref(),
+                            mode,
+                            &mut obs,
+                        )
+                        .await
+                        .inspect_err(|_| clear_observed())?;
+                    let Some(fp_opt) = conf else {
+                        if let Some(o) = obs {
+                            o.timed_out = true;
+                        }
+                        return Ok(None);
+                    };
+                    let matched = match fp_opt {
+                        Some(fp) => resolve_for(&fp, cur)?
+                            .filter(|(fip, _)| fip.to_string() == rec_ip)
+                            .map(|r| (fp, r)),
+                        None => None,
+                    };
+                    let Some((fp, fp_res)) = matched else {
+                        clear_observed();
+                        note_live_obs(obs, latest_live.as_ref());
+                        return Ok(None);
+                    };
+                    (current_node_name, pod, next_res) = (
+                        assigned_pod_node_name(&fp).map(str::to_owned),
+                        fp,
+                        Some(fp_res),
+                    );
+                }
+                (st, res) = (row_state(cur), next_res);
             }
             (wrote_metadata, confirmed_state, resolved) = (w_meta, st, res);
         } else {

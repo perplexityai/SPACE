@@ -519,6 +519,8 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     for _ in 0..4 {
         held.push(gate.acquire_until(far).await.unwrap());
     }
+    let clr_ip = sql!("UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1");
+    sqlx::query(clr_ip).bind(id).execute(&db.pool).await?;
     let mut queued = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     {
         let mut qfut =
@@ -646,6 +648,7 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     assert!(matches!(term_b, Err(SubstrateError::Unavailable { .. })) && gets() >= g_before + 3);
 
     apply!(None, "215", false);
+    sqlx::query(clr_ip).bind(id).execute(&db.pool).await?;
     let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     writer.lock().unwrap().mark_watch_error();
     tokio::time::sleep(Duration::from_millis(30)).await;
