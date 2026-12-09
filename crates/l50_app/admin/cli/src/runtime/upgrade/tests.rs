@@ -114,6 +114,10 @@ async fn upgrade_cli_argument_and_path_validation() {
             resolve(None, None, None),
             Err(StateFileError::NoStateDirectory)
         ));
+        let _ = resolve(Some("s.drill"), Some("/xdg/s"), None).unwrap();
+        let md = format!("/xdg/s/space-admin-cli/runtime-upgrade/{CLUSTER_A}.drill");
+        let mr = resolve(Some(&md), Some("/xdg/s"), None);
+        assert!(matches!(mr, Err(StateFileError::InvalidPath { .. })));
         for bad in ["/slash/", "trail/", "trail/."].into_iter().chain([
             "/x/s.json.lock",
             "s.lock",

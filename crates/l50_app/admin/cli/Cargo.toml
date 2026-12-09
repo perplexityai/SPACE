@@ -15,6 +15,7 @@ name = "space-admin-cli"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 comfy-table = { workspace = true }
 jiff = { workspace = true }
@@ -26,12 +27,13 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v7"] }
 
 # internal
 pplx-space-common-cli = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+pplx-space-public-api = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["fs", "term", "user"] }

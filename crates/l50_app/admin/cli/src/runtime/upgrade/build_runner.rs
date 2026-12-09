@@ -375,37 +375,32 @@ async fn poll_until_terminal(
     }
 }
 
-async fn probe_reservation(
-    ctx: &BuildRunnerContext<'_>,
-    retry_delay: Option<Duration>,
-    job: &PendingBuildJob,
-) -> Result<KeyProbeOutcome, CliError> {
-    if !job.has_live_idempotency_window() {
-        return Ok(KeyProbeOutcome::Unresolved(None));
-    }
+pub(super) type ProbeCtx<'a> = (&'a AdminClient, Instant, Option<Duration>);
+
+pub(super) async fn probe_key_conflict(
+    (client, deadline, retry_delay): ProbeCtx<'_>,
+    header_value: &HeaderValue,
+) -> Result<bool, CliError> {
     let options = IdempotentPostOptions {
-        deadline: ctx.deadline,
+        deadline,
         retry_delay,
         max_attempts: if retry_delay.is_some() { usize::MAX } else { 1 },
     };
-    let actual_req = build_idempotent_request(job)?;
-    let probe_url = ctx
-        .client
-        .admin_url("/system-templates/code-runtime/builds");
+    let probe_url = client.admin_url("/system-templates/code-runtime/builds");
     let probe_req = IdempotentBuildRequest {
-        header_value: actual_req.header_value.clone(),
+        header_value: header_value.clone(),
         payload: json!({
             "base": "seed@sha256:0000000000000000000000000000000000000000000000000000000000000000"
         }),
     };
-    let active_err = || CliError::Argument(format!("active submission {}", job.idempotency_key));
     let (probe_status, probe_body) =
-        post_with_idempotency_key(ctx.client, options, &probe_url, &probe_req).await?;
+        post_with_idempotency_key(client, options, &probe_url, &probe_req).await?;
     if probe_status == 404 {
-        return Ok(KeyProbeOutcome::NotSubmitted);
+        return Ok(false);
     }
     if probe_status == 409 && error_is_retryable_conflict(&probe_body) {
-        return Err(active_err());
+        let s = header_value.to_str().unwrap_or("");
+        return Err(CliError::Argument(format!("active submission {s}")));
     }
     if probe_status != 409
         || !probe_body
@@ -414,6 +409,32 @@ async fn probe_reservation(
     {
         return Err(api_error(probe_status, probe_body));
     }
+    Ok(true)
+}
+
+async fn probe_reservation(
+    ctx: &BuildRunnerContext<'_>,
+    retry_delay: Option<Duration>,
+    job: &PendingBuildJob,
+) -> Result<KeyProbeOutcome, CliError> {
+    if !job.has_live_idempotency_window() {
+        return Ok(KeyProbeOutcome::Unresolved(None));
+    }
+    let actual_req = build_idempotent_request(job)?;
+    if !probe_key_conflict(
+        (ctx.client, ctx.deadline, retry_delay),
+        &actual_req.header_value,
+    )
+    .await?
+    {
+        return Ok(KeyProbeOutcome::NotSubmitted);
+    }
+    let options = IdempotentPostOptions {
+        deadline: ctx.deadline,
+        retry_delay,
+        max_attempts: if retry_delay.is_some() { usize::MAX } else { 1 },
+    };
+    let active_err = || CliError::Argument(format!("active submission {}", job.idempotency_key));
     let build_url = ctx
         .client
         .admin_url(format!("/system-templates/{}/builds", job.template_name));
@@ -927,6 +948,10 @@ impl AdminClient {
         &self,
         args: RuntimeUpgradeBuildArgs,
     ) -> Result<String, CliError> {
+        let need_j = !args.settle_pending && !args.clear_pending;
+        let job = need_j
+            .then(|| PendingBuildJob::from_args(&args))
+            .transpose()?;
         let deadline = Instant::now().checked_add(args.timeout).ok_or_else(|| {
             CliError::Argument(format!("--timeout {:?} exceeds clock range", args.timeout))
         })?;
@@ -936,11 +961,12 @@ impl AdminClient {
         if !(200..300).contains(&status) {
             return Err(api_error(status, body));
         }
-        let store = UpgradeStateStore::new(
+        let mut store = UpgradeStateStore::new(
             args.common.state_file.as_deref(),
             decode(&body, "cluster")?,
             dry_run,
         )?;
+        store.hold_lock_no_drill()?;
         let ctx = BuildRunnerContext {
             client: self,
             store: &store,
@@ -978,6 +1004,6 @@ impl AdminClient {
                 summary,
             );
         }
-        run_build(&ctx, PendingBuildJob::from_args(&args)?, json_output).await
+        run_build(&ctx, job.expect("validated"), json_output).await
     }
 }
