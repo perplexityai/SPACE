@@ -799,6 +799,12 @@ impl SandboxLifecycleOperationExecutor {
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
         {
+            record_external_lifecycle_timestamp(
+                &self.pool,
+                sandbox_uuid.into(),
+                external_lifecycle_timestamp_for_action(payload.action, None),
+            )
+            .await?;
             return Ok(lifecycle_success_result(
                 payload.sandbox_id,
                 payload.action,
@@ -829,6 +835,7 @@ impl SandboxLifecycleOperationExecutor {
             if rollback.snapshot_name.trim().is_empty() {
                 return Err(SandboxLifecycleExecutionError::MissingRollbackSnapshotName);
             }
+            let auto_restart = rollback.auto_restart;
             let body = self
                 .controller
                 .rollback(
@@ -836,9 +843,15 @@ impl SandboxLifecycleOperationExecutor {
                     sandbox,
                     sandbox_uuid.into(),
                     rollback.snapshot_name,
-                    rollback.auto_restart,
+                    auto_restart,
                 )
                 .await?;
+            record_external_lifecycle_timestamp(
+                &self.pool,
+                sandbox_uuid.into(),
+                external_lifecycle_timestamp_for_action(payload.action, Some(auto_restart)),
+            )
+            .await?;
             let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
             let state = updated
                 .as_ref()
@@ -883,6 +896,12 @@ impl SandboxLifecycleOperationExecutor {
                 activating_client,
             )
             .await?;
+        record_external_lifecycle_timestamp(
+            &self.pool,
+            sandbox_uuid.into(),
+            external_lifecycle_timestamp_for_action(payload.action, None),
+        )
+        .await?;
         let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         let state = updated
             .as_ref()
@@ -1072,6 +1091,61 @@ fn lifecycle_success_result(
             controller_response: Some(controller_response),
         }),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalLifecycleTimestamp {
+    Stopped,
+    Activated,
+}
+
+fn external_lifecycle_timestamp_for_action(
+    action: SandboxLifecycleAction,
+    rollback_auto_restart: Option<bool>,
+) -> Option<ExternalLifecycleTimestamp> {
+    match action {
+        SandboxLifecycleAction::Stop | SandboxLifecycleAction::Kill => {
+            Some(ExternalLifecycleTimestamp::Stopped)
+        }
+        SandboxLifecycleAction::Start
+        | SandboxLifecycleAction::Wake
+        | SandboxLifecycleAction::Restore => Some(ExternalLifecycleTimestamp::Activated),
+        SandboxLifecycleAction::Rollback => Some(if rollback_auto_restart.unwrap_or(false) {
+            ExternalLifecycleTimestamp::Activated
+        } else {
+            ExternalLifecycleTimestamp::Stopped
+        }),
+        SandboxLifecycleAction::Pause
+        | SandboxLifecycleAction::Resume
+        | SandboxLifecycleAction::Suspend
+        | SandboxLifecycleAction::Checkpoint
+        | SandboxLifecycleAction::EnableSnapshots
+        | SandboxLifecycleAction::DisableSnapshots
+        | SandboxLifecycleAction::Delete => None,
+    }
+}
+
+async fn record_external_lifecycle_timestamp(
+    db: &Db,
+    sandbox_id: SandboxId,
+    timestamp: Option<ExternalLifecycleTimestamp>,
+) -> Result<(), DbError> {
+    match timestamp {
+        Some(ExternalLifecycleTimestamp::Stopped) => {
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_stopped(
+                db, sandbox_id,
+            )
+            .await?;
+        }
+        Some(ExternalLifecycleTimestamp::Activated) => {
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+                db, sandbox_id,
+            )
+            .await?;
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 fn completed_lifecycle_target_state(

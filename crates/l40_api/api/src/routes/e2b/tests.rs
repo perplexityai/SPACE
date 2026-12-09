@@ -8360,3 +8360,130 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
     assert_eq!(get.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_null() -> TestResult
+{
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let node = NodeId::new();
+    let worker = start_connect_route_sim_worker(node).await?;
+    insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
+    let sandbox = SandboxId::new();
+    insert_connect_route_sandbox(&db.pool, sandbox, "suspended", "on_node", Some(node)).await?;
+    initialize_route_provenance(&db.pool, sandbox).await?;
+    let org = seed_organization(&db.pool).await?;
+    let org_id = org.id;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    configure_test_ecw_credential_keyring(&mut state);
+    let app = e2b_api_routes()
+        .layer(Extension(AuthOrg(org)))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(state);
+
+    let initial = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("seeded sandbox exists");
+    assert_eq!(initial.last_external_stopped_at, None);
+    assert_eq!(initial.last_external_activated_at, None);
+
+    // 1. E2B connect waking a suspended sandbox stamps last_external_activated_at.
+    let connect_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/connect"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timeout":300}"#))?,
+        )
+        .await?;
+    assert_eq!(connect_res.status(), StatusCode::OK);
+    let after_connect = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    let connect_ts = after_connect
+        .last_external_activated_at
+        .expect("e2b connect wake stamps last_external_activated_at");
+    assert_eq!(after_connect.last_external_stopped_at, None);
+
+    // 2. E2B pause maps to SPACE suspend (NOT stop), so it must leave
+    // last_external_stopped_at NULL and last_external_activated_at unchanged.
+    let pause_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/pause"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(pause_res.status(), StatusCode::OK);
+    let after_pause = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    assert_eq!(after_pause.last_external_stopped_at, None);
+    assert_eq!(after_pause.last_external_activated_at, Some(connect_ts));
+
+    // 3. E2B resume maps to SPACE restore, so it advances
+    // last_external_activated_at and keeps last_external_stopped_at NULL.
+    insert_connect_route_observed_state(&db.pool, sandbox, node, "suspended").await?;
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    let execution = serde_json::from_value(json!({
+        "runtime": { "kind": "fc", "version": "1.15.1" },
+        "guest": { "os": "linux", "architecture": "aarch64" },
+        "state_format": {
+            "format": "firecracker-snapshot",
+            "version": "9.0.0",
+        },
+        "components": [],
+    }))?;
+    pplx_space_snapshot_store::insert(
+        &mut *db.pool.acquire().await?,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            org_id,
+            "s3://test-bucket/snapshots/e2b-resume?region=us-east-1".parse()?,
+        )
+        .with_source_node_id(Some(node))
+        .with_execution_metadata(execution),
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let resume_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/resume"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let resume_status = resume_res.status();
+    let resume_body = axum::body::to_bytes(resume_res.into_body(), 1024 * 1024).await?;
+    assert_eq!(
+        resume_status,
+        StatusCode::OK,
+        "resume body: {}",
+        String::from_utf8_lossy(&resume_body)
+    );
+    let after_resume = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    let resume_ts = after_resume
+        .last_external_activated_at
+        .expect("e2b resume stamps last_external_activated_at");
+    assert!(
+        resume_ts >= connect_ts,
+        "resume must not move last_external_activated_at backward: {connect_ts} -> {resume_ts}"
+    );
+    assert_eq!(after_resume.last_external_stopped_at, None);
+    Ok(())
+}
