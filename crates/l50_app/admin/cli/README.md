@@ -171,7 +171,9 @@ issued or not, except an issued canary, which keeps the rollout in canary until
 it's aborted. A draining node still serves sandboxes, so it's issued and
 checked, but never made the canary; in canary its unissued item shows no
 blocker, so a canary that isn't chosen while every online target is draining
-says nothing about why.
+says nothing about why. Only pending items show a blocker: a failed one,
+even once its node is removed, shows none and holds the rollout until it's
+aborted.
 
 `pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
 records, and `--if-generation` with the generation `rollout show` printed. A
