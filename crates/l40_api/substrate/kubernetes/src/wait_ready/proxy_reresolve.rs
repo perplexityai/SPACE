@@ -206,6 +206,7 @@ impl KubernetesSubstrate {
             let row_live = |r: &crate::store::ActiveExecutionStatusRow| {
                 r.generation == generation
                     && !crate::is_suspended_lifecycle(&r.lifecycle)
+                    && !r.records_stopped_runtime_upgrade
                     && r.state != ActiveExecutionState::RecoveryFailed
             };
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {

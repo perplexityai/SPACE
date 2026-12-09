@@ -939,6 +939,7 @@ impl KubernetesSubstrate {
         let live_row = status.filter(|row| {
             row.generation == generation
                 && !is_suspended_lifecycle(&row.lifecycle)
+                && !row.records_stopped_runtime_upgrade
                 && row.state != ActiveExecutionState::RecoveryFailed
         });
         Ok(live_row.map(|r| {
@@ -1809,6 +1810,7 @@ impl KubernetesSubstrate {
         let same_live_execution = |cur: &ActiveExecutionStatusRow| {
             cur.generation == row.generation
                 && !is_suspended_lifecycle(&cur.lifecycle)
+                && !cur.records_stopped_runtime_upgrade
                 && (row.state == ActiveExecutionState::RecoveryFailed
                     || cur.state != ActiveExecutionState::RecoveryFailed)
         };
