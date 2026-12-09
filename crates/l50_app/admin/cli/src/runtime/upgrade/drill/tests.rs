@@ -502,6 +502,19 @@ async fn dry_run_loopback_worker_read_error_and_template_gates() {
         )
         .allows(&w_ok)
     );
+    let mut exp_node = runtime_node_json(WORKER_A, "w");
+    exp_node["policy_received_at"] = json!("2026-10-26T12:04:55Z");
+    let exp_pg: UpgradeNodePage =
+        serde_json::from_value(json!({ "generation": 2, "nodes": [exp_node] })).unwrap();
+    let ts_exp = (None, None, "2026-10-26T12:05:00Z".parse().unwrap());
+    assert!(
+        !Fleet::new(
+            std::slice::from_ref(&w_ok),
+            &[exp_pg],
+            (env_ref, &spec, ts_exp, 2)
+        )
+        .allows(&w_ok)
+    );
     let (dir, mock0) = (tempfile::tempdir().unwrap(), DrillMock::new(""));
     let (cid, mock) = (mock0.cluster_id, Arc::new(Mutex::new(mock0)));
     let state_path = dir.path().join("drill state.json");

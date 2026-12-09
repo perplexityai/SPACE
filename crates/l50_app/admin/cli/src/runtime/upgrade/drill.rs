@@ -469,9 +469,9 @@ async fn run_dry_drill(c: &AdminClient, a: DryA<'_>, b: DryB<'_>) -> Res<String>
     (r.cross_node_eligible, r.cross_node_skip_reason) = (cross_ok, skip);
     render_output(&r, args.json, render_drill_report)
 }
-type LiveOrg<'a> = (Uuid, &'a ClusterIdentity);
+type LiveOrg<'a> = (Uuid, &'a ClusterIdentity, &'a mut Option<Uuid>);
 async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Res<DrillReport> {
-    let ((org_id, cl), env) = (lc, ctx.args.environment);
+    let ((org_id, cl, unsettled_cordon), env) = (lc, ctx.args.environment);
     let sys_spec = fetch_env_spec(ctx.client, env).await?;
     let (tpl, twins) = match &ctx.args.drill_template {
         Some(t) => {
@@ -504,14 +504,13 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     let empty_k = || CliError::Decode(format!("empty guest kernel on {sbx}"));
     let kernel = k_opt.ok_or_else(empty_k)?.to_string();
     verify_kernel(&kernel, k_cfg)?;
-    let _ = suspend_and_verify_s3(ctx, &sbx).await?;
+    let (mut snap_id, mut snap_loc) = suspend_and_verify_s3(ctx, &sbx).await?;
     sbx_act(ctx, &sbx, "force-wake", None).await?;
     let verify_cmd = "cat /var/tmp/runtime-drill-marker && uname -r && kill -0 $(cat /var/tmp/runtime-drill-pid) && echo alive";
     let wake1 = run_attached_command(ctx, &sbx, verify_cmd).await?;
     verify_guest_probe(("same-node wake", &sbx, &marker), k_cfg, &wake1)?;
     let origin = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
     ensure_drill!(origin == init_n, "same-node wake moved to {origin}");
-    let (snap_id, snap_loc) = suspend_and_verify_s3(ctx, &sbx).await?;
     let (workers, pages, grps) = fetch_workers(ctx.client, org_id).await?;
     let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol.generation));
     let (elig_n, ..) = fleet.dry_summary();
@@ -520,35 +519,45 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         Err(why) if ctx.args.require_cross_node => return fail(format!("cross-node: {why}")),
         Err(why) => (false, false, Some(why.to_string())),
     };
-    if cordon_origin {
-        let dl = Instant::now() + ctx.op_timeout();
-        let np = format!("/nodes/{origin}");
-        let n: AdminNodeResponse = ctx.client.admin_get_dl(&np, Some(dl)).await?;
-        let uncordoned = n.cordoned == Some(false) && !has_drain(&n);
-        ensure_drill!(uncordoned, "origin {origin} cordoned or draining");
-        if !ctx.state.drill.cordoned_node_ids.contains(&origin) {
-            _ = (ctx.state.drill.cordoned_node_ids.push(origin), ctx.save()?);
-        }
-        ctx.live_cordoned = Some(origin);
-        let (sfx, mut retried) = (format!("{np}:cordon"), false);
-        let post = drill_post(ctx.client, (&sfx, None, None), Some(dl), &mut retried).await;
-        if let Err(e) = post.and_then(|(st, body)| interpret_response(st, &body)) {
-            if !retried {
-                ctx.live_cordoned = None;
-                ctx.state.drill.cordoned_node_ids.retain(|&x| x != origin);
-                ctx.save()?;
+    let dest = if expect_cross {
+        (snap_id, snap_loc) = suspend_and_verify_s3(ctx, &sbx).await?;
+        if cordon_origin {
+            let dl = Instant::now() + ctx.op_timeout();
+            let np = format!("/nodes/{origin}");
+            let n: AdminNodeResponse = ctx.client.admin_get_dl(&np, Some(dl)).await?;
+            let uncordoned = n.cordoned == Some(false) && !has_drain(&n);
+            ensure_drill!(uncordoned, "origin {origin} cordoned or draining");
+            if !ctx.state.drill.cordoned_node_ids.contains(&origin) {
+                _ = (ctx.state.drill.cordoned_node_ids.push(origin), ctx.save()?);
             }
-            return Err(e);
+            ctx.live_cordoned = Some(origin);
+            *unsettled_cordon = Some(origin);
+            let (sfx, mut retried) = (format!("{np}:cordon"), false);
+            let post = drill_post(ctx.client, (&sfx, None, None), Some(dl), &mut retried).await;
+            if let Err(e) = post.and_then(|(st, body)| interpret_response(st, &body)) {
+                if !retried {
+                    *unsettled_cordon = None;
+                    ctx.live_cordoned = None;
+                    ctx.state.drill.cordoned_node_ids.retain(|&x| x != origin);
+                    ctx.save()?;
+                }
+                return Err(e);
+            }
+            *unsettled_cordon = None;
         }
-    }
-    sbx_act(ctx, &sbx, "force-wake", None).await?;
-    let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
-    ensure_drill!(!expect_cross || dest != origin, "still on {origin}");
-    let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
-    Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol.generation)).ensure_node(dest, "destination")?;
-    ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
-    let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
-    verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
+        sbx_act(ctx, &sbx, "force-wake", None).await?;
+        let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
+        ensure_drill!(dest != origin, "still on {origin}");
+        let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
+        Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol.generation))
+            .ensure_node(dest, "destination")?;
+        ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
+        let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
+        verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
+        dest
+    } else {
+        origin
+    };
     let mut r = base_report(cl, ctx.store, env, tpl);
     (r.sandbox_id, r.guest_kernel) = (Some(sbx), Some(kernel));
     (r.snapshot_id, r.snapshot_storage_location) = (Some(snap_id), Some(snap_loc));
@@ -663,14 +672,29 @@ impl AdminClient {
             ctx.save()?;
         }
         ctx.allow_clear = false;
+        let mut unsettled_cordon = None;
         let outcome = tokio::select! {
-            res = run_live(&mut ctx, &policy, (org_id, &cluster)) => res,
+            res = run_live(&mut ctx, &policy, (org_id, &cluster, &mut unsettled_cordon)) => res,
             sig = tokio::signal::ctrl_c() => fail(match sig {
                 Ok(()) => "qualification drill interrupted by Ctrl-C; running cleanup".into(),
                 Err(e) => format!("signal listener failed ({e}); running cleanup"),
             }),
         };
+        if let Some(id) = unsettled_cordon {
+            ctx.state.drill.cordoned_node_ids.retain(|&x| x != id);
+        }
         let mut errs = cleanup_nodes_and_sandboxes(&mut ctx).await;
+        if let Some(id) = unsettled_cordon {
+            if !ctx.state.drill.cordoned_node_ids.contains(&id) {
+                ctx.state.drill.cordoned_node_ids.push(id);
+            }
+            if let Err(e) = ctx.save() {
+                errs.push(format!("save unsettled cordon {id}: {e}"));
+            }
+            errs.push(format!(
+                "cordon {id} did not settle; re-run with --cleanup-only --uncordon-nodes"
+            ));
+        }
         cleanup_remaining(&mut ctx, &mut errs).await;
         match (outcome, errs.is_empty()) {
             (Ok(mut r), true) => {
@@ -779,8 +803,8 @@ impl<'a> Fleet<'a> {
         let ts = |s: &str| s.parse::<jiff::Timestamp>().ok();
         let ts_ok = match (ts(&st.observed_at), ts(&st.stale_after), rx.and_then(ts)) {
             (Some(obs), Some(sa), Some(r)) => {
-                let win = sa.duration_since(obs);
-                win > jiff::SignedDuration::ZERO && self.4.2.max(obs).duration_since(r) < win
+                let (win, now) = (sa.duration_since(obs), self.4.2);
+                win > jiff::SignedDuration::ZERO && sa > now && now.max(obs).duration_since(r) < win
             }
             _ => false,
         };
