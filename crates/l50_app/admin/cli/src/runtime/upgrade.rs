@@ -174,6 +174,8 @@ struct NodeInventoryEntry {
     #[serde(default)]
     drain_engine: Option<String>,
     #[serde(default)]
+    drain_started_at: Option<String>,
+    #[serde(default)]
     terminate_decrement_capacity: bool,
     #[serde(default)]
     drain: Option<pplx_space_admin_protocol::AdminNodeDrain>,

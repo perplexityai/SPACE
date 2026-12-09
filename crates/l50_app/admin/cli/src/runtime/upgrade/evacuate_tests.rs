@@ -385,18 +385,43 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         assert_eq!(mock.lock().await.drain_calls.len(), 1);
         assert_eq!(mock.lock().await.drain_calls[0].0, WORKER_A);
 
+        // Between-wave containment change stops wave 2 before any drain or `:cordon` POST.
+        // Call 1: initial selection; Call 2: pre-wave 1; Call 3: pre-wave 2 (re-allow E0).
+        {
+            let mut g = mock.lock().await;
+            g.undrain_a_on_nodes_call = None;
+            g.advance_drains_on_poll = true;
+            g.reallow_e0_on_nodes_call = Some(3);
+            g.uncordon_d_on_nodes_call = None;
+            g.nodes_calls = 0;
+            g.nodes[0].drain_phase = Some("drained");
+            g.nodes[0].cordoned = Some(false);
+            g.nodes[1].drain_phase = None;
+            g.nodes[1].cordoned = Some(true);
+            g.drain_calls.clear();
+            g.cordon_calls.clear();
+        }
+        let (bw, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_D} --node {WORKER_A} --max-parallel 1 --environment {E0} --json")).await;
+        assert_eq!(bw["waves"], 1);
+        assert!(bw["evacuated"] == false && mock.lock().await.drain_calls.len() == 1 && mock.lock().await.cordon_calls.is_empty());
+
         // Post-wave reconciliation verifies containment BEFORE any `:cordon` repair POST.
         // Call 1: initial selection; Call 2: pre-wave 1; Call 3: pre-wave 2; Call 4: post-wave refresh.
         {
             let mut g = mock.lock().await;
+            g.e0_state = "blocked";
             g.undrain_a_on_nodes_call = None;
             g.advance_drains_on_poll = true;
             g.reallow_e0_on_nodes_call = Some(4);
             g.uncordon_d_on_nodes_call = Some(4);
             g.nodes_calls = 0;
             g.nodes[0].drain_phase = None;
+            g.nodes[0].drain_engine = None;
+            g.nodes[0].drain_mode = None;
             g.nodes[0].cordoned = Some(true);
             g.nodes[1].drain_phase = None;
+            g.nodes[1].drain_engine = None;
+            g.nodes[1].drain_mode = None;
             g.nodes[1].cordoned = Some(true);
             g.drain_calls.clear();
             g.cordon_calls.clear();
