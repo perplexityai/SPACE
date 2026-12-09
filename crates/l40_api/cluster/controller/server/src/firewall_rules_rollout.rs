@@ -33,10 +33,11 @@
 //! or `noop` such a node holds the rollout until its row is deleted. A canary
 //! whose node is removed once issued still pins the rollout until its node is
 //! no longer removed and its check proves it, or an operator aborts. A check
-//! leased as its node is removed ends as any check does, and fails its target
-//! only if the check itself fails on its last attempt; a lapse, its last
-//! included, returns the target to pending, and completion then skips it,
-//! except an issued canary, which still holds the rollout in canary as above.
+//! leased as its node is removed ends as any check does: it fails its target
+//! once its last attempt is spent, or at once, on any attempt, on a fresh
+//! census the node reports unowned; a lapse, its last included, returns the
+//! target to pending, and completion then skips it, except an issued canary,
+//! which still holds the rollout in canary as above.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first

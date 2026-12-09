@@ -1652,21 +1652,27 @@ blocker, and one whose node is removed (deregistered, or its instance fenced
 for termination by a v2 drain) with `node_removed` (`GET
 /firewall-rollouts/{rollout_id}/items`). A finished rollout's items have no
 blocker: a completed rollout's pending targets are the ones its completion
-skipped, and each one's `last_error` says why. A drained or terminating node a
-drain hasn't fenced can still return to service, so its target isn't removed
-and holds the rollout; only the v2 drain's `aws` terminator fences, so under a
-v1 drain or the `kube-delete` or `noop` terminator such a target holds until it
-proves, its registration is deleted, or an operator aborts. A removed node's
-pending target, `unissued` or `awaiting_proof`, holds no slot and completion
+skipped, and each one's `last_error` says why, as of when completion writes it:
+a node deleted when completion read the targets but registered again by then is
+reported as fenced. A drained or terminating node a drain hasn't fenced can
+still return to service, so its target isn't removed and holds the rollout;
+only the v2 drain's `aws` terminator fences, so under a v1 drain or the
+`kube-delete` or `noop` terminator such a target holds until it proves, its
+registration is deleted, or an operator aborts. A removed node's pending
+target, `unissued` or `awaiting_proof`, holds no slot and completion
 skips it, except an issued canary, which keeps the rollout in canary until its
-node is no longer removed and its check proves it, or an operator aborts. One
+node is no longer removed and its check proves it, or an operator aborts.
+Completion also needs a done target, and a removed node's target is never
+leased, so a rollout whose every target is removed before its canary is issued
+stays in canary until one of them returns and proves, or an operator aborts. One
 whose check was leased before its node was removed stays `in_flight`, holding
 its slot and completion, until its check ends or its lease lapses; a lapse, its
 last included, returns it to pending, and completion then skips it, except an
 issued canary, which still holds as above. Only pending targets are given a
 blocker: a removed node's target whose check fails, as when it spends its last
-attempt on a fresh mismatch, refusal or unowned census, counts as `failed`,
-shows no blocker and holds completion until an operator aborts.
+attempt on a fresh mismatch or refusal, or at once on a fresh unowned census,
+counts as `failed`, shows no blocker and holds completion until an operator
+aborts.
 
 ## Environment placement shadow
 
