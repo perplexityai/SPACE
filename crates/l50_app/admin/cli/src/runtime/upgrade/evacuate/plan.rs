@@ -218,6 +218,36 @@ impl DrainExpectation {
         }
         Ok(())
     }
+
+    pub(super) fn validate_in_flight_entry(self, entry: &NodeInventoryEntry) -> Result<(), String> {
+        if self.no_replace_after_terminate && !entry.terminate_decrement_capacity {
+            return Err(
+                "in-flight drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate`"
+                    .to_string(),
+            );
+        }
+        let actual_engine = NodeDrainEngine::from_column(entry.drain_engine.as_deref());
+        if let Some(expected) = self.engine
+            && actual_engine != expected
+        {
+            return Err(format!(
+                "in-flight drain engine `{}` does not match expected `{}` (concurrent drain replaced it)",
+                drain_engine_label(Some(actual_engine)),
+                drain_engine_label(Some(expected)),
+            ));
+        }
+        if actual_engine == NodeDrainEngine::V1
+            && let Some(required_mode) = self.required_v1_mode
+            && entry.drain_mode != Some(required_mode)
+        {
+            return Err(format!(
+                "in-flight v1 drain mode {:?} does not match expected `{}` (concurrent gentle drain replaced forced drain)",
+                entry.drain_mode.map(|m| m.as_str()),
+                required_mode.as_str(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

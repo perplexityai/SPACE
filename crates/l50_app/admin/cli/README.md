@@ -164,16 +164,20 @@ checked here.
 - `evacuate` drains targeted worker nodes via
   `POST /admin/api/v1/nodes/{node}:drain` in waves of `--max-parallel` (default
   `4`) from explicit `--node` values, `--lagging-nodes`, or `--all-workers`.
-  Live runs verify `default_environment_ref`, `--target`, and every
-  `--environment` is `blocked` (dry runs preview the per-node plan and mark
-  policy refusals as failed dry-run gates). Already-drained/terminating nodes
-  are handled idempotently (repairing drifted cordons via `:cordon` while
-  verifying drain and replacement intent), gentle v1 drains escalate to `forced`
-  in place, v1-refused workers auto-retry with `engine=v2` (`hold_seconds=0`)
-  when `--engine` and `--gentle` are omitted, `--cordon-fallback` cordons on
-  `409` while still failing the command, and `--wait-timeout` waits for each
-  wave to reach `drained` or `terminating` before starting the next wave
-  (stopping later waves on any failed submission or regressed prior target).
+  Live runs require `default_environment_ref` to be set, `--target` (when
+  passed) to be the `allowed`, non-retired default, and every `--environment` to
+  be `blocked` (dry runs preview the per-node plan and mark policy refusals as
+  failed dry-run gates). Already-drained/terminating nodes are handled
+  idempotently (repairing drifted cordons via `:cordon` while verifying drain
+  and replacement intent), gentle v1 drains escalate to `forced` in place unless
+  `--gentle` is set, v1-refused workers auto-retry with `engine=v2`
+  (`hold_seconds=0`) when `--engine` and `--gentle` are omitted,
+  `--cordon-fallback` cordons on `409` while recording a failed gate (failing
+  the command unless `--report-only` overrides exit `0`), and `--wait-timeout`
+  waits for each wave to reach `drained`, `terminating`, or disappear from
+  inventory (recorded as `Drained` with phase `absent`) before starting the next
+  wave (stopping later waves on any failed submission or regressed prior
+  target).
 - `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) plus one bounded final check (`min(--timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last report or fails if none exists without starting a final check) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through

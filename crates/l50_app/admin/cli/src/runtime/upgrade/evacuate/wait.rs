@@ -1,13 +1,69 @@
 use std::{collections::BTreeMap, time::Duration};
 
+use pplx_space_node_drain::NodeDrainEngine;
 use pplx_space_node_model::NodeDrainPhase;
 use uuid::Uuid;
 
 use super::{
-    AdminClient, CliError, ClusterIdentity, DrainExpectation, EvacuateNodeOutcome,
-    EvacuateNodeReport, NodeInventorySnapshot, action_url, parse_post_action_phase,
-    poll_until_deadline,
+    AdminClient, CliError, DrainExpectation, EvacuateContainmentSpec, EvacuateNodeOutcome,
+    EvacuateNodeReport, NodeInventorySnapshot, UpgradePolicy, action_url, entry_drain_engine,
+    parse_post_action_phase, poll_until_deadline,
 };
+
+const MAX_UNCONFIRMED_REPAIR_POLLS: u8 = 2;
+
+#[derive(Clone, Debug)]
+pub(super) struct RepairedCordonState {
+    phase: String,
+    drain_engine: Option<NodeDrainEngine>,
+    terminate_decrement_capacity: bool,
+    remaining_unconfirmed_polls: u8,
+}
+
+impl RepairedCordonState {
+    pub(super) fn new(
+        phase: String,
+        drain_engine: Option<NodeDrainEngine>,
+        terminate_decrement_capacity: bool,
+    ) -> Self {
+        Self {
+            phase,
+            drain_engine,
+            terminate_decrement_capacity,
+            remaining_unconfirmed_polls: MAX_UNCONFIRMED_REPAIR_POLLS,
+        }
+    }
+
+    fn matches(&self, phase: &str, engine: Option<NodeDrainEngine>, decrement_cap: bool) -> bool {
+        self.phase == phase
+            && self.drain_engine == engine
+            && self.terminate_decrement_capacity == decrement_cap
+    }
+}
+
+pub(super) struct WaveWaitCtx<'a> {
+    pub(super) force_recheck: bool,
+    pub(super) expectation: DrainExpectation,
+    pub(super) wait_timeout: Duration,
+    pub(super) poll_interval: Duration,
+    pub(super) containment: EvacuateContainmentSpec<'a>,
+    pub(super) policy: &'a mut UpgradePolicy,
+    pub(super) warnings: &'a mut Vec<String>,
+    pub(super) repaired_cordons: &'a mut BTreeMap<Uuid, RepairedCordonState>,
+}
+
+pub(super) struct ReconcileCtx<'a> {
+    pub(super) expectation: DrainExpectation,
+    pub(super) allow_cordon_repair: bool,
+    pub(super) containment: Option<(
+        EvacuateContainmentSpec<'a>,
+        &'a mut UpgradePolicy,
+        &'a mut Vec<String>,
+    )>,
+    pub(super) repaired_cordons: &'a mut BTreeMap<Uuid, RepairedCordonState>,
+    pub(super) poll_deadline: Option<tokio::time::Instant>,
+    pub(super) wait_timeout: Option<Duration>,
+}
 
 impl AdminClient {
     pub(super) async fn post_cordon_phase(
@@ -15,32 +71,28 @@ impl AdminClient {
         node_id: Uuid,
         fallback_phase: Option<String>,
         expectation: DrainExpectation,
-    ) -> Result<NodeDrainPhase, (Option<String>, String)> {
+    ) -> Result<(NodeDrainPhase, Option<NodeDrainEngine>, bool), (Option<String>, String)> {
         let url = action_url(&self.base_url, &node_id.to_string(), "cordon");
         match self.send(self.http.post(url)).await {
             Ok(body) => {
                 let (phase, resp) = parse_post_action_phase(&body, ":cordon")?;
                 expectation.validate_cordon_response(phase, &resp)?;
-                Ok(phase)
+                let engine = Some(NodeDrainEngine::from_column(resp.drain_engine.as_deref()));
+                Ok((phase, engine, resp.terminate_decrement_capacity))
             }
             Err(err) => Err((fallback_phase, format!("cordon repair failed: {err}"))),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn wait_for_wave_drains(
         &self,
         wave: &mut [EvacuateNodeReport],
-        force_recheck: bool,
-        expectation: DrainExpectation,
-        repaired_cordons: &mut BTreeMap<Uuid, String>,
-        wait_timeout: Duration,
-        poll_interval: Duration,
-        cluster: &ClusterIdentity,
+        ctx: WaveWaitCtx<'_>,
     ) -> Result<(), CliError> {
-        if !force_recheck && !wave.iter().any(EvacuateNodeReport::needs_drain_wait) {
+        if !ctx.force_recheck && !wave.iter().any(EvacuateNodeReport::needs_drain_wait) {
             return Ok(());
         }
+        let wait_timeout = ctx.wait_timeout;
         let fail_timeout = |wave: &mut [EvacuateNodeReport]| -> Result<(), CliError> {
             let mut marked = false;
             for node in wave.iter_mut().filter(|r| r.needs_drain_wait()) {
@@ -63,7 +115,7 @@ impl AdminClient {
         loop {
             let Some(snapshot) = poll_until_deadline(Some(deadline), async {
                 let (snapshot, _, _) = self.fetch_upgrade_node_timings().await?;
-                self.verify_cluster_unchanged(cluster, "waiting for node drains")
+                self.verify_cluster_unchanged(ctx.containment.cluster, "waiting for node drains")
                     .await?;
                 Ok(snapshot)
             })
@@ -76,11 +128,14 @@ impl AdminClient {
                 .reconcile_reports_with_snapshot(
                     wave,
                     &snapshot,
-                    expectation,
-                    true,
-                    repaired_cordons,
-                    Some(deadline),
-                    Some(wait_timeout),
+                    ReconcileCtx {
+                        expectation: ctx.expectation,
+                        allow_cordon_repair: true,
+                        containment: Some((ctx.containment, ctx.policy, ctx.warnings)),
+                        repaired_cordons: ctx.repaired_cordons,
+                        poll_deadline: Some(deadline),
+                        wait_timeout: Some(wait_timeout),
+                    },
                 )
                 .await;
             if !any_still_draining {
@@ -91,8 +146,11 @@ impl AdminClient {
                 // deadline to confirm no other target regressed while the repair was in flight.
                 let Some(verify_snap) = poll_until_deadline(Some(deadline), async {
                     let (snap, _, _) = self.fetch_upgrade_node_timings().await?;
-                    self.verify_cluster_unchanged(cluster, "rechecking wave after cordon repair")
-                        .await?;
+                    self.verify_cluster_unchanged(
+                        ctx.containment.cluster,
+                        "rechecking wave after cordon repair",
+                    )
+                    .await?;
                     Ok(snap)
                 })
                 .await?
@@ -103,11 +161,14 @@ impl AdminClient {
                     .reconcile_reports_with_snapshot(
                         wave,
                         &verify_snap,
-                        expectation,
-                        false,
-                        repaired_cordons,
-                        Some(deadline),
-                        Some(wait_timeout),
+                        ReconcileCtx {
+                            expectation: ctx.expectation,
+                            allow_cordon_repair: false,
+                            containment: None,
+                            repaired_cordons: ctx.repaired_cordons,
+                            poll_deadline: Some(deadline),
+                            wait_timeout: Some(wait_timeout),
+                        },
                     )
                     .await;
                 if !still_draining {
@@ -118,23 +179,24 @@ impl AdminClient {
             if now >= deadline {
                 return fail_timeout(wave);
             }
-            tokio::time::sleep(poll_interval.min(deadline.saturating_duration_since(now))).await;
+            tokio::time::sleep(
+                ctx.poll_interval
+                    .min(deadline.saturating_duration_since(now)),
+            )
+            .await;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_reports_with_snapshot(
         &self,
         reports: &mut [EvacuateNodeReport],
         snapshot: &NodeInventorySnapshot,
-        expectation: DrainExpectation,
-        allow_cordon_repair: bool,
-        repaired_cordons: &mut BTreeMap<Uuid, String>,
-        poll_deadline: Option<tokio::time::Instant>,
-        wait_timeout: Option<Duration>,
+        mut ctx: ReconcileCtx<'_>,
     ) -> (bool, bool) {
         let mut any_still_draining = false;
         let mut repaired_any = false;
+        let mut repair_containment_checked = false;
+        let mut repair_refusal: Option<String> = None;
         for node in reports.iter_mut() {
             if !node.needs_drain_wait() && !node.is_settled_drain() {
                 continue;
@@ -145,7 +207,7 @@ impl AdminClient {
                     node.outcome = EvacuateNodeOutcome::Drained;
                 }
                 node.drain_phase = Some("absent".to_string());
-                repaired_cordons.remove(&node.node_id);
+                ctx.repaired_cordons.remove(&node.node_id);
                 continue;
             };
             node.drain_phase = entry.drain_phase.clone();
@@ -155,7 +217,8 @@ impl AdminClient {
                 .and_then(|p| p.parse::<NodeDrainPhase>().ok())
             {
                 Some(phase @ (NodeDrainPhase::Drained | NodeDrainPhase::Terminating)) => {
-                    if expectation.no_replace_after_terminate && !entry.terminate_decrement_capacity
+                    if ctx.expectation.no_replace_after_terminate
+                        && !entry.terminate_decrement_capacity
                     {
                         node.outcome = EvacuateNodeOutcome::Failed;
                         node.detail = Some(
@@ -164,38 +227,107 @@ impl AdminClient {
                         );
                         continue;
                     }
-                    let cordon_confirmed = entry.cordoned == Some(true)
-                        || repaired_cordons
-                            .get(&node.node_id)
-                            .is_some_and(|p| p == phase.as_str());
+                    let cordon_confirmed = if entry.cordoned == Some(true) {
+                        // Retire repair marker once inventory confirms the cordon so a later
+                        // observed uncordon isn't masked by stale repair evidence.
+                        ctx.repaired_cordons.remove(&node.node_id);
+                        true
+                    } else {
+                        let entry_engine = entry_drain_engine(entry);
+                        let mut valid_lag = false;
+                        let mut drop_marker = false;
+                        if let Some(state) = ctx.repaired_cordons.get_mut(&node.node_id) {
+                            if state.matches(
+                                phase.as_str(),
+                                entry_engine,
+                                entry.terminate_decrement_capacity,
+                            ) && state.remaining_unconfirmed_polls > 0
+                            {
+                                state.remaining_unconfirmed_polls -= 1;
+                                valid_lag = true;
+                                drop_marker = state.remaining_unconfirmed_polls == 0;
+                            } else {
+                                drop_marker = true;
+                            }
+                        }
+                        if drop_marker {
+                            ctx.repaired_cordons.remove(&node.node_id);
+                        }
+                        valid_lag
+                    };
                     if cordon_confirmed {
                         if !was_settled {
                             node.outcome = EvacuateNodeOutcome::Drained;
                         }
-                    } else if !allow_cordon_repair {
+                    } else if !ctx.allow_cordon_repair {
                         node.outcome = EvacuateNodeOutcome::Failed;
-                        node.detail =
-                            Some("Kubernetes cordon is not set on drained worker".to_string());
+                        node.detail = Some(repair_refusal.clone().unwrap_or_else(|| {
+                            "Kubernetes cordon is not set on drained worker".to_string()
+                        }));
                     } else {
+                        if !repair_containment_checked
+                            && let Some((spec, policy, warnings)) = ctx.containment.as_mut()
+                        {
+                            let check = poll_until_deadline(ctx.poll_deadline, async {
+                                Ok(self
+                                    .refresh_live_containment_policy(
+                                        *spec,
+                                        policy,
+                                        warnings,
+                                        "wait-repair",
+                                    )
+                                    .await)
+                            })
+                            .await
+                            .expect("infallible");
+                            match check {
+                                Some(Ok(())) => {
+                                    repair_containment_checked = true;
+                                }
+                                Some(Err(reason)) => {
+                                    let detail = format!("refused cordon repair because {reason}");
+                                    ctx.allow_cordon_repair = false;
+                                    repair_refusal = Some(detail.clone());
+                                    node.outcome = EvacuateNodeOutcome::Failed;
+                                    node.detail = Some(detail);
+                                    continue;
+                                }
+                                None => {
+                                    ctx.allow_cordon_repair = false;
+                                    node.outcome = EvacuateNodeOutcome::WaitTimedOut;
+                                    node.detail = Some(format!(
+                                        "timed out after {:?} verifying containment before cordon repair",
+                                        ctx.wait_timeout.unwrap_or_default()
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
                         repaired_any = true;
                         let fallback = node.drain_phase.clone();
-                        let outcome = poll_until_deadline(poll_deadline, async {
+                        let outcome = poll_until_deadline(ctx.poll_deadline, async {
                             Ok(self
-                                .post_cordon_phase(node.node_id, fallback, expectation)
+                                .post_cordon_phase(node.node_id, fallback, ctx.expectation)
                                 .await)
                         })
                         .await
                         .expect("infallible");
                         match outcome {
-                            Some(Ok(observed)) => {
+                            Some(Ok((observed, engine, dec_cap))) => {
                                 node.drain_phase = Some(observed.as_str().to_string());
                                 if observed == NodeDrainPhase::Draining {
                                     node.outcome = EvacuateNodeOutcome::AlreadyDraining;
-                                    repaired_cordons.remove(&node.node_id);
+                                    ctx.repaired_cordons.remove(&node.node_id);
                                     any_still_draining = true;
                                 } else {
-                                    repaired_cordons
-                                        .insert(node.node_id, observed.as_str().to_string());
+                                    ctx.repaired_cordons.insert(
+                                        node.node_id,
+                                        RepairedCordonState::new(
+                                            observed.as_str().to_string(),
+                                            engine,
+                                            dec_cap,
+                                        ),
+                                    );
                                     if !was_settled {
                                         node.outcome = EvacuateNodeOutcome::Drained;
                                     } else if matches!(
@@ -216,21 +348,17 @@ impl AdminClient {
                                 node.outcome = EvacuateNodeOutcome::WaitTimedOut;
                                 node.detail = Some(format!(
                                     "timed out after {:?} repairing Kubernetes cordon",
-                                    wait_timeout.unwrap_or_default()
+                                    ctx.wait_timeout.unwrap_or_default()
                                 ));
                             }
                         }
                     }
                 }
                 Some(NodeDrainPhase::Draining) => {
-                    repaired_cordons.remove(&node.node_id);
-                    if expectation.no_replace_after_terminate && !entry.terminate_decrement_capacity
-                    {
+                    ctx.repaired_cordons.remove(&node.node_id);
+                    if let Err(detail) = ctx.expectation.validate_in_flight_entry(entry) {
                         node.outcome = EvacuateNodeOutcome::Failed;
-                        node.detail = Some(
-                            "in-flight drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate`"
-                                .to_string(),
-                        );
+                        node.detail = Some(detail);
                         continue;
                     }
                     if was_settled {
@@ -239,7 +367,7 @@ impl AdminClient {
                     any_still_draining = true;
                 }
                 None => {
-                    repaired_cordons.remove(&node.node_id);
+                    ctx.repaired_cordons.remove(&node.node_id);
                     node.outcome = EvacuateNodeOutcome::Failed;
                     node.detail =
                         Some("drain_phase cleared before evacuation finished".to_string());

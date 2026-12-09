@@ -13,11 +13,15 @@ pub(super) fn render_evacuate_report(report: &EvacuateReport) -> String {
         report.cluster_id,
         report.policy_generation,
         opt_env(report.default_environment_ref),
-        report.nodes.len(),
+        report.selected_nodes,
         report.waves,
     );
     if report.nodes.is_empty() {
-        out.push_str("No nodes matched the target selector.");
+        if report.selected_nodes == 0 {
+            out.push_str("No nodes matched the target selector.");
+        } else {
+            out.push_str("No target nodes were processed before evacuation stopped.");
+        }
     } else {
         let mut table = new_condensed_table(&[
             "NODE", "NAME", "ROLE", "ENGINE", "OUTCOME", "PHASE", "DETAIL",
