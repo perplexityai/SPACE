@@ -107,8 +107,34 @@ struct Rollout {
     /// `None` from a server that doesn't report it.
     #[serde(default)]
     skipped: Option<u64>,
+    /// `None` from a server that doesn't split skips by reason.
+    #[serde(default)]
+    skips: Option<Skips>,
     adopted: bool,
     awaiting_promotion: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Skips {
+    node_offline: u64,
+    node_unregistered: u64,
+    node_fenced: u64,
+    unrecorded: u64,
+}
+
+impl Rollout {
+    /// The SKIPPED cell: a completed rollout's skipped targets, or those an
+    /// unfinished one has skipped as offline so far.
+    fn skipped_cell(&self) -> String {
+        if self.phase == "completed" {
+            return self
+                .skipped
+                .map_or_else(|| "?".to_string(), |n| n.to_string());
+        }
+        self.skips
+            .as_ref()
+            .map_or_else(|| "?".to_string(), |skips| skips.node_offline.to_string())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,8 +163,58 @@ struct Item {
     attempts: u64,
     last_error: Option<String>,
     issued: Option<Issued>,
+    #[serde(default)]
+    current_assignment: Option<CurrentAssignment>,
+    #[serde(default)]
+    evidence: Option<Evidence>,
+    /// Absent from a server that predates it.
+    #[serde(default)]
+    skip: Option<Skip>,
+    /// Absent from a server that predates it.
+    #[serde(default)]
+    node: Option<NodeNow>,
     /// Absent from a server that predates it.
     blocker: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CurrentAssignment {
+    revision_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct Evidence {
+    age_seconds: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Skip {
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeNow {
+    registered: bool,
+    fenced: bool,
+    online: bool,
+    offline_since: Option<String>,
+}
+
+impl NodeNow {
+    fn cell(&self) -> String {
+        match self {
+            Self {
+                registered: false, ..
+            } => "unregistered".to_string(),
+            Self { fenced: true, .. } => "fenced".to_string(),
+            Self { online: true, .. } => "online".to_string(),
+            Self {
+                offline_since: Some(since),
+                ..
+            } => format!("offline since {since}"),
+            Self { .. } => "offline".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,6 +564,27 @@ fn render_rollout(rollout: &Rollout) -> String {
             .skipped
             .map_or_else(|| "unknown".to_string(), |n| n.to_string());
         out.push_str(&format!("\nSkipped: {skipped}"));
+        if let (Some(1..), Some(skips)) = (rollout.skipped, &rollout.skips) {
+            out.push_str(&format!(
+                " (node_offline {}, node_unregistered {}, node_fenced {}, unrecorded {})\n\
+                 Skipped targets proved nothing: list them with \
+                 `firewall rollout items {} --phase pending`, then re-roll as the README says.",
+                skips.node_offline,
+                skips.node_unregistered,
+                skips.node_fenced,
+                skips.unrecorded,
+                rollout.id,
+            ));
+        }
+    } else if let Some(skips) = rollout
+        .skips
+        .as_ref()
+        .filter(|skips| skips.node_offline > 0)
+    {
+        out.push_str(&format!(
+            "\nSkipped offline: {} (never leased again; completion counts them as skipped)",
+            skips.node_offline
+        ));
     }
     out
 }
@@ -513,6 +610,7 @@ fn render_rollouts(rollouts: &[Rollout], unfinished: bool) -> String {
         "IN FLIGHT",
         "DONE",
         "FAILED",
+        "SKIPPED",
         "ADOPTED",
         "CREATED",
         "BY",
@@ -531,6 +629,7 @@ fn render_rollouts(rollouts: &[Rollout], unfinished: bool) -> String {
             items.in_flight.to_string(),
             items.done.to_string(),
             items.failed.to_string(),
+            rollout.skipped_cell(),
             yes_no(rollout.adopted).to_string(),
             rollout.created_at.clone(),
             user_or(rollout.created_by_user_id, "-"),
@@ -550,6 +649,10 @@ fn render_items(items: &[Item]) -> String {
         "NODE",
         "PHASE",
         "BLOCKER",
+        "SKIPPED",
+        "NODE NOW",
+        "REVISION NOW",
+        "EVIDENCE AGE",
         "ATTEMPTS",
         "ISSUED",
         "LAST ERROR",
@@ -559,6 +662,20 @@ fn render_items(items: &[Item]) -> String {
             item.node_id.to_string(),
             item.phase.clone(),
             item.blocker.clone().unwrap_or_else(|| "-".to_string()),
+            item.skip
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |skip| skip.reason.clone()),
+            item.node
+                .as_ref()
+                .map_or_else(|| "-".to_string(), NodeNow::cell),
+            item.current_assignment.as_ref().map_or_else(
+                || "-".to_string(),
+                |current| current.revision_id.to_string(),
+            ),
+            item.evidence.as_ref().map_or_else(
+                || "-".to_string(),
+                |evidence| format!("{}s", evidence.age_seconds),
+            ),
             item.attempts.to_string(),
             opt_num(
                 item.issued

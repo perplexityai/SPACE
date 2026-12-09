@@ -67,6 +67,7 @@ mod read;
 mod removed;
 mod report;
 mod round;
+mod skip;
 mod start;
 mod status;
 
@@ -94,13 +95,15 @@ pub use report::{
     SlotEvidence, SlotOutcome, UnknownReason, accept_report,
 };
 pub use round::{OpenRefusal, Opening, open_round};
+pub use skip::{OfflineSkipPolicy, OfflineSkips, SkipCounts, SkipReason, skip_offline_targets};
 pub use start::{
     AdoptedRevision, REASON_MAX_CHARS, Review, StartError, StartRollback, StartRollout,
     StartedRollout, start_rollback, start_rollout, valid_reason,
 };
 pub use status::{
-    Blocker, CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,
-    RolloutStatus, list_rollout_items, list_rollouts, read_rollout,
+    Blocker, CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, NodeState, RolloutItem,
+    RolloutPage, RolloutStatus, Skip, latest_completed_rollout, list_rollout_items, list_rollouts,
+    read_rollout,
 };
 
 #[cfg(any(test, feature = "test-support"))]

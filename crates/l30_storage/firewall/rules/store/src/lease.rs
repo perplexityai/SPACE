@@ -24,12 +24,14 @@
 //! targets holding a slot: a target holds one from its first lease until its
 //! check passes, issued and not done, reachable or not, unless it's pending on
 //! a removed node ([`crate::removed`]): one deregistered, or fenced for
-//! termination by a v2 drain, which never returns as the same machine. A first assignment is leased only into a free slot, so no more
-//! than `active_limit` targets on nodes that aren't removed are unproven,
-//! except that a node that returns, registered again or let go with its row
-//! kept,
-//! gives its issued target its slot back even past the limit, and first
-//! assignments then wait until enough prove; a due check uses its own. Only a
+//! termination by a v2 drain, which never returns as the same machine; or
+//! pending and skipped as offline ([`crate::skip_offline_targets`]), which is
+//! never leased again, even if its node returns. A first assignment is leased
+//! only into a free slot, so no more than `active_limit` targets on nodes that
+//! aren't removed are unproven, except that a node that returns, registered
+//! again or let go with its row kept, gives its issued target its slot back
+//! even past the limit, and first assignments then wait until enough prove; a
+//! due check uses its own. Only a
 //! claim, under the header lock, takes a slot; rolling issuance shares that
 //! lock, so no claim sees a lease lapse that a committing stamp found live.
 //!
@@ -414,7 +416,8 @@ impl ClaimStore for Claiming<'_> {
                       WHERE i.rollout_id = $1
                         AND ((i.issued_at IS NOT NULL
                               AND i.phase <> $9
-                              AND (i.phase <> $3 OR NOT {removed}))
+                              AND (i.phase <> $3
+                                   OR NOT ({removed} OR i.skip_reason IS NOT NULL)))
                              OR (i.phase = $2 AND i.lease_expires_at > clock.reading))),
                      ARRAY(SELECT node_id
                            FROM (SELECT i.node_id
@@ -425,6 +428,7 @@ impl ClaimStore for Claiming<'_> {
                                    AND i.rollout_id = $1
                                    AND i.phase = $3
                                    AND i.issued_at IS NOT NULL
+                                   AND i.skip_reason IS NULL
                                    AND i.next_check_at <= clock_timestamp()
                                    AND nss.reachable
                                    AND nss.stale_after > clock_timestamp()
@@ -441,6 +445,7 @@ impl ClaimStore for Claiming<'_> {
                              AND i.rollout_id = $1
                              AND i.phase = $3
                              AND i.issued_at IS NULL
+                             AND i.skip_reason IS NULL
                              AND (NOT $4
                                   OR (SELECT count(*)
                                       FROM firewall_rules_rollout_items issued
@@ -529,6 +534,7 @@ impl ClaimStore for Claiming<'_> {
              WHERE rollout_id = $1
                AND node_id = $2
                AND phase = $6
+               AND skip_reason IS NULL
                AND (issued_at IS NULL
                     OR (next_check_at IS NOT NULL
                         AND next_check_at <= clock_timestamp()))

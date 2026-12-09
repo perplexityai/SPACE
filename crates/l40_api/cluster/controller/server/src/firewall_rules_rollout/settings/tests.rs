@@ -68,7 +68,52 @@ fn the_defaults_are_the_documented_ones() -> TestResult {
                 proof_max_age: secs(PROOF_MAX_AGE_ENV),
             },
             manager_epoch: MILESTONE_ONE_MANAGER_EPOCH,
+            offline_skip: (documented(OFFLINE_SKIP_AFTER_ENV) > 0)
+                .then(|| -> TestResult<OfflineSkipPolicy> {
+                    Ok(OfflineSkipPolicy {
+                        after: secs(OFFLINE_SKIP_AFTER_ENV),
+                        max_percent: u8::try_from(documented(OFFLINE_SKIP_MAX_PERCENT_ENV))?,
+                    })
+                })
+                .transpose()?,
         })
+    );
+    Ok(())
+}
+
+/// Catches a zero delay that skips every offline target at once instead of
+/// turning skipping off, a delay set that doesn't turn it on or loses the
+/// percentage, and a percentage ignored when skipping is off.
+#[test]
+fn offline_skipping_is_on_only_with_a_delay() -> TestResult {
+    let on = env(&[
+        (ENABLED_ENV, OsStr::new("on")),
+        (OFFLINE_SKIP_AFTER_ENV, OsStr::new("600")),
+        (OFFLINE_SKIP_MAX_PERCENT_ENV, OsStr::new("25")),
+    ]);
+    let config = Config::from_environment(&on)?.expect("the switch is on");
+    assert_eq!(
+        config.offline_skip,
+        Some(OfflineSkipPolicy {
+            after: Duration::from_secs(600),
+            max_percent: 25,
+        })
+    );
+    let off = env(&[
+        (ENABLED_ENV, OsStr::new("on")),
+        (OFFLINE_SKIP_AFTER_ENV, OsStr::new("0")),
+    ]);
+    let config = Config::from_environment(&off)?.expect("the switch is on");
+    assert_eq!(config.offline_skip, None);
+    let error = Config::from_environment(&env(&[
+        (ENABLED_ENV, OsStr::new("on")),
+        (OFFLINE_SKIP_AFTER_ENV, OsStr::new("0")),
+        (OFFLINE_SKIP_MAX_PERCENT_ENV, OsStr::new("0")),
+    ]))
+    .expect_err("a bad percentage was accepted with skipping off");
+    assert!(
+        error.to_string().contains(OFFLINE_SKIP_MAX_PERCENT_ENV),
+        "{error}"
     );
     Ok(())
 }
@@ -91,6 +136,26 @@ fn each_bad_value_fails_naming_its_setting() {
         (ATTEMPT_DEADLINE_ENV, &[(ATTEMPT_DEADLINE_ENV, not_unicode)]),
         (MAX_ATTEMPTS_ENV, &[(MAX_ATTEMPTS_ENV, OsStr::new("0"))]),
         (PROOF_MAX_AGE_ENV, &[(PROOF_MAX_AGE_ENV, OsStr::new("y"))]),
+        (
+            OFFLINE_SKIP_AFTER_ENV,
+            &[(OFFLINE_SKIP_AFTER_ENV, OsStr::new("-1"))],
+        ),
+        (
+            OFFLINE_SKIP_AFTER_ENV,
+            &[(OFFLINE_SKIP_AFTER_ENV, OsStr::new("x"))],
+        ),
+        (
+            OFFLINE_SKIP_MAX_PERCENT_ENV,
+            &[(OFFLINE_SKIP_MAX_PERCENT_ENV, OsStr::new("0"))],
+        ),
+        (
+            OFFLINE_SKIP_MAX_PERCENT_ENV,
+            &[(OFFLINE_SKIP_MAX_PERCENT_ENV, OsStr::new("101"))],
+        ),
+        (
+            OFFLINE_SKIP_MAX_PERCENT_ENV,
+            &[(OFFLINE_SKIP_MAX_PERCENT_ENV, OsStr::new("x"))],
+        ),
         // On the store's edge: 300 s plus `revisit_in`.
         (
             PROOF_MAX_AGE_ENV,

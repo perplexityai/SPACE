@@ -42,5 +42,9 @@ pub(crate) fn removed(node: &str) -> String {
     )
 }
 
+/// SQL predicate over a `nodes` row aliased `n`: a v2 drain fenced it, as
+/// [`removed`] reads the fence.
+pub(crate) const FENCED_NODE: &str = "(n.drain_status->>'terminate_instance') IS NOT NULL";
+
 /// SQL predicate over a `nodes` row aliased `n`: it may become a new canary.
 pub(crate) const NEW_CANARY_NODE: &str = "n.drain_phase IS NULL";

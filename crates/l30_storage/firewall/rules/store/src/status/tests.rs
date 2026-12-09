@@ -100,6 +100,7 @@ async fn progress_counts_the_frozen_targets_by_state() -> TestResult {
             in_flight: 1,
             done: 1,
             failed: 1,
+            skipped: SkipCounts::default(),
         }
     );
     assert_eq!(status.items.targets(), 6);

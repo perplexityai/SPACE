@@ -14,10 +14,16 @@
 //! check passes, so issuance stops while checks stall, for whatever reason:
 //! the operator sees `awaiting_proof` hold while `unissued` stops falling, and
 //! pauses or aborts. A node that never comes back, and isn't removed, holds
-//! its slot until the rollout is aborted: its check is never leased, so never
-//! failed. Its item lists the `node_offline` blocker, and the rollout's
-//! progress age, reported every tick period apart from the ticks
-//! ([`report`]), keeps growing.
+//! its slot: its check is never leased, so never failed. Its item lists the
+//! `node_offline` blocker, and the rollout's progress age, reported every
+//! tick period apart from the ticks ([`report`]), keeps growing. In rolling,
+//! with `offline_skip` set, the tick then skips it once it has been offline
+//! that long past its status going stale ([`skip_offline_targets`]), within
+//! the skip budget and only while most of the fleet is online, so the rollout
+//! can finish and adopt; otherwise it holds until the rollout is aborted.
+//! Skips are logged, counted per rollout and, for the last completed one,
+//! reported until the next completes, so a completed rollout with skips
+//! doesn't look like a clean one.
 //!
 //! A removed node (deregistered, or its instance fenced for termination by a
 //! v2 drain) never returns as the same machine and may never answer, so its
@@ -72,11 +78,12 @@ use pplx_space_cluster_trigger_queue::{
     enqueue_triggers_tx, enqueue_unless_held_tx, wakeup_held_tx,
 };
 use pplx_space_firewall_rules_store::{
-    Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, MoveWakeup, OpenRefusal,
-    RecheckWakeup, Refusal, Requeue, RolloutId, Unproven, Wait, Wakeup, Work, all_targets_done,
-    check_target, complete_rollout, fail_target, issue_and_release, issue_canary_and_release,
+    Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, MoveWakeup,
+    OfflineSkipPolicy, OfflineSkips, OpenRefusal, RecheckWakeup, Refusal, Requeue, RolloutId,
+    SkipReason, Unproven, Wait, Wakeup, Work, all_targets_done, check_target, complete_rollout,
+    fail_target, issue_and_release, issue_canary_and_release, latest_completed_rollout,
     lease_checks, lease_first_canary, lease_targets, list_rollouts, redrive_expired, requeue,
-    rollout_has_failed, rollout_phase, unfinished_rollout,
+    rollout_has_failed, rollout_phase, skip_offline_targets, unfinished_rollout,
 };
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_state_reconciliation::ReconcileReason;
@@ -157,6 +164,9 @@ pub(crate) struct Config {
     pub(crate) policy: CheckPolicy,
     /// The epoch checks judge answers by.
     pub(crate) manager_epoch: u64,
+    /// When a rolling rollout skips targets whose nodes stay offline; `None`
+    /// never skips them.
+    pub(crate) offline_skip: Option<OfflineSkipPolicy>,
 }
 
 /// One leased target, as a tick handled it.
@@ -268,6 +278,14 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
     // After the canary's own redrive, which takes back its lapsed unissued
     // claims without failing them.
     let redriven = redrive_expired(&mut *conn, rollout, config.policy.max_attempts).await?;
+    // After the redrive, so a lapsed check on an offline node is pending
+    // again and can be skipped; before leasing, so a skipped one isn't leased.
+    match config.offline_skip {
+        Some(policy) if !canary => skip_offline(&mut conn, rollout, policy).await,
+        // Nothing held back: no series left standing from before.
+        None if !canary => held_back(&OfflineSkips::default()),
+        _ => {}
+    }
     let mut held =
         !canary && (redriven.failed > 0 || rollout_has_failed(&mut *conn, rollout).await?);
     let scan = LEASE_SCAN.max(u32::try_from(config.active_limit).unwrap_or(u32::MAX));
@@ -331,6 +349,36 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
     Ok(handled)
 }
 
+/// Skip `rollout`'s targets whose nodes stayed offline past `policy`, logging
+/// each and what the guards held back, and reporting the latter. A failure
+/// only logs, and reports nothing held back: the tick goes on without
+/// skipping.
+async fn skip_offline(conn: &mut PgConnection, rollout: RolloutId, policy: OfflineSkipPolicy) {
+    let skips = match skip_offline_targets(conn, rollout, policy).await {
+        Ok(skips) => skips,
+        Err(error) => {
+            tracing::warn!(%rollout, %error, "skipping the firewall rules rollout's offline targets failed; retrying next tick");
+            held_back(&OfflineSkips::default());
+            return;
+        }
+    };
+    for node in &skips.skipped {
+        tracing::warn!(%rollout, %node, after_secs = policy.after.as_secs(), "skipped a firewall rules rollout target whose node stayed offline; it proves nothing for this rollout");
+    }
+    if skips.held_by_outage > 0 {
+        tracing::warn!(%rollout, held = skips.held_by_outage, "not skipping offline firewall rules targets: fewer than half of the rollout's registered targets are online");
+    }
+    if skips.held_by_budget > 0 {
+        tracing::warn!(%rollout, held = skips.held_by_budget, max_percent = policy.max_percent, "not skipping offline firewall rules targets: the rollout's skip budget is spent");
+    }
+    held_back(&skips);
+}
+
+fn held_back(skips: &OfflineSkips) {
+    metrics::rollout_offline_skip_held("outage", skips.held_by_outage);
+    metrics::rollout_offline_skip_held("budget", skips.held_by_budget);
+}
+
 /// Complete `rollout` if [`complete_rollout`] allows it. Every rolling tick
 /// tries, leased or not, so a rollout proven before a controller stopped
 /// completes on any leader's next tick. The unlocked read spares the control
@@ -343,7 +391,24 @@ async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
         Err(error) => Err(error.into()),
     };
     match completion {
-        Ok(Completion::Completed { revision, previous }) => {
+        Ok(Completion::Completed {
+            revision,
+            previous,
+            skipped,
+        }) if skipped.total() > 0 => {
+            tracing::warn!(
+                %rollout,
+                %revision,
+                %previous,
+                skipped_node_offline = skipped.node_offline,
+                skipped_node_unregistered = skipped.node_unregistered,
+                skipped_node_fenced = skipped.node_fenced,
+                "firewall rules rollout completed with skipped targets, which proved nothing; list them with `firewall rollout items ROLLOUT_ID --phase pending`"
+            );
+        }
+        Ok(Completion::Completed {
+            revision, previous, ..
+        }) => {
             tracing::info!(%rollout, %revision, %previous, "firewall rules rollout completed");
         }
         Ok(Completion::NotComplete) => {}
@@ -450,9 +515,28 @@ const fn round(step: &Step) -> Option<u64> {
     }
 }
 
-/// Report the unfinished rollout's item counts and progress age, as the
-/// metrics module says. A failed read reports nothing.
+/// Report the unfinished rollout's item counts, skips and progress age, and
+/// the latest completed rollout's skips, as the metrics module says. A failed
+/// read reports nothing it would have read.
 pub(crate) async fn report(pool: &PgPool) {
+    match latest_completed_rollout(pool).await {
+        Ok(completed) => {
+            let skipped = completed
+                .as_ref()
+                .map(|status| status.items.skipped)
+                .unwrap_or_default();
+            for reason in SkipReason::ALL {
+                metrics::last_completed_skipped(reason.as_str(), skipped.get(reason));
+            }
+            metrics::last_completed_skipped(
+                "unrecorded",
+                completed.map_or(0, |status| status.unrecorded_skips()),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "reading the latest completed firewall rules rollout failed");
+        }
+    }
     let unfinished = match list_rollouts(pool, true, None, NonZeroU32::MIN).await {
         Ok(page) => page.rollouts.into_iter().next(),
         Err(error) => {
@@ -460,6 +544,14 @@ pub(crate) async fn report(pool: &PgPool) {
             return;
         }
     };
+    if unfinished
+        .as_ref()
+        .is_none_or(|status| status.phase != HeaderPhase::Rolling)
+    {
+        // Only a rolling tick skips, and reports what it held back.
+        metrics::rollout_offline_skip_held("outage", 0);
+        metrics::rollout_offline_skip_held("budget", 0);
+    }
     let items = unfinished
         .as_ref()
         .map(|status| status.items)
@@ -472,6 +564,9 @@ pub(crate) async fn report(pool: &PgPool) {
         ("failed", items.failed),
     ] {
         metrics::rollout_items(phase, count);
+    }
+    for reason in SkipReason::ALL {
+        metrics::rollout_skipped(reason.as_str(), items.skipped.get(reason));
     }
     for phase in [
         HeaderPhase::Canary,

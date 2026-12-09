@@ -65,6 +65,7 @@ fn rollout_json(id: &str, phase: &str) -> Value {
         "targets": 10,
         "items": {"unissued": 4, "awaiting_proof": 3, "in_flight": 2, "done": 1, "failed": 0},
         "skipped": 0,
+        "skips": {"node_offline": 0, "node_unregistered": 0, "node_fenced": 0, "unrecorded": 0},
         "adopted": false,
         "awaiting_promotion": true,
     })
@@ -248,9 +249,11 @@ async fn rollout_show_renders_phase_targets_counts_adoption_and_promotion() {
     .await;
 }
 
-/// Catches a completed rollout shown without its skipped targets and a server
-/// that doesn't report them shown as having none. The show test above catches
-/// the line added to a rollout that isn't completed.
+/// Catches a completed rollout shown without its skipped targets, their
+/// reasons or the way to list them, looking like a clean one; a server that
+/// doesn't report them shown as having none; and a rolling rollout's offline
+/// skips not shown. The show test above catches a line added to a rollout
+/// with no skips.
 #[tokio::test]
 async fn rollout_show_renders_a_completed_rollouts_skipped_targets() {
     let app = Router::new().route(
@@ -259,12 +262,20 @@ async fn rollout_show_renders_a_completed_rollouts_skipped_targets() {
             let mut rollout = rollout_json(&spec, "completed");
             rollout["finished_at"] = json!("2026-11-01T02:00:00Z");
             match spec.as_str() {
-                R1 => rollout["skipped"] = json!(2),
+                R1 => {
+                    rollout["skipped"] = json!(2);
+                    rollout["skips"] = json!({"node_offline": 1, "node_unregistered": 0, "node_fenced": 0, "unrecorded": 1});
+                }
                 R2 => {}
+                N1 => {
+                    rollout = rollout_json(&spec, "rolling");
+                    rollout["skips"]["node_offline"] = json!(1);
+                }
                 // A server from before the count.
                 _ => {
                     if let Some(fields) = rollout.as_object_mut() {
                         fields.remove("skipped");
+                        fields.remove("skips");
                     }
                 }
             }
@@ -272,7 +283,12 @@ async fn rollout_show_renders_a_completed_rollouts_skipped_targets() {
         }),
     );
     with_server(app, |client| async move {
-        for (id, skipped) in [(R1, "2"), (R2, "0"), (R3, "unknown")] {
+        let r1 = format!(
+            "2 (node_offline 1, node_unregistered 0, node_fenced 0, unrecorded 1)\n\
+             Skipped targets proved nothing: list them with \
+             `firewall rollout items {R1} --phase pending`, then re-roll as the README says."
+        );
+        for (id, skipped) in [(R1, r1.as_str()), (R2, "0"), (R3, "unknown")] {
             let rendered = client
                 .firewall_command(firewall(&["rollout", "show", id]))
                 .await
@@ -284,6 +300,16 @@ async fn rollout_show_renders_a_completed_rollouts_skipped_targets() {
                 "{id}: {rendered}"
             );
         }
+        let rendered = client
+            .firewall_command(firewall(&["rollout", "show", N1]))
+            .await
+            .unwrap();
+        assert!(
+            rendered.ends_with(
+                "\nSkipped offline: 1 (never leased again; completion counts them as skipped)"
+            ),
+            "{rendered}"
+        );
     })
     .await;
 }
@@ -298,8 +324,9 @@ struct PageQuery {
 
 /// Catches newest-first rollout pages refused as a cursor that went
 /// backwards, node-order item pages refused the other way, a repeated or
-/// rising cursor followed, a lost filter, a column out of place, and an item
-/// blocker dropped or required of an older server.
+/// rising cursor followed, a lost filter, a column out of place, a skip count
+/// missing from the list, and an item's blocker, skip, node state, current
+/// revision or evidence age dropped or required of an older server.
 #[tokio::test]
 async fn list_and_items_follow_every_page() {
     let app = Router::new()
@@ -328,7 +355,11 @@ async fn list_and_items_follow_every_page() {
                     (None, Some(N1)) => {
                         let mut offline = item_json(N2);
                         offline["phase"] = json!("pending");
-                        offline["blocker"] = json!("node_offline");
+                        offline["blocker"] = json!("skipped");
+                        offline["skip"] = json!({"reason": "node_offline", "skipped_at": "2026-11-01T00:20:00Z", "offline_since": "2026-11-01T00:05:00Z"});
+                        offline["node"] = json!({"registered": true, "fenced": false, "online": false, "offline_since": "2026-11-01T00:05:00Z"});
+                        offline["current_assignment"] = json!({"assignment_generation": 4242, "revision_id": REV});
+                        offline["evidence"] = json!({"accepted_round": 3, "round_issued_at": "2026-11-01T00:00:00Z", "age_seconds": 700, "within_report_window": false});
                         json!({"items": [offline], "next_after": N2})
                     }
                     (None, Some(N2)) => json!({"items": [item_json(N3)], "next_after": null}),
@@ -357,6 +388,7 @@ async fn list_and_items_follow_every_page() {
                 "2",
                 "1",
                 "0",
+                "0",
                 "no",
                 "2026-11-01T00:00:00Z",
                 USER,
@@ -381,17 +413,32 @@ async fn list_and_items_follow_every_page() {
             .await
             .unwrap();
         assert!(rendered.contains(N2) && rendered.contains(N3), "{rendered}");
-        // N1 has no blocker field, as an older server sends.
+        // N1 has no blocker, skip or node field, as an older server sends.
         assert_eq!(
             row(&rendered, N1),
-            [N1, "failed", "-", "3", "4242", "proof timed out"]
+            [
+                N1,
+                "failed",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "3",
+                "4242",
+                "proof timed out"
+            ]
         );
         assert_eq!(
             row(&rendered, N2),
             [
                 N2,
                 "pending",
+                "skipped",
                 "node_offline",
+                "offline since 2026-11-01T00:05:00Z",
+                REV,
+                "700s",
                 "3",
                 "4242",
                 "proof timed out"

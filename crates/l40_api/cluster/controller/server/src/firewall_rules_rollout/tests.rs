@@ -38,6 +38,7 @@ const CONFIG: Config = Config {
         proof_max_age: Duration::from_secs(600),
     },
     manager_epoch: EPOCH,
+    offline_skip: None,
 };
 
 /// `count` registered, online nodes in node order, saved as the targets of
@@ -503,9 +504,12 @@ fn gauges(values: &[CapturedValue]) -> Vec<(&str, &str, f64)> {
         .collect()
 }
 
-/// Catches a phase left unreported, which leaves a stale series once the
-/// rollout moves on, the age reported under another phase, a finished
-/// rollout reported as unfinished, and nothing reported when none is.
+/// Catches a phase or skip reason left unreported, which leaves a stale
+/// series once the rollout moves on, the age reported under another phase, a
+/// finished rollout reported as unfinished, nothing reported when none is,
+/// the last completed rollout's skips unreported or cleared by a later
+/// unfinished one, an unfinished rollout's offline skips unreported, and a
+/// held count left standing once no rollout is rolling.
 #[tokio::test(flavor = "current_thread")]
 async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -521,21 +525,43 @@ async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestR
             .map(|(name, tag, value)| (name.to_owned(), tag.to_owned(), value))
             .collect::<Vec<_>>()
     };
-    let expected = |items: [f64; 5], ages: [f64; 3]| {
-        let items = ["unissued", "awaiting_proof", "in_flight", "done", "failed"]
-            .into_iter()
-            .zip(items)
-            .map(|(phase, count)| ("firewall_rules.rollout.items", phase, count));
-        let ages = ["canary", "rolling", "paused"]
-            .into_iter()
-            .zip(ages)
-            .map(|(phase, age)| ("firewall_rules.rollout.progress_age_seconds", phase, age));
-        items
-            .chain(ages)
-            .map(|(name, phase, value)| (name.to_owned(), format!("phase:{phase}"), value))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(reported().await, expected([0.0; 5], [0.0; 3]));
+    // The last completed rollout's skips (with `unrecorded`), then, unless
+    // rolling, the held counts zeroed, then the unfinished one's.
+    let expected =
+        |last: [f64; 4], rolling: bool, items: [f64; 5], skipped: [f64; 3], ages: [f64; 3]| {
+            let gauge = |name: &str, key: &str, tag: &str, value: f64| {
+                (
+                    format!("firewall_rules.rollout.{name}"),
+                    format!("{key}:{tag}"),
+                    value,
+                )
+            };
+            let reasons = ["node_offline", "node_unregistered", "node_fenced"];
+            let mut all = Vec::new();
+            for (reason, count) in reasons.into_iter().chain(["unrecorded"]).zip(last) {
+                all.push(gauge("last_completed_skipped", "reason", reason, count));
+            }
+            if !rolling {
+                for cause in ["outage", "budget"] {
+                    all.push(gauge("offline_skip_held", "cause", cause, 0.0));
+                }
+            }
+            let phases = ["unissued", "awaiting_proof", "in_flight", "done", "failed"];
+            for (phase, count) in phases.into_iter().zip(items) {
+                all.push(gauge("items", "phase", phase, count));
+            }
+            for (reason, count) in reasons.into_iter().zip(skipped) {
+                all.push(gauge("skipped", "reason", reason, count));
+            }
+            for (phase, age) in ["canary", "rolling", "paused"].into_iter().zip(ages) {
+                all.push(gauge("progress_age_seconds", "phase", phase, age));
+            }
+            all
+        };
+    assert_eq!(
+        reported().await,
+        expected([0.0; 4], false, [0.0; 5], [0.0; 3], [0.0; 3])
+    );
 
     let (finished, _) = targets(pool, "completed", 1).await?;
     // Inserted aged, which an update's trigger would restamp.
@@ -565,19 +591,43 @@ async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestR
             })
             .map_or(0.0, |(_, _, age)| *age)
     };
+    // Its pending target, saved before skips were recorded by reason.
+    let last = [0.0, 0.0, 0.0, 1.0];
     let rolling = aged("rolling", 1).await?;
-    save_targets(pool, rolling, &[NodeId::new(), NodeId::new()]).await?;
+    let skipped = NodeId::new();
+    save_targets(pool, rolling, &[NodeId::new(), skipped]).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET skip_reason = 'node_offline', skipped_at = now(), offline_since = now()
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rolling)
+    .bind(skipped)
+    .execute(pool)
+    .await?;
     let got = reported().await;
     let age = age_under(&got, "rolling");
     assert!((3600.0..=3660.0).contains(&age), "{got:?}");
-    assert_eq!(got, expected([2.0, 0.0, 0.0, 0.0, 0.0], [0.0, age, 0.0]));
+    assert_eq!(
+        got,
+        expected(
+            last,
+            true,
+            [2.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, age, 0.0]
+        )
+    );
 
     set_phase(pool, rolling, "aborted").await?;
     aged("paused", 2).await?;
     let got = reported().await;
     let age = age_under(&got, "paused");
     assert!((7200.0..=7260.0).contains(&age), "{got:?}");
-    assert_eq!(got, expected([0.0; 5], [0.0, 0.0, age]));
+    assert_eq!(
+        got,
+        expected(last, false, [0.0; 5], [0.0; 3], [0.0, 0.0, age])
+    );
     Ok(())
 }
 

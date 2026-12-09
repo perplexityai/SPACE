@@ -1,6 +1,7 @@
 //! Completing a rollout: the one step that adopts a revision. In one
-//! transaction it confirms that every saved target is done, or pending on a
-//! removed node, makes the rollout's revision the enrollment default, and
+//! transaction it confirms that every saved target is done, pending on a
+//! removed node, or pending and skipped as offline
+//! ([`crate::skip_offline_targets`]), makes the rollout's revision the enrollment default, and
 //! finishes the rollout, releasing the slot. Nothing else writes the default.
 //!
 //! A removed node ([`crate::removed`]) is deregistered (its `nodes` row
@@ -12,9 +13,11 @@
 //! it and leaves the targets alone. Any other target holds completion while
 //! its node isn't removed, and an in-flight or failed one even once it is; a
 //! node that registers again, or whose drain lets it go with its row kept,
-//! holds it again. The
-//! targets it skipped stay pending, issued or not, with
-//! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
+//! holds it again; one skipped as offline never does. The targets it skipped
+//! stay pending, issued or not, with a skip reason, the time and, unless
+//! already skipped as offline, [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`]
+//! as their `last_error`, and [`Completion::Completed`] counts them per
+//! reason.
 //! Removal is judged at [`targets_done`]'s read, without locking `nodes`: a
 //! registration that clears a fence after it (a new instance under the same
 //! ID) doesn't undo the skip. That node is moved and woken as any skipped one
@@ -51,6 +54,7 @@ use sqlx::{Connection, PgConnection};
 use crate::lease::NO_FAILURE_BUDGET;
 use crate::operator::wake_moved;
 use crate::removed::removed;
+use crate::skip::{SkipCounts, SkipReason};
 use crate::start::lock_control;
 use crate::{
     AdoptedRevision, ItemPhase, MoveWakeup, RevisionId, RolloutId, StoredStateError, roll_back,
@@ -76,6 +80,8 @@ pub enum Completion {
     Completed {
         revision: RevisionId,
         previous: AdoptedRevision,
+        /// The targets it skipped, by reason.
+        skipped: SkipCounts,
     },
     /// Nothing changed.
     NotComplete,
@@ -137,7 +143,8 @@ async fn targets_done(
                         FROM firewall_rules_rollout_items i
                         WHERE i.rollout_id = $1
                           AND i.phase <> $2
-                          AND (i.phase <> $3 OR NOT {removed}))"
+                          AND (i.phase <> $3
+                               OR NOT ({removed} OR i.skip_reason IS NOT NULL)))"
         ))
     });
     sqlx::query_scalar::<_, bool>(STATEMENT.as_str())
@@ -161,12 +168,14 @@ async fn complete(
         tx: &mut *tx,
         rollout_id,
         adopted: None,
+        skipped: SkipCounts::default(),
     };
     let completed = pplx_space_rollout_queue::complete_if_drained(&mut completing)
         .await
         .map_err(DbError::from)?;
+    let (adopted, skipped) = (completing.adopted, completing.skipped);
     // Set exactly when `write_completed` returns true.
-    let Some(revision) = completing.adopted.filter(|_| completed) else {
+    let Some(revision) = adopted.filter(|_| completed) else {
         return Ok(Completion::NotComplete);
     };
     let moved = move_others(&mut *tx, rollout_id, revision, previous).await?;
@@ -174,6 +183,7 @@ async fn complete(
     Ok(Completion::Completed {
         revision,
         previous: previous.into(),
+        skipped,
     })
 }
 
@@ -254,6 +264,8 @@ struct Completing<'c> {
     tx: &'c mut PgConnection,
     rollout_id: RolloutId,
     adopted: Option<RevisionId>,
+    /// Set with `adopted`.
+    skipped: SkipCounts,
 }
 
 impl FailedItems for Completing<'_> {
@@ -296,7 +308,10 @@ impl PhaseStore for Completing<'_> {
                             SELECT 1
                             FROM firewall_rules_rollout_items i
                             WHERE i.rollout_id = $1
-                              AND (i.phase = $3 OR (i.phase = $2 AND NOT {removed}))),
+                              AND (i.phase = $3
+                                   OR (i.phase = $2
+                                       AND NOT {removed}
+                                       AND i.skip_reason IS NULL))),
                         (SELECT count(*)
                          FROM firewall_rules_rollout_items
                          WHERE rollout_id = $1
@@ -363,22 +378,45 @@ impl PhaseStore for Completing<'_> {
         // Every pending target is one `targets_done` skipped, even if its node
         // has registered again or returned to service since, which only the
         // reason can then misstate. `targets_done` doesn't lock `nodes`, so
-        // such a target is still moved and woken as a skipped one is.
-        sqlx::query(sql!(
-            "UPDATE firewall_rules_rollout_items i
-             SET last_error = CASE
-                     WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $4
-                     ELSE $3
-                 END
-             WHERE i.rollout_id = $1
-               AND i.phase = $2"
+        // such a target is still moved and woken as a skipped one is. One
+        // skipped as offline during the rollout keeps its mark and error; the
+        // rest get theirs here, so every skip is recorded by reason.
+        let reasons = sqlx::query_scalar::<_, String>(sql!(
+            "WITH marked AS (
+                 UPDATE firewall_rules_rollout_items i
+                 SET last_error = CASE
+                         WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $4
+                         ELSE $3
+                     END,
+                     skip_reason = CASE
+                         WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $6
+                         ELSE $5
+                     END,
+                     skipped_at = clock_timestamp()
+                 WHERE i.rollout_id = $1
+                   AND i.phase = $2
+                   AND i.skip_reason IS NULL
+                 RETURNING i.skip_reason
+             )
+             SELECT skip_reason FROM marked
+             UNION ALL
+             SELECT skip_reason
+             FROM firewall_rules_rollout_items
+             WHERE rollout_id = $1
+               AND phase = $2
+               AND skip_reason IS NOT NULL"
         ))
         .bind(self.rollout_id)
         .bind(ItemPhase::Pending.as_str())
         .bind(SKIPPED_UNREGISTERED)
         .bind(SKIPPED_REMOVED)
-        .execute(&mut *self.tx)
+        .bind(SkipReason::NodeUnregistered.as_str())
+        .bind(SkipReason::NodeFenced.as_str())
+        .fetch_all(&mut *self.tx)
         .await?;
+        for reason in reasons {
+            self.skipped.add(SkipReason::parse(&reason)?);
+        }
         self.adopted = Some(revision);
         Ok(true)
     }

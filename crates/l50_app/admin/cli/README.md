@@ -164,7 +164,14 @@ against the default by rule ID. A rollout starts with a canary on one node.
 Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
 `rollout items` shows `node_offline` as a pending item's blocker while its node
 is offline: the controller doesn't lease it, so it holds the rollout open until
-the node returns or is removed, or the rollout is aborted. It shows
+the node returns or is removed, it's skipped as offline, or the rollout is
+aborted. In rolling, with the controller's offline skip turned on (off by default; see
+`SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` in
+`docs/configuration.md`), a target whose node has been offline that long past
+its status going stale is skipped: its item shows the `skipped` blocker and
+the `node_offline` skip, it's never leased again, even if its node returns, and
+completion counts it as skipped. `rollout show` prints `Skipped offline: N`
+while it's unfinished. It shows
 `node_removed` while its node is removed (its registration deleted, or its
 instance fenced for termination by a v2 drain): the controller never leases it,
 and completion skips it, issued or not, except an issued canary, which keeps
@@ -205,10 +212,13 @@ revision the answer prints.
 `rollout show` prints the phase and generation, the rollout's targets (the
 nodes frozen at its start) with their item counts, whether its revision is the
 adopted default, and whether promotion is ready. Once the rollout is completed,
-it also prints how many targets its completion skipped: pending ones whose
-node was removed, none of which proved the rollout's revision, an unissued one
-keeping whatever it last accepted (`unknown` from a server that doesn't report
-them).
+it also prints how many targets it skipped: pending ones skipped as offline or
+whose node was removed, none of which proved the rollout's revision, an
+unissued one keeping whatever it last accepted (`unknown` from a server that
+doesn't report them), and, when there are some, how many per reason (and
+`unrecorded`, for pending targets of a rollout completed before skips were
+recorded by reason). `list` shows the same count in its `SKIPPED` column, or
+an unfinished rollout's offline skips so far.
 `list` follows every page, newest first, and `--unfinished` keeps only canary,
 rolling and paused rollouts. `items` follows every page in node order, and
 `--phase` keeps one item phase. With `--json`, both print every page's entries
@@ -217,6 +227,41 @@ have landed, so check before retrying: a phase change with
 `firewall rollout show <id>`, and a push or rollback with
 `firewall rollout list` without `--unfinished`, since an aborted rollout is
 finished. Retry a rollback only with `--to`: without it, the target can change.
+
+### After a rollout completes
+
+A completed rollout proves its revision only on the targets it didn't skip.
+Check every completion:
+
+1. `firewall rollout show <id>` prints `Skipped: 0` for a clean rollout. Any
+   other count, or the controller's
+   `firewall_rules.rollout.last_completed_skipped` gauge above zero, means some
+   targets proved nothing.
+2. `firewall rollout items <id> --phase pending` lists them: `SKIPPED` is the
+   reason (`node_offline`, `node_unregistered` or `node_fenced`), `NODE NOW`
+   the node's state now, `REVISION NOW` the revision it's assigned and
+   `EVIDENCE AGE` how old its last accepted answer is. `--json` adds when it
+   was skipped and since when it was offline.
+
+For each skipped node:
+
+- Unregistered or fenced, or still offline and not coming back: confirm its
+  machine is gone and delete its registration, as for any dead node. Nothing
+  else is needed; a worker that registers again under its name is moved to the
+  adopted revision by its first Fetch.
+- Back online: completion moved it to the adopted revision and woke it, or its
+  Fetch moves it once it returns, but nothing proved it applies it. A node
+  that returns after completion, if its node-ctl missed the wakeup, fetches
+  only on its periodic refetch, which needs node-ctl with
+  `SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS` (perplexityai/SPACE#3054). To
+  prove it, re-roll the adopted revision once the node is online:
+  `firewall rollout rollback --to <adopted> --expected-default <adopted>
+  --reason TEXT`, with `<adopted>` from `firewall rules show`. That issues a
+  new generation to every live target, the skipped ones included, and checks
+  each; promote its canary and wait for `completed` with `Skipped: 0`.
+
+A skipped node that returns before completion stays skipped for that rollout:
+completion moves and wakes it, and the re-roll above proves it.
 
 ## Install
 

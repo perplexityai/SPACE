@@ -215,7 +215,11 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
 
         assert_eq!(
             completion(&db.pool, rollout).await?,
-            Completion::Completed { revision, previous }
+            Completion::Completed {
+                revision,
+                previous,
+                skipped: SkipCounts::default()
+            }
         );
         assert_eq!(
             header(&db.pool, rollout).await?,
@@ -393,7 +397,18 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
             completion(&db.pool, rollout).await?,
             Completion::Completed {
                 revision,
-                previous: AdoptedRevision::Revision(previous)
+                previous: AdoptedRevision::Revision(previous),
+                skipped: if reason == SKIPPED_UNREGISTERED {
+                    SkipCounts {
+                        node_unregistered: 1,
+                        ..SkipCounts::default()
+                    }
+                } else {
+                    SkipCounts {
+                        node_fenced: 1,
+                        ..SkipCounts::default()
+                    }
+                }
             },
             "{fate:?} {node:?}"
         );
@@ -609,7 +624,8 @@ async fn completion_after_the_last_check_sees_it_done() -> TestResult {
         completing.await??,
         Completion::Completed {
             revision,
-            previous: AdoptedRevision::NoRevision
+            previous: AdoptedRevision::NoRevision,
+            skipped: SkipCounts::default()
         }
     );
     Ok(())
@@ -667,7 +683,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         completion(pool, first).await?,
         Completion::Completed {
             revision: RevisionId(r1),
-            previous: AdoptedRevision::NoRevision
+            previous: AdoptedRevision::NoRevision,
+            skipped: SkipCounts::default()
         }
     );
     assert!(matches!(moved(pool, joined).await?, (Some((1, r)), Some(_)) if r == r1));
@@ -694,7 +711,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         completion(pool, second).await?,
         Completion::Completed {
             revision: RevisionId(r2),
-            previous: AdoptedRevision::Revision(RevisionId(r1))
+            previous: AdoptedRevision::Revision(RevisionId(r1)),
+            skipped: SkipCounts::default()
         }
     );
     for (node, (assignment, trigger)) in before {
@@ -769,3 +787,5 @@ async fn a_save_waiting_on_completion_takes_the_new_default() -> TestResult {
     assert_eq!(moved(pool, joined).await?.0, Some((1, revision)));
     Ok(())
 }
+
+mod skip;

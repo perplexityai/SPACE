@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use pplx_space_env_vars::{Environment, parse_env_flag};
 use pplx_space_firewall_rules_model::MILESTONE_ONE_MANAGER_EPOCH;
-use pplx_space_firewall_rules_store::{CheckPolicy, CheckPolicyError, MAX_LEASE, clamp_lease};
+use pplx_space_firewall_rules_store::{
+    CheckPolicy, CheckPolicyError, MAX_LEASE, OfflineSkipPolicy, clamp_lease,
+};
 
 use super::Config;
 
@@ -24,6 +26,9 @@ const REVISIT_IN_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS";
 const ATTEMPT_DEADLINE_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_ATTEMPT_DEADLINE_SECS";
 const MAX_ATTEMPTS_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_MAX_ATTEMPTS";
 const PROOF_MAX_AGE_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_PROOF_MAX_AGE_SECS";
+const OFFLINE_SKIP_AFTER_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS";
+const OFFLINE_SKIP_MAX_PERCENT_ENV: &str =
+    "SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_MAX_PERCENT";
 
 const DEFAULT_TICK_SECS: u64 = 5;
 const DEFAULT_LEASE_SECS: u64 = 60;
@@ -35,6 +40,17 @@ const DEFAULT_REVISIT_IN_SECS: u64 = 30;
 const DEFAULT_ATTEMPT_DEADLINE_SECS: u64 = 600;
 const DEFAULT_MAX_ATTEMPTS: u64 = 3;
 const DEFAULT_PROOF_MAX_AGE_SECS: u64 = 600;
+/// Off: skipping lets completion adopt a revision some targets never proved,
+/// and a skipped node that returns after completion converges only with
+/// node-ctl's periodic refetch, so an operator turns it on. 600, ten minutes
+/// past a node's status going stale, is the suggested value: well past
+/// node-ctl's publication interval and a control-plane restart, so a node
+/// that's only slow or restarting isn't skipped, and short enough that a dead
+/// node holds a rollout for minutes, not until an operator notices.
+const DEFAULT_OFFLINE_SKIP_AFTER_SECS: u64 = 0;
+/// Enough for a node or two lost during a rollout across a small fleet, and
+/// far short of what a control-plane outage would make look offline.
+const DEFAULT_OFFLINE_SKIP_MAX_PERCENT: u64 = 10;
 
 /// A setting that can't run the controller, named so the operator can fix it.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +65,13 @@ pub enum ConfigError {
     /// The store would clamp it silently.
     #[error("{LEASE_ENV} must be at most {} seconds", MAX_LEASE.as_secs())]
     LeaseTooLong,
+    #[error("{setting} must be a whole number, got {value:?}")]
+    NotWhole {
+        setting: &'static str,
+        value: OsString,
+    },
+    #[error("{OFFLINE_SKIP_MAX_PERCENT_ENV} must be a whole number from 1 to 100, got {value:?}")]
+    NotPercent { value: OsString },
     #[error("{PROOF_MAX_AGE_ENV} is too short for {REVISIT_IN_ENV}: {0}")]
     Policy(#[source] CheckPolicyError),
 }
@@ -78,8 +101,37 @@ impl Config {
             active_limit: positive(env, ACTIVE_LIMIT_ENV, DEFAULT_ACTIVE_LIMIT)?,
             policy,
             manager_epoch: MILESTONE_ONE_MANAGER_EPOCH,
+            offline_skip: offline_skip(env)?,
         }))
     }
+}
+
+/// `None` when [`OFFLINE_SKIP_AFTER_ENV`] is 0. The percentage is read, and
+/// refused if bad, either way.
+fn offline_skip(env: &dyn Environment) -> Result<Option<OfflineSkipPolicy>, ConfigError> {
+    let max_percent = match set(env, OFFLINE_SKIP_MAX_PERCENT_ENV) {
+        None => DEFAULT_OFFLINE_SKIP_MAX_PERCENT,
+        Some(raw) => match raw.to_str().and_then(|value| value.parse::<u64>().ok()) {
+            Some(value @ 1..=100) => value,
+            _ => return Err(ConfigError::NotPercent { value: raw }),
+        },
+    };
+    let after = match set(env, OFFLINE_SKIP_AFTER_ENV) {
+        None => DEFAULT_OFFLINE_SKIP_AFTER_SECS,
+        Some(raw) => match raw.to_str().and_then(|value| value.parse::<u64>().ok()) {
+            Some(value) => value,
+            None => {
+                return Err(ConfigError::NotWhole {
+                    setting: OFFLINE_SKIP_AFTER_ENV,
+                    value: raw,
+                });
+            }
+        },
+    };
+    Ok((after > 0).then(|| OfflineSkipPolicy {
+        after: Duration::from_secs(after),
+        max_percent: u8::try_from(max_percent).unwrap_or(100),
+    }))
 }
 
 /// Read through `var_os`, so a value that isn't Unicode is refused rather

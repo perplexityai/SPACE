@@ -99,8 +99,9 @@ async fn get(h: &AdminRouterHarness, path: String) -> serde_json::Value {
 /// a canary with a done target, adoption not read from the control row or
 /// read as "anything adopted", the unfinished filter or an item filter or
 /// cursor not passed through, two count fields swapped, a completed
-/// rollout's skipped targets not reported or another phase's counted, and an
-/// item's blocker not served by its name.
+/// rollout's skipped targets not reported or another phase's counted, its
+/// skips not split by reason, and an item's skip, node or blocker not served
+/// by its name.
 #[tokio::test(flavor = "current_thread")]
 async fn each_view_answers_the_stored_progress() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -150,6 +151,7 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
         "targets": 18,
         "items": {"unissued": 3, "awaiting_proof": 4, "in_flight": 5, "done": 0, "failed": 6},
         "skipped": 0,
+        "skips": {"node_offline": 0, "node_unregistered": 0, "node_fenced": 0, "unrecorded": 0},
         "adopted": false,
         "awaiting_promotion": false,
     });
@@ -205,6 +207,43 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
     assert_eq!(
         get(&h, format!("/firewall-rollouts/{completed}")).await["skipped"],
         2
+    );
+    // One skipped as offline, with its reason recorded; the other completed
+    // before reasons were.
+    let offline = sqlx::query_scalar::<_, Uuid>(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET skip_reason = 'node_offline', skipped_at = now(),
+             offline_since = now() - interval '1 hour'
+         WHERE node_id = (SELECT node_id FROM firewall_rules_rollout_items
+                          WHERE rollout_id = $1 ORDER BY node_id LIMIT 1)
+         RETURNING node_id"
+    ))
+    .bind(completed)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        get(&h, format!("/firewall-rollouts/{completed}")).await["skips"],
+        json!({"node_offline": 1, "node_unregistered": 0, "node_fenced": 0, "unrecorded": 1})
+    );
+    let skipped_item = store::list_rollout_items(pool, completed, None, None, PAGE_SIZE)
+        .await?
+        .ok_or("no rollout")?
+        .items
+        .into_iter()
+        .find_map(|item| item.skip.filter(|_| item.node_id.as_uuid() == offline))
+        .ok_or("no skip")?;
+    let served = get(&h, format!("/firewall-rollouts/{completed}/items")).await;
+    assert_eq!(
+        (&served["items"][0]["skip"], &served["items"][0]["blocker"]),
+        (
+            &json!({
+                "reason": "node_offline",
+                "skipped_at": skipped_item.skipped_at.to_string(),
+                "offline_since": skipped_item.offline_since.map(|at| at.to_string()),
+            }),
+            // Finished: nothing to unblock.
+            &json!(null)
+        )
     );
     let page = get(&h, "/firewall-rollouts".to_owned()).await;
     let skipped: Vec<_> = page["rollouts"]
@@ -293,6 +332,13 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
                     "accepted_round": 7,
                     "round_issued_at": evidence.round_issued_at.to_string(),
                     "within_report_window": true,
+                },
+                "skip": null,
+                "node": {
+                    "registered": false,
+                    "fenced": false,
+                    "online": false,
+                    "offline_since": null,
                 },
                 "blocker": null,
             }],

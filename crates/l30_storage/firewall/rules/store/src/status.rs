@@ -5,9 +5,13 @@
 //! Progress is out of the rollout's targets, its items as frozen at the
 //! start, whatever nodes are registered now. Done stays done: an item's
 //! evidence age and a later assignment are reported beside it, never
-//! folded into it. A completed rollout's pending items are the ones its
-//! completion skipped, issued or not, their nodes removed (deregistered, or
-//! fenced for termination by a v2 drain), each saying so in `last_error`.
+//! folded into it. A completed rollout's pending items are the ones it
+//! skipped, issued or not: their nodes offline past the cutoff while it was
+//! rolling, or removed (deregistered, or fenced for termination by a v2
+//! drain) when it completed, each with its [`SkipReason`] and saying so in
+//! `last_error`. One completed before skips were recorded has none, and
+//! [`RolloutStatus::unrecorded_skips`] counts it. A mark on an item that isn't
+//! pending, as an older image may leave, is ignored everywhere.
 
 use std::num::NonZeroU32;
 use std::sync::LazyLock;
@@ -20,8 +24,11 @@ use time::OffsetDateTime;
 
 use crate::fetch::{non_negative, timestamp};
 use crate::read::StoredStateError;
-use crate::removed::removed;
-use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
+use crate::removed::{FENCED_NODE, removed};
+use crate::skip::{SkipCounts, SkipReason};
+use crate::{
+    HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase, rollout_phase,
+};
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +43,9 @@ pub struct ItemCounts {
     pub in_flight: u64,
     pub done: u64,
     pub failed: u64,
+    /// The pending ones, unissued or awaiting proof, that carry a skip mark.
+    /// While rolling only offline skips exist.
+    pub skipped: SkipCounts,
 }
 
 impl ItemCounts {
@@ -90,6 +100,13 @@ impl RolloutStatus {
             0
         }
     }
+
+    /// The targets a completed rollout skipped that carry no reason, because
+    /// it completed before skips were recorded by reason; zero for any other
+    /// phase.
+    pub fn unrecorded_skips(&self) -> u64 {
+        self.skipped().saturating_sub(self.items.skipped.total())
+    }
 }
 
 /// A page of rollouts, newest first.
@@ -117,12 +134,40 @@ pub struct RolloutItem {
     /// it answered: its age, not proof. A round issued before this item's
     /// issuance can't prove it.
     pub evidence: Option<Evidence>,
+    /// Why the rollout skipped this target; only on a pending item.
+    pub skip: Option<Skip>,
+    /// Its node now, read live.
+    pub node: NodeState,
     /// Why an unfinished rollout's pending item isn't leased, where that's
     /// its node. `None` doesn't mean it will be: a pause, slots, the failure
     /// hold, the canary pin, a node with a drain phase passed over as a new
     /// canary and
     /// its check's schedule aren't named.
     pub blocker: Option<Blocker>,
+}
+
+/// Why and when a rollout skipped a target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Skip {
+    pub reason: SkipReason,
+    pub skipped_at: Timestamp,
+    /// For [`SkipReason::NodeOffline`], since when its node had been offline.
+    pub offline_since: Option<Timestamp>,
+}
+
+/// A target's node as the inventory has it now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeState {
+    /// It has a `nodes` row.
+    pub registered: bool,
+    /// A v2 drain fenced its instance for termination.
+    pub fenced: bool,
+    /// Online as leasing judges it: reachable, with a status that isn't stale.
+    pub online: bool,
+    /// When a registered node that isn't online went offline: when its status
+    /// went stale, or when it registered if it has none. A skip's cutoff
+    /// counts from it.
+    pub offline_since: Option<Timestamp>,
 }
 
 /// What keeps a pending item from being leased.
@@ -139,6 +184,9 @@ pub enum Blocker {
     /// still holds the rollout in canary until the node is no longer removed
     /// and its check proves it, or an operator aborts.
     NodeRemoved,
+    /// The rollout skipped it ([`RolloutItem::skip`]): it's never leased
+    /// again, even if its node returns.
+    Skipped,
 }
 
 impl Blocker {
@@ -146,6 +194,7 @@ impl Blocker {
         match self {
             Self::NodeOffline => "node_offline",
             Self::NodeRemoved => "node_removed",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -221,6 +270,9 @@ struct StatusRow {
     in_flight: i64,
     done: i64,
     failed: i64,
+    skipped_offline: i64,
+    skipped_unregistered: i64,
+    skipped_fenced: i64,
     /// Every item, so one in a phase the counts don't name is seen.
     targets: i64,
     last_progress_at: OffsetDateTime,
@@ -238,6 +290,12 @@ impl StatusRow {
             in_flight: non_negative(self.in_flight).map_err(DbError::from)?,
             done: non_negative(self.done).map_err(DbError::from)?,
             failed: non_negative(self.failed).map_err(DbError::from)?,
+            skipped: SkipCounts {
+                node_offline: non_negative(self.skipped_offline).map_err(DbError::from)?,
+                node_unregistered: non_negative(self.skipped_unregistered)
+                    .map_err(DbError::from)?,
+                node_fenced: non_negative(self.skipped_fenced).map_err(DbError::from)?,
+            },
         };
         // The schema leaves the item phase to [`ItemPhase`]: another value
         // is an error, not a target left out.
@@ -274,20 +332,16 @@ impl StatusRow {
     }
 }
 
-/// Rollout `id` and its targets' progress; `None` when there's no such
-/// rollout.
-pub async fn read_rollout(
-    executor: impl Executor<'_>,
-    id: RolloutId,
-) -> Result<Option<RolloutStatus>, StoredStateError> {
-    // The control row is joined, not cross joined: its absence is an error,
-    // not "no such rollout".
-    let row = sqlx::query_as::<_, StatusRow>(sql!(
+/// The status read for the one rollout `target`, an SQL predicate over
+/// `r` that may use `$1`, selects.
+fn one_status_statement(target: &str) -> String {
+    format!(
         "SELECT r.id, r.to_revision_id, r.phase, r.reason, r.generation, r.created_at,
                 r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
                 c.singleton IS NOT NULL AS controlled,
                 c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
-                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets,
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed,
+                n.skipped_offline, n.skipped_unregistered, n.skipped_fenced, n.targets,
                 p.at AS last_progress_at,
                 floor(extract(epoch FROM statement_timestamp() - p.at))::bigint
                     AS progress_age_seconds
@@ -300,6 +354,10 @@ pub async fn read_rollout(
                     count(*) FILTER (WHERE phase = $3) AS in_flight,
                     count(*) FILTER (WHERE phase = $4) AS done,
                     count(*) FILTER (WHERE phase = $5) AS failed,
+                    count(*) FILTER (WHERE phase = $2 AND skip_reason = $6) AS skipped_offline,
+                    count(*) FILTER (WHERE phase = $2 AND skip_reason = $7)
+                        AS skipped_unregistered,
+                    count(*) FILTER (WHERE phase = $2 AND skip_reason = $8) AS skipped_fenced,
                     count(*) AS targets,
                     -- Done and failed items are never updated again.
                     greatest(max(issued_at), max(updated_at) FILTER (WHERE phase IN ($4, $5)))
@@ -308,16 +366,59 @@ pub async fn read_rollout(
              WHERE rollout_id = r.id
          ) n
          CROSS JOIN LATERAL (SELECT greatest(r.updated_at, n.item_progress_at) AS at) p
-         WHERE r.id = $1"
-    ))
-    .bind(id)
-    .bind(ItemPhase::Pending.as_str())
-    .bind(ItemPhase::InFlight.as_str())
-    .bind(ItemPhase::Done.as_str())
-    .bind(ItemPhase::Failed.as_str())
-    .fetch_optional(executor.into_sqlx())
-    .await
-    .map_err(DbError::from)?;
+         WHERE {target}"
+    )
+}
+
+/// Rollout `id` and its targets' progress; `None` when there's no such
+/// rollout.
+pub async fn read_rollout(
+    executor: impl Executor<'_>,
+    id: RolloutId,
+) -> Result<Option<RolloutStatus>, StoredStateError> {
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| sql!(one_status_statement("r.id = $1")));
+    read_one(executor, Some(id), STATEMENT.as_str()).await
+}
+
+/// The rollout that completed last, by `finished_at`, and its targets'
+/// progress; `None` when none has completed.
+pub async fn latest_completed_rollout(
+    executor: impl Executor<'_>,
+) -> Result<Option<RolloutStatus>, StoredStateError> {
+    // It leaves `$1` unused; sqlx types every parameter it binds. Finished
+    // rollouts are few: one per push or rollback.
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+        sql!(one_status_statement(
+            "r.id = (SELECT id
+                     FROM firewall_rules_rollouts
+                     WHERE phase = $9
+                     ORDER BY finished_at DESC, id DESC
+                     LIMIT 1)"
+        ))
+    });
+    read_one(executor, None, STATEMENT.as_str()).await
+}
+
+async fn read_one(
+    executor: impl Executor<'_>,
+    id: Option<RolloutId>,
+    statement: &'static str,
+) -> Result<Option<RolloutStatus>, StoredStateError> {
+    // The control row is joined, not cross joined: its absence is an error,
+    // not "no such rollout".
+    let row = sqlx::query_as::<_, StatusRow>(statement)
+        .bind(id)
+        .bind(ItemPhase::Pending.as_str())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(ItemPhase::Done.as_str())
+        .bind(ItemPhase::Failed.as_str())
+        .bind(SkipReason::NodeOffline.as_str())
+        .bind(SkipReason::NodeUnregistered.as_str())
+        .bind(SkipReason::NodeFenced.as_str())
+        .bind(rollout_phase(HeaderPhase::Completed))
+        .fetch_optional(executor.into_sqlx())
+        .await
+        .map_err(DbError::from)?;
     row.map(StatusRow::decode).transpose()
 }
 
@@ -336,7 +437,8 @@ pub async fn list_rollouts(
                 r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
                 c.singleton IS NOT NULL AS controlled,
                 c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
-                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets,
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed,
+                n.skipped_offline, n.skipped_unregistered, n.skipped_fenced, n.targets,
                 p.at AS last_progress_at,
                 floor(extract(epoch FROM statement_timestamp() - p.at))::bigint
                     AS progress_age_seconds
@@ -355,6 +457,10 @@ pub async fn list_rollouts(
                     count(*) FILTER (WHERE phase = $5) AS in_flight,
                     count(*) FILTER (WHERE phase = $6) AS done,
                     count(*) FILTER (WHERE phase = $7) AS failed,
+                    count(*) FILTER (WHERE phase = $4 AND skip_reason = $8) AS skipped_offline,
+                    count(*) FILTER (WHERE phase = $4 AND skip_reason = $9)
+                        AS skipped_unregistered,
+                    count(*) FILTER (WHERE phase = $4 AND skip_reason = $10) AS skipped_fenced,
                     count(*) AS targets,
                     -- Done and failed items are never updated again.
                     greatest(max(issued_at), max(updated_at) FILTER (WHERE phase IN ($6, $7)))
@@ -372,6 +478,9 @@ pub async fn list_rollouts(
     .bind(ItemPhase::InFlight.as_str())
     .bind(ItemPhase::Done.as_str())
     .bind(ItemPhase::Failed.as_str())
+    .bind(SkipReason::NodeOffline.as_str())
+    .bind(SkipReason::NodeUnregistered.as_str())
+    .bind(SkipReason::NodeFenced.as_str())
     .fetch_all(executor.into_sqlx())
     .await
     .map_err(DbError::from)?;
@@ -403,6 +512,14 @@ struct ItemRow {
     accepted_round: Option<i64>,
     accepted_round_issued_at: Option<OffsetDateTime>,
     age_seconds: Option<i64>,
+    skip_reason: Option<String>,
+    skipped_at: Option<OffsetDateTime>,
+    skip_offline_since: Option<OffsetDateTime>,
+    registered: Option<bool>,
+    fenced: Option<bool>,
+    online: Option<bool>,
+    node_offline_since: Option<OffsetDateTime>,
+    unfinished: Option<bool>,
     removed: Option<bool>,
     offline: Option<bool>,
 }
@@ -418,6 +535,16 @@ impl ItemRow {
             (self.phase, self.attempts, self.updated_at)
         else {
             return Err(invalid("no phase, attempts or update time"));
+        };
+        let phase = item_phase(&phase)?;
+        // A mark counts only on a pending item.
+        let skip = match (self.skip_reason, self.skipped_at) {
+            (Some(reason), Some(skipped_at)) if phase == ItemPhase::Pending => Some(Skip {
+                reason: SkipReason::parse(&reason)?,
+                skipped_at: timestamp(skipped_at)?,
+                offline_since: self.skip_offline_since.map(timestamp).transpose()?,
+            }),
+            _ => None,
         };
         let issued = match (self.issued_assignment_generation, self.issued_at) {
             (None, None) => None,
@@ -449,7 +576,7 @@ impl ItemRow {
         };
         Ok(RolloutItem {
             node_id,
-            phase: item_phase(&phase)?,
+            phase,
             attempts: non_negative(attempts)?,
             last_error: self.last_error,
             issued,
@@ -458,11 +585,21 @@ impl ItemRow {
             updated_at: timestamp(updated_at)?,
             current_assignment,
             evidence,
-            blocker: match (self.removed, self.offline) {
-                (Some(true), _) => Some(Blocker::NodeRemoved),
-                (_, Some(true)) => Some(Blocker::NodeOffline),
+            node: NodeState {
+                registered: self.registered == Some(true),
+                fenced: self.fenced == Some(true),
+                online: self.online == Some(true),
+                offline_since: self.node_offline_since.map(timestamp).transpose()?,
+            },
+            // `removed` and `offline` are set only on an unfinished rollout's
+            // pending item, and so is a skip's blocker.
+            blocker: match (self.unfinished, skip, self.removed, self.offline) {
+                (Some(true), Some(_), ..) if phase == ItemPhase::Pending => Some(Blocker::Skipped),
+                (_, _, Some(true), _) => Some(Blocker::NodeRemoved),
+                (_, _, _, Some(true)) => Some(Blocker::NodeOffline),
                 _ => None,
             },
+            skip,
         })
     }
 }
@@ -486,7 +623,9 @@ pub async fn list_rollout_items(
                 page.issued_assignment_generation, page.issued_at, page.next_check_at,
                 page.lease_expires_at, page.updated_at, page.assignment_generation,
                 page.revision_id, page.accepted_round, page.accepted_round_issued_at,
-                page.age_seconds, page.removed, page.offline
+                page.age_seconds, page.skip_reason, page.skipped_at, page.skip_offline_since,
+                page.registered, page.fenced, page.online, page.node_offline_since,
+                page.unfinished, page.removed, page.offline
          FROM firewall_rules_rollouts r
          LEFT JOIN LATERAL (
              SELECT i.node_id, i.phase, i.attempts, i.last_error,
@@ -496,6 +635,19 @@ pub async fn list_rollout_items(
                     o.accepted_round, o.accepted_round_issued_at,
                     floor(extract(epoch FROM statement_timestamp() - o.accepted_round_issued_at))
                         ::bigint AS age_seconds,
+                    i.skip_reason, i.skipped_at, i.offline_since AS skip_offline_since,
+                    n.id IS NOT NULL AS registered,
+                    {FENCED_NODE} AS fenced,
+                    coalesce(nss.reachable AND nss.stale_after > statement_timestamp(), false)
+                        AS online,
+                    CASE
+                        WHEN n.id IS NOT NULL
+                             AND NOT coalesce(nss.reachable
+                                                  AND nss.stale_after > statement_timestamp(),
+                                              false)
+                            THEN coalesce(nss.stale_after, n.created_at)
+                    END AS node_offline_since,
+                    r.finished_at IS NULL AS unfinished,
                     -- Leasing's drain and online tests, for an unfinished rollout's
                     -- pending item.
                     r.finished_at IS NULL AND i.phase = $5 AND {removed} AS removed,
@@ -506,6 +658,7 @@ pub async fn list_rollout_items(
              LEFT JOIN firewall_rules_node_assignments a ON a.node_id = i.node_id
              LEFT JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
              LEFT JOIN node_status_snapshots nss ON nss.node_id = i.node_id
+             LEFT JOIN nodes n ON n.id = i.node_id
              WHERE i.rollout_id = r.id
                AND ($2::text IS NULL OR i.phase = $2)
                AND ($3::uuid IS NULL OR i.node_id > $3)

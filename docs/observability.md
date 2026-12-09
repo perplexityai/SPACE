@@ -1638,21 +1638,31 @@ rollout tick period, apart from the ticks, and emits:
 | --- | --- | --- |
 | `firewall_rules.rollout.items` | `phase` | Its items in `unissued`, `awaiting_proof`, `in_flight`, `done` or `failed` |
 | `firewall_rules.rollout.progress_age_seconds` | `phase` | Under the rollout's `canary`, `rolling` or `paused`: seconds since it started or changed phase, or any item was issued or reached done or failed; 0 under the other two |
+| `firewall_rules.rollout.skipped` | `reason` | Its pending targets skipped as `node_offline`, `node_unregistered` or `node_fenced`; only `node_offline` is recorded before completion |
+| `firewall_rules.rollout.last_completed_skipped` | `reason` | The most recently completed rollout's skipped targets, by `node_offline`, `node_unregistered`, `node_fenced`, or `unrecorded` for pending targets completed before skips were recorded; emitted with or without an unfinished rollout |
+| `firewall_rules.rollout.offline_skip_held` | `cause` | Targets past the offline cutoff that the last rolling tick left pending: `outage`, fewer than half its registered targets online, or `budget`, its skip budget spent; 0 when no rollout is rolling |
 
 The age is on the database clock. A lease, a wait, a charged attempt or an
 answered round isn't progress until the item it belongs to is done or failed.
 With no unfinished rollout every series reports 0. A failed read logs
 `reading the firewall rules rollout's progress failed` at `warn` and emits
 nothing, and a read that never returns stops the reports; a tick that never
-returns doesn't. No rollout or node is a tag.
+returns doesn't. No rollout or node is a tag. A skipped target proved
+nothing, so a nonzero `last_completed_skipped` means the adopted revision may
+not be enforced everywhere: alert on it to review, not to page, and follow the
+admin CLI's runbook (`crates/l50_app/admin/cli/README.md`). It lingers until a
+later rollout completes, which a re-roll does. A nonzero
+`offline_skip_held` means the rollout is waiting on offline nodes it would
+otherwise skip.
 As with the censuses above, combine replicas with `max`; under cumulative OTLP
 export a former leader's last value can linger. While a rollout is unfinished,
 a pending target whose node is offline is listed with the `node_offline`
-blocker, and one whose node is removed (deregistered, or its instance fenced
-for termination by a v2 drain) with `node_removed` (`GET
-/firewall-rollouts/{rollout_id}/items`). A finished rollout's items have no
-blocker: a completed rollout's pending targets are the ones its completion
-skipped, and each one's `last_error` says why. A drained or terminating node a
+blocker, one whose node is removed (deregistered, or its instance fenced
+for termination by a v2 drain) with `node_removed`, and one skipped as offline
+with `skipped` (`GET /firewall-rollouts/{rollout_id}/items`). A finished
+rollout's items have no blocker: a completed rollout's pending targets are the
+ones it skipped, each with its `skip` reason and time and a `last_error`
+saying why. A drained or terminating node a
 drain hasn't fenced can still return to service, so its target isn't removed
 and holds the rollout; only the v2 drain's `aws` terminator fences, so under a
 v1 drain or the `kube-delete` or `noop` terminator such a target holds until it
