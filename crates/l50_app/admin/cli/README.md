@@ -155,31 +155,20 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
 
-`runtime upgrade` also provides 0-day containment subcommands over the Admin
-API:
+`runtime upgrade` also provides 0-day containment subcommands:
 
-- `block` sets `--environment` entries to `blocked` via
-  `PUT /admin/api/v1/runtime-environments/{environment}/state` (`If-Match` on
-  policy generation), guards the cluster default and `--target` / saved state
-  target, requires `--strand` when `at_risk` work or unfinished `templates`
-  campaigns exist, atomically captures `baseline_policy` if unset, polls node
-  convergence up to `--wait-timeout` (default `30s`) with one reconcile +
-  force-refresh nudge, optionally cordons still-lagging Kubernetes runtime
-  nodes after a freshly verified scan (`--cordon-lagging`), and supports
-  `--require-legacy-unbound-refused` and `--dry-run`.
+- `block` sets `--environment` entries to `blocked` (`If-Match` on generation),
+  guards the default and `--target` / saved target, requires `--strand` when
+  `at_risk` work or unfinished `templates` campaigns exist, captures
+  `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) with
+  one reconcile + refresh nudge, and optionally cordons lagging Kubernetes
+  nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no
+  endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via
+  `:cordon`/`:drain`, and Direct substrates return `501`.
 - `watch-population` polls `/admin/api/v1/runtime-environments/population` up to
-  `--timeout` (default `10m`) until watched environments satisfy `--until
-  no-active` (default; dormant `created`/`suspended`/`stopped`/non-runnable
-  `failed` rows allowed) or `--until zero-runnable` (zero runnable sandboxes
-  and zero in-use template releases), optionally covering unattributed buckets
-  (`--include-unattributed`) or taking a single `--dry-run` snapshot.
-
-Admin API fencing limits reported by `block`: placement doesn't automatically
-exclude policy-lagging nodes until cordoned or drained; no Admin API endpoint
-revokes `legacy_unbound_allowed`; builders can't be execution-fenced via
-`:cordon` or `:drain`; and on Direct substrates `:cordon`/`:drain` return `501`
-(on Kubernetes, `:cordon` blocks new Pod scheduling without evacuating resident
-VMs).
+  `--timeout` (`10m`) until watched environments satisfy `--until no-active` or
+  `--until zero-runnable`, optionally including unattributed buckets or running
+  a single `--dry-run` snapshot.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules
