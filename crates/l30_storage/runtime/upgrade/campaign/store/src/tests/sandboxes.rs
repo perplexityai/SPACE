@@ -552,40 +552,61 @@ async fn force_restart_candidates_bounds_enrolled_prefix_scan_under_both_plan_mo
     let probe = |after, limit| {
         force_restart_candidates(pool, campaign, k8s, &lifecycles, after, limit, MAX_ATTEMPTS)
     };
-    let seed_stopped_batch = |count: i32| async move {
+    let seed_stopped_batch = |start: i64, count: i64| async move {
         sqlx::query_scalar::<_, Uuid>(sql!(
-            "WITH batch AS (SELECT space_uuid_v7() AS id FROM generate_series(1, $1)),
+            "WITH batch AS (
+                 SELECT ('00000000-0000-7000-8000-' || lpad(to_hex(seq), 12, '0'))::uuid AS id
+                 FROM generate_series($1, $1 + $2 - 1) AS seq
+             ),
              ins AS (
                  INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation)
-                 SELECT id, $2, $3, $4, 'stopped', 'off_node', 1 FROM batch RETURNING id
+                 SELECT id, $3, $4, $5, 'stopped', 'off_node', 1 FROM batch RETURNING id
              ) SELECT id FROM ins ORDER BY id DESC LIMIT 1"
         ))
-        .bind(count).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(k8s)
+        .bind(start).bind(count).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(k8s)
         .fetch_one(pool).await
     };
-    let seed_enrolled_batch = |count: i32| async move {
+    let seed_enrolled_batch = |start: i64, count: i64| async move {
         sqlx::query_scalar::<_, Uuid>(sql!(
-            "WITH batch AS (SELECT space_uuid_v7() AS id FROM generate_series(1, $1)),
+            "WITH batch AS (
+                 SELECT ('00000000-0000-7000-8000-' || lpad(to_hex(seq), 12, '0'))::uuid AS id
+                 FROM generate_series($1, $1 + $2 - 1) AS seq
+             ),
              ins_s AS (
                  INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation)
-                 SELECT id, $2, $3, $4, 'started', 'on_node', 1 FROM batch
+                 SELECT id, $3, $4, $5, 'started', 'on_node', 1 FROM batch
              ),
              ins_o AS (
                  INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, runtime, runtime_version, execution_metadata)
-                 SELECT id, $5, 'started', 'firecracker', '1.15.1', jsonb_build_object('environment', $6::text) FROM batch
+                 SELECT id, $6, 'started', 'firecracker', '1.15.1', jsonb_build_object('environment', $7::text) FROM batch
              ),
              ins_i AS (
                  INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts)
-                 SELECT $7, 'sandbox', id, 'done', 1 FROM batch RETURNING subject_id
+                 SELECT $8, 'sandbox', id, 'done', 1 FROM batch RETURNING subject_id
              ) SELECT subject_id FROM ins_i ORDER BY subject_id LIMIT 1"
         ))
-        .bind(count).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(k8s).bind(worker).bind(env0).bind(campaign)
+        .bind(start).bind(count).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(k8s).bind(worker).bind(env0).bind(campaign)
+        .fetch_one(pool).await
+    };
+    let seed_candidate = |seq: i64| async move {
+        sqlx::query_scalar::<_, Uuid>(sql!(
+            "WITH s AS (
+                 INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation)
+                 VALUES (('00000000-0000-7000-8000-' || lpad(to_hex($1::bigint), 12, '0'))::uuid, $2, $3, $4, 'started', 'on_node', 1)
+                 RETURNING id
+             ),
+             o AS (
+                 INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, runtime, runtime_version, execution_metadata)
+                 SELECT id, $5, 'started', 'firecracker', '1.15.1', jsonb_build_object('environment', $6::text) FROM s
+             ) SELECT id FROM s"
+        ))
+        .bind(seq).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(k8s).bind(worker).bind(env0)
         .fetch_one(pool).await
     };
 
-    let last_stopped = seed_stopped_batch(256).await?;
-    let first_enrolled = seed_enrolled_batch(256).await?;
-    let tail_512 = insert_sandbox(pool, k8s, Started, Some(worker)).await?;
+    let last_stopped = seed_stopped_batch(1, 256).await?;
+    let first_enrolled = seed_enrolled_batch(257, 256).await?;
+    let tail_512 = seed_candidate(513).await?;
     analyze().await?;
 
     let first = probe(None, 1).await?;
@@ -642,9 +663,9 @@ async fn force_restart_candidates_bounds_enrolled_prefix_scan_under_both_plan_mo
 
     sqlx::query(sql!("INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts) VALUES ($1, 'sandbox', $2, 'done', 1)"))
         .bind(campaign).bind(tail_512).execute(pool).await?;
-    seed_enrolled_batch(511).await?;
-    seed_stopped_batch(1024).await?;
-    let _tail_2048 = insert_sandbox(pool, k8s, Started, Some(worker)).await?;
+    seed_enrolled_batch(514, 511).await?;
+    seed_stopped_batch(1025, 1024).await?;
+    let _tail_2048 = seed_candidate(2049).await?;
     analyze().await?;
 
     for ((_, _, rows_512, blocks_512, _), (start, mode, rows, blocks, outline)) in
