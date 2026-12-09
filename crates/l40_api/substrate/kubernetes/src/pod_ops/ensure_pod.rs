@@ -471,7 +471,10 @@ impl KubernetesSubstrate {
             if let Some(Err(err)) = step {
                 return Err(err);
             }
-            if let Some(u) = existing.uid().filter(|_| ok) {
+            if let Some(u) = existing
+                .uid()
+                .filter(|_| ok && !matches!(step, Some(Ok(PodTrackingCleanup::Deferred(_)))))
+            {
                 self.store.clear_revoked_pod(k.0, k.1, u);
             }
             return Ok(true);
@@ -1109,10 +1112,9 @@ impl KubernetesSubstrate {
                     .await?;
                     return Ok(());
                 }
-            } else if let Some(existing) = existing_pod
-                .as_ref()
-                .filter(|p| inf && !p.has_required_source_pin() && mg(p) && ok_upg(p) && not_rev(p))
-            {
+            } else if let Some(existing) = existing_pod.as_ref().filter(|p| {
+                inf && !p.has_required_source_pin() && !plain(p) && mg(p) && ok_upg(p) && not_rev(p)
+            }) {
                 let live = fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
                     .await
                     .map_err(|err| {
@@ -2240,8 +2242,12 @@ impl KubernetesSubstrate {
                     );
                     let r = &claim.row;
                     let k = (sandbox.id, r.pod_name.as_str(), r.generation);
-                    let own = (restore_lease_token, r.activation_attempt_id);
-                    let a = ((k, Some(claim_lifecycle)), &*pod, claim_updated_at, own);
+                    let a = (
+                        (k, Some(claim_lifecycle)),
+                        &*pod,
+                        claim_updated_at,
+                        materialization_own,
+                    );
                     self.del_revoked_pod(a).await?;
                 }
                 // The caller would otherwise wait on this pod's upgrade, which
