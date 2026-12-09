@@ -445,11 +445,12 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
     };
     let pool = &db.pool;
     let rollout = rollout(pool, "rolling").await?;
-    let nodes = online_nodes(pool, 9).await?;
+    let nodes = online_nodes(pool, 10).await?;
     let [
         online,
         unreachable,
         stale,
+        no_status,
         in_flight,
         done,
         failed,
@@ -470,6 +471,10 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
         set_status(pool, node, false, 60.0).await?;
     }
     set_status(pool, stale, true, -1.0).await?;
+    sqlx::query(sql!("DELETE FROM node_status_snapshots WHERE node_id = $1"))
+        .bind(no_status)
+        .execute(pool)
+        .await?;
     drain(pool, draining, Some("draining")).await?;
     drain(pool, drained, Some("drained")).await?;
     drain(pool, terminating, Some("terminating")).await?;
@@ -487,6 +492,7 @@ async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResul
         (online, None),
         (unreachable, offline),
         (stale, offline),
+        (no_status, offline),
         (in_flight, None),
         (done, None),
         (failed, None),
