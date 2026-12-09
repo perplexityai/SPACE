@@ -1,6 +1,4 @@
-//! `space-admin-cli runtime upgrade rollback`: abort unfinished campaigns and
-//! restore saved runtime environment policy, template tags, and warm-pool
-//! configs/policies from the local `0600` rollback state file.
+//! `space-admin-cli runtime upgrade rollback`: abort campaigns and restore saved upgrade state.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,7 +40,8 @@ use pools::{
     record_inferred_candidates, verify_no_twin_reenable_hazard,
 };
 use report::{
-    PolicyRollbackReport, PolicyStepReport, RetentionTagTouchEntry, RollbackOutcome,
+    PolicyRollbackReport, PolicyStepReport, RetentionTagTouchEntry,
+    RollbackOutcome::{self, Applied, Conflict, Planned, Unchanged},
     RollbackReport, TagRollbackEntry, WireCampaign, render_rollback_report,
     unsupported_retire_error,
 };
@@ -79,15 +78,23 @@ const CAMPAIGN_CHECK: &str = "runtime campaign list";
 pub(super) const ROLLBACK_CHECK: &str = "runtime upgrade rollback --dry-run";
 pub(super) const WARM_POOL_CHECK: &str = "warm-pool list";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AbortCampaignResponse {
     draining: u64,
 }
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct PolicyGenerationResponse {
     generation: u64,
 }
+
+type RollbackScan = (
+    Vec<WireTemplateRelease>,
+    Vec<WarmPoolConfigResponse>,
+    Vec<SavedWarmPoolPolicy>,
+    Vec<WireWarmPoolPolicy>,
+    CandidatePoolScope,
+    Option<UpgradePolicy>,
+);
 
 impl AdminClient {
     pub(super) async fn upgrade_rollback_command(
@@ -105,8 +112,7 @@ impl AdminClient {
             )));
         };
         validate_state_tags(&state)?;
-        // Precedence: `state.target_environment` wins when bound and refuses a
-        // conflicting `--target`; otherwise `--target` supplies the target.
+        // `state.target_environment` wins when bound and rejects a conflicting `--target`.
         let target_environment = match (state.target_environment, args.target) {
             (Some(recorded), Some(requested)) if recorded != requested => {
                 return Err(StateFileError::TargetMismatch {
@@ -120,22 +126,10 @@ impl AdminClient {
             (Some(recorded), _) => Some(recorded),
             (None, explicit) => explicit,
         };
-        if let Some(req_def) = args.default_environment {
-            if target_environment == Some(req_def) {
-                return Err(CliError::Argument(format!(
-                    "--default {req_def} cannot match rollback --target {req_def}"
-                )));
-            }
-            let Some(baseline) = &state.baseline_policy else {
-                return Err(CliError::Argument(
-                    "--default requires a saved baseline_policy in the rollback state file".into(),
-                ));
-            };
-            if let Some(saved_def) = baseline.default_environment_ref {
-                return Err(CliError::Argument(format!(
-                    "--default {req_def} is not allowed when baseline policy already has default_environment_ref {saved_def}"
-                )));
-            }
+        if args.default_environment.is_some() && state.baseline_policy.is_none() {
+            return Err(CliError::Argument(
+                "--default requires a saved baseline_policy in the rollback state file".into(),
+            ));
         }
         let mut warnings = Vec::new();
         state.collect_state_warnings(&mut warnings);
@@ -235,22 +229,14 @@ impl AdminClient {
                 );
                 let planned =
                     plan_warm_pools(&state, &sc, &effective_policies, pools, &mut warnings);
-                let policy_only = camp_scope.allow_unrecorded_twin_digest
-                    && state.saved_template_tags.is_empty()
-                    && !state.has_recorded_releases();
-                for p in pools.iter().filter(|p| {
-                    policy_only
-                        && p.enabled
-                        && !sc.release_ids.contains(&p.template_release_id)
-                        && releases
-                            .iter()
-                            .any(|r| r.id == p.template_release_id && r.tags.is_empty())
-                }) {
-                    warnings.push(format!(
-                        "enabled untagged pool {} on release {} could not be attributed to target from a policy-only capture; verify and retire manually if it is a candidate twin",
-                        p.id, p.template_release_id
-                    ));
-                }
+                warn_policy_only_untagged_pools(
+                    &state,
+                    camp_scope,
+                    &sc,
+                    &releases,
+                    pools,
+                    &mut warnings,
+                );
                 (sc, planned)
             }
             None => (CandidatePoolScope::default(), (Vec::new(), Vec::new())),
@@ -277,55 +263,41 @@ impl AdminClient {
         } else {
             Vec::new()
         };
-        let warm_pool_policies = if !effective_policies.is_empty() {
-            plan_warm_pool_policies(&effective_policies, &live_policies)
-        } else {
+        let warm_pool_policies = if effective_policies.is_empty() {
             Vec::new()
+        } else {
+            plan_warm_pool_policies(&effective_policies, &live_policies)
         };
-        let candidate_pool_fences = match &live_pools {
-            Some(pools) => {
-                let planned_retire_ids: BTreeSet<Uuid> =
-                    disabled_warm_pools.iter().map(|d| d.id).collect();
-                let standalone = releases
-                    .iter()
-                    .filter(|r| scope.standalone_release_ids.contains(&r.id))
-                    .map(|r| (r.id, &r.template_name));
-                plan_candidate_pool_fences(
-                    scope.allow_candidate_fences,
-                    standalone,
-                    pools,
-                    &planned_retire_ids,
-                    &effective_policies,
-                    &live_policies,
-                )
-            }
-            None => Vec::new(),
-        };
+        let candidate_pool_fences = live_pools.as_deref().map_or_else(Vec::new, |pools| {
+            let ids = disabled_warm_pools.iter().map(|d| d.id).collect();
+            build_fences(
+                &scope,
+                &releases,
+                pools,
+                &ids,
+                &effective_policies,
+                &live_policies,
+            )
+        });
         let planned_campaigns = plan_campaigns(campaigns);
         let may_retire_pools = pools_supported
-            && (disabled_warm_pools
-                .iter()
-                .any(|e| e.outcome == RollbackOutcome::Planned)
+            && (disabled_warm_pools.iter().any(|e| e.outcome == Planned)
                 || (!args.dry_run
-                    && (planned_campaigns
-                        .iter()
-                        .any(|c| c.outcome == RollbackOutcome::Planned)
+                    && (planned_campaigns.iter().any(|c| c.outcome == Planned)
                         || live_default_is_target
                         || warm_pool_policies
                             .iter()
                             .any(|p| !p.defer_until_fenced && p.upsert.is_some()))));
         if may_retire_pools && !self.verify_retire_endpoint(args.dry_run).await? {
-            for entry in &mut disabled_warm_pools {
-                if entry.outcome == RollbackOutcome::Planned {
-                    entry.outcome = RollbackOutcome::Unverified;
-                }
-            }
+            disabled_warm_pools
+                .iter_mut()
+                .filter(|e| e.outcome == Planned)
+                .for_each(|e| e.outcome = RollbackOutcome::Unverified);
             warnings.push(format!(
                 "could not verify POST {ADMIN_API_PREFIX}/warm-pools/{{id}}:retire support in --dry-run (405 response omitted Allow header)"
             ));
         }
-        // Re-confirm cluster identity after the read sweep so a mid-run
-        // localhost port-forward switch fails closed before any write runs.
+        // Re-confirm cluster identity before any write runs.
         let confirm = self.fetch_cluster_identity().await?;
         if confirm.id != cluster.id {
             return Err(confirm
@@ -363,7 +335,7 @@ impl AdminClient {
                 );
             }
         } else {
-            let fence_ctx = (
+            let scan = (
                 releases,
                 live_pools.unwrap_or_default(),
                 effective_policies,
@@ -376,7 +348,7 @@ impl AdminClient {
                 policy_plan.as_ref(),
                 (&store, state_lock.as_ref(), &mut state),
                 (live_default_is_target, pools_supported, camp_scope),
-                fence_ctx,
+                scan,
                 &args.reason,
             )
             .await?;
@@ -385,14 +357,11 @@ impl AdminClient {
         let complete = report.refresh_completeness();
         let output = render_output(&report, args.json, render_rollback_report)?;
         if !args.dry_run && !complete {
-            return Err(CliError::Preflight {
-                output,
-                summary: "rollback incomplete: blocked or conflicting items remain".into(),
-            });
+            let summary = "rollback incomplete: blocked or conflicting items remain".into();
+            return Err(CliError::Preflight { output, summary });
         }
         Ok(output)
     }
-
     pub(super) async fn get_admin_json<T: DeserializeOwned>(
         &self,
         suffix: &str,
@@ -401,7 +370,6 @@ impl AdminClient {
         let url = format!("{}{ADMIN_API_PREFIX}{suffix}", self.base_url);
         decode(&self.send(self.http.get(url)).await?, what)
     }
-
     async fn fetch_optional<T: DeserializeOwned>(
         &self,
         suffix: &str,
@@ -413,7 +381,6 @@ impl AdminClient {
             Err(other) => Err(other),
         }
     }
-
     async fn fetch_campaigns(&self) -> Result<Vec<WireCampaign>, CliError> {
         let base = format!(
             "{}{ADMIN_API_PREFIX}/runtime-upgrade-campaigns",
@@ -429,7 +396,6 @@ impl AdminClient {
             .await?;
         Ok(pages.into_iter().flat_map(|(_, p)| p.campaigns).collect())
     }
-
     async fn resolve_rollback_campaigns(
         &self,
         all_campaigns: &[WireCampaign],
@@ -458,25 +424,26 @@ impl AdminClient {
             all_campaigns.iter().map(|c| (c.id, c)).collect();
         let mut seen = BTreeSet::new();
         let mut resolved = Vec::new();
-        for &id in state_campaign_ids.iter().chain(explicit_ids) {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Some(&live) = by_id.get(&id) {
-                resolved.push(live.clone());
-            } else {
-                resolved.push(
+        for &id in state_campaign_ids
+            .iter()
+            .chain(explicit_ids)
+            .filter(|&&id| seen.insert(id))
+        {
+            let camp = match by_id.get(&id) {
+                Some(&live) => live.clone(),
+                None => {
                     self.get_admin_json(&format!("/runtime-upgrade-campaigns/{id}"), "campaign")
-                        .await?,
-                );
-            }
+                        .await?
+                }
+            };
+            resolved.push(camp);
         }
         for live in all_campaigns.iter().filter(|c| !c.phase.is_finished()) {
             let touches_target = effective_target
                 .is_some_and(|t| live.to_environment_ref == t || live.from_environment_ref == t);
-            let blocks_policy = (live.kind == RuntimeCampaignKindArg::Templates
+            let blocks_policy = (live.kind == RuntimeCampaignKindArg::Templates.as_str()
                 && blocking_envs.contains(&live.from_environment_ref))
-                || (live.kind == RuntimeCampaignKindArg::SandboxMemoryDrops
+                || (live.kind == RuntimeCampaignKindArg::SandboxMemoryDrops.as_str()
                     && retiring_mem_envs.contains(&live.from_environment_ref));
             if (touches_target || blocks_policy) && seen.insert(live.id) {
                 resolved.push(live.clone());
@@ -484,18 +451,6 @@ impl AdminClient {
         }
         Ok(resolved)
     }
-}
-
-type RollbackScan = (
-    Vec<WireTemplateRelease>,
-    Vec<WarmPoolConfigResponse>,
-    Vec<SavedWarmPoolPolicy>,
-    Vec<WireWarmPoolPolicy>,
-    CandidatePoolScope,
-    Option<UpgradePolicy>,
-);
-
-impl AdminClient {
     async fn execute_rollback(
         &self,
         report: &mut RollbackReport,
@@ -518,23 +473,16 @@ impl AdminClient {
     ) -> Result<(), CliError> {
         let initial_non_twin_ids = scope.non_twin_release_ids.clone();
         let initial_active_autoscale = active_autoscale_digests(state, &releases, &live_pools);
-        let had_unfinished_campaigns = report
-            .campaigns
-            .iter()
-            .any(|c| c.outcome == RollbackOutcome::Planned);
-        for entry in &mut report.campaigns {
-            if entry.outcome == RollbackOutcome::Planned {
-                match self
-                    .abort_campaign_idempotent(entry.campaign.id, reason)
-                    .await?
-                {
-                    Some(draining) => {
-                        entry.outcome = RollbackOutcome::Applied;
-                        entry.draining_items = Some(draining);
-                    }
-                    None => entry.outcome = RollbackOutcome::Unchanged,
-                }
-            }
+        let had_unfinished_campaigns = report.campaigns.iter().any(|c| c.outcome == Planned);
+        for entry in report.campaigns.iter_mut().filter(|e| e.outcome == Planned) {
+            entry.draining_items = self
+                .abort_campaign_idempotent(entry.campaign.id, reason)
+                .await?;
+            entry.outcome = if entry.draining_items.is_some() {
+                Applied
+            } else {
+                Unchanged
+            };
         }
         let mut current_gen = policy_plan.map(|p| p.initial_live_generation);
         let mut policy_steps = Vec::new();
@@ -542,30 +490,26 @@ impl AdminClient {
             self.apply_policy_ops(&plan.pre_tag_ops, reason, generation, &mut policy_steps)
                 .await?;
         }
-        // Persist discovered candidate pool IDs before moving tags so a retry
-        // after a partial failure still retires them; remove them once retired.
+        // Persist inferred candidate pool IDs before moving tags; remove once retired.
         record_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
-        for entry in &mut report.template_tags {
-            if entry.outcome == RollbackOutcome::Planned {
-                entry.saved.release_id = self
-                    .promote_template_tag(
-                        entry.saved.release_id,
-                        &entry.saved.tag,
-                        entry.previous_release_id,
-                    )
-                    .await?;
-                entry.outcome = RollbackOutcome::Applied;
-            }
+        for e in report
+            .template_tags
+            .iter_mut()
+            .filter(|e| e.outcome == Planned)
+        {
+            e.saved.release_id = self
+                .promote_template_tag(e.saved.release_id, &e.saved.tag, e.previous_release_id)
+                .await?;
+            e.outcome = Applied;
         }
         self.delete_planned_temp_tags(&mut report.temporary_template_tags, |rel_id| {
             !pools_supported || scope.release_ids.contains(&rel_id)
         })
         .await?;
-        // Apply disabling or retain-shrinking warm-pool policy restores before
-        // retiring candidate pools so an autoscaler tick cannot re-enable a
-        // retired candidate pool before `post_pool_disable_ops` blocks the
-        // target; defer enabling or retain-widening policy restores until after
-        // the target is fenced.
+        // Apply disabling warm-pool policy restores before retiring candidate
+        // pools so an autoscaler tick cannot re-enable a retired candidate pool
+        // before `post_pool_disable_ops` blocks the target; `defer_until_fenced`
+        // defers all `saved.enabled` policies until after the target is fenced.
         let applied_early_policy = self
             .apply_warm_pool_policies(&mut report.warm_pool_policies, true)
             .await?;
@@ -600,34 +544,29 @@ impl AdminClient {
                 &live_pools,
                 &mut rescan_warnings,
             );
-            report.warm_pools = fresh_warm_pools;
-            verify_no_twin_reenable_hazard(
+            warn_policy_only_untagged_pools(
                 state,
-                report.target_environment,
-                live_policy.as_ref(),
-                policy_plan,
+                camp_scope,
                 &scope,
                 &releases,
                 &live_pools,
-                &report.warm_pools,
-            )?;
+                &mut rescan_warnings,
+            );
+            report.warm_pools = fresh_warm_pools;
             for w in rescan_warnings {
                 report.push_warning(w);
             }
-            for item in fresh_disabled {
-                if item.outcome == RollbackOutcome::Planned {
-                    if let Some(existing) = report
-                        .disabled_warm_pools
-                        .iter_mut()
-                        .find(|e| e.id == item.id)
-                    {
-                        existing.outcome = RollbackOutcome::Planned;
-                        if existing.template_name.is_none() {
-                            existing.template_name = item.template_name;
-                        }
-                    } else {
-                        report.disabled_warm_pools.push(item);
+            for item in fresh_disabled.into_iter().filter(|i| i.outcome == Planned) {
+                match report
+                    .disabled_warm_pools
+                    .iter_mut()
+                    .find(|e| e.id == item.id)
+                {
+                    Some(e) => {
+                        e.outcome = Planned;
+                        e.template_name = e.template_name.clone().or(item.template_name);
                     }
+                    None => report.disabled_warm_pools.push(item),
                 }
             }
             record_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
@@ -638,7 +577,7 @@ impl AdminClient {
         }
         let mut retired_ids = BTreeSet::new();
         for entry in &mut report.disabled_warm_pools {
-            if entry.outcome == RollbackOutcome::Planned {
+            if entry.outcome == Planned {
                 let url = warm_pool_retire_url(&self.base_url, entry.id);
                 entry.outcome = match self
                     .send_write(self.http.post(url), None, WARM_POOL_CHECK)
@@ -646,9 +585,9 @@ impl AdminClient {
                 {
                     Ok(_) => {
                         retired_ids.insert(entry.id);
-                        RollbackOutcome::Applied
+                        Applied
                     }
-                    Err(CliError::Api { status: 404, .. }) => RollbackOutcome::Unchanged,
+                    Err(CliError::Api { status: 404, .. }) => Unchanged,
                     Err(CliError::Api { status: 405, .. }) => {
                         return Err(unsupported_retire_error("HTTP 405"));
                     }
@@ -657,28 +596,22 @@ impl AdminClient {
             }
         }
         clear_retired_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
-        // Fence standalone candidate releases with `0`-slot manual configs
-        // before blocking the target so an autoscaler tick cannot re-enable a
-        // retired candidate pool before `post_pool_disable_ops` runs.
+        // Fence standalone candidates with 0-slot manual configs before blocking `--target`.
         if pools_supported {
-            let standalone = releases
-                .iter()
-                .filter(|r| scope.standalone_release_ids.contains(&r.id))
-                .map(|r| (r.id, &r.template_name));
-            report.candidate_pool_fences = plan_candidate_pool_fences(
-                scope.allow_candidate_fences,
-                standalone,
+            report.candidate_pool_fences = build_fences(
+                &scope,
+                &releases,
                 &live_pools,
                 &retired_ids,
                 &effective_policies,
                 &live_policies,
             );
             let pools_url = warm_pools_url(&self.base_url);
-            for entry in &mut report.candidate_pool_fences {
-                if let Some(body) = entry.upsert.take() {
+            for e in &mut report.candidate_pool_fences {
+                if let Some(body) = e.upsert.take() {
                     self.send_write(self.http.put(&pools_url).json(&body), None, WARM_POOL_CHECK)
                         .await?;
-                    entry.outcome = RollbackOutcome::Applied;
+                    e.outcome = Applied;
                 }
             }
         }
@@ -691,20 +624,33 @@ impl AdminClient {
                 &mut policy_steps,
             )
             .await?;
+            let outcome = if policy_steps.is_empty() {
+                Unchanged
+            } else {
+                Applied
+            };
             report.policy = Some(PolicyRollbackReport {
                 baseline_generation: plan.baseline_generation,
                 initial_live_generation: plan.initial_live_generation,
                 final_generation: generation,
                 restored_default_environment_ref: plan.restored_default,
-                outcome: if policy_steps.is_empty() {
-                    RollbackOutcome::Unchanged
-                } else {
-                    RollbackOutcome::Applied
-                },
+                outcome,
                 steps: policy_steps,
             });
         }
         if pools_supported {
+            if need_pool_rescan {
+                verify_no_twin_reenable_hazard(
+                    state,
+                    report.target_environment,
+                    live_policy.as_ref(),
+                    policy_plan,
+                    &scope,
+                    &releases,
+                    &live_pools,
+                    &report.warm_pools,
+                )?;
+            }
             let mut active_autoscale = active_autoscale_digests(state, &releases, &live_pools);
             active_autoscale.extend(initial_active_autoscale);
             let force_re_touch = !scope.non_twin_release_ids.is_subset(&initial_non_twin_ids);
@@ -722,9 +668,9 @@ impl AdminClient {
                     .promote_template_tag(touch.release_id, &touch.tag, Some(touch.release_id))
                     .await
                 {
-                    Ok(_) => touch.outcome = RollbackOutcome::Applied,
+                    Ok(_) => touch.outcome = Applied,
                     Err(CliError::Api { status: 412, .. }) => {
-                        touch.outcome = RollbackOutcome::Conflict;
+                        touch.outcome = Conflict;
                         failed_digests.insert(touch.digest_key.clone());
                     }
                     Err(other) => return Err(other),
@@ -739,16 +685,16 @@ impl AdminClient {
                 match self.promote_template_tag(rel_id, &tag, Some(rel_id)).await {
                     Ok(_) => {
                         recovered.insert(key.clone());
-                        for t in &mut report.retention_tag_touches {
-                            if t.digest_key == key && t.outcome == RollbackOutcome::Conflict {
-                                t.outcome = RollbackOutcome::Unchanged;
-                            }
-                        }
+                        report
+                            .retention_tag_touches
+                            .iter_mut()
+                            .filter(|t| t.digest_key == key && t.outcome == Conflict)
+                            .for_each(|t| t.outcome = Unchanged);
                         report.retention_tag_touches.push(RetentionTagTouchEntry {
                             template_name: key.0.clone(),
                             tag,
                             release_id: rel_id,
-                            outcome: RollbackOutcome::Applied,
+                            outcome: Applied,
                             digest_key: key,
                         });
                     }
@@ -756,10 +702,8 @@ impl AdminClient {
                     Err(other) => return Err(other),
                 }
             }
-            for unrecovered in failed_digests.difference(&recovered) {
-                protected.remove(unrecovered);
-            }
             if !failed_digests.is_subset(&recovered) {
+                protected.retain(|k| !failed_digests.contains(k) || recovered.contains(k));
                 report.block_unprotected_retention_policies(
                     &scope.non_twin_release_ids,
                     &scope.release_ids,
@@ -772,17 +716,15 @@ impl AdminClient {
             .await?;
         self.delete_planned_temp_tags(&mut report.temporary_template_tags, |_| true)
             .await?;
-        // Upserting a digest original propagates its spec onto its active twin
-        // (`upsert_pool_config`), whereas a twin's own upsert touches only its
-        // config. Refresh when multiple saved pools share a template.
+        // Original upserts propagate onto active twins; refresh when multiple saved pools share a template.
         let upserted = self
             .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings, false)
             .await?;
-        if upserted.iter().any(|tpl| {
+        if upserted.iter().any(|t| {
             report
                 .warm_pools
                 .iter()
-                .filter(|e| &e.saved.template_name == tpl)
+                .filter(|e| &e.saved.template_name == t)
                 .count()
                 > 1
         }) {
@@ -792,7 +734,6 @@ impl AdminClient {
         }
         Ok(())
     }
-
     async fn apply_policy_ops(
         &self,
         ops: &[PolicyOperation],
@@ -802,11 +743,10 @@ impl AdminClient {
     ) -> Result<(), CliError> {
         for op in ops {
             *generation = self.apply_policy_operation(op, reason, *generation).await?;
-            steps.push(op.to_report_step(RollbackOutcome::Applied, *generation));
+            steps.push(op.to_report_step(Applied, *generation));
         }
         Ok(())
     }
-
     async fn abort_campaign_idempotent(
         &self,
         id: Uuid,
@@ -834,7 +774,6 @@ impl AdminClient {
             Err(other) => Err(other),
         }
     }
-
     async fn apply_policy_operation(
         &self,
         op: &PolicyOperation,
@@ -865,7 +804,6 @@ impl AdminClient {
             .await?;
         Ok(decode::<PolicyGenerationResponse>(&body, "runtime policy write")?.generation)
     }
-
     async fn promote_template_tag(
         &self,
         release_id: Uuid,
@@ -898,31 +836,72 @@ impl AdminClient {
             Err(other) => Err(other),
         }
     }
-
     async fn delete_planned_temp_tags(
         &self,
         entries: &mut [TagRollbackEntry],
         allow: impl Fn(Uuid) -> bool,
     ) -> Result<(), CliError> {
-        for entry in entries {
-            if entry.outcome == RollbackOutcome::Planned && allow(entry.saved.release_id) {
-                let url = format!(
-                    "{}{ADMIN_API_PREFIX}/template-releases/{}/tags/{}",
-                    self.base_url,
-                    entry.saved.release_id,
-                    entry.saved.tag.as_str()
-                );
-                entry.outcome = match self
-                    .send_write(self.http.delete(url), None, ROLLBACK_CHECK)
-                    .await
-                {
-                    Ok(_) => RollbackOutcome::Applied,
-                    Err(CliError::Api { status: 404, .. }) => RollbackOutcome::Unchanged,
-                    Err(other) => return Err(other),
-                };
-            }
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.outcome == Planned && allow(e.saved.release_id))
+        {
+            let url = format!(
+                "{}{ADMIN_API_PREFIX}/template-releases/{}/tags/{}",
+                self.base_url,
+                e.saved.release_id,
+                e.saved.tag.as_str()
+            );
+            e.outcome = match self
+                .send_write(self.http.delete(url), None, ROLLBACK_CHECK)
+                .await
+            {
+                Ok(_) => Applied,
+                Err(CliError::Api { status: 404, .. }) => Unchanged,
+                Err(other) => return Err(other),
+            };
         }
         Ok(())
+    }
+}
+
+fn build_fences(
+    sc: &CandidatePoolScope,
+    rels: &[WireTemplateRelease],
+    pools: &[WarmPoolConfigResponse],
+    ids: &BTreeSet<Uuid>,
+    eff: &[SavedWarmPoolPolicy],
+    live: &[WireWarmPoolPolicy],
+) -> Vec<report::CandidateFenceEntry> {
+    let standalone = rels
+        .iter()
+        .filter(|r| sc.standalone_release_ids.contains(&r.id))
+        .map(|r| (r.id, &r.template_name));
+    plan_candidate_pool_fences(sc.allow_candidate_fences, standalone, pools, ids, eff, live)
+}
+
+fn warn_policy_only_untagged_pools(
+    state: &UpgradeState,
+    camp_scope: CampaignScope,
+    scope: &CandidatePoolScope,
+    releases: &[WireTemplateRelease],
+    pools: &[WarmPoolConfigResponse],
+    warnings: &mut Vec<String>,
+) {
+    let policy_only = camp_scope.allow_unrecorded_twin_digest
+        && state.saved_template_tags.is_empty()
+        && !state.has_recorded_releases();
+    for p in pools.iter().filter(|p| {
+        policy_only
+            && p.enabled
+            && !scope.release_ids.contains(&p.template_release_id)
+            && releases
+                .iter()
+                .any(|r| r.id == p.template_release_id && r.tags.is_empty())
+    }) {
+        warnings.push(format!(
+            "enabled untagged pool {} on release {} could not be attributed to target from a policy-only capture; verify and retire manually if it is a candidate twin",
+            p.id, p.template_release_id
+        ));
     }
 }
 

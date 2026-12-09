@@ -14,8 +14,9 @@ use super::{
         live_pool_shape, matches_saved_warm_pool, pool_shape, strip_sha256,
     },
     report::{
-        DisabledWarmPoolEntry, RetentionTagTouchEntry, RollbackOutcome, RollbackReport,
-        WarmPoolPolicyRollbackEntry, WarmPoolRollbackEntry,
+        DisabledWarmPoolEntry, RetentionTagTouchEntry,
+        RollbackOutcome::{Applied, Blocked, Planned, Unchanged},
+        RollbackReport, WarmPoolPolicyRollbackEntry, WarmPoolRollbackEntry,
     },
 };
 use crate::{
@@ -29,6 +30,18 @@ use crate::{
         state::StateFileLock,
     },
 };
+
+fn push_warn(w: &mut Vec<String>, msg: String) {
+    if !w.contains(&msg) {
+        w.push(msg);
+    }
+}
+
+fn ns_mismatch_msg(tpl: &TemplateName, rel_id: Uuid, saved_ns: &str, live_ns: &str) -> String {
+    format!(
+        "saved warm pool {tpl} ({rel_id}) recorded namespace {saved_ns:?}, which differs from cluster namespace {live_ns:?} and cannot be restored via warm-pool upsert"
+    )
+}
 
 pub(super) fn plan_warm_pools(
     state: &UpgradeState,
@@ -45,11 +58,9 @@ pub(super) fn plan_warm_pools(
     }
     let mut restorable =
         state.restorable_warm_pools(&scope.release_ids, effective_policies, warnings);
-    for (saved, _) in &mut restorable {
-        if saved.id.is_nil()
-            && let Some(live) = find_matching_live_pool(saved, live_pools)
-        {
-            saved.id = live.id;
+    for (s, _) in restorable.iter_mut().filter(|(s, _)| s.id.is_nil()) {
+        if let Some(live) = find_matching_live_pool(s, live_pools) {
+            s.id = live.id;
         }
     }
     let keep_enabled: BTreeSet<Uuid> = restorable
@@ -65,7 +76,6 @@ pub(super) fn plan_warm_pools(
     let saved_rel_shapes: BTreeSet<_> = restorable.iter().map(|(p, _)| pool_shape(p)).collect();
     let by_id: BTreeMap<Uuid, &WarmPoolConfigResponse> =
         live_pools.iter().map(|p| (p.id, p)).collect();
-
     let parse_tpl = |live: &WarmPoolConfigResponse| live.template_name.parse::<TemplateName>().ok();
     let needs_retire = |p: &WarmPoolConfigResponse| p.enabled || p.target_ready_slots > 0;
     let mut seen = BTreeSet::new();
@@ -76,9 +86,9 @@ pub(super) fn plan_warm_pools(
         .map(|id| {
             let live = by_id.get(&id).copied();
             let outcome = if live.is_some_and(needs_retire) {
-                RollbackOutcome::Planned
+                Planned
             } else {
-                RollbackOutcome::Unchanged
+                Unchanged
             };
             DisabledWarmPoolEntry {
                 id,
@@ -87,22 +97,22 @@ pub(super) fn plan_warm_pools(
             }
         })
         .collect();
-
-    for live in live_pools {
-        if needs_retire(live)
-            && scope.release_ids.contains(&live.template_release_id)
-            && !saved_ids.contains(&live.id)
-            && !saved_rel_shapes.contains(&live_pool_shape(live))
-            && seen.insert(live.id)
-        {
-            disabled.push(DisabledWarmPoolEntry {
-                id: live.id,
-                template_name: parse_tpl(live),
-                outcome: RollbackOutcome::Planned,
-            });
-        }
-    }
-
+    disabled.extend(
+        live_pools
+            .iter()
+            .filter(|l| {
+                needs_retire(l)
+                    && scope.release_ids.contains(&l.template_release_id)
+                    && !saved_ids.contains(&l.id)
+                    && !saved_rel_shapes.contains(&live_pool_shape(l))
+                    && seen.insert(l.id)
+            })
+            .map(|l| DisabledWarmPoolEntry {
+                id: l.id,
+                template_name: parse_tpl(l),
+                outcome: Planned,
+            }),
+    );
     let cluster_ns = live_pools
         .iter()
         .map(|p| p.namespace.as_str())
@@ -115,24 +125,22 @@ pub(super) fn plan_warm_pools(
             if let (Some(saved_ns), Some(live_ns)) = (saved.saved_namespace(), observed_ns)
                 && saved_ns != live_ns
             {
-                warnings.push(format!(
-                    "saved warm pool {} ({}) recorded namespace {saved_ns:?}, which differs from cluster namespace {live_ns:?} and cannot be restored via warm-pool upsert",
-                    saved.template_name, saved.template_release_id
+                warnings.push(ns_mismatch_msg(
+                    &saved.template_name,
+                    saved.template_release_id,
+                    saved_ns,
+                    live_ns,
                 ));
                 return WarmPoolRollbackEntry {
                     saved,
-                    outcome: RollbackOutcome::Blocked,
+                    outcome: Blocked,
                     require_manual,
                     upsert: None,
                 };
             }
             let matches = live.is_some_and(|l| saved.matches_live(l, require_manual));
             let upsert = (!matches).then(|| saved.to_rollback_upsert_body());
-            let outcome = if matches {
-                RollbackOutcome::Unchanged
-            } else {
-                RollbackOutcome::Planned
-            };
+            let outcome = if matches { Unchanged } else { Planned };
             WarmPoolRollbackEntry {
                 saved,
                 outcome,
@@ -141,14 +149,10 @@ pub(super) fn plan_warm_pools(
             }
         })
         .collect();
-
     (disabled, restored)
 }
 
-/// Refuse warm-pool upserts on original releases when `--target` remains
-/// executable after rollback and a candidate twin shares the digest without a
-/// verified release in the restored default environment (`upsert_pool_config`
-/// copies an original's config onto its resolved twin, re-enabling the twin).
+/// Refuse original warm-pool upserts that would mirror onto an executable candidate or unsaved twin.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_no_twin_reenable_hazard(
     state: &UpgradeState,
@@ -168,11 +172,11 @@ pub(super) fn verify_no_twin_reenable_hazard(
                 .any(|e| e.environment_ref == target && e.state == PolicyEnvironmentState::Blocked)
         }),
     });
-    let restored_default = match policy_plan {
-        Some(plan) => plan.restored_default,
-        None => live_policy.and_then(|p| p.default_environment_ref),
-    };
-    let covered_shapes: BTreeSet<(Uuid, u32, u32)> = warm_pools
+    let restored_default = policy_plan.map_or_else(
+        || live_policy.and_then(|p| p.default_environment_ref),
+        |p| p.restored_default,
+    );
+    let covered_shapes: BTreeSet<_> = warm_pools
         .iter()
         .map(|e| {
             (
@@ -192,18 +196,24 @@ pub(super) fn verify_no_twin_reenable_hazard(
             continue;
         };
         let digest = strip_sha256(&orig_rel.content_hash);
-        let orig_ts = orig_rel.created_at.parse::<Timestamp>().ok();
-        let has_earlier = orig_ts.is_some_and(|ots| {
-            releases.iter().any(|e| {
-                e.id != orig_rel.id
-                    && e.template_name == orig_rel.template_name
-                    && e.content_hash == orig_rel.content_hash
-                    && e.created_at
-                        .parse::<Timestamp>()
-                        .ok()
-                        .is_some_and(|ets| (ets, e.id) < (ots, orig_rel.id))
-            })
-        });
+        let same_digest = |r: &&WireTemplateRelease| {
+            r.id != orig_rel.id
+                && r.template_name == orig_rel.template_name
+                && strip_sha256(&r.content_hash) == digest
+        };
+        let has_earlier = orig_rel
+            .created_at
+            .parse::<Timestamp>()
+            .ok()
+            .is_some_and(|ots| {
+                releases.iter().any(|e| {
+                    same_digest(&e)
+                        && e.created_at
+                            .parse::<Timestamp>()
+                            .ok()
+                            .is_some_and(|ets| (ets, e.id) < (ots, orig_rel.id))
+                })
+            });
         if orig_rel.tags.iter().all(|t| t.starts_with("sha256:")) && has_earlier {
             continue;
         }
@@ -215,15 +225,8 @@ pub(super) fn verify_no_twin_reenable_hazard(
                     && known_envs.get(&r.id) == Some(&def)
             })
         });
-        if has_default_release {
-            continue;
-        }
-        let same_digest = |r: &&WireTemplateRelease| {
-            r.id != orig_rel.id
-                && r.template_name == orig_rel.template_name
-                && strip_sha256(&r.content_hash) == digest
-        };
-        if !target_blocked
+        if !has_default_release
+            && !target_blocked
             && entry.saved.enabled
             && let Some(target) = target_environment
             && let Some(twin) = releases
@@ -235,15 +238,19 @@ pub(super) fn verify_no_twin_reenable_hazard(
                 orig_rel.id, orig_rel.template_name, twin.id
             )));
         }
+        let orig_in_default =
+            restored_default.is_some_and(|def| known_envs.get(&orig_rel.id) == Some(&def));
         let shape = (entry.saved.vcpu, entry.saved.memory_mib);
-        if let Some(twin) = releases.iter().find(|r| {
-            same_digest(r)
-                && !scope.release_ids.contains(&r.id)
-                && !covered_shapes.contains(&(r.id, shape.0, shape.1))
-                && live_pools.iter().any(|p| {
-                    (p.template_release_id, p.vcpu, p.memory_mib) == (r.id, shape.0, shape.1)
-                })
-        }) {
+        if !orig_in_default
+            && let Some(twin) = releases.iter().find(|r| {
+                same_digest(r)
+                    && !scope.release_ids.contains(&r.id)
+                    && !covered_shapes.contains(&(r.id, shape.0, shape.1))
+                    && live_pools.iter().any(|p| {
+                        (p.template_release_id, p.vcpu, p.memory_mib) == (r.id, shape.0, shape.1)
+                    })
+            })
+        {
             return Err(CliError::Unsupported(format!(
                 "cannot restore warm pool on release {} ({}) because upserting it would mirror onto unsaved non-target twin release {}",
                 orig_rel.id, orig_rel.template_name, twin.id
@@ -251,6 +258,13 @@ pub(super) fn verify_no_twin_reenable_hazard(
         }
     }
     Ok(())
+}
+
+fn digest_key(r: &WireTemplateRelease) -> (TemplateName, String) {
+    (
+        r.template_name.clone(),
+        strip_sha256(&r.content_hash).into(),
+    )
 }
 
 fn is_fc(r: &WireTemplateRelease) -> bool {
@@ -266,10 +280,7 @@ pub(super) fn active_autoscale_digests(
     let mut active = BTreeSet::new();
     let mut mark = |rel_id: Uuid| {
         if let Some(r) = by_id.get(&rel_id) {
-            active.insert((
-                r.template_name.clone(),
-                strip_sha256(&r.content_hash).into(),
-            ));
+            active.insert(digest_key(r));
         }
     };
     for p in live_pools {
@@ -295,10 +306,7 @@ type TouchCandidate = (
 );
 
 impl RollbackReport {
-    /// Plan incumbent tag refreshes in ascending rank order so sequential `PUT`s
-    /// keep higher-ranked incumbents newer than lower-ranked ones, and block
-    /// retention shrinks when an untagged incumbent would still be evicted by a
-    /// surviving standalone candidate digest.
+    /// Plan incumbent tag refreshes in ascending rank order and block unsafe retention shrinks.
     pub(super) fn prepare_incumbent_retention_plan(
         &mut self,
         (non_twin_release_ids, all_candidate_release_ids): (&BTreeSet<Uuid>, &BTreeSet<Uuid>),
@@ -318,25 +326,25 @@ impl RollbackReport {
                 .map(|p| ((&p.template_name, p.vcpu, p.memory_mib), p))
                 .collect();
         let mut max_retain_by_tpl: BTreeMap<TemplateName, u32> = BTreeMap::new();
-        for p in effective_policies.iter().filter(|p| p.enabled) {
+        let mut bump = |tpl: &TemplateName, r: u32| {
             max_retain_by_tpl
-                .entry(p.template_name.clone())
-                .and_modify(|cur| *cur = (*cur).max(p.retain_releases))
-                .or_insert(p.retain_releases);
+                .entry(tpl.clone())
+                .and_modify(|c| *c = (*c).max(r))
+                .or_insert(r);
+        };
+        for p in effective_policies.iter().filter(|p| p.enabled) {
+            bump(&p.template_name, p.retain_releases);
         }
         for lp in live_policies
             .iter()
             .filter(|lp| lp.runtime == "fc" && lp.enabled)
         {
-            let key = (&lp.template_name, lp.vcpu, lp.memory_mib);
-            if !saved_by_key.get(&key).is_some_and(|s| !s.enabled) {
-                let target_retain = saved_by_key
-                    .get(&key)
-                    .map_or(lp.retain_releases, |s| s.retain_releases);
-                max_retain_by_tpl
-                    .entry(lp.template_name.clone())
-                    .and_modify(|cur| *cur = (*cur).max(target_retain))
-                    .or_insert(target_retain);
+            let saved = saved_by_key.get(&(&lp.template_name, lp.vcpu, lp.memory_mib));
+            if !saved.is_some_and(|s| !s.enabled) {
+                bump(
+                    &lp.template_name,
+                    saved.map_or(lp.retain_releases, |s| s.retain_releases),
+                );
             }
         }
         let cand_tpls: BTreeSet<&TemplateName> = releases
@@ -349,13 +357,12 @@ impl RollbackReport {
             return BTreeSet::new();
         }
         let refresh_incumbents = self.has_active_work();
-
         let by_id: BTreeMap<Uuid, &WireTemplateRelease> =
             releases.iter().map(|r| (r.id, r)).collect();
         let planned_temp: BTreeSet<(Uuid, String)> = self
             .temporary_template_tags
             .iter()
-            .filter(|t| t.outcome == RollbackOutcome::Planned)
+            .filter(|t| t.outcome == Planned)
             .map(|t| (t.saved.release_id, t.saved.tag.as_str().to_owned()))
             .collect();
         let retargeted: BTreeSet<(TemplateName, String)> = self
@@ -364,7 +371,6 @@ impl RollbackReport {
             .filter(|t| !t.outcome.is_incomplete())
             .map(|t| (t.saved.template_name.clone(), t.saved.tag.as_str().into()))
             .collect();
-
         let mut kept_by_digest: BTreeMap<(TemplateName, String), (Uuid, TemplateTag)> =
             BTreeMap::new();
         let mut bumped_in_step3: BTreeSet<(TemplateName, String)> = BTreeSet::new();
@@ -378,21 +384,14 @@ impl RollbackReport {
                 }
             }
         };
-
         for t in &self.template_tags {
             if !t.outcome.is_incomplete()
                 && !all_candidate_release_ids.contains(&t.saved.release_id)
                 && max_retain_by_tpl.contains_key(&t.saved.template_name)
                 && let Some(r) = by_id.get(&t.saved.release_id)
             {
-                let key = (
-                    r.template_name.clone(),
-                    strip_sha256(&r.content_hash).into(),
-                );
-                if matches!(
-                    t.outcome,
-                    RollbackOutcome::Planned | RollbackOutcome::Applied
-                ) {
+                let key = digest_key(r);
+                if matches!(t.outcome, Planned | Applied) {
                     bumped_in_step3.insert(key.clone());
                 }
                 insert_kept(key, t.saved.release_id, t.saved.tag.clone());
@@ -403,10 +402,7 @@ impl RollbackReport {
                 && !all_candidate_release_ids.contains(&r.id)
                 && max_retain_by_tpl.contains_key(&r.template_name)
         }) {
-            let key = (
-                r.template_name.clone(),
-                strip_sha256(&r.content_hash).into(),
-            );
+            let key = digest_key(r);
             for raw in &r.tags {
                 if !raw.starts_with("sha256:")
                     && !planned_temp.contains(&(r.id, raw.clone()))
@@ -417,19 +413,15 @@ impl RollbackReport {
                 }
             }
         }
-
         let mut guard_by_digest: BTreeMap<(TemplateName, String), (usize, Uuid, TemplateTag)> =
             BTreeMap::new();
         for (idx, entry) in self.temporary_template_tags.iter().enumerate() {
-            if entry.outcome == RollbackOutcome::Planned
+            if entry.outcome == Planned
                 && !all_candidate_release_ids.contains(&entry.saved.release_id)
                 && max_retain_by_tpl.contains_key(&entry.saved.template_name)
                 && let Some(r) = by_id.get(&entry.saved.release_id)
             {
-                let key = (
-                    r.template_name.clone(),
-                    strip_sha256(&r.content_hash).into(),
-                );
+                let key = digest_key(r);
                 if !kept_by_digest.contains_key(&key) {
                     guard_by_digest.entry(key).or_insert((
                         idx,
@@ -439,17 +431,13 @@ impl RollbackReport {
                 }
             }
         }
-
         let mut rank_by_digest: BTreeMap<(TemplateName, String), ReleaseRank> = BTreeMap::new();
         for r in releases.iter().filter(|r| {
             is_fc(r)
                 && !all_candidate_release_ids.contains(&r.id)
                 && max_retain_by_tpl.contains_key(&r.template_name)
         }) {
-            let key = (
-                r.template_name.clone(),
-                strip_sha256(&r.content_hash).into(),
-            );
+            let key = digest_key(r);
             let has_pool = active_autoscale.contains(&key);
             let holds_latest = kept_by_digest
                 .get(&key)
@@ -458,31 +446,29 @@ impl RollbackReport {
             let rank = (has_pool, holds_latest, ts, r.id);
             rank_by_digest
                 .entry(key)
-                .and_modify(|cur| {
-                    if rank > *cur {
-                        *cur = rank;
-                    }
-                })
+                .and_modify(|c| *c = (*c).max(rank))
                 .or_insert(rank);
         }
-
         let mut protected_digests: BTreeSet<(TemplateName, String)> = BTreeSet::new();
         for (tpl, &max_retain) in &max_retain_by_tpl {
-            let mut candidates_for_touch: Vec<TouchCandidate> = Vec::new();
-            for (key, (id, tag)) in &kept_by_digest {
-                if &key.0 == tpl
-                    && let Some(&rank) = rank_by_digest.get(key)
-                {
-                    candidates_for_touch.push((key.clone(), rank, *id, tag.clone(), None));
-                }
-            }
-            for (key, (idx, id, tag)) in &guard_by_digest {
-                if &key.0 == tpl
-                    && let Some(&rank) = rank_by_digest.get(key)
-                {
-                    candidates_for_touch.push((key.clone(), rank, *id, tag.clone(), Some(*idx)));
-                }
-            }
+            let mut candidates_for_touch: Vec<TouchCandidate> = kept_by_digest
+                .iter()
+                .map(|(k, (id, t))| (k, *id, t, None))
+                .chain(
+                    guard_by_digest
+                        .iter()
+                        .map(|(k, (i, id, t))| (k, *id, t, Some(*i))),
+                )
+                .filter_map(|(k, id, t, gi)| {
+                    (&k.0 == tpl)
+                        .then(|| {
+                            rank_by_digest
+                                .get(k)
+                                .map(|&r| (k.clone(), r, id, t.clone(), gi))
+                        })
+                        .flatten()
+                })
+                .collect();
             candidates_for_touch.sort_by_key(|a| std::cmp::Reverse(a.1));
             candidates_for_touch.truncate(max_retain as usize);
             // Touch lowest-ranked first and highest-ranked last so `modified_at`
@@ -494,12 +480,12 @@ impl RollbackReport {
                 if let Some(idx) = guard_idx
                     && let Some(slot) = self.temporary_template_tags.get_mut(idx)
                 {
-                    slot.outcome = RollbackOutcome::Unchanged;
+                    slot.outcome = Unchanged;
                     let msg = format!(
                         "retained guard tag {}:{} on release {} to keep it ahead of candidate release(s) in warm-pool retention; delete candidate releases before removing the tag",
                         slot.saved.template_name, slot.saved.tag, slot.saved.release_id
                     );
-                    self.push_warning(msg);
+                    push_warn(&mut self.warnings, msg);
                 }
                 if refresh_incumbents
                     && (multi || force_re_touch || !bumped_in_step3.contains(&key))
@@ -508,13 +494,12 @@ impl RollbackReport {
                         template_name: tpl.clone(),
                         tag,
                         release_id,
-                        outcome: RollbackOutcome::Planned,
+                        outcome: Planned,
                         digest_key: key,
                     });
                 }
             }
         }
-
         self.block_unprotected_retention_policies(
             non_twin_release_ids,
             all_candidate_release_ids,
@@ -523,7 +508,6 @@ impl RollbackReport {
         );
         protected_digests
     }
-
     pub(super) fn block_unprotected_retention_policies(
         &mut self,
         non_twin_release_ids: &BTreeSet<Uuid>,
@@ -538,16 +522,19 @@ impl RollbackReport {
         let removed_tags: BTreeSet<(Uuid, &str)> = self
             .temporary_template_tags
             .iter()
-            .filter(|e| e.outcome == RollbackOutcome::Planned)
+            .filter(|e| matches!(e.outcome, Planned | Applied | Unchanged))
             .map(|e| (e.saved.release_id, e.saved.tag.as_str()))
+            .chain(self.template_tags.iter().filter_map(|e| {
+                e.previous_release_id
+                    .filter(|&prev| prev != e.saved.release_id)
+                    .map(|prev| (prev, e.saved.tag.as_str()))
+            }))
             .collect();
         for r in releases
             .iter()
             .filter(|r| is_fc(r) && non_twin_release_ids.contains(&r.id))
         {
-            // Retained tags can advance `GREATEST(created_at, MAX(tag.updated_at))` on the
-            // server; without per-tag `updated_at` in the list payload, treat tagged candidates
-            // conservatively as unknown (`None`) so retention shrinks block rather than evict.
+            // Treat tagged candidates conservatively (`None`) since retained tags can advance `updated_at`.
             let has_retained_tag = r
                 .tags
                 .iter()
@@ -567,9 +554,8 @@ impl RollbackReport {
                 })
                 .or_insert(rank);
         }
-
         for entry in &mut self.warm_pool_policies {
-            if !entry.saved.enabled {
+            if !entry.saved.enabled || entry.upsert.is_none() {
                 continue;
             }
             let Some(cand_map) = cand_ranks_by_tpl.get(&entry.saved.template_name) else {
@@ -589,18 +575,14 @@ impl RollbackReport {
                     && !all_candidate_release_ids.contains(&r.id)
             }) {
                 let d = strip_sha256(&r.content_hash);
-                let key = (r.template_name.clone(), d.to_owned());
+                let key = digest_key(r);
                 if protected_digests.contains(&key) {
                     continue;
                 }
                 let rank = (r.created_at.parse::<Timestamp>().ok(), r.id);
                 untagged_map
                     .entry(d)
-                    .and_modify(|cur| {
-                        if rank > *cur {
-                            *cur = rank;
-                        }
-                    })
+                    .and_modify(|c| *c = (*c).max(rank))
                     .or_insert(rank);
             }
             let mut untagged_ranks: Vec<_> = untagged_map.into_values().collect();
@@ -620,7 +602,7 @@ impl RollbackReport {
             let allowed_cands_ahead = remaining_slots - (needed as u32) + 1;
             if cands_ahead >= allowed_cands_ahead {
                 entry.upsert = None;
-                entry.outcome = RollbackOutcome::Blocked;
+                entry.outcome = Blocked;
                 let msg = format!(
                     "warm-pool policy {} ({}vcpu/{}MiB) retention restore (retain_releases={}) is blocked because candidate release(s) outrank untagged incumbent release {}; tag the incumbent or delete candidate releases first",
                     entry.saved.template_name,
@@ -629,13 +611,10 @@ impl RollbackReport {
                     entry.saved.retain_releases,
                     kth.1
                 );
-                if !self.warnings.contains(&msg) {
-                    self.warnings.push(msg);
-                }
+                push_warn(&mut self.warnings, msg);
             }
         }
     }
-
     pub(super) fn preserve_guards_after_touch_conflict(
         &mut self,
         all_candidate_release_ids: &BTreeSet<Uuid>,
@@ -649,24 +628,19 @@ impl RollbackReport {
             releases.iter().map(|r| (r.id, r)).collect();
         let mut fallback = Vec::new();
         for entry in &mut self.temporary_template_tags {
-            if entry.outcome == RollbackOutcome::Planned
+            if entry.outcome == Planned
                 && !all_candidate_release_ids.contains(&entry.saved.release_id)
                 && let Some(r) = by_id.get(&entry.saved.release_id)
             {
-                let key = (
-                    r.template_name.clone(),
-                    strip_sha256(&r.content_hash).into(),
-                );
+                let key = digest_key(r);
                 if failed_digests.contains(&key) {
-                    entry.outcome = RollbackOutcome::Unchanged;
+                    entry.outcome = Unchanged;
                     fallback.push((key, entry.saved.release_id, entry.saved.tag.clone()));
                     let msg = format!(
                         "retained guard tag {}:{} on release {} after concurrent tag move prevented refreshing its replacement tag",
                         entry.saved.template_name, entry.saved.tag, entry.saved.release_id
                     );
-                    if !self.warnings.contains(&msg) {
-                        self.warnings.push(msg);
-                    }
+                    push_warn(&mut self.warnings, msg);
                 }
             }
         }
@@ -682,7 +656,7 @@ pub(super) fn record_inferred_candidates(
 ) -> Result<(), CliError> {
     let planned = disabled_pools
         .iter()
-        .filter(|e| e.outcome == RollbackOutcome::Planned)
+        .filter(|e| e.outcome == Planned)
         .map(|e| e.id);
     if state.record_inferred_candidates(planned) {
         store.save(state, lock)?;
@@ -696,17 +670,9 @@ pub(super) fn clear_retired_inferred_candidates(
     state: &mut UpgradeState,
     disabled_pools: &[DisabledWarmPoolEntry],
 ) -> Result<(), CliError> {
-    if state.rollback_inferred_pool_ids.is_empty() {
-        return Ok(());
-    }
     let settled: BTreeSet<Uuid> = disabled_pools
         .iter()
-        .filter(|e| {
-            matches!(
-                e.outcome,
-                RollbackOutcome::Applied | RollbackOutcome::Unchanged
-            )
-        })
+        .filter(|e| matches!(e.outcome, Applied | Unchanged))
         .map(|e| e.id)
         .collect();
     let before = state.rollback_inferred_pool_ids.len();
@@ -733,13 +699,12 @@ impl AdminClient {
             {
                 let req = self.http.put(&policies_url).json(&body);
                 self.send_write(req, None, ROLLBACK_CHECK).await?;
-                entry.outcome = RollbackOutcome::Applied;
+                entry.outcome = Applied;
                 applied = true;
             }
         }
         Ok(applied)
     }
-
     pub(super) async fn sync_saved_warm_pools(
         &self,
         entries: &mut [WarmPoolRollbackEntry],
@@ -765,25 +730,25 @@ impl AdminClient {
                 let resp = self
                     .send_write(self.http.put(&pools_url).json(&body), None, WARM_POOL_CHECK)
                     .await?;
-                let ns_mismatch = if let Some(saved_ns) = entry.saved.saved_namespace() {
+                let ns_mismatch = entry.saved.saved_namespace().and_then(|saved_ns| {
                     serde_json::from_str::<WarmPoolConfigResponse>(&resp)
                         .ok()
-                        .filter(|live| live.namespace != saved_ns)
-                        .map(|live| (saved_ns.to_owned(), live.namespace))
-                } else {
-                    None
-                };
+                        .filter(|l| l.namespace != saved_ns)
+                        .map(|l| (saved_ns.to_owned(), l.namespace))
+                });
                 if let Some((saved_ns, live_ns)) = ns_mismatch {
-                    entry.outcome = RollbackOutcome::Blocked;
-                    let msg = format!(
-                        "saved warm pool {} ({}) recorded namespace {saved_ns:?}, which differs from cluster namespace {live_ns:?} and cannot be restored via warm-pool upsert",
-                        entry.saved.template_name, entry.saved.template_release_id
+                    entry.outcome = Blocked;
+                    push_warn(
+                        warnings,
+                        ns_mismatch_msg(
+                            &entry.saved.template_name,
+                            entry.saved.template_release_id,
+                            &saved_ns,
+                            &live_ns,
+                        ),
                     );
-                    if !warnings.contains(&msg) {
-                        warnings.push(msg);
-                    }
                 } else {
-                    entry.outcome = RollbackOutcome::Applied;
+                    entry.outcome = Applied;
                     upserted.insert(entry.saved.template_name.clone());
                 }
             }

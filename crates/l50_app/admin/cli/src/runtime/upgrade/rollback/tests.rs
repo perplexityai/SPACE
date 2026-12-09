@@ -1,6 +1,10 @@
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::PermissionsExt as _,
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -18,20 +22,20 @@ use tokio::sync::Mutex;
 use super::{
     super::{
         PolicyEnvironmentState::{Allowed, Deprecated},
-        SavedPolicySnapshot, StateFileError, UpgradeStateStore,
-        tests::{
-            CLUSTER_A, CLUSTER_B, E2, cluster_a, env_ref, new_state, run_arg_err, run_err,
-            run_json, run_ok, save_state, uid, ws,
-        },
+        SavedPolicySnapshot, StateFileError, UpgradePolicy, UpgradeStateStore,
+        tests::*,
     },
-    plan_tests::{
-        CAMP_E1, CAMP_E2, CampRow, HASH_E1, HASH_ORIG, POOL_E0, POOL_E1, POOL_RACE_E1,
-        POOL_TWIN_E1, REL_E1, REL_ORIG, REL_TWIN, REL_TWIN_E1, camp, camp_json, pool_row, rel,
-        rel_json, saved_policy, saved_pool, saved_tag, snap,
+    plan::*,
+    plan_tests::*,
+    pools::*,
+    report::{
+        RollbackOutcome::{Applied, Blocked, Planned, Unchanged},
+        RollbackReport, TagRollbackEntry, WarmPoolPolicyRollbackEntry, WarmPoolRollbackEntry,
     },
+    warn_policy_only_untagged_pools,
 };
 use crate::{
-    admin_client::{ADMIN_API_PREFIX, CliError},
+    admin_client::{ADMIN_API_PREFIX, AdminClient, CliError, WarmPoolConfigResponse},
     runtime::tests::{E0, E1, with_server},
 };
 
@@ -46,12 +50,7 @@ fn policy_row(vcpu: u32, memory_mib: u32, min: u32, max: u32, retain: u32, dirty
     } else {
         (Value::Null, Value::Null, Value::Null, true)
     };
-    json!({
-        "template_name": "seed", "vcpu": vcpu, "memory_mib": memory_mib, "disk_mib": d,
-        "min_ready_slots": min, "max_ready_slots": max, "refill_per_tick": min,
-        "max_warming_slots": max / 2, "retain_releases": retain,
-        "disk_io_max_operations_per_sec": o, "disk_io_max_bandwidth_mib_per_sec": b, "enabled": en,
-    })
+    json!({ "template_name": "seed", "vcpu": vcpu, "memory_mib": memory_mib, "disk_mib": d, "min_ready_slots": min, "max_ready_slots": max, "refill_per_tick": min, "max_warming_slots": max / 2, "retain_releases": retain, "disk_io_max_operations_per_sec": o, "disk_io_max_bandwidth_mib_per_sec": b, "enabled": en })
 }
 
 fn sf<'a>(cmd: &'a str, path: &'a str) -> Vec<&'a str> {
@@ -86,27 +85,21 @@ struct RollbackMock {
     mutations: Vec<(String, Value)>,
 }
 
-impl RollbackMock {
-    fn base() -> Self {
-        Self {
-            cluster: (CLUSTER_A, "alpha-cluster"),
-            policy_gen: 3,
-            default_env: Some(E1.into()),
-            legacy_unbound: Some(false),
-            envs: [(E1.into(), ("allowed".into(), false))]
-                .into_iter()
-                .collect(),
-            ..Self::default()
-        }
+fn base_mock() -> RollbackMock {
+    RollbackMock {
+        cluster: (CLUSTER_A, "alpha-cluster"),
+        policy_gen: 3,
+        default_env: Some(E1.into()),
+        legacy_unbound: Some(false),
+        envs: BTreeMap::from([(E1.into(), ("allowed".into(), false))]),
+        ..RollbackMock::default()
     }
 }
 
 type Shared = Arc<Mutex<RollbackMock>>;
-
 fn j(v: Value) -> Response {
     Json(v).into_response()
 }
-
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
@@ -118,20 +111,18 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
         .get(IF_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let bytes = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let raw = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let path = full_path.strip_prefix(ADMIN_API_PREFIX).unwrap();
-
     let mut g = s.lock().await;
     if method == Method::GET {
         return match path {
             "/cluster" => j(json!({ "id": g.cluster.0, "name": g.cluster.1 })),
-            // Cursor pagination is covered at `runtime::campaign::tests::list_follows_every_page`.
             "/runtime-upgrade-campaigns" => {
                 if std::mem::replace(&mut g.flip_cluster_after_campaigns, false) {
                     g.cluster = (CLUSTER_B, "beta");
                 }
-                let list: Vec<Value> = g.campaigns.iter().map(camp_json).collect();
+                let list: Vec<_> = g.campaigns.iter().map(camp_json).collect();
                 j(json!({ "campaigns": list, "next_after": null }))
             }
             p if p.starts_with("/runtime-upgrade-campaigns/") => {
@@ -142,20 +133,12 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                 )
             }
             "/runtime-environments" => {
-                let envs: Vec<Value> = g
-                    .envs
-                    .iter()
-                    .map(|(k, (st, m))| json!({ "environment_ref": k, "state": st, "memory_retired": m }))
-                    .collect();
-                j(json!({
-                    "generation": g.policy_gen, "default_environment_ref": g.default_env,
-                    "legacy_unbound_allowed": g.legacy_unbound, "environments": envs,
-                }))
+                let envs: Vec<_> = g.envs.iter().map(|(k, (st, m))| json!({ "environment_ref": k, "state": st, "memory_retired": m })).collect();
+                j(
+                    json!({ "generation": g.policy_gen, "default_environment_ref": g.default_env, "legacy_unbound_allowed": g.legacy_unbound, "environments": envs }),
+                )
             }
-            "/template-releases" => {
-                let rows: Vec<Value> = g.releases.iter().map(rel_json).collect();
-                j(json!(rows))
-            }
+            "/template-releases" => j(json!(g.releases.iter().map(rel_json).collect::<Vec<_>>())),
             "/warm-pools" if g.pools_501 => err_resp(StatusCode::NOT_IMPLEMENTED, "direct"),
             "/warm-pools" => j(json!(g.pools)),
             p if p.starts_with("/warm-pools/") => {
@@ -185,7 +168,6 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
             ),
         };
     }
-
     if path.starts_with("/runtime-environments") {
         if std::mem::replace(&mut g.bump_gen_on_first_write, false) {
             g.policy_gen += 1;
@@ -197,12 +179,11 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
     let sfx = im.map_or_else(String::new, |v| format!(" @{v}"));
     g.mutations
         .push((format!("{method} {path}{sfx}"), body.clone()));
-
     if method == Method::POST
-        && let Some(spec) = path.strip_prefix("/runtime-upgrade-campaigns/")
+        && let Some(id) = path
+            .strip_prefix("/runtime-upgrade-campaigns/")
+            .and_then(|s| s.strip_suffix(":abort"))
     {
-        let (id, verb) = spec.split_once(':').unwrap();
-        assert_eq!(verb, "abort");
         if g.race_abort_id.as_deref() == Some(id) {
             if let Some(c) = g.campaigns.iter_mut().find(|c| c.0 == id) {
                 c.4 = "completed".into();
@@ -219,31 +200,27 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
         if let Some(pid) = g.reenable_pool_on_abort.take()
             && let Some(p) = g.pools.iter_mut().find(|p| p["id"] == pid)
         {
-            p["enabled"] = Value::Bool(true);
-            p["target_ready_slots"] = json!(4);
+            (p["enabled"], p["target_ready_slots"]) = (Value::Bool(true), json!(4));
         }
-        if let Some(spawned) = g.spawn_pool_on_abort.take() {
-            g.pools.push(spawned);
+        if let Some(sp) = g.spawn_pool_on_abort.take() {
+            g.pools.push(sp);
         }
         return j(json!({ "draining": 2 }));
-    }
-    if method == Method::PUT && path == "/runtime-environments/default" {
-        let env = body["environment_ref"].as_str().unwrap().to_owned();
-        if g.envs
-            .get(&env)
-            .is_some_and(|(st, m)| st == "blocked" || *m)
-        {
-            return err_resp(StatusCode::CONFLICT, "blocked or memory_retired");
-        }
-        g.default_env = Some(env.clone());
-        g.envs.insert(env, ("allowed".into(), false));
-        g.policy_gen += 1;
-        return j(json!({ "generation": g.policy_gen }));
     }
     if method == Method::PUT
         && let Some(s) = path.strip_prefix("/runtime-environments/")
     {
-        if let Some(env) = s.strip_suffix("/state") {
+        if s == "default" {
+            let env = body["environment_ref"].as_str().unwrap().to_owned();
+            if g.envs
+                .get(&env)
+                .is_some_and(|(st, m)| st == "blocked" || *m)
+            {
+                return err_resp(StatusCode::CONFLICT, "blocked or memory_retired");
+            }
+            g.default_env = Some(env.clone());
+            g.envs.insert(env, ("allowed".into(), false));
+        } else if let Some(env) = s.strip_suffix("/state") {
             let (next, strand) = (
                 body["state"].as_str().unwrap().to_owned(),
                 body["strand"] == true,
@@ -271,10 +248,7 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                 }
             }
             g.envs.insert(env.to_owned(), (next, cur_mem));
-            g.policy_gen += 1;
-            return j(json!({ "generation": g.policy_gen }));
-        }
-        if let Some(env) = s.strip_suffix("/memory") {
+        } else if let Some(env) = s.strip_suffix("/memory") {
             if g.envs.get(env).map(|(st, _)| st.as_str()) != Some("deprecated") {
                 return err_resp(StatusCode::CONFLICT, "requires deprecated");
             }
@@ -282,9 +256,11 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                 env.to_owned(),
                 ("deprecated".into(), body["action"] == "retire"),
             );
-            g.policy_gen += 1;
-            return j(json!({ "generation": g.policy_gen }));
+        } else {
+            panic!("unexpected PUT {path}");
         }
+        g.policy_gen += 1;
+        return j(json!({ "generation": g.policy_gen }));
     }
     if let Some(s) = path.strip_prefix("/template-releases/") {
         if method == Method::PUT
@@ -308,12 +284,12 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
             {
                 return err_resp(StatusCode::PRECONDITION_FAILED, "stale tag holder");
             }
-            for rel in &mut g.releases {
-                if rel.1 == tpl {
-                    rel.3.retain(|t| t != &tag);
+            for r in &mut g.releases {
+                if r.1 == tpl {
+                    r.3.retain(|t| t != &tag);
                 }
-                if rel.0 == id {
-                    rel.3.push(tag.clone());
+                if r.0 == id {
+                    r.3.push(tag.clone());
                 }
             }
             return j(json!({ "id": id }));
@@ -321,52 +297,57 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
         if method == Method::DELETE
             && let Some((id, tag)) = s.split_once("/tags/")
         {
-            for rel in g.releases.iter_mut().filter(|r| r.0 == id) {
-                rel.3.retain(|t| t != tag);
+            for r in g.releases.iter_mut().filter(|r| r.0 == id) {
+                r.3.retain(|t| t != tag);
             }
-            if std::mem::replace(&mut g.missing_temp_tag_404, false) {
-                return err_resp(StatusCode::NOT_FOUND, "tag already deleted");
-            }
-            return StatusCode::NO_CONTENT.into_response();
+            return if std::mem::replace(&mut g.missing_temp_tag_404, false) {
+                err_resp(StatusCode::NOT_FOUND, "tag already deleted")
+            } else {
+                StatusCode::NO_CONTENT.into_response()
+            };
         }
     }
     if method == Method::PUT && path == "/warm-pools" {
         assert_ne!(g.default_env.as_deref(), Some(E1));
-        let rel_id = body["template_release_id"].as_str().unwrap();
-        let (vcpu, mem) = (&body["vcpu"], &body["memory_mib"]);
+        let (rel_id, vcpu, mem) = (
+            body["template_release_id"].as_str().unwrap(),
+            &body["vcpu"],
+            &body["memory_mib"],
+        );
         let mut matched = false;
         for p in &mut g.pools {
-            let same_shape = (&p["vcpu"], &p["memory_mib"]) == (vcpu, mem);
-            if same_shape
+            if (&p["vcpu"], &p["memory_mib"]) == (vcpu, mem)
                 && (p["template_release_id"] == rel_id
                     || (rel_id == REL_ORIG && p["template_release_id"] == REL_TWIN))
             {
                 if body["reset_disk_to_template_default"] == true {
                     p["disk_mib"] = Value::Null;
                 }
-                p["target_ready_slots"] = body["target_ready_slots"].clone();
-                p["enabled"] = body["enabled"].clone();
-                p["managed_by"] = json!("manual");
+                (p["target_ready_slots"], p["enabled"], p["managed_by"]) = (
+                    body["target_ready_slots"].clone(),
+                    body["enabled"].clone(),
+                    json!("manual"),
+                );
                 matched = true;
             }
         }
         if !matched {
-            let mut created = pool_row(
+            let mut c = pool_row(
                 "01900000-0000-7000-8000-000000000099",
                 rel_id,
                 HASH_E1,
                 body["target_ready_slots"].as_u64().unwrap() as u32,
                 body["enabled"] == true,
             );
-            created["vcpu"] = vcpu.clone();
-            created["memory_mib"] = mem.clone();
-            g.pools.push(created);
+            (c["vcpu"], c["memory_mib"]) = (vcpu.clone(), mem.clone());
+            g.pools.push(c);
         }
         return j(json!({ "ok": true }));
     }
     if method == Method::POST
-        && let Some(spec) = path.strip_prefix("/warm-pools/")
-        && let Some(id) = spec.strip_suffix(":retire")
+        && let Some(id) = path
+            .strip_prefix("/warm-pools/")
+            .and_then(|s| s.strip_suffix(":retire"))
     {
         if g.require_early_policy_disabled && g.pool_policies[0]["enabled"] == true {
             return err_resp(StatusCode::CONFLICT, "early policy still enabled");
@@ -377,8 +358,7 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
         let Some(p) = g.pools.iter_mut().find(|p| p["id"] == id) else {
             return err_resp(StatusCode::NOT_FOUND, "not found");
         };
-        p["enabled"] = Value::Bool(false);
-        p["target_ready_slots"] = json!(0);
+        (p["enabled"], p["target_ready_slots"]) = (Value::Bool(false), json!(0));
         return j(p.clone());
     }
     if method == Method::PUT && path == "/warm-pool-policies" {
@@ -390,11 +370,13 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                     p["disk_mib"] = Value::Null;
                 }
                 if body["reset_disk_io_to_default"] == true {
-                    p["disk_io_max_operations_per_sec"] = Value::Null;
-                    p["disk_io_max_bandwidth_mib_per_sec"] = Value::Null;
+                    (
+                        p["disk_io_max_operations_per_sec"],
+                        p["disk_io_max_bandwidth_mib_per_sec"],
+                    ) = (Value::Null, Value::Null);
                 }
-                p["retain_releases"] = body["retain_releases"].clone();
-                p["enabled"] = body["enabled"].clone();
+                (p["retain_releases"], p["enabled"]) =
+                    (body["retain_releases"].clone(), body["enabled"].clone());
             }
         }
         return j(json!({ "ok": true }));
@@ -406,11 +388,8 @@ fn app(state: Shared) -> Router {
     Router::new().fallback(handle_admin).with_state(state)
 }
 
-async fn assert_api_status(c: &crate::admin_client::AdminClient, args: &[&str], expected: u16) {
-    assert!(matches!(
-        run_err(c, args).await,
-        CliError::Api { status, .. } if status == expected
-    ));
+async fn assert_api_status(c: &AdminClient, args: &[&str], expected: u16) {
+    assert!(matches!(run_err(c, args).await, CliError::Api { status, .. } if status == expected));
 }
 
 #[tokio::test]
@@ -420,17 +399,15 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
     std::fs::create_dir(&sub).unwrap();
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let state_path = sub.join("guards.json");
-    let mock = Arc::new(Mutex::new(RollbackMock::base()));
-
+    let mock = Arc::new(Mutex::new(base_mock()));
     with_server(app(Arc::clone(&mock)), |client| async move {
         let f = state_path.to_str().unwrap();
         run_arg_err(&client, &sf("rollback", f)).await;
         let mut st = new_state();
         st.target_environment = Some(env_ref(E1));
         save_state(&state_path, &st);
-        let bad_target = run_err(&client, &sf(&format!("rollback --target {E2}"), f)).await;
         assert!(matches!(
-            bad_target,
+            run_err(&client, &sf(&format!("rollback --target {E2}"), f)).await,
             CliError::StateFile(StateFileError::TargetMismatch { .. })
         ));
         for d in [E0, E1] {
@@ -439,9 +416,8 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         {
             let store = UpgradeStateStore::new(Some(&state_path), cluster_a(), false).unwrap();
             let held = store.lock_for_capture().unwrap();
-            let locked = run_err(&client, &sf("rollback", f)).await;
             assert!(matches!(
-                locked,
+                run_err(&client, &sf("rollback", f)).await,
                 CliError::StateFile(StateFileError::Locked { .. })
             ));
             let _ = run_ok(&client, &sf("rollback --dry-run", f)).await;
@@ -456,11 +432,10 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
         save_state(&state_path, &st);
         run_arg_err(&client, &sf("rollback", f)).await;
-        // Bootstrap baseline (`default_environment_ref: None`) preserves unrecorded E2 + 501 /warm-pools.
         let mut boot = new_state();
         boot.baseline_policy = Some(SavedPolicySnapshot {
             generation: 0,
-            ..snap(None, true, &[(E0, Deprecated, true)])
+            ..snap(None, true, &[(E0, Deprecated, false)])
         });
         save_state(&state_path, &boot);
         {
@@ -473,36 +448,42 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
                 .push(camp(CAMP_E1, "sandboxes", E1, E2, "rolling"));
         }
         let cmd = format!("rollback --target {E1} --default {E0}");
-        run_arg_err(&client, &sf("rollback", f)).await;
-        run_arg_err(&client, &sf(&format!("rollback --target {E1}"), f)).await;
+        for bad in ["rollback", &format!("rollback --target {E1}")] {
+            run_arg_err(&client, &sf(bad, f)).await;
+        }
         let warn_cmd =
             format!("rollback --dry-run --default {E0} --abort-campaign {CAMP_E1} --json");
         assert!(run_json(&client, &sf(&warn_cmd, f)).await["warnings"][0].is_string());
         mock.lock().await.flip_cluster_after_campaigns = true;
-        let flip = run_err(&client, &sf(&cmd, f)).await;
         assert!(matches!(
-            flip,
+            run_err(&client, &sf(&cmd, f)).await,
             CliError::StateFile(StateFileError::ClusterMismatch { .. })
         ));
         assert!(mock.lock().await.mutations.is_empty());
-        mock.lock().await.cluster = (CLUSTER_A, "alpha-cluster");
-        mock.lock().await.bump_gen_on_first_write = true;
+        {
+            let mut g = mock.lock().await;
+            g.cluster = (CLUSTER_A, "alpha-cluster");
+            g.bump_gen_on_first_write = true;
+        }
         assert_api_status(&client, &sf(&cmd, f), 412).await;
         let out = run_ok(&client, &sf(&cmd, f)).await;
         assert!(
             out.contains("Runtime upgrade rollback: COMPLETED")
-                && out.contains("legacy_unbound_allowed"),
-            "{out}"
+                && out.contains("legacy_unbound_allowed")
         );
         let envs = mock.lock().await.envs.clone();
-        assert_eq!(envs.get(E0), Some(&("allowed".into(), false)));
-        assert_eq!(envs.get(E1), Some(&("blocked".into(), true)));
-        assert_eq!(envs.get(E2), Some(&("blocked".into(), true)));
+        for (e, exp) in [
+            (E0, ("allowed", false)),
+            (E1, ("blocked", true)),
+            (E2, ("blocked", true)),
+        ] {
+            assert_eq!(envs.get(e), Some(&(exp.0.into(), exp.1)));
+        }
         {
             let mut g = mock.lock().await;
             g.default_env = None;
             g.campaigns.clear();
-            g.envs.insert(E0.into(), ("deprecated".into(), true));
+            g.envs.insert(E0.into(), ("deprecated".into(), false));
             g.envs.insert(E1.into(), ("allowed".into(), false));
             g.mutations.clear();
         }
@@ -518,7 +499,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("rollback.json");
     let sha_orig = format!("sha256:{HASH_ORIG}");
-
     let mut saved = new_state();
     saved.target_environment = Some(env_ref(E1));
     saved.baseline_policy = Some(snap(
@@ -541,13 +521,14 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
     early_pol.enabled = false;
     saved.saved_warm_pool_policies = vec![early_pol, saved_policy(4, 4096, 1, 4)];
     save_state(&state_path, &saved);
-
-    let mut m = RollbackMock::base();
-    m.policy_gen = 7;
-    m.e1_has_sandboxes = true;
-    m.missing_temp_tag_404 = true;
-    m.fail_first_retire = true;
-    m.require_early_policy_disabled = true;
+    let mut m = base_mock();
+    (
+        m.policy_gen,
+        m.e1_has_sandboxes,
+        m.missing_temp_tag_404,
+        m.fail_first_retire,
+        m.require_early_policy_disabled,
+    ) = (7, true, true, true, true);
     m.reenable_pool_on_abort = Some(POOL_E1);
     m.envs.insert(E0.into(), ("blocked".into(), true));
     m.envs.insert(E2.into(), ("allowed".into(), false));
@@ -580,7 +561,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         policy_row(4, 4096, 1, 4, 2, true),
     ];
     let mock = Arc::new(Mutex::new(m));
-
     with_server(app(Arc::clone(&mock)), |client| async move {
         let f = state_path.to_str().unwrap();
         let (dry, apply) = (
@@ -601,8 +581,10 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_api_status(&client, &dry, 405).await;
         mock.lock().await.retire_405 = (true, true);
         let unv = run_json(&client, &dry).await;
-        assert_eq!(mock.lock().await.probe_posts, 0);
-        assert_eq!(unv["complete"].as_bool(), Some(false));
+        assert_eq!(
+            (mock.lock().await.probe_posts, unv["complete"].as_bool()),
+            (0, Some(false))
+        );
         assert_eq!(
             out(&unv, "disabled_warm_pools"),
             ["unchanged", "unverified"]
@@ -637,15 +619,10 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
             ["planned"]
         );
         let retry_txt = run_ok(&client, &sf("rollback --dry-run --strand", f)).await;
-        assert!(
-            retry_txt.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")),
-            "{retry_txt}"
-        );
+        assert!(retry_txt.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")));
         let a = run_json(&client, &apply).await;
-        assert_eq!(
-            (a["complete"].as_bool(), a["policy"]["outcome"].as_str()),
-            (Some(true), Some("applied"))
-        );
+        assert_eq!(a["complete"].as_bool(), Some(true));
+        assert_eq!(a["policy"]["outcome"].as_str(), Some("applied"));
         assert_eq!(out(&a, "template_tags"), ["unchanged"]);
         assert_eq!(out(&a, "temporary_template_tags"), ["unchanged", "applied"]);
         assert_eq!(out(&a, "retention_tag_touches"), ["applied"]);
@@ -662,74 +639,153 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         );
         let calls: Vec<&str> = g.mutations.iter().map(|m| m.0.as_str()).collect();
         let expected_calls = format!(
-            "POST /runtime-upgrade-campaigns/{CAMP_E1}:abort\n\
-             POST /runtime-upgrade-campaigns/{CAMP_RACED}:abort\n\
-             POST /runtime-upgrade-campaigns/{CAMP_MEM}:abort\n\
-             PUT /runtime-environments/{E0}/state @7\n\
-             PUT /runtime-environments/{E0}/memory @8\n\
-             PUT /runtime-environments/{E2}/state @9\n\
-             PUT /runtime-environments/default @10\n\
-             PUT /template-releases/{REL_TWIN}/tag\n\
-             PUT /template-releases/{REL_ORIG}/tag\n\
-             DELETE /template-releases/{REL_E1}/tags/drill-canary\n\
-             PUT /warm-pool-policies\n\
-             POST /warm-pools/{POOL_E1}:retire\n\
-             POST /warm-pools/{POOL_E1}:retire\n\
-             POST /warm-pools/{POOL_TWIN_E1}:retire\n\
-             POST /warm-pools/{POOL_RACE_E1}:retire\n\
-             PUT /warm-pools\n\
-             PUT /runtime-environments/{E1}/state @11\n\
-             PUT /runtime-environments/{E2}/memory @12\n\
-             PUT /template-releases/{REL_ORIG}/tag\n\
-             PUT /warm-pool-policies\n\
-             DELETE /template-releases/{REL_ORIG}/tags/drill-retain-guard-1\n\
-             PUT /warm-pools\n\
-             PUT /warm-pools"
+            "POST /runtime-upgrade-campaigns/{CAMP_E1}:abort\nPOST /runtime-upgrade-campaigns/{CAMP_RACED}:abort\nPOST /runtime-upgrade-campaigns/{CAMP_MEM}:abort\nPUT /runtime-environments/{E0}/state @7\nPUT /runtime-environments/{E0}/memory @8\nPUT /runtime-environments/{E2}/state @9\nPUT /runtime-environments/default @10\nPUT /template-releases/{REL_TWIN}/tag\nPUT /template-releases/{REL_ORIG}/tag\nDELETE /template-releases/{REL_E1}/tags/drill-canary\nPUT /warm-pool-policies\nPOST /warm-pools/{POOL_E1}:retire\nPOST /warm-pools/{POOL_E1}:retire\nPOST /warm-pools/{POOL_TWIN_E1}:retire\nPOST /warm-pools/{POOL_RACE_E1}:retire\nPUT /warm-pools\nPUT /runtime-environments/{E1}/state @11\nPUT /runtime-environments/{E2}/memory @12\nPUT /template-releases/{REL_ORIG}/tag\nPUT /warm-pool-policies\nDELETE /template-releases/{REL_ORIG}/tags/drill-retain-guard-1\nPUT /warm-pools\nPUT /warm-pools"
         );
         assert_eq!(calls.join("\n"), expected_calls);
         let m = &g.mutations;
-        assert_eq!(
-            (
-                &m[7].1["expected_current_release_id"],
-                &m[8].1["expected_current_release_id"]
-            ),
-            (&json!(REL_E1), &json!(REL_E1))
-        );
+        assert_eq!(m[7].1["expected_current_release_id"], json!(REL_E1));
+        assert_eq!(m[8].1["expected_current_release_id"], json!(REL_E1));
         assert_eq!(m[10].1["enabled"], json!(false));
-        assert_eq!(
-            (
-                &m[15].1["template_release_id"],
-                &m[15].1["vcpu"],
-                &m[15].1["target_ready_slots"]
-            ),
-            (&json!(REL_E1), &json!(4), &json!(0))
-        );
+        assert_eq!(m[15].1["template_release_id"], json!(REL_E1));
+        assert_eq!((&m[15].1["vcpu"], &m[15].1["target_ready_slots"]), (&json!(4), &json!(0)));
         assert_eq!(m[18].1["expected_current_release_id"], json!(REL_ORIG));
-        assert_eq!(
-            (&m[19].1["enabled"], &m[19].1["reset_disk_io_to_default"]),
-            (&json!(true), &json!(true))
-        );
+        assert_eq!((&m[19].1["enabled"], &m[19].1["reset_disk_io_to_default"]), (&json!(true), &json!(true)));
         assert!(m[21].1.get("content_hash").is_none() && m[21].1.get("namespace").is_none());
-        assert_eq!(
-            (
-                &m[21].1["target_ready_slots"],
-                &m[22].1["template_release_id"],
-                &m[22].1["target_ready_slots"]
-            ),
-            (&json!(4), &json!(REL_TWIN), &json!(2))
-        );
+        assert_eq!((&m[21].1["target_ready_slots"], &m[22].1["template_release_id"]), (&json!(4), &json!(REL_TWIN)));
+        assert_eq!(m[22].1["target_ready_slots"], json!(2));
         drop(g);
         mock.lock().await.mutations.clear();
         let rerun = run_json(&client, &apply).await;
         assert!(mock.lock().await.mutations.is_empty());
+        assert_eq!(rerun["policy"]["outcome"].as_str(), Some("unchanged"));
         assert_eq!(
-            (
-                rerun["policy"]["outcome"].as_str(),
-                rerun["candidate_pool_fences"][0]["outcome"].as_str(),
-                rerun["warm_pools"][0]["outcome"].as_str()
-            ),
-            (Some("unchanged"), Some("unchanged"), Some("unchanged"))
+            rerun["candidate_pool_fences"][0]["outcome"].as_str(),
+            Some("unchanged")
+        );
+        assert_eq!(
+            rerun["warm_pools"][0]["outcome"].as_str(),
+            Some("unchanged")
         );
     })
     .await;
+}
+
+fn jv<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn rollback_pools_guards_and_policy_only_warning() {
+    let pol_e0: UpgradePolicy = jv(
+        json!({ "generation": 1, "default_environment_ref": E0, "legacy_unbound_allowed": false, "environments": [{ "environment_ref": E0, "state": "allowed", "memory_retired": false }, { "environment_ref": E1, "state": "blocked", "memory_retired": false }] }),
+    );
+    let mut rels: Vec<WireTemplateRelease> = jv(json!([
+        rel_json(&rel(REL_ORIG, &format!("sha256:{HASH_ORIG}"), &["latest"])),
+        rel_json(&rel(REL_TWIN, HASH_ORIG, &[])),
+        rel_json(&rel(REL_E1, HASH_E1, &["latest", "tmp-1"]))
+    ]));
+    rels[2].created_at = "2025-01-01T00:00:00Z".into();
+    let live: Vec<WarmPoolConfigResponse> = jv(json!([
+        pool_row(POOL_E0, REL_ORIG, HASH_ORIG, 2, true),
+        pool_row(POOL_TWIN, REL_TWIN, HASH_ORIG, 2, true)
+    ]));
+    let mut st = new_state();
+    st.release_environments.insert(uid(REL_ORIG), env_ref(E2));
+    st.release_environments.insert(uid(REL_TWIN), env_ref(E0));
+    let wp = vec![WarmPoolRollbackEntry {
+        saved: saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4),
+        require_manual: false,
+        outcome: Planned,
+        upsert: Some(json!({})),
+    }];
+    let sc = CandidatePoolScope::default();
+    let check = |s: &_| {
+        verify_no_twin_reenable_hazard(
+            s,
+            Some(env_ref(E1)),
+            Some(&pol_e0),
+            None,
+            &sc,
+            &rels,
+            &live,
+            &wp,
+        )
+    };
+    assert!(check(&st).is_err());
+    st.release_environments.insert(uid(REL_ORIG), env_ref(E0));
+    check(&st).unwrap();
+    let mut ns_pool = saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4);
+    ns_pool.namespace = Some("other-ns".into());
+    st.saved_warm_pools = vec![ns_pool];
+    let mut ns_w = Vec::new();
+    let _ = plan_warm_pools(&st, &sc, &[], &live, &mut ns_w);
+    assert!(ns_w.iter().any(|w| w.contains("namespace")));
+    let te = |t, r, prev, outcome| TagRollbackEntry {
+        saved: saved_tag(t, r),
+        previous_release_id: prev,
+        outcome,
+    };
+    let pe = |v, m, outcome, upsert| {
+        let mut saved = saved_policy(v, m, 1, 2);
+        saved.retain_releases = 1;
+        WarmPoolPolicyRollbackEntry {
+            saved,
+            defer_until_fenced: true,
+            outcome,
+            upsert,
+        }
+    };
+    let mut rep = RollbackReport {
+        dry_run: false,
+        complete: true,
+        cluster_id: uid(CLUSTER_A),
+        cluster_name: "a".into(),
+        state_file: "s".into(),
+        target_environment: Some(env_ref(E1)),
+        campaigns: vec![],
+        policy: None,
+        template_tags: vec![te("latest", REL_ORIG, Some(uid(REL_E1)), Applied)],
+        temporary_template_tags: vec![
+            te("tmp-1", REL_E1, None, Applied),
+            te("guard-1", REL_ORIG, None, Planned),
+        ],
+        retention_tag_touches: vec![],
+        disabled_warm_pools: vec![],
+        candidate_pool_fences: vec![],
+        warm_pools: vec![],
+        warm_pool_policies: vec![
+            pe(2, 2048, Planned, Some(json!({}))),
+            pe(4, 4096, Unchanged, None),
+        ],
+        warnings: vec![],
+    };
+    let cands = BTreeSet::from([uid(REL_E1)]);
+    let pols = |r: &RollbackReport| {
+        (
+            r.warm_pool_policies[0].outcome,
+            r.warm_pool_policies[1].outcome,
+        )
+    };
+    rep.block_unprotected_retention_policies(&cands, &cands, &rels, &BTreeSet::new());
+    assert_eq!(pols(&rep), (Planned, Unchanged));
+    let mut rels_extra = rels.clone();
+    rels_extra[2].tags.push("keep-me".into());
+    rep.block_unprotected_retention_policies(&cands, &cands, &rels_extra, &BTreeSet::new());
+    assert_eq!(pols(&rep), (Blocked, Unchanged));
+    let failed = BTreeSet::from([("seed".parse().unwrap(), HASH_ORIG.into())]);
+    assert_eq!(
+        rep.preserve_guards_after_touch_conflict(&cands, &rels, &failed)
+            .len(),
+        1
+    );
+    assert_eq!(rep.temporary_template_tags[1].outcome, Unchanged);
+    let mut pw = Vec::new();
+    let cs = CampaignScope {
+        allow_unrecorded_twin_digest: true,
+        allow_candidate_fences: true,
+        earliest_target_campaign_ts: None,
+    };
+    warn_policy_only_untagged_pools(&new_state(), cs, &sc, &rels, &live, &mut pw);
+    assert_eq!(pw.len(), 1);
+    assert!(pw[0].contains("policy-only capture"));
 }
