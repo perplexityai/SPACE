@@ -296,6 +296,7 @@ impl AdminClient {
         let mut node_reports = Vec::with_capacity(total_targets);
         let mut waves = 0usize;
         let mut pre_wave_failed = false;
+        let mut any_wave_repaired_cordon = false;
 
         let containment = EvacuateContainmentSpec {
             environments: &environments,
@@ -367,7 +368,7 @@ impl AdminClient {
                     }
                 }
                 waves += 1;
-                let wave_reports: Vec<EvacuateNodeReport> =
+                let wave_results: Vec<(EvacuateNodeReport, Option<RepairedCordonState>)> =
                     futures_util::stream::iter(chunk.iter().copied())
                         .map(|node_id| {
                             self.execute_single_node_evacuate(
@@ -381,25 +382,16 @@ impl AdminClient {
                         .collect()
                         .await;
                 let mut wave_repaired_cordon = false;
-                for r in &wave_reports {
+                let mut wave_reports = Vec::with_capacity(wave_results.len());
+                for (r, repair_state) in wave_results {
                     if r.outcome == EvacuateNodeOutcome::RepairedCordon {
                         wave_repaired_cordon = true;
-                        if let Some(phase) = r.drain_phase.as_deref()
-                            && matches!(
-                                phase.parse::<NodeDrainPhase>().ok(),
-                                Some(NodeDrainPhase::Drained | NodeDrainPhase::Terminating)
-                            )
-                        {
-                            let dec_cap = node_snapshot
-                                .entries
-                                .get(&r.node_id)
-                                .is_some_and(|e| e.terminate_decrement_capacity);
-                            repaired_cordons.insert(
-                                r.node_id,
-                                RepairedCordonState::new(phase.to_string(), r.engine, dec_cap),
-                            );
+                        any_wave_repaired_cordon = true;
+                        if let Some(state) = repair_state {
+                            repaired_cordons.insert(r.node_id, state);
                         }
                     }
+                    wave_reports.push(r);
                 }
                 node_reports.extend(wave_reports);
                 if let Some(wait_timeout) = args.wait_timeout
@@ -462,7 +454,7 @@ impl AdminClient {
             && gate_failures.is_empty()
         {
             let post_res = async {
-                if waves > 1 && args.wait_timeout.is_none() {
+                if (waves > 1 || any_wave_repaired_cordon) && args.wait_timeout.is_none() {
                     let (snap, _, _) = self
                         .fetch_upgrade_node_timings()
                         .await
@@ -495,12 +487,6 @@ impl AdminClient {
                             .fetch_upgrade_node_timings()
                             .await
                             .map_err(|e| format!("post-repair node refresh failed ({e})"))?;
-                        self.verify_cluster_unchanged(
-                            &cluster,
-                            "rechecking targets after post-wave cordon repair",
-                        )
-                        .await
-                        .map_err(|e| format!("cluster verification failed ({e})"))?;
                         self.reconcile_reports_with_snapshot(
                             &mut node_reports,
                             &verify_snap,
@@ -514,6 +500,13 @@ impl AdminClient {
                             },
                         )
                         .await;
+                        self.refresh_live_containment_policy(
+                            containment,
+                            &mut policy,
+                            &mut warnings,
+                            "post-repair",
+                        )
+                        .await?;
                     }
                     Ok(())
                 } else {
@@ -580,9 +573,9 @@ impl AdminClient {
         snapshot: &NodeInventorySnapshot,
         initial_entries: &BTreeMap<Uuid, NodeInventoryEntry>,
         args: &RuntimeUpgradeEvacuateArgs,
-    ) -> EvacuateNodeReport {
+    ) -> (EvacuateNodeReport, Option<RepairedCordonState>) {
         let Some(entry) = snapshot.entries.get(&node_id) else {
-            return missing_node_report(node_id, initial_entries);
+            return (missing_node_report(node_id, initial_entries), None);
         };
         let step = plan_node_drain(
             entry,
@@ -594,40 +587,69 @@ impl AdminClient {
         let existing_engine = entry_drain_engine(entry);
 
         match step {
-            PlannedDrainStep::AlreadyComplete { outcome, phase } => {
-                EvacuateNodeReport::for_entry(entry, existing_engine, outcome, phase, None)
-            }
-            PlannedDrainStep::Ineligible { detail } => EvacuateNodeReport::for_entry(
-                entry,
-                existing_engine,
-                EvacuateNodeOutcome::Ineligible,
-                entry.drain_phase.clone(),
-                Some(detail),
+            PlannedDrainStep::AlreadyComplete { outcome, phase } => (
+                EvacuateNodeReport::for_entry(entry, existing_engine, outcome, phase, None),
+                None,
+            ),
+            PlannedDrainStep::Ineligible { detail } => (
+                EvacuateNodeReport::for_entry(
+                    entry,
+                    existing_engine,
+                    EvacuateNodeOutcome::Ineligible,
+                    entry.drain_phase.clone(),
+                    Some(detail),
+                ),
+                None,
             ),
             PlannedDrainStep::RepairCordon { phase, expectation } => {
                 if args.dry_run {
-                    return EvacuateNodeReport::for_entry(
-                        entry,
-                        existing_engine,
-                        EvacuateNodeOutcome::WouldRepairCordon,
-                        phase,
-                        Some("would POST :cordon to ensure Kubernetes cordon is set".to_string()),
+                    return (
+                        EvacuateNodeReport::for_entry(
+                            entry,
+                            existing_engine,
+                            EvacuateNodeOutcome::WouldRepairCordon,
+                            phase,
+                            Some(
+                                "would POST :cordon to ensure Kubernetes cordon is set".to_string(),
+                            ),
+                        ),
+                        None,
                     );
                 }
                 match self.post_cordon_phase(node_id, phase, expectation).await {
-                    Ok((observed, observed_engine, _)) => EvacuateNodeReport::for_entry(
-                        entry,
-                        observed_engine.or(existing_engine),
-                        EvacuateNodeOutcome::RepairedCordon,
-                        Some(observed.as_str().to_string()),
+                    Ok(repaired) => {
+                        let repair_state = matches!(
+                            repaired.phase,
+                            NodeDrainPhase::Drained | NodeDrainPhase::Terminating
+                        )
+                        .then(|| {
+                            RepairedCordonState::new(
+                                repaired.phase.as_str().to_string(),
+                                repaired.engine.or(existing_engine),
+                                repaired.terminate_decrement_capacity,
+                                repaired.identity,
+                            )
+                        });
+                        (
+                            EvacuateNodeReport::for_entry(
+                                entry,
+                                repaired.engine.or(existing_engine),
+                                EvacuateNodeOutcome::RepairedCordon,
+                                Some(repaired.phase.as_str().to_string()),
+                                None,
+                            ),
+                            repair_state,
+                        )
+                    }
+                    Err((observed, detail)) => (
+                        EvacuateNodeReport::for_entry(
+                            entry,
+                            existing_engine,
+                            EvacuateNodeOutcome::Failed,
+                            observed,
+                            Some(detail),
+                        ),
                         None,
-                    ),
-                    Err((observed, detail)) => EvacuateNodeReport::for_entry(
-                        entry,
-                        existing_engine,
-                        EvacuateNodeOutcome::Failed,
-                        observed,
-                        Some(detail),
                     ),
                 }
             }
@@ -648,12 +670,15 @@ impl AdminClient {
                             format!("hold={}s", request.hold_seconds.unwrap_or(0))
                         }
                     };
-                    return EvacuateNodeReport::for_entry(
-                        entry,
-                        Some(engine),
-                        outcome,
-                        entry.drain_phase.clone(),
-                        Some(detail),
+                    return (
+                        EvacuateNodeReport::for_entry(
+                            entry,
+                            Some(engine),
+                            outcome,
+                            entry.drain_phase.clone(),
+                            Some(detail),
+                        ),
+                        None,
                     );
                 }
                 let url = action_url(&self.base_url, &node_id.to_string(), "drain");
@@ -683,7 +708,7 @@ impl AdminClient {
                         )
                         .await;
                 }
-                match result {
+                let report = match result {
                     Ok(body) => {
                         match parse_post_drain_phase(
                             &body,
@@ -729,14 +754,17 @@ impl AdminClient {
                                 action_url(&self.base_url, &node_id.to_string(), "cordon");
                             match self.send(self.http.post(cordon_url)).await {
                                 Ok(_) => {
-                                    return EvacuateNodeReport::for_entry(
-                                        entry,
-                                        Some(engine),
-                                        EvacuateNodeOutcome::CordonedFallback,
-                                        entry.drain_phase.clone(),
-                                        Some(format!(
-                                            "drain failed ({drain_err}); cordoned Kubernetes node (new pods blocked, resident VMs NOT evacuated)"
-                                        )),
+                                    return (
+                                        EvacuateNodeReport::for_entry(
+                                            entry,
+                                            Some(engine),
+                                            EvacuateNodeOutcome::CordonedFallback,
+                                            entry.drain_phase.clone(),
+                                            Some(format!(
+                                                "drain failed ({drain_err}); cordoned Kubernetes node (new pods blocked, resident VMs NOT evacuated)"
+                                            )),
+                                        ),
+                                        None,
                                     );
                                 }
                                 Err(cordon_err) => {
@@ -762,7 +790,8 @@ impl AdminClient {
                             Some(detail),
                         )
                     }
-                }
+                };
+                (report, None)
             }
         }
     }

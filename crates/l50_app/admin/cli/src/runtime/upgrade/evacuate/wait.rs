@@ -6,17 +6,48 @@ use uuid::Uuid;
 
 use super::{
     AdminClient, CliError, DrainExpectation, EvacuateContainmentSpec, EvacuateNodeOutcome,
-    EvacuateNodeReport, NodeInventorySnapshot, UpgradePolicy, action_url, entry_drain_engine,
-    parse_post_action_phase, poll_until_deadline,
+    EvacuateNodeReport, NodeInventoryEntry, NodeInventorySnapshot, UpgradePolicy, action_url,
+    entry_drain_engine, parse_post_action_phase, poll_until_deadline,
 };
 
 const MAX_UNCONFIRMED_REPAIR_POLLS: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DrainIdentity {
+    started_at: Option<String>,
+    v2_generation: Option<u64>,
+}
+
+impl DrainIdentity {
+    pub(super) fn from_entry(entry: &NodeInventoryEntry) -> Self {
+        Self {
+            started_at: entry.drain_started_at.clone(),
+            v2_generation: entry.drain.as_ref().map(|d| d.generation),
+        }
+    }
+
+    fn from_response(resp: &pplx_space_admin_protocol::AdminNodeResponse) -> Self {
+        Self {
+            started_at: resp.drain_started_at.clone(),
+            v2_generation: resp.drain.as_ref().map(|d| d.generation),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CordonRepairOutcome {
+    pub(super) phase: NodeDrainPhase,
+    pub(super) engine: Option<NodeDrainEngine>,
+    pub(super) terminate_decrement_capacity: bool,
+    pub(super) identity: DrainIdentity,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct RepairedCordonState {
     phase: String,
     drain_engine: Option<NodeDrainEngine>,
     terminate_decrement_capacity: bool,
+    identity: DrainIdentity,
     remaining_unconfirmed_polls: u8,
 }
 
@@ -25,19 +56,28 @@ impl RepairedCordonState {
         phase: String,
         drain_engine: Option<NodeDrainEngine>,
         terminate_decrement_capacity: bool,
+        identity: DrainIdentity,
     ) -> Self {
         Self {
             phase,
             drain_engine,
             terminate_decrement_capacity,
+            identity,
             remaining_unconfirmed_polls: MAX_UNCONFIRMED_REPAIR_POLLS,
         }
     }
 
-    fn matches(&self, phase: &str, engine: Option<NodeDrainEngine>, decrement_cap: bool) -> bool {
+    fn matches(
+        &self,
+        phase: &str,
+        engine: Option<NodeDrainEngine>,
+        decrement_cap: bool,
+        identity: &DrainIdentity,
+    ) -> bool {
         self.phase == phase
             && self.drain_engine == engine
             && self.terminate_decrement_capacity == decrement_cap
+            && self.identity == *identity
     }
 }
 
@@ -71,14 +111,19 @@ impl AdminClient {
         node_id: Uuid,
         fallback_phase: Option<String>,
         expectation: DrainExpectation,
-    ) -> Result<(NodeDrainPhase, Option<NodeDrainEngine>, bool), (Option<String>, String)> {
+    ) -> Result<CordonRepairOutcome, (Option<String>, String)> {
         let url = action_url(&self.base_url, &node_id.to_string(), "cordon");
         match self.send(self.http.post(url)).await {
             Ok(body) => {
                 let (phase, resp) = parse_post_action_phase(&body, ":cordon")?;
                 expectation.validate_cordon_response(phase, &resp)?;
                 let engine = Some(NodeDrainEngine::from_column(resp.drain_engine.as_deref()));
-                Ok((phase, engine, resp.terminate_decrement_capacity))
+                Ok(CordonRepairOutcome {
+                    phase,
+                    engine,
+                    terminate_decrement_capacity: resp.terminate_decrement_capacity,
+                    identity: DrainIdentity::from_response(&resp),
+                })
             }
             Err(err) => Err((fallback_phase, format!("cordon repair failed: {err}"))),
         }
@@ -234,6 +279,7 @@ impl AdminClient {
                         true
                     } else {
                         let entry_engine = entry_drain_engine(entry);
+                        let entry_identity = DrainIdentity::from_entry(entry);
                         let mut valid_lag = false;
                         let mut drop_marker = false;
                         if let Some(state) = ctx.repaired_cordons.get_mut(&node.node_id) {
@@ -241,6 +287,7 @@ impl AdminClient {
                                 phase.as_str(),
                                 entry_engine,
                                 entry.terminate_decrement_capacity,
+                                &entry_identity,
                             ) && state.remaining_unconfirmed_polls > 0
                             {
                                 state.remaining_unconfirmed_polls -= 1;
@@ -313,9 +360,9 @@ impl AdminClient {
                         .await
                         .expect("infallible");
                         match outcome {
-                            Some(Ok((observed, engine, dec_cap))) => {
-                                node.drain_phase = Some(observed.as_str().to_string());
-                                if observed == NodeDrainPhase::Draining {
+                            Some(Ok(repaired)) => {
+                                node.drain_phase = Some(repaired.phase.as_str().to_string());
+                                if repaired.phase == NodeDrainPhase::Draining {
                                     node.outcome = EvacuateNodeOutcome::AlreadyDraining;
                                     ctx.repaired_cordons.remove(&node.node_id);
                                     any_still_draining = true;
@@ -323,9 +370,10 @@ impl AdminClient {
                                     ctx.repaired_cordons.insert(
                                         node.node_id,
                                         RepairedCordonState::new(
-                                            observed.as_str().to_string(),
-                                            engine,
-                                            dec_cap,
+                                            repaired.phase.as_str().to_string(),
+                                            repaired.engine,
+                                            repaired.terminate_decrement_capacity,
+                                            repaired.identity,
                                         ),
                                     );
                                     if !was_settled {
@@ -359,6 +407,12 @@ impl AdminClient {
                     if let Err(detail) = ctx.expectation.validate_in_flight_entry(entry) {
                         node.outcome = EvacuateNodeOutcome::Failed;
                         node.detail = Some(detail);
+                        continue;
+                    }
+                    if !ctx.allow_cordon_repair && entry.cordoned == Some(false) {
+                        node.outcome = EvacuateNodeOutcome::Failed;
+                        node.detail =
+                            Some("Kubernetes cordon is not set on draining worker".to_string());
                         continue;
                     }
                     if was_settled {
