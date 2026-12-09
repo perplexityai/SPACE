@@ -181,7 +181,10 @@ impl KubernetesSubstrate {
             .await
             .ok()
             .flatten()?;
-        if execution_pod_create_in_flight(row.state) || row.pod_ip.is_none() {
+        if row.pod_name != pod_name
+            || execution_pod_create_in_flight(row.state)
+            || row.pod_ip.is_none()
+        {
             return None;
         }
         let pod = match self.lookup_sandbox_pod(pod_name) {
@@ -192,7 +195,11 @@ impl KubernetesSubstrate {
             // through to the authoritative GET in that window.
             Some(pod)
                 if assigned_pod_node_name(&pod).is_some()
-                    && assigned_pod_ip(&pod).ok().flatten().is_some() =>
+                    && assigned_pod_ip(&pod).ok().flatten().is_some()
+                    && row
+                        .pod_uid
+                        .as_ref()
+                        .is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
             {
                 pod
             }
@@ -229,9 +236,14 @@ impl KubernetesSubstrate {
         if !reachable {
             return None;
         }
-        self.remember_pod_node_placement(
+        self.remember_fenced_pod_node_placement(
             sandbox_uuid,
             &pod,
+            Some(crate::store::ExpectedExecutionPod(
+                row.generation,
+                row.pod_fence(),
+                pod.uid(),
+            )),
             PlacementRetryDisposition::RetryDuplicatesExecution,
         )
         .await

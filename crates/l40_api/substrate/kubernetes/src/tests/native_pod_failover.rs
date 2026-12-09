@@ -53,6 +53,7 @@ fn stale_instance() -> ResolvedPodInstance {
         ip: PodIp::parse("127.0.0.2").unwrap(),
         source: super::super::support::PodIpSource::Published,
         pod_uid: Some(PodUid::parse("space-sbx-old-uid").unwrap()),
+        node_name: None,
         generation: 1,
         sandbox_restoring: false,
         unsettled_stopped_upgrade: false,

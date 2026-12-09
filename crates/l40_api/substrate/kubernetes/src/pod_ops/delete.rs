@@ -651,10 +651,6 @@ impl KubernetesSubstrate {
 
     /// Delete a terminal pod verified during resolution using its UID as the delete
     /// precondition, retiring the execution row only when it still matches `row`.
-    #[allow(
-        dead_code,
-        reason = "foundation API for the stacked pod-read and wait-ready slice"
-    )]
     pub(super) async fn delete_terminal_pod_and_forget_missing_tracking(
         &self,
         sandbox_id: SandboxId,
@@ -775,10 +771,6 @@ impl KubernetesSubstrate {
         Ok(())
     }
 
-    #[allow(
-        dead_code,
-        reason = "foundation API for the stacked pod-read and wait-ready slice"
-    )]
     pub(super) async fn retire_authoritatively_missing_pod(
         &self,
         sandbox_id: SandboxId,

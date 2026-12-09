@@ -8,7 +8,7 @@
 //! statement here should need; a bare `SubstrateError::Failed` on a database
 //! result is a call site that will report a lost lock race as permanent.
 //!
-//! Two deliberate departures remain: `persist_pod_node_placement_after_pod_exists`
+//! Two deliberate departures remain: `persist_fenced_pod_node_placement`
 //! demotes a contention error to `Failed` where a retry would duplicate the
 //! execution (`SubstrateError::demoted_after_side_effect`), and best-effort
 //! statements, such as releasing a finished activation, log their error
@@ -51,9 +51,10 @@ mod environment_placement;
 mod execution_rows;
 mod node_inventory;
 mod pod_placement;
-#[cfg(test)]
-pub(super) use pod_placement::ExpectedExecutionPod;
-pub(super) use pod_placement::ExpectedPodFence;
+pub(super) use pod_placement::{
+    ExpectedExecutionPod, ExpectedPodFence, FencedPodMetadataOutcome,
+    sandbox_allows_fenced_node_placement,
+};
 mod pod_tracking;
 pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
 mod pool_template_lock;
@@ -369,10 +370,6 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) pod_ip: Option<String>,
     pub(super) k8s_node_name: Option<String>,
     pub(super) current_node_id: Option<NodeId>,
-    #[allow(
-        dead_code,
-        reason = "foundation field for the stacked pod-read and wait-ready slice"
-    )]
     pub(super) pod_node_placed: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) lifecycle: String,
@@ -387,10 +384,6 @@ pub(super) struct ActiveExecutionStatusRow {
 }
 
 impl ActiveExecutionStatusRow {
-    #[allow(
-        dead_code,
-        reason = "foundation helper for the stacked pod-read and wait-ready slice"
-    )]
     pub(super) fn pod_fence(&self) -> ExpectedPodFence<'_> {
         ExpectedPodFence(
             self.pod_uid.as_ref().map(PodUid::as_str),
@@ -398,10 +391,6 @@ impl ActiveExecutionStatusRow {
         )
     }
 
-    #[allow(
-        dead_code,
-        reason = "foundation helper for the stacked pod-read and wait-ready slice"
-    )]
     pub(super) fn placed_worker_node(&self) -> Option<String> {
         let node_name = self.k8s_node_name.as_deref()?;
         let expected_id = super::space_k8s_node_id(node_name, NodeRole::Worker.as_str());
