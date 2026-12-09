@@ -795,9 +795,10 @@ Three limits:
    its node is removed is left pending instead, so completion skips it. With
    `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` set, completion
    also skips a target never issued once its node has been offline that long,
-   unless more than a tenth of the targets would be skipped as offline or
-   fewer than half are online, as that setting says. Either skip counts in
-   `Skipped`, so step 2 fails and you start over.
+   unless more than a tenth of the targets (at least one) would be skipped as
+   offline or fewer than half its registered, unfenced targets are online, as
+   that setting says. Either skip counts in `Skipped`, so step 2 fails and you
+   start over.
 3. **Workers deleted before the start, and skipped targets.** A worker whose
    registration is deleted before the start isn't a target either, and a
    pending target whose node is removed before the completion is skipped,
