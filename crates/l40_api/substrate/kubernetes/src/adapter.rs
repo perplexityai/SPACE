@@ -40,6 +40,7 @@ use rand::RngExt;
 
 mod create_execution;
 mod node_eligibility;
+mod node_hold;
 mod pooled;
 mod pooled_claim;
 mod substrate_adapter;
@@ -104,7 +105,7 @@ const MAX_LOGGED_SUSPEND_PENDING_REASON_BYTES: usize = 512;
 const MAX_SUSPEND_PENDING_REASON_LOGS: u8 = 3;
 const SUSPEND_PENDING_REASON_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const NETWORK_SLOT_CAPACITY_UNAVAILABLE_REASON: &str = "network_slot_capacity_unavailable";
-const SUSPEND_TRIGGER_METADATA: &str = "x-space-suspend-trigger";
+use pplx_space_substrate::SUSPEND_TRIGGER_METADATA;
 
 #[cfg(test)]
 mod tests;

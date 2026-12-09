@@ -1,0 +1,259 @@
+//! Shared types and gRPC helper for execution-less sandboxes still reported by
+//! a node in `sandbox_observed_states`.
+
+use std::time::Duration;
+
+use pplx_space_accounts::NodeId;
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::ArtifactKind;
+
+use super::{
+    NodeApiTarget, PublishedLocalArtifact, SubstrateAdapter, SubstrateError,
+    connect_node_api_client_for_target,
+};
+
+pub const SUSPEND_TRIGGER_METADATA: &str = "x-space-suspend-trigger";
+const MAX_TEARDOWN_SUSPEND_REASON_BYTES: usize = 512;
+
+/// Active Kubernetes execution metadata carried by a
+/// [`NodeHeldExecutionlessSandbox`] so database guards and authoritative
+/// pod-absence checks bind the exact execution observed during listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHeldK8sExecution {
+    pub pod_name: String,
+    pub pod_namespace: String,
+    pub pod_uid: Option<PodUid>,
+    pub state: Option<String>,
+    pub updated_at_micros: Option<i64>,
+}
+
+/// Terminal Kubernetes pod identity observed during authoritative absence
+/// verification, carried into post-settlement cleanup so deletion fences on the
+/// inspected UID rather than deleting a same-name successor pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminatedNodeHeldPod {
+    pub name: String,
+    pub uid: Option<PodUid>,
+}
+
+/// Non-terminal sandbox row that expects a live execution, currently lacks one
+/// in the substrate, and is still reported by `holding_node_id` in
+/// `sandbox_observed_states`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHeldExecutionlessSandbox {
+    pub sandbox_id: SandboxId,
+    pub lifecycle: SandboxLifecycle,
+    /// Database-clock age (`NOW() - lifecycle_changed_at`) in `lifecycle`.
+    pub lifecycle_age: Duration,
+    pub holding_node_id: NodeId,
+    /// Observed `sandboxes.active_node_id` (`None` when unplaced).
+    pub active_node_id: Option<NodeId>,
+    pub execution_generation: Option<ExecutionGeneration>,
+    pub active_k8s_execution: Option<NodeHeldK8sExecution>,
+}
+
+/// Authoritative re-check of whether a [`NodeHeldExecutionlessSandbox`] still
+/// lacks a live substrate execution when its hold expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeHeldAbsenceVerdict {
+    /// Still execution-less; `terminated_pod_to_clean` names a terminal
+    /// Kubernetes pod object to delete after settlement commits.
+    Absent {
+        terminated_pod_to_clean: Option<TerminatedNodeHeldPod>,
+    },
+    /// A live or starting execution exists (or Direct adopted a live worker
+    /// record back onto `active_node_id`); do not settle as an orphan.
+    Present,
+}
+
+/// Result of one non-blocking `PrepareTeardownSuspend(BeginOrJoin)` probe
+/// against the node holding a [`NodeHeldExecutionlessSandbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeHeldTeardownSuspend {
+    /// The node captured and uploaded a durable suspend snapshot for the
+    /// generation.
+    Durable(PublishedLocalArtifact),
+    /// The node started or is actively driving the teardown-suspend upload;
+    /// poll again within the settle window before quarantining.
+    InProgress,
+    /// Transport, timeout, or cancellation failure talking to the holding
+    /// node's `node-api` (`Unavailable`, `DeadlineExceeded`, `Cancelled`, or
+    /// connection failure). Settles to `quarantined` when no teardown-suspend
+    /// was previously confirmed in progress, and defers within
+    /// `node_hold_teardown_settle` when a prior tick already confirmed
+    /// `InProgress`.
+    WorkerUnreachable(String),
+    /// The node answered that it cannot produce a durable suspend artifact for
+    /// this row (missing generation, refused, superseded, or deleted).
+    Unrecoverable(String),
+}
+
+pub fn published_generation_suspend_artifact(
+    response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
+    endpoint_addr: &str,
+) -> Result<PublishedLocalArtifact, SubstrateError> {
+    let artifact = response
+        .published_artifact
+        .ok_or_else(|| SubstrateError::Failed {
+            message: format!(
+                "node-api at {endpoint_addr} reported durable generation suspend without an artifact"
+            ),
+        })?;
+    let origin = pplx_space_sbx_mgr_client::proto::ArtifactOrigin::try_from(artifact.origin)
+        .unwrap_or(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Unspecified);
+    if origin != pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend {
+        return Err(SubstrateError::Failed {
+            message: format!(
+                "node-api at {endpoint_addr} reported durable generation suspend with {origin:?} artifact origin"
+            ),
+        });
+    }
+    PublishedLocalArtifact::from_published(
+        Some(artifact),
+        "generation-bound suspend",
+        ArtifactKind::Full,
+    )
+}
+
+pub(crate) fn classify_teardown_suspend_response(
+    response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
+    endpoint_addr: &str,
+) -> NodeHeldTeardownSuspend {
+    use pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome;
+
+    let outcome = TeardownSuspendOutcome::try_from(response.outcome)
+        .unwrap_or(TeardownSuspendOutcome::Unspecified);
+    match outcome {
+        TeardownSuspendOutcome::Durable => {
+            match published_generation_suspend_artifact(response, endpoint_addr) {
+                Ok(artifact) => NodeHeldTeardownSuspend::Durable(artifact),
+                Err(error) => NodeHeldTeardownSuspend::Unrecoverable(error.to_string()),
+            }
+        }
+        TeardownSuspendOutcome::Pending => match response.reason {
+            None => NodeHeldTeardownSuspend::InProgress,
+            Some(reason) => {
+                let bounded = pplx_space_grpc_server::truncate_utf8_for_log(
+                    &reason,
+                    MAX_TEARDOWN_SUSPEND_REASON_BYTES,
+                )
+                .value;
+                NodeHeldTeardownSuspend::Unrecoverable(format!(
+                    "node-api pending without active driver: {bounded}"
+                ))
+            }
+        },
+        TeardownSuspendOutcome::Superseded => {
+            let detail = truncate_optional_reason(response.reason.as_deref())
+                .unwrap_or_else(|| "superseded".to_string());
+            NodeHeldTeardownSuspend::Unrecoverable(format!(
+                "node-api reported generation superseded: {detail}"
+            ))
+        }
+        TeardownSuspendOutcome::Deleted => {
+            let detail = truncate_optional_reason(response.reason.as_deref())
+                .unwrap_or_else(|| "deleted".to_string());
+            NodeHeldTeardownSuspend::Unrecoverable(format!(
+                "node-api reported local copy deleted: {detail}"
+            ))
+        }
+        TeardownSuspendOutcome::Unspecified => NodeHeldTeardownSuspend::Unrecoverable(format!(
+            "node-api at {endpoint_addr} returned an invalid teardown suspend outcome"
+        )),
+    }
+}
+
+fn truncate_optional_reason(reason: Option<&str>) -> Option<String> {
+    reason.map(|value| {
+        pplx_space_grpc_server::truncate_utf8_for_log(value, MAX_TEARDOWN_SUSPEND_REASON_BYTES)
+            .value
+    })
+}
+
+pub(crate) fn classify_teardown_suspend_status(
+    status: &tonic::Status,
+    endpoint_addr: &str,
+) -> NodeHeldTeardownSuspend {
+    let message = pplx_space_grpc_server::truncate_utf8_for_log(
+        status.message(),
+        MAX_TEARDOWN_SUSPEND_REASON_BYTES,
+    )
+    .value;
+    let detail = format!(
+        "node-api teardown suspend at {endpoint_addr} failed ({}): {message}",
+        status.code()
+    );
+    // Tonic turns channel request timeouts (`TimeoutExpired`) into
+    // `Code::Cancelled`, so treat `Cancelled` alongside `Unavailable` and
+    // `DeadlineExceeded` as retryable worker unreachability.
+    if matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    ) {
+        NodeHeldTeardownSuspend::WorkerUnreachable(detail)
+    } else {
+        NodeHeldTeardownSuspend::Unrecoverable(detail)
+    }
+}
+
+/// Issue one bounded `PrepareTeardownSuspend(BeginOrJoin)` RPC with
+/// `x-space-suspend-trigger: system` against `target`.
+pub async fn prepare_teardown_suspend_once<A>(
+    substrate: &A,
+    target: &NodeApiTarget<'_>,
+    sandbox_id: SandboxId,
+    execution_generation: Option<ExecutionGeneration>,
+    rpc_timeout: Duration,
+) -> NodeHeldTeardownSuspend
+where
+    A: SubstrateAdapter + ?Sized,
+{
+    let Some(execution_generation) = execution_generation else {
+        return NodeHeldTeardownSuspend::Unrecoverable(
+            "missing execution generation for teardown suspend".to_string(),
+        );
+    };
+    let probe = async {
+        let (endpoint_addr, mut client) =
+            match connect_node_api_client_for_target(substrate, target, rpc_timeout).await {
+                Ok(connected) => connected,
+                Err(error) => {
+                    return NodeHeldTeardownSuspend::WorkerUnreachable(format!(
+                        "holding node-api unreachable: {error}"
+                    ));
+                }
+            };
+
+        let mut request = tonic::Request::new(
+            pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendRequest {
+                sandbox_id: sandbox_id.to_string(),
+                execution_generation: execution_generation.get(),
+                action: pplx_space_sbx_mgr_client::proto::TeardownSuspendAction::BeginOrJoin as i32,
+            },
+        );
+        request.metadata_mut().insert(
+            SUSPEND_TRIGGER_METADATA,
+            tonic::metadata::MetadataValue::from_static("system"),
+        );
+
+        match client
+            .prepare_teardown_suspend(request)
+            .await
+            .map(tonic::Response::into_inner)
+        {
+            Ok(response) => classify_teardown_suspend_response(response, &endpoint_addr),
+            Err(status) => classify_teardown_suspend_status(&status, &endpoint_addr),
+        }
+    };
+
+    match tokio::time::timeout(rpc_timeout, probe).await {
+        Ok(outcome) => outcome,
+        Err(_) => NodeHeldTeardownSuspend::WorkerUnreachable(format!(
+            "node-api teardown suspend timed out after {rpc_timeout:?}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

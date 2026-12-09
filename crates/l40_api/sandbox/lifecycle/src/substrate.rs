@@ -1527,6 +1527,90 @@ impl SubstrateAdapter for Substrate {
             Inner::Kubernetes(substrate) => substrate.list_inventory_nodes(role_filter).await,
         }
     }
+
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        live_lifecycles: &[&str],
+        pending_lifecycles: &[&str],
+        pending_stale_after: Duration,
+    ) -> Result<Option<Vec<NodeHeldExecutionlessSandbox>>, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate
+                    .list_node_held_executionless_sandboxes(
+                        live_lifecycles,
+                        pending_lifecycles,
+                        pending_stale_after,
+                    )
+                    .await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate
+                    .list_node_held_executionless_sandboxes(
+                        live_lifecycles,
+                        pending_lifecycles,
+                        pending_stale_after,
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn verify_node_held_execution_absent(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+    ) -> Result<NodeHeldAbsenceVerdict, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate.verify_node_held_execution_absent(candidate).await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate.verify_node_held_execution_absent(candidate).await
+            }
+        }
+    }
+
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        rpc_timeout: Duration,
+    ) -> Result<NodeHeldTeardownSuspend, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate
+                    .prepare_node_held_teardown_suspend(candidate, rpc_timeout)
+                    .await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate
+                    .prepare_node_held_teardown_suspend(candidate, rpc_timeout)
+                    .await
+            }
+        }
+    }
+
+    async fn finish_node_held_settlement(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        terminated_pod_to_clean: Option<&TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate
+                    .finish_node_held_settlement(candidate, terminated_pod_to_clean)
+                    .await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate
+                    .finish_node_held_settlement(candidate, terminated_pod_to_clean)
+                    .await
+            }
+        }
+    }
 }
 
 /// `RuntimeClient::call`'s tests, which run it against a Direct `Substrate`.

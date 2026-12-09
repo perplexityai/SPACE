@@ -1212,4 +1212,44 @@ impl SubstrateAdapter for KubernetesSubstrate {
         }
         Ok(Some(dedupe_inventory_entries(candidates)))
     }
+
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        live_lifecycles: &[&str],
+        pending_lifecycles: &[&str],
+        pending_stale_after: Duration,
+    ) -> Result<Option<Vec<pplx_space_substrate::NodeHeldExecutionlessSandbox>>, SubstrateError>
+    {
+        self.list_node_held_executionless_sandboxes_impl(
+            live_lifecycles,
+            pending_lifecycles,
+            pending_stale_after,
+        )
+        .await
+    }
+
+    async fn verify_node_held_execution_absent(
+        &self,
+        candidate: &pplx_space_substrate::NodeHeldExecutionlessSandbox,
+    ) -> Result<pplx_space_substrate::NodeHeldAbsenceVerdict, SubstrateError> {
+        self.verify_node_held_execution_absent_impl(candidate).await
+    }
+
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        candidate: &pplx_space_substrate::NodeHeldExecutionlessSandbox,
+        rpc_timeout: Duration,
+    ) -> Result<pplx_space_substrate::NodeHeldTeardownSuspend, SubstrateError> {
+        self.prepare_node_held_teardown_suspend_impl(candidate, rpc_timeout)
+            .await
+    }
+
+    async fn finish_node_held_settlement(
+        &self,
+        candidate: &pplx_space_substrate::NodeHeldExecutionlessSandbox,
+        terminated_pod_to_clean: Option<&pplx_space_substrate::TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError> {
+        self.finish_node_held_settlement_impl(candidate, terminated_pod_to_clean)
+            .await
+    }
 }
