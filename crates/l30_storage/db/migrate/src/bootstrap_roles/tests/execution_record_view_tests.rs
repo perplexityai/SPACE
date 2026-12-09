@@ -936,7 +936,8 @@ async fn invoker_views_check_the_callers_privileges_on_view_and_base() -> TestRe
              id, pod_name, pod_namespace, pod_uid, pod_ip, state, created_at,
              updated_at, terminated_at, activation_attempt_id,
              activation_attempt_expires_at, activation_attempt_target_state,
-             route_activation_id, materialized_at
+             route_activation_id, materialized_at, runtime_upgrade_operation_id,
+             runtime_upgrade_target_environment_ref, runtime_upgrade_authorization_id
          ) ON sandbox_execution_records FROM space_credmgr"
     ))
     .execute(&mut *tx)

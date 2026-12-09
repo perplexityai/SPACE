@@ -107,7 +107,7 @@ pub enum SetEnvironmentStateError {
     BlockRequiresDefault(EnvironmentReference),
     #[error("environment {0}'s memory is retired and it can't become allowed")]
     MemoryRetired(EnvironmentReference),
-    #[error("environment {0} is retired and must stay blocked")]
+    #[error("environment {0} is retired and its state can't be modified")]
     Retired(EnvironmentReference),
     #[error(transparent)]
     Database(#[from] DbError),
@@ -308,27 +308,25 @@ where
         }
         _ => {}
     }
-    if state != RuntimeEnvironmentState::Blocked {
-        // Read only `memory_retired` and `retired_at`, never `state`, so an
-        // unknown stored `state` string can still be repaired by this write.
-        // `to_jsonb(s)` defaults both to false/NULL before their migrations run.
-        let flags = sqlx::query_as::<_, (bool, bool)>(sql!(
-            "SELECT COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE),
-                    (to_jsonb(s) ->> 'retired_at') IS NOT NULL
-             FROM runtime_environment_states s
-             WHERE s.environment_ref = $1"
-        ))
-        .bind(&environment_ref)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
-        if let Some((memory_retired, retired)) = flags {
-            if retired {
-                return Err(SetEnvironmentStateError::Retired(environment));
-            }
-            if state == RuntimeEnvironmentState::Allowed && memory_retired {
-                return Err(SetEnvironmentStateError::MemoryRetired(environment));
-            }
+    // Read only `memory_retired` and `retired_at`, never `state`, so an
+    // unknown stored `state` string can still be repaired by this write.
+    // `to_jsonb(s)` defaults both to false/NULL before their migrations run.
+    let flags = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "SELECT COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE),
+                (to_jsonb(s) ->> 'retired_at') IS NOT NULL
+         FROM runtime_environment_states s
+         WHERE s.environment_ref = $1"
+    ))
+    .bind(&environment_ref)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if let Some((memory_retired, retired)) = flags {
+        if retired {
+            return Err(SetEnvironmentStateError::Retired(environment));
+        }
+        if state == RuntimeEnvironmentState::Allowed && memory_retired {
+            return Err(SetEnvironmentStateError::MemoryRetired(environment));
         }
     }
     upsert_state(tx, &environment_ref, state, change).await?;

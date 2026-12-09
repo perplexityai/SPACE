@@ -794,7 +794,7 @@ async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversi
     ));
     assert_eq!(get_generation(p).await?, gen_after);
 
-    // State transitions off blocked on a retired environment are refused; blocked stays allowed.
+    // Any state write on a retired environment (including blocked) is refused and leaves generation unchanged.
     assert!(matches!(
         set_state_committed(p, e1, S::Deprecated).await,
         Err(SetEnvironmentStateError::Retired(env)) if env == e1
@@ -803,7 +803,11 @@ async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversi
         set_state_committed(p, e1, S::Allowed).await,
         Err(SetEnvironmentStateError::Retired(env)) if env == e1
     ));
-    assert_eq!(set_state_committed(p, e1, S::Blocked).await?, gen_after + 1);
+    assert!(matches!(
+        set_state_committed(p, e1, S::Blocked).await,
+        Err(SetEnvironmentStateError::Retired(env)) if env == e1
+    ));
+    assert_eq!(get_generation(p).await?, gen_after);
 
     // Pre-migration schema -> SchemaNotMigrated.
     let e4 = environment(4);
