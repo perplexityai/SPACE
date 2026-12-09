@@ -277,7 +277,7 @@ fn resolve_built_release_id(
         .into_iter()
         .partition(|r| prior_ids.contains(&r.id));
     let tags_match_request = |row: &TemplateReleaseRow| {
-        !(job.drill && has_non_digest_tags(&row.tags))
+        !(job.drill && has_non_digest_tags(&row.tags, &row.content_hash))
             && job
                 .publish_tags
                 .iter()
