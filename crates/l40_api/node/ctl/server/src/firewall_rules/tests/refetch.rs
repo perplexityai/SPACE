@@ -83,11 +83,11 @@ async fn a_refetch_syncs_only_what_node_manager_has_not_accepted() {
 /// Catches a refused ruleset that a refetch never syncs again, or syncs
 /// before its backoff is due, a backoff that doesn't double or isn't capped,
 /// a refusal's pending round left unasked inside the backoff, and a round too
-/// old to ask that retries the trial anyway.
+/// old to ask, or about another generation, that retries the trial anyway.
 #[tokio::test(start_paused = true)]
 async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
     let mut node = Node::refetching();
-    let (a, sync_a) = assigned(1, "revision A");
+    let (a, sync_a) = assigned(2, "revision A");
 
     node.fetch().await.send(Ok(a.clone())).unwrap();
     let (request, reply) = node.sync().await;
@@ -134,24 +134,30 @@ async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
     // it, since node-manager answers it only alongside the delivery.
     let refused_at = Instant::now();
     let mut a_asked = a.clone();
-    a_asked.pending_round = Some(round(8, 1, Duration::ZERO));
+    a_asked.pending_round = Some(round(8, 2, Duration::ZERO));
     node.refetch(refused_at).await.send(Ok(a_asked)).unwrap();
     let (request, reply) = node.sync().await;
     assert_eq!(
         request,
         node_manager::SyncFirewallRulesRequest {
-            question: asking(8, 1).question,
+            question: asking(8, 2).question,
             ..sync_a
         }
     );
     reply.send(refused()).unwrap();
 
-    // A round left pending past its window isn't asked, so it brings nothing
-    // forward: the next hop is the next refetch's Fetch, not a Sync.
-    let mut a_stale = a;
-    a_stale.pending_round = Some(round(9, 1, Duration::from_secs(3600)));
-    let since = Instant::now();
-    node.refetch(since).await.send(Ok(a_stale)).unwrap();
+    // A round left pending past its window isn't asked, and node-manager
+    // answers one about an earlier generation, as an abort leaves, only after
+    // the trial, with no observation: neither brings anything forward, so the
+    // next hop is the next refetch's Fetch, not a Sync.
+    let mut a_stale = a.clone();
+    a_stale.pending_round = Some(round(9, 2, Duration::from_secs(3600)));
+    let mut a_earlier = a;
+    a_earlier.pending_round = Some(round(10, 1, Duration::ZERO));
+    for fetched in [a_stale, a_earlier] {
+        let since = Instant::now();
+        node.refetch(since).await.send(Ok(fetched)).unwrap();
+    }
     let since = Instant::now();
     node.refetch(since).await;
 }
@@ -303,9 +309,10 @@ async fn a_refetch_never_overlaps_a_pass_and_a_wake_during_one_adds_one_pass() {
     node.refetch(since).await.send(Ok(a)).unwrap();
 }
 
-/// Catches a refetch's retries that run at a wake's cap through an outage,
-/// that skip the unchanged check once a Fetch is answered, and a wake during
-/// their wait that doesn't end it or doesn't deliver.
+/// Catches a refetch's retries that run at a wake's cap through an outage, or
+/// wait past the period, or all exactly the period, at its cap, that skip the
+/// unchanged check once a Fetch is answered, and a wake during their wait that
+/// doesn't end it or doesn't deliver.
 #[tokio::test(start_paused = true)]
 async fn a_refetch_retries_up_to_its_period_until_a_wake() {
     let mut node = Node::refetching();
@@ -316,18 +323,31 @@ async fn a_refetch_retries_up_to_its_period_until_a_wake() {
 
     let since = Instant::now();
     let mut fetch = node.refetch(since).await;
-    let mut longest = Duration::ZERO;
-    for _ in 0..12 {
+    let mut waits = Vec::new();
+    for _ in 0..20 {
         fetch
             .send(Err(Status::unavailable("cluster API down")))
             .unwrap();
         let failed_at = Instant::now();
         fetch = node.fetch().await;
-        longest = longest.max(failed_at.elapsed());
+        waits.push(failed_at.elapsed());
     }
+    // 1 s doubling reaches the period by the eighth retry; from there each
+    // waits within a fifth below it.
+    let at_cap = &waits[7..];
     assert!(
-        longest > FETCH_RETRY_MAX && longest <= PERIOD * 6 / 5,
-        "longest wait {longest:?}"
+        waits.iter().max() > Some(&FETCH_RETRY_MAX),
+        "waits {waits:?}"
+    );
+    assert!(
+        at_cap
+            .iter()
+            .all(|wait| (PERIOD * 4 / 5..=PERIOD).contains(wait)),
+        "waits {waits:?}"
+    );
+    assert!(
+        at_cap.iter().any(|wait| *wait < PERIOD),
+        "every wait at the cap was exactly the period"
     );
     // Answered unchanged, it ends with no Sync.
     fetch.send(Ok(a.clone())).unwrap();

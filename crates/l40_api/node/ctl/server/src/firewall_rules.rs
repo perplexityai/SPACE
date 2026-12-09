@@ -358,11 +358,19 @@ impl Refetch {
 /// `period`, plus or minus up to `1 / fraction` of it, uniformly, so workers
 /// started together drift apart.
 fn jittered(period: Duration, fraction: u32) -> Duration {
+    jittered_up_to(period, fraction, Duration::MAX)
+}
+
+/// [`jittered`], drawn only from the part of its range not past `max`, so a
+/// wait at the cap still spreads out below it.
+fn jittered_up_to(period: Duration, fraction: u32, max: Duration) -> Duration {
     // Whole milliseconds keep this integer-only; the period is at most a day.
-    let spread = u64::try_from((period / fraction).as_millis()).unwrap_or(u64::MAX);
-    let offset = rand::rng().random_range(0..=spread.saturating_mul(2));
-    let early = period.saturating_sub(Duration::from_millis(spread));
-    early.saturating_add(Duration::from_millis(offset))
+    let spread =
+        Duration::from_millis(u64::try_from((period / fraction).as_millis()).unwrap_or(u64::MAX));
+    let early = period.saturating_sub(spread).min(max);
+    let late = period.saturating_add(spread).min(max);
+    let width = u64::try_from((late - early).as_millis()).unwrap_or(u64::MAX);
+    early.saturating_add(Duration::from_millis(rand::rng().random_range(0..=width)))
 }
 
 /// Start the delivery task, which fetches once at start, on each wake and per
@@ -401,10 +409,14 @@ pub(crate) fn spawn(
                 repeat = true;
                 // Refetches retry jittered, and only as often as they come, so
                 // an outage costs each worker one Fetch a period and their
-                // refetches stay spread out.
+                // refetches stay spread out; the jitter never waits past the
+                // period.
                 let (wait, retry_max) = match cause {
                     Cause::Wake => (retry_in, FETCH_RETRY_MAX),
-                    Cause::Timer => (jittered(retry_in, 5), refetch.retry_max()),
+                    Cause::Timer => {
+                        let retry_max = refetch.retry_max();
+                        (jittered_up_to(retry_in, 5, retry_max), retry_max)
+                    }
                 };
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
@@ -712,6 +724,8 @@ async fn deliver<H: Hops>(
             return Err(Unanswered("fetch", error));
         }
     };
+    // Read once, so the Sync asks what admitted it, with the budget that did.
+    let question = Question::asked(pending_round);
     let assignment = match cause {
         Cause::Wake => assignment,
         Cause::Timer => {
@@ -726,16 +740,25 @@ async fn deliver<H: Hops>(
                 // A question still goes, alone, so no delivery restarts the pass.
                 Some(Recall::Accepted) => None,
                 // node-manager answers a refused generation's question only
-                // with its delivery, so a question this pass asks brings the
-                // delivery forward; a round too old to ask doesn't.
-                Some(Recall::Refused) if Question::asked(pending_round).is_none() => {
-                    return Ok(());
+                // with its delivery, so a question this pass asks about that
+                // generation brings the delivery forward; a round too old to
+                // ask, or one about another generation, as an abort leaves,
+                // doesn't.
+                Some(Recall::Refused) => {
+                    let refused = assignment.as_ref().map(|it| it.generation);
+                    let about_it = question
+                        .as_ref()
+                        .is_some_and(|(asked, _)| Some(asked.generation) == refused);
+                    if !about_it {
+                        return Ok(());
+                    }
+                    assignment
                 }
                 _ => assignment,
             }
         }
     };
-    sync_and_report(hops, reporting, node_id, assignment, pending_round).await
+    sync_and_report(hops, reporting, node_id, assignment, question).await
 }
 
 /// Sync what a Fetch answered and report node-manager's answer to its round.
@@ -749,9 +772,8 @@ async fn sync_and_report(
     reporting: Report,
     node_id: String,
     assignment: Option<FirewallRulesAssignment>,
-    pending_round: Option<FirewallRulesPendingRound>,
+    question: Option<(Question, Duration)>,
 ) -> Result<(), Unanswered> {
-    let question = Question::asked(pending_round);
     // No assignment leaves local state alone; one to an empty revision doesn't.
     if assignment.is_none() && question.is_none() {
         return Ok(());
