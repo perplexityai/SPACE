@@ -349,7 +349,7 @@ fn observe_blocking(
         reached.extend(read);
     }
     reader.host.observed();
-    let (mut census, mut changed) = finalize(pool, &reached, &mut slots);
+    let (mut census, mut changed) = finalize(pool, &mut reached, &mut slots);
     let (mut reread, mut passed) = (0, 0);
     let stop = loop {
         if changed.is_empty() {
@@ -384,7 +384,7 @@ fn observe_blocking(
             reached.extend(read);
         }
         reader.host.observed();
-        (census, changed) = finalize(pool, &reached, &mut slots);
+        (census, changed) = finalize(pool, &mut reached, &mut slots);
     };
     let unconfirmed = SlotOutcome::Unknown(Unknown::Unconfirmed);
     let provisional = (reached.iter())
@@ -443,10 +443,10 @@ fn read(
 
 /// Judges the census on a final inventory, and leaves a reading only if its
 /// slot and namespace are still the ones read; with the record there of each
-/// slot gap a reread could close.
+/// slot gap a reread could close. Releases each reading no later check uses.
 fn finalize(
     pool: &NetworkPool,
-    reached: &[Reached],
+    reached: &mut Vec<Reached>,
     slots: &mut Vec<SlotEvidence>,
 ) -> (Census, Vec<SlotRecord>) {
     let now = pool.all_records().ok();
@@ -459,7 +459,9 @@ fn finalize(
     // its entry has since gone, and whether a reread could find it standing:
     // only a pinned reading's namespace is known to have changed.
     let mut readings = HashMap::with_capacity(reached.len());
-    for slot in reached {
+    // Kept while it still stands, or still says how its eligible slot reads.
+    let mut kept = Vec::with_capacity(reached.len());
+    for slot in reached.iter() {
         let slot_id = slot.record.info.slot;
         let same_record = by_slot
             .get(&slot_id)
@@ -481,6 +483,15 @@ fn finalize(
         if same_record {
             readings.insert(slot_id, (slot.index, stands, gone, changed));
         }
+        let eligible_now = by_slot
+            .get(&slot_id)
+            .is_some_and(|now| eligible(now.state, now.health, &now.info.sandbox_id));
+        kept.push(same_record && (stands || eligible_now));
+    }
+    // An unread inventory says nothing of any reading.
+    if now.is_some() {
+        let mut kept = kept.into_iter();
+        reached.retain(|_| kept.next().unwrap_or(true));
     }
     let Some(now) = now else {
         let gaps = vec![CensusGap::InventoryFailed];
