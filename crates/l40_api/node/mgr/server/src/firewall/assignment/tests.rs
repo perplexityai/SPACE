@@ -240,7 +240,8 @@ fn failed_write_publishes_nothing_and_lost_reply_replays() {
 
 /// Catches a store that stays authoritative after a replacement it can't
 /// prove durable, that acknowledges a retry by reading that replacement back,
-/// or that a reopen doesn't make available again.
+/// that a reopen trusts before syncing its directory, or that a reopen doesn't
+/// make available again.
 #[test]
 fn unsynced_replace_is_unavailable_until_reopened() {
     let (_dir, path) = record_path();
@@ -263,6 +264,12 @@ fn unsynced_replace_is_unavailable_until_reopened() {
         matches!(retry, Err(AcceptError::Unavailable(Unavailable))),
         "{retry:?}"
     );
+    store.current().unwrap_err();
+
+    artifact_fs::SYNC_DIRECTORY.set(|_| Err(std::io::Error::other("injected")));
+    let reopened = store.reopen();
+    artifact_fs::SYNC_DIRECTORY.set(std::fs::File::sync_all);
+    assert!(matches!(reopened, Err(OpenError::Sync(_))), "{reopened:?}");
     store.current().unwrap_err();
 
     store.reopen().unwrap();
