@@ -17,6 +17,7 @@ use crate::{
     cli::RuntimeUpgradeCommands,
 };
 
+pub(crate) mod build_runner;
 pub(crate) mod guards;
 mod records;
 mod state;
@@ -438,6 +439,7 @@ impl AdminClient {
                 self.upgrade_preflight_command(from, to, report_only, json)
                     .await
             }
+            RuntimeUpgradeCommands::Build(args) => self.upgrade_build_command(args).await,
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
         }
     }
@@ -1126,6 +1128,8 @@ fn render_preflight_report(report: &PreflightReport) -> String {
     out
 }
 
+#[cfg(test)]
+mod build_runner_tests;
 #[cfg(test)]
 mod guards_tests;
 #[cfg(test)]

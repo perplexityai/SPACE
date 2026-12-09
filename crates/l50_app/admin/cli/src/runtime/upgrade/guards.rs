@@ -117,6 +117,8 @@ pub(super) struct ReleaseWarmPoolRow {
 struct WireTemplateReleaseRow {
     id: Uuid,
     template_name: TemplateName,
+    #[serde(default)]
+    runtime: String,
     content_hash: String,
     tags: Vec<String>,
     #[serde(default)]
@@ -130,6 +132,7 @@ struct WireTemplateReleaseRow {
 pub(super) struct TemplateReleaseRow {
     pub(super) id: Uuid,
     pub(super) template_name: TemplateName,
+    pub(super) runtime: String,
     pub(super) content_hash: ContentHash,
     pub(super) raw_hash: String,
     pub(super) tags: Vec<String>,
@@ -157,6 +160,7 @@ impl TryFrom<WireTemplateReleaseRow> for TemplateReleaseRow {
         Ok(Self {
             id: wire.id,
             template_name: wire.template_name,
+            runtime: wire.runtime,
             content_hash,
             raw_hash: wire.content_hash,
             tags: wire.tags,
@@ -167,6 +171,10 @@ impl TryFrom<WireTemplateReleaseRow> for TemplateReleaseRow {
 }
 
 impl TemplateReleaseRow {
+    pub(super) fn is_firecracker(&self) -> bool {
+        self.runtime.is_empty() || self.runtime == "fc"
+    }
+
     pub(super) fn is_spelling_twin(&self, releases: &[Self]) -> bool {
         let Some(created_at) = self.created_at else {
             return false;
