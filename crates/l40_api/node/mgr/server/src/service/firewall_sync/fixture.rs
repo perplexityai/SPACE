@@ -35,6 +35,13 @@
 //! one of the record, or none without one, and keeps the slots' refusals when
 //! the record is still the armed node and generation.
 //!
+//! A replay of the accepted assignment, as decoded, is answered under the
+//! store's writer without the order, so it neither waits for a start nor
+//! holds one back, and still arms its pass as above. Every other delivery
+//! takes the order as before: the first acceptance, a new generation, an
+//! older one, another revision, another node's, one that doesn't decode, and
+//! any while the store is unavailable.
+//!
 //! An uncertain result, such as an inconclusive readback, a job that ended
 //! without a result or a store that can't confirm it, is only its slot's: the
 //! pass goes on, and the slot stays unproved until a redelivery reaches it. A
@@ -75,13 +82,14 @@
 //!   work: a start whose slot other work still holds, such as a revalidation
 //!   that raced its lease, reads it busy and is refused, as before. So is one
 //!   whose slot an apply of the pass still holds after shutdown dropped it.
-//! - An acceptance queued behind a slow start holds back every later start
-//!   until its delivery's deadline (node-ctl's 10 s, or up to 100 s with a
-//!   question), since the order queues readers behind a waiting writer. A
-//!   start still behind it after its wait is refused with "an acceptance is
-//!   still running". Held-back launches keep their lifecycle permits, so
-//!   launches beyond the lifecycle queue are rejected by lifecycle admission,
-//!   and a timed-out launch keeps its permit until it ends.
+//! - Any delivery but a replay, refused ones included, queued behind a slow
+//!   start holds back every later start until its delivery's deadline
+//!   (node-ctl's 10 s, or up to 100 s with a question), since the order
+//!   queues readers behind a waiting writer. A start still behind it after
+//!   its wait is refused with "an acceptance is still running". Held-back
+//!   launches keep their lifecycle permits, so launches beyond the lifecycle
+//!   queue are rejected by lifecycle admission, and a timed-out launch keeps
+//!   its permit until it ends.
 //! - The gate proves the slot as the VM process starts. A restore then loads
 //!   its snapshot and resumes, and a standalone boot boots, after the order is
 //!   released, so an assignment accepted in between reaches that guest only
@@ -173,8 +181,8 @@ pub(crate) struct FirewallSync {
     rounds: std::sync::Mutex<rounds::Rounds>,
     /// Held by each round's sweep, so sweeps read one at a time.
     sweeps: tokio::sync::Mutex<()>,
-    /// A gated start reads and an acceptance writes, so none lands between a
-    /// start's readback and its launch's outcome.
+    /// A gated start reads and every delivery but a replay writes, so no
+    /// acceptance lands between a start's readback and its launch's outcome.
     order: Arc<RwLock<()>>,
     /// Which slot the pass and which slots starts are applying.
     handoff: watch::Sender<Handoff>,
@@ -374,6 +382,29 @@ impl FirewallSync {
     ) -> Result<SyncFirewallRulesResponse, Status> {
         let revision_id = canonical_uuid("revision_id", &assignment.revision_id)?;
         let generation = assignment.generation;
+        let assignment = Arc::new(assignment);
+        // A replay takes no order. Its arm is in the same job, so a cancelled
+        // caller can't skip the rerun it asks for.
+        let (sync, delivered) = (self.clone(), assignment.clone());
+        let replayed = service
+            .off_runtime("answer firewall replay", move || {
+                let incoming = IncomingAssignment {
+                    node_id,
+                    generation,
+                    revision_id,
+                    document: &delivered.revision,
+                };
+                let replayed = sync.assignments.replays(node_id, incoming);
+                if replayed {
+                    sync.wanted
+                        .send_if_modified(|wanted| arm(wanted, node_id, generation));
+                }
+                Ok(replayed)
+            })
+            .await?;
+        if replayed {
+            return Ok(self.accepted(generation, Acceptance::Replayed).await);
+        }
         let incoming = (node_id, generation, revision_id);
         if let Some(install_refused) = self.trial(service, incoming, &assignment.revision).await? {
             return Ok(SyncFirewallRulesResponse {
@@ -408,20 +439,22 @@ impl FirewallSync {
                 Ok(Ok(acceptance))
             })
             .await?;
-        let acceptance = match acceptance {
-            Ok(acceptance) => acceptance,
-            Err(install_refused) => {
-                return Ok(SyncFirewallRulesResponse {
-                    install_refused,
-                    ..SyncFirewallRulesResponse::default()
-                });
-            }
-        };
+        match acceptance {
+            Ok(acceptance) => Ok(self.accepted(generation, acceptance).await),
+            Err(install_refused) => Ok(SyncFirewallRulesResponse {
+                install_refused,
+                ..SyncFirewallRulesResponse::default()
+            }),
+        }
+    }
+
+    /// The reply to a delivery of `generation` that `acceptance` answered.
+    async fn accepted(&self, generation: u64, acceptance: Acceptance) -> SyncFirewallRulesResponse {
         let acceptance = match acceptance {
             Acceptance::Committed => FirewallAssignmentAcceptance::Committed,
             Acceptance::Replayed => FirewallAssignmentAcceptance::Replayed,
         };
-        Ok(SyncFirewallRulesResponse {
+        SyncFirewallRulesResponse {
             accepted_generation: Some(generation),
             acceptance: acceptance.into(),
             // A reply describes one slot at most, never the node.
@@ -431,7 +464,7 @@ impl FirewallSync {
                 BoundSlots::All => None,
             },
             ..SyncFirewallRulesResponse::default()
-        })
+        }
     }
 
     /// Tries a generation `accept` could commit in a namespace no sandbox
