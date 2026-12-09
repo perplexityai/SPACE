@@ -627,8 +627,11 @@ The limits after them say what the checks don't prove.
    output names, reports `completed`, which needs
    `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` on: that proves every target
    applied the revision with no round pending, except those completion
-   skipped: pending ones whose node was removed, issued or not, left pending
-   with a `last_error` saying so. A fetch alone proves nothing.
+   skipped, each left pending with a `last_error` saying why: pending ones
+   whose node was removed, issued or not, and, with
+   `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` set, pending ones
+   never issued whose node has been offline that long, within that setting's
+   limits. A fetch alone proves nothing.
 
    A removed node's pending target is never leased again, holds no slot and
    doesn't hold completion, except an issued canary, which keeps the rollout
@@ -789,7 +792,12 @@ Three limits:
    until it returns or its node is removed, or for good once its check fails,
    as any failed target does, even if its node is removed later, so abort the
    rollout and start over; a check whose lease lapses for the last time while
-   its node is removed is left pending instead, so completion skips it.
+   its node is removed is left pending instead, so completion skips it. With
+   `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` set, completion
+   also skips a target never issued once its node has been offline that long,
+   unless more than a tenth of the targets would be skipped as offline or
+   fewer than half are online, as that setting says. Either skip counts in
+   `Skipped`, so step 2 fails and you start over.
 3. **Workers deleted before the start, and skipped targets.** A worker whose
    registration is deleted before the start isn't a target either, and a
    pending target whose node is removed before the completion is skipped,
