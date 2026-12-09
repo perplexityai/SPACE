@@ -150,7 +150,8 @@ async fn insert_pending_in(
          FROM unnest($3::uuid[]) AS subject_id
          ON CONFLICT (campaign_id, subject_kind, subject_id) DO UPDATE
          SET phase = EXCLUDED.phase,
-             last_error = NULL
+             last_error = NULL,
+             started = FALSE
          WHERE runtime_upgrade_items.phase = $5
            AND runtime_upgrade_items.attempts < $6"
     ))
@@ -809,6 +810,10 @@ pub async fn finish_item_phase(
     let pm = partial_move_error(outcome);
     let ur = unstarted_release_error(outcome);
     let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
+    let sets_started = matches!(
+        outcome,
+        ItemOutcome::Done | ItemOutcome::Retry(_) | ItemOutcome::Failed(_)
+    );
     let preserve_target_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
         !(TARGET_RECEIPT_EXACT.contains(&s)
             || TARGET_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p)))
@@ -822,6 +827,18 @@ pub async fn finish_item_phase(
          SET phase = CASE WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
                            AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
                           THEN $15 ELSE $5 END,
+             started = COALESCE(
+                 started
+                 OR $27
+                 OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
+                     AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
+                 OR ($11 IS NOT NULL AND last_error IS NOT NULL
+                     AND (last_error = $9
+                          OR starts_with(last_error, $10)
+                          OR last_error = ANY($21)
+                          OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p)))),
+                 FALSE
+             ),
              last_error = CASE
                  WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
                   AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
@@ -866,6 +883,7 @@ pub async fn finish_item_phase(
     .bind(downgrade_settled_receipt)
     .bind(NODELESS_RECEIPT_EXACT)
     .bind(NODELESS_RECEIPT_PREFIXES)
+    .bind(sets_started)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))
@@ -901,6 +919,7 @@ pub async fn redrive_expired(
                  WHEN last_error = ANY($12)
                    OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p)) THEN last_error
                  WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
+             started = TRUE,
              lease_token = NULL, lease_expires_at = NULL
          WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
          RETURNING phase"
@@ -943,6 +962,7 @@ pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u
                  WHEN last_error = ANY($8)
                    OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(last_error, p)) THEN last_error
                  WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
+             started = TRUE,
              lease_token = NULL,
              lease_expires_at = NULL
          WHERE phase = $1

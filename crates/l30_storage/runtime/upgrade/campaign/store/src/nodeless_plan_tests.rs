@@ -12,16 +12,19 @@ use uuid::Uuid;
 use crate::items::nodeless::{
     NODELESS_CANARY_AFTER, NODELESS_CANARY_FIRST, NODELESS_ROLLING_AFTER, NODELESS_ROLLING_FIRST,
 };
-use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
+use crate::items::receipts::STARTED_HOLD_PREFIX;
 use crate::nodeless_stranded::{
     PENDING_NODELESS_AFTER, PENDING_NODELESS_FIRST, pending_nodeless_subjects,
 };
 use crate::test_support::{CampaignSeed, insert_campaign};
 use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 
-const ITEMS: usize = 240;
-const SCALE: usize = 6;
+const HIST_ITEMS: usize = 180;
+const UNTOUCHED_SMALL: usize = 1_000;
+const UNTOUCHED_LARGE: usize = 10_000;
 const LIM: u32 = 8;
+const MAX_ROWS: f64 = 160.0;
+const MAX_GROWTH: f64 = 2.2;
 
 struct Measured(&'static str, &'static str, f64, String);
 
@@ -40,37 +43,44 @@ async fn seed_c(p: &PgPool, k: CampaignKind, s: u8, ph: CampaignPhase) -> TestRe
 
 #[tokio::test]
 async fn pending_nodeless_rolling_stays_bounded() -> TestResult {
-    assert_bounded_growth(CampaignPhase::Rolling, 2.2).await
+    assert_bounded_growth(CampaignPhase::Rolling).await
 }
 
 #[tokio::test]
 async fn pending_nodeless_canary_avoids_nested_rescans() -> TestResult {
-    assert_bounded_growth(CampaignPhase::Canary, 9.0).await
+    assert_bounded_growth(CampaignPhase::Canary).await
 }
 
-async fn assert_bounded_growth(phase: CampaignPhase, max_g: f64) -> TestResult {
-    let (s, l) = tokio::try_join!(measure(ITEMS, phase), measure(ITEMS * SCALE, phase))?;
+async fn assert_bounded_growth(phase: CampaignPhase) -> TestResult {
+    let (s, l) = tokio::try_join!(
+        measure(UNTOUCHED_SMALL, phase),
+        measure(UNTOUCHED_LARGE, phase),
+    )?;
     let (Some(s), Some(l)) = (s, l) else {
         return Ok(());
     };
     for (s, l) in s.iter().zip(&l) {
         let g = l.2 / s.2.max(1.0);
-        assert!(g <= max_g, "{phase:?} {} ({}): {g:.2}x:{}", s.0, s.1, l.3);
+        assert!(
+            g <= MAX_GROWTH,
+            "{phase:?} {} ({}): {g:.2}x:{}",
+            s.0,
+            s.1,
+            l.3
+        );
     }
     Ok(())
 }
 
-async fn measure(n: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measured>>> {
+async fn measure(untouched: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measured>>> {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(None);
     };
     let pool = &db.pool;
-    let fx = seed_fx(pool, n, phase).await?;
+    let fx = seed_fx(pool, untouched, phase).await?;
     let analyze = sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items");
     sqlx::query(analyze).execute(pool).await?;
     let is_can = phase == CampaignPhase::Canary;
-    let cap = (2 * (n / 4) + 160) as f64;
-    let max_r = if is_can { cap } else { 160.0 };
     let mut out = Vec::new();
     for (label, prep, exec) in cases(&fx, is_can) {
         for mode in PLAN_CACHE_MODES {
@@ -79,28 +89,32 @@ async fn measure(n: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measur
             let outline = plan.outline();
             let seq = outline.contains("Seq Scan on runtime_upgrade_items");
             assert!(!seq, "{label} ({mode}):{outline}");
-            let ok = r > 0.0 && r <= max_r && (!is_can || rep <= 64.0);
+            if is_can {
+                assert!(
+                    crate::plan_tests::uses_ordered_started_canary_index(&outline),
+                    "{label} ({mode}):{outline}"
+                );
+            }
+            let ok = r > 0.0 && r <= MAX_ROWS && (!is_can || rep <= 64.0);
             assert!(ok, "{label} ({mode}): {r}/{rep}:{outline}");
             out.push(Measured(label, mode, plan.blocks_touched(), outline));
         }
     }
-    if !is_can {
-        let sk = SubjectKind::Sandbox;
-        let p1 = pending_nodeless_subjects(pool, fx.mem.0, sk, None, LIM).await?;
-        let p2 = pending_nodeless_subjects(pool, fx.mem.0, sk, Some(fx.mem.1), LIM).await?;
-        let t = |p: &super::PendingNodelessPage| (p.gate_open, p.probed, p.subject_ids.len());
-        assert_eq!((t(&p1), t(&p2)), ((true, 8, 7), (true, 2, 2)));
-    }
+    let sk = SubjectKind::Sandbox;
+    let p1 = pending_nodeless_subjects(pool, fx.mem.0, sk, None, LIM).await?;
+    let p2 = pending_nodeless_subjects(pool, fx.mem.0, sk, Some(fx.mem.1), LIM).await?;
+    let t = |p: &super::PendingNodelessPage| (p.gate_open, p.probed, p.subject_ids.len());
+    assert_eq!((t(&p1), t(&p2)), ((true, 8, 7), (true, 2, 2)));
     Ok(Some(out))
 }
 
 fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
     let (ps, ifs) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
-    let (h, u) = (STARTED_HOLD_PREFIX, UNSTARTED_PREFIX);
+    let h = STARTED_HOLD_PREFIX;
     let pre = "uuid, text, text, text, text, text[], text, text, text, text, bigint";
     let pr = |s: &str, q: &str| format!("PREPARE plan_under_test({s}) AS {q}");
-    let s1 = format!("{pre}, text[], text, text[]");
-    let s2 = format!("{pre}, uuid, text[], text, text[]");
+    let s1 = format!("{pre}, text[], text[]");
+    let s2 = format!("{pre}, uuid, text[], text[]");
     let (pf, pa) = (
         pr(&s1, PENDING_NODELESS_FIRST),
         pr(&s2, PENDING_NODELESS_AFTER),
@@ -109,9 +123,9 @@ fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
         "'{ps}','{ifs}','completed',ARRAY['canary','rolling'],'canary','done','failed','{h}',{LIM}"
     );
     let ex = |a: String| format!("EXECUTE plan_under_test({a})");
-    let ef = |id: Uuid, s: &str, k: &str, sk: &str| ex(format!("'{id}','{s}',{m},{k},'{u}',{sk}"));
+    let ef = |id: Uuid, s: &str, k: &str, sk: &str| ex(format!("'{id}','{s}',{m},{k},{sk}"));
     let ea = |id: Uuid, s: &str, c: Uuid, k: &str, sk: &str| {
-        ex(format!("'{id}','{s}',{m},'{c}',{k},'{u}',{sk}"))
+        ex(format!("'{id}','{s}',{m},'{c}',{k},{sk}"))
     };
     let tk = "ARRAY['templates']";
     let mk = "ARRAY['sandbox_memory_drops']";
@@ -119,23 +133,16 @@ fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
     let ((ti, tc), (mi, mc)) = (fx.tpl, fx.mem);
     let lp = "uuid, text, bigint, text, bigint";
     let lb = format!("'{mi}','{ps}',{LIM},'{ifs}'");
-    let (ls1, ls2, ls3) = (
-        format!("{lp}, text, text"),
-        format!("{lp}, text, uuid, text"),
-        format!("{lp}, uuid"),
-    );
+    let ls3 = format!("{lp}, uuid");
     let lf = if is_can {
-        (
-            pr(&ls1, NODELESS_CANARY_FIRST),
-            ex(format!("{lb},1,'{u}','{h}'")),
-        )
+        (pr(lp, NODELESS_CANARY_FIRST), ex(format!("{lb},1")))
     } else {
         (pr(lp, NODELESS_ROLLING_FIRST), ex(format!("{lb},32")))
     };
     let la = if is_can {
         (
-            pr(&ls2, NODELESS_CANARY_AFTER),
-            ex(format!("{lb},1,'{u}','{mc}','{h}'")),
+            pr(&ls3, NODELESS_CANARY_AFTER),
+            ex(format!("{lb},1,'{mc}'")),
         )
     } else {
         (
@@ -154,22 +161,28 @@ fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
     ]
 }
 
-async fn seed_fx(pool: &PgPool, n: usize, phase: CampaignPhase) -> TestResult<Fx> {
+const fn uid(group: u8, seq: usize) -> Uuid {
+    Uuid::from_u128(
+        0x0194_0020_0000_7000_8000_0000_0000_0000 | ((group as u128) << 40) | (seq as u128),
+    )
+}
+
+async fn seed_fx(pool: &PgPool, untouched: usize, phase: CampaignPhase) -> TestResult<Fx> {
     let (tk, mk) = (CampaignKind::Templates, CampaignKind::SandboxMemoryDrops);
     let (tr, sb) = (SubjectKind::TemplateRelease, SubjectKind::Sandbox);
     let t_id = seed_c(pool, tk, 1, phase).await?;
     let m_id = seed_c(pool, mk, 2, phase).await?;
     let dh = phase != CampaignPhase::Canary;
-    let tp = seed_rows(pool, (t_id, tr), n, dh).await?;
-    let mp = seed_rows(pool, (m_id, sb), n, dh).await?;
-    seed_other(pool, (tk, tr), tp[0], n).await?;
-    seed_other(pool, (CampaignKind::Sandboxes, sb), mp[0], n).await?;
+    let tp = seed_rows(pool, (t_id, tr), 1, untouched, dh).await?;
+    let mp = seed_rows(pool, (m_id, sb), 2, untouched, dh).await?;
+    seed_other(pool, (tk, tr), 21, tp[0], HIST_ITEMS).await?;
+    seed_other(pool, (CampaignKind::Sandboxes, sb), 22, mp[0], HIST_ITEMS).await?;
     for bg in 0..4u8 {
         let ph = [CampaignPhase::Completed, CampaignPhase::Aborted][usize::from(bg % 2)];
         let c = seed_c(pool, mk, 100 + bg, ph).await?;
-        seed_rows(pool, (c, sb), ITEMS, true).await?;
+        seed_rows(pool, (c, sb), 40 + bg, 60, true).await?;
         let tc = seed_c(pool, tk, 120 + bg, ph).await?;
-        seed_rows(pool, (tc, tr), ITEMS, true).await?;
+        seed_rows(pool, (tc, tr), 60 + bg, 60, true).await?;
     }
     let (tpl, mem) = ((t_id, tp[tp.len() - 3]), (m_id, mp[mp.len() - 3]));
     Ok(Fx { tpl, mem })
@@ -178,18 +191,19 @@ async fn seed_fx(pool: &PgPool, n: usize, phase: CampaignPhase) -> TestResult<Fx
 async fn seed_rows(
     p: &PgPool,
     (c, sk): (CampaignId, SubjectKind),
-    n: usize,
+    group: u8,
+    untouched: usize,
     dh: bool,
 ) -> TestResult<Vec<Uuid>> {
-    let (hn, hist) = ((n * 3) / 4, if dh { "done" } else { "skipped" });
-    let mut ids: Vec<Uuid> = (0..n).map(|_| Uuid::now_v7()).collect();
-    ids.sort_unstable();
-    let ph: Vec<&str> = (0..n)
+    let (hn, hist) = (HIST_ITEMS, if dh { "done" } else { "skipped" });
+    let total = hn + untouched;
+    let ids: Vec<Uuid> = (0..total).map(|s| uid(group, s)).collect();
+    let ph: Vec<&str> = (0..total)
         .map(|i| if i < hn { hist } else { "pending" })
         .collect();
     let q = sql!(
-        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
-         SELECT $1, $2, u.id, u.p, CASE WHEN u.p = 'pending' THEN 0 ELSE 1 END,
+        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, started, attempts, last_error)
+         SELECT $1, $2, u.id, u.p, (u.p = 'done'), CASE WHEN u.p = 'pending' THEN 0 ELSE 1 END,
                 CASE WHEN u.p = 'skipped' THEN 'off source' ELSE NULL END
          FROM UNNEST($3::uuid[], $4::text[]) AS u(id, p)"
     );
@@ -206,18 +220,21 @@ async fn seed_rows(
 async fn seed_other(
     p: &PgPool,
     (k, sk): (CampaignKind, SubjectKind),
+    group: u8,
     sh: Uuid,
     n: usize,
 ) -> TestResult<()> {
-    let other = seed_c(p, k, 25, CampaignPhase::Rolling).await?;
+    let other = seed_c(p, k, group, CampaignPhase::Rolling).await?;
     let mut ids: Vec<Uuid> = std::iter::once(sh)
-        .chain((1..n).map(|_| Uuid::now_v7()))
+        .chain((1..n).map(|s| uid(group, s)))
         .collect();
     ids.sort_unstable();
-    let toks: Vec<Uuid> = (0..ids.len()).map(|_| Uuid::now_v7()).collect();
+    let toks: Vec<Uuid> = (0..ids.len())
+        .map(|s| uid(group.wrapping_add(80), s))
+        .collect();
     let q = sql!(
-        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, lease_token, lease_expires_at)
-         SELECT $1, $2, u.id, 'in_flight', 1, u.tok, clock_timestamp() + interval '10 minutes'
+        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, started, attempts, lease_token, lease_expires_at)
+         SELECT $1, $2, u.id, 'in_flight', FALSE, 1, u.tok, clock_timestamp() + interval '10 minutes'
          FROM UNNEST($3::uuid[], $4::uuid[]) AS u(id, tok)"
     );
     let _ = sqlx::query(q)

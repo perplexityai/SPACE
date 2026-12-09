@@ -30,20 +30,21 @@ use K::{SandboxForceRestarts as Fr, Templates as Tpl};
 use Ph::{Canary, Completed, Rolling};
 
 const ITEMS: usize = 240;
+const CANARY_UNTOUCHED_SMALL: usize = 1_000;
+const CANARY_UNTOUCHED_LARGE: usize = 10_000;
 const OTHER_CAMPAIGNS: u8 = 5;
 const SCALE: usize = 6;
 const PAGE_LIMIT: u32 = 8;
 const LEASE: Duration = Duration::from_secs(60);
 const MAX_BOUNDED_ROWS: f64 = 160.0;
 const MAX_CANARY_REP: f64 = 64.0;
-const MAX_CANARY_GROWTH: f64 = (SCALE as f64) * 1.5;
 const MAX_TARGET_ROWS: f64 = 400.0;
 const MAX_BOUNDED_GROWTH: f64 = 2.2;
 
 type Pair = (CampaignId, Uuid);
 type SbxCfg = (NodeId, NodeId, u8, u8, u8, bool);
-struct Case(&'static str, usize, String, String, f64, Option<f64>, f64);
-struct Measured(&'static str, &'static str, f64, f64, String);
+struct Case(&'static str, usize, String, String, f64, bool);
+struct Measured(&'static str, &'static str, f64, String);
 struct Cursors(CampaignId, Uuid, Uuid, Uuid, Uuid, Uuid, Vec<Uuid>);
 struct Fixture(String, (NodeId, NodeId), Pair, Pair, Cursors, Cursors);
 struct Row(Uuid, &'static str, i16, &'static str, Option<&'static str>);
@@ -67,7 +68,7 @@ async fn campaign_candidate_and_target_reads_stay_bounded_across_scale() -> Test
     let mut c0 = pool.acquire().await?.detach();
     let mut c1 = pool.acquire().await?.detach();
     let mut cg = pool.acquire().await?.detach();
-    let preps = prep_sql(&cases(&fx, ITEMS / 4));
+    let preps = prep_sql(&cases(&fx));
     let (pc, pg) = (
         format!("SET plan_cache_mode = {};\n{preps}", PLAN_CACHE_MODES[0]),
         format!("SET plan_cache_mode = {};\n{preps}", PLAN_CACHE_MODES[1]),
@@ -77,17 +78,20 @@ async fn campaign_candidate_and_target_reads_stay_bounded_across_scale() -> Test
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&pc))).execute(&mut c1),
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&pg))).execute(&mut cg),
     )?;
-    let small = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, ITEMS, false).await?;
+    let small = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, false).await?;
     grow(pool, &fx).await?;
     let re_pg = format!("DEALLOCATE ALL;\n{pg}");
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(&re_pg)))
         .execute(&mut cg)
         .await?;
-    let large = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, ITEMS * SCALE, true).await?;
+    let large = measure(pool, (&mut c0, &mut c1, &mut cg), &fx, true).await?;
     tokio::try_join!(c0.close(), c1.close(), cg.close())?;
-    for (Measured(lbl, mode, mg, sb, _), Measured(_, _, _, lb, out)) in small.iter().zip(&large) {
+    for (Measured(lbl, mode, sb, _), Measured(_, _, lb, out)) in small.iter().zip(&large) {
         let g = lb / sb.max(1.0);
-        assert!(g <= *mg, "{lbl} ({mode}): {g:.2}x>{mg:.2}x:{out}");
+        assert!(
+            g <= MAX_BOUNDED_GROWTH,
+            "{lbl} ({mode}): {g:.2}x>{MAX_BOUNDED_GROWTH:.2}x:{out}"
+        );
     }
     Ok(())
 }
@@ -96,7 +100,6 @@ async fn measure(
     pool: &PgPool,
     (c0, c1, cg): (&mut PgConnection, &mut PgConnection, &mut PgConnection),
     fx: &Fixture,
-    n_items: usize,
     verify_leases: bool,
 ) -> TestResult<Vec<Measured>> {
     let db = Db::from(pool.clone());
@@ -117,7 +120,7 @@ async fn measure(
         started_pending_target_sandboxes(pool, rid, k8s, &[], Some(r_st_tgt), PAGE_LIMIT).await?;
     assert!(t0.gate_open && t0.items.is_empty() && tt.items.len() == pl);
 
-    let all = cases(fx, n_items - (n_items * 3) / 4);
+    let all = cases(fx);
     let mid = all.len() / 2;
     let (mut out, hi, gn) = tokio::try_join!(
         explain_slice(c0, PLAN_CACHE_MODES[0], &all[..mid]),
@@ -146,20 +149,49 @@ async fn measure(
     Ok(out)
 }
 
+pub(super) fn uses_ordered_started_canary_index(tree: &str) -> bool {
+    let (mut stack, mut saw) = (Vec::<(usize, &str)>::new(), false);
+    for line in tree.lines().filter(|l| !l.is_empty()) {
+        let (indent, trimmed) = (line.len() - line.trim_start().len(), line.trim_start());
+        while stack.last().is_some_and(|(d, _)| *d >= indent) {
+            stack.pop();
+        }
+        let in_agg = stack.iter().any(|(_, n)| n.starts_with("Aggregate:"));
+        if !in_agg && trimmed.contains("idx_runtime_upgrade_items_started_canary") {
+            saw = true;
+            if trimmed.starts_with("Bitmap ") || stack.iter().any(|(_, n)| n.starts_with("Sort:")) {
+                return false;
+            }
+        }
+        stack.push((indent, trimmed));
+    }
+    saw
+}
+
 async fn explain_slice(
     conn: &mut PgConnection,
     mode: &'static str,
     slice: &[Case],
 ) -> TestResult<Vec<Measured>> {
     let mut out = Vec::with_capacity(slice.len());
-    for Case(lbl, _, _, exec, max_r, max_rep, max_g) in slice {
+    for Case(lbl, _, _, exec, max_r, can) in slice {
         let q = sqlx::AssertSqlSafe(sql!(exec.as_str()));
         let mut raw: serde_json::Value = sqlx::query_scalar(q).fetch_one(&mut *conn).await?;
         let p: PlanNode = serde_json::from_value(raw[0]["Plan"].take())?;
         let (rows, rep, tree) = (p.rows_handled(), p.repeated_rows_handled(), p.outline());
-        let ok = rows > 0.0 && rows <= *max_r && max_rep.is_none_or(|mr| rep <= mr);
+        assert!(
+            !tree.contains("Seq Scan on runtime_upgrade_items"),
+            "{lbl} ({mode}):{tree}"
+        );
+        if *can {
+            assert!(
+                uses_ordered_started_canary_index(&tree),
+                "{lbl} ({mode}):{tree}"
+            );
+        }
+        let ok = rows > 0.0 && rows <= *max_r && (!*can || rep <= MAX_CANARY_REP);
         assert!(ok, "{lbl} ({mode}): rows={rows}/{max_r} rep={rep}:{tree}");
-        out.push(Measured(lbl, mode, *max_g, p.blocks_touched(), tree));
+        out.push(Measured(lbl, mode, p.blocks_touched(), tree));
     }
     Ok(out)
 }
@@ -181,7 +213,7 @@ fn join_csv(parts: &[&str]) -> String {
     v.join(", ")
 }
 
-fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
+fn cases(fx: &Fixture) -> Vec<Case> {
     let lim = i64::from(PAGE_LIMIT);
     let ((rt_id, rt_c), (ct_id, ct_c), rs, cs) = (fx.2, fx.3, &fx.4, &fx.5);
     let (p, inf) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
@@ -210,13 +242,10 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
         "ARRAY['started','paused'], '{TARGET_START_FAILED_CLEANUP_PREFIX}', \
          '{TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX}', ARRAY['failed','quarantined']"
     );
-    let c_max = (2 * pend_n + 160) as f64;
     let nbr_t = format!("boolean, {bt}");
     let nbr_tl = format!("true, {bv}");
-    let nc_tl = format!("'{h_p}'");
     let (st_tl, sp_tl) = (format!("true, {r_tail}"), format!("false, {r_tail}"));
     let r5 = "uuid, text, bigint, text, bigint";
-    let c6 = "uuid, text, bigint, text, bigint, text";
     let tg_tl = "boolean, text[], text, text, text[], uuid, boolean, text";
     let (nbr_f, nbr_a) = (&*NODE_BOUND_ROLLING_FIRST, &*NODE_BOUND_ROLLING_AFTER);
     let (nbc_f, nbc_a) = (&*NODE_BOUND_CANARY_FIRST, &*NODE_BOUND_CANARY_AFTER);
@@ -224,22 +253,22 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
     let sql_f = [
         (r5, "", NODELESS_ROLLING_FIRST, NODELESS_ROLLING_AFTER),
         (r5, &*nbr_t, nbr_f, nbr_a),
-        (c6, "text", NODELESS_CANARY_FIRST, NODELESS_CANARY_AFTER),
+        (r5, "", NODELESS_CANARY_FIRST, NODELESS_CANARY_AFTER),
         (r5, &*nbr_t, nbc_f, nbc_a),
         (tt, tg_tl, spt, spt),
         (tt, tg_tl, spt, spt),
     ];
     let a0 = format!("'{}', '{p}', {lim}, '{inf}', 32", rt_id.0);
     let a1 = format!("'{}', '{p}', {lim}, '{inf}', 32", rs.0.0);
-    let a2 = format!("'{}', '{p}', {lim}, '{inf}', 1, '{u_p}'", ct_id.0);
+    let a2 = format!("'{}', '{p}', {lim}, '{inf}', 1", ct_id.0);
     let a3 = format!("'{}', '{p}', {lim}, '{inf}', 1", cs.0.0);
     let a4 = t_pfx("ARRAY['stopped','started','paused']");
     let a5 = t_pfx("ARRAY['stopped']");
     let arg_f = [
         (&a0, "", false, MAX_BOUNDED_ROWS),
         (&a1, &*nbr_tl, false, MAX_BOUNDED_ROWS),
-        (&a2, &*nc_tl, true, c_max),
-        (&a3, &*nbr_tl, true, c_max),
+        (&a2, "", true, MAX_BOUNDED_ROWS),
+        (&a3, &*nbr_tl, true, MAX_BOUNDED_ROWS),
         (&a4, &*st_tl, false, MAX_TARGET_ROWS),
         (&a5, &*sp_tl, false, MAX_TARGET_ROWS),
     ];
@@ -283,12 +312,11 @@ fn cases(fx: &Fixture, pend_n: usize) -> Vec<Case> {
                 let (u_t, b) = cur.map_or(("", f_sql), |_| ("uuid", a_sql));
                 (join_csv(&[ht, u_t, tt_s]), join_csv(&[ha, &c_s, ta]), b)
             };
-            let mg = [MAX_BOUNDED_GROWTH, MAX_CANARY_GROWTH][usize::from(can)];
             let pr = format!("PREPARE p_{pid}({types}) AS {body}");
             let ex = format!(
                 "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) EXECUTE p_{pid}({args})"
             );
-            Case(lbl, pid, pr, ex, mr, can.then_some(MAX_CANARY_REP), mg)
+            Case(lbl, pid, pr, ex, mr, can)
         })
         .collect()
 }
@@ -342,32 +370,41 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
 async fn grow(pool: &PgPool, fx: &Fixture) -> TestResult {
     let (done0, delta) = ((ITEMS * 3) / 4, ITEMS * (SCALE - 1));
     let (add_d, add_p, wu) = ((delta * 3) / 4, delta - (delta * 3) / 4, fx.1.0.as_uuid());
+    let can_p0 = CANARY_UNTOUCHED_SMALL - (ITEMS - done0);
+    let can_add_p = CANARY_UNTOUCHED_LARGE - CANARY_UNTOUCHED_SMALL;
     let mut tx = pool.begin().await?;
     sqlx::query(sql!("SET LOCAL session_replication_role = 'replica'"))
         .execute(&mut *tx)
         .await?;
-    for (cid, g, h) in [(fx.2.0, 1u8, "done"), (fx.3.0, 2u8, "skipped")] {
+    for (cid, g, h, p0, np) in [
+        (fx.2.0, 1u8, "done", 0, add_p),
+        (fx.3.0, 2u8, "skipped", can_p0, can_add_p),
+    ] {
         let mut ids: Vec<_> = (0..add_d).map(|s| uid(g, 0, done0 + s)).collect();
-        ids.extend((0..add_p).map(|s| uid(g, 2, s)));
-        ins_tpl(&mut tx, cid, &ids, add_d, h).await?;
+        ids.extend((0..np).map(|s| uid(g, 2, p0 + s)));
+        ins_items(&mut tx, cid, SubjectKind::TemplateRelease, &ids, add_d, h).await?;
     }
-    for (cid, g, fb, ok) in [(fx.4.0, 3u8, 1i16, true), (fx.5.0, 4u8, 5i16, false)] {
-        let mut ids: Vec<_> = (0..add_d).map(|s| uid(g, 0, done0 + s)).collect();
-        ids.extend((0..add_p).map(|s| uid(g, 2, s)));
-        let (d_ph, d_er) = if ok {
-            ("done", None)
+    let mut r_ids: Vec<_> = (0..add_d).map(|s| uid(3, 0, done0 + s)).collect();
+    r_ids.extend((0..add_p).map(|s| uid(3, 2, s)));
+    ins(&mut tx, fx.4.0.0, &r_ids, |i| {
+        if i < add_d {
+            Row(wu, "started", 2, "done", None)
         } else {
-            ("skipped", Some("already on target"))
-        };
-        ins(&mut tx, cid.0, &ids, |i| {
-            if i < add_d {
-                Row(wu, "started", 2, d_ph, d_er)
-            } else {
-                Row(wu, "started", fb, "pending", None)
-            }
-        })
-        .await?;
-    }
+            Row(wu, "started", 1, "pending", None)
+        }
+    })
+    .await?;
+    let mut c_ids: Vec<_> = (0..add_d).map(|s| uid(4, 0, done0 + s)).collect();
+    c_ids.extend((0..can_add_p).map(|s| uid(4, 2, can_p0 + s)));
+    ins_items(
+        &mut tx,
+        fx.5.0,
+        SubjectKind::Sandbox,
+        &c_ids,
+        add_d,
+        "skipped",
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -382,14 +419,19 @@ fn band_ids(g: u8) -> (Vec<Uuid>, usize, usize) {
 }
 
 async fn seed_tpl(c: &mut PgConnection, id: CampaignId, g: u8, h: &str) -> TestResult<Pair> {
-    let (ids, done, _) = band_ids(g);
-    ins_tpl(c, id, &ids, done, h).await?;
-    Ok((id, ids[ITEMS - 3]))
+    let (mut ids, done, pend_n) = band_ids(g);
+    let wrap = ids[ITEMS - 3];
+    if h == "skipped" {
+        ids.extend((0..(CANARY_UNTOUCHED_SMALL - pend_n)).map(|s| uid(g, 2, s)));
+    }
+    ins_items(c, id, SubjectKind::TemplateRelease, &ids, done, h).await?;
+    Ok((id, wrap))
 }
 
-async fn ins_tpl(
+async fn ins_items(
     c: &mut PgConnection,
     id: CampaignId,
+    sk: SubjectKind,
     ids: &[Uuid],
     d: usize,
     h: &str,
@@ -398,12 +440,12 @@ async fn ins_tpl(
         .map(|i| if i < d { h } else { "pending" })
         .collect();
     sqlx::query(sql!(
-        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
-         SELECT $1, $2, u.s_id, u.phase, CASE WHEN u.phase = 'pending' THEN 0 ELSE 1 END,
+        "INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, started, attempts, last_error)
+         SELECT $1, $2, u.s_id, u.phase, (u.phase = 'done'), CASE WHEN u.phase = 'pending' THEN 0 ELSE 1 END,
                 CASE WHEN u.phase = 'skipped' THEN 'already on target' ELSE NULL END
          FROM UNNEST($3::uuid[], $4::text[]) AS u(s_id, phase)"
     ))
-    .bind(id).bind(SubjectKind::TemplateRelease.as_str()).bind(ids).bind(&ph).execute(c).await?;
+    .bind(id).bind(sk.as_str()).bind(ids).bind(&ph).execute(c).await?;
     Ok(())
 }
 
@@ -431,6 +473,12 @@ async fn seed_sbx(c: &mut PgConnection, id: CampaignId, cfg: SbxCfg) -> TestResu
         }
     })
     .await?;
+    if !tail_on {
+        let extra: Vec<_> = (0..(CANARY_UNTOUCHED_SMALL - pend_n))
+            .map(|s| uid(g, 2, s))
+            .collect();
+        ins_items(c, id, SubjectKind::Sandbox, &extra, 0, "skipped").await?;
+    }
     let pend = &ids[done..];
     let wrap = pend[pend_n - 3];
     let pick = |k| if tail > 0 { pend[pend_n - k - 1] } else { wrap };
@@ -466,8 +514,9 @@ async fn ins(
              SELECT u.s_id, u.n_id, 'firecracker', '1.15.1', CASE u.ev WHEN 1 THEN env_lut.e1 WHEN 2 THEN env_lut.e2 ELSE env_lut.e5 END
              FROM env_lut, UNNEST($1::uuid[], $5::uuid[], $10::smallint[]) AS u(s_id, n_id, ev)
          )
-         INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, attempts, last_error)
-         SELECT $11, $12, u.s_id, u.ph, CASE WHEN u.ph <> 'pending' OR u.er IS NOT NULL THEN 1 ELSE 0 END, u.er
+         INSERT INTO runtime_upgrade_items (campaign_id, subject_kind, subject_id, phase, started, attempts, last_error)
+         SELECT $11, $12, u.s_id, u.ph, (u.ph = 'done' OR (u.ph = 'pending' AND u.er IS NOT NULL)),
+                CASE WHEN u.ph <> 'pending' OR u.er IS NOT NULL THEN 1 ELSE 0 END, u.er
          FROM UNNEST($1::uuid[], $13::text[], $14::text[]) AS u(s_id, ph, er)"
     ))
     .bind(ids).bind(SEED_USER_ID).bind(SEED_ORG_ID).bind(SubstrateKind::Kubernetes)
