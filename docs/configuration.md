@@ -669,6 +669,15 @@ The limits after them say what the checks don't prove.
    the rollout issued it, since a target's proof belongs to its node ID, not
    its instance.
 
+   First keep new machines out until step 4 is done: suspend the `Launch`
+   process of each Auto Scaling group below. A machine launched before that
+   still has to pass this step. If you start over, you can resume it
+   meanwhile, and suspend it again before this step.
+
+   ```sh
+   aws autoscaling suspend-processes --auto-scaling-group-name GROUP --scaling-processes Launch
+   ```
+
    Every Kubernetes Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and
    `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance that
    isn't `terminated`, stopped and standby ones included, in the Auto Scaling
@@ -678,15 +687,25 @@ The limits after them say what the checks don't prove.
    null, by the instance its Node's `providerID` names. An instance detached
    from one of those groups meets the same test.
 
-   Each listed node whose `role` is `worker` must also be one of that
-   rollout's targets, its `id` among the `node_id`s that
-   `firewall rollout items ROLLOUT_ID --json` prints, on an instance whose EC2
-   `LaunchTime` is before that item's `issued.issued_at`. Only a round issued
-   after the item can prove it, so that instance, running since before then,
-   is the one that proved it. `LaunchTime` is the instance's latest start, so
-   one stopped and started since fails, as does every worker registered after
-   the start: its node-manager may not have accepted the revision, as the
-   first limit below says.
+   Each listed node whose `role` is `worker` and whose `managed_by` is `k8s`
+   must also be one of that rollout's targets, its `id` among the `node_id`s
+   that `firewall rollout items ROLLOUT_ID --json` prints, on the instance its
+   Node's `providerID` names, whose EC2 `PrivateDnsName` is its
+   `k8s_node_name` and whose `LaunchTime` is before that item's
+   `issued.issued_at`. A node ID comes from its Node's name alone, and a Node
+   takes its name from its instance's private DNS name, which comes from the
+   primary private IP the instance keeps from launch until it's terminated,
+   stopped or not, and no other instance holds meanwhile. Only a round issued
+   after the item can prove it, so that instance, running under that name
+   since before then, is the only one that could have proved it: a replacement
+   launched earlier had its own name all along, and one launched later fails.
+   `LaunchTime` is the instance's latest start, so one stopped and started
+   since fails, as does every worker registered after the start: its
+   node-manager may not have accepted the revision, as the first limit below
+   says. A Direct worker, whose `managed_by` is `space`, is left out: the
+   Internal API refuses its node-ctl's Fetch for lack of Kubernetes node
+   claims, enrollment on or off, so turning enrollment off changes nothing it
+   enforces.
 
    Any other machine isn't covered: it may be left from a deleted
    registration, or have missed the revision, and serve launches on the rules
@@ -697,14 +716,14 @@ The limits after them say what the checks don't prove.
    still joining is listed once it registers, and then fails as any other
    listed worker does. A listed one passes once it's gone the same way, or
    once a new rollout targets it: turn the public API's back on and start
-   over. So a worker that joins between that rollout's start and step 4 forces
-   a start-over.
+   over. So a worker that joins between that rollout's start and the suspension
+   forces a start-over.
 
    If you went straight to step 2 because no live worker remained, there's no
    rollout to be a target of: every machine, listed or not, passes only once
-   it's gone as above, and a listed worker that is live means a push now has a
-   target, so start over. With `No rollouts.`, the check passes once no
-   machine above, listed or not, has
+   it's gone as above, and a listed Kubernetes worker that is live means a
+   push now has a target, so start over. With `No rollouts.`, the check passes
+   once no machine above, listed or not, has
    `/space/run/node-manager/firewall-assignment.json`, the record of the
    assignment its node-manager last accepted. Rollout history alone doesn't
    show that: only a rollout's issuance, completion or abort, or a Fetch of
@@ -712,7 +731,15 @@ The limits after them say what the checks don't prove.
    the firewall rules migration back and reapplying it clears the history and
    the assignments, not that record. A machine that has one passes only once
    it's gone as above, or once a new rollout targets it: start over.
-4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass.
+4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass. Wait
+   for the Internal API's Deployment rollout to finish with no old replicas
+   left, then resume each group's `Launch` process. A machine that joins from
+   then on can't fetch, so its node-manager accepts no assignment and its
+   launches go unchecked, as before the setting existed.
+
+   ```sh
+   aws autoscaling resume-processes --auto-scaling-group-name GROUP --scaling-processes Launch
+   ```
 
 Three limits:
 
