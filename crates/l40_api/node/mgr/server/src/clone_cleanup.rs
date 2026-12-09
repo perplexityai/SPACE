@@ -2,8 +2,8 @@
 //! Destruction requires both the original inode and a still-private root.
 //! Sharing a root revokes that authority: a cache peer could graft another
 //! sandbox's real directories beneath it without changing the root inode.
-//! The cache and run roots open as `CloneTree::open` opens them; a refused
-//! root is an `Io` error.
+//! The cache and run roots resolve as `CloneTree::open` resolves them; a
+//! refused root is an `Io` error.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -63,7 +63,7 @@ pub(crate) fn dispose_with_hook(
     after_pin: impl FnOnce(),
 ) -> Result<(), CloneDisposalError> {
     require_empty_run_directory(run, id)?;
-    let cache = trusted_paths::open_directory(cache).map_err(trusted_paths::io_error)?;
+    let cache = trusted_paths::resolve_directory(cache).map_err(trusted_paths::io_error)?;
     let root = match openat(&cache, id, DIRECTORY, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(nix::errno::Errno::ENOENT) => {
@@ -106,7 +106,7 @@ pub(crate) fn dispose_with_hook(
 }
 
 fn require_empty_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposalError> {
-    let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
+    let run = trusted_paths::resolve_directory(run).map_err(trusted_paths::io_error)?;
     let mut entries = match nix::dir::Dir::openat(&run, id, DIRECTORY, Mode::empty()) {
         Ok(entries) => entries,
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
@@ -124,7 +124,7 @@ fn require_empty_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposal
 }
 
 fn remove_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposalError> {
-    let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
+    let run = trusted_paths::resolve_directory(run).map_err(trusted_paths::io_error)?;
     // Cloning creates only an empty run directory, never a runtime. Do not
     // recursively remove an unexpected execution or follow a replacement.
     match unlinkat(&run, id, UnlinkatFlags::RemoveDir) {

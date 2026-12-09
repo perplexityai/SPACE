@@ -30,7 +30,7 @@ pub(super) fn directory(path: &Path, create: bool) -> io::Result<File> {
     }
     // /space may be an administrator-installed symlink. Everything beneath it,
     // including the shared cache prefix, must be walked without following links.
-    let cache = super::super::trusted_paths::open_directory(cache).map_err(io::Error::other)?;
+    let cache = super::super::trusted_paths::resolve_directory(cache).map_err(io::Error::other)?;
     if create {
         match mkdirat(&cache, name, Mode::from_bits_truncate(0o755)) {
             Ok(()) | Err(nix::errno::Errno::EEXIST) => {}

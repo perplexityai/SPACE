@@ -33,7 +33,7 @@ fn recorded_artifact_in(
         }
         Ok(_) => {}
     }
-    let directory = trusted_paths::open_directory(&directory_path)?;
+    let directory = trusted_paths::resolve_directory(&directory_path)?;
     let file = trusted_paths::open_regular_file(&directory, "metadata.json".as_ref())?;
     let mut bytes = Vec::new();
     file.take(1024 * 1024 + 1)

@@ -1,5 +1,7 @@
 use super::*;
+use std::io::Read as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use tonic::Code;
 
 #[test]
 fn privileged_sources_are_bound_to_the_sandbox_and_operation() {
@@ -89,7 +91,7 @@ fn directory_handle_survives_path_replacement() {
 }
 
 #[test]
-fn installation_symlink_is_followed_but_descendant_links_are_not() {
+fn installation_walk_follows_only_the_root_link_and_opens_no_earlier_component() {
     let temp = tempfile::tempdir().unwrap();
     let installed = temp.path().join("installed");
     let alias = temp.path().join("space");
@@ -101,20 +103,76 @@ fn installation_symlink_is_followed_but_descendant_links_are_not() {
         std::fs::Permissions::from_mode(0o775),
     )
     .unwrap();
+    let sandbox = installed.join("cache/searchable/sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(sandbox.join("metadata.json"), b"{}").unwrap();
+    // An ordinary user can look up names in this directory but cannot open
+    // it, so walking through it fails if the walk opens earlier components.
+    std::fs::set_permissions(
+        installed.join("cache/searchable"),
+        std::fs::Permissions::from_mode(0o111),
+    )
+    .unwrap();
     symlink(&installed, &alias).unwrap();
-    let owner = std::fs::symlink_metadata(&alias).unwrap().uid();
-    let opened = open_beneath_installation(&alias, Path::new("cache"), owner).unwrap();
-    assert_eq!(
-        opened.metadata().unwrap().ino(),
-        std::fs::metadata(installed.join("cache")).unwrap().ino()
-    );
     symlink(&installed, installed.join("escape")).unwrap();
-    for relative in ["escape/cache", "../installed", "/cache"] {
-        open_beneath_installation(&alias, Path::new(relative), owner).unwrap_err();
+    symlink(installed.join("cache"), installed.join("link")).unwrap();
+    let owner = std::fs::symlink_metadata(&alias).unwrap().uid();
+    for pin in [Pin::Open, Pin::Anchor] {
+        for (relative, expected) in [
+            ("", Ok(&installed)),
+            ("cache/searchable/sandbox", Ok(&sandbox)),
+            ("escape/cache", Err(Code::FailedPrecondition)),
+            ("link", Err(Code::FailedPrecondition)),
+            ("cache/absent/sandbox", Err(Code::NotFound)),
+            ("cache/absent", Err(Code::NotFound)),
+            ("../installed", Err(Code::InvalidArgument)),
+            ("/cache", Err(Code::InvalidArgument)),
+        ] {
+            let pinned = open_beneath_installation(&alias, Path::new(relative), owner, pin);
+            match expected {
+                Ok(directory) => {
+                    let pinned = pinned.unwrap();
+                    assert_eq!(
+                        pinned.metadata().unwrap().ino(),
+                        std::fs::metadata(directory).unwrap().ino(),
+                        "{pin:?} {relative}"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(
+                        OFlag::from_bits_truncate(
+                            nix::fcntl::fcntl(&pinned, nix::fcntl::FcntlArg::F_GETFL).unwrap()
+                        )
+                        .contains(OFlag::O_PATH),
+                        matches!(pin, Pin::Anchor),
+                        "{pin:?} {relative}"
+                    );
+                }
+                Err(code) => assert_eq!(pinned.unwrap_err().code(), code, "{pin:?} {relative}"),
+            }
+        }
+        let directory =
+            open_beneath_installation(&alias, Path::new("cache/searchable/sandbox"), owner, pin)
+                .unwrap();
+        let mut metadata = Vec::new();
+        open_regular_file(&directory, "metadata.json".as_ref())
+            .unwrap()
+            .read_to_end(&mut metadata)
+            .unwrap();
+        assert_eq!(metadata, b"{}", "{pin:?}");
     }
-    open_beneath_installation(&alias, Path::new("cache"), owner + 1).unwrap_err();
+    open_beneath_installation(&alias, Path::new("cache"), owner + 1, Pin::Open).unwrap_err();
     std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o777)).unwrap();
-    open_beneath_installation(&alias, Path::new("cache"), owner).unwrap_err();
+    // The root itself is opened for an empty `Open` walk and only resolved
+    // otherwise; both descriptors must report its mode.
+    for pin in [Pin::Open, Pin::Anchor] {
+        open_beneath_installation(&alias, Path::new(""), owner, pin).unwrap_err();
+    }
+    // Lets the temporary directory be removed.
+    std::fs::set_permissions(
+        installed.join("cache/searchable"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
 }
 #[test]
 fn bind_target_creation_rejects_links_and_keeps_existing_contents() {

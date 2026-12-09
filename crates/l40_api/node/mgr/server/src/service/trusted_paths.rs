@@ -2,7 +2,7 @@
 //! does not protect a subsequent pathname lookup from replacement.
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -16,6 +16,50 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
+
+/// Pins a directory without opening it. `O_PATH` skips the filesystem's open
+/// hook. btrfs's takes the directory's inode lock exclusively, so opening the
+/// shared sandbox cache directory queues behind every entry creation or removal
+/// in it, each of which can hold that lock while it waits for a transaction
+/// commit: seconds on a busy node.
+#[cfg(target_os = "linux")]
+const ANCHOR: OFlag = OFlag::O_PATH
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+// Without O_PATH an anchor is an ordinary directory descriptor.
+#[cfg(not(target_os = "linux"))]
+const ANCHOR: OFlag = DIRECTORY;
+
+/// A directory pinned only as the `dirfd` of `*at` calls beneath it. On Linux
+/// it is resolved but never opened, so it cannot be listed, synced, re-owned
+/// or passed to an ioctl; [`open_directory`] pins a directory for those.
+#[derive(Debug)]
+pub(crate) struct DirectoryAnchor(File);
+
+impl AsFd for DirectoryAnchor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// How a walk pins its last component. Every descriptor before that one only
+/// anchors the next lookup.
+#[derive(Clone, Copy, Debug)]
+enum Pin {
+    Open,
+    Anchor,
+}
+
+impl Pin {
+    /// The flags pinning a component that is last unless `more` follow it.
+    fn flags(self, more: bool) -> OFlag {
+        match (self, more) {
+            (Self::Open, false) => DIRECTORY,
+            (Self::Open, true) | (Self::Anchor, _) => ANCHOR,
+        }
+    }
+}
 
 fn path_error(error: impl std::fmt::Display) -> Status {
     Status::failed_precondition(format!("unsafe or unavailable privileged path: {error}"))
@@ -72,21 +116,39 @@ pub(crate) fn io_error(error: Status) -> io::Error {
 }
 
 pub(crate) fn open_directory(path: &Path) -> Result<File, Status> {
+    pin_directory(path, Pin::Open)
+}
+
+/// Pins `path` as [`open_directory`] does, for callers that only look up,
+/// create or remove names beneath it.
+pub(crate) fn resolve_directory(path: &Path) -> Result<DirectoryAnchor, Status> {
+    pin_directory(path, Pin::Anchor).map(DirectoryAnchor)
+}
+
+fn pin_directory(path: &Path, pin: Pin) -> Result<File, Status> {
     if !path.is_absolute() {
         return Err(Status::invalid_argument(
             "privileged directory must be absolute",
         ));
     }
     if let Ok(relative) = path.strip_prefix("/space") {
-        return open_beneath_installation(Path::new("/space"), relative, 0);
+        return open_beneath_installation(Path::new("/space"), relative, 0, pin);
     }
+    let relative = path.strip_prefix("/").map_err(path_error)?;
+    let flags = pin.flags(relative.components().next().is_some());
     walk_directory(
-        File::from(open(Path::new("/"), DIRECTORY, Mode::empty()).map_err(path_error)?),
-        path.strip_prefix("/").map_err(path_error)?,
+        File::from(open(Path::new("/"), flags, Mode::empty()).map_err(path_error)?),
+        relative,
+        pin,
     )
 }
 
-fn open_beneath_installation(root: &Path, relative: &Path, owner: u32) -> Result<File, Status> {
+fn open_beneath_installation(
+    root: &Path,
+    relative: &Path,
+    owner: u32,
+    pin: Pin,
+) -> Result<File, Status> {
     // /space is installed by the host administrator. Devboxes deliberately
     // point it into the administrator's persistent directory. Trust that fixed
     // root-owned entry, not caller-supplied symlinks beneath it. Cache children
@@ -95,31 +157,31 @@ fn open_beneath_installation(root: &Path, relative: &Path, owner: u32) -> Result
     if entry.uid() != owner || (!entry.is_symlink() && entry.mode() & 0o022 != 0) {
         return Err(path_error("installation root is not administrator-owned"));
     }
-    let directory =
-        File::from(open(root, DIRECTORY & !OFlag::O_NOFOLLOW, Mode::empty()).map_err(path_error)?);
+    let flags = pin.flags(relative.components().next().is_some()) & !OFlag::O_NOFOLLOW;
+    let directory = File::from(open(root, flags, Mode::empty()).map_err(path_error)?);
     let metadata = directory.metadata().map_err(path_error)?;
     if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
         return Err(path_error(
             "installation root is writable by group or others",
         ));
     }
-    walk_directory(directory, relative)
+    walk_directory(directory, relative, pin)
 }
 
-fn walk_directory(mut directory: File, relative: &Path) -> Result<File, Status> {
-    for component in relative.components() {
+fn walk_directory(mut directory: File, relative: &Path, pin: Pin) -> Result<File, Status> {
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
         match component {
             Component::Normal(name) => {
+                let flags = pin.flags(components.peek().is_some());
                 directory = File::from(
-                    openat(&directory, Path::new(name), DIRECTORY, Mode::empty()).map_err(
-                        |error| {
-                            if error == nix::errno::Errno::ENOENT {
-                                Status::not_found("privileged directory component is absent")
-                            } else {
-                                path_error(error)
-                            }
-                        },
-                    )?,
+                    openat(&directory, Path::new(name), flags, Mode::empty()).map_err(|error| {
+                        if error == nix::errno::Errno::ENOENT {
+                            Status::not_found("privileged directory component is absent")
+                        } else {
+                            path_error(error)
+                        }
+                    })?,
                 );
             }
             _ => {
@@ -133,10 +195,17 @@ fn walk_directory(mut directory: File, relative: &Path) -> Result<File, Status> 
 }
 
 pub(crate) fn create_directory(path: &Path) -> Result<File, Status> {
+    create_pinned_directory(path, Pin::Open)
+}
+
+fn create_pinned_directory(path: &Path, pin: Pin) -> Result<File, Status> {
     if path == Path::new("/") || path == Path::new("/space") {
-        return open_directory(path);
+        return pin_directory(path, pin);
     }
-    let parent = create_directory(path.parent().ok_or_else(|| path_error("missing parent"))?)?;
+    let parent = create_pinned_directory(
+        path.parent().ok_or_else(|| path_error("missing parent"))?,
+        Pin::Anchor,
+    )?;
     let name = path
         .file_name()
         .ok_or_else(|| path_error("missing directory name"))?;
@@ -144,13 +213,13 @@ pub(crate) fn create_directory(path: &Path) -> Result<File, Status> {
         Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
         Err(error) => return Err(path_error(error)),
     }
-    openat(&parent, name, DIRECTORY, Mode::empty())
+    openat(&parent, name, pin.flags(false), Mode::empty())
         .map(File::from)
         .map_err(path_error)
 }
 
 pub(super) fn permission_inode(path: &Path) -> Result<File, Status> {
-    let parent = open_directory(path.parent().ok_or_else(|| path_error("missing parent"))?)?;
+    let parent = resolve_directory(path.parent().ok_or_else(|| path_error("missing parent"))?)?;
     let name = path
         .file_name()
         .ok_or_else(|| path_error("missing file name"))?;
@@ -172,7 +241,10 @@ pub(super) fn permission_inode(path: &Path) -> Result<File, Status> {
     Ok(file)
 }
 
-pub(crate) fn open_regular_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
+pub(crate) fn open_regular_file(
+    directory: impl AsFd,
+    name: &std::ffi::OsStr,
+) -> Result<File, Status> {
     open_regular_file_with_flags(directory, name, OFlag::O_RDONLY)
 }
 
@@ -212,7 +284,7 @@ fn require_file_name(name: &std::ffi::OsStr) -> Result<(), Status> {
 }
 
 fn open_regular_file_with_flags(
-    directory: &File,
+    directory: impl AsFd,
     name: &std::ffi::OsStr,
     flags: OFlag,
 ) -> Result<File, Status> {

@@ -2,12 +2,13 @@
 //! Pin directories and regular source files without following links, create
 //! outputs exclusively, and keep every mutation relative to those descriptors.
 //! No recursive permission command or caller-controlled pathname reaches root.
-//! The cache and run roots open through `trusted_paths::open_directory`, which
-//! follows no symlinked component below the installation root: `O_NOFOLLOW` on
-//! the full path would check only the last one.
+//! The cache and run roots resolve through `trusted_paths::resolve_directory`,
+//! which follows no symlinked component below the installation root:
+//! `O_NOFOLLOW` on the full path would check only the last one.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -16,7 +17,7 @@ use nix::sys::stat::{Mode, fchmod, mkdirat};
 use nix::unistd::{Gid, fchown};
 
 use crate::proto::CloneDirectoryIdentity;
-use crate::service::trusted_paths;
+use crate::service::trusted_paths::{self, DirectoryAnchor};
 use pplx_space_artifact_model::SandboxArtifactMetadata;
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -25,7 +26,7 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_CLOEXEC);
 
 pub(crate) struct CloneTree {
-    cache: File,
+    cache: DirectoryAnchor,
     target_name: String,
     target: File,
     instance: File,
@@ -33,7 +34,7 @@ pub(crate) struct CloneTree {
     memory: File,
     execution: Option<File>,
     metadata: Option<SandboxArtifactMetadata>,
-    run: File,
+    run: DirectoryAnchor,
 }
 
 impl CloneTree {
@@ -46,7 +47,7 @@ impl CloneTree {
         target: &str,
         expected: &CloneDirectoryIdentity,
     ) -> io::Result<Self> {
-        let cache = trusted_paths::open_directory(cache).map_err(trusted_paths::io_error)?;
+        let cache = trusted_paths::resolve_directory(cache).map_err(trusted_paths::io_error)?;
         let target_name = target.to_owned();
         let target = directory(&cache, target)?;
         {
@@ -98,7 +99,7 @@ impl CloneTree {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
+        let run = trusted_paths::resolve_directory(run).map_err(trusted_paths::io_error)?;
         Ok(Self {
             cache,
             target_name,
@@ -164,11 +165,11 @@ impl CloneTree {
     }
 }
 
-fn directory(parent: &File, name: &str) -> io::Result<File> {
+fn directory(parent: &impl AsFd, name: &str) -> io::Result<File> {
     Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
 }
 
-fn create_directory(parent: &File, name: &str) -> io::Result<File> {
+fn create_directory(parent: &impl AsFd, name: &str) -> io::Result<File> {
     // Existing entries are never adopted for output. In particular, a planted
     // symlink must fail without changing its target's permissions or contents.
     mkdirat(parent, name, Mode::from_bits_truncate(0o700))?;
