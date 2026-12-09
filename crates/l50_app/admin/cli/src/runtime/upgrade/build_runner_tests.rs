@@ -405,6 +405,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             .await
             .contains("refusing build")
     );
+    assert!(err_s(c, &bcmd).await.contains("refusing build"));
     assert!(
         err_s(c, format!("guards cleanup --state-file {sf}"))
             .await
@@ -446,6 +447,34 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         err_s(c, format!("{bcmd} --dry-run"))
             .await
             .contains("page limit")
+    );
+    let old_ts = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(3))
+        .unwrap()
+        .to_string();
+    mock.lock().unwrap().listed = (0..50)
+        .map(|i| {
+            let state = if i % 2 == 0 {
+                Value::Null
+            } else {
+                json!("succeeded")
+            };
+            json!({"job_id": J_TWO, "state": state, "created_at": old_ts})
+        })
+        .collect();
+    assert_eq!(
+        rj(c, format!("{bcmd} --dry-run --json")).await["dry_run"],
+        true
+    );
+    mock.lock().unwrap().listed = vec![json!({"job_id": J_TWO, "state": "running"})];
+    let mut force_clear = seed_drill_job();
+    force_clear.submitted_at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_mins(23 * 60 + 30))
+        .unwrap();
+    upd(&store, |s| s.upsert_pending_build(force_clear));
+    assert_eq!(
+        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
+        1
     );
     mock.lock().unwrap().listed.clear();
     upd(&store, |s| s.target_environment = Some(E0.parse().unwrap()));

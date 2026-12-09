@@ -194,7 +194,6 @@ pub(super) fn api_error(status: u16, body: String) -> CliError {
     CliError::Api { status, body }
 }
 
-#[cfg(test)]
 pub(super) fn has_non_digest_tags(tags: &[String], release_digest: &ContentHash) -> bool {
     has_non_digest_tags_except(tags, release_digest, &BTreeSet::new())
 }
