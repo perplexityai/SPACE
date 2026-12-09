@@ -529,6 +529,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     ensure_drill!(origin == init_n, "same-node wake moved to {origin}");
     let (workers, pages, grps) = fetch_workers(ctx.client, org_id).await?;
     let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol_gen));
+    fleet.ensure_node(origin, "same-node")?;
     let (elig_n, ..) = fleet.dry_summary();
     let (cordon_origin, expect_cross, skip_reason) = match fleet.cross_node_plan(origin)? {
         Ok(cordon_origin) => (cordon_origin, true, None),
@@ -566,13 +567,22 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         ensure_drill!(dest != origin, "still on {origin}");
         let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
         Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol_gen)).ensure_node(dest, "destination")?;
-        ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
+        let post = ctx.client.fetch_upgrade_policy().await?;
+        ensure_drill!(
+            post.generation == pol_gen,
+            "policy changed during drill; retry"
+        );
+        ensure_target_executes(&post, env)?;
         let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
         verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
         dest
     } else {
-        fleet.ensure_node(origin, "same-node")?;
-        ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
+        let post = ctx.client.fetch_upgrade_policy().await?;
+        ensure_drill!(
+            post.generation == pol_gen,
+            "policy changed during drill; retry"
+        );
+        ensure_target_executes(&post, env)?;
         origin
     };
     let mut r = base_report(cl, ctx.store, env, tpl);
