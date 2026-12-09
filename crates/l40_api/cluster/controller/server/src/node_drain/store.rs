@@ -42,10 +42,11 @@ use pplx_space_rpc_contracts::node_drain_signals::{
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
 use pplx_space_sandbox_pod::EvacuationPlacement;
 use pplx_space_sandbox_store as sandbox_store;
-#[allow(unused_imports)]
+#[cfg(test)]
+use pplx_space_sandbox_store::drain::claim_stopped_evacuation;
 use pplx_space_sandbox_store::drain::{
-    self, StoppedEvacuationClaim, claim_evacuation_suspend, claim_stopped_evacuation,
-    record_stopped_evacuation_artifact, revert_evacuation_suspend_claim,
+    self, StoppedEvacuationClaim, claim_evacuation_suspend, record_stopped_evacuation_artifact,
+    revert_evacuation_suspend_claim,
 };
 use pplx_space_sandbox_store::evacuation_candidates::EvacuationCandidate;
 use pplx_space_sandbox_store::evacuation_restores::RestorePendingEvacuation;

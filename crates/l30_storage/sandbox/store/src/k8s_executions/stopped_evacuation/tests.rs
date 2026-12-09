@@ -209,7 +209,7 @@ async fn reserve_and_refresh_expired_upgrade_enforce_drain_residency_and_claim_g
             generation: 1,
             reserved: res,
             operation_id: op,
-            lease_ttl: LEASE_TTL,
+            lease_ttl,
         };
         assert!(run_refresh(pool, r).await?, "{case} refresh");
         r.reserved = attempt();

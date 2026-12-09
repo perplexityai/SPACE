@@ -1,6 +1,8 @@
 //! Postgres-backed coverage for stopped evacuations meeting unfinished
 //! stay-stopped runtime upgrades.
 
+use std::sync::atomic::Ordering::SeqCst;
+
 use pplx_space_db_test_fixtures::try_pg_test_db;
 
 use super::super::{Reconciler, ReconcilerConfig, noop::NoopInstanceTerminator};
@@ -18,9 +20,7 @@ fn upgrade_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
 
 fn refused_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     let sink = SubstrateSink::with_stopped_path(pool.clone(), enqueued(pin));
-    sink.stopped_path()
-        .abandon_fault
-        .store(1, std::sync::atomic::Ordering::SeqCst);
+    sink.stopped_path().abandon_fault.store(1, SeqCst);
     sink
 }
 
@@ -135,32 +135,21 @@ async fn upgrade_active(pool: &PgPool, sandbox: SandboxId) -> TestResult<Option<
         .map(|(a, _, _)| a))
 }
 
-fn assert_deferred(outcome: &StoppedEvacuationOutcome) {
+use StoppedEvacuationOutcome::{AwaitingDurableDisk, Deferred, Released, UpgradeAbandonRefused};
+
+fn assert_deferred(out: &StoppedEvacuationOutcome) {
+    assert!(matches!(out, Deferred { .. }), "{out:?}");
+}
+fn assert_awaiting(out: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
     assert!(
-        matches!(outcome, StoppedEvacuationOutcome::Deferred { .. }),
-        "{outcome:?}"
+        matches!(out, AwaitingDurableDisk { local_artifact_id } if *local_artifact_id == expected)
     );
 }
-
-fn assert_awaiting(outcome: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
-    assert!(matches!(
-        outcome,
-        StoppedEvacuationOutcome::AwaitingDurableDisk { local_artifact_id } if *local_artifact_id == expected
-    ));
+fn assert_released(out: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
+    assert!(matches!(out, Released { local_artifact_id } if *local_artifact_id == Some(expected)));
 }
-
-fn assert_released(outcome: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
-    assert!(matches!(
-        outcome,
-        StoppedEvacuationOutcome::Released { local_artifact_id } if *local_artifact_id == Some(expected)
-    ));
-}
-
-fn assert_refused(outcome: &StoppedEvacuationOutcome, expected_newly: bool) {
-    assert!(matches!(
-        outcome,
-        StoppedEvacuationOutcome::UpgradeAbandonRefused { newly_refused, .. } if *newly_refused == expected_newly
-    ));
+fn assert_refused(out: &StoppedEvacuationOutcome, newly: bool) {
+    assert!(matches!(out, UpgradeAbandonRefused { newly_refused, .. } if *newly_refused == newly));
 }
 
 async fn ready_disk_backup(pool: &PgPool, sb: SandboxId, pin: LocalArtifactId) -> TestResult {
@@ -339,29 +328,22 @@ async fn an_undrained_node_never_settles_an_expired_upgrade() -> TestResult {
 
     // An undrain during the state read followed by a re-drain before the claim
     // must defer rather than skip node provenance and publish against an old pin.
-    let redrain_node = forced_draining_node(pool).await?;
-    let redrain_sb = insert_sandbox(pool, Some(redrain_node), "stopped").await?;
-    clear_drain(pool, redrain_node).await?;
-    let redrain_sink = stale_pinned_sink(pool, LocalArtifactId::new());
-    redrain_sink
+    let rn = forced_draining_node(pool).await?;
+    let rsb = insert_sandbox(pool, Some(rn), "stopped").await?;
+    clear_drain(pool, rn).await?;
+    let rsink = stale_pinned_sink(pool, LocalArtifactId::new());
+    rsink
         .stopped_path()
         .redrain_after_state_read
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert_deferred(
-        &redrain_sink
-            .evacuate_stopped_sandbox(redrain_sb, redrain_node)
-            .await?,
-    );
-    assert_eq!(marker_of(pool, redrain_sb).await?, None);
-    assert!(events_of(&redrain_sink).is_empty());
-    let next = redrain_sink
-        .evacuate_stopped_sandbox(redrain_sb, redrain_node)
-        .await?;
+        .store(true, SeqCst);
+    assert_deferred(&rsink.evacuate_stopped_sandbox(rsb, rn).await?);
+    assert!(marker_of(pool, rsb).await?.is_none() && events_of(&rsink).is_empty());
+    let next = rsink.evacuate_stopped_sandbox(rsb, rn).await?;
     assert!(matches!(
         next,
         StoppedEvacuationOutcome::UnattributableArtifact { .. }
     ));
-    assert!(events_of(&redrain_sink).is_empty() && redrain_sink.recorded_teardowns().is_empty());
+    assert!(events_of(&rsink).is_empty() && rsink.recorded_teardowns().is_empty());
     Ok(())
 }
 
@@ -379,8 +361,7 @@ async fn an_upgrade_claimed_before_the_drain_opens_finishes_or_ends_first() -> T
     let sink = upgrade_sink(pool, pin);
 
     assert_deferred(&sink.evacuate_stopped_sandbox(sb, node_id).await?);
-    assert_eq!(marker_of(pool, sb).await?, None);
-    assert!(events_of(&sink).is_empty());
+    assert!(marker_of(pool, sb).await?.is_none() && events_of(&sink).is_empty());
 
     end_the_lease(pool, sb).await?;
     let expired = leftover_stopped_upgrade(&Db::from(pool.clone()), sb)
@@ -417,16 +398,14 @@ async fn an_upgrade_claimed_before_the_drain_opens_finishes_or_ends_first() -> T
     );
 
     for fault in [2, 3] {
-        sink.stopped_path()
-            .abandon_fault
-            .store(fault, std::sync::atomic::Ordering::SeqCst);
+        sink.stopped_path().abandon_fault.store(fault, SeqCst);
         sink.evacuate_stopped_sandbox(sb, node_id)
             .await
             .unwrap_err();
-        let live = upgrade_execution_of(pool, sb)
-            .await?
-            .map(|(_, _, live)| live);
-        assert_eq!(live, Some(true));
+        assert_eq!(
+            upgrade_execution_of(pool, sb).await?.map(|(_, _, l)| l),
+            Some(true)
+        );
     }
 
     finish_from_the_mint(pool, &sink, sb, node_id, pin).await?;
@@ -491,15 +470,13 @@ async fn a_live_upgrade_defers_only_its_own_sandbox() -> TestResult {
     let (n2, failing, pin2) = setup_draining_upgrade(&db.pool, false).await?;
     let neighbour = insert_sandbox(&db.pool, Some(n2), "stopped").await?;
     let s2 = SubstrateSink::with_stopped_path(db.pool.clone(), enqueued(pin2));
-    s2.stopped_path()
-        .abandon_fault
-        .store(3, std::sync::atomic::Ordering::SeqCst);
+    s2.stopped_path().abandon_fault.store(3, SeqCst);
     let rec2 = one_slot_reconciler(s2);
     assert_tick(&rec2, n2, &[failing, neighbour]).await?;
     assert_eq!(
         upgrade_execution_of(&db.pool, failing)
             .await?
-            .map(|(_, _, live)| live),
+            .map(|(_, _, l)| l),
         Some(false)
     );
     assert_tick(&rec2, n2, &[neighbour, failing]).await?;

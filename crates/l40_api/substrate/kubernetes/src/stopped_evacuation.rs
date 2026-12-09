@@ -179,7 +179,7 @@ impl KubernetesSubstrate {
         leftover: &LeftoverStoppedUpgrade,
         drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
     ) -> LeftoverPodRemoval {
-        self.remove_leftover_upgrade_pod_inner(sandbox_id, leftover, drain_guard)
+        self.remove_leftover_upgrade_pod_inner(sandbox_id, leftover, drain_guard, false)
             .await
             .unwrap_or_else(|error| LeftoverPodRemoval::Failed {
                 error,
@@ -187,11 +187,23 @@ impl KubernetesSubstrate {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn remove_leftover_upgrade_pod_without_refresh(
+        &self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+    ) -> Result<bool, SubstrateError> {
+        self.remove_leftover_upgrade_pod_inner(sandbox_id, leftover, None, true)
+            .await?
+            .into_result()
+    }
+
     async fn remove_leftover_upgrade_pod_inner(
         &self,
         sandbox_id: SandboxId,
         leftover: &LeftoverStoppedUpgrade,
         drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+        skip_refresh: bool,
     ) -> Result<LeftoverPodRemoval, SubstrateError> {
         let name = PodName::parse(&leftover.pod_name).map_err(|error| SubstrateError::Failed {
             message: format!(
@@ -225,9 +237,10 @@ impl KubernetesSubstrate {
         if !pod.is_deleting()
             && let Some(uid) = pod.pod_uid()
         {
-            if !self
-                .refresh_reservation(sandbox_id, leftover, drain_guard)
-                .await?
+            if !skip_refresh
+                && !self
+                    .refresh_reservation(sandbox_id, leftover, drain_guard)
+                    .await?
             {
                 return Ok(LeftoverPodRemoval::Skipped);
             }
@@ -365,9 +378,6 @@ impl KubernetesSubstrate {
         leftover: &LeftoverStoppedUpgrade,
         drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
     ) -> Result<bool, SubstrateError> {
-        if !leftover.lease_live {
-            return Ok(true);
-        }
         self.store
             .refresh_stopped_upgrade_reservation(sandbox_id, drain_guard, leftover)
             .await

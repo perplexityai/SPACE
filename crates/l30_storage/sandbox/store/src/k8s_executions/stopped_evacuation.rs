@@ -2,7 +2,6 @@
 //! expired stay-stopped runtime upgrade under [`crate::row_locks::lock_id`].
 
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_durations::PositiveDuration;
@@ -40,7 +39,7 @@ pub struct UpgradeReservationRefresh {
     pub generation: i64,
     pub reserved: SandboxActivationAttemptId,
     pub operation_id: Uuid,
-    pub lease_ttl: Duration,
+    pub lease_ttl: PositiveDuration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,13 +66,13 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
          reserved AS (
              UPDATE sandbox_k8s_executions e
                 SET activation_attempt_id = $9,
-                    activation_attempt_expires_at = NOW() + make_interval(secs => $10),
-                    updated_at = NOW()
+                    activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
+                    updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
                FROM eligible
               WHERE e.sandbox_id = eligible.id AND e.active AND e.generation = $7
                 AND e.activation_attempt_id = $8
                 AND e.activation_attempt_target_state = 'stopped'
-                AND e.activation_attempt_expires_at <= NOW()
+                AND e.activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
                 AND e.runtime_upgrade_operation_id IS NOT NULL
              RETURNING 1
          )
@@ -85,14 +84,14 @@ static REFRESH_UPGRADE_RESERVATION: LazyLock<String> = LazyLock::new(|| {
     let durable = current_disk_artifact_backup_ready("s");
     sql!(format!(
         "UPDATE sandbox_k8s_executions e
-            SET activation_attempt_expires_at = NOW() + make_interval(secs => $10),
-                updated_at = NOW()
+            SET activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
+                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
            FROM sandboxes s
           WHERE s.id = $1 AND e.sandbox_id = s.id AND e.active AND e.generation = $7
             AND e.activation_attempt_id = $8
             AND e.activation_attempt_target_state = 'stopped'
             AND e.runtime_upgrade_operation_id = $9
-            AND e.activation_attempt_expires_at > NOW()
+            AND e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp())
             AND (($2::UUID IS NULL AND NOT (
                     s.lifecycle = 'stopped'
                     AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
@@ -163,7 +162,6 @@ where
         }
         None => (None, false, false),
     };
-    let ttl = PositiveDuration::new_panic(refresh.lease_ttl);
     let rows = sqlx::query(sqlx::AssertSqlSafe(REFRESH_UPGRADE_RESERVATION.as_str()))
         .bind(refresh.sandbox_id)
         .bind(source_node_id)
@@ -174,7 +172,7 @@ where
         .bind(refresh.generation)
         .bind(refresh.reserved)
         .bind(refresh.operation_id)
-        .bind(ttl.get().as_secs_f64())
+        .bind(refresh.lease_ttl.get().as_secs_f64())
         .execute(tx.into_sqlx())
         .await?
         .rows_affected();

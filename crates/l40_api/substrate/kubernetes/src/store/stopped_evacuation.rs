@@ -117,8 +117,9 @@ impl K8sStore {
                 generation: leftover.generation,
                 reserved: leftover.activation_attempt_id,
                 operation_id: leftover.operation_id,
-                lease_ttl:
+                lease_ttl: pplx_space_durations::PositiveDuration::new_panic(
                     pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL,
+                ),
             },
         )
         .await
