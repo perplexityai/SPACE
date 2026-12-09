@@ -254,7 +254,8 @@ async fn a_start_is_refused_at_its_one_deadline() {
         let lease = pooled(&bound.service).await;
         let mut pass = None;
         if held.is_some() {
-            let (entered, release) = gate(&bound.host.installed);
+            // At the pass's lookup, as acceptance proves 12 on an idle slot.
+            let (entered, release) = gate(&bound.host.looked_up);
             sync_all(&bound.service, 12).await;
             bounded(entered).await.unwrap();
             pass = Some(release);
@@ -311,7 +312,8 @@ async fn acceptance_is_ordered_against_a_start() {
     let [first, second] = bound.namespaces[..] else {
         unreachable!()
     };
-    let expected = [(first, 12), (second, 12), (first, 13), (second, 13)]
+    // The proof leaves 13 on idle `second`, so the pass reads it back there.
+    let expected = [(first, 12), (second, 12), (second, 13), (first, 13)]
         .map(|(namespace, generation)| (namespace, installed(generation)));
     assert_eq!(bound.host.submissions(), expected);
 
@@ -397,8 +399,59 @@ async fn a_ruleset_that_does_not_hold_is_never_accepted() {
     );
 }
 
+// Catches a ruleset that holds in a fresh namespace but that nft refuses on
+// the slots being written to the record, so every launch is checked against
+// rules no slot holds; or a proof that couldn't tell taken as either answer.
+#[tokio::test]
+async fn a_ruleset_a_slot_refuses_is_never_accepted() {
+    let mut bound = bind_all(None, Some(12)).await;
+    let record = std::fs::read(&bound.path).unwrap();
+    let binding = bound.service.firewall_sync.clone().unwrap();
+    let accepted = || binding.assignments.current().unwrap().unwrap().generation;
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
+    let refused = SyncFirewallRulesResponse {
+        install_refused: REFUSAL.into(),
+        ..SyncFirewallRulesResponse::default()
+    };
+    assert_eq!(sync(&bound.service, delivery(13)).await.unwrap(), refused);
+    assert_eq!(bound.host.trials(), [installed(13)]);
+    assert_eq!(
+        (std::fs::read(&bound.path).unwrap(), accepted()),
+        (record.clone(), 12)
+    );
+
+    let lease = pooled(&bound.service).await;
+    let launched = launcher(&mut bound, &lease, acknowledged);
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap();
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(12), Some(installed(12)), true)]
+    );
+
+    *bound.host.fault.lock().unwrap() = Some(Fault::Unlistable);
+    let untested = sync(&bound.service, delivery(13)).await.unwrap_err();
+    assert_eq!(untested.code(), Code::Unavailable, "{untested:?}");
+    *bound.host.fault.lock().unwrap() = None;
+    let held = busy(&bound.service.pool, 1 - lease.slot);
+    let untested = sync(&bound.service, delivery(13)).await.unwrap_err();
+    assert_eq!(untested.code(), Code::Unavailable, "{untested:?}");
+    assert_eq!(
+        (std::fs::read(&bound.path).unwrap(), accepted()),
+        (record, 12)
+    );
+    drop(held);
+    let committed = sync(&bound.service, delivery(13)).await.unwrap();
+    assert_eq!(
+        committed.acceptance(),
+        FirewallAssignmentAcceptance::Committed
+    );
+}
+
 // Catches a trial that holds the order, so a launch waits for it and is
-// refused as "an acceptance is still running", or a replay tried again.
+// refused as "an acceptance is still running", or a replay tried or proved
+// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_runs_during_a_trial() {
     let mut bound = bind_all(None, Some(12)).await;
@@ -421,12 +474,17 @@ async fn a_launch_runs_during_a_trial() {
         accepted.acceptance(),
         FirewallAssignmentAcceptance::Committed
     );
+    // Acceptance only arms 13's pass; once it settles every slot matches.
+    settled(&bound.service).await;
+    let installs = bound.host.installs();
     let replayed = sync(&bound.service, delivery(13)).await.unwrap();
     assert_eq!(
         replayed.acceptance(),
         FirewallAssignmentAcceptance::Replayed
     );
+    settled(&bound.service).await;
     assert_eq!(bound.host.trials(), [installed(13)]);
+    assert_eq!(bound.host.installs(), installs);
 }
 
 type Starting = tokio::task::JoinHandle<Result<(), Status>>;
