@@ -21,16 +21,17 @@ impl UnattributedPopulationSummary {
             invalid: PopulationSummary::from(&pop.invalid),
         }
     }
-    pub(super) fn runnable_sandboxes(&self) -> u64 {
-        self.unbound.runnable_sandboxes
-            + self.unrecorded.runnable_sandboxes
-            + self.invalid.runnable_sandboxes
-    }
-    pub(super) fn in_use_releases(&self) -> u64 {
-        self.unbound.template_releases_in_use + self.invalid.template_releases_in_use
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (
+            self.unbound.runnable_sandboxes
+                + self.unrecorded.runnable_sandboxes
+                + self.invalid.runnable_sandboxes,
+            self.unbound.template_releases_in_use + self.invalid.template_releases_in_use,
+        )
     }
     pub(super) fn gates(&self) -> bool {
-        self.runnable_sandboxes() > 0 || self.in_use_releases() > 0
+        let (sbx, rel) = self.counts();
+        sbx > 0 || rel > 0
     }
 }
 #[derive(Clone, Debug, Serialize)]

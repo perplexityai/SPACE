@@ -194,14 +194,10 @@ impl AdminClient {
             .iter()
             .filter(|p| p.outcome == BlockEnvironmentOutcome::RequiresStrand)
             .map(|p| {
+                let (unattr_sbx, unattr_rel) = unattributed.counts();
                 format!(
                     "blocking {} requires --strand ({} bound runnable sandbox(es), {} bound in-use release(s), {} unattributed runnable sandbox(es), {} unattributed in-use release(s), {} unfinished template campaign(s))",
-                    p.environment_ref,
-                    p.bound.runnable_sandboxes,
-                    p.bound.template_releases_in_use,
-                    unattributed.runnable_sandboxes(),
-                    unattributed.in_use_releases(),
-                    p.unfinished_template_campaigns.len(),
+                    p.environment_ref, p.bound.runnable_sandboxes, p.bound.template_releases_in_use, unattr_sbx, unattr_rel, p.unfinished_template_campaigns.len(),
                 )
             })
             .collect();
@@ -339,6 +335,7 @@ impl AdminClient {
         };
         if args.cordon_lagging
             && has_confirmed_blocks
+            && !confirmed_blocked.is_empty()
             && let Some(lp) = live_policy.as_ref()
             && nodes.blocked_policy_intact
             && nodes.scan_consistent()
@@ -615,14 +612,15 @@ impl AdminClient {
                     return Ok((generation, outcome));
                 }
                 Err(CliError::Api { status: 412, .. }) if attempt < MAX_STALE_POLICY_RETRIES => {}
-                Err(CliError::Api {
-                    status: 409,
-                    ref body,
-                }) if !send_strand && is_strand_refusal(body) => {
-                    if allow_strand {
+                Err(CliError::Api { status: 409, body })
+                    if !send_strand && is_strand_refusal(&body) =>
+                {
+                    if allow_strand && attempt < MAX_STALE_POLICY_RETRIES {
                         send_strand = true;
-                    } else {
+                    } else if !allow_strand {
                         return Ok((current.generation, BlockEnvironmentOutcome::RequiresStrand));
+                    } else {
+                        return Err(CliError::Api { status: 409, body });
                     }
                 }
                 Err(err) => {
