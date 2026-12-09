@@ -60,7 +60,13 @@ impl OrphanedNodesSink for NodeDbStore {
         node_id: NodeId,
         expected_uid: Option<String>,
     ) -> Result<bool, DbError> {
-        orphaned_nodes::delete_if_orphan(&self.db, node_id, expected_uid.as_deref()).await
+        let mut tx = self.db.begin().await?;
+        let deleted =
+            orphaned_nodes::delete_if_orphan(&mut tx, node_id, expected_uid.as_deref()).await?;
+        if deleted {
+            tx.commit().await?;
+        }
+        Ok(deleted)
     }
 
     async fn list_pinned_candidates(

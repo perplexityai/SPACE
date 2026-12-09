@@ -2400,6 +2400,61 @@ pub fn drain_gate_blockers_for_node(node_param: &str) -> String {
     )
 }
 
+/// Two-valued (`TRUE` / `FALSE`, never `NULL`) SQL fragment evaluating to TRUE
+/// iff no sandbox holds `node_expr` against orphaned-node reaping:
+///
+/// - No non-terminal (`lifecycle NOT IN ('failed', 'deleted')`) sandbox names
+///   `node_expr` through `active_node_id`.
+/// - No non-terminal sandbox names `node_expr` through `target_node_id` unless
+///   it is `suspended`, durably portable ([`snapshot_durable_for_source_release`]),
+///   and has no in-flight suspend snapshot upload
+///   ([`inflight_suspend_upload_exists`]).
+/// - No non-terminal sandbox has an in-flight suspend snapshot upload sourced
+///   from `node_expr` ([`inflight_suspend_upload_from_node_exists`]), even if
+///   its `target_node_id` no longer points at `node_expr`.
+///
+/// The three probes are written as separate `NOT EXISTS` subqueries rather than
+/// one `OR` over `active_node_id`, `target_node_id`, and
+/// `snapshots.source_node_id` so each probe walks its own index and stops at
+/// the first blocking row.
+pub fn node_unheld_by_sandbox(node_expr: &str) -> String {
+    let durable = snapshot_durable_for_source_release("s");
+    let inflight_any = inflight_suspend_upload_exists("s");
+    // `driver` rather than `sn`: the shared in-flight fragment uses `sn` for its
+    // own subquery, so an outer `sn` would be shadowed.
+    let inflight_from_driver =
+        inflight_suspend_upload_from_node_exists("s", "driver.source_node_id");
+    format!(
+        "(\n\
+             NOT EXISTS (\n\
+                 SELECT 1 FROM sandboxes s\n\
+                  WHERE s.active_node_id = {node_expr}\n\
+                    AND s.lifecycle NOT IN ('failed', 'deleted')\n\
+             )\n\
+             AND NOT EXISTS (\n\
+                 SELECT 1 FROM sandboxes s\n\
+                  WHERE s.target_node_id = {node_expr}\n\
+                    AND s.lifecycle NOT IN ('failed', 'deleted')\n\
+                    AND NOT (\n\
+                        s.lifecycle = 'suspended'\n\
+                        AND {durable}\n\
+                        AND NOT {inflight_any}\n\
+                    )\n\
+             )\n\
+             AND NOT EXISTS (\n\
+                 SELECT 1\n\
+                   FROM snapshots driver\n\
+                   JOIN sandboxes s ON s.id = driver.sandbox_id\n\
+                  WHERE driver.source_node_id = {node_expr}\n\
+                    AND driver.type = 'full'\n\
+                    AND driver.state = 'creating'\n\
+                    AND s.lifecycle NOT IN ('failed', 'deleted')\n\
+                    AND {inflight_from_driver}\n\
+             )\n\
+         )"
+    )
+}
+
 mod capture_eligibility;
 mod capture_order;
 pub mod execution_supersession;
