@@ -37,6 +37,9 @@ const MAX_CONFLICT_RETRIES: usize = 5;
 const IDEMPOTENCY_TTL_SAFETY: SignedDuration = SignedDuration::from_hours(23);
 
 const MAX_BUILD_LIST_LIMIT: usize = 50;
+// Window within which a missing builder `state` (`None`) or a full 50-row newest-first page
+// could still represent a live build; older rows are historical and pruned from build-manager.
+const ACTIVE_BUILD_WINDOW: SignedDuration = SignedDuration::from_hours(2);
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("pending_op").args(["settle_pending", "clear_pending"]).conflicts_with_all(["template", "environment", "base", "publish_tags", "drill"])))]
@@ -89,6 +92,8 @@ pub(super) struct BuildEnvelope {
     pub(super) job_id: BuildRunId,
     #[serde(default)]
     pub(super) template_name: Option<SystemTemplate>,
+    #[serde(default)]
+    pub(super) created_at: Option<String>,
     #[serde(default)]
     pub(super) state: Option<TemplateBuildJobState>,
     #[serde(default)]
@@ -662,15 +667,32 @@ async fn ensure_no_live_builds(
         (404, _) => Vec::new(),
         (status, body) => return Err(api_error(status, body)),
     };
+    let cutoff = Timestamp::now()
+        .checked_sub(ACTIVE_BUILD_WINDOW)
+        .unwrap_or(Timestamp::MIN);
+    let parse_created_at = |row: &BuildEnvelope| {
+        row.created_at
+            .as_deref()
+            .and_then(|raw| raw.parse::<Timestamp>().ok())
+    };
     let is_live = |state| is_in_flight(state) || state == TemplateBuildJobState::Unspecified;
     for row in &rows {
-        if row.state.is_none_or(is_live) {
+        let within_active_window = parse_created_at(row).is_none_or(|ts| ts >= cutoff);
+        let blocks = match row.state {
+            Some(state) => is_live(state),
+            None => within_active_window,
+        };
+        if blocks {
             return Err(CliError::Argument(format!("active job {}", row.job_id)));
         }
     }
-    if rows.len() >= MAX_BUILD_LIST_LIMIT {
+    let page_reached_past_window = rows
+        .last()
+        .and_then(parse_created_at)
+        .is_some_and(|ts| ts < cutoff);
+    if rows.len() >= MAX_BUILD_LIST_LIMIT && !page_reached_past_window {
         return Err(CliError::Argument(format!(
-            "cannot verify no active {template_name} builds: server returned {MAX_BUILD_LIST_LIMIT} recent jobs (page limit)"
+            "cannot verify no active {template_name} builds: server returned {MAX_BUILD_LIST_LIMIT} recent jobs within the active build window (page limit)"
         )));
     }
     Ok(())
@@ -736,7 +758,9 @@ async fn clear_pending_builds(
                 return Err(api_error(status, body));
             }
         }
-        ensure_no_live_builds(ctx, &job.release_template_name()).await?;
+        if !force {
+            ensure_no_live_builds(ctx, &job.release_template_name()).await?;
+        }
     }
     let cleared_count = state.pending_builds.len();
     if !ctx.dry_run && cleared_count > 0 {
@@ -794,13 +818,13 @@ async fn run_build(
         .iter()
         .find(|e| e.matches_active(&job))
         .cloned();
+    if !pending_jobs.is_empty() && matched_existing.is_none() {
+        return Err(CliError::Argument(format!(
+            "refusing build: {} pending (settle or clear first)",
+            pending_jobs.len()
+        )));
+    }
     if ctx.dry_run {
-        if !pending_jobs.is_empty() && matched_existing.is_none() {
-            return Err(CliError::Argument(format!(
-                "refusing build: {} pending (settle or clear first)",
-                pending_jobs.len()
-            )));
-        }
         if let Some(matched) = &matched_existing {
             if matched.job_id.is_none() && !matched.has_live_idempotency_window() {
                 return Err(CliError::Argument(format!(
