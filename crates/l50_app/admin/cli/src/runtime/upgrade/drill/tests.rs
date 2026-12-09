@@ -787,8 +787,7 @@ async fn cordon_errors_still_on_and_policy_drift_guards() {
         assert!(load_drill(&store).cordoned_node_ids.is_empty());
 
         reset_mock(&mock, "cordon_503").await;
-        let short = format!("{flags} --operation-timeout 0.2s");
-        assert_drill_err(&c, sp, &short, "did not settle").await;
+        assert_drill_err(&c, sp, &flags, "did not settle").await;
         assert_eq!(
             load_drill(&store).cordoned_node_ids,
             vec![WORKER_A.parse::<Uuid>().unwrap()]
