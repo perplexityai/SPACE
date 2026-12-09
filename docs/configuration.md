@@ -703,10 +703,15 @@ The limits after them say what the checks don't prove.
    If you went straight to step 2 because no live worker remained, there's no
    rollout to be a target of: every machine, listed or not, passes only once
    it's gone as above, and a listed worker that is live means a push now has a
-   target, so start over. With `No rollouts.`, the check passes: only a
-   rollout's issuance, completion or abort, or a Fetch of the default a
-   completed rollout adopted, assigns a revision, so no worker was ever
-   assigned one.
+   target, so start over. With `No rollouts.`, the check passes once no
+   machine above, listed or not, has
+   `/space/run/node-manager/firewall-assignment.json`, the record of the
+   assignment its node-manager last accepted. Rollout history alone doesn't
+   show that: only a rollout's issuance, completion or abort, or a Fetch of
+   the default a completed rollout adopted, assigns a revision, but rolling
+   the firewall rules migration back and reapplying it clears the history and
+   the assignments, not that record. A machine that has one passes only once
+   it's gone as above, or once a new rollout targets it: start over.
 4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass.
 
 Three limits:
