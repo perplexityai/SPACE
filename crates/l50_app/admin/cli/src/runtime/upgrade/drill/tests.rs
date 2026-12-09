@@ -541,6 +541,13 @@ async fn dry_run_loopback_worker_read_error_and_template_gates() {
         let p = run_json(&c, sp, &dr_kp).await;
         assert!(p["dry_run"] == true && !sp.exists());
         assert!(p["eligible_worker_count"] == 2 && p["cross_node_eligible"] == true);
+        assert_drill_err(
+            &c,
+            sp,
+            &format!("{dr} --expected-kernel-prefix 6.6."),
+            "catalog kernel",
+        )
+        .await;
         for s2 in ["1|k8s|share a node group", "0|space|Direct"] {
             let q: Vec<_> = s2.split('|').collect();
             mock.lock().await.split_groups = q[0] == "1";
@@ -616,11 +623,14 @@ async fn failure_paths_preserve_policy_restores_and_recovery_locks() {
     let (dir, mock0) = (tempfile::tempdir().unwrap(), DrillMock::new("wake2_fail"));
     let (cid, mock) = (mock0.cluster_id, Arc::new(Mutex::new(mock0)));
     with_server(admin_app(Arc::clone(&mock)), |c| async move {
-        let (sp, flags) = (&dir.path().join("drill fail state.json"), format!("--environment {E1} --poll-interval 0.005s"));
+        let (sp, flags) = (
+            &dir.path().join("drill fail state.json"),
+            format!("--environment {E1} --poll-interval 0.005s --operation-timeout 0.2s"),
+        );
         assert_drill_err(&c, sp, &flags, "restore_failed").await;
         assert_eq!(mock.lock().await.pol.0, [1, 2]);
         let store = test_store(sp, cid);
-        for s in "node_local|object storage;migrate_wake1|same-node wake;ambig_seed|ambiguous seed releases".split(';') {
+        for s in "node_local|stayed node_local;migrate_wake1|same-node wake;ambig_seed|ambiguous seed releases".split(';') {
             let (flt, msg) = s.split_once('|').unwrap();
             reset_mock(&mock, flt).await;
             assert_drill_err(&c, sp, &flags, msg).await;

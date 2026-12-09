@@ -270,7 +270,7 @@ impl UpgradeStateStore {
         }
         Ok(())
     }
-    
+
     pub(super) fn hold_drill_locks(&mut self) -> Result<(), StateFileError> {
         if self.dry_run {
             return Ok(());
@@ -453,6 +453,11 @@ async fn run_dry_drill(c: &AdminClient, a: DryA<'_>, b: DryB<'_>) -> Res<String>
         None => 1,
     };
     let spec = fetch_env_spec(c, env).await?;
+    if let Some(p) = args.expected_kernel_prefix.as_deref() {
+        let sfx = p.strip_prefix(spec.3.as_str());
+        let ok = spec.3.starts_with(p) || sfx.is_some_and(|r| r.starts_with(['-', '+']));
+        ensure_drill!(ok, "catalog kernel {:?} doesn't match prefix {p:?}", spec.3);
+    }
     let (workers, pages, grps) = fetch_workers(c, org_id).await?;
     confirm_cluster(c, store, cl).await?;
     let fl = Fleet::new(&workers, &pages, (env, &spec, grps, policy.generation));
@@ -473,22 +478,33 @@ type LiveOrg<'a> = (Uuid, &'a ClusterIdentity, &'a mut Option<Uuid>);
 async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Res<DrillReport> {
     let ((org_id, cl, unsettled_cordon), env) = (lc, ctx.args.environment);
     let sys_spec = fetch_env_spec(ctx.client, env).await?;
-    let (tpl, twins) = match &ctx.args.drill_template {
+    let (tpl, twins, pol_gen) = match &ctx.args.drill_template {
         Some(t) => {
             let n = ensure_tpl_env(ctx.client, (t, pol, env), Some(ctx.state)).await?;
-            (t.to_string(), n)
+            (t.to_string(), n, pol.generation)
         }
-        None => build_seed(ctx, pol).await?,
+        None => {
+            let (t, n) = build_seed(ctx, pol).await?;
+            let cur = ctx.client.fetch_upgrade_policy().await?;
+            ensure_target_executes(&cur, env)?;
+            if n > 1 {
+                ensure_drill!(
+                    cur.default_environment_ref == Some(env),
+                    "policy default changed during seed build; retry"
+                );
+            }
+            (t, n, cur.generation)
+        }
     };
     let sbx = create_sandbox(ctx, org_id, &tpl).await?;
     if twins > 1 {
         let post = ctx.client.fetch_upgrade_policy().await?;
-        let pinned = post.generation == pol.generation && post.default_environment_ref == Some(env);
+        let pinned = post.generation == pol_gen && post.default_environment_ref == Some(env);
         ensure_drill!(pinned, "policy changed during sandbox create; retry");
     }
     let init_n = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
     let (w0, p0, g0) = fetch_workers(ctx.client, org_id).await?;
-    Fleet::new(&w0, &p0, (env, &sys_spec, g0, pol.generation)).ensure_node(init_n, "initial")?;
+    Fleet::new(&w0, &p0, (env, &sys_spec, g0, pol_gen)).ensure_node(init_n, "initial")?;
     let sp =
         |w: &AdminNodeResponse| (w.id.as_uuid(), w.managed_by) == (init_n, NodeManagedBy::Space);
     let sp_ok = twins <= 1 || !w0.iter().any(sp);
@@ -512,7 +528,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     let origin = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
     ensure_drill!(origin == init_n, "same-node wake moved to {origin}");
     let (workers, pages, grps) = fetch_workers(ctx.client, org_id).await?;
-    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol.generation));
+    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol_gen));
     let (elig_n, ..) = fleet.dry_summary();
     let (cordon_origin, expect_cross, skip_reason) = match fleet.cross_node_plan(origin)? {
         Ok(cordon_origin) => (cordon_origin, true, None),
@@ -549,8 +565,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
         ensure_drill!(dest != origin, "still on {origin}");
         let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
-        Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol.generation))
-            .ensure_node(dest, "destination")?;
+        Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol_gen)).ensure_node(dest, "destination")?;
         ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
         let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
         verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
