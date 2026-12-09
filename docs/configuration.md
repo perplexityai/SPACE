@@ -584,7 +584,7 @@ calls.
 | `SPACE_NODE_API_AUTH_SERVICE_PORT_SERVICE_ACCOUNTS` | empty | Worker and builder node-api: accounts internal-api presents. On a worker they may call only `AllowPort`, `SpacedOpenLoopbackBridge` and `SpacedWaitReady`, after admission, and their `SpacedWaitReady` always needs the route token; on a builder they may call nothing. Don't set it on the API: its ingress-activation listener reads the same settings and would refuse internal-api's `PrepareIngress`. Empty turns off only this restriction; admission and the other lists still apply. |
 | `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS` | empty | Internal API: accounts (node-ctl's) that may call `FetchFirewallRules` for their own enrolled worker. They also need `SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS`. Never permits `ReportFirewallRules`. Grant Report with or before this and revoke this first: node-ctl hands what it fetches to node-manager before it reports, so a worker that may fetch but not report changes its firewall with no evidence the rollout accepts, and closing admission afterwards doesn't undo it. Read at startup, which logs the value and the accounts granted. |
 | `SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS` | empty | Internal API: accounts that may call `ReportFirewallRules` for their own enrolled worker, set apart from the fetch list. Revoke it only after Fetch is revoked and no round is pending; turning enrollment off, which refuses both, follows `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`'s procedure. Read at startup, which logs it. |
-| `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` | off | Whether every live Kubernetes worker takes part in firewall rules delivery. Internal API: on, every live worker's node-ctl may fetch and report, still only for its own worker and with the two grants above, and a worker's Fetch that finds no assignment saves it on the adopted revision, if there is one, at generation 1, and one that finds another revision while no unfinished rollout targets the worker moves it there a generation up; off refuses every worker, as before the setting existed. It can't leave out one worker or keep a pilot to one while workers share the granted account: the rollout bounds the exposure, with one canary and then at most `active_limit` targets, each holding its slot until it proves the revision (a pending target on a removed node holds none, and one whose node returns, registered again on a new instance or let go with its registration kept, takes its slot back even past the limit, so first assignments wait until enough prove). Public API (both surfaces): on, `POST /firewall-rollouts` and `POST /firewall-rollouts:rollback` target every live Kubernetes worker with a registration, read under the control lock, offline ones included; with none they refuse with a `409`, since a rollout without targets would hold the only rollout slot until an operator aborts it. A worker registered after a start isn't one of its targets: its Fetch puts it on the adopted revision, if there is one, and the rollout's completion moves it to the rollout's if it's live then and still holds the previous adopted revision or none. A worker holding any other revision keeps it until its Fetch moves it. One whose registration was deleted when the rollout completed isn't moved then, but its first Fetch after it registers again under the same node name is. An offline target, or one whose node-ctl can't resolve (another live registration shares its name, or its UID hasn't synced), holds the slot until it proves, its node is removed (its registration deleted, or its instance fenced for termination by a v2 drain), or an operator aborts the rollout (with `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` set, completion can also skip one never issued the revision once it has been offline that long) with `POST /admin/api/v1/firewall-rollouts/{rollout_id}:abort`, which frees it. Abort assigns the adopted revision, if there is one, to each worker still assigned what the rollout issued; that moves assignments, not enforcement, and a worker applies it only by fetching through the Internal API. With no adopted revision, as after an aborted first push, abort reassigns nothing and workers keep the rollout's revision until a later push. Off refuses every push and rollback as not enabled, as before; abort stays available. Read at startup, which logs the value and the decision. The Internal API's and the public API's values must match: a rollout target the Internal API doesn't enroll can never fetch, so the rollout never completes and keeps the only rollout slot until an operator aborts it. Neither checks `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED`, a separate Kind-only switch that defaults off: with it off nothing drives an accepted push or rollback, which also holds the only rollout slot until an operator aborts it. Turn the Internal API's on before the public API's. To turn it off, first complete a push or rollback to the revision you want every worker to keep: `firewall rollout push --file FILE --expected-default ADOPTED --reason TEXT`, or `firewall rollout rollback --to REVISION --expected-default ADOPTED --reason TEXT` for a `REVISION` a completed rollout adopted, `ADOPTED` being the revision `firewall rules show` reports, or `none` when nothing is adopted. Either refuses with a `409` while a rollout is unfinished, so finish or abort that one first. Promote its canary as the command's output says, and wait until `firewall rollout show ROLLOUT_ID`, with the rollout ID that output names, reports `completed`, which needs the controller switch above on: that proves every target applied the revision with no round pending, except those completion skipped: pending ones whose node was removed, issued or not, left pending with a `last_error` saying so. A removed node's pending target is never leased again, holds no slot and doesn't hold completion, except an issued canary, which keeps the rollout in canary until its node is no longer removed and the check proves it, or an operator aborts. A node a drain hasn't fenced, `draining`, `drained`, or `terminating` under v1 or before a v2 drain's fence, can still return to service, so its target is issued and checked as any other, holds its slot and holds completion until it proves, but no node with a drain phase is made a new canary. Only the v2 drain's `aws` terminator fences: under a v1 drain, or the `kube-delete` or `noop` terminator, a drained or terminating node's target holds the rollout until it proves, its registration is deleted, or an operator aborts. A fenced node whose drain lets it go once its instance is terminated keeps its registration and is no longer removed: its target holds as an offline one does. A fetch alone proves nothing. If no live worker remains, so the push refuses with `there is no live Kubernetes worker to target`, or `firewall rollout list` prints `No rollouts.`, there's nothing to complete: go straight to the next step, where the check is instead that no rollout has started since; every worker then falls under the first limit. Then turn the public API's off, wait for both Deployments' rollouts (`space-api` and, with `admin.enabled`, `space-admin-api`) to finish with no old replicas left, and check that `firewall rollout list --unfinished` shows none and that the most recently finished rollout (the latest `finished_at` in `firewall rollout list --json`, not the first row) is still that completed one, and that `firewall rollout show ROLLOUT_ID` on it reports `Skipped: 0`, read once every `space-api` and `space-admin-api` replica runs a release that counts skipped issued targets: an older one counts only unissued ones, so it can report `Skipped: 0` for a rollout whose completion skipped issued targets; if that check fails, turn the public API's back on and start over. Then check the machines, since neither `completed` nor `Skipped: 0` covers a worker deleted before that rollout started: its row is gone, so `list-nodes` can't show it, and if its machine returns, the Kubernetes inventory can register it again, under the same node ID, with no rollout targeting it and nothing making its node-ctl fetch. Every Kubernetes Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance that isn't `terminated`, stopped and standby ones included, in the Auto Scaling groups of the node groups those Nodes come from, including any that has no Node left, must be one that `list-nodes --json` lists: a Node matched by its name to `k8s_node_name`, an instance by `instance_id` or, where that's null, by the instance its Node's `providerID` names. An instance detached from one of those groups meets the same test. Each listed node whose `role` is `worker` must also either be one of that rollout's targets, its `id` among the `node_id`s that `firewall rollout items ROLLOUT_ID --json` prints, or run on an instance whose launch time is after the `Created:` time that `firewall rollout show ROLLOUT_ID` prints: its node-ctl then started after the rollout did and retries its startup Fetch until the worker is registered, which makes it a worker the first limit covers. An unlisted instance launched after that time hasn't registered yet: wait until it's listed. Any other machine isn't covered: it may be left from a deleted registration and serve launches on the rules it last accepted, however long it was away. An unlisted one passes only once its instance is `terminated` and its Node is gone, since a deleted Node can come back while its instance runs and a stopped instance restarts with node-manager's accepted assignment; then check the machines again. A listed one passes once it's gone the same way, or once a new rollout targets it: turn the public API's back on and start over. If you went straight to that step because no live worker remained, there's no rollout to be a target of: each listed worker must run on an instance launched after the refused push, and an unlisted machine takes the same test as above. With `No rollouts.`, the check passes: only a rollout's issuance, completion or abort, or a Fetch of the default a completed rollout adopted, assigns a revision, so no worker was ever assigned one. Only then turn off the Internal API's. Three limits. First, a worker registered after that rollout started isn't one of its targets, so `completed` says nothing about what it applied: its Fetch moves it to the adopted revision, and it applies an assignment only by fetching. With nothing adopted, it fetches whatever its node ID, derived from its Kubernetes node name, was last assigned, possibly an aborted revision. With nothing assigned either, it keeps what it last accepted, and node-manager launches unchecked on one that accepted none. Second, an offline target keeps the rollout from completing until it returns or its node is removed, or for good once its check fails, as any failed target does, even if its node is removed later, so abort the rollout and start over; a check whose lease lapses for the last time while its node is removed is left pending instead, so completion skips it. Third, a worker whose registration is deleted before the start isn't a target either, and a pending target whose node is removed before the completion is skipped, issued or not, so `completed` says nothing about either. Removal is judged at completion's read of its targets: a skipped node that registers again on a new instance after that read is still skipped, and is moved and woken as below but proves nothing, as a worker registered after the start doesn't. Completion moves a skipped target whose node is fenced, issued or not, to the adopted revision from whatever revision it holds, and wakes it even if it already holds that one, reviving a wakeup held since its issuance, so its registration holds the adopted revision if a new instance registers under it; one whose registration was deleted gets it only once its node-ctl fetches when it returns, which registering again doesn't prompt, and only while the Internal API's is on. Once it's off, neither can fetch when it returns, and node-manager's launch gate checks against the assignment it last accepted, not the new default, so it serves launches on the previous rules. `Skipped: 0` covers only the rollout's own targets, never a worker deleted before its start. Starting over after a nonzero `Skipped` covers a skipped worker only if it has registered again by the new rollout's start; one that hasn't is then a worker deleted before that start, so the machine check above covers its machine, as it does any such worker's. |
+| `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` | off | Whether every live Kubernetes worker takes part in firewall rules delivery. Internal API: on, every live worker's node-ctl may fetch and report, still only for its own worker and with the two grants above, and a worker's Fetch that finds no assignment saves it on the adopted revision, if there is one, at generation 1, and one that finds another revision while no unfinished rollout targets the worker moves it there a generation up; off refuses every worker, as before the setting existed. It can't leave out one worker or keep a pilot to one while workers share the granted account: the rollout bounds the exposure, with one canary and then at most `active_limit` targets, each holding its slot until it proves the revision (a pending target on a removed node holds none, and one whose node returns, registered again on a new instance or let go with its registration kept, takes its slot back even past the limit, so first assignments wait until enough prove). Public API (both surfaces): on, `POST /firewall-rollouts` and `POST /firewall-rollouts:rollback` target every live Kubernetes worker with a registration, read under the control lock, offline ones included; with none they refuse with a `409`, since a rollout without targets would hold the only rollout slot until an operator aborts it. A worker registered after a start isn't one of its targets: its Fetch puts it on the adopted revision, if there is one, and the rollout's completion moves it to the rollout's if it's live then and still holds the previous adopted revision or none. A worker holding any other revision keeps it until its Fetch moves it. One whose registration was deleted when the rollout completed isn't moved then, but its first Fetch after it registers again under the same node name is. An offline target, or one whose node-ctl can't resolve (another live registration shares its name, or its UID hasn't synced), holds the slot until it proves, its node is removed (its registration deleted, or its instance fenced for termination by a v2 drain), or an operator aborts the rollout (with `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS` set, completion can also skip one never issued the revision once it has been offline that long) with `POST /admin/api/v1/firewall-rollouts/{rollout_id}:abort`, which frees it. Abort assigns the adopted revision, if there is one, to each worker still assigned what the rollout issued; that moves assignments, not enforcement, and a worker applies it only by fetching through the Internal API. With no adopted revision, as after an aborted first push, abort reassigns nothing and workers keep the rollout's revision until a later push. Off refuses every push and rollback as not enabled, as before; abort stays available. Read at startup, which logs the value and the decision. The Internal API's and the public API's values must match: a rollout target the Internal API doesn't enroll can never fetch, so the rollout never completes and keeps the only rollout slot until an operator aborts it. Neither checks `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED`, a separate Kind-only switch that defaults off: with it off nothing drives an accepted push or rollback, which also holds the only rollout slot until an operator aborts it. Turn the Internal API's on before the public API's. To turn it off, follow [Turning firewall enrollment off](#turning-firewall-enrollment-off). |
 | `SPACE_NODE_API_NAMESPACE`, `SPACE_NODE_API_TLS_SERVER_NAME`, `SPACE_CLUSTER_API_TLS_SERVER_NAME` | namespace chain, from endpoint | |
 | `SPACE_API_ROUTE_ED25519_ISSUER`, `SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID`, `SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH` | unset = no signing | Set all three. |
 | `SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_PATH` | required on sandbox managers | |
@@ -605,6 +605,138 @@ calls.
 | `SPACE_BYOK_VOLUME_ENCRYPTION` | off | |
 | `SPACE_EGRESS_PROFILES`, `SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS` | unset / empty | |
 | `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` | off | API: whether a federated ECW fork may add egress profiles with `X-Space-Egress-Profiles: +name`. Off, forks ignore the header. Turn it on only after every cluster-controller applies fork additions, and off before downgrading one; see [egress-profiles.md](egress-profiles.md). |
+
+### Turning firewall enrollment off
+
+Turn `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` off in these steps, in order.
+The limits after them say what the checks don't prove.
+
+1. **Complete a rollout of the revision every worker should keep.** Run a
+   push, or a rollback to a `REVISION` a completed rollout adopted, with
+   `ADOPTED` being the revision `firewall rules show` reports, or `none` when
+   nothing is adopted:
+
+   ```sh
+   firewall rollout push --file FILE --expected-default ADOPTED --reason TEXT
+   firewall rollout rollback --to REVISION --expected-default ADOPTED --reason TEXT
+   ```
+
+   Either refuses with a `409` while a rollout is unfinished, so finish or
+   abort that one first. Promote its canary as the command's output says, and
+   wait until `firewall rollout show ROLLOUT_ID`, with the rollout ID that
+   output names, reports `completed`, which needs
+   `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` on: that proves every target
+   applied the revision with no round pending, except those completion
+   skipped: pending ones whose node was removed, issued or not, left pending
+   with a `last_error` saying so. A fetch alone proves nothing.
+
+   A removed node's pending target is never leased again, holds no slot and
+   doesn't hold completion, except an issued canary, which keeps the rollout
+   in canary until its node is no longer removed and the check proves it, or
+   an operator aborts. A node a drain hasn't fenced, `draining`, `drained`, or
+   `terminating` under v1 or before a v2 drain's fence, can still return to
+   service, so its target is issued and checked as any other, holds its slot
+   and holds completion until it proves, but no node with a drain phase is
+   made a new canary. Only the v2 drain's `aws` terminator fences: under a v1
+   drain, or the `kube-delete` or `noop` terminator, a drained or terminating
+   node's target holds the rollout until it proves, its registration is
+   deleted, or an operator aborts. A fenced node whose drain lets it go once
+   its instance is terminated keeps its registration and is no longer removed:
+   its target holds as an offline one does.
+
+   If no live worker remains, so the push refuses with
+   `there is no live Kubernetes worker to target`, or `firewall rollout list`
+   prints `No rollouts.`, there's nothing to complete: go straight to step 2,
+   where the check is instead that no rollout has started since; every worker
+   then falls under the first limit below.
+2. **Turn the public API's off.** Wait for both Deployments' rollouts
+   (`space-api` and, with `admin.enabled`, `space-admin-api`) to finish with
+   no old replicas left, and check that `firewall rollout list --unfinished`
+   shows none and that the most recently finished rollout (the latest
+   `finished_at` in `firewall rollout list --json`, not the first row) is
+   still that completed one, and that `firewall rollout show ROLLOUT_ID` on it
+   reports `Skipped: 0`, read once every `space-api` and `space-admin-api`
+   replica runs a release that counts skipped issued targets: an older one
+   counts only unissued ones, so it can report `Skipped: 0` for a rollout
+   whose completion skipped issued targets. If that check fails, turn the
+   public API's back on and start over.
+3. **Check the machines.** Neither `completed` nor `Skipped: 0` covers a
+   worker deleted before that rollout started: its row is gone, so
+   `list-nodes` can't show it, and if its machine returns, the Kubernetes
+   inventory can register it again, under the same node ID, with no rollout
+   targeting it and nothing making its node-ctl fetch.
+
+   Every Kubernetes Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and
+   `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance that
+   isn't `terminated`, stopped and standby ones included, in the Auto Scaling
+   groups of the node groups those Nodes come from, including any that has no
+   Node left, must be one that `list-nodes --json` lists: a Node matched by
+   its name to `k8s_node_name`, an instance by `instance_id` or, where that's
+   null, by the instance its Node's `providerID` names. An instance detached
+   from one of those groups meets the same test.
+
+   Each listed node whose `role` is `worker` must also either be one of that
+   rollout's targets, its `id` among the `node_id`s that
+   `firewall rollout items ROLLOUT_ID --json` prints, or run on an instance
+   whose launch time is after the `Created:` time that
+   `firewall rollout show ROLLOUT_ID` prints: its node-ctl then started after
+   the rollout did and retries its startup Fetch until the worker is
+   registered, which makes it a worker the first limit below covers. An
+   unlisted instance launched after that time hasn't registered yet: wait
+   until it's listed.
+
+   Any other machine isn't covered: it may be left from a deleted registration
+   and serve launches on the rules it last accepted, however long it was away.
+   An unlisted one passes only once its instance is `terminated` and its Node
+   is gone, since a deleted Node can come back while its instance runs and a
+   stopped instance restarts with node-manager's accepted assignment; then
+   check the machines again. A listed one passes once it's gone the same way,
+   or once a new rollout targets it: turn the public API's back on and start
+   over.
+
+   If you went straight to step 2 because no live worker remained, there's no
+   rollout to be a target of: each listed worker must run on an instance
+   launched after the refused push, and an unlisted machine takes the same
+   test as above. With `No rollouts.`, the check passes: only a rollout's
+   issuance, completion or abort, or a Fetch of the default a completed
+   rollout adopted, assigns a revision, so no worker was ever assigned one.
+4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass.
+
+Three limits:
+
+1. **Late workers.** A worker registered after that rollout started isn't one
+   of its targets, so `completed` says nothing about what it applied: its
+   Fetch moves it to the adopted revision, and it applies an assignment only
+   by fetching. With nothing adopted, it fetches whatever its node ID, derived
+   from its Kubernetes node name, was last assigned, possibly an aborted
+   revision. With nothing assigned either, it keeps what it last accepted, and
+   node-manager launches unchecked on one that accepted none.
+2. **Offline targets.** An offline target keeps the rollout from completing
+   until it returns or its node is removed, or for good once its check fails,
+   as any failed target does, even if its node is removed later, so abort the
+   rollout and start over; a check whose lease lapses for the last time while
+   its node is removed is left pending instead, so completion skips it.
+3. **Workers deleted before the start, and skipped targets.** A worker whose
+   registration is deleted before the start isn't a target either, and a
+   pending target whose node is removed before the completion is skipped,
+   issued or not, so `completed` says nothing about either. Removal is judged
+   at completion's read of its targets: a skipped node that registers again on
+   a new instance after that read is still skipped, and is moved and woken as
+   below but proves nothing, as a worker registered after the start doesn't.
+   Completion moves a skipped target whose node is fenced, issued or not, to
+   the adopted revision from whatever revision it holds, and wakes it even if
+   it already holds that one, reviving a wakeup held since its issuance, so
+   its registration holds the adopted revision if a new instance registers
+   under it; one whose registration was deleted gets it only once its node-ctl
+   fetches when it returns, which registering again doesn't prompt, and only
+   while the Internal API's is on. Once it's off, neither can fetch when it
+   returns, and node-manager's launch gate checks against the assignment it
+   last accepted, not the new default, so it serves launches on the previous
+   rules. `Skipped: 0` covers only the rollout's own targets, never a worker
+   deleted before its start. Starting over after a nonzero `Skipped` covers a
+   skipped worker only if it has registered again by the new rollout's start;
+   one that hasn't is then a worker deleted before that start, so step 3
+   covers its machine, as it does any such worker's.
 
 ### External console sign-in
 
