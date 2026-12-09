@@ -14,6 +14,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::*;
 use crate::{NodeCtlService, WorkItem};
 
+mod refetch;
+
 /// Past twice the longest hop's bound: what hasn't happened by then won't.
 const QUIET: Duration = Duration::from_secs(240);
 const NODE: &str = "node-from-fetch";
@@ -91,9 +93,13 @@ impl Node {
     }
 
     fn reporting(reporting: Report) -> Self {
+        Self::delivering(reporting, Refetch::Off)
+    }
+
+    fn delivering(reporting: Report, refetch: Refetch) -> Self {
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let (tx, drains) = mpsc::channel(8);
-        let (wake, delivery) = spawn(Scripted(calls_tx), reporting);
+        let (wake, delivery) = spawn(Scripted(calls_tx), reporting, refetch);
         let service = NodeCtlService::new(
             tx.clone(),
             crate::ClusterReconcileTrigger::new(tx, NODE),
@@ -752,7 +758,7 @@ async fn only_a_delivery_task_that_ended_is_detected() {
     tokio::time::timeout(QUIET, off.ended())
         .await
         .expect_err("off never ends");
-    let mut panicked = Delivery(Some(spawn(Panics, Report::Send)));
+    let mut panicked = Delivery(Some(spawn(Panics, Report::Send, Refetch::Off)));
     let ended = tokio::time::timeout(QUIET, panicked.ended())
         .await
         .expect("a panic ends the task");
