@@ -1856,10 +1856,11 @@ fn inflight_snapshot_matches_current_suspend(sandbox_alias: &str) -> String {
 /// and `persist_optional_current_local_artifact` (whose only caller, the Direct
 /// substrate's `suspend_execution`, binds it too) take it as a parameter. The
 /// fifth — the internal API's `apply_suspended_k8s_finalization` — mirrors
-/// the artifact the node published, but only through
-/// [`node_published_suspend_evidence`], which requires the published origin to
-/// be `'suspend'` and its kind `'full'`, so it cannot carry a `'stop'` marker
-/// either. Its statement (`pplx_space_sandbox_store::ingest::finalize_suspended`)
+/// the artifact the node published, either through
+/// [`node_published_suspend_evidence`] or on an unpinned quarantine-recovery
+/// receipt, both of which require the published origin to be `'suspend'` and
+/// its kind `'full'`, so it cannot carry a `'stop'` marker either. Its
+/// statement (`pplx_space_sandbox_store::ingest::finalize_suspended`)
 /// also nulls `active_node_id`, while this arm only reaches rows whose
 /// `active_node_id` names the publishing node. So no current writer produces
 /// a row this term spares. The schema has admitted a `'stop'` origin

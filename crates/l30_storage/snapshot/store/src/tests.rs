@@ -1169,6 +1169,45 @@ async fn eviction_proof_retention_and_quarantine_recovery_follow_capture_order()
         .fetch_one(pool)
         .await?;
     assert_eq!(pre_q(pool, sb, now).await?.map(|r| r.snapshot_id), Some(s6));
+    let mut qtx = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = NULL,
+                artifact_kind = NULL,
+                artifact_origin = NULL,
+                artifact_snapshot_name = NULL
+          WHERE id = $1"
+    ))
+    .bind(s6)
+    .execute(&mut *qtx)
+    .await?;
+    assert_eq!(pre_q(&mut *qtx, sb, now).await?, None);
+    sqlx::query(sql!(
+        "WITH dl AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1),
+              ds AS (DELETE FROM snapshots WHERE id = $1)
+         UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '20 seconds' WHERE id = $2"
+    ))
+    .bind(s5_reup)
+    .bind(sb)
+    .execute(&mut *qtx)
+    .await?;
+    assert_eq!(
+        pre_q(&mut *qtx, sb, now).await?.map(|r| r.snapshot_id),
+        Some(s6)
+    );
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop'
+          WHERE id = $1"
+    ))
+    .bind(sb)
+    .bind(LocalArtifactId::new())
+    .execute(&mut *qtx)
+    .await?;
+    assert_eq!(pre_q(&mut *qtx, sb, now).await?, None);
+    qtx.rollback().await?;
     let s6_reup = insert_gen_ready(pool, (sb, a6, Some(6), 5)).await?;
     assert_eq!(
         super::latest_ready_suspend_location_placed_on(pool, sb, &[node])

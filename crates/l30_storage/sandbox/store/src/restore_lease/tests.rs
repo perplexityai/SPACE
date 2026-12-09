@@ -7,14 +7,17 @@ use super::{
     revert_restore_claim_lifecycle_preserving_window as rev_lc,
     revert_restore_claim_retiring_placement_preserving_window as rev_win, sql,
 };
-use crate::{
-    direct, quarantine as qrt, restore_dispatch_fence as rdf, restore_pin as rpin,
-    restore_source as rs, sweeper as sw,
-};
+use crate::{direct, drain as dr, ingest as ig, pod_less_giveup as plg, quarantine as qrt};
+use crate::{quarantine_publication as qp, ready_suspend_projection as pr, sweeper as sw};
+use crate::{restore_dispatch_fence as rdf, restore_pin as rpin, restore_source as rs};
 use pplx_space_db_test_fixtures::{self as fix, SEED_ORG_ID as ORG, SEED_USER_ID as USR};
 use pplx_space_durations::PositiveDuration as PosDur;
+use pplx_space_node_model::{NodeDrainMode as Dm, NodeDrainPhase as Dp};
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
 use pplx_space_sandbox_model as sm;
+use pplx_space_snapshot_model::{
+    ArtifactKind as Ak, ArtifactOrigin as Ao, LocalArtifactId as LaId, SnapshotId as SnId,
+};
 use pplx_space_test_env::TestResult;
 use rs::{RestoreSourceMode as Mode, RestoreSourcePlacement as Place};
 use rs::{RestoreSourceSelection as Sel, SuspendRestoreSnapshot as SnapMode};
@@ -91,6 +94,12 @@ async fn set_lc(pool: &PgPool, id: SandboxId, lc: &str) -> TestResult {
     let q2 = sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '10m' WHERE id=$1" };
     sqlx::query(q1).bind(id).bind(lc).execute(pool).await?;
     Ok(exec_sql(pool, q2, id).await?)
+}
+async fn pr_has(pool: &PgPool, m: Uuid, id: SandboxId) -> TestResult<bool> {
+    set_lc(pool, id, "started").await?;
+    let mut tx = pool.begin().await?;
+    let rows = pr::lock_candidates(&mut *tx, SnId::from_uuid(m)).await?;
+    Ok(rows.iter().any(|c| c.sandbox_id == id))
 }
 async fn exec_sql(ex: impl sqlx::PgExecutor<'_>, s: &'static str, id: SandboxId) -> SnRes<()> {
     sqlx::query(s).bind(id).execute(ex).await.map(|_| ())
@@ -599,7 +608,123 @@ async fn restore_revert_evidence_and_mixed_reader_guards() -> TestResult {
         rs::select_restore_source(pool, mid, Mode::PlacementFresh, Place::Any).await?,
         Sel::Unavailable
     ));
+    let fid = seed_sb(pool, Some(0), None).await?;
+    let fnid = ins_node(pool, Sub::Kubernetes).await?;
+    let (fsn, _, _) = ins_snap(pool, fid, Snap::S(2, -20.0, ok, Some("s3://t/fp"))).await?;
+    let q_fin = sql! { "WITH a AS (UPDATE sandboxes SET placement='on_node',active_node_id=$2,target_node_id=$2,placement_changed_at=NOW()-INTERVAL '5s' WHERE id=$1) UPDATE snapshots SET source_node_id=$2 WHERE id=$3" };
+    sqlx::query(q_fin)
+        .bind(fid)
+        .bind(fnid)
+        .bind(fsn)
+        .execute(pool)
+        .await?;
+    assert!(!pr_has(pool, fsn, fid).await?);
+    set_secs(pool, fid.as_uuid(), false, -25.0).await?;
+    assert!(pr_has(pool, fsn, fid).await?);
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn lifecycle_writers_and_pod_less_mixed_reader_guards() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let (pool, ok) = (&db.pool, "ready");
+    let q_dsn = sql! { "WITH d AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id=$1 AND generation<=$2)) DELETE FROM snapshots WHERE sandbox_id=$1 AND generation<=$2" };
     let dur = PosDur::new_panic(Duration::from_secs(60));
+    let nid = ins_node(pool, Sub::Space).await?;
+    let m = seed_sb(pool, Some(2), None).await?;
+    let (mu4, mu5) = (format!("s3://t/m4-{m}"), format!("s3://t/m5-{m}"));
+    let (m5f, _, _) = ins_snap(pool, m, Snap::S(5, -300.0, ok, Some(&mu5))).await?;
+    let (m5, _, m5_art) = ins_snap(pool, m, Snap::S(5, -300.0, ok, Some(&mu5))).await?;
+    ins_snap(pool, m, Snap::S(4, -100.0, ok, Some(&mu4))).await?;
+    let q_nd = sql! { "WITH a AS (UPDATE sandboxes SET active_node_id=$2,target_node_id=$2,placement='on_node' WHERE id=$1) UPDATE snapshots SET source_node_id=$2,local_artifact_id=CASE WHEN id=$3 THEN $4 ELSE local_artifact_id END WHERE sandbox_id=$1" };
+    let q = sqlx::query(q_nd).bind(m).bind(nid);
+    q.bind(m5f).bind(m5_art).execute(pool).await?;
+    assert!(
+        dr::adopt_remote_snapshot_for_drain(pool, m, nid, dur).await? == 0
+            && !pr_has(pool, m5, m).await?
+    );
+    let q_qs = sql! { "WITH a AS (INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace)VALUES($1,1,'p','n')) INSERT INTO sandbox_quarantine_state(sandbox_id,quarantine_id,entered_from_lifecycle,source,reason_code,next_action)VALUES($1,space_uuid_v7(),'restoring','sbx_manager','r','n') RETURNING quarantine_id" };
+    let qid: Uuid = sqlx::query_scalar(q_qs).bind(m).fetch_one(pool).await?;
+    set_lc(pool, m, "quarantined").await?;
+    let qp_in = serde_json::json!([{"sandbox_id": m.as_uuid(), "published_lifecycle": "suspended", "transition_receipt_id": qid, "transition_receipt_kind": "quarantine_recovery", "transition_receipt_target_state": "suspended", "transition_receipt_execution_generation": 1, "transition_receipt_reason_code": "r", "transition_receipt_recovery_policy": "exact_or_pre_quarantine_suspend_artifact", "current_local_artifact_id": m5_art, "current_local_artifact_kind": "full", "current_local_artifact_origin": "suspend"}]);
+    let qp_ml = serde_json::json!([{"sandbox_id": m.as_uuid(), "published_lifecycle": "suspended", "transition_receipt_id": qid, "transition_receipt_kind": "quarantine_recovery", "transition_receipt_target_state": "suspended", "transition_receipt_execution_generation": 1, "transition_receipt_reason_code": "r", "transition_receipt_recovery_policy": "exact_or_pre_quarantine_suspend_artifact"}]);
+    let qp_b = qp::SuspendedProjectionBinds {
+        recovery_receipt_kind: sm::SandboxTransitionReceiptKind::QuarantineRecovery,
+        quarantine_source: sm::SandboxQuarantineSource::SbxManager,
+        exact_policy: sm::SandboxQuarantineRecoveryPolicy::ExactSuspendArtifact,
+        exact_or_pre_quarantine_policy:
+            sm::SandboxQuarantineRecoveryPolicy::ExactOrPreQuarantineSuspendArtifact,
+    };
+    let q_ml = sql! { "UPDATE snapshots SET local_artifact_id=NULL,artifact_kind=NULL,artifact_origin=NULL,artifact_snapshot_name=NULL WHERE sandbox_id=$1 AND generation=5" };
+    let q_chk =
+        sql! { "SELECT placement_changed_at,current_local_artifact_id FROM sandboxes WHERE id=$1" };
+    set_secs(pool, m.as_uuid(), false, -200.0).await?;
+    for (reup, ml_ok) in [(false, false), (true, true)] {
+        if reup {
+            set_secs(pool, m5, true, -50.0).await?;
+        }
+        let mut qtx = pool.begin().await?;
+        let rows = qp::lock_suspended_projection_candidates(&mut *qtx, nid, qp_in.clone(), qp_b);
+        let row = rows.await?.pop().expect("stamped recovery candidate");
+        assert_eq!(
+            (row.6, row.7.as_deref(), row.8.as_deref()),
+            (Some(m5_art), Some("full"), Some("suspend"))
+        );
+        let pub_art = Some(ig::PublishedSuspendArtifact {
+            id: LaId::from_uuid(m5_art),
+            kind: Ak::Full,
+            origin: Ao::Suspend,
+        });
+        let cnd = [ig::SuspendedFinalizationCandidate {
+            sandbox_id: m,
+            clear_marker: row.1,
+            published_artifact: pub_art,
+            published_execution_identity: None,
+        }];
+        assert_eq!(ig::finalize_suspended(&mut *qtx, &cnd).await?, [(m, false)]);
+        let post: (Option<Ts>, Option<Uuid>) =
+            sqlx::query_as(q_chk).bind(m).fetch_one(&mut *qtx).await?;
+        assert_eq!(post, (None, Some(m5_art)));
+        let sel = rs::select_restore_source(&mut *qtx, m, Mode::PlacementFresh, Place::Any).await?;
+        assert!(matches!(sel, Sel::Selected(sc) if sc.snapshot_id == SnId::from_uuid(m5)));
+        qtx.rollback().await?;
+        let mut qtx = pool.begin().await?;
+        sqlx::query(q_ml).bind(m).execute(&mut *qtx).await?;
+        let rows =
+            qp::lock_suspended_projection_candidates(&mut *qtx, nid, qp_ml.clone(), qp_b).await?;
+        assert_eq!(rows.len(), usize::from(ml_ok));
+        if let Some(row) = rows.first() {
+            assert_eq!((row.6, &row.7, &row.8), (None, &None, &None));
+            let cnd = [ig::SuspendedFinalizationCandidate {
+                sandbox_id: m,
+                clear_marker: row.1,
+                published_artifact: None,
+                published_execution_identity: None,
+            }];
+            assert_eq!(ig::finalize_suspended(&mut *qtx, &cnd).await?, [(m, false)]);
+            let post: (Option<Ts>, Option<Uuid>) =
+                sqlx::query_as(q_chk).bind(m).fetch_one(&mut *qtx).await?;
+            assert_eq!(post, (None, None));
+            let sel =
+                rs::select_restore_source(&mut *qtx, m, Mode::PlacementFresh, Place::Any).await?;
+            assert!(matches!(sel, Sel::Selected(sc) if sc.snapshot_id == SnId::from_uuid(m5)));
+        }
+        qtx.rollback().await?;
+    }
+    sqlx::query(q_dsn).bind(m).bind(4i64).execute(pool).await?;
+    assert!(!pr_has(pool, m5, m).await?);
+    set_secs(pool, m.as_uuid(), false, -400.0).await?;
+    assert!(pr_has(pool, m5, m).await?);
+    set_lc(pool, m, "suspended").await?;
+    assert_eq!(
+        dr::adopt_remote_snapshot_for_drain(pool, m, nid, dur).await?,
+        1
+    );
+    let (un, _, _) = ins_snap(pool, m, Snap::S(6, -10.0, ok, Some(&mu5))).await?;
+    let qu = sql! { "UPDATE snapshots SET generation=NULL,source_node_id=$2 WHERE id=$1" };
+    sqlx::query(qu).bind(un).bind(nid).execute(pool).await?;
+    assert!(!pr_has(pool, un, m).await?);
     for (k, sub, unr) in [(0, Sub::Kubernetes, false), (2, Sub::Space, true)] {
         let (s, mb) = (seed_sb(pool, Some(k), None).await?, sub.as_str());
         set_lc(pool, s, "restoring").await?;
@@ -607,6 +732,31 @@ async fn restore_revert_evidence_and_mixed_reader_guards() -> TestResult {
         let ls = sw::list_unrestorable_restoring(pool, mb, dur, 50).await?;
         let ok_f = sw::fail_unrestorable_restoring(pool, s, mb, dur).await?;
         assert!(ls.iter().any(|r| r.id == s) == unr && ok_f == unr);
+    }
+    let kn = ins_node(pool, Sub::Kubernetes).await?;
+    let ps = seed_sb(pool, Some(0), None).await?;
+    let (_, _, pn_a) = ins_snap(pool, ps, Snap::N(-600.0, Some("s3://t/pn"))).await?;
+    let (ps_sn, _, _) = ins_snap(pool, ps, Snap::S(2, -300.0, ok, Some("s3://t/ps"))).await?;
+    let (pn2, _, _) = ins_snap(pool, ps, Snap::N(-100.0, Some("s3://t/pn"))).await?;
+    let qp_nd = sql! { "WITH a AS (UPDATE nodes SET drain_phase='draining',drain_mode='forced' WHERE id=$2), b AS (UPDATE sandboxes SET lifecycle='started',placement='on_node',active_node_id=$2,target_node_id=$2 WHERE id=$1) UPDATE snapshots SET local_artifact_id=$4 WHERE id=$3" };
+    let q = sqlx::query(qp_nd).bind(ps).bind(kn);
+    q.bind(pn2).bind(pn_a).execute(pool).await?;
+    let gq = plg::PodLessGuardsQuery {
+        sandbox_id: ps,
+        source_node_id: kn,
+        pre_lifecycle: Lc::Started,
+        stale_secs: 60,
+        managed_by: Sub::Kubernetes,
+        drain_phase: Dp::Draining,
+        drain_mode: Dm::Forced,
+    };
+    for (ok_r, s) in [(false, -300.0), (true, -50.0)] {
+        set_secs(pool, ps_sn, true, s).await?;
+        let mut ptx = pool.begin().await?;
+        let g = plg::read_guards(pool, gq).await?.unwrap();
+        let rv = dr::revert_pod_less_resident_to_suspended(&mut *ptx, ps).await?;
+        assert!(g.restorable && g.revert_safe == ok_r && rv == ok_r);
+        ptx.commit().await?;
     }
     Ok(())
 }

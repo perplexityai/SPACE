@@ -1107,7 +1107,7 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     }
     let projected = apply_suspended_k8s_finalization(
         &mut tx,
-        &[SuspendedFinalizationCandidate {
+        &[SuspendedCaptureFinalizationCandidate {
             sandbox_id,
             clear_marker: false,
             published_artifact: Some(sandbox_quarantine_store::PublishedSuspendArtifact {
@@ -1122,6 +1122,7 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
                     pod_uid_was_missing: false,
                 },
             ),
+            captured_artifact: None,
         }],
     )
     .await?;

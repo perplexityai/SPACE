@@ -16,7 +16,12 @@ use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{RestoreCandidateRow, remote_candidates, source_candidates};
+use super::{
+    RestoreCandidateRow, remote_candidates, remote_candidates_for_selected, source_candidates,
+};
+use crate::restore_source::{
+    RestoreSourceMode, RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+};
 
 const STORAGE_URI: &str = "s3://bucket/snapshots/sandbox/source";
 const POST_CLAIM_STORAGE_URI: &str = "s3://bucket/snapshots/sandbox/post-claim";
@@ -209,6 +214,46 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         vec![remote_row.clone()]
     );
     assert_eq!(remote_candidates(pool, id, true, 0, false).await?, vec![]);
+    let (pre_art, fid, sc, rc) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        vec![source_row.clone()],
+        vec![remote_row.clone()],
+    );
+    let qa = sql!(
+        "WITH u AS (UPDATE snapshots SET local_artifact_id=$2,artifact_kind='full',artifact_origin='suspend' WHERE sandbox_id=$1 AND state='ready') INSERT INTO snapshots(id,sandbox_id,type,state,source_node_id,org_id,timestamp,local_artifact_id,artifact_kind,artifact_origin) SELECT $3,s.id,'full','failed',$4,s.org_id,s.lifecycle_changed_at-INTERVAL '1s',$2,'full','suspend' FROM sandboxes s WHERE s.id=$1"
+    );
+    let q = sqlx::query(qa).bind(id).bind(pre_art);
+    q.bind(fid).bind(seeded.source).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, sc);
+    assert_eq!(remote_candidates(pool, id, true, 7, false).await?, rc);
+
+    let u2_uri = "s3://bucket/snapshots/sandbox/retry-u2";
+    let u1 = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -500).await?;
+    let u2 = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -100).await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, $2, $3)"
+    ))
+    .bind(u2)
+    .bind(u2_uri)
+    .bind(SEED_ORG_ID)
+    .execute(pool)
+    .await?;
+    let u2_rc = vec![RestoreCandidateRow {
+        storage_uri: Some(u2_uri.to_owned()),
+        ..remote_row.clone()
+    }];
+    assert_eq!(remote_candidates(pool, id, true, 7, false).await?, u2_rc);
+    let qg = sql!("UPDATE snapshots SET generation = 2 WHERE id = $1");
+    sqlx::query(qg).bind(u1).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
+    assert_eq!(remote_candidates(pool, id, true, 7, false).await?, vec![]);
+    let qd = sql!(
+        "WITH dl AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id = ANY($1))
+         DELETE FROM snapshots WHERE id = ANY($1)"
+    );
+    sqlx::query(qd).bind([u1, u2]).execute(pool).await?;
 
     // Without the post-claim attempt the ready copy is the newest, and the
     // fresh statements agree with the retry ones.
@@ -228,6 +273,25 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
             "restore_retry = {restore_retry}"
         );
     }
+
+    // Markerless (`local_artifact_id IS NULL`) snapshots still qualify the
+    // fresh (`restore_retry = false`) priority-1 branch on both legs.
+    sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
+        .bind(fid)
+        .execute(pool)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = NULL,
+                artifact_kind = NULL,
+                artifact_origin = NULL
+          WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, sc);
+    assert_eq!(remote_candidates(pool, id, false, 7, false).await?, rc);
 
     // A post-claim attempt that is ready, loadable and stored: the claim's
     // cutoff alone keeps the retry on the pre-claim copy. Only the remote leg
@@ -251,7 +315,222 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     );
     assert_eq!(
         remote_candidates(pool, id, true, 7, false).await?,
-        vec![remote_row]
+        vec![remote_row.clone()]
     );
+    let (mode, place) = (RestoreSourceMode::Retry, RestoreSourcePlacement::Any);
+    let RestoreSourceSelection::Selected(sel) =
+        select_restore_source(pool, id, mode, place).await?
+    else {
+        panic!()
+    };
+    let sib = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -1_500).await?;
+    let q_sib = sql!(
+        "WITH u AS (UPDATE snapshots SET local_artifact_id = $3, artifact_kind = 'full', artifact_origin = 'suspend' WHERE id IN ($1, $2)) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id) VALUES ($2, 's3://bucket/snapshots/sandbox/sib', $4)"
+    );
+    sqlx::query(q_sib)
+        .bind(sel.snapshot_id)
+        .bind(sib)
+        .bind(Uuid::now_v7())
+        .bind(SEED_ORG_ID)
+        .execute(pool)
+        .await?;
+    for exp in [rc.as_slice(), &[]] {
+        assert!(matches!(
+            select_restore_source(pool, id, mode, place).await?,
+            RestoreSourceSelection::Selected(s) if s.snapshot_id.as_uuid() == sib
+        ));
+        assert_eq!(
+            remote_candidates_for_selected(pool, id, &sel, 7, false).await?,
+            exp
+        );
+        sqlx::query(sql!(
+            "UPDATE snapshots SET state = 'deleting' WHERE id = $1"
+        ))
+        .bind(sel.snapshot_id)
+        .execute(pool)
+        .await?;
+    }
+    let q_dl = sql!(
+        "WITH a AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id=$1)) DELETE FROM snapshots WHERE sandbox_id=$1"
+    );
+    sqlx::query(q_dl).bind(id).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, vec![]);
+    let q_env = sql!(
+        "UPDATE sandbox_observed_states SET runtime = 'fc', runtime_version = '1.15.1', guest_os = 'linux', guest_arch = 'aarch64', state_format_name = 'firecracker-snapshot', state_format_version = '9.0.0' WHERE sandbox_id = $1"
+    );
+    sqlx::query(q_env).bind(id).execute(pool).await?;
+    let q_pre_claim_obs = sql!(
+        "UPDATE sandbox_observed_states sos SET observed_at = s.lifecycle_changed_at - INTERVAL '2 seconds' FROM sandboxes s WHERE sos.sandbox_id = s.id AND s.id = $1"
+    );
+    sqlx::query(q_pre_claim_obs).bind(id).execute(pool).await?;
+    let q_mk = sql!(
+        "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind=$3,current_local_artifact_origin=$4 WHERE id=$1"
+    );
+    let s1 = std::slice::from_ref(&source_row);
+    for o in [None, Some("suspend"), Some("stop")] {
+        let k = o.map(|x| if x == "stop" { "disk" } else { "full" });
+        let q = sqlx::query(q_mk).bind(id).bind(k.map(|_| Uuid::now_v7()));
+        q.bind(k).bind(o).execute(pool).await?;
+        for r in [false, true] {
+            let exp = if o == Some("stop") { &[] } else { s1 };
+            assert_eq!(source_candidates(pool, id, r, false).await?, exp);
+        }
+    }
+    let q = sqlx::query(q_mk).bind(id).bind(Uuid::now_v7());
+    q.bind("full").bind("suspend").execute(pool).await?;
+    let post_b = insert_full_snapshot(pool, id, seeded.source, "failed", "99.0.0", 500).await?;
+    let q_post_b = sql!(
+        "UPDATE snapshots SET local_artifact_id = space_uuid_v7(), artifact_kind = 'full', artifact_origin = 'snapshot', artifact_snapshot_name = 'snap1' WHERE id = $1"
+    );
+    sqlx::query(q_post_b).bind(post_b).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
+    let q_del_snap = sql!("DELETE FROM snapshots WHERE id = $1");
+    sqlx::query(q_del_snap).bind(post_b).execute(pool).await?;
+    let q_post_claim_obs = sql!(
+        "UPDATE sandbox_observed_states sos SET observed_at = s.lifecycle_changed_at + INTERVAL '1 second' FROM sandboxes s WHERE sos.sandbox_id = s.id AND s.id = $1"
+    );
+    sqlx::query(q_post_claim_obs).bind(id).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
+    sqlx::query(q_pre_claim_obs).bind(id).execute(pool).await?;
+    insert_full_snapshot(pool, id, seeded.source, "failed", "99.0.0", -500).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
+    let q_u = sql!(
+        "UPDATE sandboxes SET current_local_artifact_id=NULL,current_local_artifact_kind=NULL,current_local_artifact_origin=NULL,active_node_id=$2,target_node_id=$2,placement_changed_at=NOW() WHERE id=$1"
+    );
+    sqlx::query(q_u)
+        .bind(id)
+        .bind(seeded.alternate)
+        .execute(pool)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states sos SET observed_at = s.placement_changed_at FROM sandboxes s WHERE sos.sandbox_id = s.id AND s.id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, vec![]);
+    pplx_space_sandbox_teardown::direct::observed_publication::write_degraded_observed_states(
+        pool,
+        seeded.alternate,
+        &[
+            pplx_space_sandbox_teardown::direct::observed_publication::DegradedObservedState {
+                sandbox_id: id,
+                status: Some("suspended".to_owned()),
+            },
+        ],
+    )
+    .await?;
+    assert_eq!(
+        source_candidates(pool, id, false, false).await?,
+        vec![],
+        "a degraded publish on the new node must not reuse the previous node's execution metadata"
+    );
+    sqlx::query(q_u)
+        .bind(id)
+        .bind(seeded.source)
+        .execute(pool)
+        .await?;
+    pplx_space_sandbox_teardown::direct::observed_publication::write_published_observed_states(
+        pool,
+        seeded.source,
+        &[
+            pplx_space_sandbox_teardown::direct::observed_publication::PublishedObservedState {
+                sandbox_id: id,
+                status: Some("suspended"),
+                state_changed_at: None,
+                template: None,
+                runtime: Some("fc"),
+                spaced_version: None,
+                runtime_version: Some("1.15.1"),
+                guest_os: Some("linux"),
+                guest_arch: Some("aarch64"),
+                state_format_name: Some("firecracker-snapshot"),
+                state_format_version: Some("9.0.0"),
+                execution_metadata: None,
+                pid: None,
+                namespace: None,
+                uptime: None,
+                sandbox_owner: None,
+                sandbox_user: None,
+                image_hash: None,
+                snapshots_enabled: true,
+                pool_template: None,
+                failure_reason: None,
+                observed_created_at: None,
+                network_tx_bytes: None,
+                network_rx_bytes: None,
+                disk_usage_bytes: None,
+                auto_lifecycle_authority: None,
+            },
+        ],
+    )
+    .await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, sc);
+
+    // Captures recorded on another worker (`seeded.alternate`) must not wake
+    // `seeded.source` locally via priority 2 (`sos`), priority 0 (pinned), or
+    // priority 1 (a superseded older capture on `seeded.source`).
+    sqlx::query(q_dl).bind(id).execute(pool).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET placement_changed_at = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(q_pre_claim_obs).bind(id).execute(pool).await?;
+    for r in [false, true] {
+        assert_eq!(source_candidates(pool, id, r, false).await?, sc);
+    }
+    let other_art = Uuid::now_v7();
+    let other_sn = insert_full_snapshot(pool, id, seeded.alternate, "ready", "9.0.0", -500).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET generation = 2,
+                local_artifact_id = $2,
+                artifact_kind = 'full',
+                artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(other_sn)
+    .bind(other_art)
+    .execute(pool)
+    .await?;
+    for r in [false, true] {
+        assert_eq!(source_candidates(pool, id, r, false).await?, vec![]);
+    }
+    sqlx::query(q_mk)
+        .bind(id)
+        .bind(other_art)
+        .bind("full")
+        .bind("suspend")
+        .execute(pool)
+        .await?;
+    for r in [false, true] {
+        assert_eq!(source_candidates(pool, id, r, false).await?, vec![]);
+    }
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = NULL,
+                current_local_artifact_kind = NULL,
+                current_local_artifact_origin = NULL
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let stale_local = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -100).await?;
+    sqlx::query(sql!("UPDATE snapshots SET generation = 1 WHERE id = $1"))
+        .bind(stale_local)
+        .execute(pool)
+        .await?;
+    for r in [false, true] {
+        assert_eq!(source_candidates(pool, id, r, false).await?, vec![]);
+    }
+
+    sqlx::query(q_dl).bind(id).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, sc);
+    let q_d = sql!("DELETE FROM sandbox_observed_states WHERE sandbox_id=$1");
+    sqlx::query(q_d).bind(id).execute(pool).await?;
+    assert_eq!(source_candidates(pool, id, false, false).await?, vec![]);
     Ok(())
 }

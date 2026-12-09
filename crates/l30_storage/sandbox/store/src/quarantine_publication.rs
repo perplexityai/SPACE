@@ -19,9 +19,10 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    current_suspend_origin_marker_snapshot_ready, exact_marker_snapshot_backup_current,
-    node_published_suspend_evidence, pre_quarantine_suspend_snapshot_current,
-    started_suspend_revert_eligibility, suspended_projection_lifecycle_eligible_with_node_evidence,
+    current_suspend_origin_marker_snapshot_ready, exact_marker_capture_backup_current,
+    newest_suspend_capture_agreed, node_published_suspend_evidence,
+    pre_quarantine_suspend_capture_agreed, started_suspend_finalize_eligibility,
+    suspended_projection_lifecycle_eligible_with_node_evidence,
 };
 use pplx_space_sql_locator::sql;
 use sqlx::types::{Json, JsonValue};
@@ -114,14 +115,16 @@ pub struct SuspendedProjectionBinds {
 }
 
 fn suspended_projection_candidates_query() -> String {
-    let eligibility = started_suspend_revert_eligibility("s");
+    // Finalizing records the node's suspend; it chooses no restore source.
+    let eligibility = started_suspend_finalize_eligibility("s");
+    let k8s_current = newest_suspend_capture_agreed("s", true);
     let clear_marker = eligibility.clear_marker;
     let eligible = eligibility.eligible;
     // Recovery may retire only the active execution whose generation the node
     // cleaned. The caller holds the sandbox row lock through finalization.
-    let recovery_marker_current = exact_marker_snapshot_backup_current("s");
-    let pre_quarantine_snapshot_current =
-        pre_quarantine_suspend_snapshot_current("s", "recovered_snapshot", "qs.entered_at");
+    let recovery_marker_current = exact_marker_capture_backup_current("s");
+    let pre_quarantine_recovery_eligible =
+        pre_quarantine_suspend_capture_agreed("s", "recovered_snapshot", "qs.entered_at");
     let committed_suspend_marker_current = current_suspend_origin_marker_snapshot_ready("s");
     let committed_suspend_evidence = format!(
         "input.current_local_artifact_id = s.current_local_artifact_id\n\
@@ -134,7 +137,7 @@ fn suspended_projection_candidates_query() -> String {
     let lifecycle_eligible = suspended_projection_lifecycle_eligible_with_node_evidence(
         "s",
         &committed_suspend_evidence,
-        Some(&node_suspend_evidence),
+        Some("susp_ev.node_evidence"),
     );
     format!(
         "WITH input AS (
@@ -150,7 +153,7 @@ fn suspended_projection_candidates_query() -> String {
          )
          SELECT s.id,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
-                     THEN FALSE ELSE {clear_marker} END AS clear_marker,
+                     THEN FALSE ELSE susp_ev.clear_marker END AS clear_marker,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
                      THEN qs.quarantine_id END AS quarantine_id,
                 CASE WHEN input.has_unconsumed_recovery_receipt
@@ -160,17 +163,17 @@ fn suspended_projection_candidates_query() -> String {
                           AND LOWER(TRIM(s.lifecycle)) IN ('quarantined', 'restoring')
                      THEN input.transition_receipt_id END AS receipt_id,
                 LOWER(TRIM(s.lifecycle)) AS prior_lifecycle,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence OR susp_ev.recovery_pins_artifact
                      THEN input.current_local_artifact_id END AS published_artifact_id,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence OR susp_ev.recovery_pins_artifact
                      THEN input.current_local_artifact_kind END AS published_artifact_kind,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence OR susp_ev.recovery_pins_artifact
                      THEN input.current_local_artifact_origin END AS published_artifact_origin,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence
                      THEN input.execution_generation END AS published_execution_generation,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence
                      THEN input.pod_uid END AS published_pod_uid,
-                CASE WHEN ({node_suspend_evidence})
+                CASE WHEN susp_ev.node_evidence
                      THEN EXISTS (
                          SELECT 1
                            FROM sandbox_k8s_executions execution
@@ -183,6 +186,17 @@ fn suspended_projection_candidates_query() -> String {
            FROM sandboxes s
            JOIN input ON input.sandbox_id = s.id
            LEFT JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+           CROSS JOIN LATERAL (
+               SELECT ({node_suspend_evidence}) AS node_evidence,
+                      ({clear_marker}) AS clear_marker,
+                      (
+                          LOWER(TRIM(s.lifecycle)) = 'quarantined'
+                          AND s.current_local_artifact_id IS NULL
+                          AND input.current_local_artifact_id IS NOT NULL
+                          AND input.current_local_artifact_kind = 'full'
+                          AND input.current_local_artifact_origin = 'suspend'
+                      ) AS recovery_pins_artifact
+           ) susp_ev
           WHERE s.active_node_id = $1
             AND input.published_lifecycle = 'suspended'
             AND (
@@ -193,6 +207,9 @@ fn suspended_projection_candidates_query() -> String {
                         OR LOWER(TRIM(s.lifecycle)) != 'restoring'
                     )
                     AND {eligible}
+                    AND (susp_ev.node_evidence
+                         OR NOT (susp_ev.clear_marker OR s.current_local_artifact_id IS NULL)
+                         OR {k8s_current})
                 )
                 OR (
                     input.has_unconsumed_recovery_receipt
@@ -222,29 +239,25 @@ fn suspended_projection_candidates_query() -> String {
                             AND s.current_local_artifact_id IS NULL
                             AND (
                                 (
-                                    input.current_local_artifact_id IS NOT NULL
-                                    AND EXISTS (
-                                        SELECT 1
-                                          FROM snapshots recovered_snapshot
-                                          JOIN snapshot_storage_locations recovered_location
-                                            ON recovered_location.snapshot_id = recovered_snapshot.id
-                                         WHERE recovered_snapshot.sandbox_id = s.id
-                                           AND recovered_snapshot.local_artifact_id = input.current_local_artifact_id
-                                           AND {pre_quarantine_snapshot_current}
-                                    )
+                                    input.current_local_artifact_id IS NULL
+                                    AND input.current_local_artifact_kind IS NULL
+                                    AND input.current_local_artifact_origin IS NULL
                                 )
                                 OR (
-                                    input.current_local_artifact_id IS NULL
-                                    AND EXISTS (
-                                        SELECT 1
-                                          FROM snapshots recovered_snapshot
-                                          JOIN snapshot_storage_locations recovered_location
-                                            ON recovered_location.snapshot_id = recovered_snapshot.id
-                                         WHERE recovered_snapshot.sandbox_id = s.id
-                                           AND recovered_snapshot.local_artifact_id IS NULL
-                                           AND {pre_quarantine_snapshot_current}
-                                    )
+                                    input.current_local_artifact_id IS NOT NULL
+                                    AND input.current_local_artifact_kind = 'full'
+                                    AND input.current_local_artifact_origin = 'suspend'
                                 )
+                            )
+                            AND EXISTS (
+                                SELECT 1
+                                  FROM snapshots recovered_snapshot
+                                  JOIN snapshot_storage_locations recovered_location
+                                    ON recovered_location.snapshot_id = recovered_snapshot.id
+                                   AND recovered_location.orphaned_at IS NULL
+                                 WHERE recovered_snapshot.sandbox_id = s.id
+                                   AND recovered_snapshot.local_artifact_id IS NOT DISTINCT FROM input.current_local_artifact_id
+                                   AND {pre_quarantine_recovery_eligible}
                             )
                         )
                     )
