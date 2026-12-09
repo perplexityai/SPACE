@@ -105,18 +105,41 @@ pub(super) fn is_v1_refused_while_v2_enabled(err: &CliError) -> bool {
 }
 
 pub(super) fn supports_cordon_or_drain(entry: &NodeInventoryEntry) -> bool {
-    entry
-        .managed_by
-        .is_none_or(NodeManagedBy::has_node_drain_reconciler)
+    entry.managed_by.as_deref().is_none_or(|s| {
+        NodeManagedBy::parse(s)
+            .ok()
+            .is_some_and(NodeManagedBy::has_node_drain_reconciler)
+    })
 }
 
 pub(super) fn is_drainable_worker(entry: &NodeInventoryEntry) -> bool {
     entry.role == NodeRole::Worker && supports_cordon_or_drain(entry)
 }
 
+pub(super) fn require_active_engine(
+    engine: Option<&str>,
+    phase: Option<&str>,
+    mode: Option<&str>,
+    ctx: &str,
+) -> Result<NodeDrainEngine, String> {
+    match NodeDrain::from_columns(engine, phase, mode) {
+        Some(NodeDrain::V1 { .. }) => Ok(NodeDrainEngine::V1),
+        Some(NodeDrain::V2 { .. }) => Ok(NodeDrainEngine::V2),
+        Some(NodeDrain::Unknown) => Err(format!(
+            "{ctx} returned unrecognized drain state (engine={engine:?}, phase={phase:?})"
+        )),
+        None => Err(format!("{ctx} has no active drain engine")),
+    }
+}
+
 pub(super) fn entry_drain_engine(entry: &NodeInventoryEntry) -> Option<NodeDrainEngine> {
-    (entry.drain_phase.is_some() || entry.drain_engine.is_some())
-        .then(|| NodeDrainEngine::from_column(entry.drain_engine.as_deref()))
+    require_active_engine(
+        entry.drain_engine.as_deref(),
+        entry.drain_phase.as_deref(),
+        entry.drain_mode.as_deref(),
+        "entry",
+    )
+    .ok()
 }
 
 pub(super) const fn drain_engine_label(engine: Option<NodeDrainEngine>) -> &'static str {
@@ -189,7 +212,13 @@ impl DrainExpectation {
             ));
         }
         if phase == NodeDrainPhase::Draining {
-            let actual_engine = NodeDrainEngine::from_column(resp.drain_engine.as_deref());
+            let actual_engine = require_active_engine(
+                resp.drain_engine.as_deref(),
+                resp.drain_phase.as_deref(),
+                resp.drain_mode.map(|m| m.as_str()),
+                "`:cordon`",
+            )
+            .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
             if let Some(expected) = self.engine
                 && actual_engine != expected
             {
@@ -221,12 +250,14 @@ impl DrainExpectation {
 
     pub(super) fn validate_in_flight_entry(self, entry: &NodeInventoryEntry) -> Result<(), String> {
         if self.no_replace_after_terminate && !entry.terminate_decrement_capacity {
-            return Err(
-                "in-flight drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate`"
-                    .to_string(),
-            );
+            return Err("in-flight drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate`".into());
         }
-        let actual_engine = NodeDrainEngine::from_column(entry.drain_engine.as_deref());
+        let actual_engine = require_active_engine(
+            entry.drain_engine.as_deref(),
+            entry.drain_phase.as_deref(),
+            entry.drain_mode.as_deref(),
+            "in-flight drain",
+        )?;
         if let Some(expected) = self.engine
             && actual_engine != expected
         {
@@ -238,11 +269,11 @@ impl DrainExpectation {
         }
         if actual_engine == NodeDrainEngine::V1
             && let Some(required_mode) = self.required_v1_mode
-            && entry.drain_mode != Some(required_mode)
+            && entry.drain_mode.as_deref() != Some(required_mode.as_str())
         {
             return Err(format!(
                 "in-flight v1 drain mode {:?} does not match expected `{}` (concurrent gentle drain replaced forced drain)",
-                entry.drain_mode.map(|m| m.as_str()),
+                entry.drain_mode.as_deref(),
                 required_mode.as_str(),
             ));
         }
@@ -379,7 +410,7 @@ pub(super) fn plan_node_drain(
     let existing = NodeDrain::from_columns(
         entry.drain_engine.as_deref(),
         entry.drain_phase.as_deref(),
-        entry.drain_mode.map(|m| m.as_str()),
+        entry.drain_mode.as_deref(),
     );
     let target_engine = forced_engine.unwrap_or_else(|| {
         if hold.is_some() || existing.is_some_and(NodeDrain::is_v2) {
@@ -481,15 +512,8 @@ pub(super) fn plan_node_drain(
                         .to_string(),
                 };
             }
-            if !is_undrained && hold.is_none() {
-                return complete_or_repair_cordon(
-                    entry,
-                    forced_engine,
-                    gentle,
-                    no_replace_after_terminate,
-                    EvacuateNodeOutcome::AlreadyDraining,
-                );
-            }
+            // Shorten active v2 holds to 0s when `--hold` is omitted (idempotent server-side),
+            // omitting `engine` on existing v2 drains so shortening works even if v2 is later disabled.
             let hold_seconds = Some(hold.map_or(0, |d| d.as_secs()));
             PlannedDrainStep::PostDrain {
                 escalate: !is_undrained,
@@ -498,7 +522,7 @@ pub(super) fn plan_node_drain(
                     replace_after_terminate,
                     mode: NodeDrainMode::Gentle,
                     require_undrained: is_undrained,
-                    engine: Some(NodeDrainEngine::V2),
+                    engine: is_undrained.then_some(NodeDrainEngine::V2),
                     hold_seconds,
                 },
             }

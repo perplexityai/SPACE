@@ -161,23 +161,7 @@ checked here.
 `runtime upgrade` also provides 0-day containment subcommands:
 
 - `block` sets `--environment` entries to `blocked` (`If-Match` on generation), guards default/`--target`/saved target, requires `--strand` on at-risk work or unfinished `templates` campaigns, captures `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) plus one bounded final check (`min(--wait-timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last scan as stale or fails if none exists without starting a final check), nudges reconcile + refresh once, and optionally cordons lagging Kubernetes nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via `:cordon`/`:drain`, and Direct substrates return `501`.
-- `evacuate` drains targeted worker nodes via
-  `POST /admin/api/v1/nodes/{node}:drain` in waves of `--max-parallel` (default
-  `4`) from explicit `--node` values, `--lagging-nodes`, or `--all-workers`.
-  Live runs require `default_environment_ref` to be set, `--target` (when
-  passed) to be the `allowed`, non-retired default, and every `--environment` to
-  be `blocked` (dry runs preview the per-node plan and mark policy refusals as
-  failed dry-run gates). Already-drained/terminating nodes are handled
-  idempotently (repairing drifted cordons via `:cordon` while verifying drain
-  and replacement intent), gentle v1 drains escalate to `forced` in place unless
-  `--gentle` is set, v1-refused workers auto-retry with `engine=v2`
-  (`hold_seconds=0`) when `--engine` and `--gentle` are omitted,
-  `--cordon-fallback` cordons on `409` while recording a failed gate (failing
-  the command unless `--report-only` overrides exit `0`), and `--wait-timeout`
-  waits for each wave to reach `drained`, `terminating`, or disappear from
-  inventory (recorded as `Drained` with phase `absent`) before starting the next
-  wave (stopping later waves on any failed submission or regressed prior
-  target).
+- `evacuate` drains targeted worker nodes via `POST /admin/api/v1/nodes/{node}:drain` in waves of `--max-parallel` (default `4`) from `--node`, `--lagging-nodes`, or `--all-workers`. Live runs require `default_environment_ref` set, `--target` (when passed) to be the `allowed` non-retired default, and every `--environment` `blocked`; already-drained/terminating nodes repair drifted cordons via `:cordon`, gentle v1 drains escalate to `forced` unless `--gentle` is set, active v2 drains shorten holds to `0s` when `--hold` is omitted, v1-refused workers auto-retry with `engine=v2` (`hold_seconds=0`), `--cordon-fallback` cordons on `409` while recording a failed gate, and `--wait-timeout` waits per wave for `drained`/`terminating`/`absent` before starting the next wave.
 - `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) plus one bounded final check (`min(--timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last report or fails if none exists without starting a final check) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
