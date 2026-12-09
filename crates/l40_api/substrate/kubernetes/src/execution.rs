@@ -2618,7 +2618,10 @@ impl KubernetesSubstrate {
                     // row there (`converge_published_stopped`); a sandbox
                     // the node runs under another pod's execution is
                     // published as whatever that execution left it.
-                    Err(PodUpgradeFailure::LeftOnTarget(error)) => {
+                    Err(
+                        PodUpgradeFailure::LeftOnTarget(error)
+                        | PodUpgradeFailure::LedgerSettlementFailed(error),
+                    ) => {
                         if let Some((attempt_id, generation)) = owned_attempt {
                             self.store
                                 .give_up_activation_attempt_best_effort(

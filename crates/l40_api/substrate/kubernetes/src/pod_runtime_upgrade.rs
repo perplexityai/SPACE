@@ -721,6 +721,12 @@ pub(super) enum PodUpgradeFailure {
     /// sandbox isn't where it was before the activation: a caller mustn't
     /// put it back as if nothing had happened.
     LeftOnTarget(SubstrateError),
+    /// The node confirmed a non-reaching outcome (rolled back, refused, or not
+    /// started) and deleted the pod when applicable, but persisting dispatch
+    /// settlement failed. The caller releases its activation lease so the next
+    /// retry can take ownership and settle the dispatch row, without reverting
+    /// the restore while the dispatch row remains unsettled.
+    LedgerSettlementFailed(SubstrateError),
     /// The node may still be working on the upgrade, or the caller couldn't
     /// confirm its result yet.
     MayStillRun(SubstrateError),
@@ -729,7 +735,10 @@ pub(super) enum PodUpgradeFailure {
 impl PodUpgradeFailure {
     pub(super) fn into_error(self) -> SubstrateError {
         match self {
-            Self::Settled(error) | Self::LeftOnTarget(error) | Self::MayStillRun(error) => error,
+            Self::Settled(error)
+            | Self::LeftOnTarget(error)
+            | Self::LedgerSettlementFailed(error)
+            | Self::MayStillRun(error) => error,
         }
     }
 }
@@ -889,10 +898,16 @@ impl KubernetesSubstrate {
                 pplx_space_sandbox_store::runtime_upgrade_dispatches::SettlementFence::KeepEpoch(
                     &id,
                 );
-            let r = self
+            if let Err(err) = self
                 .settle_dispatch(sandbox_id, upgrade.operation_id, f)
-                .await;
-            r.map_err(PodUpgradeFailure::MayStillRun)?;
+                .await
+            {
+                return Err(if outcome.refusal(sandbox_id, upgrade).is_some() {
+                    PodUpgradeFailure::LedgerSettlementFailed(err)
+                } else {
+                    PodUpgradeFailure::MayStillRun(err)
+                });
+            }
         }
         match outcome.refusal(sandbox_id, upgrade) {
             Some(refusal) if matches!(outcome, PodUpgradeOutcome::PodRefused { .. }) => {
@@ -922,7 +937,11 @@ impl KubernetesSubstrate {
         let settled = self
             .settle_pod_runtime_upgrade(sandbox_id, pod_name, wait, upgrade, deadline)
             .await;
-        if let Err(PodUpgradeFailure::Settled(_) | PodUpgradeFailure::LeftOnTarget(_)) = &settled
+        if let Err(
+            PodUpgradeFailure::Settled(_)
+            | PodUpgradeFailure::LeftOnTarget(_)
+            | PodUpgradeFailure::LedgerSettlementFailed(_),
+        ) = &settled
             && let Some((attempt_id, generation)) = owned_attempt
         {
             self.store

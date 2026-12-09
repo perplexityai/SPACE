@@ -524,14 +524,25 @@ impl KubernetesSubstrate {
         let Some((u, (node_id, existing))) = upgrade.zip(pinned) else {
             return Ok((None, None));
         };
-        if let Some(id) = existing {
-            return Ok((Some(id), None));
-        }
         let g = c.row.generation;
         let eg = ExecGen::try_from(g).map_err(|e| SubErr::Failed {
             message: format!("bad gen {g}: {e}"),
         });
         let eg = self.retire_fresh(sbx, c, eg).await?;
+        if let Some(id) = existing {
+            let gen_matches = self.dispatch_row(sbx).await?.is_some_and(|r| {
+                !r.is_settled()
+                    && r.operation_id == u.operation_id
+                    && r.execution_generation == Some(eg)
+            });
+            if !gen_matches {
+                let err = Err(unavail(format!(
+                    "sandbox {sbx}'s active upgrade dispatch is bound to another generation"
+                )));
+                return self.retire_fresh(sbx, c, err).await;
+            }
+            return Ok((Some(id), None));
+        }
         let ts = match u.target_state {
             PodTarget::Started => StoreTarget::Started,
             PodTarget::Stopped => StoreTarget::Stopped,

@@ -287,3 +287,53 @@ async fn start_respects_live_owner_and_ready_timeout() -> TestRes {
     assert!(cluster.node.abandon_calls.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_rollback_releases_lease_when_settle_write_fails() -> TestRes {
+    if !sim_worker() {
+        return Ok(());
+    }
+    let (db, sbx, mut sub, cluster) = start_subject("stopped", false).await?;
+    sub.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_dispatch_settle() RETURNS trigger AS $$
+         BEGIN
+             IF NEW.settled_at IS NOT NULL THEN
+                 RAISE EXCEPTION 'simulated settle failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER fail_dispatch_settle
+             BEFORE UPDATE ON sandbox_runtime_upgrade_dispatches
+             FOR EACH ROW EXECUTE FUNCTION fail_dispatch_settle();",
+    )
+    .execute(&db.pool)
+    .await?;
+    cluster.node.report(Report::RolledBack);
+    let err = start_within(&sub, sbx, Duration::from_secs(3))
+        .await
+        .expect_err("simulated settle failure must surface");
+    assert!(!cluster.pods.exists(), "rolled-back pod should be deleted");
+    assert!(!row_of(&db.pool, sbx).await?.is_settled(), "{err:?}");
+    sqlx::raw_sql(
+        "DROP TRIGGER fail_dispatch_settle ON sandbox_runtime_upgrade_dispatches;
+         DROP FUNCTION fail_dispatch_settle();",
+    )
+    .execute(&db.pool)
+    .await?;
+    let retry = start_within(&sub, sbx, Duration::from_secs(3)).await;
+    assert!(
+        matches!(retry, Err(SubErr::Unavailable { .. })),
+        "retry should immediately take ownership and settle the rolled-back dispatch: {retry:?}"
+    );
+    assert!(row_of(&db.pool, sbx).await?.is_settled());
+    cluster.pods.keep_creating();
+    let _ = start_within(&sub, sbx, Duration::from_millis(200)).await;
+    assert_eq!(
+        cluster.pods.created.lock().unwrap().len(),
+        2,
+        "next start should immediately create a replacement pod"
+    );
+    Ok(())
+}

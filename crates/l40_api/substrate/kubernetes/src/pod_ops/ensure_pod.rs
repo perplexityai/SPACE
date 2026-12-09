@@ -891,6 +891,15 @@ impl KubernetesSubstrate {
                 owed_backup_enqueued,
             )
             .await?;
+        if let Some(activation_attempt) = activation_attempt.as_ref()
+            && let Some(assigned_id) = claim.row.activation_attempt_id
+        {
+            activation_attempt.record_assigned(
+                assigned_id,
+                claim.row.generation,
+                &claim.row.pod_name,
+            );
+        }
         if !runtime_upgrade_kept && let Some((act, deadline)) = upgrade_resolution {
             let restore_src = (suspend_restore_storage_uri, suspend_restore_source_node);
             let ctx = (act, claim_lifecycle, restore_src, deadline);
@@ -913,15 +922,6 @@ impl KubernetesSubstrate {
             if claim.created && !runtime_upgrade_kept {
                 witness.unsent_fresh_pod = Some(claim.row.pod_name.clone());
             }
-        }
-        if let Some(activation_attempt) = activation_attempt.as_ref()
-            && let Some(assigned_id) = claim.row.activation_attempt_id
-        {
-            activation_attempt.record_assigned(
-                assigned_id,
-                claim.row.generation,
-                &claim.row.pod_name,
-            );
         }
         let owns_started_recovery = started_recovery_owner_generation
             .is_some_and(|generation| claim.row.generation >= generation);
@@ -1211,7 +1211,8 @@ impl KubernetesSubstrate {
                 }
             }
             let pin_state = existing_pod.as_ref().and_then(|existing| {
-                (!existing.is_deleting()
+                (runtime_upgrade.is_none()
+                    && !existing.is_deleting()
                     && !existing.is_terminal()
                     && existing.has_required_source_pin()
                     && !existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
