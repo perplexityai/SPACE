@@ -1432,15 +1432,9 @@ pub trait SubstrateAdapter: Send + Sync {
     /// Direct answers `Unsupported` (the gap row in `direct.rs`).
     async fn upgrade_stopped_runtime(
         &self,
-        _sandbox_id: SandboxId,
-        _timeout: Duration,
-    ) -> Result<runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
-        Err(SubstrateError::Unsupported {
-            message: "upgrading a stopped sandbox's runtime without starting it isn't supported \
-                      on this substrate"
-                .to_string(),
-        })
-    }
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError>;
 
     /// Restore a suspended sandbox through the active execution object.
     ///
