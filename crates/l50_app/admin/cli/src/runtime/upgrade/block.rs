@@ -32,7 +32,6 @@ use render::{
 const POLICY_CHECK: &str = "runtime env list";
 const CORDON_CONCURRENCY: usize = 4;
 const MAX_STALE_POLICY_RETRIES: usize = 3;
-
 #[derive(clap::Args)]
 pub(crate) struct RuntimeUpgradeBlockArgs {
     /// Vulnerable environment to block (repeatable).
@@ -77,7 +76,6 @@ type BaselineHandle<'a> = (
     &'a UpgradeStateStore,
     Option<&'a super::state::StateFileLock>,
 );
-
 #[derive(Debug, Deserialize)]
 struct UnfinishedCampaign {
     id: Uuid,
@@ -148,7 +146,6 @@ fn evaluate_block_environments(
         })
         .collect()
 }
-
 impl AdminClient {
     pub(super) async fn upgrade_block_command(
         &self,
@@ -437,7 +434,6 @@ impl AdminClient {
             Err(err) => Err(err),
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn apply_environment_blocks(
         &self,
@@ -528,7 +524,6 @@ impl AdminClient {
         }
         Ok((latest_gen, failures, any_committed, unconfirmed))
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn attempt_block_at_latest(
         &self,
@@ -551,6 +546,8 @@ impl AdminClient {
                 && !*put_sent
                 && let Some((doc, store, lock)) = refresh_baseline.as_deref_mut()
             {
+                self.verify_cluster_unchanged(cluster, "block baseline refresh")
+                    .await?;
                 doc.baseline_policy = Some(current.to_saved_snapshot());
                 store.save(doc, *lock)?;
             }
@@ -630,7 +627,6 @@ impl AdminClient {
             "policy generation changed repeatedly while blocking {environment}"
         )))
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn poll_block_convergence(
         &self,
@@ -647,7 +643,6 @@ impl AdminClient {
         let final_budget = args.wait_timeout.min(Duration::from_secs(5));
         let (mut reconcile_nudged, mut polls, mut final_pass) = (false, 0usize, false);
         let mut last: Option<(BlockNodesSummary, UpgradePolicy)> = None;
-
         loop {
             let scan_deadline = if final_pass {
                 Some(tokio::time::Instant::now() + final_budget)
@@ -698,7 +693,6 @@ impl AdminClient {
                 &node_snapshot,
                 eval_now,
             );
-
             if !nodes.blocked_policy_intact
                 || nodes.converged(args.require_legacy_unbound_refused)
                 || final_pass
@@ -735,7 +729,6 @@ impl AdminClient {
             }
         }
     }
-
     async fn nudge_runtime_reconcile(&self, node_ids: &[Uuid], warnings: &mut Vec<String>) {
         for (path, body, label) in [
             (
@@ -772,7 +765,6 @@ impl AdminClient {
             }
         }
     }
-
     async fn cordon_lagging_runtime_nodes(&self, lagging: &mut [LaggingRuntimeNode]) {
         let targets: Vec<(usize, Uuid)> = lagging
             .iter()
@@ -825,13 +817,11 @@ impl AdminClient {
         }
     }
 }
-
 fn is_blocked(policy: &UpgradePolicy, env: EnvironmentReference) -> bool {
     policy
         .entry(env)
         .is_some_and(|e| e.state == PolicyEnvironmentState::Blocked)
 }
-
 fn is_strand_refusal(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -908,10 +898,17 @@ fn collect_block_node_failures(
                 gate_failures.push(format!("environment {env} is `{actual}` in live cluster policy (generation {lp_gen}), expected `blocked`; another policy write modified it after block"));
             }
         }
-    } else if let Some(default_ref) = live_policy.default_environment_ref
-        && environments.contains(&default_ref)
-    {
-        gate_failures.push(format!("environment {default_ref} is now the cluster default in live policy (generation {}); move the default to a safe environment and rerun the preview", live_policy.generation));
+    } else {
+        if let Some(default_ref) = live_policy.default_environment_ref
+            && environments.contains(&default_ref)
+        {
+            gate_failures.push(format!("environment {default_ref} is now the cluster default in live policy (generation {}); move the default to a safe environment and rerun the preview", live_policy.generation));
+        }
+        if let Some(target_env) = target
+            && !is_active_allowed_default(live_policy, target_env)
+        {
+            gate_failures.push(format!("target environment {target_env} is no longer the active allowed default in live cluster policy (generation {})", live_policy.generation));
+        }
     }
     collect_node_scan_consistency_failures(nodes, "runtime upgrade block", gate_failures);
     if !nodes.lagging_nodes.is_empty() {
