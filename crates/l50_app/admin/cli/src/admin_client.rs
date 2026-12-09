@@ -42,6 +42,7 @@ pub(crate) fn http_client(api_url: &str) -> reqwest::ClientBuilder {
 
 impl AdminClient {
     pub(crate) fn new(api_url: &str, api_token: &str) -> Result<Self, String> {
+        let origin = crate::auth::origin(api_url).map_err(|err| err.to_string())?;
         let mut headers = header::HeaderMap::new();
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {api_token}"))
             .map_err(|err| format!("invalid SPACE_API_TOKEN: {err}"))?;
@@ -52,13 +53,13 @@ impl AdminClient {
             header::HeaderValue::from_static("application/json"),
         );
 
-        let http = http_client(api_url)
+        let http = http_client(origin.as_str())
             .default_headers(headers)
             .build()
             .map_err(|err| format!("failed to build HTTP client: {err}"))?;
 
         Ok(Self {
-            base_url: api_url.trim_end_matches('/').to_string(),
+            base_url: origin.as_str().trim_end_matches('/').to_string(),
             http,
         })
     }

@@ -237,6 +237,9 @@ pub(crate) enum RuntimeUpgradeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
+    /// and drill release cleanup.
+    Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
 }
 
 #[derive(Subcommand)]
