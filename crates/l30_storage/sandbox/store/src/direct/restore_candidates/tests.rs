@@ -274,8 +274,9 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         );
     }
 
-    // Markerless (`local_artifact_id IS NULL`) snapshots still qualify the
-    // fresh (`restore_retry = false`) priority-1 branch on both legs.
+    // Markerless (`local_artifact_id IS NULL`) snapshots still qualify both
+    // fresh (`restore_retry = false`) and retry (`restore_retry = true`)
+    // priority-1 branches on both legs.
     sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
         .bind(fid)
         .execute(pool)
@@ -290,8 +291,18 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     .bind(id)
     .execute(pool)
     .await?;
-    assert_eq!(source_candidates(pool, id, false, false).await?, sc);
-    assert_eq!(remote_candidates(pool, id, false, 7, false).await?, rc);
+    for restore_retry in [false, true] {
+        assert_eq!(
+            source_candidates(pool, id, restore_retry, false).await?,
+            sc,
+            "restore_retry = {restore_retry}"
+        );
+        assert_eq!(
+            remote_candidates(pool, id, restore_retry, 7, false).await?,
+            rc,
+            "restore_retry = {restore_retry}"
+        );
+    }
 
     // A post-claim attempt that is ready, loadable and stored: the claim's
     // cutoff alone keeps the retry on the pre-claim copy. Only the remote leg
