@@ -661,6 +661,7 @@ impl AdminClient {
                     .send_with_timeout(self.http.post(&url).json(&request), DRAIN_REQUEST_TIMEOUT)
                     .await;
                 if let Err(ref err) = result
+                    && engine == NodeDrainEngine::V1
                     && args.engine.is_none()
                     && !args.gentle
                     && entry.role == NodeRole::Worker
