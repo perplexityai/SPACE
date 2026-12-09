@@ -368,6 +368,7 @@ impl KubernetesSubstrate {
                                         .is_some_and(|(_, s)| s == PodIpSource::Published)
                                     {
                                         state.candidate = None;
+                                        state.live_published = None;
                                     }
                                     return Ok(state.clear_pending_reconfirm());
                                 };
@@ -422,6 +423,9 @@ impl KubernetesSubstrate {
         match outcome {
             Ok(Ok((Some((_, placed)), rejected))) => {
                 state.candidate = Some(next);
+                if let Some(fp) = fresh_pod.as_deref() {
+                    state.live_published = Some((next.0, pod_rv(fp)));
+                }
                 state.tracked_uid = pod.uid().map(str::to_owned);
                 state.known_updated_at = None;
                 if rejected {

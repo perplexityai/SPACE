@@ -2012,7 +2012,7 @@ impl KubernetesSubstrate {
             let need_node = mode.deadline_and_target().is_none()
                 && res.is_none()
                 && current_node_name.is_some();
-            let need_reload = (awaited_pod && !did_write)
+            let need_reload = (awaited_pod && !did_write && res.is_some())
                 || need_node
                 || pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId);
             if latest_live.is_none() && (awaited_pod || did_write) && need_reload {

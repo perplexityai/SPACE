@@ -817,6 +817,39 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     let s9 = step_post!();
     assert_eq!(s9.0, pub_ip("10.0.8.9"));
     assert_eq!(s9.2, exp_row(new_uid, Some("10.0.8.9")));
+    let r9 = store.active_execution_status(sbx).await?.unwrap();
+    let h9 = PreIpHandoff::default();
+    let ps9 = ReadinessPersistedState(
+        Some("node-a".into()),
+        Some(new_uid.into()),
+        Some(r9.updated_at),
+        true,
+    );
+    h9.set_persisted(ps9);
+    post = proxy_reresolve::PostIpProxyState::new(
+        &sub,
+        &target,
+        (ip("10.0.8.9"), PodIpSource::Published),
+        &h9,
+    );
+    store
+        .persist_pod_metadata(sbx, 1, Some(new_uid), Some("10.0.8.99"), None)
+        .await?;
+    apply_pod(
+        &writer,
+        &events_tx,
+        pod_name,
+        running_pod(new_uid, "10.0.8.90", Some("21")),
+    );
+    *reply_pod.lock().unwrap() = running_pod(new_uid, "10.0.8.99", Some("25"));
+    assert_eq!(
+        step_post!(),
+        (pub_ip("10.0.8.99"), 2, exp_row(new_uid, Some("10.0.8.99")))
+    );
+    assert_eq!(
+        step_post!(),
+        (pub_ip("10.0.8.99"), 2, exp_row(new_uid, Some("10.0.8.99")))
+    );
     let c3 = ("new-uid-3", "10.0.8.10", "30", false);
     let c4 = ("new-uid-4", "10.0.8.11", "40", true);
     for (u, ip_s, rv, pre) in [c3, c4] {
@@ -824,10 +857,12 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
             let f = store.persist_pod_metadata(sbx, 1, Some(u), None, None);
             f.await?;
         }
-        feed_pod(sandbox_pod(pod_name, u, sbx, 1, "Pending", None));
-        assert_eq!(step_post!(), (None, 2, exp_row(u, None)));
+        let mut pend_u = sandbox_pod(pod_name, u, sbx, 1, "Pending", None);
+        pend_u.metadata.resource_version = Some(rv.into());
+        feed_pod(pend_u);
+        assert_eq!(step_post!(), (None, 3, exp_row(u, None)));
         feed_pod(running_pod(u, ip_s, Some(rv)));
-        assert_eq!(step_post!(), (pub_ip(ip_s), 2, exp_row(u, Some(ip_s))));
+        assert_eq!(step_post!(), (pub_ip(ip_s), 3, exp_row(u, Some(ip_s))));
     }
     let cq = pplx_space_sql_locator::sql!(
         "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
@@ -837,7 +872,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     stale_c.spec.get_or_insert_with(Default::default).node_name = Some("worker-b".into());
     apply_pod(&writer, &events_tx, pod_name, stale_c);
     *reply_pod.lock().unwrap() = sandbox_pod(pod_name, "new-uid-5", sbx, 1, "Pending", None);
-    assert_eq!(step_post!(), (None, 2, (None, None)));
+    assert_eq!(step_post!(), (None, 3, (None, None)));
     store
         .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.11"), None)
         .await?;
@@ -857,10 +892,17 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(ts_now));
     feed_pod(term_p);
     let st_t = step_post!();
-    assert_eq!((st_t.0, st_t.1), (None, 3));
-    feed_pod(sandbox_pod(pod_name, "new-uid-4", sbx, 1, "Pending", None));
-    let (mut snap, mut skip) = (None, None);
-    let (ctx, obs) = ((sbx, &target, (far, Instant::now())), (&obs_tx, None));
+    assert_eq!((st_t.0, st_t.1), (None, 4));
+    let (mut snap, mut skip) = (sub.live_execution_snapshot(sbx, 1).await?, None);
+    store
+        .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.13"), None)
+        .await?;
+    let mut pend58 = sandbox_pod(pod_name, "new-uid-4", sbx, 1, "Pending", None);
+    pend58.metadata.resource_version = Some("58".into());
+    *reply_pod.lock().unwrap() = pend58.clone();
+    let rv56 = running_pod("new-uid-4", "10.0.8.12", Some("56"));
+    apply_pod(&writer, &events_tx, pod_name, rv56.clone());
+    let (ctx, obs) = ((sbx, &target, (Instant::now(), far)), (&obs_tx, None));
     macro_rules! step_w {
         () => {{
             let cp = sub.lookup_sandbox_pod(pod_name).unwrap();
@@ -869,6 +911,16 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         }};
     }
     assert!(matches!(step_w!(), Some(Err(false))) && snap.is_some());
+    assert!(is_skipped_cached_pod(
+        skip.as_ref(),
+        &SandboxPodView::from(rv56),
+        Instant::now()
+    ));
+    assert!(!is_skipped_cached_pod(
+        skip.as_ref(),
+        &SandboxPodView::from(pend58),
+        Instant::now()
+    ));
     let c = crate::store::PodTrackingCleanupCause::ExplicitTeardown;
     store.forget_pod_tracking_if_generation(sbx, 1, c).await?;
     feed_pod(running_pod("new-uid-4", "10.0.8.12", Some("60")));

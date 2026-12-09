@@ -496,6 +496,7 @@ impl KubernetesSubstrate {
         ),
     ) -> Result<WaitPodStep, SubstrateError> {
         *skipped = None;
+        let cached_ver = pod_version(&pod);
         let retry_disp = PlacementRetryDisposition::RetryConverges;
         let (generation, mut live_rv) = (target.generation, None);
         if snapshot.is_none() {
@@ -518,7 +519,7 @@ impl KubernetesSubstrate {
         let ctx = (sandbox_id, target, window);
         if pod.uid().is_none() || uid_reval || stale_ip || unpinned_unsched {
             match self
-                .revalidate_wait_pod(ctx, pod_version(&pod), (snapshot, skipped))
+                .revalidate_wait_pod(ctx, cached_ver.clone(), (snapshot, skipped))
                 .await?
             {
                 Ok((fp, fs)) => (live_rv, pod, cur_snap) = (Some(parse_rv(&fp)), fp, fs),
@@ -541,7 +542,7 @@ impl KubernetesSubstrate {
                 {
                     Ok(out) => out,
                     Err(e) if proxy_reresolve::is_transient_reresolve_error(&e) => {
-                        *skipped = skip_cached_until(pod_version(&pod), window);
+                        *skipped = skip_cached_until(cached_ver, window);
                         return Ok(Some(Err(false)));
                     }
                     Err(e) => return Err(e),
@@ -561,7 +562,7 @@ impl KubernetesSubstrate {
                     }
                     (None, _) if !is_retry => {
                         let reval =
-                            self.revalidate_wait_pod(ctx, pod_version(&pod), (snapshot, skipped));
+                            self.revalidate_wait_pod(ctx, cached_ver.clone(), (snapshot, skipped));
                         match reval.await? {
                             Ok((fp, fs)) => match assigned_pod_ip(&fp)? {
                                 Some(fip) => {
@@ -569,7 +570,7 @@ impl KubernetesSubstrate {
                                         (Some(parse_rv(&fp)), fp, fip, fs)
                                 }
                                 None => {
-                                    *skipped = skip_cached_until(pod_version(&fp), window);
+                                    *skipped = skip_cached_until(cached_ver, window);
                                     return Ok(Some(Err(false)));
                                 }
                             },
@@ -577,7 +578,7 @@ impl KubernetesSubstrate {
                         }
                     }
                     (None, _) => {
-                        *skipped = skip_cached_until(pod_version(&pod), window);
+                        *skipped = skip_cached_until(cached_ver, window);
                         return Ok(Some(Err(false)));
                     }
                 }
@@ -607,7 +608,7 @@ impl KubernetesSubstrate {
             let persisted = match res {
                 Ok(ok) => ok,
                 Err(e) if proxy_reresolve::is_transient_reresolve_error(&e) => {
-                    *skipped = skip_cached_until(pod_version(&pod), window);
+                    *skipped = skip_cached_until(cached_ver, window);
                     return Ok(Some(Err(false)));
                 }
                 Err(e) => return Err(e),
@@ -619,7 +620,7 @@ impl KubernetesSubstrate {
                 }
             } else {
                 (*skipped, *snapshot, node_name) =
-                    (skip_cached_until(pod_version(&pod), window), None, None);
+                    (skip_cached_until(cached_ver, window), None, None);
             }
             execution_ended = persisted && snapshot_matches_target(target, snapshot).is_none();
         }
