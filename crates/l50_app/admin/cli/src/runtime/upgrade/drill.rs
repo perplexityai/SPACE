@@ -458,10 +458,10 @@ async fn run_dry_drill(c: &AdminClient, a: DryA<'_>, b: DryB<'_>) -> Res<String>
         let ok = spec.3.starts_with(p) || sfx.is_some_and(|r| r.starts_with(['-', '+']));
         ensure_drill!(ok, "catalog kernel {:?} doesn't match prefix {p:?}", spec.3);
     }
-    let (workers, pages, grps) = fetch_workers(c, org_id).await?;
+    let (workers, pages, groups) = fetch_workers(c, org_id).await?;
     confirm_cluster(c, store, cl).await?;
-    let fl = Fleet::new(&workers, &pages, (env, &spec, grps, policy.generation));
-    let (eligible, cross_ok, skip, has_direct) = fl.dry_summary();
+    let fleet = Fleet::new(&workers, &pages, (env, &spec, groups, policy.generation));
+    let (eligible, cross_ok, skip, has_direct) = fleet.dry_summary();
     let sp_ok = twins <= 1 || !has_direct;
     ensure_drill!(sp_ok, "Direct workers don't boot template twins");
     if args.require_cross_node && !cross_ok {
@@ -502,13 +502,18 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         let pinned = post.generation == pol_gen && post.default_environment_ref == Some(env);
         ensure_drill!(pinned, "policy changed during sandbox create; retry");
     }
-    let init_n = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
-    let (w0, p0, g0) = fetch_workers(ctx.client, org_id).await?;
-    Fleet::new(&w0, &p0, (env, &sys_spec, g0, pol_gen)).ensure_node(init_n, "initial")?;
-    let sp =
-        |w: &AdminNodeResponse| (w.id.as_uuid(), w.managed_by) == (init_n, NodeManagedBy::Space);
-    let sp_ok = twins <= 1 || !w0.iter().any(sp);
-    ensure_drill!(sp_ok, "Direct worker {init_n} can't boot template twins");
+    let init_node = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
+    let (init_workers, init_pages, init_groups) = fetch_workers(ctx.client, org_id).await?;
+    Fleet::new(
+        &init_workers,
+        &init_pages,
+        (env, &sys_spec, init_groups, pol_gen),
+    )
+    .ensure_node(init_node, "initial")?;
+    let is_direct_init =
+        |w: &AdminNodeResponse| (w.id.as_uuid(), w.managed_by) == (init_node, NodeManagedBy::Space);
+    let sp_ok = twins <= 1 || !init_workers.iter().any(is_direct_init);
+    ensure_drill!(sp_ok, "Direct worker {init_node} can't boot template twins");
     let kp = ctx.args.expected_kernel_prefix.as_deref();
     let k_cfg = (sys_spec.3.as_str(), kp);
     let marker = format!("drill-{}", Uuid::now_v7());
@@ -526,9 +531,9 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     let wake1 = run_attached_command(ctx, &sbx, verify_cmd).await?;
     verify_guest_probe(("same-node wake", &sbx, &marker), k_cfg, &wake1)?;
     let origin = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
-    ensure_drill!(origin == init_n, "same-node wake moved to {origin}");
-    let (workers, pages, grps) = fetch_workers(ctx.client, org_id).await?;
-    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol_gen));
+    ensure_drill!(origin == init_node, "same-node wake moved to {origin}");
+    let (workers, pages, groups) = fetch_workers(ctx.client, org_id).await?;
+    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, groups, pol_gen));
     fleet.ensure_node(origin, "same-node")?;
     let (elig_n, ..) = fleet.dry_summary();
     let (cordon_origin, expect_cross, skip_reason) = match fleet.cross_node_plan(origin)? {
@@ -540,16 +545,18 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         (snap_id, snap_loc) = suspend_and_verify_s3(ctx, &sbx).await?;
         if cordon_origin {
             let dl = Instant::now() + ctx.op_timeout();
-            let np = format!("/nodes/{origin}");
-            let n: AdminNodeResponse = ctx.client.admin_get_dl(&np, Some(dl)).await?;
-            let uncordoned = n.cordoned == Some(false) && !has_drain(&n);
+            let node_path = format!("/nodes/{origin}");
+            let origin_node: AdminNodeResponse =
+                ctx.client.admin_get_dl(&node_path, Some(dl)).await?;
+            let uncordoned = origin_node.cordoned == Some(false) && !has_drain(&origin_node);
             ensure_drill!(uncordoned, "origin {origin} cordoned or draining");
             if !ctx.state.drill.cordoned_node_ids.contains(&origin) {
-                _ = (ctx.state.drill.cordoned_node_ids.push(origin), ctx.save()?);
+                ctx.state.drill.cordoned_node_ids.push(origin);
+                ctx.save()?;
             }
             ctx.live_cordoned = Some(origin);
             *unsettled_cordon = Some(origin);
-            let (sfx, mut retried) = (format!("{np}:cordon"), false);
+            let (sfx, mut retried) = (format!("{node_path}:cordon"), false);
             let post = drill_post(ctx.client, (&sfx, None, None), Some(dl), &mut retried).await;
             if let Err(e) = post.and_then(|(st, body)| interpret_response(st, &body)) {
                 if !retried {
@@ -565,8 +572,13 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         sbx_act(ctx, &sbx, "force-wake", None).await?;
         let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
         ensure_drill!(dest != origin, "still on {origin}");
-        let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
-        Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol_gen)).ensure_node(dest, "destination")?;
+        let (dest_workers, dest_pages, dest_groups) = fetch_workers(ctx.client, org_id).await?;
+        Fleet::new(
+            &dest_workers,
+            &dest_pages,
+            (env, &sys_spec, dest_groups, pol_gen),
+        )
+        .ensure_node(dest, "destination")?;
         let post = ctx.client.fetch_upgrade_policy().await?;
         ensure_drill!(
             post.generation == pol_gen,
@@ -585,13 +597,19 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         ensure_target_executes(&post, env)?;
         origin
     };
-    let mut r = base_report(cl, ctx.store, env, tpl);
-    (r.sandbox_id, r.guest_kernel) = (Some(sbx), Some(kernel));
-    (r.snapshot_id, r.snapshot_storage_location) = (Some(snap_id), Some(snap_loc));
-    (r.origin_worker_node_id, r.destination_worker_node_id) = (Some(origin), Some(dest));
-    (r.eligible_worker_count, r.same_node_verified) = (elig_n, true);
-    (r.cross_node_eligible, r.cross_node_verified) = (expect_cross, expect_cross);
-    Ok((r.cross_node_skip_reason = skip_reason, r).1)
+    let mut report = base_report(cl, ctx.store, env, tpl);
+    report.sandbox_id = Some(sbx);
+    report.guest_kernel = Some(kernel);
+    report.snapshot_id = Some(snap_id);
+    report.snapshot_storage_location = Some(snap_loc);
+    report.origin_worker_node_id = Some(origin);
+    report.destination_worker_node_id = Some(dest);
+    report.eligible_worker_count = elig_n;
+    report.same_node_verified = true;
+    report.cross_node_eligible = expect_cross;
+    report.cross_node_verified = expect_cross;
+    report.cross_node_skip_reason = skip_reason;
+    Ok(report)
 }
 async fn create_sandbox(ctx: &mut DrillCtx<'_>, org_id: Uuid, tpl: &str) -> Res<String> {
     let dl = Instant::now() + ctx.op_timeout();
@@ -602,7 +620,8 @@ async fn create_sandbox(ctx: &mut DrillCtx<'_>, org_id: Uuid, tpl: &str) -> Res<
     let (mut retried, req) = (false, ("/sandboxes", Some(k.as_str()), Some(&body)));
     let (st, text) = drill_post(ctx.client, req, Some(dl), &mut retried).await?;
     if !retried && matches!(st.as_u16(), 400 | 401 | 403 | 404 | 409 | 422) {
-        _ = (ctx.state.drill.pending_sandbox = None, ctx.save()?);
+        ctx.state.drill.pending_sandbox = None;
+        ctx.save()?;
     }
     let (sbx_id, op_id) = parse_op_ids(&interpret_response(st, &text)?, "sandbox create")?;
     let ids = &mut ctx.state.drill.sandbox_ids;
@@ -783,123 +802,174 @@ type NodeMap<'a> = BTreeMap<Uuid, (u64, &'a UpgradeNodeStatus)>;
 type FleetCfg<'a> = (EnvRef, &'a EnvSpec, GroupMap, u64);
 type Nodes<'a> = &'a [AdminNodeResponse];
 type Pages<'a> = &'a [UpgradeNodePage];
-pub(super) struct Fleet<'a>(Nodes<'a>, NodeMap<'a>, EnvRef, &'a EnvSpec, GroupMap, u64);
+pub(super) struct Fleet<'a> {
+    workers: Nodes<'a>,
+    nodes_by_id: NodeMap<'a>,
+    env_ref: EnvRef,
+    env_spec: &'a EnvSpec,
+    default_group: Option<NodeGroupId>,
+    target_group: Option<NodeGroupId>,
+    eval_now: jiff::Timestamp,
+    policy_gen: u64,
+}
 impl<'a> Fleet<'a> {
-    pub(super) fn new(w: Nodes<'a>, pg: Pages<'a>, c: FleetCfg<'a>) -> Self {
-        let mut by_node = BTreeMap::new();
-        for p in pg {
-            by_node.extend(p.nodes.iter().map(|n| (n.node_id, (p.generation, n))));
+    pub(super) fn new(workers: Nodes<'a>, pages: Pages<'a>, cfg: FleetCfg<'a>) -> Self {
+        let mut nodes_by_id = BTreeMap::new();
+        for page in pages {
+            nodes_by_id.extend(page.nodes.iter().map(|n| (n.node_id, (page.generation, n))));
         }
-        Self(w, by_node, c.0, c.1, c.2, c.3)
+        let (env_ref, env_spec, (default_group, target_group, eval_now), policy_gen) = cfg;
+        Self {
+            workers,
+            nodes_by_id,
+            env_ref,
+            env_spec,
+            default_group,
+            target_group,
+            eval_now,
+            policy_gen,
+        }
     }
-    pub(super) fn allows(&self, w: &AdminNodeResponse) -> bool {
-        let state_ok = match w.managed_by {
-            NodeManagedBy::Kubernetes => w.state.as_deref() == Some("ready"),
-            NodeManagedBy::Space => w.state.as_deref().unwrap_or("registered") == "registered",
+    pub(super) fn allows(&self, worker: &AdminNodeResponse) -> bool {
+        let state_ok = match worker.managed_by {
+            NodeManagedBy::Kubernetes => worker.state.as_deref() == Some("ready"),
+            NodeManagedBy::Space => worker.state.as_deref().unwrap_or("registered") == "registered",
         };
-        let Some(st) = w.status.as_ref().filter(|s| s.reachable && !s.stale) else {
+        let Some(status) = worker.status.as_ref().filter(|s| s.reachable && !s.stale) else {
             return false;
         };
-        let inv = st.execution_inventory.as_ref();
-        let Some(&(page_gen, p)) = self.1.get(&w.id.as_uuid()) else {
+        let inventory = status.execution_inventory.as_ref();
+        let Some(&(page_gen, node_status)) = self.nodes_by_id.get(&worker.id.as_uuid()) else {
             return false;
         };
-        let pol_ok = page_gen == self.5
-            && p.status_fresh == Some(true)
-            && p.applied_current == Some(true)
-            && p.conformance == super::NodeConformance::Conforms;
-        if !pol_ok {
+        let policy_ok = page_gen == self.policy_gen
+            && node_status.status_fresh == Some(true)
+            && node_status.applied_current == Some(true)
+            && node_status.conformance == super::NodeConformance::Conforms;
+        if !policy_ok {
             return false;
         }
-        let rx0 = inv.and_then(|i| i.policy_received_at.as_deref());
-        let rx = rx0.or(p.policy_received_at.as_deref());
-        let ts = |s: &str| s.parse::<jiff::Timestamp>().ok();
-        let ts_ok = match (ts(&st.observed_at), ts(&st.stale_after), rx.and_then(ts)) {
-            (Some(obs), Some(sa), Some(r)) => {
-                let (win, now) = (sa.duration_since(obs), self.4.2);
-                win > jiff::SignedDuration::ZERO && sa > now && now.max(obs).duration_since(r) < win
+        let policy_received = inventory
+            .and_then(|inv| inv.policy_received_at.as_deref())
+            .or(node_status.policy_received_at.as_deref());
+        let parse_ts = |s: &str| s.parse::<jiff::Timestamp>().ok();
+        let timestamps_ok = match (
+            parse_ts(&status.observed_at),
+            parse_ts(&status.stale_after),
+            policy_received.and_then(parse_ts),
+        ) {
+            (Some(observed_at), Some(stale_after), Some(received_at)) => {
+                let window = stale_after.duration_since(observed_at);
+                window > jiff::SignedDuration::ZERO
+                    && stale_after > self.eval_now
+                    && self.eval_now.max(observed_at).duration_since(received_at) < window
             }
             _ => false,
         };
-        let enf = p.enforced.as_ref();
-        let enf_ok = enf.is_some_and(|e| e.allowed_environment_references.contains(&self.2));
-        let sc = w.scheduling_status.as_deref();
-        let bad_sc = matches!(sc, Some("draining" | "unavailable" | "unknown"));
-        let inv_ok = !inv.is_some_and(|i| i.status != "complete");
-        let base_ok = w.role == NodeRole::Worker && state_ok && !has_drain(w) && inv_ok;
-        if !base_ok || w.read_state_error.is_some() || bad_sc || !ts_ok || !enf_ok {
+        let enforced_ok = node_status
+            .enforced
+            .as_ref()
+            .is_some_and(|e| e.allowed_environment_references.contains(&self.env_ref));
+        let sched_status = worker.scheduling_status.as_deref();
+        let bad_sched = matches!(sched_status, Some("draining" | "unavailable" | "unknown"));
+        let inventory_ok = !inventory.is_some_and(|inv| inv.status != "complete");
+        let base_ok =
+            worker.role == NodeRole::Worker && state_ok && !has_drain(worker) && inventory_ok;
+        if !base_ok
+            || worker.read_state_error.is_some()
+            || bad_sched
+            || !timestamps_ok
+            || !enforced_ok
+        {
             return false;
         }
-        let (spec, guest) = (self.3, format!("linux/{}", self.3.0));
-        let nrt =
+        let (spec, guest) = (self.env_spec, format!("linux/{}", self.env_spec.0));
+        let normalize_rt =
             |s: &str| RuntimeKind::parse(s).map_or_else(|_| s.to_string(), |k| k.as_str().into());
-        let has_rt = |i: &AdminNodeRuntimeInstallation| {
-            let same_rt = nrt(&i.runtime) == nrt(&spec.1) && i.runtime_version == spec.2;
-            same_rt && i.guests.contains(&guest)
+        let has_runtime = |inst: &AdminNodeRuntimeInstallation| {
+            let same_rt = normalize_rt(&inst.runtime) == normalize_rt(&spec.1)
+                && inst.runtime_version == spec.2;
+            same_rt && inst.guests.contains(&guest)
         };
-        let rts = w.runtime_installations.as_ref();
-        rts.is_none_or(|v| v.iter().any(has_rt))
+        worker
+            .runtime_installations
+            .as_ref()
+            .is_none_or(|list| list.iter().any(has_runtime))
     }
-    pub(super) fn can_place(&self, w: &AdminNodeResponse) -> bool {
-        let s = w.scheduling_status.as_deref();
-        let sched_ok = match w.managed_by {
-            NodeManagedBy::Space => s == Some("ready"),
-            NodeManagedBy::Kubernetes => matches!(s, None | Some("ready" | "warming")),
+    pub(super) fn can_place(&self, worker: &AdminNodeResponse) -> bool {
+        let sched_status = worker.scheduling_status.as_deref();
+        let sched_ok = match worker.managed_by {
+            NodeManagedBy::Space => sched_status == Some("ready"),
+            NodeManagedBy::Kubernetes => matches!(sched_status, None | Some("ready" | "warming")),
         };
-        let (mx, ls) = (w.network_slots.max_slots, w.network_slots.leased);
-        let full = mx == Some(0) || mx.zip(ls).is_some_and(|(m, l)| l >= m);
-        self.allows(w) && sched_ok && !full
+        let (max_slots, leased) = (worker.network_slots.max_slots, worker.network_slots.leased);
+        let full = max_slots == Some(0) || max_slots.zip(leased).is_some_and(|(m, l)| l >= m);
+        self.allows(worker) && sched_ok && !full
     }
     fn ensure_node(&self, id: Uuid, stage: &str) -> Res {
-        let (ws, env) = (self.0, self.2);
-        let ok = ws.iter().any(|w| w.id.as_uuid() == id && self.allows(w));
-        ensure_drill!(ok, "{stage} worker {id} isn't ready for {env}");
+        let ok = self
+            .workers
+            .iter()
+            .any(|w| w.id.as_uuid() == id && self.allows(w));
+        ensure_drill!(ok, "{stage} worker {id} isn't ready for {}", self.env_ref);
         Ok(())
     }
-    fn k8s_peers(&self, o: &AdminNodeResponse) -> usize {
-        let grp = |n: &AdminNodeResponse| n.node_group_id.or(self.4.0);
-        let peer = |p: &&AdminNodeResponse| {
-            let diff = o.k8s_node_name.is_none() || p.k8s_node_name != o.k8s_node_name;
-            let k8s = p.managed_by == NodeManagedBy::Kubernetes && p.cordoned == Some(false);
-            p.id != o.id && k8s && grp(p) == grp(o) && diff && self.can_place(p)
+    fn k8s_peers(&self, origin: &AdminNodeResponse) -> usize {
+        let node_group = |n: &AdminNodeResponse| n.node_group_id.or(self.default_group);
+        let is_peer = |peer: &&AdminNodeResponse| {
+            let distinct_host =
+                origin.k8s_node_name.is_none() || peer.k8s_node_name != origin.k8s_node_name;
+            let uncordoned_k8s =
+                peer.managed_by == NodeManagedBy::Kubernetes && peer.cordoned == Some(false);
+            peer.id != origin.id
+                && uncordoned_k8s
+                && node_group(peer) == node_group(origin)
+                && distinct_host
+                && self.can_place(peer)
         };
-        self.0.iter().filter(peer).count()
+        self.workers.iter().filter(is_peer).count()
     }
     pub(super) fn dry_summary(&self) -> (usize, bool, Option<String>, bool) {
-        let (def_g, tgt_g, _) = self.4;
-        let in_org =
-            |w: &&AdminNodeResponse| tgt_g.is_none_or(|g| w.node_group_id.or(def_g) == Some(g));
-        let ws: Vec<_> = self.0.iter().filter(in_org).collect();
+        let in_org = |w: &&AdminNodeResponse| {
+            self.target_group
+                .is_none_or(|g| w.node_group_id.or(self.default_group) == Some(g))
+        };
+        let workers: Vec<_> = self.workers.iter().filter(in_org).collect();
         let is_k8s = |w: &AdminNodeResponse| w.managed_by == NodeManagedBy::Kubernetes;
-        let ok = |w: &&&AdminNodeResponse| {
+        let is_eligible = |w: &&&AdminNodeResponse| {
             (!is_k8s(w) || w.cordoned == Some(false)) && self.can_place(w)
         };
-        let elig: Vec<_> = ws.iter().copied().filter(|w| ok(&w)).collect();
-        let (n, has_sp) = (elig.len(), elig.iter().any(|w| !is_k8s(w)));
-        if !ws.is_empty() && !ws.iter().any(|w| is_k8s(w)) {
-            let m = "Direct substrate workers do not support node cordon; cross-node step skipped";
-            return (n, false, Some(m.into()), has_sp);
+        let eligible: Vec<_> = workers
+            .iter()
+            .copied()
+            .filter(|w| is_eligible(&w))
+            .collect();
+        let (count, has_direct) = (eligible.len(), eligible.iter().any(|w| !is_k8s(w)));
+        if !workers.is_empty() && !workers.iter().any(|w| is_k8s(w)) {
+            let msg =
+                "Direct substrate workers do not support node cordon; cross-node step skipped";
+            return (count, false, Some(msg.into()), has_direct);
         }
-        let cross_ok = elig.iter().any(|w| is_k8s(w) && self.k8s_peers(w) > 0);
-        let gm = "no two uncordoned workers share a node group on distinct nodes".into();
-        let few = format!("only {n} uncordoned worker(s)");
-        let skip = (!cross_ok).then_some(if n < 2 { few } else { gm });
-        (n, cross_ok, skip, has_sp)
+        let cross_ok = eligible.iter().any(|w| is_k8s(w) && self.k8s_peers(w) > 0);
+        let group_msg = "no two uncordoned workers share a node group on distinct nodes".into();
+        let few_msg = format!("only {count} uncordoned worker(s)");
+        let skip = (!cross_ok).then_some(if count < 2 { few_msg } else { group_msg });
+        (count, cross_ok, skip, has_direct)
     }
     fn cross_node_plan(&self, origin_id: Uuid) -> Res<Result<bool, &'static str>> {
-        let Some(o) = self.0.iter().find(|w| w.id.as_uuid() == origin_id) else {
+        let Some(origin) = self.workers.iter().find(|w| w.id.as_uuid() == origin_id) else {
             return Err(CliError::Decode(format!("worker {origin_id} missing")));
         };
-        if o.managed_by != NodeManagedBy::Kubernetes {
+        if origin.managed_by != NodeManagedBy::Kubernetes {
             return Ok(Err("Direct substrate does not support node cordon"));
         }
-        let Some(cordoned) = o.cordoned else {
+        let Some(cordoned) = origin.cordoned else {
             return fail(format!("missing Kubernetes cordon state for {origin_id}"));
         };
-        let dry = !has_drain(o) || cordoned;
+        let dry = !has_drain(origin) || cordoned;
         ensure_drill!(dry, "{origin_id} draining while uncordoned");
         let msg = "no other ready uncordoned worker in same node group";
-        Ok((self.k8s_peers(o) > 0).then_some(!cordoned).ok_or(msg))
+        Ok((self.k8s_peers(origin) > 0).then_some(!cordoned).ok_or(msg))
     }
 }
 fn render_drill_report(r: &DrillReport) -> String {
