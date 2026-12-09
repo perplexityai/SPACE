@@ -23,15 +23,18 @@
 //! v2 drain) never returns as the same machine and may never answer, so its
 //! target is never leased, holds no slot and, issued or not, no longer holds
 //! completion: its item lists the `node_removed` blocker, and completion
-//! counts it as skipped. One registered again, or let go with its row kept,
-//! is a target like any other again. A node a drain hasn't fenced (draining,
+//! counts it as skipped. One registered again, or let go with its row kept, is
+//! a target like any other again. A node a drain hasn't fenced (draining,
 //! drained, or terminating under v1 or before the fence) can still return to
 //! service, so it's issued and checked and holds completion, but never made a
-//! new canary; only the v2 `aws` terminator fences, so under v1,
-//! `kube-delete` or `noop` such a node holds the rollout until its row is
-//! deleted. A canary whose node is removed once issued still pins the
-//! rollout until an operator aborts it. A check leased as its node is removed ends as any
-//! check does, and fails it only if that lease was its last attempt.
+//! new canary; only the v2 `aws` terminator fences, so under v1, `kube-delete`
+//! or `noop` such a node holds the rollout until its row is deleted. A canary
+//! whose node is removed once issued still pins the rollout until its node is
+//! no longer removed and its check proves it, or an operator aborts. A check
+//! leased as its node is removed ends as any check does, and fails its target
+//! only if the check itself fails on its last attempt; a lapse, its last
+//! included, returns the target to pending, and completion then skips it,
+//! except an issued canary, which still holds the rollout in canary as above.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first

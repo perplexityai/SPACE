@@ -563,6 +563,60 @@ async fn in_rolling_a_target_holds_its_slot_until_its_check_passes() -> TestResu
     Ok(())
 }
 
+/// Catches a fence test that reads a key holding JSON null as a fence, which
+/// the drain and the API don't: that node would be skipped while it can still
+/// return to service, freeing its slot and letting the rollout complete
+/// without it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_null_terminate_instance_is_not_a_fence() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let rollout = rollout(&db.pool, "rolling").await?;
+    let nodes = online_nodes(&db.pool, 2).await?;
+    let (a, b) = (nodes[0], nodes[1]);
+    save_targets(&db.pool, rollout, &nodes).await?;
+    let first = lease(&db.pool, rollout, 1).await?;
+    assert_eq!(nodes_of(&first), [a]);
+    issue(&db.pool, rollout, a, 1, Some(3600.0)).await?;
+    assert!(requeue(&db.pool, &first[0], &RELEASE).await?);
+    drain_v2(&db.pool, a, "terminating", false).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes
+         SET drain_status = '{\"generation\": 1, \"terminate_instance\": null}'
+         WHERE id = $1"
+    ))
+    .bind(a)
+    .execute(&db.pool)
+    .await?;
+
+    // A keeps the only slot.
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty());
+    // With B done, A still holds completion.
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET phase = 'done', next_check_at = NULL
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(b)
+    .execute(&db.pool)
+    .await?;
+    assert!(!all_targets_done(&db.pool, rollout).await?);
+    // Its due check is leased.
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items SET next_check_at = now() - interval '1 second'
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(a)
+    .execute(&db.pool)
+    .await?;
+    let check = lease(&db.pool, rollout, 1).await?;
+    assert_eq!(nodes_of(&check), [a]);
+    assert!(matches!(check[0].work, Work::Check { .. }));
+    Ok(())
+}
+
 /// Catches an offline node, a deleted one, one whose instance a v2 drain has
 /// fenced, or a header that doesn't lease being leased, which would issue the
 /// revision to a node its drain has terminated; a draining, drained or

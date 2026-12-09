@@ -2,12 +2,13 @@
 //! is never leased, holds no slot and doesn't hold completion.
 //!
 //! A node is removed when its `nodes` row is deleted, or when a v2 drain has
-//! fenced its instance for termination (`drain_status.terminate_instance`).
-//! Neither comes back as the same machine: a fenced drain can't be undrained
-//! or returned to `drained`, and the fence is cleared only by letting the row
-//! go once EC2 lists the instance terminated, or by a registration from
-//! another instance, whose node-ctl fetches at start. Only the v2 drain's
-//! `aws` terminator fences.
+//! fenced its instance for termination: `drain_status->>'terminate_instance'`
+//! isn't NULL, as the drain's `FENCE` and `StoredV2Status::fenced` read it, so
+//! a key holding JSON null isn't a fence. Neither comes back as the same
+//! machine: a fenced drain can't be undrained or returned to `drained`, and
+//! the fence is cleared only by letting the row go once EC2 lists the
+//! instance terminated, or by a registration from another instance, whose
+//! node-ctl fetches at start. Only the v2 drain's `aws` terminator fences.
 //!
 //! The fence alone decides: only a v2 drain writes `drain_status`, it fences
 //! only in `terminating`, and every write that ends the v2 drain or leaves
@@ -37,7 +38,7 @@ pub(crate) fn removed(node: &str) -> String {
              SELECT 1
              FROM nodes rn
              WHERE rn.id = {node}
-               AND NOT COALESCE(rn.drain_status ? 'terminate_instance', FALSE))"
+               AND (rn.drain_status->>'terminate_instance') IS NULL)"
     )
 }
 
