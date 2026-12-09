@@ -208,21 +208,59 @@ where
     )
 }
 
+/// Acquire the observation advisory lock and then the `sandboxes` row lock in
+/// separate `READ COMMITTED` statements before running a node-hold settlement.
+///
+/// Separating the `FOR UPDATE` row lock from the settlement `UPDATE` is
+/// load-bearing: in PostgreSQL `READ COMMITTED`, a single `UPDATE ... FOR UPDATE`
+/// evaluates `EXISTS` / `NOT EXISTS` subqueries over unlocked tables
+/// (`snapshots`, `sandbox_k8s_executions`) against the statement snapshot taken
+/// before the row-lock wait. Taking the sandbox row lock first gives the
+/// settlement statement a fresh post-lock snapshot so concurrent snapshot
+/// retention `deleting` claims and Kubernetes execution materializations are
+/// visible to its guards.
+async fn lock_sandbox_for_node_hold_settlement<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    caller: &str,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let read_committed: bool = sqlx::query_scalar(sql!(
+        "SELECT current_setting('transaction_isolation') = 'read committed'"
+    ))
+    .fetch_one((&mut *tx).into_sqlx())
+    .await?;
+    if !read_committed {
+        return Err(DbError::from(sqlx::Error::InvalidArgument(format!(
+            "{caller} requires a READ COMMITTED transaction"
+        ))));
+    }
+    super::lock_orphan_observation(&mut *tx, sandbox_id).await?;
+    crate::row_locks::lock_exists(&mut *tx, sandbox_id).await
+}
+
 /// Finalize a node-held execution-less row as `suspended` after the holding
 /// node's teardown-suspend captured and published `artifact_id` (`artifact_kind`,
 /// origin `suspend`). Returns what it wrote, or `None` when the row moved on.
 ///
-/// Writes an **operation step** / **inference** settlement: acquires
-/// [`super::lock_orphan_observation`] first, then re-checks inside the
-/// transaction that the row is still in `expected_lifecycle`, not in
-/// `stop_lifecycles`, has no live restore lease, is unplaced or placed on
-/// `holding_node_id`, still matches `guard`, and is still observed by
-/// `holding_node_id` in `sandbox_observed_states`. Retires any active
-/// Kubernetes execution as `suspended`, resets open port exposures, unplaces
-/// the row (clearing `placement_changed_at`), and pins `target_node_id` to
+/// Writes an **operation step** / **inference** settlement: requires a
+/// `READ COMMITTED` transaction, acquires [`super::lock_orphan_observation`]
+/// and then locks the `sandboxes` row `FOR UPDATE` in a separate statement,
+/// then re-checks on the post-lock statement snapshot that the row is still in
+/// `expected_lifecycle`, not in `stop_lifecycles`, has no live restore lease,
+/// is unplaced or placed on `holding_node_id`, still matches `guard`, is still
+/// observed by `holding_node_id` in `sandbox_observed_states`, and has no
+/// `deleting` snapshot matching `artifact_id`. Retires any active Kubernetes
+/// execution as `suspended`, resets open port exposures, unplaces the row
+/// (clearing `placement_changed_at`), and pins `target_node_id` to
 /// `holding_node_id` so snapshot upload durability gates keep protecting the
 /// source node that captured `artifact_id`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument carries a distinct transition fence, guard, or artifact identity"
+)]
 pub async fn suspend_node_held_orphan<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -397,7 +435,11 @@ where
         ))
     });
 
-    super::lock_orphan_observation(&mut *tx, sandbox_id).await?;
+    if !lock_sandbox_for_node_hold_settlement(&mut *tx, sandbox_id, "suspend_node_held_orphan")
+        .await?
+    {
+        return Ok(None);
+    }
     Ok(match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,
@@ -450,11 +492,14 @@ where
 /// completed teardown-suspend to `quarantined`, keeping it pinned to
 /// `holding_node_id` (`placement = 'on_node'`, `active_node_id = holding_node_id`).
 ///
-/// Writes an **inference**: acquires [`super::lock_orphan_observation`] first,
-/// and unlike [`super::quarantine_orphan`] — which clears `active_node_id`
-/// because no node reports the sandbox — `holding_node_id` still reports a
-/// local copy in `sandbox_observed_states` that may contain writes newer than
-/// any remote snapshot. Keeping `active_node_id` on `holding_node_id` preserves
+/// Writes an **inference**: requires a `READ COMMITTED` transaction, acquires
+/// [`super::lock_orphan_observation`] and then locks the `sandboxes` row
+/// `FOR UPDATE` in a separate statement before checking the guard on a fresh
+/// statement snapshot. Unlike [`super::quarantine_orphan`] — which clears
+/// `active_node_id` because no node reports the sandbox — `holding_node_id`
+/// still reports a local copy in `sandbox_observed_states` that may contain
+/// writes newer than any remote snapshot. Keeping `active_node_id` on
+/// `holding_node_id` preserves
 /// [`pplx_space_sandbox_residency::active_resident_predicate`] so node
 /// termination refuses to destroy those bytes, and omits the snapshot
 /// eligibility negation so an older snapshot never suppresses quarantine or
@@ -631,7 +676,11 @@ where
         ))
     });
 
-    super::lock_orphan_observation(&mut *tx, sandbox_id).await?;
+    if !lock_sandbox_for_node_hold_settlement(&mut *tx, sandbox_id, "quarantine_node_held_orphan")
+        .await?
+    {
+        return Ok(None);
+    }
     Ok(match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,

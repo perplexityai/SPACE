@@ -214,5 +214,89 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     assert_eq!(q_lifecycle, "quarantined");
     assert_eq!(q_active_node, Some(node_id));
     assert!(q_placement_changed_at_set);
+
+    // Active-execution quarantine refuses a mismatched pod UID without
+    // mutating either the sandbox or execution row, and succeeds once the
+    // matching UID is presented.
+    let sbx_quarantine_exec = insert_sandbox(pool, "started").await?;
+    observe_sandbox(pool, sbx_quarantine_exec, node_id).await?;
+    let q_exec = insert_execution(
+        pool,
+        sbx_quarantine_exec,
+        1,
+        "started",
+        true,
+        Some("uid-q-1"),
+    )
+    .await?;
+    let q_uid = PodUid::parse("uid-q-1").expect("valid pod uid");
+
+    let mut tx = pool.begin().await?;
+    let refused_q = quarantine_node_held_orphan(
+        &mut *tx,
+        sbx_quarantine_exec,
+        STOP,
+        SandboxLifecycle::Started,
+        node_id,
+        NodeHeldOrphanGuard::ActiveExecution {
+            pod_name: &q_exec.pod_name,
+            pod_uid: Some(&wrong_uid),
+            pending_pod_lifecycles: PENDING,
+            pending_stale_after: Duration::from_mins(5),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(refused_q.is_none());
+    assert_eq!(
+        execution_state(pool, q_exec.id).await?,
+        (true, "started".to_string())
+    );
+    let (refused_lifecycle, refused_active_node): (String, Option<NodeId>) = sqlx::query_as(sql!(
+        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sbx_quarantine_exec)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(refused_lifecycle, "started");
+    assert_eq!(refused_active_node, None);
+
+    let mut tx = pool.begin().await?;
+    let quarantined_exec = quarantine_node_held_orphan(
+        &mut *tx,
+        sbx_quarantine_exec,
+        STOP,
+        SandboxLifecycle::Started,
+        node_id,
+        NodeHeldOrphanGuard::ActiveExecution {
+            pod_name: &q_exec.pod_name,
+            pod_uid: Some(&q_uid),
+            pending_pod_lifecycles: PENDING,
+            pending_stale_after: Duration::from_mins(5),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let quarantined_exec = quarantined_exec.expect("matching UID must quarantine");
+    assert_eq!(quarantined_exec.active_node_id, None);
+    assert_eq!(
+        execution_state(pool, q_exec.id).await?,
+        (false, "quarantined".to_string())
+    );
+    let (qe_lifecycle, qe_active_node, qe_placement_changed_at_set): (
+        String,
+        Option<NodeId>,
+        bool,
+    ) = sqlx::query_as(sql!(
+        "SELECT lifecycle, active_node_id, placement_changed_at IS NOT NULL
+           FROM sandboxes
+          WHERE id = $1"
+    ))
+    .bind(sbx_quarantine_exec)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(qe_lifecycle, "quarantined");
+    assert_eq!(qe_active_node, Some(node_id));
+    assert!(qe_placement_changed_at_set);
     Ok(())
 }
