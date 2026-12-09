@@ -13,7 +13,6 @@ pub(super) struct UnattributedPopulationSummary {
     pub(super) unrecorded: PopulationSummary,
     pub(super) invalid: PopulationSummary,
 }
-
 impl UnattributedPopulationSummary {
     pub(super) fn from_population(pop: &UpgradePopulation) -> Self {
         Self {
@@ -34,7 +33,6 @@ impl UnattributedPopulationSummary {
         self.runnable_sandboxes() > 0 || self.in_use_releases() > 0
     }
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct BlockEnvironmentPlan {
     pub(super) environment_ref: EnvironmentReference,
@@ -48,7 +46,6 @@ pub(super) struct BlockEnvironmentPlan {
     pub(super) bound: PopulationSummary,
     pub(super) unfinished_template_campaigns: Vec<Uuid>,
 }
-
 #[derive(Debug, Serialize)]
 pub(super) struct BlockStateCaptureSummary {
     pub(super) state_file: String,
@@ -56,7 +53,6 @@ pub(super) struct BlockStateCaptureSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bound_target: Option<bool>,
 }
-
 #[derive(Debug, Serialize)]
 pub(super) struct BlockReport {
     pub(super) contained: bool,

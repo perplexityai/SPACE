@@ -92,7 +92,7 @@ struct BlockMock {
     reconcile_calls: usize,
     catch_up_a: bool,
     fail_nodes_once: bool,
-    delay_scan2_ms: u64,
+    stall_scan2: bool,
     scan_calls: usize,
     reallow: bool,
     fail_412: bool,
@@ -138,13 +138,13 @@ fn block_router(state: SharedMock) -> Router {
             ([(header::DATE, HTTP_NOW)], Json(rows)).into_response()
         }))
         .route("/admin/api/v1/runtime-environments/nodes", get(|State(m): State<SharedMock>| async move {
-            let delay = {
+            let stall = {
                 let mut g = m.lock().await;
                 g.scan_calls += 1;
                 if std::mem::take(&mut g.fail_nodes_once) { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "scan failed"); }
-                if g.scan_calls >= 2 { g.delay_scan2_ms } else { 0 }
+                g.stall_scan2 && g.scan_calls >= 2
             };
-            if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
+            if stall { std::future::pending::<()>().await; }
             let g = m.lock().await;
             let nodes: Vec<Value> = g.nodes.iter().map(MockNode::status).collect();
             Json(json!({"generation": g.generation, "nodes": nodes, "next_after": null})).into_response()
@@ -257,12 +257,15 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         mock.lock().await.nodes[0].drain_info = Some(json!({"generation": 1, "cancelling": false, "fenced": false, "reported_at": OBS_AT, "evacuated_total": [], "evacuated": [], "pending": [{"sandbox_id": "s1", "wait": "hold", "running": true}], "blocked": []}));
         let held = find(&run_gate_raw(&c, &blk("--wait-timeout 0s --reason r --json")).await.0, WORKER_A);
         assert!(held["fence_status"] == LaggingNodeFenceStatus::V2DrainSealedHolding.as_str() && held["fence_gap"].is_string());
-        { let mut g = mock.lock().await; g.cordons.clear(); g.nodes.truncate(1); (g.nodes[0].cordoned, g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_info, g.scan_calls, g.delay_scan2_ms) = (Some(false), None, None, None, 0, 0); }
-        let fast_lag = run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 60ms --poll-interval 20ms --reason fl --json")).await.0;
-        assert!(find(&fast_lag, WORKER_A)["cordoned"] == true && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
-        { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.delay_scan2_ms) = (Some(false), 0, 500); }
-        assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 80ms --poll-interval 10ms --reason to --json")).await.0, "no cordon requests sent") && mock.lock().await.cordons.is_empty());
-        { let mut g = mock.lock().await; (g.delay_scan2_ms, g.e0_state, g.reallow) = (0, "deprecated", true); g.cordons.clear(); }
+        // Controlled-time final verification scan: completed final scan cordons; stalled final scan does not.
+        tokio::time::pause();
+        { let mut g = mock.lock().await; g.cordons.clear(); g.nodes.truncate(1); (g.nodes[0].cordoned, g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_info, g.scan_calls, g.stall_scan2) = (Some(false), None, None, None, 0, false); }
+        let fast_lag = run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason fl --json")).await.0;
+        assert!(find(&fast_lag, WORKER_A)["cordoned"] == true && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
+        { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.stall_scan2) = (Some(false), 0, true); }
+        assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason to --json")).await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
+        tokio::time::resume();
+        { let mut g = mock.lock().await; (g.stall_scan2, g.e0_state, g.reallow) = (false, "deprecated", true); g.cordons.clear(); }
         let ra = run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0;
         assert!(has_fail(&ra, "expected `blocked`") && !ra["nodes"]["lagging_nodes"].as_array().unwrap().is_empty() && mock.lock().await.cordons.is_empty());
         { let mut g = mock.lock().await; (g.reallow, g.e0_state, g.e0_sbx, g.fail_409_strand) = (false, "deprecated", 0, true); }
