@@ -94,21 +94,41 @@ async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
     assert_eq!(request, sync_a);
     reply.send(refused()).unwrap();
 
+    // Each retry comes within a fifth of its backoff, and not all exactly on
+    // it, so refused workers stay spread out.
+    let mut on_the_backoff = 0;
     for backoff in [300, 600, 1200, 2400, 3600, 3600].map(Duration::from_secs) {
         let refused_at = Instant::now();
+        let mut fetch = node.fetch().await;
         loop {
-            let fetch = node.fetch().await;
             let waited = refused_at.elapsed();
             fetch.send(Ok(a.clone())).unwrap();
-            if waited == backoff {
-                break;
+            match node.next().await {
+                Call::Sync(request, _, reply) => {
+                    assert!(
+                        (backoff * 4 / 5..=backoff * 6 / 5).contains(&waited),
+                        "retried {waited:?} into {backoff:?}"
+                    );
+                    on_the_backoff += usize::from(waited == backoff);
+                    assert_eq!(request, sync_a);
+                    reply.send(refused()).unwrap();
+                    break;
+                }
+                Call::Fetch(next) => {
+                    assert!(
+                        waited < backoff * 6 / 5,
+                        "no retry {waited:?} into {backoff:?}"
+                    );
+                    fetch = next;
+                }
+                call => panic!("unexpected hop: {call:?}"),
             }
-            assert!(waited < backoff, "no retry {waited:?} into {backoff:?}");
         }
-        let (request, reply) = node.sync().await;
-        assert_eq!(request, sync_a);
-        reply.send(refused()).unwrap();
     }
+    assert!(
+        on_the_backoff < 6,
+        "every retry came exactly on its backoff"
+    );
 
     // Inside the backoff, a round about the refused generation is asked with
     // it, since node-manager answers it only alongside the delivery.

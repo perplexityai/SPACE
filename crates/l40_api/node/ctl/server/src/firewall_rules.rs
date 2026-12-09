@@ -87,8 +87,9 @@ const REFETCH_DEFAULT: Duration = Duration::from_secs(300);
 const REFETCH_FLOOR: Duration = FETCH_RETRY_MAX;
 const REFETCH_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
 /// After a ruleset node-manager refused, a refetch syncs it again only after
-/// this, doubling for the same assignment up to [`REFUSED_RETRY_MAX`]: each
-/// retry reruns node-manager's trial install.
+/// this, doubling for the same assignment up to [`REFUSED_RETRY_MAX`], each
+/// wait jittered by a fifth either way so refused workers stay spread out:
+/// each retry reruns node-manager's trial install.
 const REFUSED_RETRY_FIRST: Duration = Duration::from_secs(300);
 const REFUSED_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
@@ -579,8 +580,9 @@ impl<H: Hops> Hops for Remembering<H> {
                         "node-manager refused the firewall rules; a refetch retries them"
                     );
                 }
+                // Only the wait is jittered; the backoff it doubles isn't.
                 Some(Answer::Refused {
-                    due: Instant::now() + backoff,
+                    due: Instant::now() + jittered(backoff, 5),
                     backoff,
                 })
             }
