@@ -176,7 +176,8 @@ pub(super) async fn sync_warm_pool_policies(
                 .collect()
         })
         .unwrap_or_default();
-    if guard_entries.is_empty() && matches!(mode, PolicySyncMode::RaiseRetentionForProtected) {
+    if guard_entries.is_empty() && matches!(mode, PolicySyncMode::RaiseRetentionForProtected { .. })
+    {
         return Ok(());
     }
     let mut active_guarded_ids = BTreeSet::new();
@@ -189,7 +190,7 @@ pub(super) async fn sync_warm_pool_policies(
                 if !deleting_release_ids.contains(&entry.release_id)
                     && release_templates.get(&entry.release_id) == Some(&template_name)
                 {
-                    assign_release_tag(
+                    let outcome = assign_release_tag(
                         ctx.client,
                         TagAssignmentRequest {
                             release_id: entry.release_id,
@@ -199,11 +200,29 @@ pub(super) async fn sync_warm_pool_policies(
                         },
                     )
                     .await?;
-                    active_guarded_ids.insert(entry.release_id);
+                    active_guarded_ids.insert(outcome.release_id);
                 }
             }
-            PolicySyncMode::RaiseRetentionForProtected => {
-                active_guarded_ids.insert(entry.release_id);
+            PolicySyncMode::RaiseRetentionForProtected { newly_tagged } => {
+                if release_templates.contains_key(&entry.release_id) {
+                    if !ctx.dry_run && !newly_tagged.contains(&entry.release_id) {
+                        // Re-touch prior guard tags so every guarded original stays at the top
+                        // of the autoscaler's COALESCE(MAX(tag.modified_at), created_at) order.
+                        let outcome = assign_release_tag(
+                            ctx.client,
+                            TagAssignmentRequest {
+                                release_id: entry.release_id,
+                                tag: &entry.tag,
+                                expected_current: None,
+                                already_guarded: None,
+                            },
+                        )
+                        .await?;
+                        active_guarded_ids.insert(outcome.release_id);
+                    } else {
+                        active_guarded_ids.insert(entry.release_id);
+                    }
+                }
             }
         }
     }
@@ -215,7 +234,7 @@ pub(super) async fn sync_warm_pool_policies(
                 .filter(|p| p.enabled && &p.template_name == template_name)
                 .cloned()
                 .collect(),
-            PolicySyncMode::RaiseRetentionForProtected => Vec::new(),
+            PolicySyncMode::RaiseRetentionForProtected { .. } => Vec::new(),
         };
         if !live_policies.is_empty() || !clamped_policies.is_empty() {
             let snapshot_policies = live_policies.clone();
@@ -253,7 +272,7 @@ pub(super) async fn sync_warm_pool_policies(
                 let count = u32::try_from(active_guarded_ids.len()).unwrap_or(u32::MAX);
                 Some((count > 0).then(|| policy.retain_releases.min(count)))
             }
-            PolicySyncMode::RaiseRetentionForProtected => {
+            PolicySyncMode::RaiseRetentionForProtected { .. } => {
                 let needed = required_retention_for_guarded(
                     releases,
                     &policy.template_name,
@@ -444,11 +463,22 @@ pub(super) async fn restore_warm_pools(
             "no warm-pool snapshot in {state_path}"
         )));
     }
-    let policy_bodies: Vec<Value> = state
+    let mut policy_bodies: Vec<Value> = state
         .saved_warm_pool_policies
         .iter()
         .map(SavedWarmPoolPolicy::to_upsert_body)
         .collect();
+    let saved_policy_keys: BTreeSet<(&TemplateName, u32, u32)> = state
+        .saved_warm_pool_policies
+        .iter()
+        .map(|p| (&p.template_name, p.vcpu, p.memory_mib))
+        .collect();
+    for clamped in &state.clamped_warm_pool_policies {
+        if !saved_policy_keys.contains(&(&clamped.template_name, clamped.vcpu, clamped.memory_mib))
+        {
+            policy_bodies.push(clamped.to_upsert_body());
+        }
+    }
     put_json_items(ctx, "/warm-pool-policies", &policy_bodies).await?;
     if !ctx.dry_run && !state.clamped_warm_pool_policies.is_empty() {
         ctx.update_state(|updated| updated.clamped_warm_pool_policies.clear())?;

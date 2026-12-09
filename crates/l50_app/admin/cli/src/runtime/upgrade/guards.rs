@@ -88,7 +88,9 @@ pub(super) struct TagAssignmentOutcome {
 }
 
 pub(super) enum PolicySyncMode<'a> {
-    RaiseRetentionForProtected,
+    RaiseRetentionForProtected {
+        newly_tagged: &'a BTreeSet<Uuid>,
+    },
     ClampForDrillCleanup {
         template_name: &'a TemplateName,
         deleting_release_ids: &'a BTreeSet<Uuid>,
@@ -184,7 +186,6 @@ pub(super) fn api_error(status: u16, body: String) -> CliError {
     CliError::Api { status, body }
 }
 
-#[cfg(test)]
 pub(super) fn has_non_digest_tags(tags: &[String], release_digest: &ContentHash) -> bool {
     has_non_digest_tags_except(tags, release_digest, &BTreeSet::new())
 }
@@ -434,8 +435,15 @@ async fn protect_releases(
         }
     }
     if !ctx.dry_run {
-        pools::sync_warm_pool_policies(ctx, &releases, PolicySyncMode::RaiseRetentionForProtected)
-            .await?;
+        let newly_tagged: BTreeSet<Uuid> = attached.iter().map(|r| r.release_id).collect();
+        pools::sync_warm_pool_policies(
+            ctx,
+            &releases,
+            PolicySyncMode::RaiseRetentionForProtected {
+                newly_tagged: &newly_tagged,
+            },
+        )
+        .await?;
     }
     let summary = format!(
         "protected releases (attached={}, already_tagged={})",
@@ -681,13 +689,22 @@ impl AdminClient {
             let Some(release) = releases.iter().find(|r| r.id == release_id) else {
                 return Ok(());
             };
-            let has_blocking_twin = releases.iter().any(|other| {
-                other.id != release.id
-                    && other.template_name == release.template_name
-                    && other.raw_hash == release.raw_hash
-                    && other.is_spelling_twin(&releases)
-            });
-            if has_blocking_twin {
+            let has_blocking_twin = !release.is_spelling_twin(&releases)
+                && releases.iter().any(|other| {
+                    other.id != release.id
+                        && other.template_name == release.template_name
+                        && other.content_hash == release.content_hash
+                        && other.is_spelling_twin(&releases)
+                });
+            let serves_other_tag = release.tags.iter().any(|t| t == "latest")
+                || (!release.is_spelling_twin(&releases)
+                    && releases.iter().any(|other| {
+                        other.id != release.id
+                            && other.template_name == release.template_name
+                            && other.content_hash == release.content_hash
+                            && has_non_digest_tags(&other.tags, &other.content_hash)
+                    }));
+            if has_blocking_twin || serves_other_tag {
                 return Err(api_error(409, delete_conflict));
             }
             if release
@@ -841,7 +858,18 @@ impl AdminClient {
                 };
                 pools::fence_releases(&locked_ctx, &args.ids, json_output).await
             }
-            GuardOp::RestorePools => pools::restore_warm_pools(&ctx, json_output).await,
+            GuardOp::RestorePools => {
+                let restore_lock = if dry_run {
+                    None
+                } else {
+                    store.lock_for_capture()?
+                };
+                let locked_ctx = GuardsContext {
+                    held_lock: restore_lock.as_ref(),
+                    ..ctx
+                };
+                pools::restore_warm_pools(&locked_ctx, json_output).await
+            }
             GuardOp::Cleanup => {
                 let cleanup_lock = store.lock_for_capture()?;
                 let locked_ctx = GuardsContext {
@@ -861,7 +889,11 @@ impl AdminClient {
                 let (deleted_releases, mut removed_tags) =
                     delete_drill_releases(&locked_ctx, &drill_ids, args.common.poll_interval)
                         .await?;
-                removed_tags.extend(remove_matching_guard_tags(&locked_ctx, None).await?);
+                for tag in remove_matching_guard_tags(&locked_ctx, None).await? {
+                    if !removed_tags.contains(&tag) {
+                        removed_tags.push(tag);
+                    }
+                }
                 let summary = format!(
                     "cleaned up drill state (deleted_releases={}, removed_guard_tags={})",
                     deleted_releases.len(),
