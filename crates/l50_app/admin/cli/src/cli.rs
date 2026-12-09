@@ -348,8 +348,7 @@ pub(crate) struct PhaseChange {
 /// The kinds `POST /runtime-upgrade-campaigns` accepts. The server owns the
 /// vocabulary; this copy lists them in `--help` and refuses a misspelled one
 /// before anything is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, ValueEnum)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum RuntimeCampaignKindArg {
     Templates,
     Sandboxes,

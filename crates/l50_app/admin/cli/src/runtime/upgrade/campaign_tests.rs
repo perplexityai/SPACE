@@ -22,14 +22,7 @@ use uuid::Uuid;
 use super::{
     UpgradePolicy, UpgradePopulation, UpgradeState,
     state::{ClusterIdentity, StateFileError},
-    support::{
-        PreCampaignBaseline, WireTemplateRelease, discover_sources, discover_twins,
-        mark_warm_pools_retired, pool_shape_key, record_saved_warm_pools, to_saved_config,
-    },
-    warm_pools::{
-        DrainGateSpec, PoolOrigin, PreservedTwinMap, classify_pool_origins,
-        count_open_retired_slots, evaluate_drain_gate,
-    },
+    support::{PreCampaignBaseline, WireTemplateRelease, discover_sources, discover_twins},
 };
 use crate::{
     admin_client::{AdminClient, CliError, WarmPoolConfigResponse},
@@ -190,21 +183,24 @@ fn tmpl_camp(id: &str, edge: (&str, &str), ph: &str, g: u64, c: (u64, u64, u64, 
 }
 
 #[tokio::test]
-async fn cli_validation_source_ranking_twin_discovery_and_pool_origin_invariants() {
+async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
     for (cmdline, valid) in [
-        (format!("campaign --to {E1}"), true),
-        (format!("campaign --to {E1} --canary-size 0"), true),
-        (format!("campaign --to {E1} --canary-size 2"), false),
-        (format!("campaign --to {E1} --wave-size 0"), false),
-        (format!("campaign --to {E1} --failure-budget 0"), false),
-        (format!("campaign --to {E1} --max-zero-scan-polls 0"), false),
+        (&*format!("campaign --to {E1}"), true),
+        (&*format!("campaign --to {E1} --canary-size 0"), true),
+        (&*format!("campaign --to {E1} --canary-size 2"), false),
+        (&*format!("campaign --to {E1} --wave-size 0"), false),
+        (&*format!("campaign --to {E1} --failure-budget 0"), false),
         (
-            format!("retire-warm-pools --to {E1} --allow-twinless-disable"),
+            &*format!("campaign --to {E1} --max-zero-scan-polls 0"),
+            false,
+        ),
+        (
+            &*format!("retire-warm-pools --to {E1} --allow-twinless-disable"),
             true,
         ),
-        ("retire-warm-pools".into(), false),
+        ("retire-warm-pools", false),
     ] {
-        assert_eq!(parses(&cmdline), valid, "cmdline: {cmdline}");
+        assert_eq!(parses(cmdline), valid, "cmdline: {cmdline}");
     }
     let client = AdminClient::new("http://127.0.0.1:9", "synthetic-token").unwrap();
     for bad in [
@@ -281,15 +277,17 @@ async fn cli_validation_source_ranking_twin_discovery_and_pool_origin_invariants
     .unwrap();
 
     // Without a confirmed pre-campaign baseline, untagged releases aren't inferred as target twins.
-    let no_twins = discover_twins(&releases, &pools, &no_base, true);
-    assert_eq!(no_twins, (vec![], vec![]));
+    assert_eq!(
+        discover_twins(&releases, &pools, &no_base, true),
+        (vec![], vec![])
+    );
     assert_eq!(
         discover_twins(&releases, &pools, &state, false),
         (vec![], vec![])
     );
     let (twins, twin_pools) = discover_twins(&releases, &pools, &state, true);
     assert_eq!(
-        (&twins[..], &twin_pools[..]),
+        (&*twins, &*twin_pools),
         (&[uuid(R_TWIN)][..], &[uuid(P_TWIN)][..])
     );
     const H_LATE: &str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -304,96 +302,7 @@ async fn cli_validation_source_ranking_twin_discovery_and_pool_origin_invariants
         discover_twins(&late, &[], &state, true).0,
         vec![uuid(CAMP_2)]
     );
-    state.campaign.twin_release_ids = twins;
-    state.created_warm_pool_ids = twin_pools;
-
-    let classify = |ps: &[WarmPoolConfigResponse], st: &UpgradeState, c, stab| {
-        classify_pool_origins(ps, &releases, st, &[e0], c, stab)
-    };
-    let is_unv = |o: PoolOrigin| matches!(o, PoolOrigin::Unverified(_));
-    let origins = classify(&pools, &state, (1, 0, 1), (true, true));
-    assert_eq!(origins[&uuid(P_SRC)], PoolOrigin::PreUpgradeSource);
-    assert_eq!(origins[&uuid(P_TWIN)], PoolOrigin::TargetTwin);
-    assert_eq!(origins[&uuid(P_POST)], PoolOrigin::PostCutoverBuild);
-    let u_post = classify(&pools, &state, (1, 0, 1), (true, false))[&uuid(P_POST)];
-    let u_other = classify(&pools, &state, (1, 1, 1), (true, true))[&uuid(P_SRC)];
-    let unconf = classify(&pools, &state, (2, 0, 2), (true, true));
-    assert!(is_unv(u_post) && is_unv(u_other));
-    assert!(is_unv(unconf[&uuid(P_TWIN)]) && is_unv(unconf[&uuid(P_SRC)]));
-
-    const H_NEW: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    let pb: Vec<WarmPoolConfigResponse> = serde_json::from_value(json!([
-        manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4)),
-        manual_pool(P_CUR, CAMP_2, H_NEW, true, (2, 0, 2)),
-    ]))
-    .unwrap();
-    let pb_ok = classify(&pb, &state, (1, 0, 1), (true, true))[&uuid(P_CUR)];
-    assert_eq!(pb_ok, PoolOrigin::PostCutoverBuild);
-    let pb_bad = classify(&pb, &state, (2, 0, 1), (true, true))[&uuid(P_CUR)];
-    assert!(is_unv(pb_bad));
-
-    // Drain gate fails closed on unclassified autoscaler pools, re-enabled retired manual pools, and mutated twin shape/capacity.
-    let gate_for = |ps, orig, st, tw, ret| {
-        DrainGateSpec::new((ps, &releases, orig), st, &[e0], (tw, ret), (0, 1), true)
-    };
-    let has_issue = |ps: &[WarmPoolConfigResponse], g: &DrainGateSpec, needle: &str| {
-        evaluate_drain_gate(ps, g, 0)
-            .iter()
-            .any(|m| m.contains(needle))
-    };
-    let auto_only: Vec<WarmPoolConfigResponse> =
-        serde_json::from_value(json!([auto_pool(P_AUTO, R_SRC, true)])).unwrap();
-    let auto_orig = classify(&auto_only, &no_base, (1, 0, 1), (true, true));
-    let empty_tw = PreservedTwinMap::new();
-    let auto_gate = gate_for(&auto_only, &auto_orig, &no_base, empty_tw, vec![]);
-    assert!(has_issue(&auto_only, &auto_gate, "cannot be verified"));
-
-    let s0 = (Some(uuid(R_TWIN)), pool_shape_key(&pools[0]));
-    let preserved = PreservedTwinMap::from([(uuid(P_TWIN), vec![s0.clone()])]);
-    let m_gate = gate_for(&pools, &origins, &state, preserved, vec![uuid(P_SRC)]);
-    assert!(has_issue(&pools, &m_gate, "retired source manual"));
-    let mut reshaped = pools.clone();
-    reshaped[0].enabled = false;
-    reshaped[1].disk_mib = Some(20480);
-    reshaped[2].enabled = false;
-    let ext_gate = gate_for(&pools, &origins, &state, PreservedTwinMap::new(), vec![]);
-    assert_eq!(count_open_retired_slots(&reshaped, &m_gate), 4);
-    assert_eq!(count_open_retired_slots(&reshaped, &ext_gate), 4);
-    reshaped[0].ready_slots = 0;
-    assert_eq!(count_open_retired_slots(&reshaped, &m_gate), 0);
-    assert!(has_issue(&reshaped, &m_gate, "shape changed during drain"));
-    let s1 = (Some(uuid(R_TWIN)), pool_shape_key(&reshaped[1]));
-    let shared_tw = PreservedTwinMap::from([(uuid(P_TWIN), vec![s0, s1])]);
-    let sh_gate = gate_for(&pools, &origins, &state, shared_tw, vec![uuid(P_SRC)]);
-    assert!(has_issue(&reshaped, &sh_gate, "shape changed during drain"));
-    reshaped[1].disk_mib = pools[0].disk_mib;
-    reshaped[1].target_ready_slots = 0;
-    assert!(has_issue(&reshaped, &m_gate, "lost readiness"));
-
-    // Pending `saved_warm_pools` snapshots refresh on retry until retirement is confirmed.
-    let saved_cfg = |slots: u32| {
-        let raw = manual_pool(P_SRC, R_SRC, H_CODE, true, (slots, 0, slots));
-        let row: WarmPoolConfigResponse = serde_json::from_value(raw).unwrap();
-        to_saved_config(&row, Some(uuid(P_TWIN))).unwrap()
-    };
-    let mut saved_list = Vec::new();
-    assert!(record_saved_warm_pools(
-        &mut saved_list,
-        [saved_cfg(4)],
-        false
-    ));
-    assert!(record_saved_warm_pools(
-        &mut saved_list,
-        [saved_cfg(8)],
-        false
-    ));
-    assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_SRC)]));
-    assert!(!record_saved_warm_pools(
-        &mut saved_list,
-        [saved_cfg(1)],
-        false
-    ));
-    assert_eq!(saved_list[0].target_ready_slots, 8);
+    // Warm-pool origin classification, drain gates, and snapshot persistence live in warm_pools_tests.rs.
 }
 
 #[derive(Default)]
@@ -402,6 +311,7 @@ struct UpgradeMock {
     policy: Value,
     population: Value,
     releases: Vec<Value>,
+    release_gets: usize,
     release_tag_mutations: usize,
     pools: Vec<Value>,
     pool_polls: Vec<Vec<Value>>,
@@ -410,13 +320,14 @@ struct UpgradeMock {
     campaign_polls: BTreeMap<String, Vec<Value>>,
     start_delay: Option<Duration>,
     start_pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    start_conflict_attach: Option<Value>,
     resume_delay: Option<Duration>,
+    resume_race_status: Option<StatusCode>,
     campaign_poll_delay: Option<Duration>,
     campaign_gets: usize,
     started_bodies: Vec<Value>,
     resumed_calls: Vec<(String, Option<String>, Value)>,
     retired_calls: Vec<String>,
-    retire_status: Option<StatusCode>,
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
     on_complete_spawn_twins: bool,
     on_poll_default: Option<String>,
@@ -491,14 +402,21 @@ async fn start_campaign_handler(
         tokio::time::sleep(d).await;
     }
     let mut g = s.lock().await;
+    if let Some(existing) = g.start_conflict_attach.take() {
+        g.started_bodies.push(body);
+        g.unfinished_pages = vec![(None, vec![existing], None)];
+        return (StatusCode::CONFLICT, Json(json!({ "error": "conflict" })));
+    }
     let id = if g.started_bodies.is_empty() {
         CAMP_1
     } else {
         CAMP_2
     };
     g.started_bodies.push(body);
-    let resp = json!({ "id": id, "phase": "canary", "generation": 0 });
-    (StatusCode::CREATED, Json(resp))
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "phase": "canary", "generation": 0 })),
+    )
 }
 
 async fn get_campaign_handler(
@@ -547,17 +465,21 @@ async fn resume_campaign_handler(
     AxumPath(spec): AxumPath<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let id = spec.strip_suffix(":resume").expect("resume verb");
-    let delay = {
+    let (delay, race) = {
         let mut g = s.lock().await;
         g.resumed_calls.push((id.into(), if_match(&headers), body));
-        g.resume_delay
+        (g.resume_delay, g.resume_race_status.take())
     };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
+    if let Some(status) = race {
+        return (status, Json(json!({ "error": "resume race" }))).into_response();
+    }
     Json(json!({ "id": id, "phase": "rolling", "generation": 1, "retried": 0, "draining": 0 }))
+        .into_response()
 }
 
 async fn retire_pool_handler(
@@ -573,12 +495,9 @@ async fn retire_pool_handler(
         release.notified().await;
     }
     let mut g = s.lock().await;
-    let status = g.retire_status.unwrap_or(StatusCode::OK);
-    if status == StatusCode::OK {
-        g.retired_calls.push(id.into());
-    }
+    g.retired_calls.push(id.into());
     let body = Json(manual_pool(id, R_SRC, H_CODE, false, (0, 0, 0)));
-    (status, body).into_response()
+    (StatusCode::OK, body).into_response()
 }
 
 fn mock_app(state: SharedMock) -> Router {
@@ -588,6 +507,7 @@ fn mock_app(state: SharedMock) -> Router {
         .route("/admin/api/v1/runtime-environments/population", get(|State(s): State<SharedMock>| async move { Json(s.lock().await.population.clone()) }))
         .route("/admin/api/v1/template-releases", get(|State(s): State<SharedMock>| async move {
             let mut g = s.lock().await;
+            g.release_gets += 1;
             if g.release_tag_mutations > 0 {
                 g.release_tag_mutations -= 1;
                 g.releases[0]["tags"] = json!(["latest", format!("mut-{}", g.release_tag_mutations)]);
@@ -704,9 +624,17 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         (1, 0, 0, 0),
         None,
     );
+    let unk = camp_json(
+        P_AUTO,
+        "future_kind",
+        (E0, E1),
+        ("canary", 0),
+        (1, 0, 0, 0),
+        None,
+    );
     let c1_can = tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 0, 1, 0));
     state.lock().await.unfinished_pages = vec![
-        (None, vec![sbx], Some(P_CUR.into())),
+        (None, vec![sbx, unk], Some(P_CUR.into())),
         (Some(P_CUR.into()), vec![c1_can.clone()], None),
     ];
     let done = ctx.json("campaign --poll-interval 1s").await;
@@ -727,66 +655,11 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert_eq!(saved_base["exclusively_on_sources"], true);
     assert_eq!(saved["campaign"]["twin_release_ids"], json!([R_TWIN]));
 
-    // Warm-pool retirement gates: unready twin refused, 405 surfaced as Unsupported, dry-run clean, then non-cascading `:retire` + drain gate.
+    // Cross-command handoff: `campaign` state drives `retire-warm-pools` `:retire` + drain gate (standalone gates live in warm_pools_tests.rs).
     let src_manual = manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4));
-    let unready_twin = manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 2, 2));
     let ready_twin = manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 0, 4));
     let post_manual = manual_pool(P_POST, R_POST, H_POST, true, (2, 0, 2));
-    let zero_twin = manual_pool(P_TWIN, R_TWIN, H_CODE, true, (0, 0, 0));
-    for bad_twin in [zero_twin, unready_twin] {
-        state.lock().await.pools = vec![src_manual.clone(), bad_twin, post_manual.clone()];
-        ctx.upgrade_err("retire-warm-pools --json", "1 gate failure")
-            .await;
-        let td = ctx
-            .json("retire-warm-pools --allow-twinless-disable --dry-run")
-            .await;
-        assert_eq!(td["retired_pool_ids"], json!([P_SRC]));
-        assert_eq!(td["preserved_twin_pool_ids"], json!([]));
-    }
-
-    {
-        let mut g = state.lock().await;
-        g.pools = vec![src_manual.clone(), ready_twin.clone(), post_manual.clone()];
-        g.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
-    }
-    let unsup = ctx.err("retire-warm-pools").await;
-    assert!(matches!(unsup, CliError::Unsupported(_)));
-    let s0 = &ctx.read_state()["saved_warm_pools"][0];
-    assert_eq!(s0["target_ready_slots"], 4);
-    assert!(!s0["retired"].as_bool().unwrap_or(false));
-
-    // Concurrent S2 ABA toggle (`updated_at` bump with `enabled` still true) keeps untagged S2 unverified.
-    let base_pools = vec![src_manual.clone(), ready_twin.clone(), post_manual.clone()];
-    {
-        let mut g = state.lock().await;
-        g.retire_status = None;
-        let mut toggled = post_manual.clone();
-        toggled["updated_at"] = json!("2026-12-07T00:00:01Z");
-        g.pool_polls = vec![
-            base_pools.clone(),
-            vec![src_manual.clone(), ready_twin.clone(), toggled],
-        ];
-    }
-    ctx.upgrade_err("retire-warm-pools --json", "2 gate failure")
-        .await;
-
-    // Second pool read checks replacement readiness even when config fields/`updated_at` match.
-    let claimed = manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 1, 3));
-    state.lock().await.pool_polls = vec![
-        base_pools.clone(),
-        vec![src_manual.clone(), claimed, post_manual.clone()],
-    ];
-    ctx.upgrade_err("retire-warm-pools --json", "ready=3/4")
-        .await;
-    assert!(state.lock().await.retired_calls.is_empty());
-
     let src_resized = manual_pool(P_SRC, R_SRC, H_CODE, true, (6, 0, 6));
-    state.lock().await.pools = vec![src_resized.clone(), ready_twin.clone(), post_manual.clone()];
-    let dry_ret = ctx.json("retire-warm-pools --dry-run").await;
-    assert_eq!(dry_ret["retired_pool_ids"], json!([P_SRC]));
-    assert_eq!(dry_ret["preserved_twin_pool_ids"], json!([P_TWIN]));
-    assert!(state.lock().await.retired_calls.is_empty());
-
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let draining = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 1, 0));
     let drained = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 0));
@@ -816,20 +689,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let s1 = &ctx.read_state()["saved_warm_pools"][0];
     assert_eq!(s1["target_ready_slots"], 6);
     assert_eq!(s1["retired"], true);
-    state.lock().await.pools = base_pools;
-    let re_err = "retain the rollback state file";
-    ctx.upgrade_err("retire-warm-pools --json", re_err).await;
-
-    // Retry after source retirement checks preserved twins with and without `--allow-twinless-disable`.
-    let disabled_twin = manual_pool(P_TWIN, R_TWIN, H_CODE, false, (0, 0, 0));
-    state.lock().await.population["environments"][0]["template_releases_in_use"] = json!(0);
-    state.lock().await.pools = vec![drained, disabled_twin, post_manual];
-    for flag in ["", " --allow-twinless-disable"] {
-        let t_cmd = format!("retire-warm-pools{flag} --poll-interval 1s --timeout 1s");
-        let (_, out) = ctx.upgrade_err(&t_cmd, "drain gate timed out").await;
-        assert!(out.contains("lost readiness"), "{out}");
-    }
-    state.lock().await.population["environments"][0]["template_releases_in_use"] = json!(1);
+    state.lock().await.pools = vec![drained, ready_twin.clone(), post_manual];
 
     // Manual pause, reconciler budget pause, canary-stop guards (observed rolling + failed canary), held, zero-scan, and `--timeout`.
     let c2 = |ph, g, cts| tmpl_camp(CAMP_2, (E0, E1), ph, g, cts);
@@ -915,6 +775,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         g.policy["default_environment_ref"] = json!(E1);
         g.cluster_id = CLUSTER_ID.into();
         g.started_bodies.clear();
+        g.release_gets = 0;
         g.on_poll_cluster = Some(P_CUR.into());
         g.seed_camp(CAMP_1, init, polls);
         drop(g);
@@ -925,12 +786,49 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         ));
         let g = state.lock().await;
         assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty());
+        assert_eq!(g.release_gets, 1);
         assert_eq!(ctx.read_state()["campaign_ids"], kept_ids);
     }
     state.lock().await.cluster_id = CLUSTER_ID.into();
+
+    // `409` start-attach fallback + `412` benign `:resume` race succeed; `409` unadvanced `:resume` surfaces API error.
+    let c1_roll = tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (0, 1, 1, 0));
+    let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     {
         let mut g = state.lock().await;
         g.population["environments"].as_array_mut().unwrap().pop();
+        g.started_bodies.clear();
+        g.start_conflict_attach = Some(c1_can.clone());
+        g.resume_race_status = Some(StatusCode::PRECONDITION_FAILED);
+        g.seed_camp(
+            CAMP_1,
+            Vec::new(),
+            vec![c1_can.clone(), c1_roll, c1_done.clone()],
+        );
+    }
+    let race_ok = ctx.json("campaign --poll-interval 1s").await;
+    assert_eq!(
+        (
+            &race_ok["completed"],
+            &race_ok["campaigns"][0]["attached_existing"]
+        ),
+        (&json!(true), &json!(true))
+    );
+    {
+        let mut g = state.lock().await;
+        g.resume_race_status = Some(StatusCode::CONFLICT);
+        g.seed_camp(
+            CAMP_1,
+            vec![c1_can.clone()],
+            vec![c1_can.clone(), c1_can.clone()],
+        );
+    }
+    assert!(matches!(
+        ctx.err("campaign").await,
+        CliError::Api { status: 409, .. }
+    ));
+    {
+        let mut g = state.lock().await;
         g.started_bodies.clear();
         g.campaign_poll_delay = Some(Duration::from_secs(5));
         g.seed_camp(CAMP_1, Vec::new(), vec![c1_can.clone()]);
@@ -966,7 +864,6 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         c2("completed", 1, (0, 0, 1, 0)),
         c2("aborted", 1, (1, 0, 0, 0)),
     );
-    let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     let base_rels = [
         release_json(R_SRC, H_CODE, &["latest"]),
         release_json(R_TWIN, H_CODE, &[]),
@@ -1043,9 +940,30 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert!(state.lock().await.started_bodies.is_empty());
     let synced = ctx.read_state();
     assert_eq!(synced["campaign_ids"], json!([CAMP_1, CAMP_2]));
-    let r_twins = &synced["campaign"]["twin_release_ids"];
-    assert_eq!(r_twins, &json!([R_TWIN, CAMP_2, P_CUR]));
-    state.lock().await.release_tag_mutations = 20;
+    assert_eq!(
+        synced["campaign"]["twin_release_ids"],
+        json!([R_TWIN, CAMP_2, P_CUR])
+    );
+
+    // Stable-but-unconfirmed `sync_campaign_twins` fails immediately on the first snapshot; persistent tag drift fails on deadline.
+    {
+        let mut g = state.lock().await;
+        g.population["invalid"] = pop_bucket(1);
+        g.release_gets = 0;
+    }
+    let t_unconf = tokio::time::Instant::now();
+    ctx.upgrade_err(
+        "campaign --timeout 3600s --json",
+        "baseline could not be confirmed",
+    )
+    .await;
+    assert!(t_unconf.elapsed() < Duration::from_millis(250));
+    assert_eq!(state.lock().await.release_gets, 3);
+    {
+        let mut g = state.lock().await;
+        g.population["invalid"] = pop_bucket(0);
+        g.release_tag_mutations = 20;
+    }
     let (_, sync_out) = ctx
         .upgrade_err("campaign --timeout 1s --json", "synchronize")
         .await;

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     Paged, UpgradePopulation, UpgradeStateStore, decode, render_output, short_ref,
-    state::{ClusterIdentity, StateFileLock},
+    state::{ClusterIdentity, StateFileError, StateFileLock},
     support::{
         OpenedUpgradeTarget, PRE_WRITE_TIMEOUT, UpgradeDeadline, collect_baseline,
         discover_sources, discover_twins, extend_unique, non_target_release_count,
@@ -67,7 +67,7 @@ struct WireCampaign {
     #[serde(rename(serialize = "campaign_id", deserialize = "id"))]
     id: Uuid,
     #[serde(skip_serializing)]
-    kind: RuntimeCampaignKindArg,
+    kind: String,
     from_environment_ref: EnvironmentReference,
     #[serde(skip_serializing)]
     to_environment_ref: EnvironmentReference,
@@ -455,12 +455,16 @@ impl AdminClient {
             }
         }
 
-        if !args.dry_run && (!campaign_ids.is_empty() || has_saved_campaigns) {
+        let cluster_mismatch = matches!(
+            fatal_err,
+            Some(CliError::StateFile(StateFileError::ClusterMismatch { .. }))
+        );
+        if !args.dry_run && !cluster_mismatch && (!campaign_ids.is_empty() || has_saved_campaigns) {
             let recovering = failure.is_some() || fatal_err.is_some();
             let sync_dl = if recovering {
                 UpgradeDeadline::recovery()
             } else {
-                dl
+                dl.capped(Duration::from_secs(10))
             };
             match self
                 .sync_campaign_twins(&cluster, &store, lock.as_ref(), args.to, sync_dl)
@@ -584,7 +588,7 @@ impl AdminClient {
         Ok(pages
             .into_iter()
             .flat_map(|(_, p)| p.campaigns)
-            .filter(|c| c.kind == RuntimeCampaignKindArg::Templates)
+            .filter(|c| c.kind == RuntimeCampaignKindArg::Templates.as_str())
             .collect())
     }
 
@@ -600,7 +604,7 @@ impl AdminClient {
         dl.run("confirming cluster identity", confirm).await?;
         self.confirm_target_default(args.to, dl).await?;
         let body = StartBody {
-            kind: "templates",
+            kind: RuntimeCampaignKindArg::Templates.as_str(),
             from_environment_ref: from.to_string(),
             to_environment_ref: args.to.to_string(),
             canary_size: Some(args.canary_size),
@@ -844,7 +848,7 @@ impl AdminClient {
                 .await?;
             let rel_stable = same_release_population(&pop0, &pop1)
                 && release_tags_sig(&rel0) == release_tags_sig(&releases);
-            let reason = if rel_stable {
+            if rel_stable {
                 let Some(cur) = store.load_with_lock(lock)? else {
                     return Ok(());
                 };
@@ -853,24 +857,24 @@ impl AdminClient {
                     (&releases, &pools),
                     &cur,
                     &cur.campaign.source_environments,
-                    (non_target, rel_stable),
+                    (non_target, true),
                 );
-                if confirmed {
-                    store.update_for_target(target, lock, |state| {
-                        let (twins, t_pools) = discover_twins(&releases, &pools, state, confirmed);
-                        let r_ch = extend_unique(&mut state.campaign.twin_release_ids, twins);
-                        let p_ch = extend_unique(&mut state.created_warm_pool_ids, t_pools);
-                        r_ch || p_ch
-                    })?;
-                    return Ok(());
+                if !confirmed {
+                    return Err(CliError::Argument(
+                        "failed to synchronize campaign twins: pre-campaign baseline could not be confirmed against current release inventory".into(),
+                    ));
                 }
-                "pre-campaign baseline could not be confirmed against current release inventory"
-            } else {
-                "release snapshot kept changing across reads"
-            };
+                store.update_for_target(target, lock, |state| {
+                    let (twins, t_pools) = discover_twins(&releases, &pools, state, true);
+                    let r_ch = extend_unique(&mut state.campaign.twin_release_ids, twins);
+                    let p_ch = extend_unique(&mut state.created_warm_pool_ids, t_pools);
+                    r_ch || p_ch
+                })?;
+                return Ok(());
+            }
             if !dl.sleep(Duration::from_millis(250)).await || dl.expired() {
                 return Err(CliError::Argument(format!(
-                    "failed to synchronize campaign twins within {}s: {reason}",
+                    "failed to synchronize campaign twins within {}s: release snapshot kept changing across reads",
                     dl.secs()
                 )));
             }

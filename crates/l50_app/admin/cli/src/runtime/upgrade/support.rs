@@ -561,6 +561,11 @@ impl UpgradeDeadline {
         Self::new(Duration::from_secs(5))
     }
 
+    pub(super) fn capped(self, max: Duration) -> Self {
+        let cap = Self::new(max);
+        if self.at <= cap.at { self } else { cap }
+    }
+
     pub(super) fn expired(self) -> bool {
         Instant::now() >= self.at
     }
