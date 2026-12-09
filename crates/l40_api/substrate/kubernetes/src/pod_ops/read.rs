@@ -2011,6 +2011,7 @@ impl KubernetesSubstrate {
                             }
                             Some(None) => {
                                 clear_observed();
+                                note_live_obs(obs, latest_live.as_ref());
                                 return Ok(None);
                             }
                             None => {
