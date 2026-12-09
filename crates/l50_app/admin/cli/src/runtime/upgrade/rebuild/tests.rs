@@ -42,7 +42,7 @@ struct MockCluster {
     pool_reads: AtomicUsize,
 }
 macro_rules! flags { ($($n:ident = $b:expr),*) => { $(const $n: u16 = 1 << $b;)* }; }
-flags! { F_STALL_POST = 0, F_MID_POOL = 1, F_STATUS_503 = 2, F_STALL_RT = 3, F_CACHE_HIT = 4, F_STALE_TS = 5, F_STALL_POOL = 6, F_SWITCH_CL = 7, F_AUTO_SEED = 8, F_INTR_TAG = 9, F_GATE_EN = 10, F_EXT_LAT = 11, F_GATE_RT = 12 }
+flags! { F_STALL_POST = 0, F_MID_POOL = 1, F_STATUS_503 = 2, F_STALL_RT = 3, F_CACHE_HIT = 4, F_STALE_TS = 5, F_STALL_POOL = 6, F_SWITCH_CL = 7, F_AUTO_SEED = 8, F_INTR_TAG = 9, F_GATE_EN = 10, F_EXT_LAT = 11, F_GATE_RT = 12, F_UNSPEC = 13, F_TWIN_BUILD = 14 }
 impl MockCluster {
     fn take_flag(&mut self, f: u16) -> bool {
         (self.flags & f != 0, self.flags &= !f).0
@@ -130,12 +130,13 @@ afns! {
     get_build_status(State(st): S, P((tpl, jid)): P<(String, String)>) -> Response {
         let mut s = st.lock().await;
         chk!(!s.take_flag(F_STATUS_503), (StatusCode::SERVICE_UNAVAILABLE, "outage").into_response());
+        chk!(!s.take_flag(F_UNSPEC), jresp(json!({ "job_id": jid, "template_name": tpl, "state": "unspecified" })));
         if let Some(st_v) = (tpl == "seed").then_some(s.seed_build_list_state).flatten().or((tpl == "code-runtime" && s.flags & F_STALL_RT != 0).then_some("running")) { return jresp(json!({ "job_id": jid, "template_name": tpl, "state": st_v })); }
         let (rel_id, nh, sfx) = [(RT_NEW_TWIN_REL, H_RT_NEW, "02Z"), (SEED_NEW_REL, H_SEED_NEW, "01Z")][usize::from(tpl == "seed")];
-        let hit = tpl == "seed" && s.flags & F_CACHE_HIT != 0;
-        (hit && !s.releases.iter().any(|r| r["id"] == ID29)).then(|| s.releases.push(rel_row(ID29, "seed", H_SEED_OLD, false, T_O)));
-        (!hit && !s.releases.iter().any(|r| r["id"] == rel_id)).then(|| s.releases.push(rel_row(rel_id, &tpl, nh, false, &format!("2026-12-07T01:00:{sfx}"))));
-        jresp(json!({ "job_id": jid, "template_name": tpl, "state": "succeeded", "content_hash": if hit { H_SEED_OLD } else { nh } }))
+        let (hit, tw) = (tpl == "seed" && s.flags & F_CACHE_HIT != 0, tpl == "seed" && s.flags & F_TWIN_BUILD != 0);
+        (tw && !s.releases.iter().any(|r| r["id"] == ID29)).then(|| s.releases.push(rel_row(ID29, "seed", H_SEED_OLD, false, T_O)));
+        (!hit && !tw && !s.releases.iter().any(|r| r["id"] == rel_id)).then(|| s.releases.push(rel_row(rel_id, &tpl, nh, false, &format!("2026-12-07T01:00:{sfx}"))));
+        jresp(json!({ "job_id": jid, "template_name": tpl, "state": "succeeded", "content_hash": if hit || tw { H_SEED_OLD } else { nh } }))
     }
     put_tag(State(st): S, P(id): P<String>, Json(b): Json<Value>) -> Response {
         assert_eq!(b["tag"], "latest");
@@ -327,7 +328,8 @@ latest_refresh_and_tag_rollback_fences_preserve_safety {
     let rt2 = fp0(&rt_m2.lock().await.pools, RT_NEW_TWIN_REL); assert!(rt_ok.is_ok() && rt2["enabled"] == true && rt2["target_ready_slots"] == 3 && rj("rt.j")["rebuild"].get("pending_pool_upserts").is_none());
     for (f, intr) in [("partial.json", false), ("sig.json", true)] { let (r, mk) = mrun! { |m| { m.flags = if intr { F_INTR_TAG } else { 0 }; (m.err_counts.1, m.fail_on_tag_call) = (usize::from(intr), (!intr).then_some(2)); }, "", &p(f) }; let evs = &mk.lock().await.events; assert!((!intr || (r.unwrap_err().to_string().contains("interrupted by SIGINT") && evs.iter().filter(|&e| e == &rt_t).count() == 1)) && ep(evs, &tn) < ep(evs, &to) && rj(f)["rebuild"].get("pending_latest_rollbacks").is_none()); }
     let (cache_res, cache_mock) = mrun! { |m| m.flags = F_CACHE_HIT, "", &p("c.j") };
-    assert!(cache_res.unwrap_err().to_string().contains("omits execution_metadata") && rj("c.j")["pending_builds"][0]["content_hash"] == H_SEED_OLD);
+    let (tw_res, _) = mrun! { |m| m.flags = F_TWIN_BUILD | F_UNSPEC, "", &p("tw.j") };
+    assert!(tw_res.unwrap()["promoted_latest_tags"]["seed"] == ID29 && cache_res.unwrap_err().to_string().contains("omits execution_metadata") && rj("c.j")["pending_builds"][0]["content_hash"] == H_SEED_OLD);
     let (co_res, co_mock) = rmk(cl_m(&cache_mock, |_| {}).await, &seed_ovr, &p("c.j")).await;
     let (no_ovr, no_ovr_m) = rmk(cl_m(&co_mock, |_| {}).await, "", &p("c.j")).await;
     assert!(co_res.is_ok() && rj("c.j")["pending_builds"].is_null() && co_mock.lock().await.submitted_builds.len() == 1 && no_ovr.is_ok() && no_ovr_m.lock().await.submitted_builds[0].0 == "seed");

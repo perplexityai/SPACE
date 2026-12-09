@@ -117,8 +117,7 @@ async fn wait_dl(c: Ctx<'_>, ((tpl, jid), (dl, tmo_d)): WaitJob) -> Res<PollOut>
                 let ok = env.job_id == jid && env.template_name == Some(tpl);
                 let bad = || CliError::Decode("build status mismatch".into());
                 let st = env.state.filter(|_| ok).ok_or_else(bad)?;
-                let live = matches!(st, JobState::Pending | JobState::Running);
-                chk!(live, Ok((st, env)));
+                chk!(is_live_state(st), Ok((st, env)));
             }
             Err(e) if is_transient_error(&e) => {}
             Err(e) => return Err(e),
@@ -400,11 +399,10 @@ fn pick_rel((tpl, hash): TplHash<'_>, p: &PJob, (after, st): RelCtx<'_>) -> Res<
     let Some(b) = p.prior_release_ids.as_deref() else {
         return unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec");
     };
-    let had_prior = m.iter().any(|id| b.contains(id));
     let cr: Vec<_> = m.into_iter().filter(|id| !b.contains(id)).collect();
     match cr.as_slice() {
-        [id] if !had_prior && env_for(st, *id, false).is_none() => Ok(*id),
-        [_, _, ..] if !had_prior => Err(CliError::Decode(format!("multiple new {tpl}: {cr:?}"))),
+        [id] if env_for(st, *id, false).is_none() => Ok(*id),
+        [_, _, ..] => Err(CliError::Decode(format!("multiple new {tpl}: {cr:?}"))),
         _ => unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec"),
     }
 }
