@@ -79,7 +79,7 @@ impl PreIpHandoff {
 #[derive(Default)]
 pub(super) struct PostIpProxyState {
     pub(super) candidate: Option<(PodIp, PodIpSource)>,
-    live_published: Option<(PodIp, Option<u64>)>,
+    live_published: Option<(Option<PodIp>, Option<u64>)>,
     placed_node: Option<String>,
     tracked_uid: Option<String>,
     known_updated_at: Option<time::OffsetDateTime>,
@@ -111,7 +111,7 @@ impl PostIpProxyState {
         let live_published = (source == PodIpSource::Published)
             .then(|| handoff.live_rv())
             .flatten()
-            .map(|rv| (ip, rv));
+            .map(|rv| (Some(ip), rv));
         let ps = handoff.persisted();
         let allows_placement = ps.as_ref().is_none_or(|s| s.3);
         let (placed_node, handoff_uid, known_updated_at) = match ps {
@@ -177,7 +177,7 @@ impl KubernetesSubstrate {
         if let Some((live_ip, live_rv)) = state.live_published {
             let caught_up = match (live_rv, pod_rv(pod)) {
                 (Some(lrv), Some(crv)) => crv >= lrv,
-                _ => pub_ip == Some(live_ip),
+                _ => pub_ip == live_ip,
             };
             if !caught_up {
                 return Ok(state.clear_pending_reconfirm());
@@ -368,8 +368,8 @@ impl KubernetesSubstrate {
                                         .is_some_and(|(_, s)| s == PodIpSource::Published)
                                     {
                                         state.candidate = None;
-                                        state.live_published = None;
                                     }
+                                    state.live_published = Some((None, pod_rv(&fp)));
                                     return Ok(state.clear_pending_reconfirm());
                                 };
                                 next = (fip, PodIpSource::Published);
@@ -424,7 +424,7 @@ impl KubernetesSubstrate {
             Ok(Ok((Some((_, placed)), rejected))) => {
                 state.candidate = Some(next);
                 if let Some(fp) = fresh_pod.as_deref() {
-                    state.live_published = Some((next.0, pod_rv(fp)));
+                    state.live_published = Some((Some(next.0), pod_rv(fp)));
                 }
                 state.tracked_uid = pod.uid().map(str::to_owned);
                 state.known_updated_at = None;
@@ -646,8 +646,8 @@ impl KubernetesSubstrate {
                     match fb {
                         ReadinessFallback::Ip(resolved, rv) => {
                             state.candidate = Some(resolved);
-                            state.live_published =
-                                (resolved.1 == PodIpSource::Published).then_some((resolved.0, rv));
+                            state.live_published = (resolved.1 == PodIpSource::Published)
+                                .then_some((Some(resolved.0), rv));
                         }
                         ReadinessFallback::PendingAlive
                             if term_unconfirmed
