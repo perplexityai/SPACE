@@ -259,6 +259,7 @@ impl AdminClient {
                 let eval_now = advance_eval_now(response_now, timings_instant.elapsed());
                 let block_nodes = evaluate_block_nodes(
                     &environments,
+                    &[],
                     policy.generation,
                     args.dry_run,
                     &policy,
@@ -306,7 +307,10 @@ impl AdminClient {
         };
         let mut repaired_cordons: BTreeMap<Uuid, RepairedCordonState> = BTreeMap::new();
         let wait_expectation = DrainExpectation {
-            engine: args.engine.map(EvacuateDrainEngineArg::as_engine),
+            engine: args
+                .engine
+                .map(EvacuateDrainEngineArg::as_engine)
+                .or_else(|| args.hold.map(|_| NodeDrainEngine::V2)),
             required_v1_mode: (!args.gentle
                 && args.engine != Some(EvacuateDrainEngineArg::V2)
                 && args.hold.is_none())
@@ -338,19 +342,10 @@ impl AdminClient {
                     // Apply the barrier to earlier waves using the refreshed inventory
                     // before submitting the next wave's drains.
                     if !node_reports.is_empty() {
+                        let ctx =
+                            ReconcileCtx::simple(wait_expectation, false, &mut repaired_cordons);
                         let (any_draining, _) = self
-                            .reconcile_reports_with_snapshot(
-                                &mut node_reports,
-                                &node_snapshot,
-                                ReconcileCtx {
-                                    expectation: wait_expectation,
-                                    allow_cordon_repair: false,
-                                    containment: None,
-                                    repaired_cordons: &mut repaired_cordons,
-                                    poll_deadline: None,
-                                    wait_timeout: None,
-                                },
-                            )
+                            .reconcile_reports_with_snapshot(&mut node_reports, &node_snapshot, ctx)
                             .await;
                         let prior_regressed = node_reports.iter().any(|r| r.outcome.is_failure())
                             || (args.wait_timeout.is_some() && any_draining);
@@ -468,38 +463,19 @@ impl AdminClient {
                         "post-wave",
                     )
                     .await?;
+                    let ctx = ReconcileCtx::simple(wait_expectation, true, &mut repaired_cordons);
                     let (_, repaired_any) = self
-                        .reconcile_reports_with_snapshot(
-                            &mut node_reports,
-                            &snap,
-                            ReconcileCtx {
-                                expectation: wait_expectation,
-                                allow_cordon_repair: true,
-                                containment: None,
-                                repaired_cordons: &mut repaired_cordons,
-                                poll_deadline: None,
-                                wait_timeout: None,
-                            },
-                        )
+                        .reconcile_reports_with_snapshot(&mut node_reports, &snap, ctx)
                         .await;
                     if repaired_any {
                         let (verify_snap, _, _) = self
                             .fetch_upgrade_node_timings()
                             .await
                             .map_err(|e| format!("post-repair node refresh failed ({e})"))?;
-                        self.reconcile_reports_with_snapshot(
-                            &mut node_reports,
-                            &verify_snap,
-                            ReconcileCtx {
-                                expectation: wait_expectation,
-                                allow_cordon_repair: false,
-                                containment: None,
-                                repaired_cordons: &mut repaired_cordons,
-                                poll_deadline: None,
-                                wait_timeout: None,
-                            },
-                        )
-                        .await;
+                        let vctx =
+                            ReconcileCtx::simple(wait_expectation, false, &mut repaired_cordons);
+                        self.reconcile_reports_with_snapshot(&mut node_reports, &verify_snap, vctx)
+                            .await;
                         self.refresh_live_containment_policy(
                             containment,
                             &mut policy,
@@ -585,15 +561,16 @@ impl AdminClient {
             args.no_replace_after_terminate,
         );
         let existing_engine = entry_drain_engine(entry);
+        let mk = |eng, outcome, phase, detail| {
+            EvacuateNodeReport::for_entry(entry, eng, outcome, phase, detail)
+        };
 
         match step {
-            PlannedDrainStep::AlreadyComplete { outcome, phase } => (
-                EvacuateNodeReport::for_entry(entry, existing_engine, outcome, phase, None),
-                None,
-            ),
+            PlannedDrainStep::AlreadyComplete { outcome, phase } => {
+                (mk(existing_engine, outcome, phase, None), None)
+            }
             PlannedDrainStep::Ineligible { detail } => (
-                EvacuateNodeReport::for_entry(
-                    entry,
+                mk(
                     existing_engine,
                     EvacuateNodeOutcome::Ineligible,
                     entry.drain_phase.clone(),
@@ -604,46 +581,42 @@ impl AdminClient {
             PlannedDrainStep::RepairCordon { phase, expectation } => {
                 if args.dry_run {
                     return (
-                        EvacuateNodeReport::for_entry(
-                            entry,
+                        mk(
                             existing_engine,
                             EvacuateNodeOutcome::WouldRepairCordon,
                             phase,
-                            Some(
-                                "would POST :cordon to ensure Kubernetes cordon is set".to_string(),
-                            ),
+                            Some("would POST :cordon to ensure Kubernetes cordon is set".into()),
                         ),
                         None,
                     );
                 }
                 match self.post_cordon_phase(node_id, phase, expectation).await {
                     Ok(repaired) => {
+                        let eng = repaired.engine.or(existing_engine);
                         let repair_state = matches!(
                             repaired.phase,
                             NodeDrainPhase::Drained | NodeDrainPhase::Terminating
                         )
                         .then(|| {
                             RepairedCordonState::new(
-                                repaired.phase.as_str().to_string(),
-                                repaired.engine.or(existing_engine),
+                                repaired.phase.as_str().into(),
+                                eng,
                                 repaired.terminate_decrement_capacity,
                                 repaired.identity,
                             )
                         });
                         (
-                            EvacuateNodeReport::for_entry(
-                                entry,
-                                repaired.engine.or(existing_engine),
+                            mk(
+                                eng,
                                 EvacuateNodeOutcome::RepairedCordon,
-                                Some(repaired.phase.as_str().to_string()),
+                                Some(repaired.phase.as_str().into()),
                                 None,
                             ),
                             repair_state,
                         )
                     }
                     Err((observed, detail)) => (
-                        EvacuateNodeReport::for_entry(
-                            entry,
+                        mk(
                             existing_engine,
                             EvacuateNodeOutcome::Failed,
                             observed,
@@ -671,8 +644,7 @@ impl AdminClient {
                         }
                     };
                     return (
-                        EvacuateNodeReport::for_entry(
-                            entry,
+                        mk(
                             Some(engine),
                             outcome,
                             entry.drain_phase.clone(),
@@ -864,7 +836,13 @@ fn parse_post_drain_phase(
         ));
     }
     if phase == NodeDrainPhase::Draining {
-        let actual_engine = NodeDrainEngine::from_column(resp.drain_engine.as_deref());
+        let actual_engine = plan::require_active_engine(
+            resp.drain_engine.as_deref(),
+            resp.drain_phase.as_deref(),
+            resp.drain_mode.map(|m| m.as_str()),
+            "`:drain`",
+        )
+        .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
         let actual_mode = resp.drain_mode.unwrap_or_default();
         if actual_engine != expected_engine
             || (expected_engine == NodeDrainEngine::V1 && actual_mode != expected_mode)
