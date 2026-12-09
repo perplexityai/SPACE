@@ -39,7 +39,7 @@ fn refused() -> Result<node_manager::SyncFirewallRulesResponse, Status> {
 }
 
 /// Catches a refetch that syncs an assignment node-manager already accepted,
-/// which runs its node-wide pass again once the last run settled, and one
+/// which runs its node-wide pass again if the last run had settled, and one
 /// that drops a pending round's question or a changed assignment; a wake
 /// still syncs everything.
 #[tokio::test(start_paused = true)]

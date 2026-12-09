@@ -278,9 +278,10 @@ enum Cause {
 /// assignment only once it differs from what node-manager last accepted or
 /// refused, or [`REFUSED_RETRY`] after a refusal: while node-manager can read
 /// its record, a Sync of the accepted assignment takes no lock launches wait
-/// behind, but node-manager runs its node-wide pass again once the last run
-/// settled, reading back every slot, and a Sync of a refused ruleset runs its
-/// trial install again. A pending round's question about the accepted
+/// behind, but node-manager runs its node-wide pass again, reading back every
+/// slot, if its last run had settled, and otherwise joins the run in progress,
+/// which doesn't recheck the slots it already reached; a Sync of a refused
+/// ruleset runs its trial install again. A pending round's question about the accepted
 /// generation is still asked, alone; one about another isn't. A refetch with
 /// a hop unanswered isn't retried: the next refetch, or a wake meanwhile,
 /// fetches again.
