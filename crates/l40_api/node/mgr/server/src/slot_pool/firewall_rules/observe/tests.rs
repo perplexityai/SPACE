@@ -11,22 +11,25 @@ use crate::slot_pool::firewall_rules::tests::{
 
 mod linux;
 
+/// Starts no read.
+const PAST_DEADLINE: Sweep = Sweep {
+    budget: Duration::ZERO,
+    ..SWEEP
+};
+
+/// Judged on its first final checks alone.
+const ONE_PASS: Sweep = Sweep { passes: 0, ..SWEEP };
+
 async fn observe(
     pool: &Arc<NetworkPool>,
     store: &Arc<FirewallAssignments>,
     host: Arc<dyn SlotHost>,
     nft: &Arc<Nft<'static>>,
-    budget: Duration,
+    sweep: Sweep,
 ) -> Result<FirewallObservation, Refusal> {
     let not_applying = |_: u32, _: &SlotTarget| None;
-    let observed = pool.observe_firewall_rules_with(
-        store,
-        (NODE, 12),
-        host,
-        nft.clone(),
-        not_applying,
-        budget,
-    );
+    let observed =
+        pool.observe_firewall_rules_with(store, (NODE, 12), host, nft.clone(), not_applying, sweep);
     bounded(observed).await
 }
 
@@ -89,7 +92,7 @@ async fn the_census_accounts_for_every_record() {
             ),
         ]
     };
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
     let expected = FirewallObservation {
         node_id: NODE,
         generation: 12,
@@ -102,11 +105,15 @@ async fn the_census_accounts_for_every_record() {
             ],
         },
         slots: slots(SlotOutcome::Verified),
+        reread: 0,
+        passes: 0,
+        stop: Stop::Converged,
+        provisional: 0,
     };
     assert_eq!(observed.unwrap(), expected);
 
     let unlistable = fake_nft(&FakeHost::new(Some(Fault::Unlistable)));
-    let observed = observe(&pool, &store, host.clone(), &unlistable, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &unlistable, SWEEP).await;
     let observed = observed.unwrap();
     let gaps = &expected.census.gaps;
     let unreadable = SlotOutcome::Unknown(Unknown::TableUnreadable);
@@ -116,7 +123,7 @@ async fn the_census_accounts_for_every_record() {
     );
 
     // Past the deadline, no eligible slot is read.
-    let observed = observe(&pool, &store, host.clone(), &nft, Duration::ZERO).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, PAST_DEADLINE).await;
     let observed = observed.unwrap();
     let unconfirmed = SlotOutcome::Unknown(Unknown::Unconfirmed);
     let unreached = [
@@ -134,16 +141,26 @@ async fn the_census_accounts_for_every_record() {
     );
 
     poison(&pool);
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
     let observed = observed.unwrap();
     let failed = (vec![CensusGap::InventoryFailed], Vec::new());
     assert_eq!((observed.census.gaps, observed.slots), failed);
     assert_eq!(host.installs(), []);
 }
 
+/// Sets a slot's health in place, at the same lifecycle.
+fn set_health(pool: &NetworkPool, slot_id: u32, health: &str) {
+    let conn = pool.db.lock().unwrap();
+    let update = "UPDATE network_slots SET health = ?1 WHERE slot_id = ?2";
+    let rows = conn
+        .raw()
+        .execute(update, rusqlite::params![health, slot_id]);
+    assert_eq!(rows.unwrap(), 1);
+}
+
 // Catches a census judged on a namespace no slot names, as a host's CNI ones
-// are, or an unreadable namespace that vanished before the final check not
-// called missing.
+// are, an unreadable namespace that vanished before the final check not
+// called missing, or a reading that stood relabeled for its slot's health.
 #[tokio::test]
 async fn only_known_slots_decide_the_census() {
     use SlotState::{Leased, Ready};
@@ -159,7 +176,7 @@ async fn only_known_slots_decide_the_census() {
     // An entry beside the slots' that none of them names.
     host.name(9, "ipc");
     let nft = fake_nft(&host);
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
     let observed = observed.unwrap();
     let verified = [
         slot(0, true, Some(namespaces[0]), SlotOutcome::Verified),
@@ -171,6 +188,13 @@ async fn only_known_slots_decide_the_census() {
         (complete, verified.to_vec())
     );
 
+    // Degraded since its read, at the lifecycle read, so the reading stands.
+    let degraded = pool.clone();
+    hook(&host.observed, move || set_health(&degraded, 1, "degraded"));
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
+    assert_eq!(observed.unwrap().slots, verified);
+    set_health(&pool, 1, "healthy");
+
     // Its pin fails as unreadable, and its entry is gone by the final check.
     std::fs::remove_file(host.link(1)).unwrap();
     std::os::unix::fs::symlink(host.link(1), host.link(1)).unwrap();
@@ -178,7 +202,7 @@ async fn only_known_slots_decide_the_census() {
     hook(&host.observed, move || {
         std::fs::remove_file(fake.link(1)).unwrap()
     });
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
     let observed = observed.unwrap();
     let missing = SlotOutcome::Unknown(Unknown::NamespaceMissing);
     let vanished = [verified[0].clone(), slot(1, false, None, missing)];
@@ -219,7 +243,7 @@ async fn changes_before_finalizing_leave_no_reading_standing() {
         std::fs::remove_file(fake.link(3)).unwrap();
     });
     let nft = fake_nft(&host);
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, ONE_PASS).await;
     let observed = observed.unwrap();
     let unconfirmed = SlotOutcome::Unknown(Unknown::Unconfirmed);
     let outcomes: Vec<_> = observed
@@ -246,7 +270,7 @@ async fn changes_before_finalizing_leave_no_reading_standing() {
 
     let later = store.clone();
     hook(&host.observed, move || accept(&later, 13));
-    let superseded = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let superseded = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
     assert!(
         matches!(
             superseded,
@@ -277,7 +301,7 @@ async fn a_slot_only_the_final_inventory_lists_is_unknown_with_its_gap() {
     let healed = pool.clone();
     hook(&host.observed, move || heal(&healed));
     let nft = fake_nft(&host);
-    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP_BUDGET).await;
+    let observed = observe(&pool, &store, host.clone(), &nft, ONE_PASS).await;
     let observed = observed.unwrap();
     let unread = |slot_id, slot_generation, sandbox_id: Option<&str>| SlotEvidence {
         slot_id,
@@ -297,4 +321,171 @@ async fn a_slot_only_the_final_inventory_lists_is_unknown_with_its_gap() {
         observed.slots,
         [unread(0, 3, Some("sandbox-0")), unread(2, 4, None)]
     );
+}
+
+/// Runs `change` at each of an observation's final checks, numbered from 1.
+fn at_each_check(host: &Arc<FakeHost>, change: impl Fn(usize) + Send + Sync + 'static) {
+    fn arm(host: &Arc<FakeHost>, change: Arc<dyn Fn(usize) + Send + Sync>, check: usize) {
+        // Weak, so the host's own hook doesn't keep it alive.
+        let fake = Arc::downgrade(host);
+        hook(&host.observed, move || {
+            change(check);
+            if let Some(host) = fake.upgrade() {
+                arm(&host, change, check + 1);
+            }
+        });
+    }
+    arm(host, Arc::new(change), 1);
+}
+
+/// Each slot's outcome and the lifecycle generation it names.
+fn outcomes(observed: &FirewallObservation) -> Vec<(SlotOutcome, u64)> {
+    let slots = observed.slots.iter();
+    slots
+        .map(|slot| (slot.outcome.clone(), slot.target.slot_generation))
+        .collect()
+}
+
+// Catches a census left incomplete by slots that changed while it read, though
+// each was read again at its final lifecycle, or a slot released meanwhile
+// left unconfirmed rather than ineligible, which a store never counts proven.
+#[tokio::test]
+async fn a_census_rereads_the_slots_that_changed_while_it_read() {
+    use SlotState::{Dirty, Leased, Ready};
+    let (pool, _jobs) = pool(5);
+    let (_dir, store) = store(Some(12));
+    let host = FakeHost::new(None);
+    for (slot_id, kind) in (0..).zip(["net", "uts", "ipc", "cgroup", "mnt"]) {
+        set_slot(&pool, slot_id, Leased, 1);
+        let namespace = host.name(slot_id, kind);
+        host.tables.lock().unwrap().insert(namespace, installed(12));
+    }
+    let (slots, fake) = (pool.clone(), Arc::downgrade(&host));
+    at_each_check(&host, move |check| match check {
+        // A relaunch in a new namespace, a release, and a reset in place.
+        1 => {
+            set_slot(&slots, 0, Leased, 2);
+            let host = fake.upgrade().unwrap();
+            let relaunched = host.name(0, "user");
+            host.tables
+                .lock()
+                .unwrap()
+                .insert(relaunched, installed(12));
+            set_slot(&slots, 1, Dirty, 1);
+            set_slot(&slots, 2, Ready, 1);
+        }
+        // One more during the reread.
+        2 => set_slot(&slots, 3, Leased, 2),
+        _ => {}
+    });
+    let nft = fake_nft(&host);
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
+    let observed = observed.unwrap();
+    assert_eq!(observed.census.gaps, []);
+    let (verified, ineligible) = (
+        SlotOutcome::Verified,
+        SlotOutcome::Unknown(Unknown::Ineligible),
+    );
+    let expected = [
+        (verified.clone(), 2),
+        (ineligible, 1),
+        (verified.clone(), 1),
+        (verified.clone(), 2),
+        (verified, 1),
+    ];
+    assert_eq!(outcomes(&observed), expected);
+    assert_eq!(observed.reread, 3);
+    assert_eq!(host.installs(), []);
+}
+
+// Catches a reread that calls a slot failed when it was leased into a new
+// namespace whose launch hadn't installed rules yet, as an ephemeral lease's
+// hasn't until its launch's own install.
+#[tokio::test]
+async fn a_reread_waits_out_a_launch_install() {
+    use SlotState::Leased;
+    let (pool, _jobs) = pool(2);
+    let (_dir, store) = store(Some(12));
+    let host = FakeHost::new(None);
+    for (slot_id, kind) in (0..).zip(["net", "uts"]) {
+        set_slot(&pool, slot_id, Leased, 1);
+        let namespace = host.name(slot_id, kind);
+        host.tables.lock().unwrap().insert(namespace, installed(12));
+    }
+    let (slots, fake) = (pool.clone(), Arc::downgrade(&host));
+    at_each_check(&host, move |check| {
+        let host = fake.upgrade().unwrap();
+        match check {
+            1 => {
+                set_slot(&slots, 0, Leased, 2);
+                host.name(0, "ipc");
+            }
+            // The launch installs after the first reread.
+            2 => {
+                let namespace = host.name(0, "ipc");
+                host.tables.lock().unwrap().insert(namespace, installed(12));
+            }
+            _ => {}
+        }
+    });
+    let nft = fake_nft(&host);
+    let observed = observe(&pool, &store, host.clone(), &nft, SWEEP).await;
+    let observed = observed.unwrap();
+    assert_eq!(observed.census.gaps, []);
+    let expected = [(SlotOutcome::Verified, 2), (SlotOutcome::Verified, 1)];
+    assert_eq!(outcomes(&observed), expected);
+    let passes = (observed.reread, observed.passes, observed.stop);
+    assert_eq!(passes, (2, 2, Stop::Converged));
+    assert_eq!(observed.provisional, 0);
+    assert_eq!(host.installs(), []);
+}
+
+// Catches a reread that counts a slot proven without a reading at its final
+// lifecycle that stood, or calls one failed on a reread: one relaunched on
+// older rules, which no reread proves, or one whose namespace entry changes
+// at every check, each of its readings a match.
+#[tokio::test]
+async fn a_reread_proves_only_a_reading_that_stood() {
+    use SlotState::Leased;
+    let (pool, _jobs) = pool(3);
+    let (_dir, store) = store(Some(12));
+    let host = FakeHost::new(None);
+    for (slot_id, kind) in (0..).zip(["net", "uts", "ipc"]) {
+        set_slot(&pool, slot_id, Leased, 1);
+        let namespace = host.name(slot_id, kind);
+        host.tables.lock().unwrap().insert(namespace, installed(12));
+    }
+    for kind in ["mnt", "user"] {
+        let namespace = host.name(9, kind);
+        host.tables.lock().unwrap().insert(namespace, installed(12));
+    }
+    let (slots, fake) = (pool.clone(), Arc::downgrade(&host));
+    at_each_check(&host, move |check| {
+        let host = fake.upgrade().unwrap();
+        if check == 1 {
+            // Relaunched where nothing installed this generation.
+            set_slot(&slots, 0, Leased, 2);
+            let older = host.name(0, "cgroup");
+            host.tables.lock().unwrap().insert(older, installed(11));
+        }
+        host.name(1, ["mnt", "user"][check % 2]);
+    });
+    let nft = fake_nft(&host);
+    let two = Sweep { passes: 2, ..SWEEP };
+    let observed = observe(&pool, &store, host.clone(), &nft, two).await;
+    let observed = observed.unwrap();
+    let gaps = [0, 1].map(|slot_id| CensusGap::Unread { slot_id });
+    assert_eq!(observed.census.gaps, gaps);
+    let unconfirmed = SlotOutcome::Unknown(Unknown::Unconfirmed);
+    let expected = [
+        (unconfirmed.clone(), 2),
+        (unconfirmed, 1),
+        (SlotOutcome::Verified, 1),
+    ];
+    assert_eq!(outcomes(&observed), expected);
+    let passes = (observed.reread, observed.passes, observed.stop);
+    assert_eq!(passes, (4, 2, Stop::Passes));
+    // Slot 0's older rules, told apart from slot 1's churn.
+    assert_eq!(observed.provisional, 1);
+    assert_eq!(host.installs(), []);
 }
