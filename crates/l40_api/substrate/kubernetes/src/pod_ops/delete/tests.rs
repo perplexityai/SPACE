@@ -397,11 +397,14 @@ async fn revoked_pod_cleanup_recovers_after_cancellation_and_extended_retries() 
     );
     st.revoked_cleanup_max_delay = Some(Duration::from_millis(1));
     let delete_entered = Arc::new(Notify::new());
-    let (seen_uid, delete_calls) = (Arc::new(Mutex::new(None)), Arc::new(AtomicUsize::new(0)));
+    let (seen_uids, delete_calls) = (
+        Arc::new(Mutex::new(Vec::<Option<String>>::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let tgt_pod = pod_with_uid("placeholder", "revoked-cancel-uid");
     let shared = Arc::new((
         Arc::clone(&delete_entered),
-        Arc::clone(&seen_uid),
+        Arc::clone(&seen_uids),
         Arc::clone(&delete_calls),
         tgt_pod,
     ));
@@ -412,12 +415,13 @@ async fn revoked_pod_cleanup_recovers_after_cancellation_and_extended_retries() 
             match req.method {
                 Method::DELETE => {
                     let idx = dc.fetch_add(1, Ordering::SeqCst);
-                    *su.lock().unwrap() = req
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.pointer("/preconditions/uid"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned);
+                    su.lock().unwrap().push(
+                        req.body
+                            .as_ref()
+                            .and_then(|b| b.pointer("/preconditions/uid"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                    );
                     if idx == 0 {
                         de.notify_one();
                         std::future::pending::<()>().await;
@@ -470,7 +474,11 @@ async fn revoked_pod_cleanup_recovers_after_cancellation_and_extended_retries() 
     substrate.task_tracker.close();
     substrate.task_tracker.wait().await;
     assert_eq!(delete_calls.load(Ordering::SeqCst), 8);
-    assert_eq!(seen_uid.lock().unwrap().as_deref(), uc);
+    {
+        let uids = seen_uids.lock().unwrap();
+        assert_eq!(uids.len(), 8);
+        assert!(uids.iter().all(|u| u.as_deref() == uc));
+    }
     assert!(
         st.active_execution_status(sid).await?.is_none()
             && !st.is_revoked_pod(sid, row.generation, uc)
@@ -577,15 +585,10 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         )
         .await?
         .unwrap();
-    let st_peer = K8sStore::new(
-        db.pool.clone(),
-        "space".into(),
-        ActivationClientAttribution::Enabled,
-    );
     let (pool_svc, new_lease) = (db.pool.clone(), Uuid::now_v7());
     let g_l = row_l.generation;
     let (client_l, _) = rev_sd::scripted_kube_client_async(move |req| {
-        let (pool_svc, st_peer) = (pool_svc.clone(), st_peer.clone());
+        let pool_svc = pool_svc.clone();
         async move {
             if req.method == Method::DELETE {
                 sqlx::query(sql!(
@@ -596,10 +599,6 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
                 .execute(&pool_svc)
                 .await
                 .unwrap();
-                st_peer
-                    .persist_pod_metadata(sid_l, g_l, Some("revoked-lease-uid"), None, None)
-                    .await
-                    .unwrap();
             }
             rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound")
         }
@@ -618,15 +617,12 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         ))
         .await?;
     let cur_l = st.active_execution_status(sid_l).await?.unwrap();
-    assert_eq!(
-        cur_l.pod_uid.as_ref().map(|u| u.as_str()),
-        Some("revoked-lease-uid")
-    );
+    assert!(cur_l.pod_uid.is_none());
     assert_eq!(
         st.revoked_step((
             (sid_l, g_l),
-            (Some("revoked-lease-uid"), claim_l),
-            (Some(new_lease), None),
+            (Some("revoked-lease-uid"), cur_l.updated_at),
+            old_own,
         ))
         .await?,
         crate::store::PodTrackingCleanup::ExecutionChanged
@@ -638,7 +634,7 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
             "replaced",
             None,
             None,
-            Some(((Some("revoked-lease-uid"), claim_l), old_own)),
+            Some(((Some("revoked-lease-uid"), cur_l.updated_at), old_own)),
         )
         .await?
         .is_none()

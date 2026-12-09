@@ -877,11 +877,23 @@ impl K8sStore {
                 .await
                 .db_context("failed to commit revoked pod pre-fence transaction");
             if res.is_err() {
-                let mut m = st_c.rev_map();
-                if m.get(&key).is_some_and(|v| *v == (ts, out, now)) {
-                    match prev.filter(|p| p.2.elapsed() < REVOKED_POD_TTL) {
-                        Some(p) => _ = m.insert(key, p),
-                        None => _ = m.remove(&key),
+                let keep_entry = out != ts
+                    && match pplx_space_sandbox_store::k8s_executions::active_execution(
+                        &st_c.pool, id, g,
+                    )
+                    .await
+                    {
+                        Ok(Some(row)) => row.updated_at == out,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
+                if !keep_entry {
+                    let mut m = st_c.rev_map();
+                    if m.get(&key).is_some_and(|v| *v == (ts, out, now)) {
+                        match prev.filter(|p| p.2.elapsed() < REVOKED_POD_TTL) {
+                            Some(p) => _ = m.insert(key, p),
+                            None => _ = m.remove(&key),
+                        }
                     }
                 }
             } else {
