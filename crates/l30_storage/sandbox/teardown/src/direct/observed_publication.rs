@@ -7,12 +7,22 @@
 //! executor its caller passes; internal-api-server runs them inside its
 //! publication transaction and keeps everything around them.
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use serde::Serialize;
 use sqlx::types::{Json, JsonValue};
+
+use crate::observed_states::{
+    FACET_SANDBOX_INVENTORY, SANDBOX_GUEST_EXECUTION_KEY, publish_carries_execution,
+};
+
+const CONFIRMATION_REFRESH: Duration = Duration::from_mins(1);
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +45,8 @@ pub struct DegradedObservedState {
 /// because a degraded publication doesn't carry them; a row already on
 /// `node_id` keeps its other non-execution columns (and its status when the
 /// published one is NULL), while a row moving from another node resets them.
+/// Does not refresh usable guest confirmation in `node_facet_observed_status`,
+/// and clears a stored confirmation whose status no longer matches.
 pub async fn write_degraded_observed_states(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -56,6 +68,18 @@ pub async fn write_degraded_observed_states(
                    ON direct_route.sandbox_id = s.id
                  WHERE s.id IS NULL
                     OR COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+             ),
+             cleared_guest_execution AS (
+                 UPDATE node_facet_observed_status nfos
+                 SET observed_payload = COALESCE(nfos.observed_payload, '{}'::JSONB) - $4::TEXT,
+                     updated_at = NOW()
+                 FROM publishable
+                 WHERE nfos.node_id = $1
+                   AND nfos.facet = $3
+                   AND nfos.element = publishable.sandbox_id::TEXT
+                   AND publishable.status IS NOT NULL
+                   AND nfos.observed_payload -> $4::TEXT IS NOT NULL
+                   AND nfos.observed_payload -> $4::TEXT ->> 'status' IS DISTINCT FROM publishable.status
              )
              INSERT INTO sandbox_observed_states (
                  sandbox_id, node_id, status, snapshots_enabled,
@@ -105,6 +129,8 @@ pub async fn write_degraded_observed_states(
     ))
     .bind(node_id)
     .bind(Json(states))
+    .bind(FACET_SANDBOX_INVENTORY)
+    .bind(SANDBOX_GUEST_EXECUTION_KEY)
     .fetch_all(executor.into_sqlx())
     .await?)
 }
@@ -141,6 +167,8 @@ pub struct PublishedObservedState<'a> {
     pub network_rx_bytes: Option<i64>,
     pub disk_usage_bytes: Option<i64>,
     pub auto_lifecycle_authority: Option<&'a str>,
+    pub execution_generation: Option<i64>,
+    pub pod_uid: Option<&'a str>,
 }
 
 /// What [`write_published_observed_states`] did with one accepted sandbox.
@@ -157,19 +185,27 @@ pub struct AcceptedSandboxPublishRow {
 }
 
 /// Observed projection: applies `node_id`'s published observations, writing
-/// only the rows that differ from what is stored, and returns one row per
-/// accepted sandbox (one placed on `node_id`, or with no `sandboxes` row).
+/// only the `sandbox_observed_states` rows that differ from what is stored,
+/// refreshing usable guest confirmation in `node_facet_observed_status`, and
+/// returning one row per accepted sandbox (one placed on `node_id`, or with no
+/// `sandboxes` row).
 ///
-/// A published NULL disk usage keeps the stored value, and a write resets
-/// the missing-publish count.
+/// Usable reports (`status` present, execution evidence on live rows, and
+/// matching active `(generation, pod_uid)` on Kubernetes) record and bound-refresh
+/// `guest_execution` in `node_facet_observed_status`; reports carrying an
+/// execution identity from a retired Kubernetes pod are skipped rather than
+/// accepted, leaving the active execution's stored observation and snapshot
+/// inventory untouched. A published NULL disk usage keeps the stored value, and
+/// a write resets the missing-publish count.
 pub async fn write_published_observed_states(
     executor: impl Executor<'_>,
     node_id: NodeId,
     rows: &[PublishedObservedState<'_>],
 ) -> Result<Vec<AcceptedSandboxPublishRow>, DbError> {
     // Typed arrays avoid decoding the entire publication JSON for this hot write.
-    Ok(sqlx::query_as::<_, AcceptedSandboxPublishRow>(sql!(
-        "WITH input AS (
+    static WRITE_PUBLISHED: LazyLock<String> = LazyLock::new(|| {
+        sql!(format!(
+            "WITH input AS (
              SELECT input.sandbox_id,
                     input.status,
                     input.state_changed_at::TIMESTAMPTZ AS state_changed_at,
@@ -195,7 +231,9 @@ pub async fn write_published_observed_states(
                     input.network_tx_bytes,
                     input.network_rx_bytes,
                     input.disk_usage_bytes,
-                    input.auto_lifecycle_authority
+                    input.auto_lifecycle_authority,
+                    input.execution_generation,
+                    NULLIF(BTRIM(input.pod_uid), '') AS pod_uid
              FROM UNNEST(
                  $2::UUID[],
                  $3::TEXT[],
@@ -222,7 +260,9 @@ pub async fn write_published_observed_states(
                  $24::BIGINT[],
                  $25::BIGINT[],
                  $26::BIGINT[],
-                 $27::TEXT[]
+                 $27::TEXT[],
+                 $28::BIGINT[],
+                 $29::TEXT[]
              ) AS input(
                  sandbox_id,
                  status,
@@ -249,18 +289,53 @@ pub async fn write_published_observed_states(
                  network_tx_bytes,
                  network_rx_bytes,
                  disk_usage_bytes,
-                 auto_lifecycle_authority
+                 auto_lifecycle_authority,
+                 execution_generation,
+                 pod_uid
              )
          ),
          publishable AS (
              SELECT input.*,
-                    s.id IS NOT NULL AS assigned_to_node
+                    s.id IS NOT NULL AS assigned_to_node,
+                    CASE WHEN s.id IS NOT NULL
+                              AND input.status IS NOT NULL
+                              AND (input.status IN ('stopped', 'failed', 'deleted') OR {0})
+                              AND (s.managed_by <> $30
+                                  OR (cur.id IS NULL AND input.status IN ('stopped', 'failed', 'deleted'))
+                                  OR (cur.id IS NOT NULL AND cur.terminated_at IS NULL
+                                      AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL
+                                      AND input.execution_generation = cur.generation
+                                      AND input.pod_uid = cur.pod_uid))
+                         THEN jsonb_strip_nulls(jsonb_build_object(
+                             'status', input.status,
+                             'execution_generation', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN cur.generation END,
+                             'pod_uid', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN NULLIF(BTRIM(cur.pod_uid), '') END
+                         ))
+                    END AS guest_execution,
+                    prior_nfos.observed_payload -> $33::TEXT AS prior_guest_execution,
+                    prior_nfos.observed_at AS prior_confirmed_at,
+                    GREATEST(
+                        s.lifecycle_changed_at,
+                        CASE WHEN s.managed_by = $30 THEN cur.created_at END
+                    ) AS confirm_floor
              FROM input
              LEFT JOIN sandboxes s ON s.id = input.sandbox_id
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
+             LEFT JOIN sandbox_k8s_executions cur
+               ON s.managed_by = $30 AND cur.sandbox_id = s.id AND cur.active
+             LEFT JOIN node_facet_observed_status prior_nfos
+               ON prior_nfos.node_id = $1 AND prior_nfos.facet = $32 AND prior_nfos.element = input.sandbox_id::TEXT
              WHERE s.id IS NULL
-                OR COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+                OR (COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+                    AND NOT (s.managed_by = $30 AND (
+                        (cur.id IS NULL AND (input.execution_generation IS NOT NULL OR input.pod_uid IS NOT NULL)
+                         AND input.status IS DISTINCT FROM 'stopped' AND input.status IS DISTINCT FROM 'failed' AND input.status IS DISTINCT FROM 'deleted')
+                        OR (cur.id IS NOT NULL AND (
+                            (input.execution_generation IS NOT NULL AND cur.generation <> input.execution_generation)
+                            OR (input.pod_uid IS NOT NULL AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL AND cur.pod_uid <> input.pod_uid)
+                        ))
+                    )))
          ),
          observed_current AS MATERIALIZED (
              SELECT sos.*
@@ -328,6 +403,24 @@ pub async fn write_published_observed_states(
                  COALESCE(publishable.disk_usage_bytes, observed_current.disk_usage_bytes),
                  publishable.auto_lifecycle_authority,
                  0)
+         ),
+         guest_execution_recorded AS (
+             INSERT INTO node_facet_observed_status (node_id, facet, element, observed_payload, observed_at, updated_at)
+             SELECT $1, $32, publishable.sandbox_id::TEXT,
+                    CASE WHEN publishable.guest_execution IS NOT NULL THEN jsonb_build_object($33::TEXT, publishable.guest_execution) ELSE '{{}}'::JSONB END,
+                    NOW(), NOW()
+             FROM publishable
+             WHERE (publishable.guest_execution IS NOT NULL AND (
+                       publishable.prior_guest_execution IS DISTINCT FROM publishable.guest_execution
+                       OR publishable.prior_confirmed_at IS NULL
+                       OR publishable.prior_confirmed_at <= NOW() - make_interval(secs => $31::DOUBLE PRECISION)
+                       OR (publishable.confirm_floor IS NOT NULL AND publishable.prior_confirmed_at < publishable.confirm_floor)
+                   ))
+                OR (publishable.guest_execution IS NULL AND publishable.prior_guest_execution IS NOT NULL)
+             ON CONFLICT (node_id, facet, element) DO UPDATE
+             SET observed_payload = (COALESCE(node_facet_observed_status.observed_payload, '{{}}'::JSONB) - $33::TEXT) || EXCLUDED.observed_payload,
+                 observed_at = CASE WHEN EXCLUDED.observed_payload ? $33::TEXT THEN EXCLUDED.observed_at ELSE node_facet_observed_status.observed_at END,
+                 updated_at = NOW()
          ),
          upserted AS (
              INSERT INTO sandbox_observed_states (
@@ -471,40 +564,55 @@ pub async fn write_published_observed_states(
                     AS status_changed
          FROM publishable
          LEFT JOIN upserted ON upserted.sandbox_id = publishable.sandbox_id
-         LEFT JOIN observed_current ON observed_current.sandbox_id = publishable.sandbox_id"
-    ))
-    .bind(node_id)
-    .bind(rows.iter().map(|row| row.sandbox_id).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.status).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.state_changed_at).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.template).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.runtime).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.spaced_version).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.runtime_version).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.guest_os).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.guest_arch).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.state_format_name).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.state_format_version).collect::<Vec<_>>())
-    // jsonb_to_recordset treated both an absent value and JSON null as SQL NULL.
-    .bind(
-        rows.iter()
-            .map(|row| row.execution_metadata.filter(|value| !value.is_null()).map(Json))
-            .collect::<Vec<_>>(),
-    )
-    .bind(rows.iter().map(|row| row.pid).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.namespace).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.uptime).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.sandbox_owner).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.sandbox_user).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.image_hash).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.snapshots_enabled).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.pool_template).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.failure_reason).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.observed_created_at).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.network_tx_bytes).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.network_rx_bytes).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.disk_usage_bytes).collect::<Vec<_>>())
-    .bind(rows.iter().map(|row| row.auto_lifecycle_authority).collect::<Vec<_>>())
-    .fetch_all(executor.into_sqlx())
-    .await?)
+         LEFT JOIN observed_current ON observed_current.sandbox_id = publishable.sandbox_id",
+            publish_carries_execution("input")
+        ))
+    });
+    let query = sqlx::AssertSqlSafe(WRITE_PUBLISHED.as_str());
+    macro_rules! col {
+        ($field:ident) => {
+            rows.iter().map(|row| row.$field).collect::<Vec<_>>()
+        };
+    }
+    Ok(sqlx::query_as::<_, AcceptedSandboxPublishRow>(query)
+        .bind(node_id)
+        .bind(col!(sandbox_id))
+        .bind(col!(status))
+        .bind(col!(state_changed_at))
+        .bind(col!(template))
+        .bind(col!(runtime))
+        .bind(col!(spaced_version))
+        .bind(col!(runtime_version))
+        .bind(col!(guest_os))
+        .bind(col!(guest_arch))
+        .bind(col!(state_format_name))
+        .bind(col!(state_format_version))
+        // jsonb_to_recordset treated both an absent value and JSON null as SQL NULL.
+        .bind(
+            rows.iter()
+                .map(|row| row.execution_metadata.filter(|v| !v.is_null()).map(Json))
+                .collect::<Vec<_>>(),
+        )
+        .bind(col!(pid))
+        .bind(col!(namespace))
+        .bind(col!(uptime))
+        .bind(col!(sandbox_owner))
+        .bind(col!(sandbox_user))
+        .bind(col!(image_hash))
+        .bind(col!(snapshots_enabled))
+        .bind(col!(pool_template))
+        .bind(col!(failure_reason))
+        .bind(col!(observed_created_at))
+        .bind(col!(network_tx_bytes))
+        .bind(col!(network_rx_bytes))
+        .bind(col!(disk_usage_bytes))
+        .bind(col!(auto_lifecycle_authority))
+        .bind(col!(execution_generation))
+        .bind(col!(pod_uid))
+        .bind(SubstrateKind::Kubernetes)
+        .bind(CONFIRMATION_REFRESH.as_secs_f64())
+        .bind(FACET_SANDBOX_INVENTORY)
+        .bind(SANDBOX_GUEST_EXECUTION_KEY)
+        .fetch_all(executor.into_sqlx())
+        .await?)
 }

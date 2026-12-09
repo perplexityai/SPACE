@@ -97,6 +97,8 @@ impl PublishedSandboxRow {
             network_rx_bytes: self.network_rx_bytes,
             disk_usage_bytes: self.disk_usage_bytes,
             auto_lifecycle_authority: self.auto_lifecycle_authority,
+            execution_generation: self.execution_generation,
+            pod_uid: self.pod_uid.as_deref(),
         }
     }
 }

@@ -3,6 +3,7 @@
 //! finish their items ([`crate::insert_pending`], [`crate::lease_items`],
 //! [`crate::finish_item`]).
 
+mod fences;
 mod pending_target;
 
 use std::sync::LazyLock;
@@ -18,6 +19,13 @@ use sqlx::types::Json;
 pub use self::pending_target::{
     StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
     stopped_pending_target_sandboxes,
+};
+#[cfg(test)]
+pub(crate) use self::fences::{EXTERNAL_ACTIVATION_SINCE_SQL, EXTERNAL_STOP_SINCE_SQL};
+pub use self::fences::{
+    ExternalOperation, LIVE_CENSUS_MAX_AGE, LIVE_PLACEMENT_SETTLE, LiveExecutionEvidence,
+    StoppedExecutionOwnership, external_activation_since, external_stop_since,
+    live_execution_evidence, stopped_execution_ownership,
 };
 use crate::{CampaignId, ItemPhase, SubjectKind};
 

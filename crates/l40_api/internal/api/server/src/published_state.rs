@@ -1665,6 +1665,11 @@ pub(super) async fn publish_sandbox_states_with_census(
         .iter()
         .map(|row| row.sandbox_id)
         .collect::<Vec<_>>();
+    let accepted_id_set = accepted_ids.iter().copied().collect::<BTreeSet<_>>();
+    let accepted_row_refs = rows
+        .iter()
+        .filter(|row| accepted_id_set.contains(&row.sandbox_id))
+        .collect::<Vec<_>>();
     // Preserve the node's exact local handoff before its backup is durable.
     // This observation authorizes only a bounded wait; the ready-snapshot
     // finalizer below remains the sole publisher of the committed artifact.
@@ -1688,15 +1693,15 @@ pub(super) async fn publish_sandbox_states_with_census(
         })
     }));
     reconcile_recovery_observations(conn, node_id, &rows).await?;
-    update_activity_timestamps(conn, node_id, &rows).await?;
-    record_idle_deadlines(conn, node_id, &rows).await?;
+    update_activity_timestamps(conn, node_id, &accepted_row_refs).await?;
+    record_idle_deadlines(conn, node_id, &accepted_row_refs).await?;
 
     let first_seen_sandbox_ids = accepted_rows
         .iter()
         .filter(|row| row.assigned_to_node && row.first_seen)
         .map(|row| row.sandbox_id)
         .collect::<Vec<_>>();
-    let restored_ids = converge_restored_sandboxes(conn, node_id, &rows).await?;
+    let restored_ids = converge_restored_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_lifecycle_convergence_events(
         node_id,
         &restored_ids,
@@ -1738,7 +1743,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         },
     ));
 
-    let stopped_ids = converge_stopped_sandboxes(conn, node_id, &rows).await?;
+    let stopped_ids = converge_stopped_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_lifecycle_convergence_events(
         node_id,
         &stopped_ids,
@@ -1747,7 +1752,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         "stopped",
     );
 
-    let failed_sandboxes = converge_failed_sandboxes(conn, node_id, &rows).await?;
+    let failed_sandboxes = converge_failed_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_node_published_state_events(
         node_id,
         &failed_sandboxes,
@@ -2354,11 +2359,11 @@ async fn recover_pause_failed_sandboxes(
 async fn update_activity_timestamps(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<(), Status> {
     let activity_rows = rows
         .iter()
-        .map(PublishedSandboxRow::activity_projection)
+        .map(|row| row.activity_projection())
         .collect::<Vec<_>>();
     let activity_rows = serde_json::to_value(activity_rows).map_err(|error| {
         Status::internal(format!("serialize published activity timestamps: {error}"))
@@ -2378,11 +2383,11 @@ async fn update_activity_timestamps(
 async fn record_idle_deadlines(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<(), Status> {
     let deadline_rows = rows
         .iter()
-        .map(PublishedSandboxRow::idle_deadline_projection)
+        .map(|row| row.idle_deadline_projection())
         .collect::<Vec<_>>();
     let deadline_rows = serde_json::to_value(deadline_rows).map_err(|error| {
         Status::internal(format!("serialize published idle deadlines: {error}"))
@@ -2400,7 +2405,7 @@ async fn record_idle_deadlines(
 async fn converge_restored_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
     let restored_rows = rows
         .iter()
@@ -2409,7 +2414,7 @@ async fn converge_restored_sandboxes(
                 && row.transition_receipt_kind
                     != Some(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
         })
-        .map(PublishedSandboxRow::restore_projection)
+        .map(|row| row.restore_projection())
         .collect::<Vec<_>>();
     let restored_ids = if restored_rows.is_empty() {
         Vec::new()
@@ -2431,12 +2436,12 @@ async fn converge_restored_sandboxes(
 async fn converge_stopped_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
     let stopped_rows = rows
         .iter()
         .filter(|row| row.reports_lifecycle(SandboxLifecycle::Stopped))
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     let stopped_ids = if stopped_rows.is_empty() {
         Vec::new()
@@ -2458,12 +2463,12 @@ async fn converge_stopped_sandboxes(
 async fn converge_failed_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<(SandboxId, String)>, Status> {
     let failed_rows = rows
         .iter()
         .filter(|row| row.reports_lifecycle(SandboxLifecycle::Failed))
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     if failed_rows.is_empty() {
         return Ok(Vec::new());

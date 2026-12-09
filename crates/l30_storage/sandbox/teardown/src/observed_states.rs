@@ -30,9 +30,15 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
+pub use pplx_space_state_reconciliation::FACET_SANDBOX_INVENTORY;
 use sqlx::types::{Json, JsonValue};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Payload member of a `sandbox-inventory` `node_facet_observed_status` row
+/// recording the `status` (plus Kubernetes `execution_generation` and `pod_uid`)
+/// last confirmed by an undegraded guest observation.
+pub const SANDBOX_GUEST_EXECUTION_KEY: &str = "guest_execution";
 
 /// The nullable `spaced_version` column shared by sandbox observation queries.
 #[derive(Clone, Debug, sqlx::FromRow)]

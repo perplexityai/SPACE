@@ -120,6 +120,12 @@ pub use sandboxes::{
     StartedPendingTargetSandbox, SubjectSandbox, force_restart_candidates, sandbox_candidates,
     started_pending_target_sandboxes, stopped_pending_target_sandboxes, subject_sandbox,
 };
+pub use sandboxes::{
+    ExternalOperation, LIVE_CENSUS_MAX_AGE, LIVE_PLACEMENT_SETTLE, LiveExecutionEvidence,
+    SandboxCandidate, StoppedExecutionOwnership, SubjectSandbox, external_activation_since,
+    external_stop_since, live_execution_evidence, sandbox_candidates, stopped_execution_ownership,
+    subject_sandbox,
+};
 pub use twin_readers::{
     HOLDING_SAMPLE, KubernetesWorkerPresence, TwinReaders, WorkerTwinStatus, worker_twin_statuses,
     workers_not_reading_twins,
