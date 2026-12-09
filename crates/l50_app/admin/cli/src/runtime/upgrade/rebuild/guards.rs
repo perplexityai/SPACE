@@ -16,7 +16,6 @@ pub(super) type OptDl<'a> = Option<GetDl<'a>>;
 pub(super) type PolPair = (SavedWarmPoolPolicy, SavedWarmPoolPolicy);
 pub(super) type PolWrite<'a> = (String, PolPair, OptDl<'a>);
 pub(super) type WPol = WireWarmPoolPolicy;
-type RevRes = Res<Option<Option<String>>>;
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct WireWarmPoolPolicy {
     pub(super) runtime: String,
@@ -31,7 +30,7 @@ impl WireWarmPoolPolicy {
     }
     pub(super) fn shape_key(&self) -> String {
         let s = &self.spec;
-        policy_shape_key(s.template_name.as_str(), s.vcpu, s.memory_mib)
+        format!("{}:{}:{}", s.template_name, s.vcpu, s.memory_mib)
     }
 }
 pub(super) fn pool_matches_unencrypted(p: &PoolCfg, k: (Uuid, u32, u32)) -> bool {
@@ -48,9 +47,6 @@ pub(super) async fn fetch_disk_io_caps(ctx: Ctx<'_>, skip: bool) -> Res<(u64, u6
     let u = |k| raw.get("disk_io")?.get(k)?.as_u64();
     let ops = u("max_operations_per_sec").unwrap_or(def_ops);
     Ok((ops, u("max_bandwidth_mib_per_sec").unwrap_or(def_bw)))
-}
-pub(super) fn policy_shape_key(tpl: &str, vcpu: u32, mem: u32) -> String {
-    format!("{tpl}:{vcpu}:{mem}")
 }
 pub(super) fn is_transient_error(err: &CliError) -> bool {
     let ok_b = |b: &str| {
@@ -88,9 +84,6 @@ impl RebuildCtx<'_> {
         let u = self.client.admin_url(p);
         let mut mk = || self.client.http.get(&u);
         decode(&self.retry(false, dl, &mut mk).await?, p)
-    }
-    pub(super) async fn get_dl<T: De>(&self, p: &str, dt: GetDl<'_>) -> Res<T> {
-        self.get_opt(p, Some(dt)).await
     }
     pub(super) async fn put_1<B: Serialize, T: De>(&self, p: &str, b: &B) -> Res<T> {
         self.check_interrupted()?;
@@ -144,36 +137,29 @@ pub(super) fn retention_floor(rels: RelRows<'_>, tpl: &str, (inc, cand): HashPai
     }
     u32::try_from(slots).unwrap_or(u32::MAX)
 }
-pub(super) fn check_pol_rev(st: &UpgradeState, k: &str, live: PolHit<'_>) -> RevRes {
+pub(super) fn check_pol_rev(st: &UpgradeState, k: &str, live: PolHit<'_>) -> Res<bool> {
     let rb = &st.rebuild;
-    let (Some(rest), Some(l)) = (rb.temp_policy_restores.get(k), live) else {
-        return Ok(None);
+    let Some(rest) = rb.temp_policy_restores.get(k) else {
+        return Ok(false);
     };
     let wr = rb.policy_written_revisions.get(k);
-    let prev_ok = wr.map_or_else(|| l.spec == *rest, |e| l.updated_at == *e);
-    if let Some(pend) = rb.pending_policy_specs.get(k) {
-        chk!(l.spec != *pend, Ok(Some(Some(l.updated_at.clone()))));
-        chk!(prev_ok, unsup!("policy {k} edited externally"));
-        return Ok(Some(None));
-    }
-    chk!(
-        prev_ok,
-        unsup!("policy {k} edited externally ({})", l.updated_at)
-    );
-    Ok(None)
+    let u = live.map_or("none", |l| &l.updated_at);
+    let l_ok = |l: &WPol| wr.map_or(l.spec == *rest, |e| *u == *e);
+    let ok = live.map_or(!rest.enabled && wr.is_none(), l_ok);
+    chk!(ok, unsup!("policy {k} edited externally ({u})"));
+    Ok(rb.pending_policy_specs.contains_key(k))
 }
 type SyncPol<'a> = (&'a str, PolHit<'a>);
 pub(super) async fn sync_pol_rev(c: Ctx<'_>, s: &mut UpgradeState, (k, l): SyncPol<'_>) -> Res<()> {
-    if let Some(rev) = check_pol_rev(s, k, l)? {
+    if check_pol_rev(s, k, l)? {
         s.rebuild.pending_policy_specs.remove(k);
-        rev.map(|u| s.rebuild.policy_written_revisions.insert(k.into(), u));
         c.save_state(s)?;
     }
     Ok(())
 }
 pub(super) async fn apply_guards(c: Ctx<'_>, s: &mut UpgradeState, a: GuardIn<'_>) -> Res<ValVec> {
     let (((rels, pols), (cands, floors)), mut applied) = (a, Vec::new());
-    let in_t = |p: &WPol| c.target_templates.contains(p.spec.template_name.as_str());
+    let in_t = |p: &WPol| c.scope.1.contains(p.spec.template_name.as_str());
     let want = |p: &&mut WPol| p.spec.enabled && p.runtime == "fc" && in_t(p);
     for pol in pols.iter_mut().filter(want) {
         let (sp, key) = (pol.spec.clone(), pol.shape_key());
@@ -204,8 +190,7 @@ pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bo
     let restore = !st.rebuild.temp_policy_restores.is_empty() && !active;
     if !revert && !restore {
         if !ok && !active && !st.rebuild.seed_barriers.is_empty() {
-            st.rebuild.seed_barriers.clear();
-            ctx.save_state(st)?;
+            _ = (st.rebuild.seed_barriers.clear(), ctx.save_state(st)?);
         }
         return Ok(());
     }
@@ -243,7 +228,12 @@ pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bo
                     let t = r.template_name.as_str();
                     let is_l = r.tags.iter().any(|x| x == "latest");
                     let ok_r = r.is_firecracker() && is_l && need.contains(t);
-                    if ok_r && let Err(e) = touch_latest_tag(ctx, r.id).await {
+                    let req = json!({ "tag": "latest", "expected_current_release_id": r.id });
+                    let tp = format!("/template-releases/{}/tag", r.id);
+                    if ok_r
+                        && let Err(e) = ctx.put_dl::<_, Value>(&tp, &req, None).await
+                        && !matches!(e, CliError::Api { status: 412, .. })
+                    {
                         rec_err((Some(&mut failed_tpls), &mut first_err), t.into(), e)?;
                     }
                 }
@@ -260,8 +250,7 @@ pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bo
             }
         }
         if !ok && first_err.is_none() {
-            st.rebuild.seed_barriers.clear();
-            ctx.save_state(st)?;
+            _ = (st.rebuild.seed_barriers.clear(), ctx.save_state(st)?);
         }
     }
     first_err.map_or(Ok(()), Err)
@@ -269,7 +258,7 @@ pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bo
 type PolHit<'a> = Option<&'a WireWarmPoolPolicy>;
 type RestOne<'a> = (&'a str, &'a SavedWarmPoolPolicy, PolHit<'a>);
 async fn restore_one(ctx: Ctx<'_>, st: &mut UpgradeState, (k, p, hit): RestOne<'_>) -> Res<()> {
-    if !hit.is_some_and(|l| l.spec == *p) {
+    if !(hit.is_none() && !p.enabled) && !hit.is_some_and(|l| l.spec == *p) {
         sync_pol_rev(ctx, st, (k, hit)).await?;
         let _: WireWarmPoolPolicy = ctx.put_dl(POL_P, &p.to_restore_request(), None).await?;
     }

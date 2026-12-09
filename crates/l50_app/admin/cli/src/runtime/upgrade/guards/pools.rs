@@ -376,16 +376,30 @@ pub(super) async fn fence_releases(
                     memory_mib,
                     disk_mib,
                     namespace,
+                    pool_id: None,
                 };
                 let body = build_pool_fence_body(release, &shape);
+                let key = (release.id, vcpu, memory_mib);
+                let same = |x: &FencedPoolShape| {
+                    (x.template_release_id, x.vcpu, x.memory_mib) == key
+                };
                 ctx.update_state(|state| {
-                    if !state.fenced_pool_shapes.contains(&shape) {
+                    if !state.fenced_pool_shapes.iter().any(same) {
                         state.fenced_pool_shapes.push(shape);
                     }
                 })?;
-                ctx.client
+                let raw = ctx
+                    .client
                     .send(ctx.client.http.put(&warm_pools_url).json(&body))
                     .await?;
+                let pid_f = |v: Value| v.get("id")?.as_str()?.parse().ok();
+                if let Some(pid) = serde_json::from_str(&raw).ok().and_then(pid_f) {
+                    ctx.update_state(|state| {
+                        for x in state.fenced_pool_shapes.iter_mut().filter(|x| same(x)) {
+                            x.pool_id = Some(pid);
+                        }
+                    })?;
+                }
             }
             if !fenced_release_ids.contains(&release.id) {
                 fenced_release_ids.push(release.id);
