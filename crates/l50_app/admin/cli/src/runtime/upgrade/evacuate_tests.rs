@@ -113,7 +113,7 @@ fn evac_router(state: SharedMock) -> Router {
             let mut g = m.lock().await;
             g.nodes_calls += 1;
             let call = g.nodes_calls;
-            if g.advance_drains_on_poll && !g.drain_calls.is_empty() {
+            if g.advance_drains_on_poll && (!g.drain_calls.is_empty() || call >= 3) {
                 for n in &mut g.nodes {
                     if n.drain_phase == Some("draining") {
                         n.drain_phase = Some("drained");
@@ -431,28 +431,33 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         assert_eq!(pw["selected_nodes"], 2);
         assert!(pw["evacuated"] == false && mock.lock().await.cordon_calls.is_empty());
 
-        // Whole-wave read-only recheck after `:cordon` repair catches WORKER_A undrained while WORKER_D's `:cordon` is in flight.
+        // Whole-wave read-only recheck inside `wait_for_wave_drains` after `:cordon` repair
+        // catches WORKER_A undrained while WORKER_D's wait-time `:cordon` is in flight.
+        // Call 1: selection; Call 2: pre-wave 1 (both cordoned, A draining -> no dispatch repair);
+        // Call 3: first wait poll (A reaches drained, D uncordoned -> wait repairs D, undrains A);
+        // Call 4: post-repair read-only recheck catches A's cleared drain_phase.
         {
             let mut g = mock.lock().await;
             g.reallow_e0_on_nodes_call = None;
-            g.uncordon_d_on_nodes_call = None;
+            g.uncordon_d_on_nodes_call = Some(3);
+            g.nodes_calls = 0;
             g.e0_state = "blocked";
-            g.advance_drains_on_poll = false;
+            g.advance_drains_on_poll = true;
             g.nodes[0].drain_engine = Some("v2");
-            g.nodes[0].drain_phase = Some("drained");
+            g.nodes[0].drain_phase = Some("draining");
             g.nodes[0].drain_mode = None;
             g.nodes[0].cordoned = Some(true);
             g.nodes[1].drain_engine = Some("v2");
             g.nodes[1].drain_phase = Some("drained");
             g.nodes[1].drain_mode = None;
-            g.nodes[1].cordoned = Some(false);
+            g.nodes[1].cordoned = Some(true);
             g.lag_cordon_reflector = true;
             g.undrain_a_on_cordon_d = true;
             g.drain_calls.clear();
             g.cordon_calls.clear();
         }
         let (recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
-        assert!(recheck["evacuated"] == false);
+        assert!(recheck["evacuated"] == false && mock.lock().await.nodes_calls >= 4);
         assert!(
             recheck["nodes"]
                 .as_array()
