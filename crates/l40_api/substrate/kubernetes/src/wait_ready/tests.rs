@@ -736,3 +736,142 @@ async fn read_sandbox_pod_keeps_waiting_past_unsettled_relist() -> Result<(), Bo
     assert_eq!(gets.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replacement()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let (pod_name, old_uid, new_uid) = ("space-sbx-unpinned-replace-g1", "old-uid-1", "new-uid-2");
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, old_uid, Some("10.0.1.1"), true)
+        .await?;
+    let running_pod = |uid: &str, ip: &str, rv: Option<&str>| {
+        let mut p = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip));
+        p.metadata.resource_version = rv.map(str::to_owned);
+        p
+    };
+    let init_p = running_pod(new_uid, "10.0.8.8", Some("10"));
+    let reply_pod = Arc::new(std::sync::Mutex::new(init_p));
+    let served = Arc::clone(&reply_pod);
+    let (client, log) = scripted_kube_client(move |_| pod_reply(&served.lock().unwrap()));
+    let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let row_uid_ip = || async {
+        let r = sub.store.active_execution_status(sbx).await?.unwrap();
+        Ok::<_, BoxError>((r.pod_uid.map(|u| u.to_string()), r.pod_ip))
+    };
+    let mut stale_unsched = sandbox_pod(pod_name, old_uid, sbx, 1, "Pending", None);
+    stale_unsched.spec.as_mut().unwrap().node_name = None;
+    let mut cond = PodCondition::default();
+    (cond.type_, cond.status, cond.reason) = (
+        "PodScheduled".into(),
+        "False".into(),
+        Some("Unschedulable".into()),
+    );
+    stale_unsched.status.as_mut().unwrap().conditions = Some(vec![cond]);
+    apply_pod(&writer, &events_tx, pod_name, stale_unsched);
+    let mut target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name: "",
+        pod_uid: None,
+    };
+    target.pod_name = pod_name;
+    let (obs_tx, _) = tokio::sync::watch::channel(None);
+    let (handoff, def_ps) = (
+        proxy_reresolve::PreIpHandoff::default(),
+        ReadinessPersistedState::default(),
+    );
+    let mut dirty = def_ps.clone();
+    (dirty.0, dirty.1) = (Some("stale".into()), Some("stale".into()));
+    handoff.set_persisted(dirty);
+    handoff.set_persisted(def_ps.clone());
+    assert_eq!(handoff.persisted(), Some(def_ps));
+    let dl = Instant::now() + Duration::from_secs(2);
+    let rf = sub.reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff));
+    let resolved = rf.await?.unwrap();
+    let ip = |s| PodIp::parse(s).unwrap();
+    let pub_ip = |s| Some((ip(s), PodIpSource::Published));
+    let pp = pod_path(pod_name);
+    let gets = || {
+        let m = requests_matching(&log, &Method::GET);
+        m.into_iter().filter(|r| r.path == pp).count()
+    };
+    let exp_row = |u: &str, i: Option<&str>| (Some(u.into()), i.map(str::to_owned));
+    let g0 = (resolved.0.0, gets(), row_uid_ip().await?);
+    assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(new_uid, Some("10.0.8.8"))));
+    let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved.0, &handoff);
+    let (far, store) = (Instant::now() + Duration::from_secs(5), &sub.store);
+    macro_rules! step_post {
+        () => {{
+            sub.reresolve_post_ip_proxy_candidate(sbx, &target, far, Instant::now(), &mut post)
+                .await?;
+            (post.candidate, gets(), row_uid_ip().await?)
+        }};
+    }
+    let feed_pod = |p: Pod| {
+        *reply_pod.lock().unwrap() = p.clone();
+        apply_pod(&writer, &events_tx, pod_name, p);
+    };
+    let p20 = running_pod(new_uid, "10.0.8.9", Some("20"));
+    apply_pod(&writer, &events_tx, pod_name, p20);
+    let s9 = step_post!();
+    assert_eq!(s9.0, pub_ip("10.0.8.9"));
+    assert_eq!(s9.2, exp_row(new_uid, Some("10.0.8.9")));
+    let c3 = ("new-uid-3", "10.0.8.10", "30", false);
+    let c4 = ("new-uid-4", "10.0.8.11", "40", true);
+    for (u, ip_s, rv, pre) in [c3, c4] {
+        if pre {
+            let f = store.persist_pod_metadata(sbx, 1, Some(u), None, None);
+            f.await?;
+        }
+        feed_pod(sandbox_pod(pod_name, u, sbx, 1, "Pending", None));
+        assert_eq!(step_post!(), (None, 2, exp_row(u, None)));
+        feed_pod(running_pod(u, ip_s, Some(rv)));
+        assert_eq!(step_post!(), (pub_ip(ip_s), 2, exp_row(u, Some(ip_s))));
+    }
+    let cq = pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+    );
+    sqlx::query(cq).bind(sbx).execute(&db.pool).await?;
+    let mut stale_c = running_pod("new-uid-4", "10.0.8.11", Some("42"));
+    stale_c.spec.get_or_insert_with(Default::default).node_name = Some("worker-b".into());
+    apply_pod(&writer, &events_tx, pod_name, stale_c);
+    *reply_pod.lock().unwrap() = sandbox_pod(pod_name, "new-uid-5", sbx, 1, "Pending", None);
+    assert_eq!(step_post!(), (None, 2, (None, None)));
+    store
+        .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.11"), None)
+        .await?;
+    feed_pod(running_pod("new-uid-4", "10.0.8.11", Some("45")));
+    let _ = step_post!();
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "deleting").await?;
+    let mut del_p = running_pod("new-uid-4", "10.0.8.12", Some("50"));
+    del_p.spec.get_or_insert_with(Default::default).node_name = Some("worker-del".into());
+    feed_pod(del_p);
+    let sd = step_post!();
+    let del_r = store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(sd.0, pub_ip("10.0.8.12"));
+    assert_eq!(del_r.k8s_node_name.as_deref(), Some("node-a"));
+    let mut term_p = running_pod("new-uid-4", "10.0.8.12", Some("55"));
+    let ts_now = k8s_openapi::jiff::Timestamp::now();
+    term_p.metadata.deletion_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(ts_now));
+    feed_pod(term_p);
+    let st_t = step_post!();
+    assert_eq!((st_t.0, st_t.1), (None, 3));
+    feed_pod(sandbox_pod(pod_name, "new-uid-4", sbx, 1, "Pending", None));
+    let (mut snap, mut skip) = (None, None);
+    let (ctx, obs) = ((sbx, &target, (far, Instant::now())), (&obs_tx, None));
+    macro_rules! step_w {
+        () => {{
+            let cp = sub.lookup_sandbox_pod(pod_name).unwrap();
+            sub.step_cached_wait_pod(ctx, cp, (&mut snap, &mut skip), obs)
+                .await?
+        }};
+    }
+    assert!(matches!(step_w!(), Some(Err(false))) && snap.is_some());
+    let c = crate::store::PodTrackingCleanupCause::ExplicitTeardown;
+    store.forget_pod_tracking_if_generation(sbx, 1, c).await?;
+    feed_pod(running_pod("new-uid-4", "10.0.8.12", Some("60")));
+    assert!(step_w!().is_none());
+    Ok(())
+}

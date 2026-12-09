@@ -415,6 +415,7 @@ struct ResolvedPodInstance {
     ip: PodIp,
     source: support::PodIpSource,
     pod_uid: Option<PodUid>,
+    node_name: Option<String>,
     generation: i64,
     /// The sandbox row read with the execution was `restoring`. A path that
     /// serves a user request must not dial such a pod (see

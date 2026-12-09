@@ -10,17 +10,15 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         mode: ExecutionTeardown,
         stop_route: RetireStopRoute,
+        unfenced_node: &mut Option<String>,
     ) -> Result<Option<PodIp>, SubstrateError> {
         let Some(pod) = self.resolve_pod_instance_settled(sandbox_id).await? else {
             return Ok(None);
         };
+        unfenced_node.clone_from(&pod.node_name);
         let node_name = match pod.source {
             PodIpSource::Published => None,
-            PodIpSource::NodeReported => self
-                .store
-                .active_execution_status(sandbox_id)
-                .await?
-                .and_then(|active| active.k8s_node_name),
+            PodIpSource::NodeReported => pod.node_name,
         };
         let pod_name = K8sStore::execution_pod_name(sandbox_id, pod.generation);
         let target = PodProxyWaitTarget {

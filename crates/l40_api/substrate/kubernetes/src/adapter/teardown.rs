@@ -828,6 +828,7 @@ impl KubernetesSubstrate {
         let already_admitted = pod_fence.is_some()
             && mode == ExecutionTeardown::Delete
             && claim_slot.is_some_and(|s| s.is_worker_delete_admitted());
+        let mut unfenced_node = None;
         let pod_ip = match &fenced {
             Some(_) if pods_deleted || already_admitted => None,
             Some(fenced) => self
@@ -835,7 +836,7 @@ impl KubernetesSubstrate {
                 .await
                 .map_err(|err| runtime_unconfirmed(mode, err))?,
             None => match self
-                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route)
+                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route, &mut unfenced_node)
                 .await
             {
                 Ok(pod_ip) => pod_ip,
@@ -885,6 +886,7 @@ impl KubernetesSubstrate {
                 // sandbox, reads the execution's node here.
                 let execution_node = match (&fenced, node_name) {
                     (Some(_), node) => node.map(str::to_owned),
+                    (None, _) if unfenced_node.is_some() => unfenced_node,
                     (None, _) => self
                         .store
                         .active_execution_status(sandbox_id)

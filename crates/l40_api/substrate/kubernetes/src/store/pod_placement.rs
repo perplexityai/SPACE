@@ -16,10 +16,6 @@ pub(in super::super) struct ExpectedExecutionPod<'a>(
     pub ExpectedPodFence<'a>,
     pub Option<&'a str>,
 );
-#[allow(
-    dead_code,
-    reason = "foundation type for the stacked pod-read and wait-ready slice"
-)]
 pub(in super::super) type FencedPodMetadata<'a> = (
     Option<&'a str>,
     Option<&'a str>,
@@ -115,10 +111,6 @@ impl K8sStore {
         self.persist_pod_metadata_in(sandbox_id, generation, pod_uid, loc, pod_client)
             .await
     }
-    #[allow(
-        dead_code,
-        reason = "foundation API for the stacked pod-read and wait-ready slice"
-    )]
     pub(crate) async fn persist_fenced_pod_metadata(
         &self,
         sandbox_id: SandboxId,
@@ -495,6 +487,7 @@ impl K8sStore {
         Ok(resulting_state)
     }
 
+    #[cfg(test)]
     pub(crate) async fn persist_pod_node_placement(
         &self,
         placement: PodNodePlacement<'_>,
@@ -642,6 +635,7 @@ impl K8sStore {
     /// sandbox the caller already names, so their retry converges on the same
     /// row and a bounded lock wait should stay a 503. Demoting those too would
     /// turn the bound this change exists to make safe back into a 500.
+    #[cfg(test)]
     pub(crate) async fn persist_pod_node_placement_after_pod_exists(
         &self,
         placement: PodNodePlacement<'_>,
@@ -650,10 +644,6 @@ impl K8sStore {
         demote_for_retry_disposition(self.persist_pod_node_placement(placement).await, retry)
     }
 
-    #[allow(
-        dead_code,
-        reason = "foundation API for the stacked pod-read and wait-ready slice"
-    )]
     pub(in super::super) async fn persist_fenced_pod_node_placement(
         &self,
         placement: PodNodePlacement<'_>,
