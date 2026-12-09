@@ -87,7 +87,11 @@ pub(super) fn pool_shape_key(row: &WarmPoolConfigResponse) -> PoolShapeKey {
         row.vcpu,
         row.memory_mib,
         row.disk_mib,
-        row.namespace.clone(),
+        if row.namespace.is_empty() {
+            "default".into()
+        } else {
+            row.namespace.clone()
+        },
         row.encryptable,
     )
 }
@@ -99,7 +103,12 @@ pub(super) fn saved_pool_shape_key(saved: &SavedWarmPoolConfig) -> PoolShapeKey 
         saved.vcpu,
         saved.memory_mib,
         saved.disk_mib,
-        saved.namespace.clone().unwrap_or_else(|| "default".into()),
+        saved
+            .namespace
+            .as_deref()
+            .filter(|ns| !ns.is_empty())
+            .unwrap_or("default")
+            .into(),
         saved.encryptable,
     )
 }
@@ -125,7 +134,7 @@ pub(super) fn to_saved_config(
         target_ready_slots: row.target_ready_slots,
         refill_per_tick: row.refill_per_tick,
         max_warming_slots: row.max_warming_slots,
-        namespace: Some(row.namespace.clone()),
+        namespace: (!row.namespace.is_empty()).then(|| row.namespace.clone()),
         enabled: true,
         encryptable: row.encryptable,
         retired: false,

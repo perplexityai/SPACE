@@ -250,6 +250,17 @@ async fn retire_warm_pools_cli_pool_origin_drain_gate_and_snapshot_invariants() 
     assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_SRC)]));
     assert!(!record_saved_warm_pools(&mut saved_list, [saved_cfg(1)]));
     assert_eq!(saved_list[0].target_ready_slots, 8);
+
+    // Empty namespace normalizes identically across live `pool_shape_key` and `saved_pool_shape_key`.
+    let mut empty_ns: WarmPoolConfigResponse =
+        serde_json::from_value(manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4))).unwrap();
+    empty_ns.namespace.clear();
+    let saved_empty = to_saved_config(&empty_ns, None).unwrap();
+    assert_eq!(saved_empty.namespace, None);
+    assert_eq!(
+        pool_shape_key(&empty_ns),
+        super::support::saved_pool_shape_key(&saved_empty)
+    );
 }
 
 #[derive(Default)]
@@ -569,7 +580,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
             poll(&drained, &moved_a),
         ];
     }
-    let ret_cmd = "retire-warm-pools --poll-interval 1s";
+    let ret_cmd = "retire-warm-pools --poll-interval 0.05s";
     let retired = run_holding_state_lock(&ctx, ret_cmd, &entered, &release).await;
     assert!(mock.lock().await.pool_polls.is_empty());
     assert_eq!(retired["completed"], true);
@@ -591,7 +602,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
     mock.lock().await.population["environments"][0]["template_releases_in_use"] = json!(0);
     mock.lock().await.pools = vec![drained, disabled_twin, post_manual];
     for flag in ["", " --allow-twinless-disable"] {
-        let t_cmd = format!("retire-warm-pools{flag} --poll-interval 1s --timeout 1s");
+        let t_cmd = format!("retire-warm-pools{flag} --poll-interval 0.05s --timeout 0.15s");
         let (_, out) = ctx.upgrade_err(&t_cmd, "drain gate timed out").await;
         assert!(out.contains("lost readiness"), "{out}");
     }

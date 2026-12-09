@@ -535,10 +535,19 @@ impl AdminClient {
         if !to_retire.is_empty() {
             self.confirm_target_default(args.to, dl).await?;
         }
+        let base_pools = state.campaign.baseline.as_ref().map(|b| &b.pool_ids);
         let already_retired: Vec<Uuid> = state
             .saved_warm_pools
             .iter()
-            .filter(|s| !s.retired && pools.iter().all(|p| p.id != s.id || !p.enabled))
+            .filter(|s| {
+                !s.retired
+                    && s.enabled
+                    && pools.iter().find(|p| p.id == s.id).map_or(
+                        s.replacement_twin_pool_id.is_some()
+                            || base_pools.is_some_and(|b| b.contains(&s.id)),
+                        |p| !p.enabled && origins.get(&p.id) == Some(&PoolOrigin::PreUpgradeSource),
+                    )
+            })
             .map(|s| s.id)
             .collect();
         if !to_retire.is_empty() || !preserved_twin_ids.is_empty() || !already_retired.is_empty() {
