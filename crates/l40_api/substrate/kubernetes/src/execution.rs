@@ -383,6 +383,57 @@ impl KubernetesSubstrate {
             .await
     }
 
+    /// Refuse a user restore that would win a fresh claim from `suspended`
+    /// only to have its charge rejected, before it writes that claim.
+    ///
+    /// A shed restore otherwise claims the row (`suspended -> restoring` under
+    /// a new lease, clearing any evacuation marker) and then reverts it in a
+    /// second transaction, so every retry of a client the cluster limiter is
+    /// refusing costs two row-locking write transactions. This reads the
+    /// claim's guards and the bucket instead, and writes nothing.
+    ///
+    /// Refuses only a row the claim would take fresh from `suspended`. Any
+    /// other row goes on to the claim unchanged: a live lease is joined, a
+    /// lapsed one is taken over, and refusals that come from the claim
+    /// (a dropped memory, a drain's re-placement) keep their own errors. The
+    /// client's live cap is pre-checked first when the claim would decide
+    /// it, so a client at its cap still gets the live-cap refusal it would
+    /// have had, ahead of the cluster's. Every read fails open to the claim,
+    /// whose charge after it stays the backstop for a refill or a concurrent
+    /// claim between the two.
+    pub(super) async fn precheck_fresh_restore_admission(
+        &self,
+        charge: &RecoveryCharge,
+        sandbox_id: SandboxId,
+    ) -> Result<(), SubstrateError> {
+        if !charge.enforces_admission() {
+            return Ok(());
+        }
+        match self
+            .store
+            .user_restore_claimable_from_suspended(sandbox_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(
+                    sandbox_id = %sandbox_id,
+                    error = %error,
+                    "restore admission pre-check could not read claimability; deferring to the claim"
+                );
+                return Ok(());
+            }
+        }
+        if charge.cap() == CapPolicy::ReserveAtClaim && charge.live_cap_configured() {
+            let record = self.unresolved_record(charge, sandbox_id).await?;
+            charge
+                .precheck_live_cap(sandbox_id, record.as_ref())
+                .await?;
+        }
+        charge.precheck_restore_claim().await
+    }
+
     /// Whether the reflector holds a pod for `sandbox_id`, labeled or not,
     /// that this activation can reuse: not being deleted, and either ready or
     /// still `Pending` (starting) without the scheduler having marked it
@@ -1482,6 +1533,10 @@ impl KubernetesSubstrate {
         // instead of erroring: exactly one caller drives node work while the
         // rest wait for its outcome inside the readiness budget, re-claiming
         // only if the lease lapses without a routable result.
+        if matches!(intent.claim, RestoreClaimMode::UserLease { .. }) {
+            self.precheck_fresh_restore_admission(&intent.charge, sandbox_id)
+                .await?;
+        }
         let (_, join_deadline) = ready_wait_bounds(options.ready_timeout);
         let mut join_backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         let restore_claim = loop {
@@ -1801,6 +1856,15 @@ impl KubernetesSubstrate {
     ) -> Result<ExecutionActivation, SubstrateError> {
         let sandbox_id = sandbox.id;
         ensure_wake_recovery_lifecycle(sandbox)?;
+        // Only a wake of a `suspended` row claims it fresh; a wake of a
+        // running sandbox reads nothing more here.
+        if restore_claim_handling.preclaimed.is_none()
+            && matches!(intent.claim, RestoreClaimMode::UserLease { .. })
+            && is_suspended_lifecycle(&sandbox.lifecycle)
+        {
+            self.precheck_fresh_restore_admission(&intent.charge, sandbox_id)
+                .await?;
+        }
         // A user-initiated wake/restore takeover clears the
         // `evacuation_restore_target` marker atomically in
         // `prepare_wake_sandbox`'s `begin_restore_lifecycle` claim (the

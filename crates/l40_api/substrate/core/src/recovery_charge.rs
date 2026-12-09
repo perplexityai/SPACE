@@ -105,6 +105,17 @@ pub trait ActivationAdmission: Send + Sync {
     /// Whether any live cap is configured, so callers can skip the work they
     /// do only to feed a check (a pod-store scan, a record read).
     fn live_cap_configured(&self) -> bool;
+
+    /// Refuse when [`Self::admit`] would refuse `class` right now, spending
+    /// nothing: the pre-check a restore runs before it writes a claim it would
+    /// only have to revert. An admitted pre-check still pays through
+    /// [`Self::admit`]. Call it only where a refusal ends the request, since
+    /// an implementation meters its refusal as the rejected charge. The
+    /// default admits.
+    fn precheck(&self, class: ActivationAdmissionClass) -> ActivationAdmissionFuture<'_> {
+        let _ = class;
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// The kind of client an activation is for (RFC "Per-client admission
@@ -456,6 +467,34 @@ impl RecoveryCharge {
         };
         admission
             .admit(class)
+            .await
+            .map_err(|error| SubstrateError::AdmissionRejected {
+                retry_after: error.retry_after,
+                kind: error.kind,
+                live_cap: false,
+                message: error.to_string(),
+            })
+    }
+
+    /// Whether this policy charges a configured limiter here: an enforcing
+    /// charge with an admission handle. Everything else charges nothing.
+    #[cfg(feature = "kubernetes")]
+    pub fn enforces_admission(&self) -> bool {
+        self.state == ChargeState::Enforce && self.admission.is_some()
+    }
+
+    /// The non-spending pre-check of a Restore charge, for a caller about to
+    /// write a restore claim: refuses as [`Self::charge_restore_claim`] would,
+    /// so a request the limiter is shedding writes nothing. Admits unless this
+    /// policy enforces a charge with a configured limiter; an admitted
+    /// pre-check still pays through [`Self::charge_restore_claim`].
+    #[cfg(feature = "kubernetes")]
+    pub async fn precheck_restore_claim(&self) -> Result<(), SubstrateError> {
+        let (ChargeState::Enforce, Some(admission)) = (self.state, self.admission.as_ref()) else {
+            return Ok(());
+        };
+        admission
+            .precheck(ActivationAdmissionClass::Restore)
             .await
             .map_err(|error| SubstrateError::AdmissionRejected {
                 retry_after: error.retry_after,
