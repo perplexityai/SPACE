@@ -458,8 +458,8 @@ async fn run_dry_drill(c: &AdminClient, a: DryA<'_>, b: DryB<'_>) -> Res<String>
         let ok = spec.3.starts_with(p) || sfx.is_some_and(|r| r.starts_with(['-', '+']));
         ensure_drill!(ok, "catalog kernel {:?} doesn't match prefix {p:?}", spec.3);
     }
-    let (workers, pages, groups) = fetch_workers(c, org_id).await?;
     confirm_cluster(c, store, cl).await?;
+    let (workers, pages, groups) = fetch_workers(c, org_id).await?;
     let fleet = Fleet::new(&workers, &pages, (env, &spec, groups, policy.generation));
     let (eligible, cross_ok, skip, has_direct) = fleet.dry_summary();
     let sp_ok = twins <= 1 || !has_direct;
@@ -579,24 +579,18 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
             (env, &sys_spec, dest_groups, pol_gen),
         )
         .ensure_node(dest, "destination")?;
-        let post = ctx.client.fetch_upgrade_policy().await?;
-        ensure_drill!(
-            post.generation == pol_gen,
-            "policy changed during drill; retry"
-        );
-        ensure_target_executes(&post, env)?;
         let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
         verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
         dest
     } else {
-        let post = ctx.client.fetch_upgrade_policy().await?;
-        ensure_drill!(
-            post.generation == pol_gen,
-            "policy changed during drill; retry"
-        );
-        ensure_target_executes(&post, env)?;
         origin
     };
+    let post = ctx.client.fetch_upgrade_policy().await?;
+    ensure_drill!(
+        post.generation == pol_gen,
+        "policy changed during drill; retry"
+    );
+    ensure_target_executes(&post, env)?;
     let mut report = base_report(cl, ctx.store, env, tpl);
     report.sandbox_id = Some(sbx);
     report.guest_kernel = Some(kernel);
