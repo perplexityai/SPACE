@@ -1,6 +1,7 @@
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
+use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_protocol::{DecodeError, decode_revision};
@@ -357,4 +358,65 @@ fn racing_accepts_serialize() {
         other => panic!("expected one winner: {other:?}"),
     };
     assert_state(&store, &path, &winner);
+}
+
+/// Catches a replay answered for anything but the accepted assignment as
+/// decoded, as by comparing raw documents, or answered while the store is
+/// unavailable or its writer poisoned, or one that writes.
+#[test]
+fn replays_only_the_accepted_assignment() {
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    let rules = document(&[WEB, DNS]);
+    assert!(!store.replays(NODE, incoming(12, 1, &rules)), "no record");
+    store.accept(NODE, incoming(12, 1, &rules)).unwrap();
+    let record = std::fs::read(&path).unwrap();
+    let reformatted = rules.replace(',', ", ");
+    assert!(store.replays(NODE, incoming(12, 1, &rules)));
+    assert!(store.replays(NODE, incoming(12, 1, &reformatted)));
+    let other = NodeId::from_uuid(Uuid::from_u128(2));
+    for (expected, incoming) in [
+        (NODE, incoming(12, 2, &rules)),
+        (NODE, incoming(13, 1, &rules)),
+        (
+            other,
+            IncomingAssignment {
+                node_id: other,
+                ..incoming(12, 1, &rules)
+            },
+        ),
+    ] {
+        assert!(!store.replays(expected, incoming), "{incoming:?}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), record, "a replay wrote");
+
+    let unavailable = open(&path);
+    make_unavailable(&unavailable);
+    assert!(!unavailable.replays(NODE, incoming(12, 1, &rules)));
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _writer = store.writer.lock().unwrap();
+        panic!("poison the writer");
+    }));
+    assert!(poisoned.is_err());
+    assert!(!store.replays(NODE, incoming(12, 1, &rules)));
+}
+
+/// Catches a replay read outside the writer, which can answer while a commit
+/// that could replace the record or leave the store unavailable is in flight.
+#[test]
+fn replays_waits_for_the_writer() {
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    let rules = document(&[DNS]);
+    store.accept(NODE, incoming(12, 1, &rules)).unwrap();
+    let writer = store.writer.lock().unwrap();
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (store, rules) = (&store, &rules);
+        scope.spawn(move || answered.send(store.replays(NODE, incoming(12, 1, rules))));
+        let early = answer.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "answered under a held writer: {early:?}");
+        drop(writer);
+        assert!(answer.recv_timeout(Duration::from_secs(10)).unwrap());
+    });
 }

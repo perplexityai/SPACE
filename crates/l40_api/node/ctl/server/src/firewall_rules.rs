@@ -276,11 +276,15 @@ enum Cause {
 /// ruleset node-manager refused, which no round redelivers to a worker that
 /// isn't a rollout target. A refetch fetches like a wake, but syncs an
 /// assignment only once it differs from what node-manager last accepted or
-/// refused, or [`REFUSED_RETRY`] after a refusal, since node-manager restarts
-/// its node-wide pass, which launches wait for, on every delivery. A pending
-/// round's question about the accepted generation is still asked, alone; one
-/// about another isn't. A refetch with a hop unanswered isn't retried: the
-/// next refetch, or a wake meanwhile, fetches again.
+/// refused, or [`REFUSED_RETRY`] after a refusal: while node-manager can read
+/// its record, a Sync of the accepted assignment takes no lock launches wait
+/// behind, but node-manager runs its node-wide pass again, reading back every
+/// slot, if its last run had settled, and otherwise joins the run in progress,
+/// which doesn't recheck the slots it already reached; a Sync of a refused
+/// ruleset runs its trial install again. A pending round's question about the accepted
+/// generation is still asked, alone; one about another isn't. A refetch with
+/// a hop unanswered isn't retried: the next refetch, or a wake meanwhile,
+/// fetches again.
 ///
 /// Not covered: node-manager losing an accepted record while node-ctl keeps
 /// running. A refetch trusts node-ctl's memory of the acceptance, so only a
@@ -679,8 +683,8 @@ async fn deliver<H: Hops>(
                 .as_ref()
                 .is_some_and(|(asked, _)| Some(asked.generation) == generation);
             match assignment.as_ref().map(|it| hops.recall(&node_id, it)) {
-                // A question about it still goes, alone, so no delivery
-                // restarts the pass; one about another isn't asked, since its
+                // A question about it still goes, alone, so no delivery runs
+                // the pass again; one about another isn't asked, since its
                 // missing observation would forget the acceptance.
                 Some(Recall::Accepted) => {
                     if !about_it && let Some((asked, _)) = question.take() {

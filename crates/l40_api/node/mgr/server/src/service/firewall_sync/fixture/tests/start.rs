@@ -582,6 +582,55 @@ async fn an_uncertain_start_refuses_only_itself() {
     assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }
 
+// Catches a replay that waits for a start's order, or queues behind it so
+// later starts wait too, one that writes, or one that no longer reruns the
+// settled pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_takes_no_order() {
+    let mut bound = bind_all(None, Some(12)).await;
+    let lease = pooled(&bound.service).await;
+    let launched = launcher(&mut bound, &lease, acknowledged);
+    let binding = bound.service.firewall_sync.clone().unwrap();
+    let record = std::fs::read(&bound.path).unwrap();
+    // Blank, so the start installs.
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .remove(&bound.namespaces[0]);
+    let (entered, release) = gate(&bound.host.installed);
+    let (service, leased, link) = (bound.service.clone(), lease.clone(), bound.host.link(0));
+    let starting = tokio::spawn(async move { start(&service, &leased, &link).await });
+    bounded(entered).await.unwrap();
+
+    // The start holds the order until it is released.
+    let replayed = tokio::time::timeout(WAIT, sync(&bound.service, delivery(12)))
+        .await
+        .expect("waited for the order")
+        .unwrap();
+    let expected = SyncFirewallRulesResponse {
+        accepted_generation: Some(12),
+        acceptance: FirewallAssignmentAcceptance::Replayed.into(),
+        ..SyncFirewallRulesResponse::default()
+    };
+    assert_eq!(replayed, expected);
+    assert!(binding.order.try_read().is_ok(), "a later start would wait");
+    assert_eq!(std::fs::read(&bound.path).unwrap(), record);
+    // The replay reran 12's settled pass, which leaves the start's slot.
+    assert_eq!(
+        deferred(&bound.service, 12).await,
+        [(0, None), (1, Some(Outcome::Matched))]
+    );
+
+    release.send(()).unwrap();
+    bounded(starting).await.unwrap().unwrap();
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(12), Some(installed(12)), true)]
+    );
+}
+
 /// Starts `lease` and drops the start during its install, then lets the
 /// install end and waits for its work.
 async fn dropped_during_install(bound: &Bound, lease: &SlotInfo) {
