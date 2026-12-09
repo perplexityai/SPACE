@@ -275,6 +275,21 @@ impl DirectSubstrate {
         tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
             .await
             .db_context("failed to set Direct node-held settlement statement timeout")?;
+        // Lock `sandboxes` before touching `sandbox_direct_route_provenance`
+        // so this cleanup follows activation's sandbox-then-provenance lock
+        // order and cannot deadlock with concurrent activation.
+        if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut tx, candidate.sandbox_id)
+            .await
+            .db_context(
+                "failed to lock sandbox lifecycle before Direct node-held settlement cleanup",
+            )?
+            .is_none()
+        {
+            tx.commit()
+                .await
+                .db_context("failed to commit Direct node-held settlement route cleanup")?;
+            return Ok(());
+        }
         self.retain_active_direct_route_provenance(&mut tx, candidate.sandbox_id)
             .await?;
         route_identities::delete_if_unplaced_on_node(

@@ -24,6 +24,8 @@ pub struct NodeHeldK8sExecution {
     pub pod_name: String,
     pub pod_namespace: String,
     pub pod_uid: Option<PodUid>,
+    pub state: Option<String>,
+    pub updated_at_micros: Option<i64>,
 }
 
 /// Terminal Kubernetes pod identity observed during authoritative absence
@@ -212,39 +214,43 @@ where
             "missing execution generation for teardown suspend".to_string(),
         );
     };
-    let (endpoint_addr, mut client) =
-        match connect_node_api_client_for_target(substrate, target, rpc_timeout).await {
-            Ok(connected) => connected,
-            Err(error) => {
-                return NodeHeldTeardownSuspend::WorkerUnreachable(format!(
-                    "holding node-api unreachable: {error}"
-                ));
-            }
-        };
+    let probe = async {
+        let (endpoint_addr, mut client) =
+            match connect_node_api_client_for_target(substrate, target, rpc_timeout).await {
+                Ok(connected) => connected,
+                Err(error) => {
+                    return NodeHeldTeardownSuspend::WorkerUnreachable(format!(
+                        "holding node-api unreachable: {error}"
+                    ));
+                }
+            };
 
-    let mut request = tonic::Request::new(
-        pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendRequest {
-            sandbox_id: sandbox_id.to_string(),
-            execution_generation: execution_generation.get(),
-            action: pplx_space_sbx_mgr_client::proto::TeardownSuspendAction::BeginOrJoin as i32,
-        },
-    );
-    request.metadata_mut().insert(
-        SUSPEND_TRIGGER_METADATA,
-        tonic::metadata::MetadataValue::from_static("system"),
-    );
+        let mut request = tonic::Request::new(
+            pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendRequest {
+                sandbox_id: sandbox_id.to_string(),
+                execution_generation: execution_generation.get(),
+                action: pplx_space_sbx_mgr_client::proto::TeardownSuspendAction::BeginOrJoin as i32,
+            },
+        );
+        request.metadata_mut().insert(
+            SUSPEND_TRIGGER_METADATA,
+            tonic::metadata::MetadataValue::from_static("system"),
+        );
 
-    let call = async {
-        client
+        match client
             .prepare_teardown_suspend(request)
             .await
             .map(tonic::Response::into_inner)
+        {
+            Ok(response) => classify_teardown_suspend_response(response, &endpoint_addr),
+            Err(status) => classify_teardown_suspend_status(&status, &endpoint_addr),
+        }
     };
-    match tokio::time::timeout(rpc_timeout, call).await {
-        Ok(Ok(response)) => classify_teardown_suspend_response(response, &endpoint_addr),
-        Ok(Err(status)) => classify_teardown_suspend_status(&status, &endpoint_addr),
+
+    match tokio::time::timeout(rpc_timeout, probe).await {
+        Ok(outcome) => outcome,
         Err(_) => NodeHeldTeardownSuspend::WorkerUnreachable(format!(
-            "node-api teardown suspend at {endpoint_addr} timed out after {rpc_timeout:?}"
+            "node-api teardown suspend timed out after {rpc_timeout:?}"
         )),
     }
 }

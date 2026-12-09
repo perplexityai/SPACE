@@ -125,6 +125,8 @@ impl KubernetesSubstrate {
                             pod_name,
                             pod_namespace,
                             pod_uid: row.pod_uid.and_then(|raw| PodUid::parse(raw).ok()),
+                            state: row.active_exec_state,
+                            updated_at_micros: row.active_exec_updated_at_micros,
                         })
                     }
                     _ => {
@@ -211,6 +213,8 @@ impl KubernetesSubstrate {
                 pod_name,
                 pod_namespace,
                 pod_uid: current.pod_uid.and_then(|raw| PodUid::parse(raw).ok()),
+                state: current.active_exec_state,
+                updated_at_micros: current.active_exec_updated_at_micros,
             }),
             _ => None,
         };
@@ -233,15 +237,34 @@ impl KubernetesSubstrate {
             });
         };
 
-        let pod = self
-            .read_sandbox_pod_uncached_in_namespace(&execution.pod_namespace, &execution.pod_name)
-            .await
-            .map_err(|error| SubstrateError::Unavailable {
-                message: format!(
-                    "failed to verify absence of pod {} in namespace {}: {error}",
-                    execution.pod_name, execution.pod_namespace
-                ),
-            })?;
+        let pod_read_budget = self.budgets.readiness_pod_get;
+        let pod = match tokio::time::timeout(
+            pod_read_budget,
+            self.read_sandbox_pod_uncached_in_namespace(
+                &execution.pod_namespace,
+                &execution.pod_name,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(pod)) => pod,
+            Ok(Err(error)) => {
+                return Err(SubstrateError::Unavailable {
+                    message: format!(
+                        "failed to verify absence of pod {} in namespace {}: {error}",
+                        execution.pod_name, execution.pod_namespace
+                    ),
+                });
+            }
+            Err(_) => {
+                return Err(SubstrateError::Unavailable {
+                    message: format!(
+                        "timed out after {pod_read_budget:?} verifying absence of pod {} in namespace {}",
+                        execution.pod_name, execution.pod_namespace
+                    ),
+                });
+            }
+        };
 
         match pod {
             None => Ok(NodeHeldAbsenceVerdict::Absent {
