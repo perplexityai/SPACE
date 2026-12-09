@@ -164,12 +164,12 @@ pub(super) fn verify_no_twin_reenable_hazard(
     live_pools: &[WarmPoolConfigResponse],
     warm_pools: &[WarmPoolRollbackEntry],
 ) -> Result<(), CliError> {
-    let target_blocked = target_environment.is_none_or(|target| match policy_plan {
-        Some(plan) => plan.restored_states.get(&target) == Some(&PolicyEnvironmentState::Blocked),
+    let target_blocked = target_environment.is_none_or(|t| match policy_plan {
+        Some(p) => p.restored_states.get(&t) == Some(&PolicyEnvironmentState::Blocked),
         None => live_policy.is_some_and(|p| {
             p.environments
                 .iter()
-                .any(|e| e.environment_ref == target && e.state == PolicyEnvironmentState::Blocked)
+                .any(|e| e.environment_ref == t && e.state == PolicyEnvironmentState::Blocked)
         }),
     });
     let restored_default = policy_plan.map_or_else(
@@ -178,6 +178,7 @@ pub(super) fn verify_no_twin_reenable_hazard(
     );
     let covered_shapes: BTreeSet<_> = warm_pools
         .iter()
+        .filter(|e| !e.outcome.is_incomplete())
         .map(|e| {
             (
                 e.saved.template_release_id,
@@ -471,8 +472,7 @@ impl RollbackReport {
                 .collect();
             candidates_for_touch.sort_by_key(|a| std::cmp::Reverse(a.1));
             candidates_for_touch.truncate(max_retain as usize);
-            // Touch lowest-ranked first and highest-ranked last so `modified_at`
-            // strictly preserves pre-refresh retention order.
+            // Touch lowest-ranked first so `modified_at` preserves retention order.
             candidates_for_touch.reverse();
             let multi = candidates_for_touch.len() > 1;
             for (key, _, release_id, tag, guard_idx) in candidates_for_touch {
@@ -709,17 +709,20 @@ impl AdminClient {
         &self,
         entries: &mut [WarmPoolRollbackEntry],
         warnings: &mut Vec<String>,
-        refresh: bool,
+        refresh_tpls: &BTreeSet<TemplateName>,
     ) -> Result<BTreeSet<TemplateName>, CliError> {
-        if refresh && !entries.is_empty() {
+        if !refresh_tpls.is_empty() {
             let refreshed: Vec<WarmPoolConfigResponse> =
                 self.get_admin_json("/warm-pools", "warm pools").await?;
-            for entry in entries.iter_mut() {
-                if !entry.outcome.is_incomplete()
-                    && entry.upsert.is_none()
-                    && !matches_saved_warm_pool(&entry.saved, entry.require_manual, &refreshed)
+            for e in entries
+                .iter_mut()
+                .filter(|e| refresh_tpls.contains(&e.saved.template_name))
+            {
+                if !e.outcome.is_incomplete()
+                    && e.upsert.is_none()
+                    && !matches_saved_warm_pool(&e.saved, e.require_manual, &refreshed)
                 {
-                    entry.upsert = Some(entry.saved.to_rollback_upsert_body());
+                    e.upsert = Some(e.saved.to_rollback_upsert_body());
                 }
             }
         }

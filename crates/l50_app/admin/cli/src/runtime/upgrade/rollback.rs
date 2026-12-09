@@ -74,7 +74,6 @@ pub(crate) struct RuntimeUpgradeRollbackArgs {
     pub(crate) json: bool,
 }
 
-const CAMPAIGN_CHECK: &str = "runtime campaign list";
 pub(super) const ROLLBACK_CHECK: &str = "runtime upgrade rollback --dry-run";
 pub(super) const WARM_POOL_CHECK: &str = "warm-pool list";
 
@@ -165,12 +164,10 @@ impl AdminClient {
             )?),
             _ => None,
         };
-        let blocking_envs = policy_plan
-            .as_ref()
-            .map_or_else(BTreeSet::new, PolicyPlan::blocking_envs);
-        let retiring_mem_envs = policy_plan
-            .as_ref()
-            .map_or_else(BTreeSet::new, PolicyPlan::retiring_memory_envs);
+        let (blocking_envs, retiring_mem_envs) =
+            policy_plan.as_ref().map_or_else(Default::default, |p| {
+                (p.blocking_envs(), p.retiring_memory_envs())
+            });
         let campaigns = self
             .resolve_rollback_campaigns(
                 &all_campaigns,
@@ -289,13 +286,14 @@ impl AdminClient {
                             .iter()
                             .any(|p| !p.defer_until_fenced && p.upsert.is_some()))));
         if may_retire_pools && !self.verify_retire_endpoint(args.dry_run).await? {
+            if !args.dry_run {
+                return Err(unsupported_retire_error("could not verify :retire support"));
+            }
             disabled_warm_pools
                 .iter_mut()
                 .filter(|e| e.outcome == Planned)
                 .for_each(|e| e.outcome = RollbackOutcome::Unverified);
-            warnings.push(format!(
-                "could not verify POST {ADMIN_API_PREFIX}/warm-pools/{{id}}:retire support in --dry-run (405 response omitted Allow header)"
-            ));
+            warnings.push(format!("could not verify POST {ADMIN_API_PREFIX}/warm-pools/{{id}}:retire support in --dry-run (405 response omitted Allow header)"));
         }
         // Re-confirm cluster identity before any write runs.
         let confirm = self.fetch_cluster_identity().await?;
@@ -718,18 +716,26 @@ impl AdminClient {
             .await?;
         // Original upserts propagate onto active twins; refresh when multiple saved pools share a template.
         let upserted = self
-            .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings, false)
+            .sync_saved_warm_pools(
+                &mut report.warm_pools,
+                &mut report.warnings,
+                &BTreeSet::new(),
+            )
             .await?;
-        if upserted.iter().any(|t| {
-            report
-                .warm_pools
-                .iter()
-                .filter(|e| &e.saved.template_name == t)
-                .count()
-                > 1
-        }) {
+        let multi: BTreeSet<_> = upserted
+            .into_iter()
+            .filter(|t| {
+                report
+                    .warm_pools
+                    .iter()
+                    .filter(|e| &e.saved.template_name == t)
+                    .count()
+                    > 1
+            })
+            .collect();
+        if !multi.is_empty() {
             let _ = self
-                .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings, true)
+                .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings, &multi)
                 .await?;
         }
         Ok(())
@@ -757,7 +763,7 @@ impl AdminClient {
             self.base_url
         );
         let req = self.http.post(url).json(&json!({ "reason": reason }));
-        match self.send_write(req, None, CAMPAIGN_CHECK).await {
+        match self.send_write(req, None, "runtime campaign list").await {
             Ok(body) => Ok(Some(
                 decode::<AbortCampaignResponse>(&body, "campaign abort")?.draining,
             )),

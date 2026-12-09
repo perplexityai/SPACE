@@ -384,10 +384,6 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
     panic!("unexpected {method} {path}");
 }
 
-fn app(state: Shared) -> Router {
-    Router::new().fallback(handle_admin).with_state(state)
-}
-
 async fn assert_api_status(c: &AdminClient, args: &[&str], expected: u16) {
     assert!(matches!(run_err(c, args).await, CliError::Api { status, .. } if status == expected));
 }
@@ -400,97 +396,104 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let state_path = sub.join("guards.json");
     let mock = Arc::new(Mutex::new(base_mock()));
-    with_server(app(Arc::clone(&mock)), |client| async move {
-        let f = state_path.to_str().unwrap();
-        run_arg_err(&client, &sf("rollback", f)).await;
-        let mut st = new_state();
-        st.target_environment = Some(env_ref(E1));
-        save_state(&state_path, &st);
-        assert!(matches!(
-            run_err(&client, &sf(&format!("rollback --target {E2}"), f)).await,
-            CliError::StateFile(StateFileError::TargetMismatch { .. })
-        ));
-        for d in [E0, E1] {
-            run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
-        }
-        {
-            let store = UpgradeStateStore::new(Some(&state_path), cluster_a(), false).unwrap();
-            let held = store.lock_for_capture().unwrap();
+    with_server(
+        Router::new()
+            .fallback(handle_admin)
+            .with_state(Arc::clone(&mock)),
+        |client| async move {
+            let f = state_path.to_str().unwrap();
+            run_arg_err(&client, &sf("rollback", f)).await;
+            let mut st = new_state();
+            st.target_environment = Some(env_ref(E1));
+            save_state(&state_path, &st);
             assert!(matches!(
-                run_err(&client, &sf("rollback", f)).await,
-                CliError::StateFile(StateFileError::Locked { .. })
+                run_err(&client, &sf(&format!("rollback --target {E2}"), f)).await,
+                CliError::StateFile(StateFileError::TargetMismatch { .. })
             ));
-            let _ = run_ok(&client, &sf("rollback --dry-run", f)).await;
-            drop(held);
-        }
-        st.baseline_policy = Some(snap(Some(E0), false, &[(E0, Allowed, false)]));
-        save_state(&state_path, &st);
-        for d in [E0, E2] {
-            run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
-        }
-        st.baseline_policy = None;
-        st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
-        save_state(&state_path, &st);
-        run_arg_err(&client, &sf("rollback", f)).await;
-        let mut boot = new_state();
-        boot.baseline_policy = Some(SavedPolicySnapshot {
-            generation: 0,
-            ..snap(None, true, &[(E0, Deprecated, false)])
-        });
-        save_state(&state_path, &boot);
-        {
-            let mut g = mock.lock().await;
-            g.pools_501 = true;
-            for (e, s) in [(E0, "blocked"), (E1, "deprecated"), (E2, "blocked")] {
-                g.envs.insert(e.into(), (s.into(), true));
+            for d in [E0, E1] {
+                run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
             }
-            g.campaigns
-                .push(camp(CAMP_E1, "sandboxes", E1, E2, "rolling"));
-        }
-        let cmd = format!("rollback --target {E1} --default {E0}");
-        for bad in ["rollback", &format!("rollback --target {E1}")] {
-            run_arg_err(&client, &sf(bad, f)).await;
-        }
-        let warn_cmd =
-            format!("rollback --dry-run --default {E0} --abort-campaign {CAMP_E1} --json");
-        assert!(run_json(&client, &sf(&warn_cmd, f)).await["warnings"][0].is_string());
-        mock.lock().await.flip_cluster_after_campaigns = true;
-        assert!(matches!(
-            run_err(&client, &sf(&cmd, f)).await,
-            CliError::StateFile(StateFileError::ClusterMismatch { .. })
-        ));
-        assert!(mock.lock().await.mutations.is_empty());
-        {
-            let mut g = mock.lock().await;
-            g.cluster = (CLUSTER_A, "alpha-cluster");
-            g.bump_gen_on_first_write = true;
-        }
-        assert_api_status(&client, &sf(&cmd, f), 412).await;
-        let out = run_ok(&client, &sf(&cmd, f)).await;
-        assert!(
-            out.contains("Runtime upgrade rollback: COMPLETED")
-                && out.contains("legacy_unbound_allowed")
-        );
-        let envs = mock.lock().await.envs.clone();
-        for (e, exp) in [
-            (E0, ("allowed", false)),
-            (E1, ("blocked", true)),
-            (E2, ("blocked", true)),
-        ] {
-            assert_eq!(envs.get(e), Some(&(exp.0.into(), exp.1)));
-        }
-        {
-            let mut g = mock.lock().await;
-            g.default_env = None;
-            g.campaigns.clear();
-            g.envs.insert(E0.into(), ("deprecated".into(), false));
-            g.envs.insert(E1.into(), ("allowed".into(), false));
-            g.mutations.clear();
-        }
-        run_arg_err(&client, &sf(&cmd, f)).await;
-        let no_def = run_json(&client, &sf(&format!("rollback --target {E1} --json"), f)).await;
-        assert_eq!(no_def["policy"]["outcome"], "unchanged");
-    })
+            {
+                let store = UpgradeStateStore::new(Some(&state_path), cluster_a(), false).unwrap();
+                let held = store.lock_for_capture().unwrap();
+                assert!(matches!(
+                    run_err(&client, &sf("rollback", f)).await,
+                    CliError::StateFile(StateFileError::Locked { .. })
+                ));
+                let _ = run_ok(&client, &sf("rollback --dry-run", f)).await;
+                drop(held);
+            }
+            st.baseline_policy = Some(snap(Some(E0), false, &[(E0, Allowed, false)]));
+            save_state(&state_path, &st);
+            for d in [E0, E2] {
+                run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
+            }
+            (st.baseline_policy, st.saved_warm_pools) =
+                (None, vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)]);
+            save_state(&state_path, &st);
+            run_arg_err(&client, &sf("rollback", f)).await;
+            let mut boot = new_state();
+            boot.baseline_policy = Some(SavedPolicySnapshot {
+                generation: 0,
+                ..snap(None, true, &[(E0, Deprecated, false)])
+            });
+            save_state(&state_path, &boot);
+            {
+                let mut g = mock.lock().await;
+                g.pools_501 = true;
+                for (e, s) in [(E0, "blocked"), (E1, "deprecated"), (E2, "blocked")] {
+                    g.envs.insert(e.into(), (s.into(), true));
+                }
+                g.campaigns
+                    .push(camp(CAMP_E1, "sandboxes", E1, E2, "rolling"));
+            }
+            let cmd = format!("rollback --target {E1} --default {E0}");
+            for bad in ["rollback", &format!("rollback --target {E1}")] {
+                run_arg_err(&client, &sf(bad, f)).await;
+            }
+            let warn_cmd =
+                format!("rollback --dry-run --default {E0} --abort-campaign {CAMP_E1} --json");
+            assert!(run_json(&client, &sf(&warn_cmd, f)).await["warnings"][0].is_string());
+            mock.lock().await.flip_cluster_after_campaigns = true;
+            assert!(matches!(
+                run_err(&client, &sf(&cmd, f)).await,
+                CliError::StateFile(StateFileError::ClusterMismatch { .. })
+            ));
+            assert!(mock.lock().await.mutations.is_empty());
+            {
+                let mut g = mock.lock().await;
+                g.cluster = (CLUSTER_A, "alpha-cluster");
+                g.bump_gen_on_first_write = true;
+            }
+            assert_api_status(&client, &sf(&cmd, f), 412).await;
+            let out = run_ok(&client, &sf(&cmd, f)).await;
+            assert!(
+                out.contains("Runtime upgrade rollback: COMPLETED")
+                    && out.contains("legacy_unbound_allowed")
+            );
+            let envs = mock.lock().await.envs.clone();
+            for (e, exp) in [
+                (E0, ("allowed", false)),
+                (E1, ("blocked", true)),
+                (E2, ("blocked", true)),
+            ] {
+                assert_eq!(envs.get(e), Some(&(exp.0.into(), exp.1)));
+            }
+            {
+                let mut g = mock.lock().await;
+                g.default_env = None;
+                g.campaigns.clear();
+                g.envs.extend([
+                    (E0.into(), ("deprecated".into(), false)),
+                    (E1.into(), ("allowed".into(), false)),
+                ]);
+                g.mutations.clear();
+            }
+            run_arg_err(&client, &sf(&cmd, f)).await;
+            let no_def = run_json(&client, &sf(&format!("rollback --target {E1} --json"), f)).await;
+            assert_eq!(no_def["policy"]["outcome"], "unchanged");
+        },
+    )
     .await;
 }
 
@@ -517,9 +520,8 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4),
         saved_pool(POOL_TWIN, REL_TWIN, &sha_orig, 2),
     ];
-    let mut early_pol = saved_policy(2, 2048, 2, 8);
-    early_pol.enabled = false;
-    saved.saved_warm_pool_policies = vec![early_pol, saved_policy(4, 4096, 1, 4)];
+    saved.saved_warm_pool_policies = vec![saved_policy(2, 2048, 2, 8), saved_policy(4, 4096, 1, 4)];
+    saved.saved_warm_pool_policies[0].enabled = false;
     save_state(&state_path, &saved);
     let mut m = base_mock();
     (
@@ -530,8 +532,10 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         m.require_early_policy_disabled,
     ) = (7, true, true, true, true);
     m.reenable_pool_on_abort = Some(POOL_E1);
-    m.envs.insert(E0.into(), ("blocked".into(), true));
-    m.envs.insert(E2.into(), ("allowed".into(), false));
+    m.envs.extend([
+        (E0.into(), ("blocked".into(), true)),
+        (E2.into(), ("allowed".into(), false)),
+    ]);
     m.campaigns = vec![
         camp(CAMP_E1, "templates", E0, E1, "canary"),
         camp(CAMP_E2, "sandboxes", E0, E2, "rolling"),
@@ -548,20 +552,19 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         rel(REL_TWIN_E1, HASH_ORIG, &[]),
         rel(REL_E1, HASH_E1, &["latest", "drill-canary", &sha_e1]),
     ];
-    let mut auto_e1 = pool_row(POOL_E1, REL_E1, HASH_E1, 0, false);
-    auto_e1["managed_by"] = json!("autoscaler");
     m.pools = vec![
         pool_row(POOL_E0, REL_ORIG, HASH_ORIG, 1, true),
         pool_row(POOL_TWIN, REL_TWIN, HASH_ORIG, 2, true),
         pool_row(POOL_TWIN_E1, REL_TWIN_E1, HASH_ORIG, 2, true),
-        auto_e1,
+        pool_row(POOL_E1, REL_E1, HASH_E1, 0, false),
     ];
+    m.pools[3]["managed_by"] = json!("autoscaler");
     m.pool_policies = vec![
         policy_row(2, 2048, 2, 8, 4, false),
         policy_row(4, 4096, 1, 4, 2, true),
     ];
     let mock = Arc::new(Mutex::new(m));
-    with_server(app(Arc::clone(&mock)), |client| async move {
+    with_server(Router::new().fallback(handle_admin).with_state(Arc::clone(&mock)), |client| async move {
         let f = state_path.to_str().unwrap();
         let (dry, apply) = (
             sf("rollback --dry-run --strand --json", f),
@@ -605,21 +608,16 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_eq!(out(&p, "candidate_pool_fences"), ["planned"]);
         assert_eq!(out(&p, "warm_pools"), ["planned", "unchanged"]);
         assert_eq!(out(&p, "warm_pool_policies"), ["planned", "planned"]);
-        // First live attempt persists inferred candidate pool IDs separately from
-        // `created_warm_pool_ids`, disables Policy 0 early, then fails on `:retire` (`500`).
+        // First live attempt persists inferred pool IDs, disables Policy 0 early, then fails `:retire` (500).
         assert_api_status(&client, &apply, 500).await;
-        let mid_disk = state_json();
-        assert_eq!(mid_disk["created_warm_pool_ids"], json!([POOL_E1]));
-        assert_eq!(
-            mid_disk["rollback_inferred_pool_ids"],
-            json!([POOL_TWIN_E1, POOL_RACE_E1])
-        );
+        let md = state_json();
+        assert_eq!(md["created_warm_pool_ids"], json!([POOL_E1]));
+        assert_eq!(md["rollback_inferred_pool_ids"], json!([POOL_TWIN_E1, POOL_RACE_E1]));
         assert_eq!(
             out(&run_json(&client, &dry).await, "retention_tag_touches"),
             ["planned"]
         );
-        let retry_txt = run_ok(&client, &sf("rollback --dry-run --strand", f)).await;
-        assert!(retry_txt.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")));
+        assert!(run_ok(&client, &sf("rollback --dry-run --strand", f)).await.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")));
         let a = run_json(&client, &apply).await;
         assert_eq!(a["complete"].as_bool(), Some(true));
         assert_eq!(a["policy"]["outcome"].as_str(), Some("applied"));
@@ -629,9 +627,8 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_eq!(out(&a, "candidate_pool_fences"), ["applied"]);
         assert_eq!(out(&a, "warm_pools"), ["applied", "applied"]);
         assert_eq!(out(&a, "warm_pool_policies"), ["unchanged", "applied"]);
-        let end_disk = state_json();
-        assert_eq!(end_disk["created_warm_pool_ids"], json!([POOL_E1]));
-        assert!(end_disk.get("rollback_inferred_pool_ids").is_none());
+        let ed = state_json();
+        assert_eq!((&ed["created_warm_pool_ids"], ed.get("rollback_inferred_pool_ids")), (&json!([POOL_E1]), None));
         let g = mock.lock().await;
         assert_eq!(
             g.campaigns.iter().find(|c| c.0 == CAMP_E2).unwrap().4,
@@ -643,10 +640,8 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         );
         assert_eq!(calls.join("\n"), expected_calls);
         let m = &g.mutations;
-        assert_eq!(m[7].1["expected_current_release_id"], json!(REL_E1));
-        assert_eq!(m[8].1["expected_current_release_id"], json!(REL_E1));
-        assert_eq!(m[10].1["enabled"], json!(false));
-        assert_eq!(m[15].1["template_release_id"], json!(REL_E1));
+        assert_eq!((&m[7].1["expected_current_release_id"], &m[8].1["expected_current_release_id"]), (&json!(REL_E1), &json!(REL_E1)));
+        assert_eq!((&m[10].1["enabled"], &m[15].1["template_release_id"]), (&json!(false), &json!(REL_E1)));
         assert_eq!((&m[15].1["vcpu"], &m[15].1["target_ready_slots"]), (&json!(4), &json!(0)));
         assert_eq!(m[18].1["expected_current_release_id"], json!(REL_ORIG));
         assert_eq!((&m[19].1["enabled"], &m[19].1["reset_disk_io_to_default"]), (&json!(true), &json!(true)));
@@ -714,12 +709,11 @@ fn rollback_pools_guards_and_policy_only_warning() {
     assert!(check(&st).is_err());
     st.release_environments.insert(uid(REL_ORIG), env_ref(E0));
     check(&st).unwrap();
-    let mut ns_pool = saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4);
-    ns_pool.namespace = Some("other-ns".into());
-    st.saved_warm_pools = vec![ns_pool];
-    let mut ns_w = Vec::new();
-    let _ = plan_warm_pools(&st, &sc, &[], &live, &mut ns_w);
-    assert!(ns_w.iter().any(|w| w.contains("namespace")));
+    st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
+    st.saved_warm_pools[0].namespace = Some("other-ns".into());
+    let mut w = Vec::new();
+    let _ = plan_warm_pools(&st, &sc, &[], &live, &mut w);
+    assert!(w.iter().any(|m| m.contains("namespace")));
     let te = |t, r, prev, outcome| TagRollbackEntry {
         saved: saved_tag(t, r),
         previous_release_id: prev,
@@ -768,9 +762,8 @@ fn rollback_pools_guards_and_policy_only_warning() {
     };
     rep.block_unprotected_retention_policies(&cands, &cands, &rels, &BTreeSet::new());
     assert_eq!(pols(&rep), (Planned, Unchanged));
-    let mut rels_extra = rels.clone();
-    rels_extra[2].tags.push("keep-me".into());
-    rep.block_unprotected_retention_policies(&cands, &cands, &rels_extra, &BTreeSet::new());
+    rels[2].tags.push("keep-me".into());
+    rep.block_unprotected_retention_policies(&cands, &cands, &rels, &BTreeSet::new());
     assert_eq!(pols(&rep), (Blocked, Unchanged));
     let failed = BTreeSet::from([("seed".parse().unwrap(), HASH_ORIG.into())]);
     assert_eq!(
@@ -779,13 +772,12 @@ fn rollback_pools_guards_and_policy_only_warning() {
         1
     );
     assert_eq!(rep.temporary_template_tags[1].outcome, Unchanged);
-    let mut pw = Vec::new();
+    w.clear();
     let cs = CampaignScope {
         allow_unrecorded_twin_digest: true,
         allow_candidate_fences: true,
         earliest_target_campaign_ts: None,
     };
-    warn_policy_only_untagged_pools(&new_state(), cs, &sc, &rels, &live, &mut pw);
-    assert_eq!(pw.len(), 1);
-    assert!(pw[0].contains("policy-only capture"));
+    warn_policy_only_untagged_pools(&new_state(), cs, &sc, &rels, &live, &mut w);
+    assert!(w.len() == 1 && w[0].contains("policy-only capture"));
 }
