@@ -52,6 +52,7 @@ mod execution_rows;
 mod node_inventory;
 mod pod_placement;
 mod pod_tracking;
+pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
 mod pool_template_lock;
 mod restore_lease;
 mod restore_source;

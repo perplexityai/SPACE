@@ -504,7 +504,15 @@ impl K8sStore {
                             authorization_id,
                         })
                     }
-                    _ => None,
+                    (None, None, None) => None,
+                    _ => {
+                        return Err(SubstrateError::Failed {
+                            message: format!(
+                                "execution generation {generation} has partially populated stopped \
+                                 runtime upgrade metadata"
+                            ),
+                        });
+                    }
                 };
                 Ok(StoppedRuntimeUpgradeClaim {
                     generation,

@@ -342,10 +342,12 @@ impl KubernetesSubstrate {
         // execution's record carries, so that execution is kept, not retired,
         // and this attempt stops here: the node's outcome for the operation is
         // read again by the upgrade's retry, or the owed backup is enqueued by
-        // the next activation, never inferred from the pod this deleted.
+        // the next activation, never inferred from the pod this deleted. Both
+        // the recorded-upgrade check and retirement run in one fenced
+        // transaction so a concurrent takeover can't slip between them.
         match self
             .store
-            .keep_recorded_upgrade_after_stale_pod(
+            .cleanup_stale_pod_after_create_error(
                 sandbox.id,
                 claim.row.generation,
                 claim.row.activation_attempt_id,
@@ -353,30 +355,25 @@ impl KubernetesSubstrate {
             )
             .await?
         {
-            pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::StalePodRecordedUpgradeOutcome::Reset => {
-                return Err(SubstrateError::Unavailable {
+            crate::store::StalePodCreateErrorCleanup::KeptRecordedUpgrade => {
+                Err(SubstrateError::Unavailable {
                     message: format!(
                         "sandbox {}'s runtime upgrade pod {} was stale after its create's answer was \
                          lost and is deleted; its execution keeps the upgrade's record; retry",
                         sandbox.id, claim.row.pod_name
                     ),
-                });
+                })
             }
-            pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::StalePodRecordedUpgradeOutcome::FenceMismatch => {
-                return Err(SubstrateError::Conflict {
+            crate::store::StalePodCreateErrorCleanup::FenceMismatch => {
+                Err(SubstrateError::Conflict {
                     message: format!(
                         "sandbox {}'s execution changed before stale pod {} cleanup",
                         sandbox.id, claim.row.pod_name
                     ),
-                });
+                })
             }
-            pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::StalePodRecordedUpgradeOutcome::NoUpgradeRecorded => {}
+            crate::store::StalePodCreateErrorCleanup::Retired => Ok(true),
         }
-        let _ = self
-            .store
-            .cleanup_replaced_pod_tracking_if_generation(sandbox.id, claim.row.generation)
-            .await?;
-        Ok(true)
     }
 
     /// Whether `sandbox`'s restore plan resolves, which names a source node or
