@@ -19,8 +19,8 @@ use crate::{
 
 pub(crate) mod build_runner;
 pub(crate) mod guards;
-mod records;
 pub(crate) mod rebuild;
+mod records;
 mod state;
 pub(crate) use state::StateFileError;
 use state::{

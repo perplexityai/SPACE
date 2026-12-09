@@ -1,10 +1,7 @@
 //! Admin API retry helpers, retention floors, and policy guards/restoration.
 use super::*;
-use crate::admin_client::warm_pool_retire_url;
-use jiff::Timestamp;
-use pplx_space_execution_spec::DiskIoLimits;
-use reqwest::RequestBuilder;
-use serde::de::DeserializeOwned as De;
+use {crate::admin_client::warm_pool_retire_url, serde::de::DeserializeOwned as De};
+use {jiff::Timestamp, pplx_space_execution_spec::DiskIoLimits, reqwest::RequestBuilder};
 pub(super) const TRANSIENT_RETRIES: usize = 3;
 pub(super) const POL_P: &str = "/warm-pool-policies";
 type HashPair = (Option<ContentHash>, Option<ContentHash>);
@@ -16,12 +13,32 @@ pub(super) type OptDl<'a> = Option<GetDl<'a>>;
 pub(super) type PolPair = (SavedWarmPoolPolicy, SavedWarmPoolPolicy);
 pub(super) type PolWrite<'a> = (String, PolPair, OptDl<'a>);
 pub(super) type WPol = WireWarmPoolPolicy;
+#[derive(Deserialize)]
+struct RawWPol {
+    #[serde(default)]
+    runtime: String,
+    updated_at: String,
+    #[serde(flatten)]
+    wire: crate::runtime::upgrade::records::WireWarmPoolPolicy,
+}
 #[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "RawWPol")]
 pub(super) struct WireWarmPoolPolicy {
     pub(super) runtime: String,
     pub(super) updated_at: String,
-    #[serde(flatten)]
     pub(super) spec: SavedWarmPoolPolicy,
+}
+impl TryFrom<RawWPol> for WireWarmPoolPolicy {
+    type Error = String;
+    fn try_from(r: RawWPol) -> Result<Self, String> {
+        let (runtime, updated_at) = (r.runtime, r.updated_at);
+        let spec = r.wire.into_saved().map_err(|e| e.to_string())?;
+        Ok(Self {
+            runtime,
+            updated_at,
+            spec,
+        })
+    }
 }
 impl WireWarmPoolPolicy {
     pub(super) fn matches_fc(&self, tpl: &str, v: u32, m: u32) -> bool {
@@ -50,8 +67,10 @@ pub(super) async fn fetch_disk_io_caps(ctx: Ctx<'_>, skip: bool) -> Res<(u64, u6
 }
 pub(super) fn is_transient_error(err: &CliError) -> bool {
     let ok_b = |b: &str| {
-        let v = serde_json::from_str::<Value>(b).ok()?;
-        v.get("retryable")?.as_bool()
+        serde_json::from_str::<Value>(b)
+            .ok()?
+            .get("retryable")?
+            .as_bool()
     };
     let is_api = matches!(err, CliError::Api { status: 408 | 429 | 500..=599, body } if ok_b(body) != Some(false));
     matches!(err, CliError::Transport(_)) || is_api
@@ -101,7 +120,7 @@ impl RebuildCtx<'_> {
         s.rebuild.temp_policy_restores.entry(k.clone()).or_insert(r);
         s.rebuild.pending_policy_specs.insert(k.clone(), w.clone());
         self.save_state(s)?;
-        let up: WireWarmPoolPolicy = self.put_dl(POL_P, &w.to_restore_request(), d).await?;
+        let up: WireWarmPoolPolicy = self.put_dl(POL_P, &w.to_upsert_body(), d).await?;
         s.rebuild.pending_policy_specs.remove(&k);
         let revs = &mut s.rebuild.policy_written_revisions;
         revs.insert(k, up.updated_at.clone());
@@ -142,10 +161,8 @@ pub(super) fn check_pol_rev(c: Ctx<'_>, st: &UpgradeState, k: &str, live: PolHit
     let Some(rest) = rb.temp_policy_restores.get(k) else {
         return Ok(false);
     };
-    let (wr, p_sp) = (
-        rb.policy_written_revisions.get(k),
-        rb.pending_policy_specs.get(k),
-    );
+    let wr = rb.policy_written_revisions.get(k);
+    let p_sp = rb.pending_policy_specs.get(k);
     let u = live.map_or("none", |l| &l.updated_at);
     let ok_l = |l: &WPol| wr.map_or(l.spec == *rest, |e| *u == *e);
     let auto_ok = live.map_or(!rest.enabled && wr.is_none(), ok_l);
@@ -196,7 +213,7 @@ pub(super) async fn apply_guards(c: Ctx<'_>, s: &mut UpgradeState, a: GuardIn<'_
 pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bool) -> Res<()> {
     use crate::runtime::upgrade::StateFileError::ClusterMismatch;
     let is_cm = |e: &CliError| matches!(e, CliError::StateFile(ClusterMismatch { .. }));
-    let pj = &st.pending_build_jobs;
+    let pj = &st.pending_builds;
     let active = pj.iter().any(|j| !j.drill && j.terminal_state.is_none());
     let revert = !ok && !st.rebuild.pending_latest_rollbacks.is_empty();
     let restore = !st.rebuild.temp_policy_restores.is_empty() && !active;
@@ -272,7 +289,7 @@ type RestOne<'a> = (&'a str, &'a SavedWarmPoolPolicy, PolHit<'a>);
 async fn restore_one(ctx: Ctx<'_>, st: &mut UpgradeState, (k, p, hit): RestOne<'_>) -> Res<()> {
     if !(hit.is_none() && !p.enabled) && !hit.is_some_and(|l| l.spec == *p) {
         sync_pol_rev(ctx, st, (k, hit)).await?;
-        let _: WireWarmPoolPolicy = ctx.put_dl(POL_P, &p.to_restore_request(), None).await?;
+        let _: WireWarmPoolPolicy = ctx.put_dl(POL_P, &p.to_upsert_body(), None).await?;
     }
     st.rebuild.pending_policy_specs.remove(k);
     st.rebuild.policy_written_revisions.remove(k);

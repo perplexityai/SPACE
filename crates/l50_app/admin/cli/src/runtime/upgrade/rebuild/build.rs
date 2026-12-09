@@ -1,12 +1,9 @@
 //! System-template builds, release resolution, and `:latest` tag promotion.
-use super::super::build_runner::{BuildEnvelope, extract_conflict_job_id};
-use super::super::guards as ug;
-use super::*;
+use super::{super::build_runner::*, super::guards as ug, *};
 use crate::admin_client::interpret_response;
 use JobState::{Failed, Pending, PublishFailed, Running, Succeeded, Unspecified};
-use jiff::{SignedDuration, Timestamp};
 use pplx_space_template_model::{TemplateBuildJobState as JobState, TemplateReference};
-use reqwest::{RequestBuilder, StatusCode};
+use {jiff::SignedDuration, jiff::Timestamp, reqwest::RequestBuilder, reqwest::StatusCode};
 type BuildArg = (SystemTemplate, Option<ContentHash>, Duration);
 type RelCtx<'a> = (RelRows<'a>, &'a UpgradeState);
 pub(super) fn fmt_dur(d: Duration) -> String {
@@ -21,13 +18,13 @@ fn is_live_state(s: JobState) -> bool {
     matches!(s, Pending | Running | Unspecified)
 }
 fn is_reservation_conflict(body: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return true;
-    };
     let k = |d: &Value| d.get("key").and_then(Value::as_str) == Some("reserved_at");
-    let arr = v.get("details").and_then(Value::as_array);
     let c_ok = ug::error_is_retryable_conflict(body) || extract_conflict_job_id(body).is_some();
-    c_ok || arr.is_some_and(|x| x.iter().any(k))
+    c_ok || serde_json::from_str::<Value>(body).map_or(true, |v| {
+        v.get("details")
+            .and_then(Value::as_array)
+            .is_some_and(|x| x.iter().any(k))
+    })
 }
 type ActIn<'a> = (SystemTemplate, BuildRunId, OptDl<'a>);
 async fn has_active_build(c: Ctx<'_>, (tpl, id, dl): ActIn<'_>) -> Res<bool> {
@@ -49,14 +46,14 @@ fn reg_job(st: &mut UpgradeState, j: PJob) {
     st.upsert_pending_build(j);
 }
 fn drop_job(st: &mut UpgradeState, k: Uuid) {
-    st.pending_build_jobs.retain(|j| j.idempotency_key != k);
+    st.pending_builds.retain(|j| j.idempotency_key != k);
     st.rebuild.pending_job_keys.remove(&k);
 }
 pub(super) async fn clear_pend(c: Ctx<'_>, st: &mut UpgradeState, t: SystemTemplate) -> Res<()> {
     let tail = |r: &str| extract_conflict_job_id(r.split_once(": ")?.1);
     let err_j = |r: &str| extract_conflict_job_id(r).or_else(|| tail(r));
-    let is_t = |j: &PJob| j.terminal_state.is_none() && j.template == t;
-    for j in st.pending_build_jobs.iter().filter(|j| is_t(j)) {
+    let is_t = |j: &PJob| j.terminal_state.is_none() && j.template_name == t;
+    for j in st.pending_builds.iter().filter(|j| is_t(j)) {
         let Some(jid) = j.job_id.or_else(|| j.error.as_deref().and_then(err_j)) else {
             let k = j.idempotency_key;
             return unsup!("pending {t} {k} lacks job_id; run `build --clear-pending`");
@@ -64,8 +61,8 @@ pub(super) async fn clear_pend(c: Ctx<'_>, st: &mut UpgradeState, t: SystemTempl
         let done = j.content_hash.is_some() || !has_active_build(c, (t, jid, None)).await?;
         chk!(done, unsup!("pending {t} build is still active"));
     }
-    st.pending_build_jobs.retain(|j| !is_t(j));
-    let pbs = &st.pending_build_jobs;
+    st.pending_builds.retain(|j| !is_t(j));
+    let pbs = &st.pending_builds;
     let act = |j: &PJob| j.terminal_state.is_none();
     let is_live = |k: &Uuid| pbs.iter().any(|j| act(j) && &j.idempotency_key == k);
     st.rebuild.pending_job_keys.retain(is_live);
@@ -76,7 +73,7 @@ type JobIn<'a> = (SysEnv, Option<TemplateReference>, RelRows<'a>);
 fn new_job(((tpl, env), base, rels): JobIn<'_>) -> PJob {
     let ok = |r: &&RelRow| r.template_name.as_str() == tpl.as_str() && r.is_firecracker();
     let pr: Vec<_> = rels.iter().filter(ok).map(|r| r.id).collect();
-    let j = json!({ "idempotency_key": Uuid::now_v7(), "template": tpl, "environment": env, "base": base, "force": true, "submitted_at": Timestamp::now().to_string(), "prior_release_ids": pr });
+    let j = json!({ "idempotency_key": Uuid::now_v7(), "template_name": tpl, "environment": env, "base": base, "force": true, "submitted_at": Timestamp::now().to_string(), "prior_release_ids": pr });
     serde_json::from_value(j).expect("valid PendingBuildJob")
 }
 pub(super) async fn send_dl(c: Ctx<'_>, req: RequestBuilder, (dl, t): GetDl<'_>) -> Res<String> {
@@ -123,9 +120,9 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
     let dt: OptDl<'_> = Some((dl, &b_tmo));
     let br = base_hash.map(|h| format!("seed@{h}").parse()).transpose();
     let base: Option<TemplateReference> = br.map_err(|e| CliError::Argument(format!("{e}")))?;
-    let is_act = |j: &&PJob| j.terminal_state.is_none() && j.template == tpl && !j.drill;
+    let is_act = |j: &&PJob| j.terminal_state.is_none() && j.template_name == tpl && !j.drill;
     let ok_r = |e: &PJob| (e.environment, &e.base) == (env, &base) && e.publish_tags.is_empty();
-    let (mut pending, mut resumed) = match st.pending_build_jobs.iter().find(is_act).cloned() {
+    let (mut pending, mut resumed) = match st.pending_builds.iter().find(is_act).cloned() {
         Some(ex) if ok_r(&ex) => (ex, true),
         Some(ex) => return unsup!("unfinished {tpl} build ({}) conflicts", ex.environment),
         None => {
@@ -173,7 +170,7 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
                 pending.error = Some(body.clone());
                 st.upsert_pending_build(pending);
                 ctx.save_state(st)?;
-                return Err(ug::api_err(409, body));
+                return Err(ug::api_error(409, body));
             }
             Err(err) => {
                 drop_job(st, pending.idempotency_key);
@@ -197,18 +194,16 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
             let (Succeeded, Some(ch)) = (bst, status.content_hash) else {
                 if matches!(bst, Failed | PublishFailed) {
                     _ = (drop_job(st, pkey), ctx.save_state(st)?);
-                    let error = status.error.unwrap_or_else(|| "no error detail".into());
-                    let (job_id, content_hash) = (job_id.to_string(), status.content_hash);
+                    let err = status.error.unwrap_or_else(|| "no error detail".into());
+                    let (jid, ch) = (job_id.to_string(), status.content_hash);
                     return Err(CliError::Build {
-                        job_id,
+                        job_id: jid,
                         state: bst,
-                        content_hash,
-                        error,
+                        content_hash: ch,
+                        error: err,
                     });
                 }
-                return Err(CliError::Decode(format!(
-                    "{tpl} {job_id} unexpected state {bst}"
-                )));
+                return Err(CliError::Decode(format!("{tpl} {job_id} state {bst}")));
             };
             pending.content_hash = Some(ch);
             st.upsert_pending_build(pending.clone());
@@ -216,18 +211,15 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
         }
     };
     let after: Vec<_> = ctx.get_opt("/template-releases", dt).await?;
-    let release_id = pick_rel((tpl.as_str(), content_hash), &pending, (&after, st))?;
+    let rid = pick_rel((tpl.as_str(), content_hash), &pending, (&after, st))?;
     drop_job(st, pkey);
-    let rel = mk_rel(
-        tpl.as_str(),
-        ((release_id, content_hash), (env, base_hash), true),
-    );
+    let rel = mk_rel(tpl.as_str(), ((rid, content_hash), (env, base_hash), true));
     _ = (record_rebuilt_release(st, rel.clone()), ctx.save_state(st)?);
     Ok((job_id, rel))
 }
 type PostIn<'a> = (&'a PJob, Instant);
 async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<BuildRunId> {
-    let (tpl, idem) = (j.template, j.idempotency_key.to_string());
+    let (tpl, idem) = (j.template_name, j.idempotency_key.to_string());
     let bp = format!("/system-templates/{tpl}/builds");
     let url = ctx.client.admin_url(bp);
     let tmo = || format!("timed out submitting {tpl} build");
@@ -253,7 +245,7 @@ async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<Buil
                     ctx.sleep(BUILD_POLL.min(r)).await?;
                     continue;
                 }
-                return Err(ug::api_err(409, body));
+                return Err(ug::api_error(409, body));
             }
             Err(err) => {
                 let is_4xx = matches!(&err, CliError::Api { status, .. } if *status < 500);
@@ -309,12 +301,12 @@ async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn
                     continue;
                 }
                 drop_rb = !ambig;
-                break Err(ug::api_err(409, body));
+                break Err(ug::api_error(409, body));
             }
             Err(CliError::Api { status: 412, body }) => {
                 let ok = ambig && live_lat(ctx, tpl).await?.map(|x| x.0) == Some(target);
                 drop_rb = !ambig;
-                break ok.then_some(target).ok_or_else(|| ug::api_err(412, body));
+                break ok.then_some(target).ok_or_else(|| ug::api_error(412, body));
             }
             Err(err) if is_amb(&err) => {
                 ambig = true;
@@ -365,7 +357,7 @@ pub(super) async fn revert_latest_tag(c: Ctx<'_>, s: &mut UpgradeState, a: RevIn
         Err(CliError::Api { status: 412, body }) => {
             let lat = live_lat(c, t).await?;
             let ok = lat.is_some_and(|x| x.0 != e.promoted_release_id);
-            chk!(ok, Err(ug::api_err(412, body)));
+            chk!(ok, Err(ug::api_error(412, body)));
         }
         Err(err) => return Err(err),
     }

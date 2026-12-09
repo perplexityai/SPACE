@@ -380,22 +380,19 @@ pub(super) async fn fence_releases(
                 };
                 let body = build_pool_fence_body(release, &shape);
                 let key = (release.id, vcpu, memory_mib);
-                let same = |x: &FencedPoolShape| {
-                    (x.template_release_id, x.vcpu, x.memory_mib) == key
-                };
-                ctx.update_state(|state| {
-                    if !state.fenced_pool_shapes.iter().any(same) {
-                        state.fenced_pool_shapes.push(shape);
+                let same =
+                    |x: &FencedPoolShape| (x.template_release_id, x.vcpu, x.memory_mib) == key;
+                ctx.update_state(|st| {
+                    if !st.fenced_pool_shapes.iter().any(same) {
+                        st.fenced_pool_shapes.push(shape);
                     }
                 })?;
-                let raw = ctx
-                    .client
-                    .send(ctx.client.http.put(&warm_pools_url).json(&body))
-                    .await?;
+                let req = ctx.client.http.put(&warm_pools_url).json(&body);
+                let raw = ctx.client.send(req).await?;
                 let pid_f = |v: Value| v.get("id")?.as_str()?.parse().ok();
                 if let Some(pid) = serde_json::from_str(&raw).ok().and_then(pid_f) {
-                    ctx.update_state(|state| {
-                        for x in state.fenced_pool_shapes.iter_mut().filter(|x| same(x)) {
+                    ctx.update_state(|st| {
+                        for x in st.fenced_pool_shapes.iter_mut().filter(|x| same(x)) {
                             x.pool_id = Some(pid);
                         }
                     })?;

@@ -1,17 +1,17 @@
 //! `space-admin-cli runtime upgrade rebuild-templates` orchestration.
-use super::build_runner::{PendingBuildJob as PJob, parse_duration_arg};
-use super::guards::{FencedPoolShape, SavedLatestRelease, SavedWarmPoolPolicy};
-use super::guards::{TemplateReleaseRow as RelRow, api_err, jout};
-use super::state::{PolicyEnvironmentState, StateFileLock};
-use super::{ClusterIdentity, UpgradePolicyEnvironment as PolEnv};
+use super::guards::{TemplateReleaseRow as RelRow, api_error as api_err};
+use super::records::{FencedPoolShape, PendingBuildJob as PJob, SavedTemplateTag};
+use super::records::{SavedWarmPoolConfig, SavedWarmPoolPolicy, parse_duration_arg};
+use super::{ClusterIdentity, UpgradePolicyEnvironment as PolEnv, state::*};
 use super::{UpgradeState, UpgradeStateStore, decode, short_ref};
 use crate::admin_client::{AdminClient, CliError, WarmPoolConfigResponse as PoolCfg};
-use pplx_space_content_digest::ContentHash;
-use pplx_space_execution_spec::EnvironmentReference as Env;
 use {clap::Args, clap::ValueEnum, comfy_table::Table, comfy_table::presets::UTF8_FULL_CONDENSED};
-use {pplx_space_template_model::*, serde::Deserialize, serde::Serialize, uuid::Uuid};
-use {serde_json::Value, serde_json::json, std::collections::*, std::fmt};
-use {std::path::*, std::str::FromStr, tokio::sync::watch, tokio::time::*};
+use {
+    pplx_space_content_digest::ContentHash, pplx_space_execution_spec::EnvironmentReference as Env,
+};
+use {pplx_space_template_model::*, serde::*, serde_json::Value, serde_json::json};
+use {std::collections::*, std::fmt, std::path::*, std::str::FromStr, tokio::sync::watch};
+use {tokio::time::*, uuid::Uuid};
 mod build;
 mod guards;
 mod pools;
@@ -24,9 +24,15 @@ type RelRows<'a> = &'a [RelRow];
 type PoolRows<'a> = &'a [PoolCfg];
 type PolRows<'a> = &'a [WireWarmPoolPolicy];
 type SigRx = watch::Receiver<Option<&'static str>>;
-type LiveQuad = (Vec<RelRow>, String, Vec<PoolCfg>, Vec<WireWarmPoolPolicy>);
+type LiveTriple = (Vec<RelRow>, Vec<PoolCfg>, Vec<WireWarmPoolPolicy>);
 type LatSet = BTreeSet<String>;
-type SnapData = (LiveQuad, (u64, u64), Vec<CustomManualDiskIoEntry>);
+type SnapData = (LiveTriple, (u64, u64), Vec<CustomManualDiskIoEntry>);
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SavedLatestRelease {
+    pub(super) release_id: Uuid,
+    pub(super) content_hash: ContentHash,
+}
 const fn poll_dur(s: u64) -> Duration {
     Duration::from_millis(if cfg!(test) { 2 } else { s * 1000 })
 }
@@ -139,7 +145,7 @@ impl UpgradeState {
     pub(in crate::runtime::upgrade) fn pending_rebuild_hint(&self) -> Option<String> {
         let ks = &self.rebuild.pending_job_keys;
         let f = |j: &&PJob| j.terminal_state.is_none() && ks.contains(&j.idempotency_key);
-        let j = self.pending_build_jobs.iter().find(f);
+        let j = self.pending_builds.iter().find(f);
         chk!(self.rebuild.has_pending_recovery() || j.is_some(), None);
         let te = self.target_environment;
         let h = te.map_or_else(String::new, |e| format!(" --environment {e}"));
@@ -161,9 +167,7 @@ pub(super) fn env_for(st: &UpgradeState, id: Uuid, ver_only: bool) -> Option<Env
     st.release_environments.get(&id).copied().or_else(fb)
 }
 pub(super) fn prior_latest_for<'a>(s: &'a UpgradeState, t: &str) -> Option<&'a SavedLatestRelease> {
-    let k = TemplateName::parse(t).ok();
-    let fb = || s.prior_latest_releases.as_ref()?.get(&k?);
-    s.rebuild.run_incumbents.get(t).or_else(fb)
+    s.rebuild.run_incumbents.get(t)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -216,14 +220,12 @@ impl RebuildCtx<'_> {
         let err = || c.mismatch(s.path(), cl.id, Some(cl.name.clone())).into();
         (c.id == cl.id).then_some(()).ok_or_else(err)
     }
-    async fn fetch_live(&self, dl: OptDl<'_>) -> Res<LiveQuad> {
+    async fn fetch_live(&self, dl: OptDl<'_>) -> Res<LiveTriple> {
         let r = self.get_opt("/template-releases", dl).await?;
-        let u = self.client.admin_url("/warm-pools");
-        let mut mk = || self.client.http.get(&u);
-        let raw = self.retry(false, dl, &mut mk).await?;
+        let wp = self.get_opt("/warm-pools", dl).await?;
         let pols = self.get_opt("/warm-pool-policies", dl).await?;
         self.reconfirm_dl(dl).await?;
-        Ok((r, raw.clone(), decode(&raw, "/warm-pools")?, pols))
+        Ok((r, wp, pols))
     }
 }
 impl AdminClient {
@@ -255,7 +257,7 @@ impl AdminClient {
         let loaded = store.load_with_lock(lock.as_ref())?;
         let mut state = loaded.unwrap_or_else(|| UpgradeState::new(&cluster));
         state.bind_target(store.path(), store.is_custom_path(), args.environment)?;
-        let pj = &state.pending_build_jobs;
+        let pj = &state.pending_builds;
         let ok_d = state.drill_release_ids.is_empty()
             && !pj.iter().any(|j| j.terminal_state.is_none() && j.drill);
         chk! { ok_d, unsup!("unfinished --drill build in state") }
@@ -295,18 +297,21 @@ impl AdminClient {
         }
         let caps = fetch_disk_io_caps(&ctx, custom_io.is_empty()).await?;
         let live = ctx.fetch_live(None).await?;
-        if let Err(e) = pools::check_no_encryptable_manual(&live.2, &target_templates) {
+        if let Err(e) = pools::check_no_encryptable_manual(&live.1, &target_templates) {
             abort_rec(&mut state).await?;
             return Err(e);
         }
         state.capture_baseline_policy(policy.to_saved_snapshot());
-        let live_lat = capture_snaps(&mut state, (&live.0, &live.1, &live.3), &target_templates)?;
+        let live_lat = capture_snaps(&mut state, (&live.0, &live.1, &live.2), &target_templates)?;
         let rolls = &state.rebuild.pending_latest_rollbacks;
         let miss = |&n: &&String| !live_lat.contains(n) && !rolls.contains_key(n);
         let m_t = target_templates.iter().find(miss);
         m_t.map_or(Ok(()), |n| unsup!("template {n:?} has no existing :latest"))?;
         (!args.dry_run).then(|| state.rebuild.completed = false);
         ctx.save_state(&state)?;
+        let jout = |v: Value| {
+            serde_json::to_string_pretty(&v).map_err(|e| CliError::Decode(e.to_string()))
+        };
         let fmt_out = |(v, txt)| if args.json { jout(v) } else { Ok(txt) };
         let mut snap = (live, caps, custom_io);
         let outcome = run_pipeline(&ctx, &mut state, &mut snap).await;
@@ -330,7 +335,7 @@ impl AdminClient {
 type PipeOut = Res<(Value, String)>;
 async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapData) -> PipeOut {
     let args = ctx.args;
-    let ((init_rels, _, init_pools, init_pols), caps, custom_io) = snap;
+    let ((init_rels, init_pools, init_pols), caps, custom_io) = snap;
     let (orig_pols, rc) = (init_pols.clone(), (&init_rels[..], &*state));
     let extras = resolve_ext(&args.extra_rebuilt_specs, args.environment, rc)?;
     let kv = |e: &RebuiltTemplateRelease| (e.template_name.clone(), e.content_hash);
@@ -344,8 +349,8 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
     for sys in [SystemTemplate::Seed, SystemTemplate::CodeRuntime] {
         ctx.check_interrupted()?;
         let (name, base) = (sys.to_string(), seed_hash);
-        let is_act = |j: &PJob| j.terminal_state.is_none() && j.template == sys;
-        let has_pend = state.pending_build_jobs.iter().any(is_act);
+        let is_act = |j: &PJob| j.terminal_state.is_none() && j.template_name == sys;
+        let has_pend = state.pending_builds.iter().any(is_act);
         let ok = |r: &&RebuiltTemplateRelease| {
             let k = (&r.template_name, r.environment, r.base_content_hash);
             !has_pend && live_ids.contains(&r.release_id) && k == (&name, args.environment, base)
@@ -359,10 +364,8 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         } else if let Some(r) = state.rebuild.rebuilt_releases.iter().rfind(ok).cloned() {
             r
         } else if args.dry_run {
-            mk_rel(
-                &name,
-                ((Uuid::nil(), zero), (args.environment, base), false),
-            )
+            let nil = (Uuid::nil(), zero);
+            mk_rel(&name, (nil, (args.environment, base), false))
         } else {
             let (jid, r) = build_tpl(ctx, state, (sys, base, args.build_timeout)).await?;
             (job_ids.insert(r.template_name.clone(), jid), r).1
@@ -380,7 +383,7 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
     }
     check_pending_upserts(state, &rebuilt, args.dry_run)?;
     if !args.dry_run {
-        (*init_rels, _, *init_pools, *init_pols) = ctx.fetch_live(None).await?;
+        (*init_rels, *init_pools, *init_pols) = ctx.fetch_live(None).await?;
         let gc = ((&init_rels[..], &mut init_pols[..]), (&cands, &mut floors));
         policy_guards.extend(apply_guards(ctx, state, gc).await?);
     }
@@ -393,7 +396,7 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
     let seeds = apply_seeds(ctx, state, (&(pre_rpp, io_p, sc), &rebuilt)).await?;
     if !args.dry_run {
         let pl_tmo = || "timed out refreshing warm-pool inventory".to_string();
-        (_, _, *init_pools, *init_pols) = ctx.fetch_live(Some((dl, &pl_tmo))).await?;
+        (_, *init_pools, *init_pols) = ctx.fetch_live(Some((dl, &pl_tmo))).await?;
     }
     let live_rpp = (&init_rels[..], &init_pools[..], &init_pols[..]);
     let (pool_actions, waits) = stage_pools(ctx, state, (live_rpp, &rebuilt, dl)).await?;
@@ -409,8 +412,7 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
                     .pending_latest_rollbacks
                     .get(name)
                     .map(|e| e.previous_release_id);
-                let prev = rb.run_incumbents.get(name).map(|s| s.release_id).or(fb);
-                let Some(prev) = prev else {
+                let Some(prev) = rb.run_incumbents.get(name).map(|s| s.release_id).or(fb) else {
                     return unsup!("missing :latest for {name}");
                 };
                 let act = promote_tag(ctx, state, (name, rel, prev)).await?;
@@ -460,32 +462,54 @@ async fn wait_for_shutdown_signal() -> &'static str {
     let _ = tokio::signal::ctrl_c().await;
     "SIGINT"
 }
-type SnapIn<'a> = (RelRows<'a>, &'a str, PolRows<'a>);
+type SnapIn<'a> = (RelRows<'a>, PoolRows<'a>, PolRows<'a>);
 fn capture_snaps(st: &mut UpgradeState, s: SnapIn<'_>, tgts: &LatSet) -> Res<LatSet> {
-    let (rels, raw_wp, pols) = s;
-    let sl = |r: &RelRow| -> SavedLatestRelease {
-        let j = json!({ "release_id": r.id, "content_hash": r.content_hash });
-        serde_json::from_value(j).expect("sl")
-    };
+    use crate::admin_client::WarmPoolConfigOwner::Manual;
+    let (rels, pools, pols) = s;
     let is_l = |r: &&RelRow| r.is_firecracker() && r.tags.iter().any(|x| x == "latest");
-    let mp = |r: &RelRow| (r.template_name.clone(), sl(r));
-    let mk = || rels.iter().filter(is_l).map(mp).collect();
     let mid = !st.rebuild.completed && !st.rebuild.seed_barriers.is_empty();
     (!mid && st.pending_rebuild_hint().is_none()).then(|| st.rebuild.run_incumbents.clear());
-    let prior_map = st.prior_latest_releases.get_or_insert_with(mk);
     let mut live_lat = BTreeSet::new();
-    let ok_l = |r: &&RelRow| is_l(r) && tgts.contains(r.template_name.as_str());
-    for r in rels.iter().filter(ok_l) {
-        let (k, v) = (r.template_name.to_string(), sl(r));
-        let ri = &mut st.rebuild.run_incumbents;
-        live_lat.insert(k.clone());
-        ri.entry(k).or_insert_with(|| v.clone());
-        prior_map.entry(r.template_name.clone()).or_insert(v);
+    for r in rels.iter().filter(is_l) {
+        let k = r.template_name.to_string();
+        if tgts.contains(&k) && live_lat.insert(k.clone()) {
+            let sl = SavedLatestRelease {
+                release_id: r.id,
+                content_hash: r.content_hash,
+            };
+            st.rebuild.run_incumbents.entry(k).or_insert(sl);
+        }
     }
-    let wp = st.saved_warm_pool_configs.take();
-    st.saved_warm_pool_configs = Some(wp.map_or_else(|| decode(raw_wp, "/warm-pools"), Ok)?);
-    let fc_sp = |p: &WireWarmPoolPolicy| (p.runtime == "fc").then(|| p.spec.clone());
-    let mk_p = || pols.iter().filter_map(fc_sp).collect();
-    st.saved_warm_pool_policies.get_or_insert_with(mk_p);
+    chk!(!st.warm_pool_snapshot_captured, Ok(live_lat));
+    if st.saved_warm_pools.is_empty() && st.saved_autoscaler_warm_pools.is_empty() {
+        for p in pools {
+            let (ow, sv) = (p.managed_by, SavedWarmPoolConfig::try_from(p.clone())?);
+            if ow == Manual {
+                st.saved_warm_pools.push(sv);
+            } else if !sv.encryptable && sv.enabled {
+                st.saved_autoscaler_warm_pools.push(sv);
+            }
+        }
+        st.fenced_pool_shapes.clear();
+    }
+    if st.saved_warm_pool_policies.is_empty() {
+        let fc = |p: &WPol| (p.runtime == "fc").then(|| p.spec.clone());
+        st.saved_warm_pool_policies = pols.iter().filter_map(fc).collect();
+    }
+    if st.saved_template_tags.is_empty() {
+        let (lat, mut seen) = (TemplateTag::latest(), BTreeSet::new());
+        for r in rels.iter().filter(is_l) {
+            if seen.insert(r.template_name.clone()) {
+                let (tn, tag, rid) = (r.template_name.clone(), lat.clone(), r.id);
+                let tag_row = SavedTemplateTag {
+                    template_name: tn,
+                    tag,
+                    release_id: rid,
+                };
+                st.saved_template_tags.push(tag_row);
+            }
+        }
+    }
+    st.warm_pool_snapshot_captured = true;
     Ok(live_lat)
 }
