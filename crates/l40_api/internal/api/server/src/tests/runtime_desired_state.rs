@@ -119,19 +119,28 @@ async fn certify(
     Ok(())
 }
 
-/// Retire `environment` as an operator does, by setting `retired_at` by hand:
-/// no release writes it.
+/// Retire `environment` in `runtime_environment_states` (blocked, memory
+/// retired, and `retired_at` stamped).
 async fn retire(pool: &sqlx::PgPool, environment: EnvironmentReference) -> TestResult {
     let retired = sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, now(), 'test', now(), 'test')
+         ON CONFLICT (environment_ref) DO UPDATE
+         SET state = 'blocked',
+             memory_retired = TRUE,
+             memory_updated_at = COALESCE(runtime_environment_states.memory_updated_at, now()),
+             memory_reason = COALESCE(runtime_environment_states.memory_reason, 'test'),
+             retired_at = now(),
+             retired_reason = 'test'"
     ))
     .bind(environment.to_string())
     .execute(pool)
     .await?
     .rows_affected();
-    (retired == 1)
-        .then_some(())
-        .ok_or("no catalog row to retire")?;
+    (retired == 1).then_some(()).ok_or("no state row retired")?;
     Ok(())
 }
 

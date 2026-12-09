@@ -222,7 +222,18 @@ async fn a_retired_environment_is_known_but_never_usable() -> TestResult {
     let report = || Some(complete(inventory(Some(&observation()))));
     publish(&db.pool, node_id, report()).await?;
     sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, now(), 'test', now(), 'test')
+         ON CONFLICT (environment_ref) DO UPDATE
+         SET state = 'blocked',
+             memory_retired = TRUE,
+             memory_updated_at = COALESCE(runtime_environment_states.memory_updated_at, now()),
+             memory_reason = COALESCE(runtime_environment_states.memory_reason, 'test'),
+             retired_at = now(),
+             retired_reason = 'test'"
     ))
     .bind(e0.to_string())
     .execute(&db.pool)

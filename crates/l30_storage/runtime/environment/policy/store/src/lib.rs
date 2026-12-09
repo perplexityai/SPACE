@@ -8,7 +8,7 @@
 //! why), so a reader never sees a default from one
 //! policy and states from another. The write verbs ([`set_default`],
 //! [`set_environment_state`], [`set_environment_memory_retired`],
-//! [`set_legacy_unbound_allowed`]) take the
+//! [`retire_environment`], [`set_legacy_unbound_allowed`]) take the
 //! caller's open transaction, lock the policy row first, and increment the
 //! generation in the same transaction as the change. They don't tell nodes
 //! about the change: the admin API's write handlers queue the node
@@ -31,6 +31,8 @@
 //! * **Memory retirement applies only while `deprecated`, and unretiring is
 //!   allowed until `blocked`.** Promoting a memory-retired environment back to
 //!   `allowed` or default requires unretiring its memory first.
+//! * **Retiring an environment requires `blocked` and `memory_retired`.** Once
+//!   retired, the environment must stay `blocked`.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.
@@ -59,9 +61,10 @@ use pplx_space_sql_locator::sql;
 mod write;
 
 pub use write::{
-    PolicyChange, PolicyChangeReason, PolicyChangeReasonError, SetDefaultError,
-    SetEnvironmentMemoryError, SetEnvironmentStateError, SetLegacyUnboundAllowedError, set_default,
-    set_environment_memory_retired, set_environment_state, set_legacy_unbound_allowed,
+    PolicyChange, PolicyChangeReason, PolicyChangeReasonError, RetireEnvironmentError,
+    SetDefaultError, SetEnvironmentMemoryError, SetEnvironmentStateError,
+    SetLegacyUnboundAllowedError, retire_environment, set_default, set_environment_memory_retired,
+    set_environment_state, set_legacy_unbound_allowed,
 };
 
 /// The cluster's state for one execution environment.

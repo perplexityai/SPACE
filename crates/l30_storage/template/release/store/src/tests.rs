@@ -2145,3 +2145,66 @@ async fn original_lookups_and_the_twin_check_follow_the_shared_rule() -> TestRes
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn resolved_release_excludes_retired_environments_and_preserves_deprecated_fallback()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (e0, e1, e2, e3) = (
+        environment(0),
+        environment(1),
+        environment(2),
+        environment(3),
+    );
+    set_default(&db.pool, e3).await?;
+    set_state(&db.pool, e1, "deprecated").await?;
+    set_state(&db.pool, e2, "blocked").await?;
+    catalog(&db.pool, e1, &[1, 16, 0]).await?;
+    catalog(&db.pool, e2, &[1, 17, 0]).await?;
+
+    // Retire e2 (blocked + memory_retired + retired_at).
+    sqlx::query(
+        "UPDATE runtime_environment_states
+         SET memory_retired = TRUE, memory_updated_at = now(), memory_reason = 'test',
+             retired_at = now(), retired_reason = 'test'
+         WHERE environment_ref = $1",
+    )
+    .bind(e2.to_string())
+    .execute(&db.pool)
+    .await?;
+
+    let original = seeded(&db.pool, Some(metadata(e0))).await?;
+    let deprecated_twin = twin_of(&db.pool, original, e1).await?;
+    let _retired_twin = twin_of(&db.pool, original, e2).await?;
+
+    // Retired e2 is excluded; deprecated e1 twin still resolves over original e0.
+    assert_eq!(
+        resolved_release(&db.pool, TEMPLATE, HASH, e0).await?,
+        Some((deprecated_twin, Some(e1.to_string())))
+    );
+
+    // Independently prove `AND resolve_s.retired_at IS NULL` filters out a
+    // non-blocked row with `retired_at IS NOT NULL` (dropping the state CHECK
+    // in this isolated DB so `state = 'deprecated'` can carry `retired_at`).
+    sqlx::query(
+        "ALTER TABLE runtime_environment_states
+         DROP CONSTRAINT runtime_environment_states_retired_state_check",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE runtime_environment_states
+         SET retired_at = now(), retired_reason = 'test'
+         WHERE environment_ref = $1",
+    )
+    .bind(e1.to_string())
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        resolved_release(&db.pool, TEMPLATE, HASH, e0).await?,
+        Some((original, Some(e0.to_string())))
+    );
+    Ok(())
+}

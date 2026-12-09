@@ -325,10 +325,20 @@ async fn a_skipped_sandbox_the_catalog_attributes_nowhere_is_found_again_once_it
     );
     assert_eq!(campaign_phase(&db.pool, campaign).await?, "rolling");
 
-    // An operator retires the twin, which no code writes: the source is the
-    // only match again.
+    // An operator retires the twin: the source is the only match again.
     sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, now(), 'test', now(), 'test')
+         ON CONFLICT (environment_ref) DO UPDATE
+         SET state = 'blocked',
+             memory_retired = TRUE,
+             memory_updated_at = COALESCE(runtime_environment_states.memory_updated_at, now()),
+             memory_reason = COALESCE(runtime_environment_states.memory_reason, 'test'),
+             retired_at = now(),
+             retired_reason = 'test'"
     ))
     .bind(twin.to_string())
     .execute(&db.pool)
