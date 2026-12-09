@@ -964,6 +964,13 @@ pub(super) async fn connect_sandbox_inner(
     if should_wake_on_connect(&sandbox, &native) {
         wake_attempted = true;
         wake_trace.wake_required();
+        // Record external activation intent before dispatching the wake so a
+        // transient DB failure aborts before transitioning the sandbox and a
+        // retried connect cannot skip the stamp once the sandbox is started.
+        if let Err(err) = record_e2b_external_activation(&state.pool, sandbox.id).await {
+            wake_trace.failed();
+            return Err(err);
+        }
         match state
             .sandbox_controller
             .action(
@@ -978,10 +985,6 @@ pub(super) async fn connect_sandbox_inner(
             .await
         {
             Ok(_) => {
-                if let Err(err) = record_e2b_external_activation(&state.pool, sandbox.id).await {
-                    wake_trace.failed();
-                    return Err(err);
-                }
                 wake_trace.wake_completed();
                 touched_by_wake = true;
             }
@@ -1036,6 +1039,11 @@ pub(super) async fn connect_sandbox_inner(
                 ConnectTouchRecovery::Wake => {
                     wake_attempted = true;
                     wake_trace.wake_required();
+                    if let Err(err) = record_e2b_external_activation(&state.pool, sandbox.id).await
+                    {
+                        wake_trace.failed();
+                        return Err(err);
+                    }
                     state
                         .sandbox_controller
                         .action(
@@ -1052,11 +1060,6 @@ pub(super) async fn connect_sandbox_inner(
                             wake_trace.failed();
                             controller_error(err)
                         })?;
-                    if let Err(err) = record_e2b_external_activation(&state.pool, sandbox.id).await
-                    {
-                        wake_trace.failed();
-                        return Err(err);
-                    }
                     wake_trace.wake_completed();
                     break;
                 }

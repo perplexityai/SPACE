@@ -8456,7 +8456,14 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         .with_execution_metadata(execution),
     )
     .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let older_activated_at = connect_ts - time::Duration::hours(1);
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET last_external_activated_at = $2 WHERE id = $1"
+    ))
+    .bind(sandbox)
+    .bind(older_activated_at)
+    .execute(&db.pool)
+    .await?;
     let resume_res = app
         .oneshot(
             Request::builder()
@@ -8481,8 +8488,8 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         .last_external_activated_at
         .expect("e2b resume stamps last_external_activated_at");
     assert!(
-        resume_ts >= connect_ts,
-        "resume must not move last_external_activated_at backward: {connect_ts} -> {resume_ts}"
+        resume_ts > older_activated_at,
+        "resume must advance last_external_activated_at past {older_activated_at}, got {resume_ts}"
     );
     assert_eq!(after_resume.last_external_stopped_at, None);
     Ok(())
