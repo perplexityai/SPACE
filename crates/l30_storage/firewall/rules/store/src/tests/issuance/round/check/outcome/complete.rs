@@ -317,8 +317,11 @@ impl Node {
 /// the wrong one, or rewrites the done one; a status read that doesn't count
 /// it as skipped once completed, or counts it before; a skipped target that
 /// returns and whose Fetch keeps it on the previous default; a drained one
-/// never issued that completion leaves on it unwoken, so a cancelled drain,
-/// which wakes nothing, leaves it there; and an issued one moved again.
+/// never issued that completion leaves on the previous default or another
+/// revision (as an aborted first push leaves its nodes), or unwoken, so a
+/// cancelled drain, which wakes nothing, leaves it there; and an issued one
+/// moved again, or not woken while its trigger was held at issuance, which
+/// leaves its delivery unasked once no check follows.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
     use crate::complete::{SKIPPED_REMOVED, SKIPPED_UNREGISTERED};
@@ -326,18 +329,23 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
         return Ok(());
     };
     adopt(&db.pool, 1, "[]").await?;
+    // Whether an unissued target starts on a revision other than the
+    // previous default.
     let rows = [
-        (Fate::Unissued, Node::Deleted, SKIPPED_UNREGISTERED),
-        (Fate::Issued, Node::Deleted, SKIPPED_UNREGISTERED),
-        (Fate::Unissued, Node::Drained, SKIPPED_REMOVED),
-        (Fate::Issued, Node::Terminating, SKIPPED_REMOVED),
+        (Fate::Unissued, Node::Deleted, SKIPPED_UNREGISTERED, false),
+        (Fate::Issued, Node::Deleted, SKIPPED_UNREGISTERED, false),
+        (Fate::Unissued, Node::Drained, SKIPPED_REMOVED, false),
+        (Fate::Unissued, Node::Terminating, SKIPPED_REMOVED, true),
+        (Fate::Issued, Node::Terminating, SKIPPED_REMOVED, false),
     ];
-    for (row, (fate, node, reason)) in rows.into_iter().enumerate() {
+    for (row, (fate, node, reason, other)) in rows.into_iter().enumerate() {
         let previous = adopted(&db.pool).await?.ok_or("nothing adopted")?;
         let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
         let (done, skipped_node) = (leased[0].node_id, leased[1].node_id);
         let issued = matches!(fate, Fate::Issued);
-        if !issued {
+        if other {
+            assign(&db.pool, skipped_node, 1).await?;
+        } else if !issued {
             sqlx::query(sql!(
                 "INSERT INTO firewall_rules_node_assignments
                      (node_id, assignment_generation, revision_id)
@@ -349,6 +357,17 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
             .await?;
         }
         node.apply(&db.pool, skipped_node).await?;
+        if issued {
+            // Held, so its issuance's wakeup asked nothing.
+            sqlx::query(sql!(
+                "UPDATE node_reconcile_triggers
+                 SET attempts = 1, reasons = '{}', next_attempt_at = now() + interval '1 hour'
+                 WHERE node_id = $1"
+            ))
+            .bind(skipped_node)
+            .execute(&db.pool)
+            .await?;
+        }
         let assigned = moved(&db.pool, skipped_node).await?;
         let revision = RevisionId(revision_of(&db.pool, rollout).await?);
         let proven = item(&db.pool, rollout, done).await?;
@@ -376,11 +395,23 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
         assert_eq!(skipped(&db.pool, rollout).await?, 1, "{fate:?} {node:?}");
         let after = moved(&db.pool, skipped_node).await?;
         match (fate, node) {
-            (Fate::Unissued, Node::Drained) => assert!(
+            (_, Node::Deleted) => assert_eq!(after, assigned, "{fate:?} {node:?}"),
+            (Fate::Unissued, _) => assert!(
                 matches!(after, (Some((2, r)), Some(_)) if r == revision.0),
-                "{after:?}"
+                "{fate:?} {node:?} {after:?}"
             ),
-            _ => assert_eq!(after, assigned, "{fate:?} {node:?}"),
+            _ => {
+                assert_eq!(after.0, assigned.0, "{fate:?} {node:?}");
+                let revived = sqlx::query_scalar::<_, bool>(sql!(
+                    "SELECT attempts = 0 AND next_attempt_at <= now()
+                            AND 'firewall_rules_changed' = ANY(reasons::text[])
+                     FROM node_reconcile_triggers WHERE node_id = $1"
+                ))
+                .bind(skipped_node)
+                .fetch_one(&db.pool)
+                .await?;
+                assert!(revived, "{fate:?} {node:?}");
+            }
         }
 
         if row == 0 {

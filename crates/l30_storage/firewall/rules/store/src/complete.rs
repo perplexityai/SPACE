@@ -15,12 +15,13 @@
 //! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
 //! Every live worker on the previous default, or with none, it moves to the
 //! new one, one generation up, and wakes, as an abort does; none is asked to
-//! prove it. That includes a skipped target that was never issued: a drained
-//! or terminating node keeps its row, and if its drain is cancelled nothing
-//! else would wake it, since node-ctl fetches only at start and on a wake. A
-//! skipped target that was issued, like a done one, is already on the new
-//! revision. One already on it, as when a rollback re-rolls the default, it
-//! leaves alone. It leaves the rows of nodes that aren't live workers, which
+//! prove it. A skipped target on a live worker it moves from any other
+//! revision, and wakes even if it's already on the new one: a drained or
+//! terminating node keeps its row, and if its drain is cancelled nothing else
+//! would wake it, since node-ctl fetches only at start and on a wake, and an
+//! issued one's delivery may never have been asked. Any other worker already
+//! on the new revision, as when a rollback re-rolls the default, it leaves
+//! alone. It leaves the rows of nodes that aren't live workers, which
 //! pile up as nodes are replaced, so its cost follows the live fleet: one
 //! whose registration was deleted keeps the previous default until a Fetch
 //! after it returns finds it stale and
@@ -29,7 +30,7 @@
 //! Locks in start's order: the control row, then the rollout row, then it
 //! reads the items, running [`pplx_space_rollout_queue::complete_if_drained`]
 //! on these tables. Then every other live worker's assignment row (the upsert
-//! locks those it skips too), then the moved ones' `nodes` rows (key share)
+//! locks those it skips too), then the woken ones' `nodes` rows (key share)
 //! and their wakeups.
 
 use pplx_space_accounts::NodeId;
@@ -170,11 +171,18 @@ async fn complete(
 
 /// Save each live worker that isn't one of `rollout_id`'s done targets on
 /// `revision`, one generation up, if it has no assignment or is on a
-/// `previous` that isn't `revision`, returning them. Under the control and
-/// rollout locks no other writer changes these rows. Only live workers: those
-/// are the ones to wake, and a returning one's Fetch moves the rest. The
-/// pending targets are the skipped ones; an issued one is on `revision`, so
-/// is left alone.
+/// `previous` that isn't `revision`, or, for a skipped target, on any other
+/// revision, returning those to wake: the ones it moved and every skipped
+/// target. Under the control and rollout locks no other writer changes these
+/// rows. Only live workers: those are the ones to wake, and a returning one's
+/// Fetch moves the rest.
+///
+/// The pending targets are the skipped ones. Each is woken even when its row
+/// is already on `revision`: an issued one's delivery may never have been
+/// asked, since issuance leaves a held trigger as it is and relies on a check
+/// to ask once it clears, and no check follows completion. One on another
+/// revision, as an aborted first push leaves its issued nodes, is moved, so
+/// a cancelled drain doesn't return it to service on that one.
 async fn move_others(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
@@ -184,24 +192,43 @@ async fn move_others(
     // Every live Kubernetes worker, read under the control lock. Moved workers
     // skip a start's qualification; every live worker qualifies today.
     let workers = live_workers(&mut *tx).await?;
-    // With no previous default the update matches nothing: an assignment
-    // always names a revision. A row it skips isn't returned, so isn't woken.
+    // With no previous default only skipped targets' rows are updated: an
+    // assignment always names a revision. A row it skips isn't returned, so
+    // isn't woken unless it's a skipped target's.
     Ok(sqlx::query_scalar::<_, NodeId>(sql!(
-        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
-         SELECT node, 1, $2
-         FROM unnest($4::uuid[]) AS node
-         WHERE NOT EXISTS (
-             SELECT 1
+        "WITH skipped AS (
+             SELECT i.node_id
              FROM firewall_rules_rollout_items i
              WHERE i.rollout_id = $1
-               AND i.node_id = node
-               AND i.phase <> $5)
-         ON CONFLICT (node_id) DO UPDATE
-         SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
-             revision_id = EXCLUDED.revision_id
-         WHERE firewall_rules_node_assignments.revision_id = $3
-           AND firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
-         RETURNING node_id"
+               AND i.phase = $5
+               AND i.node_id = ANY($4::uuid[])
+         ),
+         moved AS (
+             INSERT INTO firewall_rules_node_assignments
+                 (node_id, assignment_generation, revision_id)
+             SELECT node, 1, $2
+             FROM unnest($4::uuid[]) AS node
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM firewall_rules_rollout_items i
+                 WHERE i.rollout_id = $1
+                   AND i.node_id = node
+                   AND i.phase <> $5)
+             ORDER BY node
+             ON CONFLICT (node_id) DO UPDATE
+             SET assignment_generation =
+                     firewall_rules_node_assignments.assignment_generation + 1,
+                 revision_id = EXCLUDED.revision_id
+             WHERE firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
+               AND (firewall_rules_node_assignments.revision_id = $3
+                    OR firewall_rules_node_assignments.node_id IN (
+                        SELECT node_id FROM skipped))
+             RETURNING node_id
+         )
+         SELECT node_id FROM moved
+         UNION
+         SELECT node_id FROM skipped
+         ORDER BY node_id"
     ))
     .bind(rollout_id)
     .bind(revision)
