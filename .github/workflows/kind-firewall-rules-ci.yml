@@ -1,0 +1,36 @@
+name: Kind Firewall Rules CI
+
+# The four firewall rules smoke scenarios ("Firewall rules lane in CI" in
+# infra/space/kind/README.md): hourly on main and on demand, never on a pull
+# request. They are manual-tier, so the shards never run them: each rolls the
+# Internal API, every worker's node-manager and node-ctl, the cluster
+# controller and the public APIs to turn the firewall rules path on and back,
+# and none can share a bench with another. Each runs here by name on a bench
+# of its own, so `local.firewall_rules_rollout_proves_and_adopts` always gets
+# the fresh bench it needs. No required check depends on this workflow.
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+# One run at a time: a run that outlasts the hour holds the next one pending
+# rather than sharing runners or being cancelled.
+concurrency:
+  group: kind-firewall-rules-ci
+  cancel-in-progress: false
+
+jobs:
+  kind_firewall_rules_smoke:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/kind-ci.yml
+    with:
+      scenarios: >-
+        ["local.firewall_rules_rollout_proves_and_adopts",
+        "local.firewall_rules_refused_install_stops_rollout",
+        "local.firewall_rules_controller_and_wakeup_faults_are_safe",
+        "local.firewall_rules_node_manager_crashes_are_safe"]

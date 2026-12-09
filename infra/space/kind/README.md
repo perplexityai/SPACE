@@ -788,6 +788,51 @@ SPACE_SMOKE_SUBSTRATE=direct SKIP_BOOTSTRAP=1 \
 Leave out `SPACE_SMOKE_KNOWN_FAILURES` to see every listed scenario fail as it
 does on its own. Each scenario that did not pass prints a `rerun:` command.
 
+## Firewall rules lane in CI
+
+`Kind Firewall Rules CI` (`.github/workflows/kind-firewall-rules-ci.yml`)
+runs the four firewall rules scenarios hourly on `main` and on demand
+(`workflow_dispatch`), never on a pull request:
+
+- `local.firewall_rules_rollout_proves_and_adopts`
+- `local.firewall_rules_refused_install_stops_rollout`
+- `local.firewall_rules_controller_and_wakeup_faults_are_safe`
+- `local.firewall_rules_node_manager_crashes_are_safe`
+
+They stay manual-tier, so the shards never select them. Each one rolls the
+Internal API, every worker's node-manager and node-ctl, the cluster controller
+and the public APIs to turn the firewall rules path on and back, and none can
+run beside another on one bench.
+
+The workflow calls `kind-ci.yml` with `scenarios`, a JSON array of their IDs.
+The usual Rust producer runs, reusing main's image when one exists for the same
+Rust inputs. Then the smoke job runs once per listed scenario in place of the
+fourteen shards. Each job prepares and brings up a bench of its own as a shard
+does, runs the baseline, and then runs its one scenario by name
+(`smoke-kind-typed.sh <id>`, through `scripts/tests/lib/kind-typed-shard.sh`
+with `SMOKE_SCENARIO`).
+
+Because every bench is fresh, `proves_and_adopts` never meets a worker an
+earlier firewall rules run assigned. Runs don't overlap: one that outlasts the
+hour holds the next pending. Each job uploads its bring-up timeline as
+`kind-bringup-timeline-<scenario id>-<attempt>`, and a failed one its node and
+telemetry evidence as `kind-node-diagnostics-<scenario id>-<attempt>`. The job
+gets 240 minutes in place of a shard's 180: a cold Rust build, bring-up, the
+baseline and a 105-minute scenario can outlast 180, and a job timeout skips the
+failure evidence. No required check depends on the lane, and GitHub emails a
+failed scheduled run only to whoever last edited the cron line.
+
+To run one of them on a local bench as the lane does:
+
+```bash
+SKIP_BOOTSTRAP=1 bash scripts/tests/smoke-kind-typed.sh \
+  local.firewall_rules_rollout_proves_and_adopts
+```
+
+Run `proves_and_adopts` first on a new bench: after any earlier firewall rules
+run there it ends inconclusive, as the other worker no longer launches
+unchecked. The other three can follow it on the same bench, one at a time.
+
 ## Bring it up
 
 ### CI layer cache
