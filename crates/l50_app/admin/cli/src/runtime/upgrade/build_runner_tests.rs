@@ -256,7 +256,8 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     let set_cmd = format!("build --settle-pending --poll-interval 20ms --state-file {sf} --json");
     let _ = run_cli(c, &set_cmd).await.unwrap_err();
     let clr_cmd = format!("build --clear-pending --state-file {sf}");
-    let clr_txt = run_cli(c, &clr_cmd).await.unwrap();
+    let _ = run_cli(c, &clr_cmd).await.unwrap_err();
+    let clr_txt = run_cli(c, format!("{clr_cmd} --force")).await.unwrap();
     assert!(clr_txt.contains("cleared 1 pending build record(s)"));
     upd(&store, |s| {
         s.drill_release_ids.push(uid(R_UNTAG));
@@ -283,7 +284,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         (Some(J_CR.parse().unwrap()), Some(vec![uid(R_UNTAG)]));
     upd(&store, |s| s.upsert_pending_build(bad_cr));
     let _ = run_cli(c, &set_cmd).await.unwrap_err();
-    let _ = rj(c, format!("{clr_cmd} --json")).await;
+    let _ = rj(c, format!("{clr_cmd} --force --json")).await;
     upd(&store, |s| s.upsert_pending_build(seed_drill_job()));
     assert_eq!(rj(c, &set_cmd).await["settled_jobs"], 0);
     let mut crash2 = seed_drill_job();
@@ -324,7 +325,10 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             .contains("environment acknowledgment")
     );
     assert!(err_s(c, &clr_js).await.contains(J_DUP));
-    assert_eq!(rj(c, &clr_js).await["cleared_pending_builds"], 1);
+    assert_eq!(
+        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
+        1
+    );
     {
         let mut m = mock.lock().unwrap();
         m.releases.push(rel_row((R_TWIN, "seed", H_S0), 3, &[]));
@@ -356,7 +360,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     upd(&store, |s| s.upsert_pending_build(reused_vs_twin));
     let _ = err_s(c, &set_cmd).await;
     assert!(!ld(&store).drill_release_ids.contains(&uid(R_TWIN)));
-    let _ = rj(c, &clr_js).await;
+    let _ = rj(c, format!("{clr_cmd} --force --json")).await;
     let mut expired = seed_drill_job();
     expired.submitted_at = jiff::Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_mins(23 * 60 + 30))
@@ -365,6 +369,12 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     let posts_before = mock.lock().unwrap().posts.len();
     upd(&store, |s| s.upsert_pending_build(expired));
     let _ = err_s(c, &set_cmd).await;
+    assert!(
+        err_s(c, format!("{set_cmd} --dry-run"))
+            .await
+            .contains("23h")
+    );
+    assert!(err_s(c, format!("{bcmd} --dry-run")).await.contains("23h"));
     let _ = err_s(c, &clr_js).await;
     assert!(
         err_s(c, format!("{clr_cmd} --dry-run"))
