@@ -244,6 +244,7 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         mock.lock().await.fail_500 = Some(E0);
         assert!(has_fail(&run_gate_raw(&c, &blk(&base)).await.0, "write outcome unconfirmed"));
         mock.lock().await.fail_500 = None;
+        std::fs::remove_file(&sf).unwrap();
         mock.lock().await.fail_412 = true;
         mock.lock().await.switch_cluster_on_412 = true;
         assert!(matches!(run_raw(&c, &blk(&base)).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
