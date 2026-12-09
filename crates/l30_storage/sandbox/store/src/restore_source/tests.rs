@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::RestoreSourceMode::{self, NewestFull, NodeLookup, PlacementFresh, Retry};
 use super::{
-    RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+    RestoreSourcePlacement, RestoreSourceSelection, disk_pin_node_name, select_restore_source,
     unordered_restore_source_message,
 };
 
@@ -217,5 +217,52 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
             want
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn disk_pin_node_name_returns_only_untargeted_or_self_targeted_active_node() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H(&db.pool);
+    let [node_a, node_b] = [NodeId::new(), NodeId::new()];
+    insert_ready_worker_node(h.0, node_a).await?;
+    insert_ready_worker_node(h.0, node_b).await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_name = 'k8s-node-a' WHERE node_id = $1"
+    ))
+    .bind(node_a)
+    .execute(h.0)
+    .await?;
+    sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
+        .bind(node_b)
+        .execute(h.0)
+        .await?;
+
+    let sb = h.sb("stopped", None, None).await?;
+    assert_eq!(disk_pin_node_name(h.0, sb).await?, None);
+
+    for (active, target, want) in [
+        (Some(node_a), None, Some("k8s-node-a")),
+        (Some(node_a), Some(node_a), Some("k8s-node-a")),
+        (Some(node_a), Some(node_b), None),
+        (Some(node_b), None, None),
+    ] {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET active_node_id = $2, target_node_id = $3 WHERE id = $1"
+        ))
+        .bind(sb)
+        .bind(active)
+        .bind(target)
+        .execute(h.0)
+        .await?;
+        assert_eq!(
+            disk_pin_node_name(h.0, sb).await?.as_deref(),
+            want,
+            "active={active:?} target={target:?}"
+        );
+    }
+    assert_eq!(disk_pin_node_name(h.0, SandboxId::new()).await?, None);
     Ok(())
 }
