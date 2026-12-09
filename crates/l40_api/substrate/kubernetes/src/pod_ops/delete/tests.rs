@@ -891,7 +891,6 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
         s: &KubernetesSubstrate,
         sb: &Sandbox,
         c: &SandboxExecutionClaim,
-        u: Option<&crate::pod_runtime_upgrade::PodUpgrade>,
     ) -> Result<crate::pod_ops::redrive::RedriveOutcome, SubstrateError> {
         s.redrive_unschedulable_restore_cross_node_recorded(
             crate::metrics::sandbox::restore::RedrivePath::Retry,
@@ -902,7 +901,6 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
             Some("s3://b/s"),
             None,
             None,
-            u,
         )
         .await
     }
@@ -921,7 +919,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
                 &cl_lag,
                 SandboxLifecycle::Restoring,
                 (Some("src"), Some("pred-old"), Some("s3://b/s")),
-                (None, None, None),
+                (None, None),
             )
             .await;
         match want_ok {
@@ -1000,24 +998,14 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
             }
         }
     });
-    let out_ref = redrive_rec(&make_sub(c_ref), &sbx, &cl_ref, None).await?;
+    let out_ref = redrive_rec(&make_sub(c_ref), &sbx, &cl_ref).await?;
     assert!(
         matches!(out_ref, RedriveOutcome::OwnershipLost) && ref_st.3.load(Ordering::SeqCst) == 1
     );
 
     let cl_upg = reset_creating().await?;
     let pn_upg = cl_upg.row.pod_name.clone();
-    let (op_a, op_b) = (Uuid::now_v7(), Uuid::now_v7());
-    let upg_a = crate::pod_runtime_upgrade::PodUpgrade {
-        operation_id: op_a,
-        target: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-            .parse()?,
-        authorization_id: "auth-a".into(),
-        authorization_reason: "test".into(),
-        memory_loss: true,
-        target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
-        checkpoint_local_artifact_id: None,
-    };
+    let op_b = Uuid::now_v7();
     let ug = AtomicUsize::new(0);
     let (c_upg, _) = rev_sd::scripted_kube_client(move |req| match req.method {
         Method::POST => rev_sd::kube_status(StatusCode::CONFLICT, "AlreadyExists"),
@@ -1038,7 +1026,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
     });
     let sub_upg = make_sub(c_upg);
     for expected_uid in [None, Some("retained-succ-uid")] {
-        let out = redrive_rec(&sub_upg, &sbx, &cl_upg, Some(&upg_a)).await;
+        let out = redrive_rec(&sub_upg, &sbx, &cl_upg).await;
         if expected_uid.is_none() {
             assert!(matches!(out, Err(SubstrateError::RestoreInFlight { .. })));
         } else {
@@ -1072,7 +1060,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
             }
             _ => rev_sd::pod_reply(&pod_with_uid(&pn_a, "committed-succ-uid")),
         });
-        let out_a = redrive_rec(&make_sub(c_amb), &sbx, &cl_a, None).await;
+        let out_a = redrive_rec(&make_sub(c_amb), &sbx, &cl_a).await;
         let cur_a = st.active_execution_status(sid).await?;
         let got_uid = cur_a.as_ref().and_then(|r| r.pod_uid.as_ref());
         if committed {

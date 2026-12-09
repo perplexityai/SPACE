@@ -1139,6 +1139,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
     );
     let runtime_upgrade =
         |target_state,
+         pinned_worker_node_name,
          checkpoint_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>| {
             PodRuntimeUpgrade {
                 operation_id: Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0011),
@@ -1148,6 +1149,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
                 memory_loss: checkpoint_local_artifact_id.is_some(),
                 target_state,
                 checkpoint_local_artifact_id,
+                pinned_worker_node_name,
             }
         };
     let restore_runtime_upgrade =
@@ -1178,7 +1180,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         pplx_space_snapshot_model::ArtifactKind::Disk,
         None,
         Some("worker-source"),
-        runtime_upgrade(PodRuntimeUpgradeTargetState::Stopped, None),
+        runtime_upgrade(PodRuntimeUpgradeTargetState::Stopped, "worker-source", None),
     );
     let restore_runtime_upgrade_started = restore_runtime_upgrade(
         "space-sbx-019de67463d77ef0a5888e106a878093-g22",
@@ -1186,7 +1188,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         pplx_space_snapshot_model::ArtifactKind::Disk,
         None,
         Some("worker-source"),
-        runtime_upgrade(PodRuntimeUpgradeTargetState::Started, None),
+        runtime_upgrade(PodRuntimeUpgradeTargetState::Started, "worker-source", None),
     );
     let restore_runtime_upgrade_suspended = restore_runtime_upgrade(
         "space-sbx-019de67463d77ef0a5888e106a878093-g23",
@@ -1196,6 +1198,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         None,
         runtime_upgrade(
             PodRuntimeUpgradeTargetState::Started,
+            "worker-target",
             Some(pplx_space_snapshot_model::LocalArtifactId::from_uuid(
                 Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0012),
             )),

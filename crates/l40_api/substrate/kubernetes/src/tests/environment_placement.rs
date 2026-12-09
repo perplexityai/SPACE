@@ -1168,7 +1168,6 @@ async fn a_cross_node_redrive_successor_requires_its_checkpoint_environment() ->
             Some(URI),
             None,
             None,
-            None,
         )
         .await;
 

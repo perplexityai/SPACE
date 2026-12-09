@@ -108,6 +108,7 @@ pub(super) fn kube_error_for_substrate(operation: &str, err: KubeError) -> Subst
 /// Context describing how a sandbox pod should be built. Parsed by the
 /// substrate entry point (start vs user-restore vs cluster-controller
 /// evacuation) and consumed by [`KubernetesSubstrate::sandbox_pod_request`].
+#[derive(Clone, Copy)]
 pub(super) enum PodCreateContext<'a> {
     /// First start of a sandbox; no source-node affinity, no extra tolerations.
     OnDemand,
@@ -115,6 +116,7 @@ pub(super) enum PodCreateContext<'a> {
     Restore(RestoreContext<'a>),
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum RestoreContext<'a> {
     /// User-initiated restore. Carries restore intent to the pod even when a
     /// durable snapshot lets scheduler choose any eligible node.
@@ -252,6 +254,8 @@ pub(super) struct ActivationAttemptAssignment {
     key: KeyResolution,
     retrying_generation: Option<i64>,
     assigned: std::sync::Arc<std::sync::Mutex<Option<AssignedExecution>>>,
+    resolved_upgrade:
+        std::sync::Arc<std::sync::Mutex<Option<Option<super::pod_runtime_upgrade::PodUpgrade>>>>,
 }
 
 /// Whether a pod carrying a materialization's runtime upgrade may exist, as
@@ -302,6 +306,7 @@ impl ActivationAttemptAssignment {
             key,
             retrying_generation: None,
             assigned: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            resolved_upgrade: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -329,6 +334,27 @@ impl ActivationAttemptAssignment {
             generation,
             pod_name: pod_name.to_string(),
         });
+    }
+
+    pub(super) fn record_resolved_upgrade(
+        &self,
+        u: Option<super::pod_runtime_upgrade::PodUpgrade>,
+    ) {
+        *self
+            .resolved_upgrade
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(u);
+    }
+
+    pub(super) fn resolved_upgrade(
+        &self,
+        fb: Option<super::pod_runtime_upgrade::PodUpgrade>,
+    ) -> Option<super::pod_runtime_upgrade::PodUpgrade> {
+        let g = self
+            .resolved_upgrade
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.clone().unwrap_or(fb)
     }
 
     fn assigned_execution(&self) -> std::sync::MutexGuard<'_, Option<AssignedExecution>> {
@@ -397,6 +423,10 @@ pub(super) struct PodMaterializationOwnership {
     /// Marked once `ensure_pod_exists` observes an existing active claim or
     /// pod, reaches pod `POST`, or completes pod materialization.
     pod_materialization_entered: Option<Arc<std::sync::atomic::AtomicBool>>,
+    upgrade_resolution: Option<(
+        pplx_space_substrate::runtime_upgrade::UpgradeActivation,
+        Instant,
+    )>,
 }
 
 impl PodMaterializationOwnership {
@@ -414,7 +444,18 @@ impl PodMaterializationOwnership {
             runtime_upgrade: None,
             runtime_upgrade_kept: false,
             pod_materialization_entered: None,
+            upgrade_resolution: None,
         }
+    }
+
+    pub(super) fn resolving_upgrade_if(
+        mut self,
+        enabled: bool,
+        activation: pplx_space_substrate::runtime_upgrade::UpgradeActivation,
+        deadline: Instant,
+    ) -> Self {
+        self.upgrade_resolution = enabled.then_some((activation, deadline));
+        self
     }
 
     /// Make a pod this creates boot the sandbox through `upgrade`.

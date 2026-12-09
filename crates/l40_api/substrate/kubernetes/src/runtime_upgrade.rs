@@ -24,6 +24,9 @@ use super::pod_runtime_upgrade::{
     MissingPod, NotStartedPod, PodUpgrade, PodUpgradeFailure, PodUpgradeWait,
     settled_pod_is_recorded,
 };
+use super::runtime_upgrade_dispatch::{
+    dispatch_store_error, pod_upgrade_from_dispatch, until_upgrade_deadline,
+};
 use super::sandbox_pod_view::{SandboxPodKey, SandboxPodView};
 use super::store::{
     K8sStore, ReconciledActivationFence, RestoreClaim, RestoreClaimRevert, UserRestoreObservation,
@@ -35,7 +38,10 @@ use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxTransitionTargetState,
 };
 use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
-use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sandbox_store::runtime_upgrade_dispatches::{
+    self as store, RuntimeUpgradeDispatchTargetState as StoreTarget,
+};
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_substrate::SubstrateError;
 use pplx_space_substrate::runtime_upgrade::{
     EnvironmentMove, RestoreMemoryDrop, RestoreMemoryDropOutcome, RuntimePlan, UpgradeActivation,
@@ -90,14 +96,16 @@ impl KubernetesSubstrate {
         activation: UpgradeActivation,
         restore_storage_uri: Option<&str>,
         restore_source_node: Option<&str>,
+        fence_epoch: u64,
     ) -> Result<Option<PodUpgrade>, SubstrateError> {
         match self
-            .decide_activation_runtime(
+            .decide_activation_runtime_at_epoch(
                 sandbox_id,
                 activation,
                 restore_storage_uri,
                 restore_source_node,
                 true,
+                fence_epoch,
             )
             .await?
         {
@@ -167,6 +175,26 @@ impl KubernetesSubstrate {
         restore_source_node: Option<&str>,
         allow_runtime_upgrade: bool,
     ) -> Result<ActivationRuntimePlan, SubstrateError> {
+        self.decide_activation_runtime_at_epoch(
+            sandbox_id,
+            activation,
+            restore_storage_uri,
+            restore_source_node,
+            allow_runtime_upgrade,
+            0,
+        )
+        .await
+    }
+
+    pub(super) async fn decide_activation_runtime_at_epoch(
+        &self,
+        sandbox_id: SandboxId,
+        activation: UpgradeActivation,
+        restore_storage_uri: Option<&str>,
+        restore_source_node: Option<&str>,
+        allow_runtime_upgrade: bool,
+        fence_epoch: u64,
+    ) -> Result<ActivationRuntimePlan, SubstrateError> {
         let upgrade_at_activation =
             allow_runtime_upgrade && self.k8s.runtime_upgrade_at_activation.is_enabled();
         match self
@@ -183,14 +211,17 @@ impl KubernetesSubstrate {
             PlannedActivation::DropMemoryAndColdBoot(to_default) => {
                 Ok(ActivationRuntimePlan::DropMemoryAndColdBoot(to_default))
             }
-            PlannedActivation::ColdBootUpgrade(decided) => {
+            PlannedActivation::ColdBootUpgrade(mut decided) => {
                 if self.k8s.environment_placement.refuses() {
                     let pinned = match activation {
                         UpgradeActivation::Restore => restore_storage_uri
                             .is_none()
                             .then(|| restore_source_node.map(str::to_owned))
                             .flatten(),
-                        UpgradeActivation::Start => self.disk_node_name(sandbox_id).await?,
+                        UpgradeActivation::Start => match decided.disk_node_name.take() {
+                            Some(node_name) => node_name,
+                            None => self.disk_node_name(sandbox_id).await?,
+                        },
                     };
                     if let Some(node_name) = pinned
                         && self.cached_node_lacks_environment(&node_name, &decided.movement.to)
@@ -207,6 +238,7 @@ impl KubernetesSubstrate {
                 Ok(ActivationRuntimePlan::PodUpgrade(decided.pod_upgrade(
                     sandbox_id,
                     PodRuntimeUpgradeTargetState::Started,
+                    fence_epoch,
                 )))
             }
         }
@@ -349,6 +381,7 @@ impl KubernetesSubstrate {
             .iter()
             .find(|environment| environment.reference == from);
         let mut fell_back = false;
+        let mut disk_node_name = None;
         let (policy_record, from, plan) = match decide(
             policy,
             &policy_record.memory_retired_environments,
@@ -405,7 +438,7 @@ impl KubernetesSubstrate {
                     && to_default.cause == UpgradeCause::Deprecated
                     && self.k8s.environment_placement.refuses()
                     && self
-                        .disk_node_lacks_environment(sandbox_id, to_default.to)
+                        .disk_node_lacks_environment(sandbox_id, to_default.to, &mut disk_node_name)
                         .await? =>
             {
                 if emit {
@@ -502,6 +535,8 @@ impl KubernetesSubstrate {
                     activation,
                     subject: recorded.subject,
                     checkpoint: recorded.local_artifact_id,
+                    checkpoint_id: recorded.checkpoint_id,
+                    disk_node_name,
                 }))
             }
             RuntimePlan::Stranded(to_default) => Err(stranded_error(sandbox_id, to_default)),
@@ -537,7 +572,13 @@ impl KubernetesSubstrate {
         };
         if let Some(owner_id) = joined_id {
             let joined = self
-                .joined_started_runtime_upgrade(sandbox_id, owner_id, rendered_upgrade, uri)
+                .joined_started_runtime_upgrade(
+                    sandbox_id,
+                    owner_id,
+                    rendered_upgrade,
+                    uri,
+                    deadline,
+                )
                 .await
                 .map_err(|(err, _)| err)?;
             let settled = match joined.as_ref() {
@@ -579,9 +620,11 @@ impl KubernetesSubstrate {
             .map(|id| (id, fence.execution.generation));
         let (upgrade, carrier) = match rendered_upgrade.flatten() {
             Some(up) => (Some(up), None),
-            None if restoring => match self
-                .carried_runtime_upgrade(sandbox_id, &fence.execution.pod_name, None)
-                .await?
+            None if restoring => match until_upgrade_deadline(
+                deadline,
+                self.carried_runtime_upgrade(sandbox_id, &fence.execution.pod_name, None),
+            )
+            .await?
             {
                 Some(carried) => (Some(carried.upgrade), Some(carried.carrier)),
                 None => (None, None),
@@ -618,6 +661,7 @@ impl KubernetesSubstrate {
         owner_attempt_id: SandboxActivationAttemptId,
         rendered_upgrade: Option<Option<PodUpgrade>>,
         restore_storage_uri: Option<&str>,
+        deadline: Instant,
     ) -> Result<Option<(String, Option<PodUpgrade>)>, (SubstrateError, UpgradePod)> {
         let refuse = |detail: &str, pod: UpgradePod| {
             let message = format!("sandbox {sandbox_id}'s joined activation {detail}; retry");
@@ -649,11 +693,13 @@ impl KubernetesSubstrate {
         {
             return refuse("hasn't replaced the stopped execution", absent);
         }
-        let kube_err = |e| (kube_error_for_substrate("read joined pod", e), may_run);
-        let uncached = self
-            .read_sandbox_pod_uncached_bounded(&ex.pod_name)
-            .await
-            .map_err(kube_err)?;
+        let uncached = until_upgrade_deadline(deadline, async {
+            self.read_sandbox_pod_uncached_bounded(&ex.pod_name)
+                .await
+                .map_err(|e| kube_error_for_substrate("read joined pod", e))
+        })
+        .await
+        .map_err(|e| (e, may_run))?;
         let is_gen =
             |p: &SandboxPodView| pod_matches_execution_generation(p, sandbox_id, ex.generation);
         let matches_ex = |p: &SandboxPodView| {
@@ -676,30 +722,46 @@ impl KubernetesSubstrate {
             UpgradeActivation::Restore
         };
         let Some(pod) = pod else {
+            if let Some(r) = self
+                .dispatch_row(sandbox_id)
+                .await
+                .map_err(|e| (e, may_run))?
+                .filter(|r| !r.is_settled())
+            {
+                if r.target_state == StoreTarget::Stopped {
+                    return refuse("hasn't replaced the stopped upgrade pod", absent);
+                }
+                if r.execution_generation.map(i64::from) == Some(ex.generation) {
+                    return Ok(Some((ex.pod_name, Some(pod_upgrade_from_dispatch(&r)))));
+                }
+            }
             return match rendered_upgrade.flatten() {
                 Some(up) => Ok(Some((ex.pod_name, Some(up)))),
                 None => refuse("hasn't materialized its pod", absent),
             };
         };
         let owner_created = ex.route_activation_id == Some(owner_attempt_id);
-        let op = |d: DecidedUpgrade| {
-            d.movement
-                .operation_id(sandbox_id, d.activation, &d.subject)
-        };
         let wanted = async |uri| match &rendered_upgrade {
             Some(decided) => Ok(decided.as_ref().map(|u| u.operation_id)),
             None if !self.k8s.runtime_upgrade_at_activation.is_enabled() => Ok(None),
-            None => Ok(
-                match self
-                    .plan_runtime_upgrade(sandbox_id, act, uri, true, false)
-                    .await?
-                {
-                    PlannedActivation::ColdBootUpgrade(decided) => Some(op(decided)),
-                    PlannedActivation::AsRecorded | PlannedActivation::DropMemoryAndColdBoot(_) => {
-                        None
-                    }
-                },
-            ),
+            None => {
+                let ep = store::fence_epoch(self.pool(), sandbox_id)
+                    .await
+                    .map_err(|e| dispatch_store_error("epoch", &e))?;
+                Ok(
+                    match self
+                        .plan_runtime_upgrade(sandbox_id, act, uri, true, false)
+                        .await?
+                    {
+                        PlannedActivation::ColdBootUpgrade(d) => Some(
+                            d.movement
+                                .operation_id_at_epoch(sandbox_id, d.activation, &d.subject, ep),
+                        ),
+                        PlannedActivation::AsRecorded
+                        | PlannedActivation::DropMemoryAndColdBoot(_) => None,
+                    },
+                )
+            }
         };
         if pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
             let Some(up) = PodUpgrade::carried_by(&pod) else {
@@ -740,11 +802,12 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         environment: pplx_space_execution_spec::EnvironmentReference,
+        cached_disk_node: &mut Option<Option<String>>,
     ) -> Result<bool, SubstrateError> {
-        Ok(self
-            .disk_node_name(sandbox_id)
-            .await?
-            .is_some_and(|node_name| self.cached_node_lacks_environment(&node_name, &environment)))
+        let disk_node = cached_disk_node.insert(self.disk_node_name(sandbox_id).await?);
+        Ok(disk_node
+            .as_deref()
+            .is_some_and(|node_name| self.cached_node_lacks_environment(node_name, &environment)))
     }
 
     /// The node holding stopped `sandbox_id`'s disk, which its start is
@@ -771,13 +834,20 @@ pub(super) struct DecidedUpgrade {
     /// The local artifact of the checkpoint a restore was decided from,
     /// which the node must find pinned to boot it.
     pub(super) checkpoint: Option<LocalArtifactId>,
+    /// Snapshot ID of the checkpoint a restore was decided from; `None` for a
+    /// `stopped` start.
+    pub(super) checkpoint_id: Option<SnapshotId>,
+    /// Cached `disk_node_name` lookup when `plan_runtime_upgrade` already read
+    /// `restore_source_plan` for a deprecated `Start` check under the
+    /// environment placement gate (`Some(None)` = unplaced disk).
+    pub(super) disk_node_name: Option<Option<String>>,
 }
 
 impl DecidedUpgrade {
     /// The upgrade as `sandbox_id`'s pod renders it, leaving the sandbox in
     /// `target_state`. A `started` target derives its operation from what is
-    /// booted, so every retry names the same operation under the same
-    /// authorization. A `stopped` target names a fresh one on every
+    /// booted and `fence_epoch`, so every retry names the same operation under
+    /// the same authorization. A `stopped` target names a fresh one on every
     /// decision: its claim records the operation on the execution, in the
     /// same transaction and before any pod carries it, and every retry
     /// reads it back from there. A fresh id also keeps it apart from a
@@ -788,18 +858,22 @@ impl DecidedUpgrade {
         &self,
         sandbox_id: SandboxId,
         target_state: PodRuntimeUpgradeTargetState,
+        fence_epoch: u64,
     ) -> PodUpgrade {
         let operation_id = match target_state {
-            PodRuntimeUpgradeTargetState::Started => {
-                self.movement
-                    .operation_id(sandbox_id, self.activation, &self.subject)
-            }
+            PodRuntimeUpgradeTargetState::Started => self.movement.operation_id_at_epoch(
+                sandbox_id,
+                self.activation,
+                &self.subject,
+                fence_epoch,
+            ),
             PodRuntimeUpgradeTargetState::Stopped => uuid::Uuid::now_v7(),
         };
         let authorization = self.movement.authorization(self.activation);
         tracing::info!(
             sandbox_id = %sandbox_id,
             %operation_id,
+            fence_epoch,
             target_state = target_state.as_str(),
             "booting the sandbox's pod through its runtime upgrade"
         );
@@ -811,6 +885,9 @@ impl DecidedUpgrade {
             memory_loss: authorization.memory_loss,
             target_state,
             checkpoint_local_artifact_id: self.checkpoint,
+            checkpoint_id: self.checkpoint_id,
+            pinned_worker_node_name: None,
+            fence_epoch,
         }
     }
 }

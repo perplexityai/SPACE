@@ -2126,6 +2126,9 @@ fn a_restoring_upgrade_pod_is_kept_whatever_the_resume_renders() {
         memory_loss: true,
         target_state: PodRuntimeUpgradeTargetState::Started,
         checkpoint_local_artifact_id: None,
+        checkpoint_id: None,
+        pinned_worker_node_name: None,
+        fence_epoch: 0,
     };
 
     for (lifecycle, pod, renders, stale) in [

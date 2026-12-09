@@ -447,7 +447,8 @@ impl KubernetesSubstrate {
                 // `preferred_node_name: None` and stays shortlist-free.
                 let restore_node_shortlist = match preferred_node_name {
                     Some(source)
-                        if self.k8s.sandbox_pod_config.restore_source_node_hard_pin
+                        if runtime_upgrade.is_none()
+                            && self.k8s.sandbox_pod_config.restore_source_node_hard_pin
                             && suspend_restore_storage_uri.is_some() =>
                     {
                         self.restore_node_shortlist(

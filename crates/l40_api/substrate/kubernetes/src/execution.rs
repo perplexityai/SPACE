@@ -2336,21 +2336,16 @@ impl KubernetesSubstrate {
             // checkpoint the resume read. It only settles that pod; nothing
             // renders it on a new one, and the ordinary stale-pod rules
             // don't replace the pod first.
-            let (runtime_upgrade, runtime_upgrade_kept, kept_carrier) = match &restore_plan {
+            let (prechecked_upgrade, runtime_upgrade_kept, kept_carrier) = match &restore_plan {
                 Some(plan) if target_state != SandboxLifecycle::Stopped => {
-                    let decided = self
-                        .decide_activation_runtime(
-                            sandbox_id,
-                            UpgradeActivation::Restore,
-                            plan.storage_uri.as_deref(),
-                            plan.source_node_name.as_deref(),
-                            intent.allows_runtime_upgrade,
-                        )
-                        .await;
                     // A kept upgrade that can't be read may still run, so
                     // the read's failure isn't a clean one.
                     let kept = if intent.allows_runtime_upgrade && takes_over_restoring {
-                        match self.kept_runtime_upgrade(sandbox_id).await {
+                        let read_kept = crate::runtime_upgrade_dispatch::until_upgrade_deadline(
+                            phase_deadline,
+                            self.kept_runtime_upgrade(sandbox_id),
+                        );
+                        match read_kept.await {
                             Ok(kept) => kept,
                             Err(error) => {
                                 node_work_may_run.store(true, Ordering::Release);
@@ -2360,26 +2355,15 @@ impl KubernetesSubstrate {
                     } else {
                         None
                     };
-                    match (decided, kept) {
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(decided)),
-                            Some(kept),
-                        ) if decided.operation_id == kept.upgrade.operation_id => {
-                            (Some(decided), false, Some(kept.carrier))
-                        }
-                        (_, Some(kept)) => (Some(kept.upgrade), true, Some(kept.carrier)),
-                        (Ok(super::runtime_upgrade::ActivationRuntimePlan::NoWakeUpgrade), None) => {
-                            (None, false, None)
-                        }
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(decided)),
-                            None,
-                        ) => (Some(decided), false, None),
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::DropMemoryAndColdBoot(
-                                to_default,
-                            )),
-                            None,
+                    let src = (
+                        plan.storage_uri.as_deref(),
+                        plan.source_node_name.as_deref(),
+                    );
+                    let q = (src, kept, intent.allows_runtime_upgrade, phase_deadline);
+                    match self.precheck_restore(sandbox_id, q).await? {
+                        crate::runtime_upgrade_dispatch::RestorePrecheck::Pod(out) => out,
+                        crate::runtime_upgrade_dispatch::RestorePrecheck::DropMemoryAndColdBoot(
+                            to_default,
                         ) => {
                             memory_drop_entered.store(true, Ordering::Release);
                             return self
@@ -2393,10 +2377,9 @@ impl KubernetesSubstrate {
                                 )
                                 .await;
                         }
-                        (Err(refusal), None) => return Err(refusal),
                     }
                 }
-                _ => (None, false, None),
+                _ => (crate::runtime_upgrade_dispatch::PRECHECK_NONE, false, None),
             };
             pod_step_entered.store(true, Ordering::Release);
             // Boxed: `ensure_pod_exists` is a large future; inlining it here
@@ -2428,9 +2411,14 @@ impl KubernetesSubstrate {
                             .and_then(|plan| plan.expected_local_artifact_id),
                     )
                     .with_charge(&intent.charge)
-                    .upgrading_runtime(runtime_upgrade.clone())
+                    .upgrading_runtime(prechecked_upgrade.0.clone())
                     .keeping_runtime_upgrade(runtime_upgrade_kept)
-                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered)),
+                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered))
+                    .resolving_upgrade_if(
+                        restore_plan.is_some() && intent.allows_runtime_upgrade,
+                        UpgradeActivation::Restore,
+                        phase_deadline,
+                    ),
                 ),
             )
             .await
@@ -2475,6 +2463,11 @@ impl KubernetesSubstrate {
                     // running it, so this isn't a clean failure.
                     if upgrade_pod == UpgradePod::MayRun {
                         node_work_may_run.store(true, Ordering::Release);
+                    } else {
+                        give_up_after_revert.store(
+                            activation_assignment.assigned().is_some(),
+                            Ordering::Release,
+                        );
                     }
                     return Err(error);
                 }
@@ -2494,10 +2487,17 @@ impl KubernetesSubstrate {
             let mut joined_pod_name = None;
             let (runtime_upgrade, observed_carrier) = match assigned_pod_name.as_deref() {
                 Some(pod_name) if intent.allows_runtime_upgrade && takes_over_restoring => {
-                    match self
-                        .carried_runtime_upgrade(sandbox_id, pod_name, runtime_upgrade.as_ref())
-                        .await
-                    {
+                    let runtime_upgrade =
+                        activation_assignment.resolved_upgrade(prechecked_upgrade.0);
+                    let carried = crate::runtime_upgrade_dispatch::until_upgrade_deadline(
+                        phase_deadline,
+                        self.carried_runtime_upgrade(
+                            sandbox_id,
+                            pod_name,
+                            runtime_upgrade.as_ref(),
+                        ),
+                    );
+                    match carried.await {
                         Ok(Some(carried)) => (Some(carried.upgrade), Some(carried.carrier)),
                         Ok(None) => (runtime_upgrade, kept_carrier),
                         // The pod at the name may carry an upgrade it runs.
@@ -2512,9 +2512,17 @@ impl KubernetesSubstrate {
                 None if intent.allows_runtime_upgrade && joined_attempt_id.is_some() => {
                     let owner_id = joined_attempt_id.expect("checked Some");
                     let uri = restore_plan.as_ref().and_then(|p| p.storage_uri.as_deref());
-                    let decided = restore_plan.as_ref().map(|_| runtime_upgrade);
+                    let decided = restore_plan
+                        .as_ref()
+                        .map(|_| prechecked_upgrade.non_dispatch_fallback());
                     match self
-                        .joined_started_runtime_upgrade(sandbox_id, owner_id, decided, uri)
+                        .joined_started_runtime_upgrade(
+                            sandbox_id,
+                            owner_id,
+                            decided,
+                            uri,
+                            phase_deadline,
+                        )
                         .await
                     {
                         Ok(Some((pod_name, upgrade))) => {
@@ -2530,7 +2538,10 @@ impl KubernetesSubstrate {
                         }
                     }
                 }
-                _ => (runtime_upgrade, kept_carrier),
+                _ => (
+                    activation_assignment.resolved_upgrade(prechecked_upgrade.0),
+                    kept_carrier,
+                ),
             };
             let mut settled_pod_uid = None;
             if let Some(upgrade) = runtime_upgrade.as_ref() {

@@ -44,42 +44,6 @@ metadata:
 spec:
   affinity:
     nodeAffinity:
-      preferredDuringSchedulingIgnoredDuringExecution:
-        - preference:
-            matchExpressions:
-              - key: space.pplx.net/template-build-seed-5be19f0b8d84ffe93681a4c2
-                operator: In
-                values:
-                  - "true"
-          weight: 50
-        - preference:
-            matchExpressions:
-              - key: space.pplx.net/ssd-headroom-tier
-                operator: In
-                values:
-                  - "1"
-          weight: 5
-        - preference:
-            matchExpressions:
-              - key: space.pplx.net/ssd-headroom-tier
-                operator: In
-                values:
-                  - "2"
-          weight: 22
-        - preference:
-            matchExpressions:
-              - key: space.pplx.net/ssd-headroom-tier
-                operator: In
-                values:
-                  - "3"
-                  - "4"
-                  - "5"
-                  - "6"
-                  - "7"
-                  - "8"
-                  - "9"
-                  - "10"
-          weight: 50
       requiredDuringSchedulingIgnoredDuringExecution:
         nodeSelectorTerms:
           - matchExpressions:
@@ -87,6 +51,11 @@ spec:
                 operator: NotIn
                 values:
                   - "true"
+            matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                  - worker-target
   automountServiceAccountToken: false
   containers:
     - image: "registry.k8s.io/pause:3.10"

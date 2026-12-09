@@ -262,11 +262,14 @@ impl SubstrateAdapter for KubernetesSubstrate {
         // the runtime upgrade (`pod_runtime_upgrade.rs`). Decided before
         // admission is charged or a pod exists, so a stranded sandbox costs
         // nothing and places nothing.
-        let runtime_upgrade = if normalize_lifecycle(&sandbox.lifecycle) == "stopped" {
-            self.activation_runtime_upgrade(sandbox_id, UpgradeActivation::Start, None, None)
-                .await?
+        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
+        let wait_deadline = Instant::now() + wait_budget;
+        let resolves_start_upgrade = normalize_lifecycle(&sandbox.lifecycle) == "stopped";
+        let prechecked_upgrade = if resolves_start_upgrade {
+            let q = (UpgradeActivation::Start, (None, None), phase_deadline);
+            self.precheck_upgrade(sandbox_id, q).await?
         } else {
-            None
+            crate::runtime_upgrade_dispatch::PRECHECK_NONE
         };
         // The controller may have deferred admission from a stale restore-
         // shaped snapshot. If the refreshed row now takes the cold-start path,
@@ -302,7 +305,6 @@ impl SubstrateAdapter for KubernetesSubstrate {
         // backstop sits one phase margin above the caller's requested wait
         // (capped at `CREATE_READY_BUDGET`), so the caller's effective
         // readiness wait is never shortened by the margin.
-        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let activation_assignment = ActivationAttemptAssignment::new(
             requested_attempt_id,
@@ -329,7 +331,12 @@ impl SubstrateAdapter for KubernetesSubstrate {
                         Some(activation_assignment.clone()),
                     )
                     .with_charge(&charge)
-                    .upgrading_runtime(runtime_upgrade.clone()),
+                    .upgrading_runtime(prechecked_upgrade.0.clone())
+                    .resolving_upgrade_if(
+                        resolves_start_upgrade,
+                        UpgradeActivation::Start,
+                        phase_deadline,
+                    ),
                 ),
             )
             .await
@@ -366,12 +373,17 @@ impl SubstrateAdapter for KubernetesSubstrate {
             let restore_storage_uri = restore_plan
                 .as_ref()
                 .and_then(|plan| plan.storage_uri.as_deref());
+            let rendered_upgrade = if joined_attempt_id.is_some() {
+                prechecked_upgrade.non_dispatch_fallback()
+            } else {
+                activation_assignment.resolved_upgrade(prechecked_upgrade.0)
+            };
             let fence = self
                 .reconcile_and_settle_started_activation(
                     sandbox_id,
                     activation_attempt_id,
                     joined_attempt_id,
-                    Some(runtime_upgrade),
+                    Some(rendered_upgrade),
                     restore_storage_uri,
                     phase_deadline,
                 )
@@ -538,7 +550,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
 
             Ok((binding, owned_attempt))
         };
-        let result = match tokio::time::timeout(wait_budget, wait).await {
+        let result = match tokio::time::timeout_at(wait_deadline, wait).await {
             Ok(inner) => inner,
             Err(_elapsed) => Err(SubstrateError::Timeout {
                 message: format!(
@@ -1228,12 +1240,8 @@ impl SubstrateAdapter for KubernetesSubstrate {
 
     async fn observe_or_fence_runtime_upgrade(
         &self,
-        _request: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+        req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
     ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
-        let msg =
-            "runtime-upgrade worker observation/fencing not yet wired on kubernetes substrate";
-        Err(SubstrateError::Unsupported {
-            message: msg.into(),
-        })
+        self.observe_or_fence_runtime_upgrade_inner(req).await
     }
 }

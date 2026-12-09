@@ -333,6 +333,45 @@ async fn a_deprecated_start_boots_as_recorded_where_its_node_lacks_the_default(
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_deprecated_start_under_the_gate_reads_its_disk_node_once() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let (db, sandbox_id, _, cluster) = start_subject("stopped", true).await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db.database_url)
+        .await?;
+    sqlx::raw_sql(sql!(
+        "CREATE TEMP SEQUENCE node_k8s_reads;
+         CREATE TEMP VIEW pg_temp.node_k8s AS
+         WITH counted AS MATERIALIZED (SELECT nextval('pg_temp.node_k8s_reads'))
+         SELECT n.* FROM public.node_k8s n CROSS JOIN counted"
+    ))
+    .execute(&pool)
+    .await?;
+    let mut substrate =
+        cluster.substrate_with_nodes(&pool, vec![worker_node_publishing(&[E0, E1])]);
+    substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
+    substrate.k8s.environment_placement = EnvironmentPlacementGate::On;
+    let upgrade = substrate
+        .activation_runtime_upgrade(
+            sandbox_id,
+            pplx_space_substrate::runtime_upgrade::UpgradeActivation::Start,
+            None,
+            None,
+            0,
+        )
+        .await?;
+    assert!(upgrade.is_some());
+    let reads: i64 = sqlx::query_scalar(sql!("SELECT last_value FROM pg_temp.node_k8s_reads"))
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(reads, 1);
+    Ok(())
+}
+
 /// A resume through a memory edge loads its checkpoint under the default,
 /// while its pod records the checkpoint's producer. While the gate evaluates
 /// it would place and count the pod as an environment it doesn't boot, so

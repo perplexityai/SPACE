@@ -1291,6 +1291,17 @@ impl KubernetesSubstrate {
         if !self.k8s.caches.nodes_ready() {
             return vec![source_node.to_string()];
         }
+        let candidates =
+            self.eligible_restore_candidate_names(sandbox_id, node_group_placement, environment);
+        shortlist_from_candidates(sandbox_id, source_node, candidates)
+    }
+
+    pub(crate) fn eligible_restore_candidate_names(
+        &self,
+        sandbox_id: SandboxId,
+        node_group_placement: Option<&NodeGroupPlacement>,
+        environment: Option<&pplx_space_sandbox_pod::PodEnvironment>,
+    ) -> Vec<String> {
         let config = &self.k8s.sandbox_pod_config;
         let selector = config.base_node_selector();
         let exclude_placement_blocked = config.ssd_headroom_tier_affinity;
@@ -1412,12 +1423,11 @@ impl KubernetesSubstrate {
         let exclude_not_ready_services = config.node_services_ready_affinity
             && node_services_signal_usable(&eligible)
             && node_services_signal_trustworthy(in_set);
-        let candidates: Vec<String> = in_set
+        in_set
             .iter()
             .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
             .filter_map(|node| node.metadata.name.clone())
-            .collect();
-        shortlist_from_candidates(sandbox_id, source_node, candidates)
+            .collect()
     }
 
     /// Kubernetes Nodes in the sandbox placement set — those carrying every
@@ -1558,6 +1568,7 @@ mod pool;
 mod restore_intent;
 mod runtime_upgrade;
 mod stopped_evacuation;
+mod runtime_upgrade_dispatch;
 mod support;
 // Public behind `test-support` so tests outside this module can build the
 // adapter with them, from this crate or another.

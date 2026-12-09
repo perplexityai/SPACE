@@ -49,7 +49,10 @@ fn fenced_runtime_pod_ip(
 /// admission: node-local files can outlive it. Anything else,
 /// including a probe that fails or does not answer in time, means the refusals
 /// may not have run.
-async fn node_delete_admitted(client: &mut RuntimeClient, sandbox_id: SandboxId) -> bool {
+pub(crate) async fn node_delete_admitted(
+    client: &mut RuntimeClient,
+    sandbox_id: SandboxId,
+) -> bool {
     use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
     let probe = client.sandbox_state(StateRequest {
         sandbox_ids: vec![sandbox_id.to_string()],
@@ -1031,6 +1034,11 @@ impl KubernetesSubstrate {
                     });
                 }
             }
+        }
+
+        if mode.sends_sandbox_delete() {
+            self.fence_dispatched_runtime_upgrade_for_delete(sandbox_id)
+                .await?;
         }
 
         let placement_clock = if mode.preserves_placement_freshness() {

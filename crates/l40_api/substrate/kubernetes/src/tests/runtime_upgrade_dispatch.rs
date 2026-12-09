@@ -32,6 +32,7 @@ use pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
 use pplx_space_substrate::{ActivationOptions, RecoveryCharge, SubstrateAdapter};
 
 mod api_faults;
+mod cold_reflector;
 mod pod_environment;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1035,6 +1036,7 @@ async fn a_resume_discards_memory_only_under_the_current_policy() -> Result<(), 
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             None,
             None,
+            0,
         )
     };
     // Blocked: the decision upgrades, and the policy is now cached.
@@ -1090,6 +1092,7 @@ async fn a_pre_metadata_checkpoint_restores_as_recorded_while_legacy_work_is_per
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
             None,
+            0,
         )
         .await?;
     assert_eq!(upgrade, None);
@@ -1131,6 +1134,7 @@ async fn resume_decision(
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
             None,
+            0,
         )
         .await?)
 }
@@ -1159,6 +1163,9 @@ async fn an_upgrade_is_never_rendered_on_a_cold_create_pod() -> Result<(), BoxEr
         memory_loss: false,
         target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
         checkpoint_local_artifact_id: None,
+        checkpoint_id: None,
+        pinned_worker_node_name: None,
+        fence_epoch: 0,
     };
 
     substrate
@@ -1427,7 +1434,8 @@ async fn a_joiner_settles_once_its_owners_recorded_pod_is_gone() -> Result<(), B
     if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
-    let (_db, sandbox_id, mut substrate, cluster) = start_subject("stopped", false).await?;
+    let (db, sandbox_id, mut substrate, cluster) = start_subject("stopped", false).await?;
+    let pool = db.pool.clone();
     substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
     let activate = async |substrate: &KubernetesSubstrate, within: Duration| {
         start_within(substrate, sandbox_id, within).await.map(drop)
@@ -1443,12 +1451,14 @@ async fn a_joiner_settles_once_its_owners_recorded_pod_is_gone() -> Result<(), B
     assert!(cluster.pods.exists(), "the owner's pod is gone");
 
     // The joiner sees that pod; then the node rolls the upgrade back for it
-    // and the pod goes. The rollback waits for the joiner's read of the
-    // node for the owner's pod, so the joiner has seen it first.
+    // and the pod goes. Hold the dispatch row lock while another waiter settles
+    // the owner's attempt and a retry records a new attempt under the same
+    // operation_id so the delayed joiner must not settle the retry's row.
     let node = std::sync::Arc::clone(&cluster.node);
     let pods = std::sync::Arc::clone(&cluster.pods);
     let owner_pod = cluster.pods.current_uid();
     let asked_before = cluster.node.asked_pod_uids.lock().unwrap().len();
+    let lock_pool = pool.clone();
     let rollback = tokio::spawn(async move {
         let joiner_saw_the_pod =
             || node.asked_pod_uids.lock().unwrap()[asked_before..].contains(&owner_pod);
@@ -1459,8 +1469,36 @@ async fn a_joiner_settles_once_its_owners_recorded_pod_is_gone() -> Result<(), B
         })
         .await
         .expect("the joiner never read the node for its owner's pod");
+        let mut tx = lock_pool.begin().await.unwrap();
+        let q1 = sql!(
+            "SELECT 1 FROM sandbox_runtime_upgrade_dispatches WHERE sandbox_id = $1 FOR UPDATE"
+        );
+        sqlx::query(q1)
+            .bind(sandbox_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         *pods.pod.lock().unwrap() = None;
+        let n0 = node.asked_pod_uids.lock().unwrap().len();
         node.report(Report::RolledBack);
+        let saw_rb = async {
+            while node.asked_pod_uids.lock().unwrap().len() <= n0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), saw_rb)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let q2 = sql!(
+            "UPDATE sandbox_runtime_upgrade_dispatches SET attempt_id = 'retry-pod-uid', settled_at = NULL WHERE sandbox_id = $1"
+        );
+        sqlx::query(q2)
+            .bind(sandbox_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     });
     let error = activate(&substrate, Duration::from_secs(3))
         .await
@@ -1471,6 +1509,10 @@ async fn a_joiner_settles_once_its_owners_recorded_pod_is_gone() -> Result<(), B
         matches!(&error, SubstrateError::Unavailable { message } if message.contains("rolled back")),
         "{error:?}"
     );
+    let after =
+        pplx_space_sandbox_store::runtime_upgrade_dispatches::get(&pool, sandbox_id).await?;
+    let after = after.expect("retry dispatch row");
+    assert!(!after.is_settled() && after.attempt_id.as_str() == "retry-pod-uid");
     assert_eq!(cluster.pods.creates.load(Ordering::SeqCst), 1);
     assert!(wakes(&cluster).is_empty(), "{:?}", wakes(&cluster));
     Ok(())
@@ -1563,189 +1605,6 @@ async fn a_materialization_failing_after_its_upgrade_pod_was_created_isnt_clean(
     } else {
         assert!(attempt_live, "the start gave its claim up");
     }
-    Ok(())
-}
-
-/// How a cross-node re-drive fails once it sent the create of a successor
-/// that renders a runtime upgrade.
-#[derive(Clone, Copy, Debug)]
-enum RedriveFailure {
-    /// The store refuses to record the successor's UID.
-    MetadataUnpersisted,
-    /// Kubernetes commits the successor but its answer is lost.
-    CreateAnswerLost,
-    /// The request is dropped while the create is in flight.
-    Cancelled,
-}
-
-/// An upgrade-enabled restore whose source-pinned pod came back
-/// unschedulable re-drives it cross-node, and the successor's shim runs the
-/// upgrade at container create. A failure once that create was sent (the
-/// successor's metadata can't be persisted, or Kubernetes committed it and
-/// its answer was lost), or the request being dropped there, leaves the
-/// successor and its `creating` claim for the operation's retry, which
-/// hydrates the pod and reads the outcome. The failure answers retryably.
-#[rstest::rstest]
-#[case::metadata_unpersisted(RedriveFailure::MetadataUnpersisted)]
-#[case::create_answer_lost(RedriveFailure::CreateAnswerLost)]
-#[case::cancelled(RedriveFailure::Cancelled)]
-#[tokio::test(flavor = "current_thread")]
-async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
-    #[case] failure: RedriveFailure,
-) -> Result<(), BoxError> {
-    use std::sync::atomic::Ordering;
-
-    use crate::pod_runtime_upgrade::PodUpgrade;
-    use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let sandbox_id = SandboxId::new();
-    let (substrate, cluster) = user_restore_subject(&db.pool, sandbox_id).await?;
-    // An earlier attempt of the restore created the source-pinned pod and
-    // persisted its UID, and the scheduler then found the source full.
-    sqlx::raw_sql(sql!(
-        "UPDATE sandbox_k8s_executions SET state = 'created', pod_ip = NULL;
-         UPDATE sandboxes SET lifecycle = 'restoring';"
-    ))
-    .execute(&db.pool)
-    .await?;
-    let claim = substrate
-        .store
-        .ensure_active_execution_claim(sandbox_id)
-        .await?;
-    *cluster.pods.pod.lock().unwrap() = Some(serde_json::json!({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": claim.row.pod_name,
-            "namespace": "space",
-            "uid": format!("{}-uid", claim.row.pod_name),
-            "resourceVersion": "7",
-        },
-        "spec": {
-            "affinity": { "nodeAffinity": { "requiredDuringSchedulingIgnoredDuringExecution": {
-                "nodeSelectorTerms": [{ "matchFields": [{
-                    "key": "metadata.name", "operator": "In", "values": ["node-a"],
-                }] }],
-            } } },
-            "containers": [{ "name": "sandbox", "image": "sandbox" }],
-        },
-        "status": {
-            "phase": "Pending",
-            "conditions": [{
-                "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
-                "message": "0/1 nodes are available",
-            }],
-        },
-    }));
-    match failure {
-        RedriveFailure::MetadataUnpersisted => {
-            sqlx::raw_sql(sql!(
-                "CREATE FUNCTION refuse_pod_uid() RETURNS trigger AS $$
-                 BEGIN RAISE EXCEPTION 'pod metadata refused'; END $$ LANGUAGE plpgsql;
-                 CREATE TRIGGER refuse_pod_uid
-                     BEFORE UPDATE OF pod_uid ON sandbox_k8s_executions
-                     FOR EACH ROW WHEN (NEW.pod_uid IS NOT NULL)
-                     EXECUTE FUNCTION refuse_pod_uid();"
-            ))
-            .execute(&db.pool)
-            .await?;
-        }
-        RedriveFailure::CreateAnswerLost => cluster
-            .pods
-            .creates_fail_after_commit
-            .store(true, Ordering::SeqCst),
-        RedriveFailure::Cancelled => cluster
-            .pods
-            .creates_hang_after_commit
-            .store(true, Ordering::SeqCst),
-    }
-    let sandbox = substrate.store.require_sandbox(sandbox_id).await?;
-    let upgrade = PodUpgrade {
-        operation_id: uuid::Uuid::now_v7(),
-        target: E1.parse()?,
-        authorization_id: "test-authorization".to_string(),
-        authorization_reason: "test".to_string(),
-        memory_loss: true,
-        target_state: PodRuntimeUpgradeTargetState::Started,
-        checkpoint_local_artifact_id: None,
-    };
-
-    let redrive = substrate.redrive_unschedulable_restore_cross_node_recorded(
-        crate::metrics::sandbox::restore::RedrivePath::Retry,
-        &sandbox,
-        &claim,
-        SandboxLifecycle::Restoring,
-        Some("node-a"),
-        None,
-        None,
-        None,
-        Some(&upgrade),
-    );
-    if matches!(failure, RedriveFailure::Cancelled) {
-        // Cancelled once the API has committed the successor, whose create
-        // then hangs. The re-drive disarms its claim guard before it sends
-        // an upgrade successor's create, so the drop spawns no cleanup.
-        let pods = std::sync::Arc::clone(&cluster.pods);
-        let committed = async move {
-            while pods.creates.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::select! {
-            outcome = redrive => panic!(
-                "the re-drive finished while its create hung: {}",
-                outcome.is_ok()
-            ),
-            committed = tokio::time::timeout(Duration::from_secs(5), committed) => {
-                committed.expect("the successor's create never committed");
-            }
-        }
-        // Drain any background cleanup the dropped re-drive spawned before
-        // checking the pod and claim, so removing the pre-POST disarm fails
-        // here rather than racing the detached task.
-        substrate.task_tracker.close();
-        substrate.task_tracker.wait().await;
-    } else {
-        let error = match redrive.await {
-            Err(error) => error,
-            Ok(outcome) => panic!(
-                "the re-drive ended {}",
-                match outcome {
-                    super::super::pod_ops::RedriveOutcome::Redriven(_) => "redriven",
-                    super::super::pod_ops::RedriveOutcome::PodRetained { .. } =>
-                        "with the pod retained",
-                    super::super::pod_ops::RedriveOutcome::OwnershipLost => "with ownership lost",
-                }
-            ),
-        };
-        assert!(
-            matches!(error, SubstrateError::RestoreInFlight { .. }),
-            "{error:?}"
-        );
-    }
-
-    assert_eq!(cluster.pods.creates.load(Ordering::SeqCst), 1);
-    // Only the unschedulable pinned pod was deleted.
-    assert_eq!(cluster.pods.deletes.load(Ordering::SeqCst), 1);
-    assert!(cluster.pods.exists(), "the upgrade's successor was deleted");
-    // The pod kept is the successor, not the pinned pod it replaced.
-    assert_ne!(
-        cluster.pods.current_uid(),
-        Some(format!("{}-uid", claim.row.pod_name)),
-        "the pinned predecessor is the pod kept"
-    );
-    let claim_row: Option<(String, bool)> = sqlx::query_as(sql!(
-        "SELECT state, active FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(claim.row.generation)
-    .fetch_optional(&db.pool)
-    .await?;
-    assert_eq!(claim_row, Some(("creating".to_string(), true)));
     Ok(())
 }
 
