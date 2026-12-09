@@ -114,6 +114,7 @@
 //! | Runtime-environment memory retirement (`memory_retired` / activation runtime upgrade) | [`SubstrateError::Unsupported`] from `DirectSubstrate::check_environment_memory_retirement`: `DirectSubstrate` doesn't run activation runtime-upgrade planning or restore-time memory drop, so `PUT /runtime-environments/{environment_ref}/memory` (`action: "retire"`) answers 501; `unretire` still clears an existing flag | the-gigi-pplx | Activation runtime-upgrade planning and restore-time memory drop in the core for both substrates |
 //! | Network-slot headroom (`Substrate::network_slot_headroom`) | Reads `Unknown(Unsupported)`, so the activation limiter's slot check (`SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED`) admits every Direct cold create | ac-pplx | Slot capacity of registered nodes, read by an admission check that runs for both substrates |
 //! | Unscheduled-pod backlog (`Substrate::unscheduled_pod_backlog`) | Reads `Unknown(Unsupported)`: Direct launches VMs directly on registered nodes with no pod or `kube-scheduler` queue, so `SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS` admits every Direct cold create (`backlog:unsupported`) | the-gigi-pplx | Core placement backlog accounting if Direct gains queued placement, or retiring the pod-queue check once pod-less hosting replaces per-sandbox pods |
+//! | Runtime upgrade of a stopped sandbox without starting it (`upgrade_stopped_runtime`) | `Unsupported`. Direct decides no runtime upgrades at all: its starts and restores run as recorded | the-gigi-pplx | The runtime-upgrade decision running for Direct, and a boot of the upgrade on the node holding the disk |
 //!
 //! # Kubernetes-only reconcilers
 //!
@@ -4638,6 +4639,18 @@ impl SubstrateAdapter for DirectSubstrate {
         self.clear_direct_route_identity(sandbox_id).await?;
 
         Ok(RetireExecutionOutcome::Retired)
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        Err(SubstrateError::Unsupported {
+            message: "upgrading a stopped sandbox's runtime without starting it isn't supported \
+                      on the Direct substrate"
+                .to_string(),
+        })
     }
 
     async fn start_execution(

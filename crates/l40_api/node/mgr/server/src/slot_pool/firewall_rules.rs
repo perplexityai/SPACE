@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_firewall_rules_model::FirewallRuleRevision;
 use uuid::Uuid;
 
 use super::db::query_record_by_slot;
@@ -16,6 +17,7 @@ use super::reset::{RulesNotStarted, SlotGuard};
 use super::{NetworkPool, SlotHealth, SlotRecord, SlotState, SlotStoreError};
 use crate::firewall::assignment::{DesiredAssignment, FirewallAssignments, Unavailable};
 use crate::firewall::rules::install::{InstallOutcome, install_with};
+use crate::firewall::rules::trial::{Trial, trial_with};
 use crate::firewall::rules::verify::{Verification, verify_with};
 use crate::firewall::rules::{Nft, nft, render};
 use crate::net::SlotInfo;
@@ -324,6 +326,42 @@ impl NetworkPool {
         Ok(eligible
             .map(|record| (record.info.slot, SlotTarget::of(&record.info)))
             .collect())
+    }
+
+    /// Tries `revision`, not yet accepted, in the first idle Ready slot it can
+    /// own, as a trial; `None` if there is no idle Ready slot, and `Untested`
+    /// if it can own and pin none. The slot is released on return, and its
+    /// next apply reads it back first.
+    pub(crate) fn prove_on_idle_slot(
+        self: &Arc<Self>,
+        revision: &FirewallRuleRevision,
+        host: &dyn SlotHost,
+        nft: &Nft<'_>,
+    ) -> Result<Option<Trial>, SlotStoreError> {
+        let idle: Vec<_> = self
+            .all_records()?
+            .into_iter()
+            .filter(|record| {
+                record.state == SlotState::Ready
+                    && eligible(record.state, record.health, &record.info.sandbox_id)
+            })
+            .collect();
+        if idle.is_empty() {
+            return Ok(None);
+        }
+        for record in idle {
+            let Ok(owned) = self.own(record) else {
+                continue;
+            };
+            let path = host.namespace_path(&owned.record.info);
+            let Ok((netns, _)) = pin(&path) else {
+                continue;
+            };
+            return Ok(Some(trial_with(revision, &netns, nft)));
+        }
+        Ok(Some(Trial::Untested(
+            "no idle slot could be owned and pinned".into(),
+        )))
     }
 
     fn lookup_eligible(&self, slot_id: u32) -> Result<SlotRecord, NotRun> {

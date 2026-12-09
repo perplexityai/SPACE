@@ -570,6 +570,18 @@ impl SubstrateAdapter for KubernetesSubstrate {
         })
     }
 
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        Err(SubstrateError::Unsupported {
+            message: "stay-stopped runtime upgrade adapter wiring is not enabled yet on \
+                      KubernetesSubstrate"
+                .to_string(),
+        })
+    }
+
     async fn restore_execution(
         &self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,

@@ -54,7 +54,8 @@ struct RolloutResponse {
     /// The rollout's items as frozen at its start: the denominator.
     targets: u64,
     items: ItemCountsResponse,
-    /// Of `items.unissued`, the targets completion skipped.
+    /// Of `items.unissued` and `items.awaiting_proof`, the targets completion
+    /// skipped.
     skipped: u64,
     adopted: bool,
     awaiting_promotion: bool,

@@ -21,6 +21,11 @@
 //! so launches go on. One that doesn't hold is never written: a refusal is
 //! answered, and so is a question about it, with nft's error and no census;
 //! a trial that couldn't tell is an error.
+//! Under a node-wide binding it is then proved the same way on one idle Ready
+//! slot (`prove`), under the order so no start reads that slot meanwhile.
+//! Gaps: with no idle slot it is accepted on the trial alone, only one slot
+//! is proved, and before the first acceptance a launch on a proved slot runs
+//! unchecked on what the proof left there, accepted or not.
 //!
 //! The record binds the node: without one, the first accepted assignment
 //! binds the delivery's node ID, durably before it is acknowledged, and an
@@ -376,12 +381,17 @@ impl FirewallSync {
                 ..SyncFirewallRulesResponse::default()
             });
         }
-        let sync = self.clone();
+        let (sync, pool) = (self.clone(), service.pool.clone());
         let order = self.order.clone().write_owned().await;
         let acceptance = service
             .off_runtime("accept firewall assignment", move || {
                 let _order = order;
                 sync.reread()?;
+                if let Some(install_refused) =
+                    sync.prove(&pool, node_id, generation, &assignment)?
+                {
+                    return Ok(Err(install_refused));
+                }
                 let incoming = IncomingAssignment {
                     node_id,
                     generation,
@@ -395,9 +405,18 @@ impl FirewallSync {
                 // In the same job, so a cancelled caller can't strand a durable acceptance.
                 sync.wanted
                     .send_if_modified(|wanted| arm(wanted, node_id, generation));
-                Ok(acceptance)
+                Ok(Ok(acceptance))
             })
             .await?;
+        let acceptance = match acceptance {
+            Ok(acceptance) => acceptance,
+            Err(install_refused) => {
+                return Ok(SyncFirewallRulesResponse {
+                    install_refused,
+                    ..SyncFirewallRulesResponse::default()
+                });
+            }
+        };
         let acceptance = match acceptance {
             Acceptance::Committed => FirewallAssignmentAcceptance::Committed,
             Acceptance::Replayed => FirewallAssignmentAcceptance::Replayed,
@@ -468,6 +487,52 @@ impl FirewallSync {
                 tracing::warn!(generation, %revision_id, why, "firewall assignment not tried");
                 Err(Status::unavailable(format!(
                     "the firewall ruleset could not be tried on this node: {why}"
+                )))
+            }
+        }
+    }
+
+    /// Proves a generation the record could take on one idle Ready slot, under
+    /// the order and off the runtime, so no start reads the slot meanwhile;
+    /// `Some` is nft's refusal there. Without an idle Ready slot, or a slot
+    /// store to list them, it goes unproved, on the trial alone.
+    fn prove(
+        &self,
+        pool: &Arc<NetworkPool>,
+        node_id: NodeId,
+        generation: u64,
+        assignment: &FirewallRulesAssignment,
+    ) -> Result<Option<String>, Status> {
+        if !matches!(self.fixture.slots, BoundSlots::All) {
+            return Ok(None);
+        }
+        // `accept` answers these without nft, as `trial` does.
+        let decided = match self.assignments.current() {
+            Ok(saved) => saved
+                .is_some_and(|saved| saved.generation >= generation || saved.node_id != node_id),
+            Err(_) => true,
+        };
+        let revision = pplx_space_firewall_rules_protocol::decode_revision(&assignment.revision);
+        let (false, Ok(revision)) = (decided, revision) else {
+            return Ok(None);
+        };
+        let (host, nft) = (&*self.fixture.host, &*self.fixture.nft);
+        // A store that can't list slots can't lease one either.
+        let Ok(Some(proof)) = pool.prove_on_idle_slot(&revision, host, nft) else {
+            return Ok(None);
+        };
+        crate::metrics::node_manager::firewall_assignment_trial(&proof);
+        let revision_id = &assignment.revision_id;
+        match proof {
+            Trial::Holds => Ok(None),
+            Trial::Refused(error) => {
+                tracing::warn!(generation, %revision_id, error, "firewall assignment refused on a slot");
+                Ok(Some(error))
+            }
+            Trial::Untested(why) => {
+                tracing::warn!(generation, %revision_id, why, "firewall assignment not proved on a slot");
+                Err(Status::unavailable(format!(
+                    "the firewall ruleset could not be proved on a slot: {why}"
                 )))
             }
         }
