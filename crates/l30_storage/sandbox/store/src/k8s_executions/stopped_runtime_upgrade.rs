@@ -141,9 +141,12 @@ where
               WHERE sandbox_id = $1 AND generation = $2 AND active
                 AND activation_attempt_id = $3
                 -- Another operation's record may still owe its disk backup:
-                -- never overwrite it. Its own retry takes it over instead.
+                -- never overwrite it. Its own retry takes it over instead, and
+                -- must repeat the recorded target environment and authorization.
                 AND ((NOT $7 AND runtime_upgrade_operation_id IS NULL)
-                     OR runtime_upgrade_operation_id = $4)"
+                     OR (runtime_upgrade_operation_id = $4
+                         AND runtime_upgrade_target_environment_ref = $5
+                         AND runtime_upgrade_authorization_id = $6))"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -233,27 +236,51 @@ pub async fn expire_attempt_keeping_record(
 /// Writes an **operation step** (the claim's takeover). Returns whether it
 /// took it over: `false` when the claim changed hands, targets another
 /// state, its lease still runs, or the execution records no upgrade.
-pub async fn reserve_expired_upgrade(
-    executor: impl Executor<'_>,
+///
+/// Locks the active execution row `FOR UPDATE` before sampling
+/// `clock_timestamp()` so a lock wait can't evaluate expiry against a pre-wait
+/// clock or install an already-expired lease. The caller must pass an open
+/// transaction.
+pub async fn reserve_expired_upgrade<C>(
+    conn: &mut C,
     sandbox_id: SandboxId,
     generation: i64,
     expired: SandboxActivationAttemptId,
     reserved: SandboxActivationAttemptId,
     target_state: &str,
     lease_ttl_secs: i64,
-) -> Result<bool, DbError> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let locked = sqlx::query_scalar::<_, i32>(sql!(
+        "SELECT 1
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = $2 AND active
+          FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_optional((&mut *conn).into_sqlx())
+    .await?;
+    if locked.is_none() {
+        return Ok(false);
+    }
+    // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't check
+    // expiry against a stale clock or install an already-expired lease.
     let reserved_rows = sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET activation_attempt_id = $4,
                     activation_attempt_expires_at =
-                        GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
-                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                        GREATEST(NOW(), clock.sample_now) + make_interval(secs => $5),
+                    updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond')
+               FROM (SELECT clock_timestamp() AS sample_now) AS clock
               WHERE sandbox_id = $1
                 AND active
                 AND generation = $2
                 AND activation_attempt_id = $3
                 AND activation_attempt_target_state = $6
-                AND activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
+                AND activation_attempt_expires_at <= GREATEST(NOW(), clock.sample_now)
                 AND runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
@@ -262,7 +289,7 @@ pub async fn reserve_expired_upgrade(
     .bind(reserved)
     .bind(lease_ttl_secs)
     .bind(target_state)
-    .execute(executor.into_sqlx())
+    .execute((&mut *conn).into_sqlx())
     .await?
     .rows_affected();
     Ok(reserved_rows == 1)
@@ -310,15 +337,22 @@ where
 
 /// Put the active execution at `generation` back to an unmaterialized
 /// `creating` claim with its lease ended, keeping the upgrade it records,
-/// after its pod was found stale and deleted. Writes an **operation step**
-/// (the execution's reset). Returns whether it did: `false` when that
-/// generation isn't active or records no upgrade, which the caller then
-/// retires as any stale pod's execution.
+/// after its pod was found stale and deleted. Fenced on the observed
+/// `expected_activation_attempt_id` and `expected_pod_uid` (`None` matches a
+/// NULL or blank value) so stale-pod cleanup can't clear a successor pod or
+/// expire a successor attempt's lease. Writes an **operation step** (the
+/// execution's reset). Returns whether it did: `false` when that generation
+/// isn't active, changed hands, tracks a different pod, or records no upgrade.
 pub async fn keep_recorded_upgrade_after_stale_pod(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
+    expected_activation_attempt_id: Option<SandboxActivationAttemptId>,
+    expected_pod_uid: Option<&str>,
 ) -> Result<bool, DbError> {
+    let expected_pod_uid = expected_pod_uid
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty());
     let kept = sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET state = 'creating',
@@ -333,10 +367,14 @@ pub async fn keep_recorded_upgrade_after_stale_pod(
               WHERE sandbox_id = $1
                 AND active
                 AND generation = $2
+                AND activation_attempt_id IS NOT DISTINCT FROM $3
+                AND NULLIF(BTRIM(pod_uid), '') IS NOT DISTINCT FROM $4
                 AND runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)
+    .bind(expected_activation_attempt_id)
+    .bind(expected_pod_uid)
     .execute(executor.into_sqlx())
     .await?
     .rows_affected();

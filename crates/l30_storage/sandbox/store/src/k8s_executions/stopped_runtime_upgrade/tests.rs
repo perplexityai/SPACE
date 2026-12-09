@@ -280,6 +280,35 @@ async fn recording_an_upgrade_loses_to_a_moved_execution_or_another_operations_r
     assert!(!record_upgrade(&mut *tx, sandbox_id, 1, owner, retry_record).await?);
     assert!(record_upgrade(&mut *tx, sandbox_id, 1, owner, record).await?);
     assert!(record_upgrade(&mut *tx, sandbox_id, 1, owner, retry_record).await?);
+    // A retry for the same operation that changes the target environment or
+    // authorization ID must be rejected without mutating the record.
+    let other_target = format!("sha256:{}", "b".repeat(64));
+    assert!(
+        !record_upgrade(
+            &mut *tx,
+            sandbox_id,
+            1,
+            owner,
+            UpgradeRecord {
+                target_environment_ref: &other_target,
+                ..retry_record
+            },
+        )
+        .await?
+    );
+    assert!(
+        !record_upgrade(
+            &mut *tx,
+            sandbox_id,
+            1,
+            owner,
+            UpgradeRecord {
+                authorization_id: "runtime-environment-test:e2",
+                ..retry_record
+            },
+        )
+        .await?
+    );
     tx.commit().await?;
     assert_eq!(
         read_row(pool, sandbox_id, 1).await?,
@@ -379,9 +408,10 @@ async fn reserving_an_expired_upgrade_loses_to_a_live_lease_or_a_moved_claim() -
         (Row::claim(expired, None).expired(), expired),
     ] {
         let sandbox_id = seed(pool, "stopped", &row).await?;
+        let mut tx = pool.begin().await?;
         assert!(
             !reserve_expired_upgrade(
-                pool,
+                &mut *tx,
                 sandbox_id,
                 1,
                 holder,
@@ -391,14 +421,16 @@ async fn reserving_an_expired_upgrade_loses_to_a_live_lease_or_a_moved_claim() -
             )
             .await?
         );
+        tx.commit().await?;
         assert_eq!(read_row(pool, sandbox_id, 1).await?, row);
     }
 
     let row = Row::claim(expired, Some(operation)).expired();
     let sandbox_id = seed(pool, "stopped", &row).await?;
+    let mut tx = pool.begin().await?;
     assert!(
         !reserve_expired_upgrade(
-            pool,
+            &mut *tx,
             sandbox_id,
             2,
             expired,
@@ -410,7 +442,7 @@ async fn reserving_an_expired_upgrade_loses_to_a_live_lease_or_a_moved_claim() -
     );
     assert!(
         reserve_expired_upgrade(
-            pool,
+            &mut *tx,
             sandbox_id,
             1,
             expired,
@@ -420,6 +452,7 @@ async fn reserving_an_expired_upgrade_loses_to_a_live_lease_or_a_moved_claim() -
         )
         .await?
     );
+    tx.commit().await?;
     assert_eq!(
         read_row(pool, sandbox_id, 1).await?,
         Row::claim(reserved, Some(operation))
@@ -526,17 +559,51 @@ async fn a_stale_pods_execution_is_kept_only_when_it_records_an_upgrade() -> Tes
     let owner = attempt();
     let operation = Uuid::now_v7();
 
-    // No record, or a retired execution, or another generation.
-    for (row, generation) in [
-        (Row::claim(owner, None).materialized(), 1),
+    // No record, retired execution, another generation, another attempt, or
+    // another materialized pod UID (successor pod must not be clobbered).
+    for (row, generation, expected_attempt, expected_uid) in [
+        (
+            Row::claim(owner, None).materialized(),
+            1,
+            Some(owner),
+            Some("pod-uid-1"),
+        ),
         (
             Row::claim(owner, Some(operation)).materialized().retired(),
             1,
+            Some(owner),
+            Some("pod-uid-1"),
         ),
-        (Row::claim(owner, Some(operation)).materialized(), 2),
+        (
+            Row::claim(owner, Some(operation)).materialized(),
+            2,
+            Some(owner),
+            Some("pod-uid-1"),
+        ),
+        (
+            Row::claim(owner, Some(operation)).materialized(),
+            1,
+            Some(attempt()),
+            Some("pod-uid-1"),
+        ),
+        (
+            Row::claim(owner, Some(operation)).materialized(),
+            1,
+            Some(owner),
+            Some("pod-uid-other"),
+        ),
     ] {
         let sandbox_id = seed(pool, "stopped", &row).await?;
-        assert!(!keep_recorded_upgrade_after_stale_pod(pool, sandbox_id, generation).await?);
+        assert!(
+            !keep_recorded_upgrade_after_stale_pod(
+                pool,
+                sandbox_id,
+                generation,
+                expected_attempt,
+                expected_uid,
+            )
+            .await?
+        );
         assert_eq!(read_row(pool, sandbox_id, 1).await?, row);
     }
 
@@ -546,7 +613,10 @@ async fn a_stale_pods_execution_is_kept_only_when_it_records_an_upgrade() -> Tes
         &Row::claim(owner, Some(operation)).materialized(),
     )
     .await?;
-    assert!(keep_recorded_upgrade_after_stale_pod(pool, sandbox_id, 1).await?);
+    assert!(
+        keep_recorded_upgrade_after_stale_pod(pool, sandbox_id, 1, Some(owner), Some("pod-uid-1"))
+            .await?
+    );
     assert_eq!(
         read_row(pool, sandbox_id, 1).await?,
         Row::claim(owner, Some(operation)).expired()
