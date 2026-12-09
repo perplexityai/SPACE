@@ -136,8 +136,8 @@ pub enum Blocker {
     /// drained or terminating node that isn't fenced can return, so it isn't
     /// removed, and its item holds the rollout. A removed one is never
     /// leased, holds no slot, and completion skips it; an issued canary on it
-    /// still holds the rollout in canary until the node returns and proves
-    /// it, or an operator aborts.
+    /// still holds the rollout in canary until the node is no longer removed
+    /// and its check proves it, or an operator aborts.
     NodeRemoved,
 }
 

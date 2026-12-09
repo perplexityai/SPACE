@@ -281,7 +281,8 @@ impl PhaseStore for Completing<'_> {
         }))
     }
 
-    /// A pending target on a removed node isn't open.
+    /// A pending target on a removed node isn't open. Defence in depth:
+    /// [`Self::write_completed`] rechecks [`targets_done`] before it writes.
     async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
         static STATEMENT: LazyLock<String> = LazyLock::new(|| {
             let removed = removed("i.node_id");
