@@ -669,23 +669,35 @@ The limits after them say what the checks don't prove.
    the rollout issued it, since a target's proof belongs to its node ID, not
    its instance.
 
-   First keep new machines out until step 4 is done: suspend the `Launch`
-   process of each Auto Scaling group below. A machine launched before that
-   still has to pass this step. If you start over, you can resume it
-   meanwhile, and suspend it again before this step.
+   The worker groups are the Auto Scaling groups that `aws eks
+   describe-nodegroup` lists under `nodegroup.resources.autoScalingGroups` for
+   each of the cluster's node groups (`aws eks list-nodegroups --cluster-name
+   CLUSTER`) whose Nodes the selector below picks: its `nodegroup.labels`
+   carry the selector, or its launch template sets it as a kubelet node label.
+   Don't build the list from current Nodes: a group whose last Node is gone
+   has none, yet its stopped or running instances can come back.
+
+   First keep new machines out until step 4 is done. Suspend the `Launch`
+   process of each worker group, attach no instance to one, and wait until the
+   group has no scaling activity still running, the second command below
+   printing `[]`: suspending `Launch` stops new scale-outs, but a launch
+   already under way may still add an instance. A machine launched before that
+   still has to pass this step. If you start over, you can resume `Launch`
+   meanwhile, then suspend it and wait again before this step.
 
    ```sh
    aws autoscaling suspend-processes --auto-scaling-group-name GROUP --scaling-processes Launch
+   aws autoscaling describe-scaling-activities --auto-scaling-group-name GROUP \
+     --query "Activities[?!contains(['Successful','Failed','Cancelled'], StatusCode)]"
    ```
 
    Every Kubernetes Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and
-   `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance that
-   isn't `terminated`, stopped and standby ones included, in the Auto Scaling
-   groups of the node groups those Nodes come from, including any that has no
-   Node left, must be one that `list-nodes --json` lists: a Node matched by
-   its name to `k8s_node_name`, an instance by `instance_id` or, where that's
-   null, by the instance its Node's `providerID` names. An instance detached
-   from one of those groups meets the same test.
+   `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance in a
+   worker group that isn't `terminated`, stopped and standby ones included,
+   must be one that `list-nodes --json` lists: a Node matched by its name to
+   `k8s_node_name`, an instance by `instance_id` or, where that's null, by the
+   instance its Node's `providerID` names. An instance detached from a worker
+   group meets the same test.
 
    Each listed node whose `role` is `worker` and whose `managed_by` is `k8s`
    must also be one of that rollout's targets, its `id` among the `node_id`s
@@ -706,6 +718,19 @@ The limits after them say what the checks don't prove.
    Internal API refuses its node-ctl's Fetch for lack of Kubernetes node
    claims, enrollment on or off, so turning enrollment off changes nothing it
    enforces.
+
+   On Kind, a Node's `providerID` is `kind://docker/CLUSTER/NAME`, naming the
+   Docker container it runs in, whose name is the Node's. There, the cluster's
+   containers, stopped ones included, that `docker ps -a --filter
+   label=io.x-k8s.kind.cluster=CLUSTER` lists stand in for the worker groups'
+   instances, leaving out those whose Node the selector doesn't pick: a
+   container for an instance, its name for `PrivateDnsName`, its
+   `.State.StartedAt` from `docker inspect` for `LaunchTime`, and its removal
+   for `terminated`. A container restarted since the item's issuance, or
+   created again under the same name since then, fails, as a stopped and
+   started instance does. Skip the suspension, its wait and step 4's resume:
+   there are no Auto Scaling groups, and nothing adds a container but `kind`
+   itself.
 
    Any other machine isn't covered: it may be left from a deleted
    registration, or have missed the revision, and serve launches on the rules
