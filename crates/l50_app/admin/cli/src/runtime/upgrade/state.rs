@@ -13,13 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{
-    rebuild::RebuildState,
-    records::{
-        FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig,
-        SavedWarmPoolPolicy,
-    },
-};
+use super::{rebuild::RebuildState, records::*};
 
 pub(super) const STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -589,11 +583,11 @@ impl UpgradeStateStore {
             let Some(h) = st.and_then(UpgradeState::pending_rebuild_hint) else {
                 return Ok(());
             };
-            let f = format!(
-                "{h}{}",
-                format_state_file_flag(self.custom_path, &self.path)
-            );
-            Err(StateFileError::PendingRebuildRecovery(self.path.clone(), f))
+            let f = format_state_file_flag(self.custom_path, &self.path);
+            Err(StateFileError::PendingRebuildRecovery(
+                self.path.clone(),
+                format!("{h}{f}"),
+            ))
         };
         if self.dry_run {
             let existing = self.load()?;
