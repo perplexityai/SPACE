@@ -1100,15 +1100,28 @@ async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts
     let started = std::time::Instant::now();
     if let Some((lc, ap)) = adopt {
         let mut adopted = None;
-        for (step, &d) in CLEANUP_DELAYS[..CLEANUP_FAST_ATTEMPTS].iter().enumerate() {
-            if !sleep_cleanup(&sub, step, cleanup_delay(&sub.store, step).min(d)).await {
+        let mut step = 0usize;
+        let mut att = 0usize;
+        while started.elapsed() < REVOKED_POD_TTL {
+            let delay = cleanup_delay(&sub.store, step);
+            if !sleep_cleanup(&sub, step, delay).await {
                 return;
             }
+            step = step.saturating_add(1);
             let req = (true, ((id, g, cts, lc), own), (pn.as_str(), &ap));
-            if let Ok(r) = sub.persist_redrive_pod(req).await {
-                adopted = Some(r.is_some());
-                break;
+            match sub.persist_redrive_pod(req).await {
+                Ok(r) => {
+                    adopted = Some(r.is_some());
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, att, %err, "revoked pod adoption retry failed");
+                    att = att.saturating_add(1);
+                }
             }
+        }
+        if adopted.is_none() {
+            tracing::warn!(sandbox_id = %id, generation = g, pod_name = %pn, %uid, "revoked pod adoption retry TTL elapsed before outcome confirmed");
         }
         if adopted != Some(false) {
             return;

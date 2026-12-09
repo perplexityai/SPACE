@@ -760,9 +760,17 @@ impl K8sStore {
 
     pub(in super::super) fn is_revoked_pod(&self, id: SandboxId, g: i64, u: Option<&str>) -> bool {
         normalize_pod_uid(u).is_some_and(|u| {
+            let key = (id, g, u.to_owned());
             let mut m = self.rev_map();
-            m.retain(|_, v| v.2.elapsed() < REVOKED_POD_TTL);
-            m.contains_key(&(id, g, u.to_owned()))
+            let Some(entry) = m.get(&key) else {
+                return false;
+            };
+            if entry.2.elapsed() < REVOKED_POD_TTL {
+                true
+            } else {
+                m.remove(&key);
+                false
+            }
         })
     }
 
