@@ -424,6 +424,44 @@ async fn reserving_an_expired_upgrade_loses_to_a_live_lease_or_a_moved_claim() -
         read_row(pool, sandbox_id, 1).await?,
         Row::claim(reserved, Some(operation))
     );
+
+    // A takeover inside a transaction that waited past its start time still
+    // leases from the current database clock (`clock_timestamp()`), not `NOW()`.
+    let delayed = seed(
+        pool,
+        "stopped",
+        &Row::claim(expired, Some(operation)).expired(),
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    let tx_start: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT NOW()"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let past: bool = sqlx::query_scalar(sql!("SELECT clock_timestamp() > NOW()"))
+            .fetch_one(&mut *tx)
+            .await?;
+        if past {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(reserve_expired_upgrade(&mut *tx, delayed, 1, expired, reserved, "stopped", 1).await?);
+    let expires_at: time::OffsetDateTime = sqlx::query_scalar(sql!(
+        "SELECT activation_attempt_expires_at
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(delayed)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(
+        expires_at > tx_start + time::Duration::seconds(1),
+        "takeover lease must be based on clock_timestamp(), not transaction-start NOW()"
+    );
     Ok(())
 }
 

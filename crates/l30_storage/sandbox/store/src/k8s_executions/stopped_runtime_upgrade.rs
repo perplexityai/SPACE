@@ -63,7 +63,7 @@ pub async fn read_stopped_claim(
     let row: Option<ClaimRow> = sqlx::query_as(sql!(
         "SELECT execution.generation, execution.activation_attempt_id, execution.pod_name,
                     execution.k8s_node_name,
-                    COALESCE(execution.activation_attempt_expires_at > NOW(), TRUE),
+                    COALESCE(execution.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
                     execution.runtime_upgrade_operation_id,
                     execution.runtime_upgrade_target_environment_ref,
                     execution.runtime_upgrade_authorization_id
@@ -137,7 +137,7 @@ where
                 SET runtime_upgrade_operation_id = $4,
                     runtime_upgrade_target_environment_ref = $5,
                     runtime_upgrade_authorization_id = $6,
-                    updated_at = NOW()
+                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1 AND generation = $2 AND active
                 AND activation_attempt_id = $3
                 -- Another operation's record may still owe its disk backup:
@@ -205,7 +205,7 @@ pub async fn expire_attempt_keeping_record(
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-                    SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, NOW()),
+                    SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
                         activation_attempt_id = CASE
                             WHEN runtime_upgrade_operation_id IS NULL THEN NULL
                             ELSE activation_attempt_id
@@ -214,7 +214,7 @@ pub async fn expire_attempt_keeping_record(
                             WHEN runtime_upgrade_operation_id IS NULL THEN NULL
                             ELSE activation_attempt_target_state
                         END,
-                        updated_at = NOW()
+                        updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                   WHERE sandbox_id = $1 AND generation = $2 AND active
                     AND activation_attempt_id = $3"
     ))
@@ -244,14 +244,15 @@ pub async fn reserve_expired_upgrade(
     let reserved_rows = sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET activation_attempt_id = $4,
-                    activation_attempt_expires_at = NOW() + make_interval(secs => $5),
-                    updated_at = NOW()
+                    activation_attempt_expires_at =
+                        GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
+                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1
                 AND active
                 AND generation = $2
                 AND activation_attempt_id = $3
                 AND activation_attempt_target_state = $6
-                AND activation_attempt_expires_at <= NOW()
+                AND activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
                 AND runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
@@ -287,8 +288,8 @@ where
 {
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-             SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, NOW()),
-                 updated_at = NOW()
+             SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
              WHERE sandbox_id = $1
                AND active
                AND generation = $2
@@ -326,8 +327,8 @@ pub async fn keep_recorded_upgrade_after_stale_pod(
                     ),
                     pod_uid = NULL,
                     pod_ip = NULL,
-                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, NOW()),
-                    updated_at = NOW()
+                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1
                 AND active
                 AND generation = $2
@@ -382,7 +383,7 @@ pub async fn read_leftover_upgrade(
         "SELECT e.pod_name,
                         NULLIF(BTRIM(e.pod_uid), ''),
                         e.runtime_upgrade_operation_id,
-                        COALESCE(e.activation_attempt_expires_at > NOW(), TRUE),
+                        COALESCE(e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
                         COALESCE(
                             NULLIF(BTRIM(e.k8s_node_name), ''),
                             (SELECT nk.k8s_node_name
