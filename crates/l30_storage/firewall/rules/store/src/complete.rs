@@ -15,6 +15,10 @@
 //! holds it again. The
 //! targets it skipped stay pending, issued or not, with
 //! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
+//! Removal is judged at [`targets_done`]'s read, without locking `nodes`: a
+//! registration that clears a fence after it (a new instance under the same
+//! ID) doesn't undo the skip. That node is moved and woken as any skipped one
+//! is, and proves nothing, as a worker registered after the start doesn't.
 //! Every live worker on the previous default, or with none, it moves to the
 //! new one, one generation up, and wakes, as an abort does; none is asked to
 //! prove it. A skipped target on a live worker it moves from any other
@@ -59,9 +63,10 @@ pub(crate) const SKIPPED_UNREGISTERED: &str =
     "skipped: the node wasn't registered when the rollout completed";
 
 /// The `last_error` of a pending target completion skipped because a v2
-/// drain had fenced its node's instance for termination.
+/// drain had fenced its node's instance for termination when completion read
+/// its targets.
 pub(crate) const SKIPPED_REMOVED: &str =
-    "skipped: the node's instance was fenced for termination when the rollout completed";
+    "skipped: the node's instance was fenced for termination when completion read the targets";
 
 /// What [`complete_rollout`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
