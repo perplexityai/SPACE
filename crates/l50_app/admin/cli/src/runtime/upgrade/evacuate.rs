@@ -662,6 +662,7 @@ impl AdminClient {
                     .await;
                 if let Err(ref err) = result
                     && engine == NodeDrainEngine::V1
+                    && !escalate
                     && args.engine.is_none()
                     && !args.gentle
                     && entry.role == NodeRole::Worker
