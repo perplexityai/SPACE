@@ -1385,6 +1385,13 @@ pub(super) async fn action_sandbox_e2b(
         return Err(E2bApiError::failed_to_place_sandbox());
     }
 
+    if matches!(
+        action,
+        SandboxAction::Start | SandboxAction::Wake | SandboxAction::Restore
+    ) {
+        record_e2b_external_activation(&state.pool, sandbox.id).await?;
+    }
+
     match state
         .sandbox_controller
         .action(
@@ -1398,15 +1405,11 @@ pub(super) async fn action_sandbox_e2b(
         )
         .await
     {
-        Ok(_) => match action {
-            SandboxAction::Start | SandboxAction::Wake | SandboxAction::Restore => {
-                record_e2b_external_activation(&state.pool, sandbox.id).await?;
-            }
-            SandboxAction::Stop | SandboxAction::Kill => {
+        Ok(_) => {
+            if matches!(action, SandboxAction::Stop | SandboxAction::Kill) {
                 record_e2b_external_stop(&state.pool, sandbox.id).await?;
             }
-            _ => {}
-        },
+        }
         Err(err) if action == SandboxAction::Restore => return Err(restore_controller_error(err)),
         Err(err) => return Err(controller_error(err)),
     }
