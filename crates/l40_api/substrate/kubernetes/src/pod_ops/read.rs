@@ -521,13 +521,30 @@ impl KubernetesSubstrate {
         reflector_wait: Duration,
         policy: CacheTrustPolicy,
     ) -> Option<Arc<SandboxPodView>> {
+        self.read_cached_sandbox_pod_for_uid_with_await(
+            pod_name,
+            expected_uid,
+            reflector_wait,
+            policy,
+        )
+        .await
+        .0
+    }
+
+    async fn read_cached_sandbox_pod_for_uid_with_await(
+        &self,
+        pod_name: &str,
+        expected_uid: Option<&str>,
+        reflector_wait: Duration,
+        policy: CacheTrustPolicy,
+    ) -> (Option<Arc<SandboxPodView>>, bool) {
         if let Some(pod) = self.lookup_cached_pod(pod_name, expected_uid, policy) {
             crate::metrics::sandbox::api::read_sandbox_pod_outcome("cache_settled");
-            return Some(pod);
+            return (Some(pod), false);
         }
         if !self.pod_reflector_watch_healthy() || reflector_wait.is_zero() {
             crate::metrics::sandbox::api::read_sandbox_pod_outcome("get_fallback");
-            return None;
+            return (None, false);
         }
         if let Some(pod) = self
             .await_cached(pod_name, reflector_wait, || {
@@ -536,10 +553,10 @@ impl KubernetesSubstrate {
             .await
         {
             crate::metrics::sandbox::api::read_sandbox_pod_outcome("event_settled");
-            return Some(pod);
+            return (Some(pod), true);
         }
         crate::metrics::sandbox::api::read_sandbox_pod_outcome("get_fallback");
-        None
+        (None, true)
     }
 
     async fn coalesced_pod_get(
@@ -716,27 +733,26 @@ impl KubernetesSubstrate {
             .await
     }
 
-    pub(crate) async fn confirm_live_pod_uid(
+    pub(crate) async fn confirm_live_pod(
         &self,
         pod_name: &str,
         want: Option<&str>,
         deadline: Instant,
-    ) -> Result<Option<bool>, SubstrateError> {
+    ) -> Result<Option<Option<Arc<SandboxPodView>>>, SubstrateError> {
         let mode = ReadinessLookupMode::SettledOrGet {
             deadline: Some((deadline, None)),
         };
-        self.confirm_live_pod_uid_for_mode(pod_name, want, mode)
-            .await
+        self.confirm_live_pod_for_mode(pod_name, want, mode).await
     }
 
-    async fn confirm_live_pod_uid_for_mode(
+    async fn confirm_live_pod_for_mode(
         &self,
         pod_name: &str,
         want: Option<&str>,
         mode: ReadinessLookupMode<'_>,
-    ) -> Result<Option<bool>, SubstrateError> {
+    ) -> Result<Option<Option<Arc<SandboxPodView>>>, SubstrateError> {
         let Some(u) = want else {
-            return Ok(Some(false));
+            return Ok(Some(None));
         };
         let kind = ResolutionGetKind::FreshConfirmation;
         let why = "failed to confirm Kubernetes sandbox pod";
@@ -744,10 +760,15 @@ impl KubernetesSubstrate {
             .get_pod_for_mode(pod_name, mode, kind, why, &mut None)
             .await
         {
-            Ok(super::super::wait_ready::PodGet::Observed(Some(fp))) => Ok(Some(
-                fp.uid() == Some(u) && !fp.is_deleting() && terminal_pod_phase(&fp).is_none(),
-            )),
-            Ok(super::super::wait_ready::PodGet::Observed(None)) => Ok(Some(false)),
+            Ok(super::super::wait_ready::PodGet::Observed(Some(fp)))
+                if fp.uid() == Some(u)
+                    && !fp.is_deleting()
+                    && terminal_pod_phase(&fp).is_none()
+                    && unbound_unschedulable_message(&fp).is_none() =>
+            {
+                Ok(Some(Some(fp)))
+            }
+            Ok(super::super::wait_ready::PodGet::Observed(_)) => Ok(Some(None)),
             Ok(super::super::wait_ready::PodGet::TimedOut) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1061,10 +1082,11 @@ impl KubernetesSubstrate {
         (generation, fence): (i64, ExpectedPodFence<'_>),
         (pod, pod_ip): (&SandboxPodView, Option<&str>),
         (place_worker, retry): (bool, PlacementRetryDisposition),
-    ) -> Result<FencedPodMetadataOutcome, SubstrateError> {
+    ) -> Result<(FencedPodMetadataOutcome, bool), SubstrateError> {
         let d = self
             .resolve_pod_node_bounded(pod, (place_worker, retry))
             .await?;
+        let attempted_placement = d.is_some();
         let (placement, c) = (
             d.as_ref().map(|x| x.to_pod_placement(sandbox_id)),
             pod.client_id(),
@@ -1081,11 +1103,17 @@ impl KubernetesSubstrate {
                     && message.contains("deferring its registration") =>
             {
                 let m = (pod.uid(), pod_ip, None, c.as_ref());
-                self.store
+                let out = self
+                    .store
                     .persist_fenced_pod_metadata(sandbox_id, (generation, fence), m, (None, retry))
-                    .await
+                    .await?;
+                Ok((out, false))
             }
-            other => other,
+            other => {
+                let out = other?;
+                let rejected = matches!(&out, Some((_, None))) && attempted_placement;
+                Ok((out, rejected))
+            }
         }
     }
 
@@ -1436,16 +1464,16 @@ impl KubernetesSubstrate {
                                 .reflector_wait
                                 .min(deadline.saturating_duration_since(Instant::now()))
                         });
-                    if let Some(pod) = self
-                        .read_cached_sandbox_pod_for_uid(
+                    let (cached_pod, cached_awaited) = self
+                        .read_cached_sandbox_pod_for_uid_with_await(
                             &row.pod_name,
                             expected_uid,
                             reflector_wait,
                             policy,
                         )
-                        .await
-                        .filter(|p| matches_row_ip(p))
-                    {
+                        .await;
+                    if let Some(pod) = cached_pod.filter(|p| matches_row_ip(p)) {
+                        awaited_pod = cached_awaited;
                         PodGet::Observed(Some(pod))
                     } else if deadline.is_none() {
                         PodGet::Observed(
@@ -1625,13 +1653,14 @@ impl KubernetesSubstrate {
             return Ok(None);
         }
 
-        let pod = if let Some(cached_phase) = terminal_pod_phase(&pod) {
+        let mut pod = if let Some(cached_phase) = terminal_pod_phase(&pod) {
             if observe_in_flight_readiness_only {
                 if let Some(o) = obs.as_deref_mut() {
                     o.alive_observed = true;
                 }
                 return Ok(None);
             }
+            awaited_pod = true;
             let term_key = super::wait_ready::pod_term_key(&pod);
             let PodGet::Observed(authoritative_pod) = self
                 .get_pod_for_mode(
@@ -1827,69 +1856,74 @@ impl KubernetesSubstrate {
             return Err(SubstrateError::Unschedulable { message });
         }
 
-        let current_node_name = assigned_pod_node_name(&pod).map(str::to_owned);
+        let mut current_node_name = assigned_pod_node_name(&pod).map(str::to_owned);
         let row_state = ReadinessPersistedState::from_row;
         let mut confirmed_state = row_state(&row);
 
         let pod_uid = pod.uid().map(str::to_owned);
-        let resolve_for = |r: &ActiveExecutionStatusRow| {
-            current_pod_ip_with_source(&pod, r.pod_uid.as_ref(), r.pod_ip.as_deref())
+        let resolve_for = |p: &SandboxPodView, r: &ActiveExecutionStatusRow| {
+            current_pod_ip_with_source(p, r.pod_uid.as_ref(), r.pod_ip.as_deref())
         };
         let resolved;
-        let pod_client = pod.client_id();
         type ResolvedIp = Option<(PodIp, PodIpSource)>;
         type PersistRowOut =
             Result<(bool, bool, bool, ReadinessPersistedState, ResolvedIp), SubstrateError>;
-        let persist_for_row = async |r: &ActiveExecutionStatusRow| -> PersistRowOut {
-            let res = resolve_for(r)?;
-            let ip_s = res.map(|(ip, _)| ip.to_string());
-            let (mut st, r_uid) = (row_state(r), r.pod_uid.as_ref().map(PodUid::as_str));
-            let in_creating =
-                observe_in_flight_readiness_only && r.state == ActiveExecutionState::Creating;
-            let do_meta = if in_creating {
-                ip_s.is_some()
-            } else {
-                r_uid != pod_uid.as_deref() || r.pod_ip.as_deref() != ip_s.as_deref()
+        let persist_for_row =
+            async |p: &SandboxPodView, r: &ActiveExecutionStatusRow| -> PersistRowOut {
+                let p_uid = p.uid();
+                let p_node = assigned_pod_node_name(p);
+                let res = resolve_for(p, r)?;
+                let ip_s = res.map(|(ip, _)| ip.to_string());
+                let (mut st, r_uid) = (row_state(r), r.pod_uid.as_ref().map(PodUid::as_str));
+                let in_creating =
+                    observe_in_flight_readiness_only && r.state == ActiveExecutionState::Creating;
+                let do_meta = if in_creating {
+                    ip_s.is_some()
+                } else {
+                    r_uid != p_uid || r.pod_ip.as_deref() != ip_s.as_deref()
+                };
+                let do_place = st.3
+                    && p_node.is_some_and(|n| {
+                        let wid = space_k8s_node_id(n, SpaceNodeRole::Worker.as_str());
+                        let wait_unplaced =
+                            mode.deadline_and_target().is_some() && st.0.as_deref() != Some(n);
+                        r.k8s_node_name.as_deref() != Some(n)
+                            || r.current_node_id.is_some_and(|id| id != wid)
+                            || wait_unplaced
+                    });
+                if !do_meta && !do_place {
+                    return Ok((true, false, false, st, res));
+                }
+                st.2 = None;
+                let (retry, fence) = (PlacementRetryDisposition::RetryConverges, r.pod_fence());
+                let (ok, placed, rejected) = if do_meta {
+                    let (gf, pi, pr) = (
+                        (r.generation, fence),
+                        (p, ip_s.as_deref()),
+                        (do_place, retry),
+                    );
+                    let (out, rejected) = self
+                        .remember_fenced_pod_metadata(sandbox_id, gf, pi, pr)
+                        .await?;
+                    (out.is_some(), matches!(out, Some((_, Some(_)))), rejected)
+                } else {
+                    let exp = ExpectedExecutionPod(r.generation, fence, p_uid);
+                    let out = self
+                        .remember_fenced_pod_node_placement(sandbox_id, p, Some(exp), retry)
+                        .await?;
+                    (out.is_some(), out.is_some(), false)
+                };
+                if ok {
+                    st.1 = p_uid.map(str::to_owned);
+                    if rejected {
+                        st.3 = false;
+                    }
+                }
+                if placed {
+                    st.0 = p_node.map(str::to_owned);
+                }
+                Ok((ok, do_meta, true, st, res))
             };
-            let do_place = st.3
-                && current_node_name.as_deref().is_some_and(|n| {
-                    let wid = space_k8s_node_id(n, SpaceNodeRole::Worker.as_str());
-                    let wait_unplaced =
-                        mode.deadline_and_target().is_some() && st.0.as_deref() != Some(n);
-                    r.k8s_node_name.as_deref() != Some(n)
-                        || r.current_node_id.is_some_and(|id| id != wid)
-                        || wait_unplaced
-                });
-            if !do_meta && !do_place {
-                return Ok((true, false, false, st, res));
-            }
-            st.2 = None;
-            let (retry, fence) = (PlacementRetryDisposition::RetryConverges, r.pod_fence());
-            let (ok, placed) = if do_meta {
-                let (gf, pi, pr) = (
-                    (r.generation, fence),
-                    (&*pod, ip_s.as_deref()),
-                    (do_place, retry),
-                );
-                let out = self
-                    .remember_fenced_pod_metadata(sandbox_id, gf, pi, pr)
-                    .await?;
-                (out.is_some(), matches!(out, Some((_, Some(_)))))
-            } else {
-                let exp = ExpectedExecutionPod(r.generation, fence, pod.uid());
-                let out = self
-                    .remember_fenced_pod_node_placement(sandbox_id, &pod, Some(exp), retry)
-                    .await?;
-                (out.is_some(), out.is_some())
-            };
-            if ok {
-                st.1.clone_from(&pod_uid);
-            }
-            if placed {
-                st.0.clone_from(&current_node_name);
-            }
-            Ok((ok, do_meta, true, st, res))
-        };
         let target_pod_uid = mode.deadline_and_target().and_then(|(_, t)| t?.pod_uid);
         let note_live_obs = |obs: Option<&mut ReadinessResolveObs>,
                              cur: Option<&ActiveExecutionStatusRow>| {
@@ -1924,13 +1958,14 @@ impl KubernetesSubstrate {
                 clear_observed();
                 return Err(teardown_contention());
             }
-            resolved = resolve_for(&cur)?;
+            resolved = resolve_for(&pod, &cur)?;
             confirmed_state = row_state(&cur);
             latest_live = Some(cur);
         } else if !pod.is_deleting() {
-            let (mut persisted, mut w_meta, mut did_write, mut st, mut res) = persist_for_row(&row)
-                .await
-                .inspect_err(|_| clear_observed())?;
+            let (mut persisted, mut w_meta, mut did_write, mut st, mut res) =
+                persist_for_row(&pod, &row)
+                    .await
+                    .inspect_err(|_| clear_observed())?;
             if !persisted {
                 latest_live = load_live().await?;
                 if let Some(cur) = latest_live.as_ref() {
@@ -1938,14 +1973,31 @@ impl KubernetesSubstrate {
                     let same_uid = pod_uid.is_some() && cur_uid == pod_uid.as_deref();
                     let fresh_creating = !same_uid
                         && cur_uid.is_none()
-                        && cur.state == ActiveExecutionState::Creating
-                        && self
-                            .confirm_live_pod_uid_for_mode(&cur.pod_name, pod_uid.as_deref(), mode)
+                        && cur.state == ActiveExecutionState::Creating;
+                    let pod_ip_s = assigned_pod_ip(&pod)?.map(|ip| ip.to_string());
+                    let route_changed = cur.pod_uid != row.pod_uid
+                        || cur.pod_ip != row.pod_ip
+                        || (!awaited_pod && cur.pod_ip.is_some() && cur.pod_ip != pod_ip_s);
+                    let can_retry = if same_uid && !route_changed {
+                        true
+                    } else if same_uid || fresh_creating {
+                        match self
+                            .confirm_live_pod_for_mode(&cur.pod_name, pod_uid.as_deref(), mode)
                             .await
                             .inspect_err(|_| clear_observed())?
-                            == Some(true);
-                    if same_uid || fresh_creating {
-                        (persisted, w_meta, did_write, st, res) = persist_for_row(cur)
+                        {
+                            Some(Some(fp)) => {
+                                current_node_name = assigned_pod_node_name(&fp).map(str::to_owned);
+                                pod = fp;
+                                true
+                            }
+                            Some(None) | None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if can_retry {
+                        (persisted, w_meta, did_write, st, res) = persist_for_row(&pod, cur)
                             .await
                             .inspect_err(|_| clear_observed())?;
                     }
@@ -1960,26 +2012,36 @@ impl KubernetesSubstrate {
             let need_node = mode.deadline_and_target().is_none()
                 && res.is_none()
                 && current_node_name.is_some();
-            let need_reload =
-                need_node || pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId);
+            let need_reload = (awaited_pod && !did_write)
+                || need_node
+                || pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId);
             if latest_live.is_none() && (awaited_pod || did_write) && need_reload {
                 latest_live = load_live().await?;
                 let cur_ok = latest_live.as_ref().filter(|c| {
-                    c.pod_uid
-                        .as_ref()
-                        .is_none_or(|u| Some(u.as_str()) == pod_uid.as_deref())
+                    let cur_uid = c.pod_uid.as_ref().map(PodUid::as_str);
+                    let uid_ok = cur_uid == pod_uid.as_deref()
+                        || (cur_uid.is_none() && row.pod_uid.is_none());
+                    let in_flight_blocked = execution_pod_lookup_in_flight(c.state)
+                        && !observe_in_flight_readiness_only
+                        && !stale_restore_execution_create(
+                            &c.lifecycle,
+                            c.state,
+                            c.create_age_expired,
+                        );
+                    uid_ok && !in_flight_blocked
                 });
                 let Some(cur) = cur_ok else {
                     clear_observed();
                     note_live_obs(obs, latest_live.as_ref());
                     return Ok(None);
                 };
-                (st, res) = (row_state(cur), resolve_for(cur)?);
+                (st, res) = (row_state(cur), resolve_for(&pod, cur)?);
             }
             (wrote_metadata, confirmed_state, resolved) = (w_meta, st, res);
         } else {
-            resolved = resolve_for(&row)?;
+            resolved = resolve_for(&pod, &row)?;
         }
+        let pod_client = pod.client_id();
         if let Some(o) = obs {
             o.alive_observed = true;
             o.resource_version = pod.resource_version().and_then(|rv| rv.parse().ok());

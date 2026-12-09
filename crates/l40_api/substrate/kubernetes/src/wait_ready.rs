@@ -497,10 +497,6 @@ impl KubernetesSubstrate {
     ) -> Result<WaitPodStep, SubstrateError> {
         *skipped = None;
         let retry_disp = PlacementRetryDisposition::RetryConverges;
-        let skip_v = |fb: &SandboxPodView| {
-            self.lookup_sandbox_pod(target.pod_name)
-                .map_or_else(|| pod_version(fb), |c| pod_version(&c))
-        };
         let (generation, mut live_rv) = (target.generation, None);
         if snapshot.is_none() {
             *snapshot = self.live_execution_snapshot(sandbox_id, generation).await?;
@@ -522,7 +518,7 @@ impl KubernetesSubstrate {
         let ctx = (sandbox_id, target, window);
         if pod.uid().is_none() || uid_reval || stale_ip || unpinned_unsched {
             match self
-                .revalidate_wait_pod(ctx, skip_v(&pod), (snapshot, skipped))
+                .revalidate_wait_pod(ctx, pod_version(&pod), (snapshot, skipped))
                 .await?
             {
                 Ok((fp, fs)) => (live_rv, pod, cur_snap) = (Some(parse_rv(&fp)), fp, fs),
@@ -545,27 +541,27 @@ impl KubernetesSubstrate {
                 {
                     Ok(out) => out,
                     Err(e) if proxy_reresolve::is_transient_reresolve_error(&e) => {
-                        *skipped = skip_cached_until(skip_v(&pod), window);
+                        *skipped = skip_cached_until(pod_version(&pod), window);
                         return Ok(Some(Err(false)));
                     }
                     Err(e) => return Err(e),
                 };
                 match persisted {
-                    Some((_, placed)) => {
+                    (Some((_, placed)), rejected) => {
                         if let Some(h) = handoff {
                             let pn = placed
                                 .and(node_name)
                                 .or(cur_snap.2.as_deref())
                                 .map(str::to_owned);
-                            let allow = cur_snap.4 && (!place_worker || placed.is_some());
+                            let allow = cur_snap.4 && !rejected;
                             let tu = pod.uid().map(str::to_owned);
                             h.set_persisted(ReadinessPersistedState(pn, tu, None, allow));
                         }
                         break;
                     }
-                    None if !is_retry => {
+                    (None, _) if !is_retry => {
                         let reval =
-                            self.revalidate_wait_pod(ctx, skip_v(&pod), (snapshot, skipped));
+                            self.revalidate_wait_pod(ctx, pod_version(&pod), (snapshot, skipped));
                         match reval.await? {
                             Ok((fp, fs)) => match assigned_pod_ip(&fp)? {
                                 Some(fip) => {
@@ -573,15 +569,15 @@ impl KubernetesSubstrate {
                                         (Some(parse_rv(&fp)), fp, fip, fs)
                                 }
                                 None => {
-                                    *skipped = skip_cached_until(skip_v(&fp), window);
+                                    *skipped = skip_cached_until(pod_version(&fp), window);
                                     return Ok(Some(Err(false)));
                                 }
                             },
                             Err(step) => return Ok(step),
                         }
                     }
-                    None => {
-                        *skipped = skip_cached_until(skip_v(&pod), window);
+                    (None, _) => {
+                        *skipped = skip_cached_until(pod_version(&pod), window);
                         return Ok(Some(Err(false)));
                     }
                 }
@@ -601,7 +597,7 @@ impl KubernetesSubstrate {
                 let (gf, pr) = ((generation, fence), (needs_place, retry_disp));
                 self.remember_fenced_pod_metadata(sandbox_id, gf, (&*pod, None), pr)
                     .await
-                    .map(|o| o.is_some())
+                    .map(|(o, _)| o.is_some())
             } else {
                 let exp = ExpectedExecutionPod(generation, fence, pod_uid);
                 self.remember_fenced_pod_node_placement(sandbox_id, &pod, Some(exp), retry_disp)
@@ -611,7 +607,7 @@ impl KubernetesSubstrate {
             let persisted = match res {
                 Ok(ok) => ok,
                 Err(e) if proxy_reresolve::is_transient_reresolve_error(&e) => {
-                    *skipped = skip_cached_until(skip_v(&pod), window);
+                    *skipped = skip_cached_until(pod_version(&pod), window);
                     return Ok(Some(Err(false)));
                 }
                 Err(e) => return Err(e),
@@ -623,7 +619,7 @@ impl KubernetesSubstrate {
                 }
             } else {
                 (*skipped, *snapshot, node_name) =
-                    (skip_cached_until(skip_v(&pod), window), None, None);
+                    (skip_cached_until(pod_version(&pod), window), None, None);
             }
             execution_ended = persisted && snapshot_matches_target(target, snapshot).is_none();
         }
@@ -635,7 +631,7 @@ impl KubernetesSubstrate {
     async fn revalidate_wait_pod(
         &self,
         (sandbox_id, target, window): (SandboxId, &PodProxyWaitTarget<'_>, (Instant, Instant)),
-        fallback_version: PodVersion,
+        attempted_version: PodVersion,
         (snapshot, skipped): (
             &mut Option<LiveExecutionSnapshot>,
             &mut Option<(PodVersion, Instant)>,
@@ -688,10 +684,7 @@ impl KubernetesSubstrate {
             }
             Err(err) => return Err(err),
         };
-        let skip_ver = self
-            .lookup_sandbox_pod(target.pod_name)
-            .map_or(fallback_version, |c| pod_version(&c));
-        *skipped = skip_cached_until(skip_ver, window);
+        *skipped = skip_cached_until(attempted_version, window);
         Ok(Err(Some(Err(is_terminal))))
     }
 

@@ -932,5 +932,39 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
         ),
         (Some(u3), Some("10.0.4.9"), Some(WORKER_NODE), true)
     );
+
+    // 5. Already-recorded UID/IP without worker placement converges via placement-only post-IP branch.
+    assert!(record_pod_metadata(&db.pool, id4, 1, Some(u4), Some("10.0.4.9")).await?);
+    let row4_before = sub.store.active_execution_status(id4).await?.unwrap();
+    assert_eq!(
+        (
+            row4_before.k8s_node_name.as_deref(),
+            row4_before.pod_node_placed
+        ),
+        (None, false)
+    );
+    let t4 = tgt(n4, u4);
+    let mut post4 = PostIpProxyState::new(
+        &sub,
+        &t4,
+        (ip9, PodIpSource::Published),
+        &PreIpHandoff::default(),
+    );
+    apply_pod(
+        &writer,
+        &tx,
+        n4,
+        sandbox_pod(n4, u4, id4, 1, "Running", Some("10.0.4.9")),
+    );
+    sub.reresolve_post_ip_proxy_candidate(id4, &t4, far, Instant::now(), &mut post4)
+        .await?;
+    let row4_after = sub.store.active_execution_status(id4).await?.unwrap();
+    assert_eq!(
+        (
+            row4_after.k8s_node_name.as_deref(),
+            row4_after.pod_node_placed
+        ),
+        (Some(WORKER_NODE), true)
+    );
     Ok(())
 }

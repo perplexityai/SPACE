@@ -308,7 +308,7 @@ impl KubernetesSubstrate {
             }
             return Ok(state.clear_pending_reconfirm());
         };
-        let next = (pub_ip, PodIpSource::Published);
+        let mut next = (pub_ip, PodIpSource::Published);
         if !self.pod_reflector_watch_healthy()
             || (state.candidate == Some(next)
                 && state.tracked_uid.as_deref() == pod.uid()
@@ -316,25 +316,28 @@ impl KubernetesSubstrate {
         {
             return Ok(state.clear_pending_reconfirm());
         }
-        let ip_str = pub_ip.to_string();
+        let mut ip_str = pub_ip.to_string();
+        let mut owned_node = node.map(str::to_owned);
         let place_worker =
             state.allows_placement && node.is_some() && state.placed_node.as_deref() != node;
-        let persist_at = async |pw: bool, pod_uid: Option<&str>, updated_at| {
-            let fence = super::ExpectedPodFence(pod_uid, updated_at);
-            let fut = self.remember_fenced_pod_metadata(
-                sandbox_id,
-                (generation, fence),
-                (pod, Some(ip_str.as_str())),
-                (pw, PlacementRetryDisposition::RetryConverges),
-            );
-            timeout_at(deadline, fut).await
-        };
+        let persist_at =
+            async |p: &SandboxPodView, ip_s: &str, pw: bool, pod_uid: Option<&str>, updated_at| {
+                let fence = super::ExpectedPodFence(pod_uid, updated_at);
+                let fut = self.remember_fenced_pod_metadata(
+                    sandbox_id,
+                    (generation, fence),
+                    (p, Some(ip_s)),
+                    (pw, PlacementRetryDisposition::RetryConverges),
+                );
+                timeout_at(deadline, fut).await
+            };
         let (init_uid, init_ts) = match unpersisted_updated_at {
             Some(ts) => (None, Some(ts)),
             None => (pod.uid(), state.known_updated_at),
         };
-        let mut outcome = persist_at(place_worker, init_uid, init_ts).await;
-        if matches!(outcome, Ok(Ok(None))) {
+        let mut fresh_pod = None;
+        let mut outcome = persist_at(pod, &ip_str, place_worker, init_uid, init_ts).await;
+        if matches!(outcome, Ok(Ok((None, _)))) {
             state.known_updated_at = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
@@ -344,33 +347,58 @@ impl KubernetesSubstrate {
                 {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-                    let pw = state.allows_placement
-                        && node.is_some()
-                        && row.placed_worker_node().as_deref() != node;
                     let same_uid = pod.uid().is_some()
                         && row.pod_uid.as_ref().map(PodUid::as_str) == pod.uid();
                     let still_creating =
                         row.pod_uid.is_none() && row.state == ActiveExecutionState::Creating;
-                    let can_adopt_creating = if still_creating
-                        && unpersisted_updated_at != Some(row.updated_at)
-                    {
+                    let ip_differs = row.pod_ip.as_deref().is_some_and(|rip| rip != ip_str);
+                    let need_fresh = (same_uid && ip_differs)
+                        || (still_creating && unpersisted_updated_at != Some(row.updated_at));
+                    let can_retry = if need_fresh {
                         let r = self
-                            .confirm_live_pod_uid(target.pod_name, pod.uid(), deadline)
+                            .confirm_live_pod(target.pod_name, pod.uid(), deadline)
                             .await;
-                        r.or_else(|e| is_transient_reresolve_error(&e).then_some(None).ok_or(e))?
-                            == Some(true)
+                        match r.or_else(|e| {
+                            is_transient_reresolve_error(&e).then_some(None).ok_or(e)
+                        })? {
+                            Some(Some(fp)) => {
+                                let Some(fip) = super::assigned_pod_ip(&fp)? else {
+                                    if state
+                                        .candidate
+                                        .is_some_and(|(_, s)| s == PodIpSource::Published)
+                                    {
+                                        state.candidate = None;
+                                    }
+                                    return Ok(state.clear_pending_reconfirm());
+                                };
+                                next = (fip, PodIpSource::Published);
+                                ip_str = fip.to_string();
+                                owned_node = super::assigned_pod_node_name(&fp).map(str::to_owned);
+                                fresh_pod = Some(fp);
+                                true
+                            }
+                            Some(None) => false,
+                            None => return Ok(false),
+                        }
                     } else {
-                        false
+                        same_uid
                     };
-                    if same_uid || can_adopt_creating {
+                    if can_retry {
+                        let p_ref = fresh_pod.as_deref().unwrap_or(pod);
+                        let p_node = super::assigned_pod_node_name(p_ref);
+                        let pw = state.allows_placement
+                            && p_node.is_some()
+                            && row.placed_worker_node().as_deref() != p_node;
                         outcome = persist_at(
+                            p_ref,
+                            &ip_str,
                             pw,
-                            same_uid.then(|| pod.uid()).flatten(),
+                            same_uid.then(|| p_ref.uid()).flatten(),
                             Some(row.updated_at),
                         )
                         .await;
                     }
-                    if matches!(outcome, Ok(Ok(None))) {
+                    if matches!(outcome, Ok(Ok((None, _)))) {
                         if same_uid
                             || still_creating
                             || (target.pod_uid.is_none()
@@ -392,15 +420,18 @@ impl KubernetesSubstrate {
         }
         state.clear_pending_reconfirm();
         match outcome {
-            Ok(Ok(Some((_, placed)))) => {
+            Ok(Ok((Some((_, placed)), rejected))) => {
                 state.candidate = Some(next);
                 state.tracked_uid = pod.uid().map(str::to_owned);
                 state.known_updated_at = None;
+                if rejected {
+                    state.allows_placement = false;
+                }
                 if placed.is_some() {
-                    state.placed_node = node.map(str::to_owned);
+                    state.placed_node = owned_node;
                 }
             }
-            Ok(Ok(None)) => {
+            Ok(Ok((None, _))) => {
                 state.execution_retired = true;
                 state.verified_terminal_or_absent = true;
                 state.candidate = None;
