@@ -168,7 +168,8 @@ until the node returns or is removed, or the rollout is aborted. It shows
 `node_removed` while its node is removed (its registration deleted, or drained
 or terminating): the controller never leases it, and completion skips it,
 issued or not, except an issued canary, which keeps the rollout in canary until
-it's aborted. A draining node still serves sandboxes, so it's issued and
+its node returns (its drain cancelled or registered again) and its check
+proves it, or the rollout is aborted. A draining node still serves sandboxes, so it's issued and
 checked, but never made the canary; in canary its unissued item shows no
 blocker, so a canary that isn't chosen while every online target is draining
 says nothing about why. Only pending items show a blocker: a failed one,

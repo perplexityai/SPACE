@@ -1652,7 +1652,8 @@ removed (deregistered, drained or terminating) with `node_removed`
 (`GET /firewall-rollouts/{rollout_id}/items`). A removed node's target still
 counts as `unissued` or `awaiting_proof`, though it holds no slot and
 completion skips it, except an issued canary, which keeps the rollout in
-canary until an operator aborts it. Only pending targets are given a
+canary until its node returns (its drain cancelled or registered again) and
+its check proves it, or an operator aborts. Only pending targets are given a
 blocker: a removed node's target whose check fails, as when it spends its
 last attempt on a fresh mismatch, refusal or unowned census, counts as
 `failed`, shows no blocker and holds completion until an operator aborts.

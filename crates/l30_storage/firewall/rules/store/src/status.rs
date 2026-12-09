@@ -130,7 +130,8 @@ pub enum Blocker {
     NodeOffline,
     /// Its node is removed: deregistered, drained or terminating. It's never
     /// leased, holds no slot, and completion skips it; an issued canary on it
-    /// still holds the rollout in canary.
+    /// still holds the rollout in canary until the node returns and proves
+    /// it, or an operator aborts.
     NodeRemoved,
 }
 
