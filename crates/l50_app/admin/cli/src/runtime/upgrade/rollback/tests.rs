@@ -611,9 +611,10 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         mock.lock().await.retire_405 = (true, true);
         let unv = run_json(&client, &dry).await;
         assert_eq!(mock.lock().await.probe_posts, 0);
+        assert_eq!(unv["complete"].as_bool(), Some(false));
         assert_eq!(
-            (unv["complete"].as_bool(), out(&unv, "disabled_warm_pools")),
-            (Some(false), vec!["unchanged".into(), "unverified".into()])
+            out(&unv, "disabled_warm_pools"),
+            ["unchanged", "unverified"]
         );
         assert_api_status(&client, &apply, 405).await;
         assert_eq!(mock.lock().await.probe_posts, 1);
@@ -623,14 +624,11 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         let p = run_json(&client, &dry).await;
         assert!(mock.lock().await.mutations.is_empty());
         assert_eq!(
-            (
-                p["dry_run"].as_bool(),
-                p["complete"].as_bool(),
-                p["policy"]["final_generation"].as_u64(),
-                p["campaigns"].as_array().unwrap().len()
-            ),
-            (Some(true), Some(true), Some(13), 4)
+            (p["dry_run"].as_bool(), p["complete"].as_bool()),
+            (Some(true), Some(true))
         );
+        assert_eq!(p["policy"]["final_generation"].as_u64(), Some(13));
+        assert_eq!(p["campaigns"].as_array().unwrap().len(), 4);
         assert_eq!(out(&p, "disabled_warm_pools"), ["unchanged", "planned"]);
         assert_eq!(out(&p, "candidate_pool_fences"), ["planned"]);
         assert_eq!(out(&p, "warm_pools"), ["planned", "unchanged"]);
