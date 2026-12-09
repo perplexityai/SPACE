@@ -1,12 +1,13 @@
-//! `space-admin-cli runtime upgrade ...`: read-only readiness checks and local
-//! per-cluster `0600` rollback state management over the Admin API.
+//! `space-admin-cli runtime upgrade ...`: readiness checks, local per-cluster
+//! `0600` rollback state management, rollback guards, and 0-day containment
+//! (`block`, `watch-population`) over the Admin API.
 
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use jiff::{SignedDuration, Timestamp};
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_node_model::NodeRole;
+use pplx_space_node_model::{NodeDrainMode, NodeManagedBy, NodeRole};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,10 +18,17 @@ use crate::{
     cli::RuntimeUpgradeCommands,
 };
 
+pub(crate) mod block;
 pub(crate) mod guards;
+mod lagging;
 mod records;
 mod rollback;
 mod state;
+pub(crate) mod watch_population;
+use lagging::{
+    append_titled_list, finish_upgrade_gate, new_condensed_table, parse_duration,
+    parse_positive_duration, poll_until_deadline,
+};
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -144,16 +152,35 @@ struct NodeStatusTiming {
     execution_inventory: Option<WireExecutionInventory>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct NodeInventoryEntry {
+    id: Uuid,
+    role: NodeRole,
+    #[serde(default)]
+    managed_by: Option<NodeManagedBy>,
+    #[serde(default)]
+    cordoned: Option<bool>,
+    #[serde(default)]
+    drain_phase: Option<String>,
+    #[serde(default)]
+    drain_mode: Option<NodeDrainMode>,
+    #[serde(default)]
+    drain_engine: Option<String>,
+    #[serde(default)]
+    drain: Option<pplx_space_admin_protocol::AdminNodeDrain>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct NodeInventorySnapshot {
     runtime_nodes: BTreeMap<Uuid, NodeRole>,
     timings: BTreeMap<Uuid, NodeStatusTiming>,
+    entries: BTreeMap<Uuid, NodeInventoryEntry>,
 }
 
 #[derive(Deserialize)]
 struct WireNodeTimingRow {
-    id: Uuid,
-    role: NodeRole,
+    #[serde(flatten)]
+    entry: NodeInventoryEntry,
     status: Option<WireNodeStatusTiming>,
 }
 
@@ -440,6 +467,10 @@ impl AdminClient {
                     .await
             }
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
+            RuntimeUpgradeCommands::Block(args) => self.upgrade_block_command(args).await,
+            RuntimeUpgradeCommands::WatchPopulation(args) => {
+                self.upgrade_watch_population_command(args).await
+            }
         }
     }
 
@@ -512,12 +543,14 @@ impl AdminClient {
         };
         let mut snapshot = NodeInventorySnapshot::default();
         for row in rows {
-            if matches!(row.role, NodeRole::Worker | NodeRole::Builder) {
-                snapshot.runtime_nodes.insert(row.id, row.role);
+            let node_id = row.entry.id;
+            if matches!(row.entry.role, NodeRole::Worker | NodeRole::Builder) {
+                snapshot.runtime_nodes.insert(node_id, row.entry.role);
             }
+            snapshot.entries.insert(node_id, row.entry);
             if let Some(s) = row.status {
                 snapshot.timings.insert(
-                    row.id,
+                    node_id,
                     NodeStatusTiming {
                         observed_at: parse_ts(&s.observed_at, "observed_at")?,
                         stale_after: parse_ts(&s.stale_after, "stale_after")?,
@@ -588,6 +621,21 @@ impl AdminClient {
         };
 
         render_output(&report, json, render_state_report)
+    }
+
+    async fn verify_cluster_unchanged(
+        &self,
+        expected: &ClusterIdentity,
+        stage: &str,
+    ) -> Result<(), CliError> {
+        let confirm = self.fetch_cluster_identity().await?;
+        if confirm.id != expected.id {
+            return Err(CliError::Decode(format!(
+                "cluster identity changed during {stage} from {} ({}) to {} ({})",
+                expected.name, expected.id, confirm.name, confirm.id
+            )));
+        }
+        Ok(())
     }
 
     async fn upgrade_preflight_command(
@@ -663,6 +711,22 @@ fn advance_eval_now(response_now: Timestamp, elapsed: Duration) -> Timestamp {
     response_now
         .saturating_add(signed)
         .unwrap_or(Timestamp::MAX)
+}
+
+fn unhealthy_node_status_reason(
+    node: &UpgradeNodeStatus,
+    timing: Option<&NodeStatusTiming>,
+    now: Timestamp,
+) -> Option<String> {
+    if timing.is_some_and(|t| !t.reachable) {
+        return Some("node unreachable".to_string());
+    }
+    match node.status_fresh {
+        Some(true) if timing.is_none_or(|t| t.stale_after > now) => {}
+        Some(_) => return Some("stale status".to_string()),
+        None => return Some("status never reported".to_string()),
+    }
+    stale_policy_reason(node, timing, now)
 }
 
 /// Verify `policy_received_at` independently of `status_fresh`.
@@ -1131,6 +1195,8 @@ fn render_preflight_report(report: &PreflightReport) -> String {
     out
 }
 
+#[cfg(test)]
+mod block_watch_tests;
 #[cfg(test)]
 mod guards_tests;
 #[cfg(test)]
