@@ -11,7 +11,7 @@ use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use jiff::Timestamp;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_drain::V2DrainPhase;
-use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeRole};
+use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeManagedBy, NodeRole};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -186,7 +186,11 @@ fn classify_fence_status(
     let Some(entry) = entry else {
         return LaggingNodeFenceStatus::UnfencedUnknown;
     };
-    let Some(managed_by) = entry.managed_by else {
+    let Some(managed_by) = entry
+        .managed_by
+        .as_deref()
+        .and_then(|s| NodeManagedBy::parse(s).ok())
+    else {
         return match role {
             NodeRole::Builder => LaggingNodeFenceStatus::UnfencedBuilderGap,
             NodeRole::Worker | NodeRole::Cluster => LaggingNodeFenceStatus::UnfencedUnknown,
@@ -206,7 +210,7 @@ fn classify_fence_status(
     let drain = NodeDrain::from_columns(
         entry.drain_engine.as_deref(),
         entry.drain_phase.as_deref(),
-        entry.drain_mode.map(|m| m.as_str()),
+        entry.drain_mode.as_deref(),
     );
     match drain {
         Some(NodeDrain::V2 {
@@ -237,13 +241,16 @@ fn classify_fence_status(
             }
             _ => LaggingNodeFenceStatus::V2DrainPendingSeal,
         },
+        Some(NodeDrain::Unknown) => LaggingNodeFenceStatus::UnfencedUnknown,
         Some(d) if d.refuses_activations() => LaggingNodeFenceStatus::EvacuatingDrainActive,
         _ if entry.cordoned == Some(true) => LaggingNodeFenceStatus::CordonedOnly,
         _ => LaggingNodeFenceStatus::UnfencedDrainSupported,
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_block_nodes(
-    blocked_environments: &[EnvironmentReference],
+    confirmed_blocked: &[EnvironmentReference],
+    unconfirmed_blocked: &[EnvironmentReference],
     expected_generation: u64,
     dry_run: bool,
     policy: &UpgradePolicy,
@@ -251,20 +258,24 @@ pub(super) fn evaluate_block_nodes(
     node_snapshot: &NodeInventorySnapshot,
     now: Timestamp,
 ) -> BlockNodesSummary {
-    // In `--dry-run`, environments still executing in live cluster policy remain
-    // on healthy nodes' allowlists until the live block runs; already-stopped
-    // environments (`blocked`, or `unset` under a cluster default) must already be absent.
+    // In `--dry-run`, environments still executing in live cluster policy remain on healthy nodes' allowlists.
     let enforced_blocked: Vec<EnvironmentReference> = if dry_run {
-        blocked_environments
+        confirmed_blocked
             .iter()
             .copied()
             .filter(|&env| !(policy.default_environment_ref.is_none() || policy.executes(env)))
             .collect()
     } else {
-        blocked_environments.to_vec()
+        let mut envs = confirmed_blocked.to_vec();
+        envs.extend(unconfirmed_blocked.iter().copied().filter(|&env| {
+            policy
+                .entry(env)
+                .is_some_and(|e| e.state == PolicyEnvironmentState::Blocked)
+        }));
+        dedup_environments(&envs)
     };
     let blocked_policy_intact = dry_run
-        || blocked_environments.iter().all(|&env| {
+        || confirmed_blocked.iter().all(|&env| {
             policy
                 .entry(env)
                 .is_some_and(|e| e.state == PolicyEnvironmentState::Blocked)
@@ -398,7 +409,7 @@ pub(super) fn collect_node_scan_consistency_failures(
     command_name: &str,
     gate_failures: &mut Vec<String>,
 ) {
-    for (ok, msg) in [
+    let checks = [
         (
             nodes.generation_consistent,
             "policy generation changed across runtime-environment node pages",
@@ -411,7 +422,8 @@ pub(super) fn collect_node_scan_consistency_failures(
             nodes.evidence_consistent,
             "runtime node policy evidence changed during verification",
         ),
-    ] {
+    ];
+    for (ok, msg) in checks {
         if !ok {
             gate_failures.push(format!("{msg}; re-run `{command_name}`"));
         }
@@ -420,7 +432,6 @@ pub(super) fn collect_node_scan_consistency_failures(
         gate_failures.push("no worker nodes registered in cluster".into());
     }
 }
-
 pub(super) fn summarize_fence_gaps(
     lagging: &[LaggingRuntimeNode],
     policy: Option<&UpgradePolicy>,
@@ -431,7 +442,6 @@ pub(super) fn summarize_fence_gaps(
     }
     gaps.into_iter().collect()
 }
-
 pub(super) fn parse_duration(raw: &str) -> Result<Duration, String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -453,7 +463,6 @@ pub(super) fn parse_duration(raw: &str) -> Result<Duration, String> {
         .map(Duration::from_millis)
         .ok_or_else(|| format!("duration {raw:?} overflows u64 milliseconds"))
 }
-
 pub(super) fn parse_positive_duration(raw: &str) -> Result<Duration, String> {
     let parsed = parse_duration(raw)?;
     if parsed.is_zero() {
@@ -461,14 +470,10 @@ pub(super) fn parse_positive_duration(raw: &str) -> Result<Duration, String> {
     }
     Ok(parsed)
 }
-
-pub(super) async fn poll_until_deadline<T, F>(
+pub(super) async fn poll_until_deadline<T, F: Future<Output = Result<T, CliError>>>(
     deadline: Option<tokio::time::Instant>,
     fut: F,
-) -> Result<Option<T>, CliError>
-where
-    F: Future<Output = Result<T, CliError>>,
-{
+) -> Result<Option<T>, CliError> {
     let Some(deadline) = deadline else {
         return fut.await.map(Some);
     };
@@ -481,7 +486,6 @@ where
         Err(_) => Ok(None),
     }
 }
-
 pub(super) fn finish_upgrade_gate<T: Serialize>(
     report: &T,
     ok: bool,
@@ -500,14 +504,12 @@ pub(super) fn finish_upgrade_gate<T: Serialize>(
         })
     }
 }
-
 pub(super) fn new_condensed_table(headers: &[&str]) -> Table {
     let mut table = Table::new();
     table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(headers.to_vec());
     table
 }
-
 pub(super) fn append_titled_list(out: &mut String, title: &str, items: &[String]) {
     if !items.is_empty() {
         out.push_str(&format!("\n{title}:"));

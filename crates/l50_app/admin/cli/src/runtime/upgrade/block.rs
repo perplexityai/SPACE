@@ -255,37 +255,38 @@ impl AdminClient {
             );
         }
         drop(lock);
-        let blocked_envs: Vec<EnvironmentReference> = if args.dry_run || !missing_strand.is_empty()
-        {
-            environments.clone()
-        } else {
-            let mut readback: Vec<_> = plans
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.outcome,
-                        BlockEnvironmentOutcome::AlreadyBlocked
-                            | BlockEnvironmentOutcome::BlockedCleanly
-                            | BlockEnvironmentOutcome::BlockedWithStrand
-                    )
-                })
-                .map(|p| p.environment_ref)
-                .collect();
-            readback.extend_from_slice(&unconfirmed_envs);
-            dedup_environments(&readback)
-        };
+        let confirmed_blocked: Vec<EnvironmentReference> =
+            if args.dry_run || !missing_strand.is_empty() {
+                environments.clone()
+            } else {
+                dedup_environments(
+                    &plans
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.outcome,
+                                BlockEnvironmentOutcome::AlreadyBlocked
+                                    | BlockEnvironmentOutcome::BlockedCleanly
+                                    | BlockEnvironmentOutcome::BlockedWithStrand
+                            )
+                        })
+                        .map(|p| p.environment_ref)
+                        .collect::<Vec<_>>(),
+                )
+            };
         let has_confirmed_blocks = !args.dry_run
             && missing_strand.is_empty()
-            && (!blocked_envs.is_empty() || any_committed || !unconfirmed_envs.is_empty());
+            && (!confirmed_blocked.is_empty() || any_committed || !unconfirmed_envs.is_empty());
         let mut gate_failures = missing_strand.clone();
         gate_failures.extend(write_failures);
         let dry_mode = args.dry_run || !missing_strand.is_empty();
         let (mut nodes, live_policy, reconcile_nudged, polls, scan_fresh) = match self
             .poll_block_convergence(
-                &blocked_envs,
+                &confirmed_blocked,
+                &unconfirmed_envs,
                 expected_generation,
                 dry_mode,
-                dry_mode || blocked_envs.is_empty(),
+                dry_mode || (confirmed_blocked.is_empty() && unconfirmed_envs.is_empty()),
                 &args,
                 &cluster,
                 &mut warnings,
@@ -313,19 +314,17 @@ impl AdminClient {
             Err(err) => return Err(err),
         };
         if !unconfirmed_envs.is_empty() {
-            let rb = match live_policy.as_ref() {
-                Some(lp) => Some(lp.clone()),
-                None => match self.fetch_upgrade_policy().await {
-                    Ok(lp)
-                        if self
-                            .verify_cluster_unchanged(&cluster, "unconfirmed write readback")
-                            .await
-                            .is_ok() =>
-                    {
-                        Some(lp)
-                    }
-                    _ => None,
-                },
+            let rb = if let Some(lp) = live_policy.as_ref() {
+                Some(lp.clone())
+            } else if let Ok(lp) = self.fetch_upgrade_policy().await
+                && self
+                    .verify_cluster_unchanged(&cluster, "unconfirmed write readback")
+                    .await
+                    .is_ok()
+            {
+                Some(lp)
+            } else {
+                None
             };
             if let Some(lp) = rb.as_ref() {
                 for &env in &unconfirmed_envs {
@@ -350,11 +349,21 @@ impl AdminClient {
             } else {
                 // Client-side policy check before `:cordon` (non-atomic with cordoning).
                 let all_blocked =
-                    |p: &UpgradePolicy| blocked_envs.iter().all(|&e| is_blocked(p, e));
+                    |p: &UpgradePolicy| confirmed_blocked.iter().all(|&e| is_blocked(p, e));
                 match self.fetch_upgrade_policy().await {
                     Ok(rc) if rc.generation == lp.generation && all_blocked(&rc) => {
-                        self.cordon_lagging_runtime_nodes(&mut nodes.lagging_nodes)
-                            .await;
+                        match self
+                            .verify_cluster_unchanged(&cluster, "cordon dispatch")
+                            .await
+                        {
+                            Ok(()) => {
+                                self.cordon_lagging_runtime_nodes(&mut nodes.lagging_nodes)
+                                    .await;
+                            }
+                            Err(err) => push_warn_fail(format!(
+                                "cluster verification failed before cordon dispatch ({err}); no cordon requests sent"
+                            )),
+                        }
                     }
                     Ok(rc) => {
                         nodes.blocked_policy_intact = all_blocked(&rc);
@@ -371,7 +380,7 @@ impl AdminClient {
         }
         if let Some(lp) = live_policy.as_ref() {
             collect_block_node_failures(
-                &blocked_envs,
+                &confirmed_blocked,
                 args.target,
                 has_confirmed_blocks,
                 &nodes,
@@ -451,14 +460,12 @@ impl AdminClient {
         let mut first_write = true;
         for plan in iter.by_ref() {
             let env = plan.environment_ref;
-            let mut put_sent = false;
-            let seeded = std::mem::take(&mut first_write)
-                .then(|| new_baseline.is_some().then_some(initial_policy))
-                .flatten();
+            let (mut put_sent, mut put_attempted) = (false, false);
+            let seeded = (first_write && new_baseline.is_some()).then_some(initial_policy);
             let refresh_baseline = (!any_committed && unconfirmed.is_empty())
                 .then_some(new_baseline.as_mut())
                 .flatten();
-            match self
+            let res = self
                 .attempt_block_at_latest(
                     env,
                     target,
@@ -469,9 +476,13 @@ impl AdminClient {
                     seeded,
                     refresh_baseline,
                     &mut put_sent,
+                    &mut put_attempted,
                 )
-                .await
-            {
+                .await;
+            if put_attempted {
+                first_write = false;
+            }
+            match res {
                 Ok((_, BlockEnvironmentOutcome::RequiresStrand)) => {
                     plan.requires_strand = true;
                     plan.outcome = BlockEnvironmentOutcome::RequiresStrand;
@@ -536,15 +547,20 @@ impl AdminClient {
         seeded_policy: Option<&UpgradePolicy>,
         mut refresh_baseline: Option<&mut BaselineHandle<'_>>,
         put_sent: &mut bool,
+        put_attempted: &mut bool,
     ) -> Result<(u64, BlockEnvironmentOutcome), CliError> {
         for attempt in 0..=MAX_STALE_POLICY_RETRIES {
             let current = match (attempt, seeded_policy) {
                 (0, Some(p)) => p.clone(),
                 _ => self.fetch_upgrade_policy().await?,
             };
-            if attempt > 0
+            if (attempt > 0 || seeded_policy.is_none())
                 && !*put_sent
                 && let Some((doc, store, lock)) = refresh_baseline.as_deref_mut()
+                && doc
+                    .baseline_policy
+                    .as_ref()
+                    .is_none_or(|b| b.generation != current.generation)
             {
                 self.verify_cluster_unchanged(cluster, "block baseline refresh")
                     .await?;
@@ -583,6 +599,7 @@ impl AdminClient {
             let req = self.http.put(url).json(
                 &serde_json::json!({"state": "blocked", "reason": reason, "strand": send_strand}),
             );
+            *put_attempted = true;
             match self
                 .send_write(req, Some(current.generation), POLICY_CHECK)
                 .await
@@ -602,7 +619,7 @@ impl AdminClient {
                     status: 409,
                     ref body,
                 }) if !send_strand && is_strand_refusal(body) => {
-                    if allow_strand && attempt < MAX_STALE_POLICY_RETRIES {
+                    if allow_strand {
                         send_strand = true;
                     } else {
                         return Ok((current.generation, BlockEnvironmentOutcome::RequiresStrand));
@@ -630,7 +647,8 @@ impl AdminClient {
     #[allow(clippy::too_many_arguments)]
     async fn poll_block_convergence(
         &self,
-        environments: &[EnvironmentReference],
+        confirmed_blocked: &[EnvironmentReference],
+        unconfirmed_blocked: &[EnvironmentReference],
         expected_generation: u64,
         dry_run_mode: bool,
         single_shot: bool,
@@ -644,33 +662,23 @@ impl AdminClient {
         let (mut reconcile_nudged, mut polls, mut final_pass) = (false, 0usize, false);
         let mut last: Option<(BlockNodesSummary, UpgradePolicy)> = None;
         loop {
-            let scan_deadline = if final_pass {
-                Some(tokio::time::Instant::now() + final_budget)
-            } else {
-                deadline
-            };
+            let scan_deadline = final_pass
+                .then(|| tokio::time::Instant::now() + final_budget)
+                .or(deadline);
             let Some((effective_policy, node_pages, node_snapshot, response_now, timings_instant)) =
                 poll_until_deadline(scan_deadline, async {
-                    let live_policy = self.fetch_upgrade_policy().await?;
-                    let node_pages = self.fetch_upgrade_node_pages().await?;
-                    let (node_snapshot, response_now, timings_instant) =
-                        self.fetch_upgrade_node_timings().await?;
+                    let live = self.fetch_upgrade_policy().await?;
+                    let pages = self.fetch_upgrade_node_pages().await?;
+                    let (snap, now, inst) = self.fetch_upgrade_node_timings().await?;
                     self.verify_cluster_unchanged(cluster, "block verification")
                         .await?;
                     let confirm = self.fetch_upgrade_policy().await?;
-                    // Use post-node-read policy so mid-scan generation changes or re-allows fail consistency.
-                    let policy = if confirm.generation != live_policy.generation {
+                    let policy = if confirm.generation != live.generation {
                         confirm
                     } else {
-                        live_policy
+                        live
                     };
-                    Ok((
-                        policy,
-                        node_pages,
-                        node_snapshot,
-                        response_now,
-                        timings_instant,
-                    ))
+                    Ok((policy, pages, snap, now, inst))
                 })
                 .await?
             else {
@@ -685,7 +693,8 @@ impl AdminClient {
             polls += 1;
             let eval_now = advance_eval_now(response_now, timings_instant.elapsed());
             let nodes = evaluate_block_nodes(
-                environments,
+                confirmed_blocked,
+                unconfirmed_blocked,
                 expected_generation,
                 dry_run_mode,
                 &effective_policy,
@@ -730,17 +739,12 @@ impl AdminClient {
         }
     }
     async fn nudge_runtime_reconcile(&self, node_ids: &[Uuid], warnings: &mut Vec<String>) {
-        for (path, body, label) in [
+        for (path, body) in [
             (
                 "nodes:reconcile",
                 serde_json::json!({"node_ids": node_ids, "facets": ["runtime-provisioning"]}),
-                "nodes:reconcile",
             ),
-            (
-                "nodes:refresh-status",
-                serde_json::json!({ "force": true }),
-                "nodes:refresh-status",
-            ),
+            ("nodes:refresh-status", serde_json::json!({ "force": true })),
         ] {
             let req = self
                 .http
@@ -756,12 +760,12 @@ impl AdminClient {
                         let queued = v.get("nodes_queued").and_then(serde_json::Value::as_u64);
                         if failed > 0 || queued == Some(0) {
                             warnings.push(format!(
-                                "{label} reported failures (failed={failed}, queued={queued:?})"
+                                "{path} reported failures (failed={failed}, queued={queued:?})"
                             ));
                         }
                     }
                 }
-                Err(err) => warnings.push(format!("{label} nudge failed: {err}")),
+                Err(err) => warnings.push(format!("{path} nudge failed: {err}")),
             }
         }
     }
