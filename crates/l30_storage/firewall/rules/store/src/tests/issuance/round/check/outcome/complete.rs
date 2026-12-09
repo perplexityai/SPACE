@@ -75,7 +75,7 @@ async fn completion_with(
     wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     let mut conn = pool.acquire().await.map_err(DbError::from)?;
-    complete_rollout(&mut conn, rollout, wakeup).await
+    complete_rollout(&mut conn, rollout, None, wakeup).await
 }
 
 fn spawn_completion(
@@ -208,14 +208,18 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
     for _ in 0..2 {
         let (rollout, _) = rollout_with(&db.pool, "rolling", &[Fate::Done]).await?;
         let revision = RevisionId(revision_of(&db.pool, rollout).await?);
-        assert!(all_targets_done(&db.pool, rollout).await?);
+        assert!(all_targets_done(&db.pool, rollout, None).await?);
         updated_by_operator(&db.pool, rollout).await?;
         let (_, delivery) = snapshot(&db.pool).await?;
         let (.., generation, _) = header(&db.pool, rollout).await?;
 
         assert_eq!(
             completion(&db.pool, rollout).await?,
-            Completion::Completed { revision, previous }
+            Completion::Completed {
+                revision,
+                previous,
+                skipped_offline: 0
+            }
         );
         assert_eq!(
             header(&db.pool, rollout).await?,
@@ -386,14 +390,15 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
         assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fate:?} {node:?}");
 
         assert!(
-            all_targets_done(&db.pool, rollout).await?,
+            all_targets_done(&db.pool, rollout, None).await?,
             "{fate:?} {node:?}"
         );
         assert_eq!(
             completion(&db.pool, rollout).await?,
             Completion::Completed {
                 revision,
-                previous: AdoptedRevision::Revision(previous)
+                previous: AdoptedRevision::Revision(previous),
+                skipped_offline: 0
             },
             "{fate:?} {node:?}"
         );
@@ -451,14 +456,14 @@ async fn an_unfenced_terminating_target_is_skipped_once_fenced() -> TestResult {
     let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, Fate::Issued]).await?;
     let node = leased[1].node_id;
     Node::Unfenced.apply(&db.pool, node).await?;
-    assert!(!all_targets_done(&db.pool, rollout).await?);
+    assert!(!all_targets_done(&db.pool, rollout, None).await?);
     assert_eq!(
         completion(&db.pool, rollout).await?,
         Completion::NotComplete
     );
 
     Node::Fenced.apply(&db.pool, node).await?;
-    assert!(all_targets_done(&db.pool, rollout).await?);
+    assert!(all_targets_done(&db.pool, rollout, None).await?);
     assert!(matches!(
         completion(&db.pool, rollout).await?,
         Completion::Completed { .. }
@@ -519,7 +524,7 @@ async fn an_unproven_rollout_completes_nothing() -> TestResult {
             node.apply(&db.pool, last.node_id).await?;
         }
         assert_eq!(
-            all_targets_done(&db.pool, rollout).await?,
+            all_targets_done(&db.pool, rollout, None).await?,
             done,
             "{phase} {fates:?} {node:?}"
         );
@@ -609,7 +614,8 @@ async fn completion_after_the_last_check_sees_it_done() -> TestResult {
         completing.await??,
         Completion::Completed {
             revision,
-            previous: AdoptedRevision::NoRevision
+            previous: AdoptedRevision::NoRevision,
+            skipped_offline: 0
         }
     );
     Ok(())
@@ -667,7 +673,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         completion(pool, first).await?,
         Completion::Completed {
             revision: RevisionId(r1),
-            previous: AdoptedRevision::NoRevision
+            previous: AdoptedRevision::NoRevision,
+            skipped_offline: 0
         }
     );
     assert!(matches!(moved(pool, joined).await?, (Some((1, r)), Some(_)) if r == r1));
@@ -694,7 +701,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         completion(pool, second).await?,
         Completion::Completed {
             revision: RevisionId(r2),
-            previous: AdoptedRevision::Revision(RevisionId(r1))
+            previous: AdoptedRevision::Revision(RevisionId(r1)),
+            skipped_offline: 0
         }
     );
     for (node, (assignment, trigger)) in before {
@@ -767,5 +775,277 @@ async fn a_save_waiting_on_completion_takes_the_new_default() -> TestResult {
     assert!(matches!(completing.await??, Completion::Completed { .. }));
     assert!(saving.await??);
     assert_eq!(moved(pool, joined).await?.0, Some((1, revision)));
+    Ok(())
+}
+
+/// The cutoff the offline-skip tests pass.
+const CUTOFF: Duration = Duration::from_secs(600);
+
+/// Whether completion's unlocked read and completion itself, both with
+/// `cutoff`, agree that `rollout` completes; its offline skips if it did.
+async fn completes_with(
+    pool: &PgPool,
+    rollout: RolloutId,
+    cutoff: Option<Duration>,
+) -> TestResult<Option<u64>> {
+    let ready = all_targets_done(pool, rollout, cutoff).await?;
+    let mut conn = pool.acquire().await.map_err(DbError::from)?;
+    let completion = complete_rollout(&mut conn, rollout, cutoff, &mut Queue::Wake).await?;
+    let skipped_offline = match completion {
+        Completion::Completed {
+            skipped_offline, ..
+        } => Some(skipped_offline),
+        Completion::NotComplete => None,
+    };
+    assert_eq!(ready, skipped_offline.is_some(), "{completion:?}");
+    Ok(skipped_offline)
+}
+
+/// Make `node` unreachable, its status stale for `secs` seconds.
+async fn offline_for(pool: &PgPool, node: NodeId, secs: f64) -> TestResult {
+    set_status(pool, node, false, -secs).await
+}
+
+/// How a target's node looks offline in [`offline_targets`].
+#[derive(Clone, Copy, Debug)]
+enum Offline {
+    /// Its status went stale this many seconds ago.
+    StaleFor(f64),
+    /// It never published a status and registered this many seconds ago.
+    NeverPublished(f64),
+    /// It reports itself unreachable, with a status fresh for another
+    /// minute, and registered long ago.
+    UnreachableFresh,
+}
+
+impl Offline {
+    async fn apply(self, pool: &PgPool, node: NodeId) -> TestResult {
+        let registered_secs = match self {
+            Self::StaleFor(secs) => return offline_for(pool, node, secs).await,
+            Self::NeverPublished(secs) => {
+                sqlx::query(sql!("DELETE FROM node_status_snapshots WHERE node_id = $1"))
+                    .bind(node)
+                    .execute(pool)
+                    .await?;
+                secs
+            }
+            Self::UnreachableFresh => {
+                set_status(pool, node, false, 60.0).await?;
+                86_400.0
+            }
+        };
+        sqlx::query(sql!(
+            "UPDATE nodes SET created_at = now() - make_interval(secs => $2) WHERE id = $1"
+        ))
+        .bind(node)
+        .bind(registered_secs)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// Catches the regression where a registered, unfenced node that stays
+/// offline holds a rolling rollout's completion until an operator aborts;
+/// a skip with skipping off, short of the cutoff, from the wrong start (a
+/// status that's fresh, or a registration that's recent), or of a target
+/// already issued, which went dark after it was issued the revision; a
+/// completion's unlocked read that disagrees with it; and a skipped target
+/// left without its reason, unmoved, unwoken or not counted as skipped.
+#[tokio::test(flavor = "current_thread")]
+async fn completion_skips_unissued_targets_offline_past_the_cutoff() -> TestResult {
+    use crate::complete::SKIPPED_OFFLINE;
+    let cases = [
+        (Fate::Unissued, Offline::StaleFor(700.0), true),
+        (Fate::Unissued, Offline::StaleFor(500.0), false),
+        (Fate::Unissued, Offline::NeverPublished(700.0), true),
+        (Fate::Unissued, Offline::NeverPublished(500.0), false),
+        (Fate::Unissued, Offline::UnreachableFresh, false),
+        (Fate::Issued, Offline::StaleFor(700.0), false),
+        (Fate::Issued, Offline::NeverPublished(700.0), false),
+    ];
+    for (fate, offline, skips) in cases {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let previous = adopt(&db.pool, 1, "[]").await?;
+        let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
+        let node = leased[1].node_id;
+        if matches!(fate, Fate::Unissued) {
+            sqlx::query(sql!(
+                "INSERT INTO firewall_rules_node_assignments
+                     (node_id, assignment_generation, revision_id)
+                 VALUES ($1, 1, $2)"
+            ))
+            .bind(node)
+            .bind(previous)
+            .execute(&db.pool)
+            .await?;
+        }
+        offline.apply(&db.pool, node).await?;
+        let revision = revision_of(&db.pool, rollout).await?;
+        let before = item(&db.pool, rollout, node).await?;
+
+        assert_eq!(
+            completes_with(&db.pool, rollout, None).await?,
+            None,
+            "{fate:?} {offline:?}"
+        );
+        let completed = completes_with(&db.pool, rollout, Some(CUTOFF)).await?;
+        if !skips {
+            assert_eq!(completed, None, "{fate:?} {offline:?}");
+            assert_eq!(item(&db.pool, rollout, node).await?, before);
+            assert_eq!(adopted(&db.pool).await?, Some(previous));
+            continue;
+        }
+        assert_eq!(completed, Some(1), "{fate:?} {offline:?}");
+        assert_eq!(adopted(&db.pool).await?, Some(RevisionId(revision)));
+        assert_eq!(
+            item(&db.pool, rollout, node).await?,
+            (
+                "pending".to_owned(),
+                Some(SKIPPED_OFFLINE.to_owned()),
+                false
+            ),
+            "{fate:?} {offline:?}"
+        );
+        assert_eq!(skipped(&db.pool, rollout).await?, 1, "{fate:?} {offline:?}");
+        assert!(
+            matches!(moved(&db.pool, node).await?, (Some((2, r)), Some(_)) if r == revision),
+            "{fate:?} {offline:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Catches a skipped target labelled, and counted, as skipped offline when
+/// only removal could have skipped it (skipping off, or the target issued)
+/// and its fence cleared between completion's read of the targets and its
+/// labelling, as a new instance registering under the node's ID clears it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fence_cleared_mid_completion_is_never_an_offline_skip() -> TestResult {
+    use crate::complete::SKIPPED_REMOVED;
+    for (fate, cutoff) in [(Fate::Issued, Some(CUTOFF)), (Fate::Unissued, None)] {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        adopt(&db.pool, 1, "[]").await?;
+        let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
+        let node = leased[1].node_id;
+        offline_for(&db.pool, node, 700.0).await?;
+        Node::Fenced.apply(&db.pool, node).await?;
+        // Completion writes its header after its last read of the targets
+        // and before it labels them: let the fence go then.
+        for statement in [
+            sql!(
+                "CREATE FUNCTION let_fences_go() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     UPDATE nodes
+                     SET drain_phase = NULL, drain_engine = NULL, drain_status = NULL
+                     WHERE (drain_status->>'terminate_instance') IS NOT NULL;
+                     RETURN NULL;
+                 END $$"
+            ),
+            sql!(
+                "CREATE TRIGGER let_fences_go AFTER UPDATE ON firewall_rules_rollouts
+                     FOR EACH ROW WHEN (NEW.phase = 'completed')
+                     EXECUTE FUNCTION let_fences_go()"
+            ),
+        ] {
+            sqlx::query(statement).execute(&db.pool).await?;
+        }
+
+        assert_eq!(
+            completes_with(&db.pool, rollout, cutoff).await?,
+            Some(0),
+            "{fate:?} {cutoff:?}"
+        );
+        assert_eq!(
+            item(&db.pool, rollout, node).await?.1.as_deref(),
+            Some(SKIPPED_REMOVED),
+            "{fate:?} {cutoff:?}"
+        );
+        let let_go = sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT drain_status IS NULL FROM nodes WHERE id = $1"
+        ))
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(let_go, "the trigger let the fence go");
+    }
+    Ok(())
+}
+
+/// Catches a budget that lets more than a tenth of the targets be skipped as
+/// offline, counts a removed node's skip against it, or skips some of them
+/// when it holds; and reasons mixed up between an offline, a fenced and a
+/// deregistered node.
+#[tokio::test(flavor = "current_thread")]
+async fn the_budget_holds_every_offline_skip_past_a_tenth() -> TestResult {
+    use crate::complete::{SKIPPED_OFFLINE, SKIPPED_REMOVED, SKIPPED_UNREGISTERED};
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    adopt(&db.pool, 1, "[]").await?;
+    let mut fates = [Fate::Done; 10];
+    fates[7..].fill(Fate::Unissued);
+    let (rollout, leased) = rollout_with(&db.pool, "rolling", &fates).await?;
+    let (fenced, deleted, offline) = (leased[7].node_id, leased[8].node_id, leased[9].node_id);
+    for node in [fenced, deleted, offline] {
+        offline_for(&db.pool, node, 700.0).await?;
+    }
+    // Three of ten is past a tenth: none is skipped.
+    assert_eq!(completes_with(&db.pool, rollout, Some(CUTOFF)).await?, None);
+    Node::Fenced.apply(&db.pool, fenced).await?;
+    // Two still are.
+    assert_eq!(completes_with(&db.pool, rollout, Some(CUTOFF)).await?, None);
+
+    Node::Deleted.apply(&db.pool, deleted).await?;
+    assert_eq!(
+        completes_with(&db.pool, rollout, Some(CUTOFF)).await?,
+        Some(1)
+    );
+    for (node, reason) in [
+        (fenced, SKIPPED_REMOVED),
+        (deleted, SKIPPED_UNREGISTERED),
+        (offline, SKIPPED_OFFLINE),
+    ] {
+        assert_eq!(
+            item(&db.pool, rollout, node).await?,
+            ("pending".to_owned(), Some(reason.to_owned()), false),
+            "{reason}"
+        );
+    }
+    assert_eq!(skipped(&db.pool, rollout).await?, 3);
+    Ok(())
+}
+
+/// Catches an outage floor that lets completion skip offline targets while
+/// fewer than half the rollout's registered, unfenced targets are online, as
+/// in a status outage, or that refuses at exactly half; and one that leaves
+/// done targets' nodes out of the count.
+#[tokio::test(flavor = "current_thread")]
+async fn an_apparent_outage_holds_every_offline_skip() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    adopt(&db.pool, 1, "[]").await?;
+    let mut fates = [Fate::Done; 6];
+    fates[5] = Fate::Unissued;
+    let (rollout, leased) = rollout_with(&db.pool, "rolling", &fates).await?;
+    offline_for(&db.pool, leased[5].node_id, 700.0).await?;
+    // Done targets' nodes gone dark too, short of the cutoff: two of six
+    // online, a third.
+    for target in &leased[..3] {
+        offline_for(&db.pool, target.node_id, 10.0).await?;
+    }
+    assert_eq!(completes_with(&db.pool, rollout, Some(CUTOFF)).await?, None);
+
+    // Three of six: exactly half.
+    set_status(&db.pool, leased[2].node_id, true, 60.0).await?;
+    assert_eq!(
+        completes_with(&db.pool, rollout, Some(CUTOFF)).await?,
+        Some(1)
+    );
     Ok(())
 }

@@ -24,6 +24,7 @@ const REVISIT_IN_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS";
 const ATTEMPT_DEADLINE_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_ATTEMPT_DEADLINE_SECS";
 const MAX_ATTEMPTS_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_MAX_ATTEMPTS";
 const PROOF_MAX_AGE_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_PROOF_MAX_AGE_SECS";
+const OFFLINE_SKIP_AFTER_ENV: &str = "SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS";
 
 const DEFAULT_TICK_SECS: u64 = 5;
 const DEFAULT_LEASE_SECS: u64 = 60;
@@ -35,6 +36,15 @@ const DEFAULT_REVISIT_IN_SECS: u64 = 30;
 const DEFAULT_ATTEMPT_DEADLINE_SECS: u64 = 600;
 const DEFAULT_MAX_ATTEMPTS: u64 = 3;
 const DEFAULT_PROOF_MAX_AGE_SECS: u64 = 600;
+/// Off: a skip lets completion adopt a revision some targets never proved,
+/// so an operator turns it on. 600 is the suggested value: well past
+/// node-ctl's publication interval and a control-plane restart, so a node
+/// that's only slow or restarting isn't skipped, and short enough that a dead
+/// node holds a rollout for minutes, not until an operator aborts it.
+const DEFAULT_OFFLINE_SKIP_AFTER_SECS: u64 = 0;
+/// A day: past any outage worth waiting out, and far inside what the
+/// database's interval arithmetic holds.
+const MAX_OFFLINE_SKIP_AFTER_SECS: u64 = 24 * 60 * 60;
 
 /// A setting that can't run the controller, named so the operator can fix it.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +59,10 @@ pub enum ConfigError {
     /// The store would clamp it silently.
     #[error("{LEASE_ENV} must be at most {} seconds", MAX_LEASE.as_secs())]
     LeaseTooLong,
+    #[error(
+        "{OFFLINE_SKIP_AFTER_ENV} must be a whole number of seconds from 0 to {MAX_OFFLINE_SKIP_AFTER_SECS}, got {value:?}"
+    )]
+    OfflineSkipAfter { value: OsString },
     #[error("{PROOF_MAX_AGE_ENV} is too short for {REVISIT_IN_ENV}: {0}")]
     Policy(#[source] CheckPolicyError),
 }
@@ -78,8 +92,21 @@ impl Config {
             active_limit: positive(env, ACTIVE_LIMIT_ENV, DEFAULT_ACTIVE_LIMIT)?,
             policy,
             manager_epoch: MILESTONE_ONE_MANAGER_EPOCH,
+            offline_skip_after: offline_skip_after(env)?,
         }))
     }
+}
+
+/// `None`, skipping off, when [`OFFLINE_SKIP_AFTER_ENV`] is 0.
+fn offline_skip_after(env: &dyn Environment) -> Result<Option<Duration>, ConfigError> {
+    let secs = match set(env, OFFLINE_SKIP_AFTER_ENV) {
+        None => DEFAULT_OFFLINE_SKIP_AFTER_SECS,
+        Some(raw) => match raw.to_str().and_then(|value| value.parse::<u64>().ok()) {
+            Some(secs @ 0..=MAX_OFFLINE_SKIP_AFTER_SECS) => secs,
+            _ => return Err(ConfigError::OfflineSkipAfter { value: raw }),
+        },
+    };
+    Ok((secs > 0).then(|| Duration::from_secs(secs)))
 }
 
 /// Read through `var_os`, so a value that isn't Unicode is refused rather

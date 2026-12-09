@@ -30,16 +30,23 @@
 //! until the node returns or an abort.
 
 /// SQL predicate: the node `node` (an SQL expression for its ID) is removed.
-/// Every statement that judges removal uses it, with its own alias, so none
-/// can disagree.
+/// Every statement that judges removal uses it, or [`unfenced`] on a `nodes`
+/// row it already reads, with its own alias, so none can disagree.
 pub(crate) fn removed(node: &str) -> String {
+    let unfenced = unfenced("rn");
     format!(
         "NOT EXISTS (
              SELECT 1
              FROM nodes rn
              WHERE rn.id = {node}
-               AND (rn.drain_status->>'terminate_instance') IS NULL)"
+               AND {unfenced})"
     )
+}
+
+/// SQL predicate over the `nodes` row aliased `row`: no v2 drain has fenced
+/// its instance, so the node it registers isn't removed.
+pub(crate) fn unfenced(row: &str) -> String {
+    format!("({row}.drain_status->>'terminate_instance') IS NULL")
 }
 
 /// SQL predicate over a `nodes` row aliased `n`: it may become a new canary.

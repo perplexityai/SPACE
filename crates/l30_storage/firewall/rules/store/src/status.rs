@@ -7,7 +7,8 @@
 //! evidence age and a later assignment are reported beside it, never
 //! folded into it. A completed rollout's pending items are the ones its
 //! completion skipped, issued or not, their nodes removed (deregistered, or
-//! fenced for termination by a v2 drain), each saying so in `last_error`.
+//! fenced for termination by a v2 drain), or unissued on nodes offline past
+//! the controller's cutoff, each saying so in `last_error`.
 
 use std::num::NonZeroU32;
 use std::sync::LazyLock;

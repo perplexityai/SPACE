@@ -38,6 +38,7 @@ const CONFIG: Config = Config {
         proof_max_age: Duration::from_secs(600),
     },
     manager_epoch: EPOCH,
+    offline_skip_after: None,
 };
 
 /// `count` registered, online nodes in node order, saved as the targets of
