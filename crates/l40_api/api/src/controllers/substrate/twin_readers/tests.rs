@@ -398,3 +398,240 @@ async fn confirmed_gone_cache_bypasses_null_uid_rotated_uid_and_live_reflector()
         "live_names hit must prune cached ConfirmedGone entry"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn in_flight_404_is_not_shared_with_or_cached_for_rotated_uid() {
+    use tokio::sync::{Notify, oneshot};
+
+    struct GatedPresence {
+        first_started: Arc<Notify>,
+        first_gate: Mutex<Option<oneshot::Receiver<bool>>>,
+        second_result: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl KubernetesNodePresence for GatedPresence {
+        fn live_node_names(&self) -> Option<HashSet<String>> {
+            None
+        }
+
+        fn kube_node_exists<'a>(
+            &'a self,
+            node_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(node_name.to_owned());
+            let gate = self.first_gate.lock().expect("gate mutex").take();
+            let first_started = Arc::clone(&self.first_started);
+            let second_result = self.second_result;
+            Box::pin(async move {
+                if let Some(rx) = gate {
+                    first_started.notify_one();
+                    Ok(rx.await.expect("first gate sender"))
+                } else {
+                    Ok(second_result)
+                }
+            })
+        }
+    }
+
+    let live = HashSet::from(["node-live".to_owned()]);
+    let first_started = Arc::new(Notify::new());
+    let (release_u1, u1_rx) = oneshot::channel();
+    let gated = Arc::new(GatedPresence {
+        first_started: Arc::clone(&first_started),
+        first_gate: Mutex::new(Some(u1_rx)),
+        second_result: true,
+        calls: Mutex::new(Vec::new()),
+    });
+    let presence = Arc::clone(&gated) as Arc<dyn KubernetesNodePresence>;
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_NODE_LOOKUPS));
+    let cache = Arc::new(Mutex::new(ProbeCacheState::default()));
+
+    // Caller 1 starts probing node-rotated under UID U1; hold its GET open.
+    let statuses_u1 = vec![
+        worker(1, Some("node-live"), Some("uid-live"), true),
+        worker(2, Some("node-rotated"), Some("uid-1"), false),
+    ];
+    let p1 = Arc::clone(&presence);
+    let perm1 = Arc::clone(&permits);
+    let cache1 = Arc::clone(&cache);
+    let live1 = live.clone();
+    let u1_handle = tokio::spawn(async move {
+        probe_absent_kubernetes_nodes(&p1, &perm1, &cache1, &live1, &statuses_u1).await
+    });
+    first_started.notified().await;
+
+    // While U1's GET is still in flight, Caller 2 observes rotated UID U2.
+    // It must NOT join U1's in-flight GET; it must issue its own GET and see Live.
+    let statuses_u2 = vec![
+        worker(1, Some("node-live"), Some("uid-live"), true),
+        worker(2, Some("node-rotated"), Some("uid-2"), false),
+    ];
+    let probed_u2 =
+        probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses_u2).await;
+    let readers_u2 = classify_fenced_kubernetes_workers(statuses_u2, &live, &probed_u2);
+    assert_eq!(readers_u2.workers, 2);
+    assert_eq!(readers_u2.holding, 1);
+    assert_eq!(readers_u2.sample, vec![Uuid::from_u128(2)]);
+
+    // Release U1's 404 now: it must not poison the cache for U2.
+    release_u1.send(false).expect("send u1 result");
+    let probed_u1 = u1_handle.await.expect("u1 task joined");
+    assert_eq!(
+        probed_u1.get(&(
+            Uuid::from_u128(2),
+            "node-rotated".to_owned(),
+            Some("uid-1".to_owned())
+        )),
+        Some(&KubernetesWorkerPresence::ConfirmedGone)
+    );
+    assert_eq!(
+        gated.calls.lock().expect("calls mutex").len(),
+        2,
+        "U2 must issue its own direct GET instead of inheriting U1's in-flight 404"
+    );
+    assert!(
+        !cache
+            .lock()
+            .expect("cache mutex")
+            .confirmed_gone
+            .contains(&(
+                Uuid::from_u128(2),
+                "node-rotated".to_owned(),
+                "uid-2".to_owned(),
+            )),
+        "U2 must never be cached as ConfirmedGone by U1's lookup"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_last_waiter_aborts_shared_lookup_and_releases_permit() {
+    use tokio::sync::{Notify, oneshot};
+
+    struct BlockingPresence {
+        started: Arc<Notify>,
+        gate: Mutex<Option<oneshot::Receiver<bool>>>,
+    }
+
+    impl KubernetesNodePresence for BlockingPresence {
+        fn live_node_names(&self) -> Option<HashSet<String>> {
+            None
+        }
+
+        fn kube_node_exists<'a>(
+            &'a self,
+            _node_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            let gate = self.gate.lock().expect("gate mutex").take();
+            Box::pin(async move {
+                started.notify_one();
+                if let Some(rx) = gate {
+                    Ok(rx.await.expect("gate sender"))
+                } else {
+                    std::future::pending().await
+                }
+            })
+        }
+    }
+
+    let live = HashSet::from(["node-live".to_owned()]);
+    let statuses = vec![
+        worker(1, Some("node-live"), Some("uid-live"), true),
+        worker(2, Some("node-slow"), Some("uid-slow"), false),
+    ];
+
+    // Case 1: two waiters share one lookup; cancelling the first keeps it running
+    // for the second waiter.
+    let started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let presence = Arc::new(BlockingPresence {
+        started: Arc::clone(&started),
+        gate: Mutex::new(Some(release_rx)),
+    }) as Arc<dyn KubernetesNodePresence>;
+    let permits = Arc::new(Semaphore::new(1));
+    let cache = Arc::new(Mutex::new(ProbeCacheState::default()));
+
+    let h1 = tokio::spawn({
+        let presence = Arc::clone(&presence);
+        let permits = Arc::clone(&permits);
+        let cache = Arc::clone(&cache);
+        let live = live.clone();
+        let statuses = statuses.clone();
+        async move { probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await }
+    });
+    started.notified().await;
+    assert_eq!(permits.available_permits(), 0);
+
+    let h2 = tokio::spawn({
+        let presence = Arc::clone(&presence);
+        let permits = Arc::clone(&permits);
+        let cache = Arc::clone(&cache);
+        let live = live.clone();
+        let statuses = statuses.clone();
+        async move { probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await }
+    });
+    tokio::task::yield_now().await;
+
+    h1.abort();
+    let _ = h1.await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "shared lookup must stay alive while the second waiter is still awaiting it"
+    );
+
+    release_tx.send(false).expect("release lookup");
+    let probed = h2.await.expect("second waiter joined");
+    assert_eq!(
+        probed.get(&(
+            Uuid::from_u128(2),
+            "node-slow".to_owned(),
+            Some("uid-slow".to_owned())
+        )),
+        Some(&KubernetesWorkerPresence::ConfirmedGone)
+    );
+    assert_eq!(permits.available_permits(), 1);
+
+    // Case 2: cancelling the sole waiter aborts the spawned lookup immediately,
+    // retires its in-flight entry, releases its semaphore permit, and doesn't cache.
+    let started2 = Arc::new(Notify::new());
+    let presence2 = Arc::new(BlockingPresence {
+        started: Arc::clone(&started2),
+        gate: Mutex::new(None),
+    }) as Arc<dyn KubernetesNodePresence>;
+    let permits2 = Arc::new(Semaphore::new(1));
+    let cache2 = Arc::new(Mutex::new(ProbeCacheState::default()));
+
+    let sole = tokio::spawn({
+        let presence = Arc::clone(&presence2);
+        let permits = Arc::clone(&permits2);
+        let cache = Arc::clone(&cache2);
+        let live = live.clone();
+        let statuses = statuses.clone();
+        async move { probe_absent_kubernetes_nodes(&presence, &permits, &cache, &live, &statuses).await }
+    });
+    started2.notified().await;
+    assert_eq!(permits2.available_permits(), 0);
+
+    sole.abort();
+    let _ = sole.await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        permits2.available_permits(),
+        1,
+        "aborting the last waiter must cancel the spawned lookup and release its permit"
+    );
+    assert!(cache2.lock().expect("cache mutex").in_flight.is_empty());
+    assert!(
+        cache2
+            .lock()
+            .expect("cache mutex")
+            .confirmed_gone
+            .is_empty()
+    );
+}

@@ -58,20 +58,36 @@ type ProbedWorkerKey = (uuid::Uuid, String, Option<String>);
 /// cross-call `ConfirmedGone` caching across clones of a [`TwinWorkerReader`].
 type ConfirmedGoneKey = (uuid::Uuid, String, String);
 
+/// Identity of an in-flight `GET /api/v1/nodes/{name}` lookup.
+///
+/// Including the sorted `cache_keys` snapshot present when the GET was issued
+/// ensures a caller observing a newly rotated `k8s_node_uid` never joins or
+/// caches a `404` from a lookup that started before that UID existed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    name: String,
+    cache_keys: Vec<ConfirmedGoneKey>,
+    all_cacheable: bool,
+}
+
 struct InFlightLookup {
+    id: u64,
     rx: watch::Receiver<Option<KubernetesWorkerPresence>>,
-    cache_keys: HashSet<ConfirmedGoneKey>,
+    waiters: usize,
+    abort: tokio::task::AbortHandle,
 }
 
 #[derive(Default)]
 struct ProbeCacheState {
     confirmed_gone: HashSet<ConfirmedGoneKey>,
-    in_flight: HashMap<String, InFlightLookup>,
+    in_flight: HashMap<InFlightKey, InFlightLookup>,
+    next_in_flight_id: u64,
 }
 
 struct InFlightGuard {
     cache: Arc<Mutex<ProbeCacheState>>,
-    name: String,
+    key: InFlightKey,
+    id: u64,
     armed: bool,
 }
 
@@ -85,8 +101,38 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.armed
             && let Ok(mut state) = self.cache.lock()
+            && state
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|entry| entry.id == self.id)
         {
-            state.in_flight.remove(&self.name);
+            state.in_flight.remove(&self.key);
+        }
+    }
+}
+
+/// Tracks one active caller awaiting an [`InFlightLookup`]. When the last
+/// waiter times out or is cancelled, the lookup is aborted and retired so it
+/// releases its semaphore permit immediately and cannot populate the cache
+/// after every waiter has left.
+struct WaiterGuard {
+    cache: Arc<Mutex<ProbeCacheState>>,
+    key: InFlightKey,
+    id: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.cache.lock()
+            && let Some(entry) = state.in_flight.get_mut(&self.key)
+            && entry.id == self.id
+        {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0
+                && let Some(removed) = state.in_flight.remove(&self.key)
+            {
+                removed.abort.abort();
+            }
         }
     }
 }
@@ -393,10 +439,18 @@ async fn probe_single_node(
     lookup_permits: &Arc<Semaphore>,
     probe_cache: &Arc<Mutex<ProbeCacheState>>,
     name: String,
-    plan: NameProbePlan,
+    mut plan: NameProbePlan,
     pass_deadline: Instant,
 ) -> KubernetesWorkerPresence {
-    let mut rx = {
+    plan.cache_keys.sort();
+    plan.cache_keys.dedup();
+    let in_flight_key = InFlightKey {
+        name: name.clone(),
+        cache_keys: plan.cache_keys.clone(),
+        all_cacheable: plan.all_cacheable,
+    };
+
+    let (mut rx, _waiter) = {
         let mut state = probe_cache.lock().expect("probe cache mutex");
         if is_fully_cached(&state, &plan) {
             return KubernetesWorkerPresence::ConfirmedGone;
@@ -405,27 +459,31 @@ async fn probe_single_node(
             log_lookup_timeout(&name);
             return KubernetesWorkerPresence::Unknown;
         }
-        if let Some(in_flight) = state.in_flight.get_mut(&name) {
-            in_flight.cache_keys.extend(plan.cache_keys);
-            in_flight.rx.clone()
+        if let Some(in_flight) = state.in_flight.get_mut(&in_flight_key) {
+            in_flight.waiters += 1;
+            let id = in_flight.id;
+            let rx = in_flight.rx.clone();
+            (
+                rx,
+                WaiterGuard {
+                    cache: Arc::clone(probe_cache),
+                    key: in_flight_key,
+                    id,
+                },
+            )
         } else {
             let (tx, rx) = watch::channel(None);
-            let cache_keys = plan.cache_keys.into_iter().collect();
-            state.in_flight.insert(
-                name.clone(),
-                InFlightLookup {
-                    rx: rx.clone(),
-                    cache_keys,
-                },
-            );
+            state.next_in_flight_id = state.next_in_flight_id.wrapping_add(1);
+            let id = state.next_in_flight_id;
             let presence = Arc::clone(presence);
             let lookup_permits = Arc::clone(lookup_permits);
-            let probe_cache = Arc::clone(probe_cache);
-            let task_name = name.clone();
-            tokio::spawn(async move {
+            let probe_cache_for_task = Arc::clone(probe_cache);
+            let task_key = in_flight_key.clone();
+            let handle = tokio::spawn(async move {
                 let mut guard = InFlightGuard {
-                    cache: Arc::clone(&probe_cache),
-                    name: task_name.clone(),
+                    cache: Arc::clone(&probe_cache_for_task),
+                    key: task_key.clone(),
+                    id,
                     armed: true,
                 };
                 let lookup = timeout(PROBE_PASS_TIMEOUT, async {
@@ -435,31 +493,51 @@ async fn probe_single_node(
                         .expect("TwinWorkerReader lookup semaphore stays open");
                     timeout(
                         DIRECT_NODE_LOOKUP_TIMEOUT,
-                        presence.kube_node_exists(&task_name),
+                        presence.kube_node_exists(&task_key.name),
                     )
                     .await
                 })
                 .await;
-                let verdict = classify_lookup_result(&task_name, lookup);
+                let verdict = classify_lookup_result(&task_key.name, lookup);
                 {
-                    let mut state = probe_cache.lock().expect("probe cache mutex");
-                    let removed = state.in_flight.remove(&task_name);
-                    match verdict {
-                        KubernetesWorkerPresence::ConfirmedGone => {
-                            if let Some(entry) = removed {
-                                state.confirmed_gone.extend(entry.cache_keys);
+                    let mut state = probe_cache_for_task.lock().expect("probe cache mutex");
+                    let still_active = state
+                        .in_flight
+                        .get(&task_key)
+                        .is_some_and(|entry| entry.id == id);
+                    if still_active {
+                        state.in_flight.remove(&task_key);
+                        match verdict {
+                            KubernetesWorkerPresence::ConfirmedGone => {
+                                state.confirmed_gone.extend(task_key.cache_keys);
                             }
+                            KubernetesWorkerPresence::Live => {
+                                state.confirmed_gone.retain(|key| key.1 != task_key.name);
+                            }
+                            KubernetesWorkerPresence::Unknown => {}
                         }
-                        KubernetesWorkerPresence::Live => {
-                            state.confirmed_gone.retain(|key| key.1 != task_name);
-                        }
-                        KubernetesWorkerPresence::Unknown => {}
                     }
                     guard.disarm();
                 }
                 let _ = tx.send(Some(verdict));
             });
-            rx
+            state.in_flight.insert(
+                in_flight_key.clone(),
+                InFlightLookup {
+                    id,
+                    rx: rx.clone(),
+                    waiters: 1,
+                    abort: handle.abort_handle(),
+                },
+            );
+            (
+                rx,
+                WaiterGuard {
+                    cache: Arc::clone(probe_cache),
+                    key: in_flight_key,
+                    id,
+                },
+            )
         }
     };
 

@@ -701,9 +701,9 @@ async fn confirmed_gone_kubernetes_workers_dont_hold_plan_or_commit_while_unveri
     Ok(())
 }
 
-/// 80 concurrent `TwinWorkerReader::prepare` calls across 500 absent workers
-/// coalesce into <= 500 direct `Node` lookups on the cold wave and 0 on the
-/// warm wave, while bypassing the cache on null UIDs, rotated UIDs, and
+/// Cloned `TwinWorkerReader` instances share in-flight lookup coalescing and
+/// `ConfirmedGone` caching across concurrent `prepare()` + `read_in_tx()` calls
+/// against Postgres, while bypassing the cache on null UIDs, rotated UIDs, and
 /// reflector `live_names` hits.
 #[tokio::test(flavor = "multi_thread")]
 async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cache_bypasses()
@@ -712,18 +712,17 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     use pplx_space_api::controllers::substrate::KubernetesNodePresence;
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use tokio::sync::watch;
 
-    #[derive(Default)]
     struct WaveStubState {
         live: HashSet<String>,
         direct: HashMap<String, Result<bool, &'static str>>,
-        delay: Duration,
         calls: Vec<String>,
+        release: watch::Receiver<bool>,
     }
 
     struct WavePresence(Mutex<WaveStubState>);
@@ -737,7 +736,7 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
             &'a self,
             node_name: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-            let (outcome, delay) = {
+            let (outcome, mut release) = {
                 let mut state = self.0.lock().expect("wave stub mutex");
                 state.calls.push(node_name.to_owned());
                 let outcome = state
@@ -746,12 +745,10 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
                     .cloned()
                     .unwrap_or(Ok(false))
                     .map_err(str::to_owned);
-                (outcome, state.delay)
+                (outcome, state.release.clone())
             };
             Box::pin(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
+                let _ = release.wait_for(|released| *released).await;
                 outcome
             })
         }
@@ -778,12 +775,12 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     )
     .await?;
 
-    let mut absent_ids = Vec::with_capacity(500);
-    for idx in 1..=500usize {
+    let mut absent_ids = Vec::with_capacity(8);
+    for idx in 1..=8usize {
         let node_id = pplx_space_accounts::NodeId::new();
-        let name = format!("node-absent-{idx:03}");
-        let uid = format!("uid-absent-{idx:03}");
-        let addr = format!("10.2.{}.{}", idx / 250, idx % 250 + 1);
+        let name = format!("node-absent-{idx:02}");
+        let uid = format!("uid-absent-{idx:02}");
+        let addr = format!("10.2.0.{}", idx + 1);
         register_k8s_node(
             &mut *tx,
             K8sNodeRegistration {
@@ -803,27 +800,29 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     }
     tx.commit().await?;
 
+    let (release_tx, release_rx) = watch::channel(false);
     let presence = Arc::new(WavePresence(Mutex::new(WaveStubState {
         live: HashSet::from(["node-live".to_owned()]),
         direct: HashMap::new(),
-        // 500 / 32 = 16 batches * 5 ms = ~80 ms coalesced; uncoalesced 80 * 500
-        // would take > 6 s and time out.
-        delay: Duration::from_millis(5),
         calls: Vec::new(),
+        release: release_rx,
     })));
     let reader = TwinWorkerReader::with_kubernetes_presence(
         "k8s",
         Arc::clone(&presence) as Arc<dyn KubernetesNodePresence>,
     );
 
-    // Cold wave: 80 concurrent prepare() calls coalesce to <= 500 lookups.
-    let cold_started = Instant::now();
-    let mut cold_handles = Vec::with_capacity(80);
-    for _ in 0..80 {
+    // Cold wave: concurrent cloned prepare() calls coalesce to at most 8 direct GETs.
+    let mut cold_handles = Vec::with_capacity(8);
+    for _ in 0..8 {
         let reader = reader.clone();
         let pool = fixture.pool().clone();
         cold_handles.push(tokio::spawn(async move { reader.prepare(&pool).await }));
     }
+    while presence.0.lock().expect("wave stub mutex").calls.len() < 8 {
+        tokio::task::yield_now().await;
+    }
+    let _ = release_tx.send(true);
     for handle in cold_handles {
         let prepared = handle.await??;
         let mut check_tx = Db::from(fixture.pool().clone()).begin().await?;
@@ -831,22 +830,16 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
         assert!(!readers.holds());
         assert_eq!((readers.workers, readers.holding), (1, 0));
     }
-    assert!(
-        cold_started.elapsed() < Duration::from_secs(6),
-        "coalesced 80-way wave must complete well inside PROBE_PASS_TIMEOUT, took {:?}",
-        cold_started.elapsed()
-    );
     let cold_calls = std::mem::take(&mut presence.0.lock().expect("wave stub mutex").calls);
-    assert!(
-        cold_calls.len() <= 500,
-        "expected <= 500 kube_node_exists calls on cold wave, got {}",
-        cold_calls.len()
+    assert_eq!(
+        cold_calls.len(),
+        8,
+        "cloned readers must coalesce concurrent cold-wave GETs to one per absent node"
     );
-    assert_eq!(cold_calls.len(), 500);
 
-    // Warm wave: 80 concurrent prepare() calls hit the ConfirmedGone cache with 0 lookups.
-    let mut warm_handles = Vec::with_capacity(80);
-    for _ in 0..80 {
+    // Warm wave: cloned prepare() calls hit the shared ConfirmedGone cache with 0 lookups.
+    let mut warm_handles = Vec::with_capacity(8);
+    for _ in 0..8 {
         let reader = reader.clone();
         let pool = fixture.pool().clone();
         warm_handles.push(tokio::spawn(async move { reader.prepare(&pool).await }));
@@ -864,7 +857,6 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     );
 
     // Cache bypass 1: a worker with NULL k8s_node_uid is never cached and probes fresh every call.
-    presence.0.lock().expect("wave stub mutex").delay = Duration::ZERO;
     let null_uid_worker = pplx_space_accounts::NodeId::new();
     pplx_space_db_test_fixtures::insert_ready_worker_node(fixture.pool(), null_uid_worker).await?;
     sqlx::query(
@@ -893,14 +885,14 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
         .lock()
         .expect("wave stub mutex")
         .direct
-        .insert("node-absent-001".to_owned(), Ok(true));
+        .insert("node-absent-01".to_owned(), Ok(true));
     let mut rotate_tx = fixture.pool().begin().await?;
     register_k8s_node(
         &mut *rotate_tx,
         K8sNodeRegistration {
             node_id: absent_ids[0],
-            name: "node-absent-001",
-            uid: "uid-absent-001-rotated",
+            name: "node-absent-01",
+            uid: "uid-absent-01-rotated",
             role: NodeRole::Worker,
             address: Some("10.2.0.2"),
             state: "ready",
@@ -921,15 +913,15 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     rotated_calls.sort();
     assert_eq!(
         rotated_calls,
-        vec!["node-absent-001".to_owned(), "node-null-uid".to_owned()]
+        vec!["node-absent-01".to_owned(), "node-null-uid".to_owned()]
     );
 
     // Cache bypass 3: a cached ConfirmedGone node appearing in live_names with
     // reads_twin_metadata = false holds without issuing a direct lookup for it.
     {
         let mut state = presence.0.lock().expect("wave stub mutex");
-        state.direct.insert("node-absent-001".to_owned(), Ok(false));
-        state.live.insert("node-absent-002".to_owned());
+        state.direct.insert("node-absent-01".to_owned(), Ok(false));
+        state.live.insert("node-absent-02".to_owned());
     }
     let prepared_live = reader.prepare(fixture.pool()).await?;
     let mut check_tx = Db::from(fixture.pool().clone()).begin().await?;
@@ -938,8 +930,8 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     assert_eq!(live_readers.sample, vec![absent_ids[1].as_uuid()]);
     let live_calls = std::mem::take(&mut presence.0.lock().expect("wave stub mutex").calls);
     assert!(
-        !live_calls.iter().any(|name| name == "node-absent-002"),
-        "live_names hit must not issue a direct lookup for node-absent-002"
+        !live_calls.iter().any(|name| name == "node-absent-02"),
+        "live_names hit must not issue a direct lookup for node-absent-02"
     );
 
     Ok(())
