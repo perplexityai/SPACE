@@ -160,11 +160,13 @@ checked here.
 - `block` sets `--environment` entries to `blocked` (`If-Match` on generation),
   guards the default and `--target` / saved target, requires `--strand` when
   `at_risk` work or unfinished `templates` campaigns exist, captures
-  `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) with
-  one reconcile + refresh nudge, and optionally cordons lagging Kubernetes
-  nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no
-  endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via
-  `:cordon`/`:drain`, and Direct substrates return `501`.
+  `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) plus
+  up to `5s` (`min(--wait-timeout, 5s)`) for one final verification scan if a
+  node still lags at the deadline, nudges reconcile + refresh once, and
+  optionally cordons lagging Kubernetes nodes (`--cordon-lagging`). Placement
+  doesn't auto-exclude lagging nodes, no endpoint revokes
+  `legacy_unbound_allowed`, builders can't be fenced via `:cordon`/`:drain`, and
+  Direct substrates return `501`.
 - `watch-population` polls `/admin/api/v1/runtime-environments/population` up to
   `--timeout` (`10m`) until watched environments satisfy `--until no-active` or
   `--until zero-runnable`, optionally including unattributed buckets or running

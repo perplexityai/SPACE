@@ -51,7 +51,6 @@ pub(crate) enum WatchPopulationTarget {
     #[value(name = "zero-runnable")]
     ZeroRunnable,
 }
-
 impl WatchPopulationTarget {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -90,7 +89,6 @@ struct WatchPopulationReport {
     unattributed: Vec<WatchedBucketSummary>,
     gate_failures: Vec<String>,
 }
-
 /// Lifecycles with no live Firecracker VM (`created`/`suspended`/`stopped`/`deleted`).
 /// Non-runnable `failed` rows are split out in [`summarize_watched_bucket`]; unknown lifecycles fail closed as active.
 pub(super) fn is_dormant_non_vm_lifecycle(raw: &str) -> bool {
@@ -100,7 +98,6 @@ pub(super) fn is_dormant_non_vm_lifecycle(raw: &str) -> bool {
             Ok(SandboxLifecycle::Created | SandboxLifecycle::Suspended | SandboxLifecycle::Stopped)
         )
 }
-
 fn summarize_watched_bucket(
     bucket: impl Into<String>,
     counts: &Counts,
@@ -117,7 +114,6 @@ fn summarize_watched_bucket(
         .map(|(_, &c)| c)
         .sum();
     let mut dead_failed = counts.sandboxes_not_runnable.saturating_sub(deleting);
-
     for (lifecycle, &count) in &counts.sandboxes_by_lifecycle {
         if count == 0 {
             continue;
@@ -133,12 +129,14 @@ fn summarize_watched_bucket(
                 active_sandboxes += count - dormant;
                 active_by_lifecycle.insert(lifecycle.clone(), count - dormant);
             }
-        } else if is_dormant_non_vm_lifecycle(lifecycle) {
-            dormant_sandboxes += count;
-            dormant_by_lifecycle.insert(lifecycle.clone(), count);
         } else {
-            active_sandboxes += count;
-            active_by_lifecycle.insert(lifecycle.clone(), count);
+            let (total, map) = if is_dormant_non_vm_lifecycle(lifecycle) {
+                (&mut dormant_sandboxes, &mut dormant_by_lifecycle)
+            } else {
+                (&mut active_sandboxes, &mut active_by_lifecycle)
+            };
+            *total += count;
+            map.insert(lifecycle.clone(), count);
         }
     }
     let unaccounted = counts
@@ -150,7 +148,6 @@ fn summarize_watched_bucket(
             .entry("unclassified".into())
             .or_default() += unaccounted;
     }
-
     let runnable_sandboxes = counts.runnable_sandboxes();
     let meets_target = match until {
         WatchPopulationTarget::NoActive => active_sandboxes == 0,
@@ -172,7 +169,6 @@ fn summarize_watched_bucket(
         template_releases_in_use: counts.template_releases_in_use,
     }
 }
-
 fn evaluate_population_watch(
     environments: &[EnvironmentReference],
     until: WatchPopulationTarget,
@@ -208,7 +204,6 @@ fn evaluate_population_watch(
         }
         s
     };
-
     let environments = environments
         .iter()
         .map(|&env| check_bucket(env.to_string(), &population.counts_for(env), true))
@@ -221,7 +216,6 @@ fn evaluate_population_watch(
     .into_iter()
     .map(|(l, c)| check_bucket(l.to_string(), c, include_unattributed))
     .collect();
-
     WatchPopulationReport {
         converged: gate_failures.is_empty(),
         dry_run,
@@ -252,15 +246,13 @@ impl AdminClient {
                 args.timeout
             )));
         };
-        let mut polls = 0usize;
-        let mut last_report: Option<WatchPopulationReport> = None;
-
+        let (mut polls, mut last_report) = (0usize, None);
         let report = loop {
             let Some(population) = poll_until_deadline(deadline, async {
-                let population = self.fetch_upgrade_population().await?;
+                let p = self.fetch_upgrade_population().await?;
                 self.verify_cluster_unchanged(&cluster, "watch-population")
                     .await?;
-                Ok(population)
+                Ok(p)
             })
             .await?
             else {
@@ -284,19 +276,14 @@ impl AdminClient {
                 polls,
                 &population,
             );
-            if report.converged || deadline.is_none_or(|d| tokio::time::Instant::now() >= d) {
+            let Some(d) = deadline else { break report };
+            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+            if report.converged || remaining.is_zero() {
                 break report;
             }
             last_report = Some(report);
-            let remaining = deadline
-                .expect("single-shot returned above")
-                .saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break last_report.expect("stored above");
-            }
             tokio::time::sleep(args.poll_interval.min(remaining)).await;
         };
-
         let (count, polls_done) = (report.gate_failures.len(), report.polls);
         let s = if count == 1 { "" } else { "s" };
         finish_upgrade_gate(
@@ -313,7 +300,6 @@ impl AdminClient {
         )
     }
 }
-
 fn render_watch_population_report(report: &WatchPopulationReport) -> String {
     let verdict = match (report.dry_run, report.converged) {
         (true, true) => "CONVERGED (dry run)",
