@@ -122,7 +122,7 @@ pub(super) fn validate_startup_runtime(
             Some("host networking not ready; retrying startup health validation".into()),
         ));
     }
-    match validate_slot_ready(info.slot, info.pod_netns.as_deref()) {
+    match validate_live_lease_slot(info.slot, info.pod_netns.as_deref()) {
         Ok(()) => ValidationTaskResult::Update(health(SlotHealth::Healthy, None)),
         Err(error) if error.is_transient() => ValidationTaskResult::Transient(error.to_string()),
         Err(error) => {
