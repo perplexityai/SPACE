@@ -503,9 +503,18 @@ async fn settle_pending_sandbox(ctx: &mut DrillCtx<'_>, (org, idem): (Uuid, &str
     }
     fail("pending sandbox create is unresolved; retry once settled or pass --clear-pending")
 }
-pub(super) async fn cleanup_nodes_and_sandboxes(ctx: &mut DrillCtx<'_>) -> Vec<String> {
+pub(super) async fn cleanup_nodes_and_sandboxes(
+    ctx: &mut DrillCtx<'_>,
+    unsettled_cordon: Option<Uuid>,
+) -> Vec<String> {
     let mut errs = Vec::new();
     for id in ctx.state.drill.cordoned_node_ids.clone() {
+        if unsettled_cordon == Some(id) {
+            errs.push(format!(
+                "cordon {id} did not settle; re-run with --cleanup-only --uncordon-nodes"
+            ));
+            continue;
+        }
         let dl = Some(Instant::now() + ctx.op_timeout());
         let p = format!("/nodes/{id}");
         let auto_ok = ctx.live_cordoned == Some(id) || ctx.args.uncordon_nodes;
