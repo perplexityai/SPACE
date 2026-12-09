@@ -31,6 +31,7 @@ mod runtime_upgrade_fixture;
 mod runtime_upgrade_memory_drop;
 mod selected_wake_contention;
 mod slot_headroom;
+pub(super) mod stopped_runtime_upgrade;
 mod stopped_start_stale_pod;
 mod substrate_scope;
 
