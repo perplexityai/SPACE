@@ -149,12 +149,14 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
 on stdout. `rollback` reads the cluster-verified `0600` rollback state file,
 re-confirms cluster identity after reading live state, aborts unfinished
-campaigns recorded in the state file, passed via `--abort-campaign`, or
-targeting `--target` (defaulting to `target_environment` in the state file),
-restores saved runtime environment policy states, checkpoint-memory retirement
-flags, and `default_environment_ref` with chained `If-Match` generations (using
-`--default` when the baseline had no `default_environment_ref`, since a set
-cluster default can't be cleared to `null`), restores saved template release
+campaigns recorded in the state file, passed via `--abort-campaign`, targeting
+or leaving `--target` (defaulting to `target_environment` in the state file),
+or template/memory-drop campaigns whose source conflicts with planned policy
+changes, restores saved runtime environment policy states, checkpoint-memory
+retirement flags, and `default_environment_ref` with chained `If-Match`
+generations (requiring `--default` when the live cluster has a default and the
+baseline had none, since a set cluster default can't be cleared to `null`, and
+rejecting `--default` when neither has a default), restores saved template
 tags (redirecting twin release IDs to their digest original) and removes
 temporary tags, retires candidate warm-pool configs, and restores saved
 warm-pool configs and policies. `--dry-run` performs the read sweep and prints

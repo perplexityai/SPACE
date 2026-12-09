@@ -243,6 +243,22 @@ impl AdminClient {
                 );
                 let planned =
                     plan_warm_pools(&state, &sc, &effective_policies, pools, &mut warnings);
+                let policy_only = camp_scope.allow_unrecorded_twin_digest
+                    && state.saved_template_tags.is_empty()
+                    && !state.has_recorded_releases();
+                for p in pools.iter().filter(|p| {
+                    policy_only
+                        && p.enabled
+                        && !sc.release_ids.contains(&p.template_release_id)
+                        && releases
+                            .iter()
+                            .any(|r| r.id == p.template_release_id && r.tags.is_empty())
+                }) {
+                    warnings.push(format!(
+                        "enabled untagged pool {} on release {} could not be attributed to target from a policy-only capture; verify and retire manually if it is a candidate twin",
+                        p.id, p.template_release_id
+                    ));
+                }
                 (sc, planned)
             }
             None => (CandidatePoolScope::default(), (Vec::new(), Vec::new())),

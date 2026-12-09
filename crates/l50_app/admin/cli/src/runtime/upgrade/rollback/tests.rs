@@ -68,6 +68,7 @@ struct RollbackMock {
     e1_has_sandboxes: bool,
     pools_501: bool,
     retire_405: (bool, bool),
+    probe_posts: usize,
     missing_temp_tag_404: bool,
     fail_first_retire: bool,
     require_early_policy_disabled: bool,
@@ -174,6 +175,7 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
         };
     }
     if method == Method::POST && path.starts_with("/warm-pools/") && path.ends_with(":probe") {
+        g.probe_posts += 1;
         return match g.retire_405 {
             (true, false) => err_resp(StatusCode::METHOD_NOT_ALLOWED, "probe"),
             (true, true) => err_resp(StatusCode::NOT_FOUND, "gateway route not found"),
@@ -411,6 +413,7 @@ async fn assert_api_status(c: &crate::admin_client::AdminClient, args: &[&str], 
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rollback_guards_bootstrap_and_concurrency_fences() {
     let dir = tempfile::tempdir().unwrap();
@@ -518,6 +521,7 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
@@ -606,11 +610,13 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_api_status(&client, &dry, 405).await;
         mock.lock().await.retire_405 = (true, true);
         let unv = run_json(&client, &dry).await;
+        assert_eq!(mock.lock().await.probe_posts, 0);
         assert_eq!(
             (unv["complete"].as_bool(), out(&unv, "disabled_warm_pools")),
             (Some(false), vec!["unchanged".into(), "unverified".into()])
         );
         assert_api_status(&client, &apply, 405).await;
+        assert_eq!(mock.lock().await.probe_posts, 1);
         assert!(mock.lock().await.mutations.is_empty());
         mock.lock().await.retire_405 = (false, false);
 
