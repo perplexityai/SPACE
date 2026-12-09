@@ -178,7 +178,8 @@ where
         "UPDATE sandbox_k8s_executions
                     SET runtime_upgrade_operation_id = NULL,
                         runtime_upgrade_target_environment_ref = NULL,
-                        runtime_upgrade_authorization_id = NULL
+                        runtime_upgrade_authorization_id = NULL,
+                        updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                   WHERE sandbox_id = $1
                     AND generation = $2
                     AND active"

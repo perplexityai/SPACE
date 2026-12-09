@@ -680,3 +680,64 @@ async fn the_lifecycle_and_evacuation_marker_reads_match_only_their_value() -> T
     tx.commit().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_execution_retirement_refused_honors_recorded_stopped_upgrade_and_null_target()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let owner = attempt();
+    let operation = Uuid::now_v7();
+
+    let mut null_target_recorded = Row::claim(owner, Some(operation)).expired();
+    null_target_recorded.activation_attempt_target_state = None;
+
+    for (label, row, expected_refused) in [
+        (
+            "expired recorded upgrade targeting stopped is retirable",
+            Row::claim(owner, Some(operation)).expired(),
+            false,
+        ),
+        (
+            "live recorded upgrade targeting stopped refuses retirement",
+            Row::claim(owner, Some(operation)),
+            true,
+        ),
+        (
+            "expired recorded upgrade with NULL target must refuse (SQL 3VL guard)",
+            null_target_recorded,
+            true,
+        ),
+        (
+            "expired recorded upgrade targeting started refuses retirement",
+            Row::claim(owner, Some(operation))
+                .expired()
+                .targeting("started"),
+            true,
+        ),
+        (
+            "expired unrecorded post-stop execution refuses retirement",
+            Row::claim(owner, None).expired(),
+            true,
+        ),
+    ] {
+        let sandbox_id = seed(pool, "stopped", &row).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET evacuation_restore_target = 'stopped',
+                    lifecycle_changed_at = NOW() - INTERVAL '1 hour'
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        let refused =
+            crate::pod_tracking::stopped_execution_retirement_refused(&mut *tx, sandbox_id).await?;
+        tx.commit().await?;
+        assert_eq!(refused, expected_refused, "{label}");
+    }
+    Ok(())
+}

@@ -427,7 +427,7 @@ where
                                    execution.created_at <= sandbox.lifecycle_changed_at
                                    OR (
                                        execution.runtime_upgrade_operation_id IS NOT NULL
-                                       AND execution.activation_attempt_target_state = 'stopped'
+                                       AND COALESCE(execution.activation_attempt_target_state = 'stopped', FALSE)
                                    )
                                )
                            )
@@ -438,7 +438,7 @@ where
                          WHERE execution.sandbox_id = $1
                            AND execution.active
                            AND execution.activation_attempt_id IS NOT NULL
-                           AND COALESCE(execution.activation_attempt_expires_at > NOW(), TRUE)
+                           AND COALESCE(execution.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE)
                     )
                  OR NOT EXISTS (
                         SELECT 1
