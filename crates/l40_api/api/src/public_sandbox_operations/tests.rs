@@ -2663,5 +2663,104 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
             assert_eq!(row.last_external_activated_at, None);
         }
     }
+
+    // 5. Rollback replay-safety guards:
+    //    - auto_restart=true stamps last_external_activated_at BEFORE
+    //      controller.rollback runs (visible even when SimWorker returns
+    //      Unimplemented), and a DB failure during that pre-dispatch write
+    //      aborts before controller.rollback is reached.
+    //    - auto_restart=false post-rollback stop recording never returns an
+    //      error on a transient DB failure so an acknowledged rollback is
+    //      never requeued/replayed.
+    let rb_pre_id = SandboxId::new();
+    seed_direct_resident(
+        rb_pre_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let rb_op = make_op(
+        rb_pre_id,
+        ApiProduct::Native,
+        SandboxLifecycleAction::Rollback,
+        Some(RollbackSandboxRequest {
+            snapshot_name: "snap-1".to_string(),
+            auto_restart: true,
+        }),
+    )?;
+    let rb_res = executor.execute(&rb_op).await;
+    assert!(
+        rb_res
+            .progress_message
+            .contains("not implemented by simulated node-api"),
+        "expected rollback to reach SimWorker: {rb_res:?}"
+    );
+    let after_rb_pre = pplx_space_sandbox_store::get(&db.pool, rb_pre_id)
+        .await?
+        .expect("rollback sandbox exists");
+    assert!(
+        after_rb_pre.last_external_activated_at.is_some(),
+        "auto_restart rollback must stamp last_external_activated_at before controller dispatch"
+    );
+
+    sqlx::raw_sql(
+        r#"
+        CREATE OR REPLACE FUNCTION fail_external_lifecycle_ts_update() RETURNS trigger AS $$
+        BEGIN
+            IF NEW.last_external_stopped_at IS DISTINCT FROM OLD.last_external_stopped_at
+                OR NEW.last_external_activated_at IS DISTINCT FROM OLD.last_external_activated_at
+            THEN
+                RAISE EXCEPTION 'injected timestamp write failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_external_lifecycle_ts
+        BEFORE UPDATE ON sandboxes
+        FOR EACH ROW EXECUTE FUNCTION fail_external_lifecycle_ts_update();
+        "#,
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let rb_fail_id = SandboxId::new();
+    seed_direct_resident(
+        rb_fail_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let rb_fail_op = make_op(
+        rb_fail_id,
+        ApiProduct::Native,
+        SandboxLifecycleAction::Rollback,
+        Some(RollbackSandboxRequest {
+            snapshot_name: "snap-2".to_string(),
+            auto_restart: true,
+        }),
+    )?;
+    let rb_fail_res = executor.execute(&rb_fail_op).await;
+    assert_eq!(
+        rb_fail_res.state,
+        OperationState::Queued,
+        "pre-dispatch DB error must retry before controller.rollback runs: {rb_fail_res:?}"
+    );
+    assert!(
+        !rb_fail_res
+            .progress_message
+            .contains("not implemented by simulated node-api"),
+        "pre-dispatch DB error must abort before reaching SimWorker::rollback_sandbox: {rb_fail_res:?}"
+    );
+    // Post-rollback stop stamp swallows the injected DB failure without
+    // returning an error (preventing requeue/replay after rollback succeeded).
+    record_post_rollback_stop_timestamp(&Db::from(db.pool.clone()), rb_fail_id).await;
+    let after_post_rb_fail = pplx_space_sandbox_store::get(&db.pool, rb_fail_id)
+        .await?
+        .expect("rollback sandbox exists");
+    assert_eq!(after_post_rb_fail.last_external_stopped_at, None);
+
+    sqlx::raw_sql("DROP TRIGGER trg_fail_external_lifecycle_ts ON sandboxes;")
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }

@@ -8492,5 +8492,52 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         "resume must advance last_external_activated_at past {older_activated_at}, got {resume_ts}"
     );
     assert_eq!(after_resume.last_external_stopped_at, None);
+
+    // 4. Connect activation guard: a transient DB failure fails closed for
+    // cold wakes (Suspended) but is best-effort when joining an already-
+    // Restoring sandbox.
+    sqlx::raw_sql(
+        r#"
+        CREATE OR REPLACE FUNCTION fail_e2b_activated_ts_update() RETURNS trigger AS $$
+        BEGIN
+            IF NEW.last_external_activated_at IS DISTINCT FROM OLD.last_external_activated_at THEN
+                RAISE EXCEPTION 'injected e2b activation timestamp failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_e2b_activated_ts
+        BEFORE UPDATE ON sandboxes
+        FOR EACH ROW EXECUTE FUNCTION fail_e2b_activated_ts_update();
+        "#,
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let suspended_err = super::lifecycle::record_e2b_connect_activation(
+        &db.pool.clone().into(),
+        sandbox,
+        "suspended",
+    )
+    .await;
+    assert!(
+        suspended_err.is_err(),
+        "cold connect wake on suspended sandbox must fail closed on timestamp DB error"
+    );
+
+    let restoring_res = super::lifecycle::record_e2b_connect_activation(
+        &db.pool.clone().into(),
+        sandbox,
+        "restoring",
+    )
+    .await;
+    assert!(
+        restoring_res.is_ok(),
+        "connect joining an already-restoring sandbox must tolerate transient timestamp DB error"
+    );
+
+    sqlx::raw_sql("DROP TRIGGER trg_fail_e2b_activated_ts ON sandboxes;")
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }
