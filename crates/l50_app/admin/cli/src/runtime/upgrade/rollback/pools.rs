@@ -149,6 +149,7 @@ pub(super) fn plan_warm_pools(
 /// executable after rollback and a candidate twin shares the digest without a
 /// verified release in the restored default environment (`upsert_pool_config`
 /// copies an original's config onto its resolved twin, re-enabling the twin).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_no_twin_reenable_hazard(
     state: &UpgradeState,
     target_environment: Option<EnvironmentReference>,
@@ -156,30 +157,35 @@ pub(super) fn verify_no_twin_reenable_hazard(
     policy_plan: Option<&PolicyPlan>,
     scope: &CandidatePoolScope,
     releases: &[WireTemplateRelease],
+    live_pools: &[WarmPoolConfigResponse],
     warm_pools: &[WarmPoolRollbackEntry],
 ) -> Result<(), CliError> {
-    let Some(target) = target_environment else {
-        return Ok(());
-    };
-    let target_blocked = match policy_plan {
+    let target_blocked = target_environment.is_none_or(|target| match policy_plan {
         Some(plan) => plan.restored_states.get(&target) == Some(&PolicyEnvironmentState::Blocked),
         None => live_policy.is_some_and(|p| {
             p.environments
                 .iter()
                 .any(|e| e.environment_ref == target && e.state == PolicyEnvironmentState::Blocked)
         }),
-    };
-    if target_blocked {
-        return Ok(());
-    }
+    });
     let restored_default = match policy_plan {
         Some(plan) => plan.restored_default,
         None => live_policy.and_then(|p| p.default_environment_ref),
     };
+    let covered_shapes: BTreeSet<(Uuid, u32, u32)> = warm_pools
+        .iter()
+        .map(|e| {
+            (
+                e.saved.template_release_id,
+                e.saved.vcpu,
+                e.saved.memory_mib,
+            )
+        })
+        .collect();
     let known_envs = state.known_release_environments();
     let by_id: BTreeMap<Uuid, &WireTemplateRelease> = releases.iter().map(|r| (r.id, r)).collect();
     for entry in warm_pools {
-        if entry.upsert.is_none() || !entry.saved.enabled {
+        if entry.upsert.is_none() {
             continue;
         }
         let Some(orig_rel) = by_id.get(&entry.saved.template_release_id) else {
@@ -187,7 +193,7 @@ pub(super) fn verify_no_twin_reenable_hazard(
         };
         let digest = strip_sha256(&orig_rel.content_hash);
         let orig_ts = orig_rel.created_at.parse::<Timestamp>().ok();
-        let has_earlier_same_spelling = orig_ts.is_some_and(|ots| {
+        let has_earlier = orig_ts.is_some_and(|ots| {
             releases.iter().any(|e| {
                 e.id != orig_rel.id
                     && e.template_name == orig_rel.template_name
@@ -198,20 +204,9 @@ pub(super) fn verify_no_twin_reenable_hazard(
                         .is_some_and(|ets| (ets, e.id) < (ots, orig_rel.id))
             })
         });
-        let saved_is_twin =
-            orig_rel.tags.iter().all(|t| t.starts_with("sha256:")) && has_earlier_same_spelling;
-        if saved_is_twin {
+        if orig_rel.tags.iter().all(|t| t.starts_with("sha256:")) && has_earlier {
             continue;
         }
-        let twin = releases.iter().find(|r| {
-            r.id != orig_rel.id
-                && r.template_name == orig_rel.template_name
-                && strip_sha256(&r.content_hash) == digest
-                && scope.release_ids.contains(&r.id)
-        });
-        let Some(twin) = twin else {
-            continue;
-        };
         let has_default_release = restored_default.is_some_and(|def| {
             releases.iter().any(|r| {
                 !scope.release_ids.contains(&r.id)
@@ -220,9 +215,37 @@ pub(super) fn verify_no_twin_reenable_hazard(
                     && known_envs.get(&r.id) == Some(&def)
             })
         });
-        if !has_default_release {
+        if has_default_release {
+            continue;
+        }
+        let same_digest = |r: &&WireTemplateRelease| {
+            r.id != orig_rel.id
+                && r.template_name == orig_rel.template_name
+                && strip_sha256(&r.content_hash) == digest
+        };
+        if !target_blocked
+            && entry.saved.enabled
+            && let Some(target) = target_environment
+            && let Some(twin) = releases
+                .iter()
+                .find(|r| same_digest(r) && scope.release_ids.contains(&r.id))
+        {
             return Err(CliError::Unsupported(format!(
                 "cannot restore enabled warm pool on release {} ({}) while target environment {target} remains executable and candidate twin release {} shares its digest (upserting the original pool would re-enable the retired twin); block {target} first or pass --default to restore policy with {target} blocked",
+                orig_rel.id, orig_rel.template_name, twin.id
+            )));
+        }
+        let shape = (entry.saved.vcpu, entry.saved.memory_mib);
+        if let Some(twin) = releases.iter().find(|r| {
+            same_digest(r)
+                && !scope.release_ids.contains(&r.id)
+                && !covered_shapes.contains(&(r.id, shape.0, shape.1))
+                && live_pools.iter().any(|p| {
+                    (p.template_release_id, p.vcpu, p.memory_mib) == (r.id, shape.0, shape.1)
+                })
+        }) {
+            return Err(CliError::Unsupported(format!(
+                "cannot restore warm pool on release {} ({}) because upserting it would mirror onto unsaved non-target twin release {}",
                 orig_rel.id, orig_rel.template_name, twin.id
             )));
         }
@@ -512,17 +535,33 @@ impl RollbackReport {
             &TemplateName,
             BTreeMap<&str, (Option<Timestamp>, Uuid)>,
         > = BTreeMap::new();
+        let removed_tags: BTreeSet<(Uuid, &str)> = self
+            .temporary_template_tags
+            .iter()
+            .filter(|e| e.outcome == RollbackOutcome::Planned)
+            .map(|e| (e.saved.release_id, e.saved.tag.as_str()))
+            .collect();
         for r in releases
             .iter()
             .filter(|r| is_fc(r) && non_twin_release_ids.contains(&r.id))
         {
-            let rank = (r.created_at.parse::<Timestamp>().ok(), r.id);
+            // Retained tags can advance `GREATEST(created_at, MAX(tag.updated_at))` on the
+            // server; without per-tag `updated_at` in the list payload, treat tagged candidates
+            // conservatively as unknown (`None`) so retention shrinks block rather than evict.
+            let has_retained_tag = r
+                .tags
+                .iter()
+                .any(|t| !removed_tags.contains(&(r.id, t.as_str())));
+            let ts = (!has_retained_tag)
+                .then(|| r.created_at.parse::<Timestamp>().ok())
+                .flatten();
+            let rank = (ts, r.id);
             cand_ranks_by_tpl
                 .entry(&r.template_name)
                 .or_default()
                 .entry(strip_sha256(&r.content_hash))
                 .and_modify(|cur| {
-                    if rank > *cur {
+                    if cur.0.is_some() && (rank.0.is_none() || rank > *cur) {
                         *cur = rank;
                     }
                 })

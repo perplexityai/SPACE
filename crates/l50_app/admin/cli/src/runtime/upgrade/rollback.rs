@@ -95,7 +95,6 @@ impl AdminClient {
         args: RuntimeUpgradeRollbackArgs,
     ) -> Result<String, CliError> {
         validate_reason(&args.reason)?;
-
         let cluster = self.fetch_cluster_identity().await?;
         let store =
             UpgradeStateStore::new(args.state_file.as_deref(), cluster.clone(), args.dry_run)?;
@@ -105,9 +104,7 @@ impl AdminClient {
                 "no rollback state file found at {state_file}; run `space-admin-cli runtime upgrade state --capture` before rolling back"
             )));
         };
-
         validate_state_tags(&state)?;
-
         // Precedence: `state.target_environment` wins when bound and refuses a
         // conflicting `--target`; otherwise `--target` supplies the target.
         let target_environment = match (state.target_environment, args.target) {
@@ -123,7 +120,6 @@ impl AdminClient {
             (Some(recorded), _) => Some(recorded),
             (None, explicit) => explicit,
         };
-
         if let Some(req_def) = args.default_environment {
             if target_environment == Some(req_def) {
                 return Err(CliError::Argument(format!(
@@ -141,7 +137,6 @@ impl AdminClient {
                 )));
             }
         }
-
         let mut warnings = Vec::new();
         state.collect_state_warnings(&mut warnings);
         let all_campaigns = self.fetch_campaigns().await?;
@@ -165,7 +160,6 @@ impl AdminClient {
                 "cluster default_environment_ref is still {target} while baseline_policy is missing; revert the default before restoring warm pools so original upserts do not re-enable {target} twins"
             )));
         }
-
         let policy_plan = match (&state.baseline_policy, &live_policy) {
             (Some(baseline), Some(live)) => Some(plan_policy_restore(
                 baseline,
@@ -199,7 +193,6 @@ impl AdminClient {
             live_policy.as_ref(),
             policy_plan.as_ref(),
         );
-
         let effective_policies = state.effective_warm_pool_policies();
         let sweep_target_pools = target_environment.is_some_and(|t| blocking_envs.contains(&t));
         let has_tag_or_rel_state = !state.saved_template_tags.is_empty()
@@ -223,7 +216,6 @@ impl AdminClient {
             } else {
                 (Vec::new(), Vec::new())
             };
-
         let live_pools: Option<Vec<WarmPoolConfigResponse>> = if state.has_pool_state() {
             Some(self.get_admin_json("/warm-pools", "warm pools").await?)
         } else if sweep_target_pools || has_tag_or_rel_state {
@@ -263,7 +255,7 @@ impl AdminClient {
             }
             None => (CandidatePoolScope::default(), (Vec::new(), Vec::new())),
         };
-        if pools_supported {
+        if let Some(pools) = &live_pools {
             verify_no_twin_reenable_hazard(
                 &state,
                 target_environment,
@@ -271,10 +263,10 @@ impl AdminClient {
                 policy_plan.as_ref(),
                 &scope,
                 &releases,
+                pools,
                 &warm_pools,
             )?;
         }
-
         let live_policies: Vec<WireWarmPoolPolicy> = if !effective_policies.is_empty() {
             self.get_admin_json("/warm-pool-policies", "warm-pool policies")
                 .await?
@@ -309,7 +301,6 @@ impl AdminClient {
             }
             None => Vec::new(),
         };
-
         let planned_campaigns = plan_campaigns(campaigns);
         let may_retire_pools = pools_supported
             && (disabled_warm_pools
@@ -333,7 +324,6 @@ impl AdminClient {
                 "could not verify POST {ADMIN_API_PREFIX}/warm-pools/{{id}}:retire support in --dry-run (405 response omitted Allow header)"
             ));
         }
-
         // Re-confirm cluster identity after the read sweep so a mid-run
         // localhost port-forward switch fails closed before any write runs.
         let confirm = self.fetch_cluster_identity().await?;
@@ -342,7 +332,6 @@ impl AdminClient {
                 .mismatch(store.path(), cluster.id, Some(cluster.name))
                 .into());
         }
-
         let mut report = RollbackReport {
             dry_run: args.dry_run,
             complete: true,
@@ -361,7 +350,6 @@ impl AdminClient {
             warm_pool_policies,
             warnings,
         };
-
         if args.dry_run {
             if let Some(pools) = &live_pools {
                 let active_autoscale = active_autoscale_digests(&state, &releases, pools);
@@ -394,7 +382,6 @@ impl AdminClient {
             .await?;
         }
         drop(state_lock);
-
         let complete = report.refresh_completeness();
         let output = render_output(&report, args.json, render_rollback_report)?;
         if !args.dry_run && !complete {
@@ -457,7 +444,6 @@ impl AdminClient {
             .chain(explicit_ids)
             .copied()
             .collect();
-
         if effective_target.is_none()
             && let Some(uncovered) = all_campaigns
                 .iter()
@@ -468,7 +454,6 @@ impl AdminClient {
                 uncovered.id, uncovered.to_environment_ref, uncovered.id
             )));
         }
-
         let by_id: BTreeMap<Uuid, &WireCampaign> =
             all_campaigns.iter().map(|c| (c.id, c)).collect();
         let mut seen = BTreeSet::new();
@@ -551,18 +536,15 @@ impl AdminClient {
                 }
             }
         }
-
         let mut current_gen = policy_plan.map(|p| p.initial_live_generation);
         let mut policy_steps = Vec::new();
         if let (Some(plan), Some(generation)) = (policy_plan, current_gen.as_mut()) {
             self.apply_policy_ops(&plan.pre_tag_ops, reason, generation, &mut policy_steps)
                 .await?;
         }
-
         // Persist discovered candidate pool IDs before moving tags so a retry
         // after a partial failure still retires them; remove them once retired.
         record_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
-
         for entry in &mut report.template_tags {
             if entry.outcome == RollbackOutcome::Planned {
                 entry.saved.release_id = self
@@ -579,7 +561,6 @@ impl AdminClient {
             !pools_supported || scope.release_ids.contains(&rel_id)
         })
         .await?;
-
         // Apply disabling or retain-shrinking warm-pool policy restores before
         // retiring candidate pools so an autoscaler tick cannot re-enable a
         // retired candidate pool before `post_pool_disable_ops` blocks the
@@ -588,7 +569,6 @@ impl AdminClient {
         let applied_early_policy = self
             .apply_warm_pool_policies(&mut report.warm_pool_policies, true)
             .await?;
-
         // Re-scan candidate pools after campaigns abort and `pre_tag_ops` move
         // the cluster default off the target (`TemplateDriver::commit_twin`
         // fences on the default under share lock).
@@ -628,6 +608,7 @@ impl AdminClient {
                 policy_plan,
                 &scope,
                 &releases,
+                &live_pools,
                 &report.warm_pools,
             )?;
             for w in rescan_warnings {
@@ -655,7 +636,6 @@ impl AdminClient {
             })
             .await?;
         }
-
         let mut retired_ids = BTreeSet::new();
         for entry in &mut report.disabled_warm_pools {
             if entry.outcome == RollbackOutcome::Planned {
@@ -677,7 +657,6 @@ impl AdminClient {
             }
         }
         clear_retired_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
-
         // Fence standalone candidate releases with `0`-slot manual configs
         // before blocking the target so an autoscaler tick cannot re-enable a
         // retired candidate pool before `post_pool_disable_ops` runs.
@@ -703,7 +682,6 @@ impl AdminClient {
                 }
             }
         }
-
         if let Some(plan) = policy_plan {
             let mut generation = current_gen.unwrap_or(plan.initial_live_generation);
             self.apply_policy_ops(
@@ -726,7 +704,6 @@ impl AdminClient {
                 steps: policy_steps,
             });
         }
-
         if pools_supported {
             let mut active_autoscale = active_autoscale_digests(state, &releases, &live_pools);
             active_autoscale.extend(initial_active_autoscale);
@@ -795,7 +772,6 @@ impl AdminClient {
             .await?;
         self.delete_planned_temp_tags(&mut report.temporary_template_tags, |_| true)
             .await?;
-
         // Upserting a digest original propagates its spec onto its active twin
         // (`upsert_pool_config`), whereas a twin's own upsert touches only its
         // config. Refresh when multiple saved pools share a template.
@@ -814,7 +790,6 @@ impl AdminClient {
                 .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings, true)
                 .await?;
         }
-
         Ok(())
     }
 

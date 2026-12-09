@@ -413,7 +413,6 @@ async fn assert_api_status(c: &crate::admin_client::AdminClient, args: &[&str], 
     ));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn rollback_guards_bootstrap_and_concurrency_fences() {
     let dir = tempfile::tempdir().unwrap();
@@ -426,7 +425,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
     with_server(app(Arc::clone(&mock)), |client| async move {
         let f = state_path.to_str().unwrap();
         run_arg_err(&client, &sf("rollback", f)).await;
-
         let mut st = new_state();
         st.target_environment = Some(env_ref(E1));
         save_state(&state_path, &st);
@@ -449,7 +447,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
             let _ = run_ok(&client, &sf("rollback --dry-run", f)).await;
             drop(held);
         }
-
         st.baseline_policy = Some(snap(Some(E0), false, &[(E0, Allowed, false)]));
         save_state(&state_path, &st);
         for d in [E0, E2] {
@@ -459,7 +456,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
         save_state(&state_path, &st);
         run_arg_err(&client, &sf("rollback", f)).await;
-
         // Bootstrap baseline (`default_environment_ref: None`) preserves unrecorded E2 + 501 /warm-pools.
         let mut boot = new_state();
         boot.baseline_policy = Some(SavedPolicySnapshot {
@@ -482,7 +478,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         let warn_cmd =
             format!("rollback --dry-run --default {E0} --abort-campaign {CAMP_E1} --json");
         assert!(run_json(&client, &sf(&warn_cmd, f)).await["warnings"][0].is_string());
-
         mock.lock().await.flip_cluster_after_campaigns = true;
         let flip = run_err(&client, &sf(&cmd, f)).await;
         assert!(matches!(
@@ -491,10 +486,8 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         ));
         assert!(mock.lock().await.mutations.is_empty());
         mock.lock().await.cluster = (CLUSTER_A, "alpha-cluster");
-
         mock.lock().await.bump_gen_on_first_write = true;
         assert_api_status(&client, &sf(&cmd, f), 412).await;
-
         let out = run_ok(&client, &sf(&cmd, f)).await;
         assert!(
             out.contains("Runtime upgrade rollback: COMPLETED")
@@ -505,7 +498,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
         assert_eq!(envs.get(E0), Some(&("allowed".into(), false)));
         assert_eq!(envs.get(E1), Some(&("blocked".into(), true)));
         assert_eq!(envs.get(E2), Some(&("blocked".into(), true)));
-
         {
             let mut g = mock.lock().await;
             g.default_env = None;
@@ -521,7 +513,6 @@ async fn rollback_guards_bootstrap_and_concurrency_fences() {
     .await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
@@ -620,7 +611,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_eq!(mock.lock().await.probe_posts, 1);
         assert!(mock.lock().await.mutations.is_empty());
         mock.lock().await.retire_405 = (false, false);
-
         let p = run_json(&client, &dry).await;
         assert!(mock.lock().await.mutations.is_empty());
         assert_eq!(
@@ -633,7 +623,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         assert_eq!(out(&p, "candidate_pool_fences"), ["planned"]);
         assert_eq!(out(&p, "warm_pools"), ["planned", "unchanged"]);
         assert_eq!(out(&p, "warm_pool_policies"), ["planned", "planned"]);
-
         // First live attempt persists inferred candidate pool IDs separately from
         // `created_warm_pool_ids`, disables Policy 0 early, then fails on `:retire` (`500`).
         assert_api_status(&client, &apply, 500).await;
@@ -643,7 +632,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
             mid_disk["rollback_inferred_pool_ids"],
             json!([POOL_TWIN_E1, POOL_RACE_E1])
         );
-
         assert_eq!(
             out(&run_json(&client, &dry).await, "retention_tag_touches"),
             ["planned"]
@@ -653,7 +641,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
             retry_txt.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")),
             "{retry_txt}"
         );
-
         let a = run_json(&client, &apply).await;
         assert_eq!(
             (a["complete"].as_bool(), a["policy"]["outcome"].as_str()),
@@ -668,7 +655,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
         let end_disk = state_json();
         assert_eq!(end_disk["created_warm_pool_ids"], json!([POOL_E1]));
         assert!(end_disk.get("rollback_inferred_pool_ids").is_none());
-
         let g = mock.lock().await;
         assert_eq!(
             g.campaigns.iter().find(|c| c.0 == CAMP_E2).unwrap().4,
@@ -733,7 +719,6 @@ async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent()
             (&json!(4), &json!(REL_TWIN), &json!(2))
         );
         drop(g);
-
         mock.lock().await.mutations.clear();
         let rerun = run_json(&client, &apply).await;
         assert!(mock.lock().await.mutations.is_empty());
