@@ -398,6 +398,7 @@ where
             AND s.id = e.sandbox_id
             AND s.lifecycle = 'suspended'
             AND s.evacuation_restore_target IS NULL
+            AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
             AND (
               s.restore_lease_expires_at IS NULL
               OR s.restore_lease_expires_at <= NOW()
@@ -421,6 +422,7 @@ where
                 restore_lease_token = $3
           WHERE id = $1
             AND lifecycle = 'suspended'
+            AND current_local_artifact_kind IS DISTINCT FROM 'disk'
          RETURNING 'suspended' AS lifecycle, $3::uuid AS restore_lease_token"
     ))
     .bind(sandbox_id)

@@ -478,6 +478,53 @@ impl KubernetesSubstrate {
         ownership: PodMaterializationOwnership,
         witness: &mut UpgradePodWitness,
     ) -> Result<(), SubstrateError> {
+        let pod_materialization_entered = ownership.pod_materialization_entered.clone();
+        let charge = ownership.charge.clone();
+        let mark_pod_materialization = || {
+            if let Some(entered) = pod_materialization_entered.as_ref() {
+                entered.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(charge) = charge.as_ref() {
+                charge.pin_live_pod_may_exist();
+            }
+        };
+        let result = self
+            .ensure_pod_inner(
+                sandbox,
+                restore,
+                suspend_restore_source_node,
+                suspend_restore_storage_uri,
+                ownership,
+                witness,
+                &mark_pod_materialization,
+            )
+            .await;
+        if matches!(
+            result,
+            Err(SubstrateError::ActivationInFlight {
+                same_target: true,
+                ..
+            })
+        ) {
+            mark_pod_materialization();
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit pod materialization inputs"
+    )]
+    async fn ensure_pod_inner<F: Fn()>(
+        &self,
+        sandbox: &Sandbox,
+        restore: Option<&RestoreIntent>,
+        suspend_restore_source_node: Option<&str>,
+        suspend_restore_storage_uri: Option<&str>,
+        ownership: PodMaterializationOwnership,
+        witness: &mut UpgradePodWitness,
+        mark_pod_materialization: &F,
+    ) -> Result<(), SubstrateError> {
         let PodMaterializationOwnership {
             started_recovery,
             restore_lease_token,
@@ -486,6 +533,7 @@ impl KubernetesSubstrate {
             charge,
             runtime_upgrade,
             runtime_upgrade_kept,
+            pod_materialization_entered: _,
         } = ownership;
         // Until the execution claim below is taken, this materialization has
         // neither sent a create nor read a pod at a claim's name, so an error
@@ -547,7 +595,6 @@ impl KubernetesSubstrate {
                 ),
             });
         }
-
         let claim_lifecycle = if started_recovery_owner_generation.is_some() {
             SandboxLifecycle::Started
         } else {
@@ -613,6 +660,9 @@ impl KubernetesSubstrate {
         let started_recovery_created_execution = started_recovery.is_some_and(|ownership| {
             ownership.created_execution() && ownership.generation() == claim.row.generation
         });
+        if !claim.created && !started_recovery_created_execution {
+            mark_pod_materialization();
+        }
         if claim.row.state == ActiveExecutionState::Recovering && !owns_started_recovery {
             return Ok(());
         }
@@ -787,6 +837,9 @@ impl KubernetesSubstrate {
                 }
                 None => None,
             };
+            if existing_pod.is_some() {
+                mark_pod_materialization();
+            }
             // An *unpinned* pod matching this execution under a still-`creating`
             // claim may be one whose create was interrupted before its
             // persist: a successor an interrupted re-drive created, or a
@@ -1054,6 +1107,7 @@ impl KubernetesSubstrate {
                 // this upgrade: keep it so the stale-create check below runs
                 // even before the reflector caches it.
                 Some(existing) => {
+                    mark_pod_materialization();
                     uncached_creating_pod = Some(existing);
                 }
                 // No pod at the claim's name: this attempt holds the claim
@@ -1249,10 +1303,14 @@ impl KubernetesSubstrate {
         // misses because a missing tracked pod requires an atomic restore-source
         // handoff before creating its successor. Other cache misses proceed to
         // POST, where the 409-recovery branch confirms conflicting pods.
+        let cached_pod_present = self.lookup_sandbox_pod(&pod_name).is_some();
         if uncached_creating_pod.is_some()
-            || self.lookup_sandbox_pod(&pod_name).is_some()
+            || cached_pod_present
             || started_recovery_requires_handoff
         {
+            if uncached_creating_pod.is_some() || cached_pod_present {
+                mark_pod_materialization();
+            }
             // The reflector cache is eventually consistent, so an evicted or
             // force-deleted pod could still appear alive, while a recently
             // created pod could be absent. Confirm with an authoritative GET,
@@ -1266,6 +1324,7 @@ impl KubernetesSubstrate {
                     })?,
             };
             if let Some(existing) = existing {
+                mark_pod_materialization();
                 if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
                     witness.state = UpgradePod::MayRun;
                 }
@@ -1650,6 +1709,7 @@ impl KubernetesSubstrate {
         // From the POST on, the apiserver may commit the pod even if this
         // future is cancelled, so a drop lets the member lapse instead.
         let mut live = live;
+        mark_pod_materialization();
         mark_pod_may_exist(&mut live);
         witness.unsent_fresh_pod = None;
         let pod_result = create_sandbox_pod(

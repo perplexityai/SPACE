@@ -1167,6 +1167,10 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         panic!("unused")
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
     async fn create_execution(
         &self,
         _request: CreateExecutionRequest<'_>,
@@ -1509,6 +1513,10 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         &self,
         _node_pool: &pplx_space_node_model::NodePoolName,
     ) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
         panic!("unused")
     }
 

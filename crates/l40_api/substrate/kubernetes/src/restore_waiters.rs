@@ -32,6 +32,7 @@ struct RestoreWaitersInner {
     senders: Mutex<HashMap<SandboxId, watch::Sender<RestorePollStatus>>>,
     poller_started: AtomicBool,
     poller_wakeup: Arc<Notify>,
+    completion_wakeup: Arc<Notify>,
     max_pending_sandboxes: usize,
     /// The longest the poller sleeps between observations while a restore is
     /// in flight: [`RESTORE_POLL_INTERVAL`] in production.
@@ -112,6 +113,7 @@ impl RestoreWaiters {
                 senders: Mutex::new(HashMap::new()),
                 poller_started: AtomicBool::new(false),
                 poller_wakeup: Arc::new(Notify::new()),
+                completion_wakeup: Arc::new(Notify::new()),
                 max_pending_sandboxes,
                 max_poll_interval: max_poll_interval.max(MIN_RESTORE_POLL_INTERVAL),
                 shutdown_token,
@@ -128,6 +130,26 @@ impl RestoreWaiters {
         self.ensure_poller();
         self.inner.poller_wakeup.notify_one();
         Ok(receiver)
+    }
+
+    pub(super) fn notify_poller(&self) {
+        self.inner.poller_wakeup.notify_one();
+        self.inner.completion_wakeup.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_in_flight(&self, sandbox_id: SandboxId) -> Option<bool> {
+        self.inner
+            .senders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&sandbox_id)
+            .map(|sender| {
+                matches!(
+                    &*sender.borrow(),
+                    RestorePollStatus::Observed(UserRestoreObservation::InFlight { .. })
+                )
+            })
     }
 
     fn register(
@@ -168,16 +190,21 @@ impl RestoreWaiters {
         }
         let inner = Arc::downgrade(&self.inner);
         let poller_wakeup = Arc::clone(&self.inner.poller_wakeup);
+        let completion_wakeup = Arc::clone(&self.inner.completion_wakeup);
         let shutdown_token = self.inner.shutdown_token.clone();
-        self.inner
-            .task_tracker
-            .spawn(poll_restores(inner, poller_wakeup, shutdown_token));
+        self.inner.task_tracker.spawn(poll_restores(
+            inner,
+            poller_wakeup,
+            completion_wakeup,
+            shutdown_token,
+        ));
     }
 }
 
 async fn poll_restores(
     inner: Weak<RestoreWaitersInner>,
     poller_wakeup: Arc<Notify>,
+    completion_wakeup: Arc<Notify>,
     shutdown_token: CancellationToken,
 ) {
     loop {
@@ -216,9 +243,9 @@ async fn poll_restores(
                     let next_poll = observations
                         .values()
                         .filter_map(|observation| match observation {
-                            UserRestoreObservation::InFlight { lease_remaining } => {
-                                Some(*lease_remaining)
-                            }
+                            UserRestoreObservation::InFlight {
+                                lease_remaining, ..
+                            } => Some(*lease_remaining),
                             _ => None,
                         })
                         .min()
@@ -237,6 +264,7 @@ async fn poll_restores(
                                 clear_waiters_on_shutdown(&inner);
                                 return;
                             },
+                            _ = completion_wakeup.notified() => {},
                             _ = tokio::time::sleep(next_poll) => {}
                         }
                     }
