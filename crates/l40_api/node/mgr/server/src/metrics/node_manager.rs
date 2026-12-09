@@ -379,7 +379,8 @@ metric_vocabulary!(
     }
 );
 
-/// Firewall rulesets tried before acceptance, by outcome.
+/// Firewall rulesets tried before acceptance, in a scratch namespace or an
+/// idle slot, by outcome.
 #[cfg(target_os = "linux")]
 pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::Trial) {
     use crate::firewall::rules::trial::Trial;
