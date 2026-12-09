@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use jiff::{SignedDuration, Timestamp};
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_node_model::{NodeDrainMode, NodeManagedBy, NodeRole};
+use pplx_space_node_model::NodeRole;
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -157,13 +157,13 @@ struct NodeInventoryEntry {
     id: Uuid,
     role: NodeRole,
     #[serde(default)]
-    managed_by: Option<NodeManagedBy>,
+    managed_by: Option<String>,
     #[serde(default)]
     cordoned: Option<bool>,
     #[serde(default)]
     drain_phase: Option<String>,
     #[serde(default)]
-    drain_mode: Option<NodeDrainMode>,
+    drain_mode: Option<String>,
     #[serde(default)]
     drain_engine: Option<String>,
     #[serde(default)]

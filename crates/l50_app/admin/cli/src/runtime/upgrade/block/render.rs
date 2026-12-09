@@ -86,11 +86,11 @@ pub(super) fn render_block_report(report: &BlockReport) -> String {
         Some(g) => format!(
             "Policy generation: {g} (default: {}, legacy unbound: {})",
             opt_env(report.default_environment_ref),
-            describe_legacy(report.legacy_unbound_allowed),
+            describe_legacy(report.legacy_unbound_allowed)
         ),
         None => format!(
             "Policy: unavailable (post-block scan failed; expected generation: {})",
-            report.nodes.expected_generation,
+            report.nodes.expected_generation
         ),
     };
     let n = &report.nodes;
@@ -114,8 +114,7 @@ pub(super) fn render_block_report(report: &BlockReport) -> String {
     }
     out.push_str(&format!(
         "Runtime nodes: {}/{} converged ({} worker, {} builder; {} cluster control-plane ignored; {} poll(s){nudged})\n",
-        n.converged_runtime_nodes, n.worker_nodes + n.builder_nodes, n.worker_nodes,
-        n.builder_nodes, n.cluster_nodes, report.polls,
+        n.converged_runtime_nodes, n.worker_nodes + n.builder_nodes, n.worker_nodes, n.builder_nodes, n.cluster_nodes, report.polls,
     ));
     let mut table = new_condensed_table(&[
         "ENVIRONMENT",
@@ -126,12 +125,10 @@ pub(super) fn render_block_report(report: &BlockReport) -> String {
         "TEMPLATE CAMPAIGNS",
     ]);
     for env in &report.environments {
-        let prev = env
-            .previous_state
-            .map_or_else(|| "unset".into(), |s| s.to_string());
         table.add_row(vec![
             env.environment_ref.to_string(),
-            prev,
+            env.previous_state
+                .map_or_else(|| "unset".into(), |s| s.to_string()),
             env.outcome.as_str().into(),
             env.bound.runnable_sandboxes.to_string(),
             env.bound.template_releases_in_use.to_string(),

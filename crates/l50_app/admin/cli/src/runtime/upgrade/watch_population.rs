@@ -102,7 +102,6 @@ fn summarize_watched_bucket(
 ) -> WatchedBucketSummary {
     let (mut active_sandboxes, mut dormant_sandboxes) = (0u64, 0u64);
     let (mut active_by_lifecycle, mut dormant_by_lifecycle) = (BTreeMap::new(), BTreeMap::new());
-    // Non-runnable minus `deleting` yields `failed` rows proven to have no live VM.
     let deleting: u64 = counts
         .sandboxes_by_lifecycle
         .iter()
@@ -114,25 +113,22 @@ fn summarize_watched_bucket(
         if count == 0 {
             continue;
         }
-        if lifecycle.eq_ignore_ascii_case(SandboxLifecycle::Failed.as_str()) {
-            let dormant = dead_failed.min(count);
-            dead_failed -= dormant;
-            if dormant > 0 {
-                dormant_sandboxes += dormant;
-                dormant_by_lifecycle.insert(lifecycle.clone(), dormant);
-            }
-            if count > dormant {
-                active_sandboxes += count - dormant;
-                active_by_lifecycle.insert(lifecycle.clone(), count - dormant);
-            }
+        let dormant = if lifecycle.eq_ignore_ascii_case(SandboxLifecycle::Failed.as_str()) {
+            let d = dead_failed.min(count);
+            dead_failed -= d;
+            d
+        } else if is_dormant_non_vm_lifecycle(lifecycle) {
+            count
         } else {
-            let (total, map) = if is_dormant_non_vm_lifecycle(lifecycle) {
-                (&mut dormant_sandboxes, &mut dormant_by_lifecycle)
-            } else {
-                (&mut active_sandboxes, &mut active_by_lifecycle)
-            };
-            *total += count;
-            map.insert(lifecycle.clone(), count);
+            0
+        };
+        if dormant > 0 {
+            dormant_sandboxes += dormant;
+            dormant_by_lifecycle.insert(lifecycle.clone(), dormant);
+        }
+        if count > dormant {
+            active_sandboxes += count - dormant;
+            active_by_lifecycle.insert(lifecycle.clone(), count - dormant);
         }
     }
     let unaccounted = counts
@@ -241,9 +237,13 @@ impl AdminClient {
                 args.timeout
             )));
         };
-        let (mut polls, mut last_report) = (0usize, None);
+        let final_budget = args.timeout.min(Duration::from_secs(5));
+        let (mut polls, mut last_report, mut final_pass) = (0usize, None, false);
         let report = loop {
-            let Some(population) = poll_until_deadline(deadline, async {
+            let scan_deadline = final_pass
+                .then(|| tokio::time::Instant::now() + final_budget)
+                .or(deadline);
+            let Some(population) = poll_until_deadline(scan_deadline, async {
                 let p = self.fetch_upgrade_population().await?;
                 self.verify_cluster_unchanged(&cluster, "watch-population")
                     .await?;
@@ -251,15 +251,13 @@ impl AdminClient {
             })
             .await?
             else {
-                match last_report {
-                    Some(report) => break report,
-                    None => {
-                        return Err(CliError::Transport(format!(
-                            "watch-population timed out after {:?} before initial population snapshot completed",
-                            args.timeout
-                        )));
-                    }
+                if let Some(report) = last_report {
+                    break report;
                 }
+                return Err(CliError::Transport(format!(
+                    "watch-population timed out after {:?} before initial population snapshot completed",
+                    args.timeout
+                )));
             };
             polls += 1;
             let report = evaluate_population_watch(
@@ -272,12 +270,19 @@ impl AdminClient {
                 &population,
             );
             let Some(d) = deadline else { break report };
-            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
-            if report.converged || remaining.is_zero() {
+            if report.converged || final_pass {
                 break report;
             }
             last_report = Some(report);
-            tokio::time::sleep(args.poll_interval.min(remaining)).await;
+            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+            if remaining <= args.poll_interval {
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+                final_pass = true;
+            } else {
+                tokio::time::sleep(args.poll_interval).await;
+            }
         };
         let (count, polls_done) = (report.gate_failures.len(), report.polls);
         let s = if count == 1 { "" } else { "s" };

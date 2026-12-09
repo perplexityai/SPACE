@@ -48,6 +48,7 @@ struct MockNode {
     managed_by: &'static str,
     cordoned: Option<bool>,
     drain_phase: Option<&'static str>,
+    drain_mode: Option<&'static str>,
     drain_engine: Option<&'static str>,
     drain_info: Option<Value>,
     applied_gen: u64,
@@ -74,7 +75,7 @@ impl MockNode {
     }
 
     fn inv(&self) -> Value {
-        json!({"id": self.id, "role": self.role, "managed_by": self.managed_by, "cordoned": self.cordoned, "drain_phase": self.drain_phase, "drain_engine": self.drain_engine, "drain": self.drain_info, "status": {"observed_at": OBS_AT, "stale_after": STALE_AT, "reachable": true, "execution_inventory": {"status": "complete", "policy": self.enforced(), "policy_received_at": OBS_AT}}})
+        json!({"id": self.id, "role": self.role, "managed_by": self.managed_by, "cordoned": self.cordoned, "drain_phase": self.drain_phase, "drain_mode": self.drain_mode, "drain_engine": self.drain_engine, "drain": self.drain_info, "status": {"observed_at": OBS_AT, "stale_after": STALE_AT, "reachable": true, "execution_inventory": {"status": "complete", "policy": self.enforced(), "policy_received_at": OBS_AT}}})
     }
 
     fn status(&self) -> Value {
@@ -204,19 +205,24 @@ async fn watch_population_polling_and_timeouts() {
             }
         }));
     with_server(app, |c| async move {
+        tokio::time::pause();
         let wp = |x: &str| format!("watch-population --environment {E0} {x}");
         let dry: Value = serde_json::from_str(&run_raw(&c, &wp("--dry-run --json")).await.unwrap()).unwrap();
         assert!(dry["dry_run"] == true && dry["converged"] == false && dry["environments"][0]["active_sandboxes"] == 4);
-        let conv: Value = serde_json::from_str(&run_raw(&c, &wp("--poll-interval 10ms --timeout 500ms --json")).await.unwrap()).unwrap();
+        let conv: Value = serde_json::from_str(&run_raw(&c, &wp("--poll-interval 1s --timeout 5s --json")).await.unwrap()).unwrap();
         assert!(conv["converged"] == true && conv["polls"] == 3 && conv["environments"][0]["dormant_by_lifecycle"]["failed"] == 1);
-        assert!(run_raw(&c, &wp("--until zero-runnable --include-unattributed --poll-interval 10ms --timeout 500ms")).await.unwrap().contains("CONVERGED"));
+        // Final verification poll runs when remaining <= poll_interval (timeout == poll_interval).
+        polls.store(2, Ordering::SeqCst);
+        let fin: Value = serde_json::from_str(&run_raw(&c, &wp("--poll-interval 1s --timeout 1s --json")).await.unwrap()).unwrap();
+        assert!(fin["converged"] == true && fin["polls"] == 2);
+        assert!(run_raw(&c, &wp("--until zero-runnable --include-unattributed --poll-interval 1s --timeout 5s")).await.unwrap().contains("CONVERGED"));
         polls.store(0, Ordering::SeqCst);
         let (ej, sum) = run_gate_raw(&c, &wp("--timeout 0s --json")).await;
         assert!(sum.contains("timed out") && ej["converged"] == false);
         polls.store(99, Ordering::SeqCst);
-        assert!(matches!(run_raw(&c, &wp("--timeout 250ms")).await.unwrap_err(), CliError::Transport(ref m) if m.contains("before initial population snapshot completed")) && pop_in.load(Ordering::SeqCst));
+        assert!(matches!(run_raw(&c, &wp("--timeout 1s")).await.unwrap_err(), CliError::Transport(ref m) if m.contains("before initial population snapshot completed")) && pop_in.load(Ordering::SeqCst));
         slow_c.store(true, Ordering::SeqCst);
-        assert!(matches!(run_raw(&c, &wp("--timeout 50ms")).await.unwrap_err(), CliError::Transport(ref m) if m.contains("before initial cluster lookup completed")));
+        assert!(matches!(run_raw(&c, &wp("--timeout 1s")).await.unwrap_err(), CliError::Transport(ref m) if m.contains("before initial cluster lookup completed")));
     }).await;
 }
 
@@ -262,12 +268,13 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
             g.catch_up_a = false;
             (g.nodes[0].applied_gen, g.nodes[0].current, g.nodes[0].allowed, g.nodes[0].drain_phase, g.nodes[0].drain_engine) = (4, false, vec![E0, E1], Some("draining"), Some("v2"));
             let (mut b, mut cc, mut d) = (MockNode::worker(BUILDER_B, false, 4), MockNode::worker(WORKER_C, false, 4), MockNode::worker(DIRECT_W, false, 4));
-            (b.role, cc.drain_engine, d.managed_by) = ("builder", Some("v2"), "space");
+            (b.role, cc.drain_engine, cc.drain_mode, d.managed_by) = ("builder", Some("v99"), Some("future"), "space");
             g.nodes.extend([b, cc, d, MockNode::worker(WORKER_D, false, 4)]);
         }
         let find = |v: &Value, id: &str| v["nodes"]["lagging_nodes"].as_array().unwrap().iter().find(|n| n["node_id"] == id).unwrap().clone();
         let fence_check = run_gate_raw(&c, &blk("--wait-timeout 0s --reason r --json")).await.0;
         assert!(find(&fence_check, WORKER_D)["fence_status"] == LaggingNodeFenceStatus::UnfencedDrainSupported.as_str() && find(&fence_check, WORKER_D)["fence_gap"].as_str().unwrap().contains("drain-node"));
+        assert!(find(&fence_check, WORKER_C)["fence_status"] == LaggingNodeFenceStatus::UnfencedUnknown.as_str() && find(&fence_check, WORKER_C)["fence_gap"].is_string());
         let lag = run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 0s --reason r --json")).await.0;
         assert!(find(&lag, WORKER_D)["fence_status"] == LaggingNodeFenceStatus::CordonedOnly.as_str() && find(&lag, WORKER_D)["cordoned"] == true && mock.lock().await.cordons.iter().any(|id| id == WORKER_D));
         mock.lock().await.nodes[0].drain_info = Some(json!({"generation": 1, "cancelling": false, "fenced": false, "reported_at": OBS_AT, "evacuated_total": [], "evacuated": [], "pending": [{"sandbox_id": "s1", "wait": "hold", "running": true}], "blocked": []}));
@@ -289,8 +296,8 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         { let mut g = mock.lock().await; (g.reallow, g.e0_state, g.e0_sbx, g.fail_409_strand) = (false, "deprecated", 0, true); }
         let s409: Value = serde_json::from_str(&run_raw(&c, &blk("--wait-timeout 0s --reason r --report-only --json")).await.unwrap()).unwrap();
         assert_eq!(s409["environments"][0]["outcome"], "requires_strand");
-        { let mut g = mock.lock().await; (g.e0_state, g.fail_500) = ("deprecated", Some(E2)); }
-        let u500 = run_gate_raw(&c, &blk(&format!("--environment {E2} {base}"))).await.0;
-        assert!(u500["environments"][1]["outcome"] == "failed" && u500["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("observed live policy")));
+        { let mut g = mock.lock().await; (g.e0_state, g.fail_500) = ("deprecated", Some(E2)); g.cordons.clear(); g.nodes[0].cordoned = Some(false); }
+        let u500 = run_gate_raw(&c, &blk(&format!("--environment {E2} --cordon-lagging {base}"))).await.0;
+        assert!(u500["environments"][1]["outcome"] == "failed" && u500["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("observed live policy")) && !has_fail(&u500, "another policy write") && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
     }).await;
 }
