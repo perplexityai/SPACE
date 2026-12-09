@@ -664,7 +664,10 @@ The limits after them say what the checks don't prove.
    worker deleted before that rollout started: its row is gone, so
    `list-nodes` can't show it, and if its machine returns, the Kubernetes
    inventory can register it again, under the same node ID, with no rollout
-   targeting it and nothing making its node-ctl fetch.
+   targeting it and nothing making its node-ctl fetch. Nor do they cover a
+   worker registered after the start, or a target whose instance changed after
+   the rollout issued it, since a target's proof belongs to its node ID, not
+   its instance.
 
    Every Kubernetes Node that `SPACE_SANDBOX_NODE_SELECTOR_KEY` and
    `SPACE_SANDBOX_NODE_SELECTOR_VALUE` select, and every EC2 instance that
@@ -675,31 +678,35 @@ The limits after them say what the checks don't prove.
    null, by the instance its Node's `providerID` names. An instance detached
    from one of those groups meets the same test.
 
-   Each listed node whose `role` is `worker` must also either be one of that
+   Each listed node whose `role` is `worker` must also be one of that
    rollout's targets, its `id` among the `node_id`s that
-   `firewall rollout items ROLLOUT_ID --json` prints, or run on an instance
-   whose launch time is after the `Created:` time that
-   `firewall rollout show ROLLOUT_ID` prints: its node-ctl then started after
-   the rollout did and retries its startup Fetch until the worker is
-   registered, which makes it a worker the first limit below covers. An
-   unlisted instance launched after that time hasn't registered yet: wait
-   until it's listed.
+   `firewall rollout items ROLLOUT_ID --json` prints, on an instance whose EC2
+   `LaunchTime` is before that item's `issued.issued_at`. Only a round issued
+   after the item can prove it, so that instance, running since before then,
+   is the one that proved it. `LaunchTime` is the instance's latest start, so
+   one stopped and started since fails, as does every worker registered after
+   the start: its node-manager may not have accepted the revision, as the
+   first limit below says.
 
-   Any other machine isn't covered: it may be left from a deleted registration
-   and serve launches on the rules it last accepted, however long it was away.
-   An unlisted one passes only once its instance is `terminated` and its Node
-   is gone, since a deleted Node can come back while its instance runs and a
-   stopped instance restarts with node-manager's accepted assignment; then
-   check the machines again. A listed one passes once it's gone the same way,
-   or once a new rollout targets it: turn the public API's back on and start
-   over.
+   Any other machine isn't covered: it may be left from a deleted
+   registration, or have missed the revision, and serve launches on the rules
+   it last accepted, however long it was away. An unlisted one passes only
+   once its instance is `terminated` and its Node is gone, since a deleted
+   Node can come back while its instance runs and a stopped instance restarts
+   with node-manager's accepted assignment; then check the machines again. One
+   still joining is listed once it registers, and then fails as any other
+   listed worker does. A listed one passes once it's gone the same way, or
+   once a new rollout targets it: turn the public API's back on and start
+   over. So a worker that joins between that rollout's start and step 4 forces
+   a start-over.
 
    If you went straight to step 2 because no live worker remained, there's no
-   rollout to be a target of: each listed worker must run on an instance
-   launched after the refused push, and an unlisted machine takes the same
-   test as above. With `No rollouts.`, the check passes: only a rollout's
-   issuance, completion or abort, or a Fetch of the default a completed
-   rollout adopted, assigns a revision, so no worker was ever assigned one.
+   rollout to be a target of: every machine, listed or not, passes only once
+   it's gone as above, and a listed worker that is live means a push now has a
+   target, so start over. With `No rollouts.`, the check passes: only a
+   rollout's issuance, completion or abort, or a Fetch of the default a
+   completed rollout adopted, assigns a revision, so no worker was ever
+   assigned one.
 4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass.
 
 Three limits:
@@ -710,7 +717,12 @@ Three limits:
    by fetching. With nothing adopted, it fetches whatever its node ID, derived
    from its Kubernetes node name, was last assigned, possibly an aborted
    revision. With nothing assigned either, it keeps what it last accepted, and
-   node-manager launches unchecked on one that accepted none.
+   node-manager launches unchecked on one that accepted none. A Fetch doesn't
+   prove node-manager accepted what it fetched: if node-manager refuses that
+   ruleset, the pass ends, and no round delivers it again to a worker that
+   isn't a target; if node-manager doesn't answer, node-ctl retries, but every
+   retry fetches first, which the Internal API refuses once its switch is off.
+   So step 3 passes no such worker.
 2. **Offline targets.** An offline target keeps the rollout from completing
    until it returns or its node is removed, or for good once its check fails,
    as any failed target does, even if its node is removed later, so abort the
