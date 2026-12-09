@@ -36,3 +36,5 @@ use pplx_space_nofollow_fs::contained_copy;
 #[cfg(all(test, target_os = "linux"))]
 mod netns_tests;
 mod snapshot_request;
+#[cfg(test)]
+mod test_dirs;

@@ -19,7 +19,7 @@ fn a_delivery_applies_only_to_the_bound_namespace() {
     let target = TestNamespace::create();
     let sibling = TestNamespace::create();
     let sibling_before = list(&sibling, &["-j", "list", "ruleset"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     // A blocking thread the runtime starts inherits this contained namespace.
     let replied = contained(|| {
@@ -70,7 +70,7 @@ fn a_delivery_applies_to_every_eligible_namespace() {
         .chain([&dirty])
         .map(|namespace| namespace.name().to_string());
     let host = Arc::new(Redirected(names.collect()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     // A blocking thread the runtime starts inherits this contained namespace.
     let passed = contained(|| {
@@ -130,7 +130,7 @@ fn a_ruleset_nft_or_the_kernel_refuses_never_reaches_a_slot() {
         return;
     }
     let target = TestNamespace::create();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     let host = Arc::new(Redirected(vec![target.name().to_string()]));
     let read = |protocol, field, right: u64| serde_json::json!({"left": {"payload": {"protocol": protocol, "field": field}}, "op": "==", "right": right});
@@ -242,7 +242,7 @@ fn a_start_s_first_guest_traffic_meets_the_accepted_assignment() {
     assert!(added.unwrap().status.success());
     let control = inside(f, || std::net::TcpListener::bind("10.0.0.1:13").unwrap());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     let host = Arc::new(Redirected(vec![leased.name().to_string(), f.to_string()]));
     let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
