@@ -208,6 +208,7 @@ impl K8sStore {
                     {
                         UserRestoreObservation::InFlight {
                             lease_remaining: Duration::from_secs_f64(ownership_remaining_secs),
+                            memory_drop_sealed: lifecycle == SandboxLifecycle::Suspended,
                         }
                     } else {
                         UserRestoreObservation::Claimable

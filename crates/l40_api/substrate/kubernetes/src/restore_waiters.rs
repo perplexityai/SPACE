@@ -243,9 +243,9 @@ async fn poll_restores(
                     let next_poll = observations
                         .values()
                         .filter_map(|observation| match observation {
-                            UserRestoreObservation::InFlight { lease_remaining } => {
-                                Some(*lease_remaining)
-                            }
+                            UserRestoreObservation::InFlight {
+                                lease_remaining, ..
+                            } => Some(*lease_remaining),
                             _ => None,
                         })
                         .min()

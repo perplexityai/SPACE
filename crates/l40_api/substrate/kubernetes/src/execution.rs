@@ -855,7 +855,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         join_deadline: Instant,
         lease_remaining_hint: Option<Duration>,
-        sealed_wait: bool,
+        mut sealed_wait: bool,
         backoff: &mut RecoveryJoinBackoff,
     ) -> Result<UserRestoreJoin, SubstrateError> {
         let _wait = pplx_space_substrate::wake_trace::RestoreWait::start();
@@ -885,8 +885,12 @@ impl KubernetesSubstrate {
                     UserRestoreObservation::MemoryDropped => {
                         return Err(super::store::memory_dropped_restore_pending());
                     }
-                    UserRestoreObservation::InFlight { lease_remaining } => {
+                    UserRestoreObservation::InFlight {
+                        lease_remaining,
+                        memory_drop_sealed,
+                    } => {
                         last_lease_deadline = Some(Instant::now() + lease_remaining);
+                        sealed_wait = memory_drop_sealed;
                     }
                     UserRestoreObservation::Claimable => {
                         return Ok(UserRestoreJoin::Claimable);
@@ -1193,7 +1197,18 @@ impl KubernetesSubstrate {
                         super::store::memory_dropped_restore_pending(),
                     ));
                 }
-                UserRestoreObservation::InFlight { .. } => {}
+                UserRestoreObservation::InFlight {
+                    memory_drop_sealed: true,
+                    ..
+                } => {
+                    return Err(ControllerError::from(
+                        super::store::memory_drop_in_progress(),
+                    ));
+                }
+                UserRestoreObservation::InFlight {
+                    memory_drop_sealed: false,
+                    ..
+                } => {}
                 UserRestoreObservation::Claimable => {
                     let sandbox = self
                         .store

@@ -775,8 +775,12 @@ pub(super) enum UserRestoreObservation {
         pod_ip: String,
     },
     /// A restore owner still holds the lease (or is mid-completion); keep
-    /// polling.
-    InFlight { lease_remaining: Duration },
+    /// polling. `memory_drop_sealed` is true when a control-plane memory drop
+    /// holds the lease on a `suspended` row rather than an active restore.
+    InFlight {
+        lease_remaining: Duration,
+        memory_drop_sealed: bool,
+    },
     /// No live lease guards the row; the caller may retry its own claim and
     /// let the claim CAS adjudicate the current lifecycle.
     Claimable,

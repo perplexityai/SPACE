@@ -1296,9 +1296,14 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     .await?
     .ok_or("the user restore claim matched nothing")?;
     let observation = fixture.store.observe_user_restore(leased).await?;
-    let UserRestoreObservation::InFlight { lease_remaining } = observation else {
+    let UserRestoreObservation::InFlight {
+        lease_remaining,
+        memory_drop_sealed,
+    } = observation
+    else {
         panic!("live lease must observe as in-flight, got {observation:?}");
     };
+    assert!(!memory_drop_sealed);
     assert!(
         lease_remaining > Duration::ZERO && lease_remaining <= Duration::from_secs(90),
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"

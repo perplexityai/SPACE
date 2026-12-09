@@ -410,22 +410,109 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     })
     .await?;
     let locked_lc: String = sqlx::query_scalar(sql!(
-        "SELECT lifecycle FROM sandboxes WHERE id = $1 FOR UPDATE"
+        "SELECT lifecycle FROM sandboxes WHERE id = $1 FOR UPDATE NOWAIT"
     ))
     .bind(id)
     .fetch_one(&mut s_conn)
     .await?;
     assert_eq!(locked_lc, "restoring");
     let timed_out = tokio::time::timeout(Duration::from_secs(7), &mut h).await??;
-    for mut conn in [s_conn, p_conn] {
-        let _ = sqlx::query(sql!("ROLLBACK")).execute(&mut conn).await;
-        conn.close().await?;
-    }
+    sqlx::query(sql!("ROLLBACK")).execute(&mut s_conn).await?;
+    s_conn.close().await?;
     assert!(matches!(timed_out, SubstrateError::Timeout { .. }));
     wait_until(|| async {
         Ok(matches!(pin_state(&db.pool, id).await?, (ref lc, _, _, None) if lc == "suspended"))
     })
     .await?;
+
+    // A redrive that times out on `runtime_environment_policy` keeps its lease when an
+    // active execution row exists, and releases it once active execution state is absent.
+    let g2_pod_name = format!("space-sbx-{id}-g2");
+    let mut sub_redrive = substrate_with_inventory_caches_and_pool(
+        vec![k8s_openapi::api::core::v1::Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(g2_pod_name.clone()),
+                namespace: Some("space".to_owned()),
+                uid: Some("uid-g2".to_owned()),
+                ..Default::default()
+            },
+            spec: Some(k8s_openapi::api::core::v1::PodSpec {
+                node_name: Some("worker-1".to_owned()),
+                ..Default::default()
+            }),
+            status: Some(k8s_openapi::api::core::v1::PodStatus {
+                pod_ip: Some("10.0.0.2".to_owned()),
+                ..Default::default()
+            }),
+        }],
+        Vec::new(),
+        db.pool.clone(),
+    )
+    .with_memory_drop(Some(drop.clone()));
+    sub_redrive.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await?;
+    for (keep_active_exec, expect_live_lease) in [(true, true), (false, false)] {
+        if keep_active_exec {
+            sqlx::query(sql!(
+                "INSERT INTO sandbox_k8s_executions (
+                     sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active, updated_at
+                 ) VALUES ($1, 2, $2, 'space', 'uid-g2', 'recovering', TRUE, NOW() - INTERVAL '10 minutes')"
+            ))
+            .bind(id)
+            .bind(&g2_pod_name)
+            .execute(&db.pool)
+            .await?;
+        } else {
+            sqlx::query(sql!(
+                "DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 2"
+            ))
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        }
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = 'restoring',
+                 restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+        ))
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+        ))
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!("BEGIN")).execute(&mut p_conn).await?;
+        sqlx::query(sql!(
+            "SELECT singleton FROM runtime_environment_policy FOR UPDATE"
+        ))
+        .fetch_one(&mut p_conn)
+        .await?;
+        let err = restore_err(&sub_redrive, id, 300).await;
+        sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await?;
+        assert!(matches!(err, SubstrateError::Timeout { .. }), "{err:?}");
+        wait_until(|| async {
+            let live_lease: bool = sqlx::query_scalar(sql!(
+                "SELECT restore_lease_token IS NOT NULL AND restore_lease_expires_at > NOW()
+                   FROM sandboxes WHERE id = $1"
+            ))
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+            Ok(live_lease == expect_live_lease)
+        })
+        .await?;
+    }
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspended',
+             restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    let _ = sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await;
+    p_conn.close().await?;
 
     assert_memory_dropped(&restore_err(&sub, id, 2000).await);
     let (lc, pin_id, kind, tok) = pin_state(&db.pool, id).await?;
@@ -573,6 +660,12 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
         assert!(tokio::time::Instant::now() < obs_dl);
         let _ = tokio::time::timeout(Duration::from_millis(5), &mut wait_fut).await;
     }
+    let sealed_err = sub_fast
+        .finish_timed_out_user_restore_wait(id2, None, false)
+        .await
+        .err()
+        .expect("sealed observation must return memory-drop in progress");
+    assert!(crate::store::is_memory_drop_in_progress(&sealed_err));
     let disk_art = LocalArtifactId::from_uuid(Uuid::now_v7());
     insert_disk_snapshot(&db.pool, id2, disk_art).await?;
     assert!(store_drop::commit(&db.pool, id2, seal_tok, &cand, disk_art).await?);

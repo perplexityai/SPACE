@@ -944,29 +944,12 @@ impl KubernetesSubstrate {
                     sealed_wait = false;
                     last_lease_deadline = None;
                 }
-                Ok(UserRestoreObservation::InFlight { lease_remaining }) => {
+                Ok(UserRestoreObservation::InFlight {
+                    lease_remaining,
+                    memory_drop_sealed,
+                }) => {
                     last_lease_deadline = Some(Instant::now() + lease_remaining);
-                    match tokio::time::timeout_at(
-                        reserve_deadline,
-                        self.store.fetch_restore_ownership_snapshot_view(sandbox_id),
-                    )
-                    .await
-                    {
-                        Ok(Ok(snap)) if snap.memory_dropped => {
-                            return Err(super::store::memory_dropped_restore_pending());
-                        }
-                        Ok(Ok(snap)) => {
-                            sealed_wait = snap.memory_drop_sealed;
-                            last_lease_deadline = (snap.marker.is_none()
-                                && snap.ownership_remaining_secs > 0.0)
-                                .then(|| {
-                                    Instant::now()
-                                        + Duration::from_secs_f64(snap.ownership_remaining_secs)
-                                });
-                        }
-                        Ok(Err(err @ SubstrateError::NotFound { .. })) => return Err(err),
-                        Ok(Err(_)) | Err(_) => {}
-                    }
+                    sealed_wait = memory_drop_sealed;
                 }
                 Err(err @ SubstrateError::NotFound { .. }) => return Err(err),
                 Err(_) => {}
@@ -1000,7 +983,12 @@ impl KubernetesSubstrate {
                     return super::store::memory_dropped_restore_pending();
                 }
                 Ok(UserRestoreObservation::InFlight {
+                    memory_drop_sealed: true,
+                    ..
+                }) => return super::store::memory_drop_in_progress(),
+                Ok(UserRestoreObservation::InFlight {
                     lease_remaining: remaining,
+                    memory_drop_sealed: false,
                 }) => lease_remaining = Some(remaining),
                 Err(err @ SubstrateError::NotFound { .. }) => return err,
                 Ok(_) | Err(_) => {}
@@ -1051,12 +1039,14 @@ impl KubernetesSubstrate {
                 err,
                 wake_dispatch,
             );
-        let should_release = !should_revert
-            && (wait_budget_elapsed
-                || super::execution::wake_failure_should_release_restore_lease(err, wake_dispatch));
+        let confirmed_refusal =
+            super::execution::wake_failure_should_release_restore_lease(err, wake_dispatch);
+        let should_release = !should_revert && (wait_budget_elapsed || confirmed_refusal);
         let Some(restore_claim) = restore_claim.filter(|_| should_revert || should_release) else {
             return;
         };
+        let check_redrive_execution =
+            !confirmed_refusal && matches!(restore_claim, RestoreClaim::RedroveRestoring { .. });
         let substrate = self.clone();
         let task = self.task_tracker.spawn(async move {
             run_bounded_cleanup(sandbox_id, async {
@@ -1065,6 +1055,20 @@ impl KubernetesSubstrate {
                         .revert_failed_restore_claim(sandbox_id, restore_claim, assigned_attempt)
                         .await;
                 } else if let Some(token) = restore_claim.restore_lease_token() {
+                    if check_redrive_execution {
+                        match substrate.store.active_execution_status(sandbox_id).await {
+                            Ok(None) => {}
+                            Ok(Some(_)) => return,
+                            Err(error) => {
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    %error,
+                                    "failed to inspect active execution before pre-pod redrive lease release; keeping lease"
+                                );
+                                return;
+                            }
+                        }
+                    }
                     release_lease_logged(&substrate.store, sandbox_id, token).await;
                 }
             })
