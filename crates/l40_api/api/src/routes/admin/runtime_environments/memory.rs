@@ -501,6 +501,7 @@ pub(in crate::routes::admin) async fn set_runtime_environment_memory(
     };
     match tx.commit().await {
         Ok(()) => {
+            state.sandbox_controller.invalidate_runtime_policy_cache();
             audit.record(Some(generation), None);
             let body = SetMemoryResponse {
                 generation,
@@ -514,6 +515,7 @@ pub(in crate::routes::admin) async fn set_runtime_environment_memory(
             resp
         }
         Err(err) => {
+            state.sandbox_controller.invalidate_runtime_policy_cache();
             let r = db_error(err).into_response();
             audit.fail("the commit failed; the write may have landed", r)
         }

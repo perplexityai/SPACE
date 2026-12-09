@@ -615,6 +615,18 @@ pub fn substrate_with_store_and_client(pool: impl Into<Db>, client: Client) -> K
     substrate_with_store_client_and_proxy_port(pool, client, DEFAULT_SANDBOX_PROXY_PORT)
 }
 
+/// Cap the substrate's outer readiness wait and phase margin so controller
+/// action tests that pass `DEFAULT_BLOCKING_WAIT_TIMEOUT` stay fast when
+/// wake or restore joins a sealed or in-flight row.
+pub fn set_ready_wait_budget(
+    substrate: &mut KubernetesSubstrate,
+    create_ready: Duration,
+    phase_margin: Duration,
+) {
+    substrate.budgets.create_ready = create_ready;
+    substrate.budgets.create_ready_phase_margin = phase_margin;
+}
+
 pub fn substrate_with_store_client_and_proxy_port(
     pool: impl Into<Db>,
     client: Client,
