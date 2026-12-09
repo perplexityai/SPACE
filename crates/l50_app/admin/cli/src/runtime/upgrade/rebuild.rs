@@ -287,6 +287,7 @@ impl AdminClient {
                 let cm = matches!(r, Err(CliError::StateFile(ClusterMismatch { .. })));
                 chk!(!cm, r);
             }
+            settle_pending_upserts(&ctx, st).await?;
             restore_policies(&ctx, st, false).await
         };
         let want = (args.environment, PolicyEnvironmentState::Allowed, false);
@@ -353,7 +354,10 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         let has_pend = state.pending_builds.iter().any(is_act);
         let ok = |r: &&RebuiltTemplateRelease| {
             let k = (&r.template_name, r.environment, r.base_content_hash);
-            !has_pend && live_ids.contains(&r.release_id) && k == (&name, args.environment, base)
+            !has_pend
+                && r.verified_env
+                && live_ids.contains(&r.release_id)
+                && k == (&name, args.environment, base)
         };
         let rel = if let Some(r) = extras.iter().find(|e| e.template_name == name).cloned() {
             if has_pend && !args.dry_run {
@@ -500,11 +504,10 @@ fn capture_snaps(st: &mut UpgradeState, s: SnapIn<'_>, tgts: &LatSet) -> Res<Lat
         let (lat, mut seen) = (TemplateTag::latest(), BTreeSet::new());
         for r in rels.iter().filter(is_l) {
             if seen.insert(r.template_name.clone()) {
-                let (tn, tag, rid) = (r.template_name.clone(), lat.clone(), r.id);
                 let tag_row = SavedTemplateTag {
-                    template_name: tn,
-                    tag,
-                    release_id: rid,
+                    template_name: r.template_name.clone(),
+                    tag: lat.clone(),
+                    release_id: r.id,
                 };
                 st.saved_template_tags.push(tag_row);
             }

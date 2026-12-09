@@ -195,11 +195,12 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
                 if matches!(bst, Failed | PublishFailed) {
                     _ = (drop_job(st, pkey), ctx.save_state(st)?);
                     let err = status.error.unwrap_or_else(|| "no error detail".into());
-                    let (jid, ch) = (job_id.to_string(), status.content_hash);
+                    let (job_id, state, content_hash) =
+                        (job_id.to_string(), bst, status.content_hash);
                     return Err(CliError::Build {
-                        job_id: jid,
-                        state: bst,
-                        content_hash: ch,
+                        job_id,
+                        state,
+                        content_hash,
                         error: err,
                     });
                 }
@@ -313,13 +314,10 @@ async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn
                 twin_ok.then(|| ctx.check_interrupted()).transpose()?;
                 let cur = live_lat(ctx, tpl).await?.map(|x| x.0);
                 chk!(cur != Some(target), Ok(target));
-                if cur == Some(exp_old) {
-                    if is_transient_error(&err) && tries < TRANSIENT_RETRIES {
-                        tries += 1;
-                        ctx.sleep(BUILD_POLL).await?;
-                        continue;
-                    }
-                    drop_rb = true;
+                if cur == Some(exp_old) && is_transient_error(&err) && tries < TRANSIENT_RETRIES {
+                    tries += 1;
+                    ctx.sleep(BUILD_POLL).await?;
+                    continue;
                 }
                 break Err(err);
             }
