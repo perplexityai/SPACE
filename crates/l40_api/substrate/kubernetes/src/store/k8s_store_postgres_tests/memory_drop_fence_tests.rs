@@ -133,6 +133,8 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await
         .expect_err("sealed suspended row must refuse execution claim");
@@ -159,6 +161,8 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await
         .expect_err("memory-dropped suspended row must refuse execution claim");
@@ -190,6 +194,8 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await
         .expect_err("disk-pinned restoring row must refuse full-restore execution claim");
@@ -212,6 +218,8 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await?;
     assert_eq!(claimed.row.generation, 2);
@@ -260,6 +268,8 @@ async fn open_claim_then_seal_blocks_on_row_lock_and_loses_after_claim_commits()
                     SandboxActivationAttemptId::new(),
                     SandboxTransitionTargetState::Started,
                 )),
+                None,
+                None,
             )
             .await
     });
@@ -330,6 +340,8 @@ async fn open_seal_then_claim_blocks_on_row_lock_and_refuses_after_seal_commits(
                     SandboxActivationAttemptId::new(),
                     SandboxTransitionTargetState::Started,
                 )),
+                None,
+                None,
             )
             .await
     });

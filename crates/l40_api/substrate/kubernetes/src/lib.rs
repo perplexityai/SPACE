@@ -1556,6 +1556,7 @@ mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;
+mod stopped_evacuation;
 mod support;
 // Public behind `test-support` so tests outside this module can build the
 // adapter with them, from this crate or another.
@@ -1577,6 +1578,10 @@ pub use node_sync::SyncNodeInventoryError;
 use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
+pub use stopped_evacuation::{
+    LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
+    open_stopped_evacuation,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{
     TEST_SANDBOX_NAMESPACE, release_stopped_evacuation_placement,

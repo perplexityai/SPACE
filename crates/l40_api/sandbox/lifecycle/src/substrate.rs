@@ -1131,6 +1131,22 @@ impl SubstrateAdapter for Substrate {
         }
     }
 
+    async fn upgrade_stopped_runtime(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate.upgrade_stopped_runtime(sandbox_id, timeout).await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate.upgrade_stopped_runtime(sandbox_id, timeout).await
+            }
+        }
+    }
+
     async fn restore_execution(
         &self,
         metric_identity: SandboxApiMetricIdentity,

@@ -120,10 +120,31 @@ impl K8sStore {
     /// under the same name, so the stop boundary still reads it as pre-stop
     /// and the row stays `stopped` with its marker until the start succeeds.
     /// What such a start does hold, from its claim until it finishes, is an
-    /// activation attempt (`ensure_active_execution_claim_in`) whose lease
-    /// outlives any node operation. An attempt with no expiry refuses as well,
+    /// activation attempt (`ensure_active_execution_claim_in`), and a live
+    /// one refuses. Its 300 s lease bounds how long a crashed owner holds the
+    /// execution, not every node call a start makes. An attempt with no
+    /// expiry refuses as well,
     /// so a row this can't read is left alone; an expired one, left by a
     /// crashed owner, doesn't.
+    ///
+    /// One execution newer than the stop is retired all the same: the one a
+    /// stay-stopped runtime upgrade claimed and recorded and didn't finish
+    /// (its upgrade recorded, its claim targeting `stopped`), once its lease
+    /// has ended (a live one refuses, below). The row stays `stopped`
+    /// throughout such an upgrade, so its execution postdates the stop, and
+    /// refusing it would hold the evacuation, and the drain, forever. The
+    /// evacuation took it over when it opened (`open_stopped_evacuation`):
+    /// nothing claims or takes over the upgrade while the marker is set, and
+    /// the evacuation deleted the upgrade's pod, and saw it gone, before it
+    /// minted the backup this teardown requires durable, and checks again
+    /// before it calls this teardown. That backup is of
+    /// the disk as the upgrade left it, so it stands in for the one the
+    /// upgrade may still owe, and it's confirmed before the record, retired
+    /// with the execution, is gone. An upgrade attempt still running once
+    /// its lease has ended places no boot, only retires its own execution
+    /// (`open_stopped_evacuation`). The node's own answer guards the rest:
+    /// the teardown releases nothing unless the node still pins the artifact
+    /// the evacuation minted, which any later boot would have dropped.
     ///
     /// The check and the retirement share one transaction under the
     /// execution-mutation lock execution creation also takes, so a start can't
@@ -347,6 +368,47 @@ impl K8sStore {
         Ok(true)
     }
 
+    /// Retire a stopped sandbox's runtime-upgrade execution, fenced like
+    /// [`Self::forget_fenced_pod_tracking`], and leave the row's placement
+    /// alone: `active_node_id` still names the node holding the disk.
+    ///
+    /// Clearing it, as a teardown does, would leave a `stopped` row no node
+    /// is recorded as holding. The drain finds a node's stopped sandboxes
+    /// only through `active_node_id`, so it would neither evacuate the disk
+    /// nor wait for it before terminating the node. The upgrade boots the
+    /// disk where it already lies and stops it again, so the placement is
+    /// as true afterwards as before, on every outcome. This is the shape
+    /// [`Self::retire_executions_predating_current_stop`] gives an ordinary
+    /// stop's execution.
+    #[allow(
+        dead_code,
+        reason = "wired by the stay-stopped runtime upgrade adapter"
+    )]
+    pub(crate) async fn retire_stopped_upgrade_execution(
+        &self,
+        sandbox_id: SandboxId,
+        identity: &ExecutionIdentity,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start stopped upgrade retirement transaction")?;
+        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
+            return Ok(false);
+        }
+        if !self
+            .finish_fenced_execution_in(&mut tx, sandbox_id, identity, "forgotten")
+            .await?
+        {
+            return Ok(false);
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit stopped upgrade retirement")?;
+        Ok(true)
+    }
+
     pub(crate) async fn converge_failed_recovery_after_pod_absence_if_generation(
         &self,
         sandbox_id: SandboxId,
@@ -438,6 +500,65 @@ impl K8sStore {
         )
         .await
         .map(PodTrackingCleanup::retired)
+    }
+
+    /// Keep the execution of `generation` after its stale pod was deleted,
+    /// rather than retire it, when it records a stopped sandbox's runtime
+    /// upgrade, and answer whether it did. That record is the only trace that
+    /// the upgrade may owe a disk backup: the node may have upgraded the disk
+    /// before the stale pod was found. So the execution goes back to
+    /// `creating` with the deleted pod forgotten (every return to `creating`
+    /// clears the recorded pod) and its lease ended, record kept. The next
+    /// activation enqueues the owed backup before it claims anything, and the
+    /// upgrade's own retry creates a new pod and reads the operation from the
+    /// node again. An execution with no record is left alone.
+    pub(crate) async fn keep_recorded_upgrade_after_stale_pod(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        expected_activation_attempt_id: Option<
+            pplx_space_sandbox_model::SandboxActivationAttemptId,
+        >,
+        deleted_pod_uid: Option<&str>,
+    ) -> Result<
+        pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::StalePodRecordedUpgradeOutcome,
+        SubstrateError,
+    >{
+        use pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::{
+            StalePodRecordedUpgradeOutcome, keep_recorded_upgrade_after_stale_pod,
+        };
+        let mut tx = self.pool.begin().await.db_context(
+            "failed to start transaction to keep a recorded upgrade after its stale pod",
+        )?;
+        let Some(tracked) = self
+            .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+            .await?
+        else {
+            return Ok(StalePodRecordedUpgradeOutcome::FenceMismatch);
+        };
+        let deleted_pod_uid = deleted_pod_uid.map(str::trim).filter(|uid| !uid.is_empty());
+        // If the row already records a pod UID different from the stale pod we
+        // deleted, a successor pod moved this execution on; refuse without
+        // touching it. A NULL pod_uid means the create answer was lost before
+        // metadata was persisted, so keeping the row with `None` is expected.
+        if let Some(current_uid) = tracked.pod_uid.as_deref()
+            && Some(current_uid) != deleted_pod_uid
+        {
+            return Ok(StalePodRecordedUpgradeOutcome::FenceMismatch);
+        }
+        let outcome = keep_recorded_upgrade_after_stale_pod(
+            &mut tx,
+            sandbox_id,
+            generation,
+            expected_activation_attempt_id,
+            tracked.pod_uid.as_deref(),
+        )
+        .await
+        .db_context("failed to keep a recorded upgrade's execution after its stale pod")?;
+        tx.commit().await.db_context(
+            "failed to commit transaction keeping a recorded upgrade after its stale pod",
+        )?;
+        Ok(outcome)
     }
 
     /// Whether the execution that names `pod_name` at `generation` is already
@@ -536,6 +657,10 @@ impl K8sStore {
             }
         }
 
+        let mut guarded_identity: Option<(
+            Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+            Option<String>,
+        )> = None;
         if let Some((observed_row, expected_pod_uid)) = missing_pod_guard {
             // Lock the active execution row after `sandboxes` so missing-pod
             // retirement serializes behind any concurrent pod-tracking write
@@ -579,12 +704,15 @@ impl K8sStore {
                 || current_row.pod_name != observed_row.pod_name
                 || current_row.activation_attempt_id != observed_row.activation_attempt_id
                 || current_row.route_activation_id != observed_row.route_activation_id
+                || current_row.records_stopped_runtime_upgrade
+                    != observed_row.records_stopped_runtime_upgrade
                 || current_row.state != observed_row.state
                 || in_flight_create
                 || !uid_matches
             {
                 return Ok(PodTrackingCleanup::ExecutionChanged);
             }
+            guarded_identity = Some((observed_row.activation_attempt_id, locked_pod.pod_uid));
         }
 
         let finished = if let Some(activation_attempt_id) = activation_attempt_id {
@@ -597,8 +725,57 @@ impl K8sStore {
             )
             .await?
         } else {
-            self.finish_active_execution_generation_in(&mut tx, sandbox_id, generation, state)
-                .await?
+            // Keep an execution that records a stay-stopped runtime upgrade
+            // rather than retiring it when its pod is gone or deleted: that
+            // record is the only trace of the disk backup the upgrade may owe.
+            use pplx_space_sandbox_store::k8s_executions::stopped_runtime_upgrade::{
+                StalePodRecordedUpgradeOutcome, keep_recorded_upgrade_after_stale_pod,
+            };
+            let expected_identity = match guarded_identity {
+                Some(identity) => Some(identity),
+                None => match (
+                    self.active_execution_row(&mut tx, sandbox_id).await?,
+                    self.lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                        .await?,
+                ) {
+                    (Some(row), Some(locked_pod)) if row.generation == generation => {
+                        Some((row.activation_attempt_id, locked_pod.pod_uid))
+                    }
+                    _ => None,
+                },
+            };
+            if let Some((expected_attempt, expected_uid)) = expected_identity {
+                match keep_recorded_upgrade_after_stale_pod(
+                    &mut tx,
+                    sandbox_id,
+                    generation,
+                    expected_attempt,
+                    expected_uid.as_deref(),
+                )
+                .await
+                .db_context(
+                    "failed to keep a recorded upgrade's execution during pod tracking cleanup",
+                )? {
+                    StalePodRecordedUpgradeOutcome::Reset => {
+                        tx.commit()
+                            .await
+                            .db_context("failed to commit pod tracking cleanup transaction")?;
+                        return Ok(PodTrackingCleanup::Unmatched);
+                    }
+                    StalePodRecordedUpgradeOutcome::FenceMismatch => {
+                        return Ok(if missing_pod_guard.is_some() {
+                            PodTrackingCleanup::ExecutionChanged
+                        } else {
+                            PodTrackingCleanup::Unmatched
+                        });
+                    }
+                    StalePodRecordedUpgradeOutcome::NoUpgradeRecorded => {}
+                }
+                self.finish_active_execution_generation_in(&mut tx, sandbox_id, generation, state)
+                    .await?
+            } else {
+                false
+            }
         };
         if !finished {
             tx.commit()
