@@ -1559,11 +1559,9 @@ impl StoppedUpgradeWaits {
             stopped.rotate_left((pos + 1) % stopped.len());
         }
         stopped.sort_by_key(|&(id, _)| match self.entries.get(&id) {
-            Some(StoppedUpgradeWait::LiveLease(at) | StoppedUpgradeWait::Settling(.., at)) => {
-                (1u8, Some(*at))
-            }
+            Some(StoppedUpgradeWait::LiveLease(at)) => (1u8, Some(*at)),
             Some(StoppedUpgradeWait::AbandonRefused(..)) => (2, None),
-            None => (0, None),
+            None | Some(StoppedUpgradeWait::Settling(..)) => (0, None),
         });
     }
 }
@@ -4959,15 +4957,19 @@ impl NodeDrainSink for SubstrateSink {
             // Emit once, on the tick that first records the published artifact on
             // the row — whether that tick opened the claim or resumed one whose
             // step 1c deferred while a leftover upgrade settled. Later ticks that
-            // re-issue against the same artifact return before `recorded` above.
-            emit_node_drain_event(
-                sandbox_id,
-                SandboxEventType::ArtifactBackupQueued,
-                "node_drain_stopped_evacuation",
-                SandboxEventDetails::default()
-                    .with_from_state(SandboxLifecycle::Stopped.as_str())
-                    .source_node_id(node_label.clone()),
-            );
+            // re-issue against the same artifact return before `recorded` above,
+            // and checking `pinned_artifact` also suppresses a duplicate after an
+            // undrain/re-drain race during the initial state read.
+            if state.pinned_artifact != Some(local_artifact_id) {
+                emit_node_drain_event(
+                    sandbox_id,
+                    SandboxEventType::ArtifactBackupQueued,
+                    "node_drain_stopped_evacuation",
+                    SandboxEventDetails::default()
+                        .with_from_state(SandboxLifecycle::Stopped.as_str())
+                        .source_node_id(node_label.clone()),
+                );
+            }
             local_artifact_id
         };
 

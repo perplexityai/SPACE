@@ -17,21 +17,17 @@ fn upgrade_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     *sink.stopped_path().upgrade_pod.lock().unwrap() = TestUpgradePod::Running;
     sink
 }
-
 fn refused_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     let sink = SubstrateSink::with_stopped_path(pool.clone(), enqueued(pin));
     sink.stopped_path().abandon_fault.store(1, SeqCst);
     sink
 }
-
 fn events_of(sink: &SubstrateSink) -> Vec<&'static str> {
     sink.stopped_path().events.lock().unwrap().clone()
 }
-
 fn settles_of(sink: &SubstrateSink) -> Vec<SandboxId> {
     sink.stopped_path().settled.lock().unwrap().clone()
 }
-
 fn stale_pinned_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     let node = NodeReportedArtifact {
         pinned_artifact: Some(LocalArtifactId::new()),
@@ -39,7 +35,6 @@ fn stale_pinned_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     };
     SubstrateSink::with_stopped_path_node_state(pool.clone(), enqueued(pin), node)
 }
-
 fn one_slot_reconciler(sink: SubstrateSink) -> Reconciler<SubstrateSink, NoopInstanceTerminator> {
     Reconciler::new(
         ReconcilerConfig {
@@ -51,7 +46,6 @@ fn one_slot_reconciler(sink: SubstrateSink) -> Reconciler<SubstrateSink, NoopIns
         NoopInstanceTerminator,
     )
 }
-
 async fn assert_tick(
     rec: &Reconciler<SubstrateSink, NoopInstanceTerminator>,
     node_id: NodeId,
@@ -66,7 +60,6 @@ async fn assert_tick(
     );
     Ok(())
 }
-
 async fn unfinished_upgrade_execution(pool: &PgPool, sandbox: SandboxId, live: bool) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
@@ -93,7 +86,6 @@ async fn unfinished_upgrade_execution(pool: &PgPool, sandbox: SandboxId, live: b
     .await?;
     Ok(())
 }
-
 async fn setup_draining_upgrade(
     pool: &PgPool,
     live: bool,
@@ -103,7 +95,6 @@ async fn setup_draining_upgrade(
     unfinished_upgrade_execution(pool, sandbox, live).await?;
     Ok((node_id, sandbox, LocalArtifactId::new()))
 }
-
 async fn end_the_lease(pool: &PgPool, sandbox: SandboxId) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
@@ -114,7 +105,6 @@ async fn end_the_lease(pool: &PgPool, sandbox: SandboxId) -> TestResult {
     .await?;
     Ok(())
 }
-
 async fn upgrade_execution_of(
     pool: &PgPool,
     sandbox: SandboxId,
@@ -128,15 +118,12 @@ async fn upgrade_execution_of(
     .fetch_optional(pool)
     .await?)
 }
-
 async fn upgrade_active(pool: &PgPool, sandbox: SandboxId) -> TestResult<Option<bool>> {
     Ok(upgrade_execution_of(pool, sandbox)
         .await?
         .map(|(a, _, _)| a))
 }
-
 use StoppedEvacuationOutcome::{AwaitingDurableDisk, Deferred, Released, UpgradeAbandonRefused};
-
 fn assert_deferred(out: &StoppedEvacuationOutcome) {
     assert!(matches!(out, Deferred { .. }), "{out:?}");
 }
@@ -151,11 +138,9 @@ fn assert_released(out: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
 fn assert_refused(out: &StoppedEvacuationOutcome, newly: bool) {
     assert!(matches!(out, UpgradeAbandonRefused { newly_refused, .. } if *newly_refused == newly));
 }
-
 async fn ready_disk_backup(pool: &PgPool, sb: SandboxId, pin: LocalArtifactId) -> TestResult {
     insert_backup(pool, sb, pin, ArtifactKind::Disk, "disk", "ready", false).await
 }
-
 async fn finish_from_the_mint(
     pool: &PgPool,
     sink: &SubstrateSink,
@@ -214,8 +199,10 @@ async fn a_leftover_upgrade_pod_is_gone_before_the_evacuation_mints() -> TestRes
     let (node1, sb1, pin1) = setup_draining_upgrade(&db.pool, false).await?;
     claim(&db.pool, sb1, node1).await?;
     let sink1 = upgrade_sink(&db.pool, pin1);
-    let layer = CapturedEventsLayer::new().with_event_filter(|ev| {
+    let sb1_id = sb1.to_string();
+    let layer = CapturedEventsLayer::new().with_event_filter(move |ev| {
         field_value(ev, "event_type") == Some(SandboxEventType::ArtifactBackupQueued.as_str())
+            && field_value(ev, "sandbox_id") == Some(sb1_id.as_str())
     });
     let queued = layer.events();
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));

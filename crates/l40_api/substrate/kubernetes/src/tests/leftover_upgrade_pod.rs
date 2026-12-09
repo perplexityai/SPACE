@@ -1,4 +1,4 @@
-//! [`KubernetesSubstrate::remove_leftover_upgrade_pod`] against a scripted
+//! [`KubernetesSubstrate::remove_leftover_upgrade_pod_without_refresh`] against a scripted
 //! Kubernetes API: which pod at the execution's name is the upgrade's, when
 //! it's deleted, and when it counts as gone.
 

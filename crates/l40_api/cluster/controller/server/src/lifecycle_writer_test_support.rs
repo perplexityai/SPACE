@@ -282,7 +282,10 @@ pub(crate) async fn seed_stopped_upgrade_row(
         "UPDATE sandbox_k8s_executions
             SET activation_attempt_id = a.id, route_activation_id = a.id,
                 activation_attempt_expires_at = NOW() + make_interval(secs => $2::BIGINT),
-                activation_attempt_target_state = 'stopped', updated_at = NOW() - INTERVAL '1 hour'
+                activation_attempt_target_state = 'stopped', updated_at = NOW() - INTERVAL '1 hour',
+                runtime_upgrade_operation_id = space_uuid_v7(),
+                runtime_upgrade_target_environment_ref = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
            FROM (SELECT space_uuid_v7() AS id) a
           WHERE sandbox_id = $1 AND active"
     ))

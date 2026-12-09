@@ -187,6 +187,9 @@ impl KubernetesSubstrate {
             })
     }
 
+    /// Test-only entry point for `tests/leftover_upgrade_pod.rs`, which scripts
+    /// only the Kubernetes API against a lazy, unbacked Postgres pool; the DB
+    /// reservation refresh path is covered in `tests/stopped_runtime_upgrade/claims.rs`.
     #[cfg(test)]
     pub(crate) async fn remove_leftover_upgrade_pod_without_refresh(
         &self,
@@ -386,7 +389,7 @@ impl KubernetesSubstrate {
 
 /// Bounds on the Kubernetes delete and node abandon inside a refreshed 300 s lease.
 const POD_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const ABANDON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ABANDON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 const _: () = assert!(
     pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()
         > POD_DELETE_TIMEOUT.as_secs() + ABANDON_TIMEOUT.as_secs()
