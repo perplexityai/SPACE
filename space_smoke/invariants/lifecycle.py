@@ -15,6 +15,16 @@ from space_smoke.runtime import (
 
 _MARKER = "space-smoke-idle-deadline-reset-ok"
 _MIN_COMPLETION_HEADROOM_SECONDS = 10
+# sbx-manager's auto-lifecycle scheduler acts on a deadline at its next tick,
+# every 5 s (`AUTO_LIFECYCLE_RECONCILE_INTERVAL`, sbx/mgr/server/src/service/
+# reconcile.rs), and the suspend it starts reads as running until it lands.
+# A behaviour check waits a deadline out by a whole tick plus that margin, so
+# a deadline that an update or refresh failed to move has certainly been acted on.
+AUTO_LIFECYCLE_SCHEDULER_TICK_SECONDS = 5
+AUTO_LIFECYCLE_DEADLINE_MARGIN_SECONDS = 3
+_MIN_ORIGINAL_DEADLINE_MARGIN_SECONDS = (
+    AUTO_LIFECYCLE_SCHEDULER_TICK_SECONDS + AUTO_LIFECYCLE_DEADLINE_MARGIN_SECONDS
+)
 
 
 def prove_idle_deadline_reset(
@@ -128,9 +138,14 @@ def _validate_window(
         raise SmokeConfigurationError(
             "idle deadline verification delay must be positive"
         )
-    if reset_after + verify_after_reset <= sandbox_timeout:
+    if (
+        reset_after + verify_after_reset
+        < sandbox_timeout + _MIN_ORIGINAL_DEADLINE_MARGIN_SECONDS
+    ):
         raise SmokeConfigurationError(
-            "idle deadline proof must finish after the original timeout"
+            "idle deadline proof must wait at least "
+            f"{_MIN_ORIGINAL_DEADLINE_MARGIN_SECONDS} seconds past the "
+            "original timeout"
         )
     if (
         sandbox_timeout - verify_after_reset

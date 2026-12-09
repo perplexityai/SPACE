@@ -4,6 +4,10 @@ import time
 
 import space_smoke as smoke
 from space_smoke.capabilities import EcwSandboxInfo, EcwSandboxState
+from space_smoke.invariants.lifecycle import (
+    AUTO_LIFECYCLE_DEADLINE_MARGIN_SECONDS as DEADLINE_MARGIN_SECONDS,
+    AUTO_LIFECYCLE_SCHEDULER_TICK_SECONDS as SCHEDULER_TICK_SECONDS,
+)
 
 MARKER = "space-smoke-timeout-update-ok"
 INITIAL_TIMEOUT_SECONDS = 10
@@ -14,13 +18,6 @@ SUSPENDED_TIMEOUT_SECONDS = 60
 # Connect's extension must be shorter than both policies: otherwise it could
 # conceal failure to persist the suspended timeout update.
 RECONNECT_TIMEOUT_SECONDS = 1
-# sbx-manager's auto-lifecycle scheduler acts on a deadline at its next tick,
-# every 5 s (`AUTO_LIFECYCLE_RECONCILE_INTERVAL`, sbx/mgr/server/src/service/
-# reconcile.rs), and the suspend it starts reads as running until it lands.
-# A behaviour check waits a deadline out by a whole tick plus that margin, so
-# a deadline the update failed to move has certainly been acted on.
-SCHEDULER_TICK_SECONDS = 5
-DEADLINE_MARGIN_SECONDS = 3
 # `end_at` is in whole seconds.
 END_AT_TOLERANCE_SECONDS = 1
 
