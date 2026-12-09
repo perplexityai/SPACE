@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     path::Path,
-    str::FromStr,
     time::Duration,
 };
 
@@ -117,29 +116,10 @@ pub(super) fn to_saved_config(
     row: &WarmPoolConfigResponse,
     replacement_twin_pool_id: Option<Uuid>,
 ) -> Result<SavedWarmPoolConfig, CliError> {
-    let template_name = TemplateName::from_str(&row.template_name).map_err(|err| {
-        CliError::Decode(format!(
-            "invalid warm-pool template_name {:?}: {err}",
-            row.template_name
-        ))
-    })?;
-    Ok(SavedWarmPoolConfig {
-        id: row.id,
-        template_release_id: row.template_release_id,
-        template_name,
-        content_hash: row.content_hash.clone(),
-        vcpu: row.vcpu,
-        memory_mib: row.memory_mib,
-        disk_mib: row.disk_mib,
-        target_ready_slots: row.target_ready_slots,
-        refill_per_tick: row.refill_per_tick,
-        max_warming_slots: row.max_warming_slots,
-        namespace: (!row.namespace.is_empty()).then(|| row.namespace.clone()),
-        enabled: true,
-        encryptable: row.encryptable,
-        retired: false,
-        replacement_twin_pool_id,
-    })
+    let mut saved = SavedWarmPoolConfig::try_from(row.clone())?;
+    saved.pending_retirement = true;
+    saved.replacement_twin_pool_id = replacement_twin_pool_id;
+    Ok(saved)
 }
 
 pub(super) fn campaign_sources_match(
@@ -282,7 +262,6 @@ pub(super) const PRE_WRITE_TIMEOUT: &str = "operation timed out before write req
 pub(super) fn record_saved_warm_pools(
     target: &mut Vec<SavedWarmPoolConfig>,
     items: impl IntoIterator<Item = SavedWarmPoolConfig>,
-    preserve_existing_sizing: bool,
 ) -> bool {
     let mut changed = false;
     for item in items {
@@ -291,7 +270,13 @@ pub(super) fn record_saved_warm_pools(
                 target.push(item);
                 changed = true;
             }
-            Some(existing) if preserve_existing_sizing => {
+            Some(existing) if existing.pending_retirement && !existing.retired => {
+                if *existing != item {
+                    *existing = item;
+                    changed = true;
+                }
+            }
+            Some(existing) => {
                 if existing.replacement_twin_pool_id.is_none()
                     && item.replacement_twin_pool_id.is_some()
                 {
@@ -299,11 +284,6 @@ pub(super) fn record_saved_warm_pools(
                     changed = true;
                 }
             }
-            Some(existing) if !existing.retired && *existing != item => {
-                *existing = item;
-                changed = true;
-            }
-            Some(_) => {}
         }
     }
     changed
@@ -315,8 +295,9 @@ pub(super) fn mark_warm_pools_retired(
 ) -> bool {
     let mut changed = false;
     for entry in target {
-        if !entry.retired && retired_ids.contains(&entry.id) {
+        if (!entry.retired || entry.pending_retirement) && retired_ids.contains(&entry.id) {
             entry.retired = true;
+            entry.pending_retirement = false;
             changed = true;
         }
     }

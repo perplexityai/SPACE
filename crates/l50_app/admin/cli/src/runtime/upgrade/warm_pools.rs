@@ -95,7 +95,8 @@ struct RetireWarmPoolsReport {
     retired_pool_ids: Vec<Uuid>,
     preserved_twin_pool_ids: Vec<Uuid>,
     retired_pools: Vec<RetiredPoolEntry>,
-    open_retired_slots: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_retired_slots: Option<u32>,
     warnings: Vec<String>,
     gate_failures: Vec<String>,
 }
@@ -210,9 +211,7 @@ pub(super) fn classify_pool_origins(
 
         let bkey = build_key(&pool.template_name, &pool.content_hash);
         if !base_rels.contains(&rid) {
-            let is_untagged = release_by_id
-                .get(&rid)
-                .is_none_or(|rel| rel.tags.is_empty());
+            let is_untagged = release_by_id.get(&rid).is_some_and(|r| r.tags.is_empty());
             if is_untagged && bkey.as_ref().is_some_and(|k| base_build_keys.contains(k)) {
                 let origin = if target_confirmed {
                     PoolOrigin::TargetTwin
@@ -502,7 +501,7 @@ impl AdminClient {
             retired_pool_ids: Vec::new(),
             preserved_twin_pool_ids: preserved_twin_ids.clone(),
             retired_pools: Vec::new(),
-            open_retired_slots: count_open_retired_slots(&pools, &initial_gate),
+            open_retired_slots: Some(count_open_retired_slots(&pools, &initial_gate)),
             warnings,
             gate_failures,
         };
@@ -570,8 +569,7 @@ impl AdminClient {
             state = store.update_for_target(args.to, lock.as_ref(), |st| {
                 let s_changed = st.campaign.record_sources(srcs);
                 let t_changed = extend_unique(&mut st.created_warm_pool_ids, twin_ids);
-                let preserve = st.warm_pool_snapshot_captured;
-                let r_changed = record_saved_warm_pools(&mut st.saved_warm_pools, saved, preserve);
+                let r_changed = record_saved_warm_pools(&mut st.saved_warm_pools, saved);
                 let m_changed = mark_warm_pools_retired(&mut st.saved_warm_pools, &already_retired);
                 s_changed || t_changed || r_changed || m_changed
             })?;
@@ -636,6 +634,8 @@ impl AdminClient {
                 args.json,
             )
             .await?;
+        } else {
+            report.open_retired_slots = None;
         }
 
         drop(lock);
@@ -668,8 +668,9 @@ impl AdminClient {
                     });
                 }
             };
-            report.open_retired_slots = count_open_retired_slots(&refreshed, gate);
-            let drain_issues = evaluate_drain_gate(&refreshed, gate, report.open_retired_slots);
+            let open_slots = count_open_retired_slots(&refreshed, gate);
+            report.open_retired_slots = Some(open_slots);
+            let drain_issues = evaluate_drain_gate(&refreshed, gate, open_slots);
             if drain_issues.is_empty() {
                 report.drain_verified = true;
                 return Ok(());
@@ -937,19 +938,20 @@ fn render_retire_report(report: &RetireWarmPoolsReport) -> String {
     } else {
         "COMPLETED"
     };
-    let drain_line = if report.drain_verified {
-        "verified"
-    } else if report.dry_run {
-        "skipped (dry-run)"
-    } else {
-        "not verified"
+    let drain_line = match (report.drain_verified, report.dry_run) {
+        (true, _) => "verified",
+        (false, true) => "skipped (dry-run)",
+        (false, false) => "not verified",
     };
+    let slots = report.open_retired_slots.map_or_else(
+        || "not checked (--skip-drain-gate)".into(),
+        |n| n.to_string(),
+    );
     let mut out = format!(
-        "Runtime upgrade warm-pool retirement: {status}\nTo: {}\nRetired configs: {}\nPreserved target twin configs: {}\nOpen retired warm slots: {}\nDrain gate: {drain_line}\n",
+        "Runtime upgrade warm-pool retirement: {status}\nTo: {}\nRetired configs: {}\nPreserved target twin configs: {}\nOpen retired warm slots: {slots}\nDrain gate: {drain_line}\n",
         report.to_environment_ref,
         report.retired_pool_ids.len(),
         report.preserved_twin_pool_ids.len(),
-        report.open_retired_slots,
     );
 
     if !report.retired_pools.is_empty() {

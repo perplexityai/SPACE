@@ -61,6 +61,8 @@ pub(super) struct SavedWarmPoolConfig {
     pub(super) encryptable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) retired: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_retirement: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement_twin_pool_id: Option<Uuid>,
 }
@@ -90,6 +92,7 @@ impl TryFrom<WarmPoolConfigResponse> for SavedWarmPoolConfig {
             enabled: row.enabled,
             encryptable: row.encryptable,
             retired: false,
+            pending_retirement: false,
             replacement_twin_pool_id: None,
         })
     }

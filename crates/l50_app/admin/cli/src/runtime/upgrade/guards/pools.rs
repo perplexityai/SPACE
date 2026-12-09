@@ -102,16 +102,22 @@ pub(super) async fn capture_snapshot(
         if state.saved_autoscaler_warm_pools.is_empty() {
             let wire_pools: Vec<WarmPoolConfigResponse> =
                 ctx.client.fetch_admin_list("/warm-pools").await?;
-            let existing_manual_ids: BTreeSet<Uuid> =
-                state.saved_warm_pools.iter().map(|p| p.id).collect();
             for wire_pool in wire_pools {
                 let owner = wire_pool.managed_by;
-                let saved = SavedWarmPoolConfig::try_from(wire_pool)?;
+                let mut saved = SavedWarmPoolConfig::try_from(wire_pool)?;
                 match owner {
-                    WarmPoolConfigOwner::Manual if !existing_manual_ids.contains(&saved.id) => {
-                        state.saved_warm_pools.push(saved);
-                    }
-                    WarmPoolConfigOwner::Manual => {}
+                    WarmPoolConfigOwner::Manual => match state
+                        .saved_warm_pools
+                        .iter_mut()
+                        .find(|existing| existing.id == saved.id)
+                    {
+                        None => state.saved_warm_pools.push(saved),
+                        Some(existing) if !existing.retired && existing.pending_retirement => {
+                            saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
+                            *existing = saved;
+                        }
+                        Some(_) => {}
+                    },
                     WarmPoolConfigOwner::Autoscaler if !saved.encryptable && saved.enabled => {
                         state.saved_autoscaler_warm_pools.push(saved);
                     }
@@ -546,6 +552,7 @@ pub(super) async fn restore_warm_pools(
                 enabled: true,
                 encryptable: false,
                 retired: false,
+                pending_retirement: false,
                 replacement_twin_pool_id: None,
             });
         }

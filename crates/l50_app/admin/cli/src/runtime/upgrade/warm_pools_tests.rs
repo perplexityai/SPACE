@@ -29,8 +29,8 @@ use super::{
     UpgradeState,
     state::ClusterIdentity,
     support::{
-        CampaignRollbackState, PreCampaignBaseline, WireTemplateRelease, mark_warm_pools_retired,
-        pool_shape_key, record_saved_warm_pools, to_saved_config,
+        CampaignRollbackState, PreCampaignBaseline, SavedWarmPoolConfig, WireTemplateRelease,
+        mark_warm_pools_retired, pool_shape_key, record_saved_warm_pools, to_saved_config,
     },
     warm_pools::{
         DrainGateSpec, PoolOrigin, PreservedTwinMap, classify_pool_origins,
@@ -253,38 +253,57 @@ async fn retire_warm_pools_cli_pool_origin_drain_gate_and_snapshot_invariants() 
     reshaped[1].target_ready_slots = 0;
     assert!(has_issue(&reshaped, &m_gate, "lost readiness"));
 
-    // Pending `saved_warm_pools` snapshots refresh on retry until retirement is confirmed,
-    // while `preserve_existing_sizing` keeps a guard snapshot's sizing immutable.
-    let saved_cfg = |slots: u32, twin: Option<Uuid>| {
-        let raw = manual_pool(P_SRC, R_SRC, H_CODE, true, (slots, 0, slots));
-        let row: WarmPoolConfigResponse = serde_json::from_value(raw).unwrap();
-        to_saved_config(&row, twin).unwrap()
+    // Guard-snapshot entries keep their sizing immutable; pending retirement entries refresh on
+    // retry until retirement is confirmed; unobserved releases fail closed.
+    let mut unobs_row: WarmPoolConfigResponse =
+        serde_json::from_value(manual_pool(P_TWIN, R_CUR, H_CODE, true, (4, 0, 4))).unwrap();
+    unobs_row.template_release_id = Uuid::from_u128(0xdeadbeef);
+    let unobs_state = UpgradeState {
+        campaign: CampaignRollbackState {
+            source_environments: vec![e0],
+            baseline: state.campaign.baseline.clone(),
+            twin_release_ids: vec![],
+        },
+        ..UpgradeState::new(&cluster)
     };
-    let mut saved_list = Vec::new();
+    let unobs_orig = classify(&[unobs_row], &unobs_state, (1, 0, 1), (true, true));
+    assert_ne!(unobs_orig[&uuid(P_TWIN)], PoolOrigin::TargetTwin);
+
+    let raw_row = |id: &str, slots: u32, enabled: bool| -> WarmPoolConfigResponse {
+        serde_json::from_value(manual_pool(id, R_SRC, H_CODE, enabled, (slots, 0, slots))).unwrap()
+    };
+    assert!(
+        !to_saved_config(&raw_row(P_SRC, 2, false), None)
+            .unwrap()
+            .enabled
+    );
+
+    let mut saved_list = vec![SavedWarmPoolConfig::try_from(raw_row(P_SRC, 4, true)).unwrap()];
     assert!(record_saved_warm_pools(
         &mut saved_list,
-        [saved_cfg(4, None)],
-        false
-    ));
-    assert!(record_saved_warm_pools(
-        &mut saved_list,
-        [saved_cfg(6, Some(uuid(P_TWIN)))],
-        true
+        [to_saved_config(&raw_row(P_SRC, 6, true), Some(uuid(P_TWIN))).unwrap()],
     ));
     assert_eq!(saved_list[0].target_ready_slots, 4);
+    assert!(!saved_list[0].pending_retirement);
     assert_eq!(saved_list[0].replacement_twin_pool_id, Some(uuid(P_TWIN)));
+
     assert!(record_saved_warm_pools(
         &mut saved_list,
-        [saved_cfg(8, Some(uuid(P_TWIN)))],
-        false
+        [to_saved_config(&raw_row(P_POST, 3, true), None).unwrap()],
     ));
-    assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_SRC)]));
+    assert!(saved_list[1].pending_retirement);
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [to_saved_config(&raw_row(P_POST, 8, true), Some(uuid(P_TWIN))).unwrap()],
+    ));
+    assert_eq!(saved_list[1].target_ready_slots, 8);
+    assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_POST)]));
+    assert!(saved_list[1].retired && !saved_list[1].pending_retirement);
     assert!(!record_saved_warm_pools(
         &mut saved_list,
-        [saved_cfg(1, Some(uuid(P_TWIN)))],
-        false
+        [to_saved_config(&raw_row(P_POST, 1, true), Some(uuid(P_TWIN))).unwrap()],
     ));
-    assert_eq!(saved_list[0].target_ready_slots, 8);
+    assert_eq!(saved_list[1].target_ready_slots, 8);
 
     // Unverified disabled manual pool with open slots counts toward open_retired_slots.
     let unv_disabled: Vec<WarmPoolConfigResponse> =
@@ -321,6 +340,7 @@ struct WarmPoolMock {
     pools: Vec<Value>,
     pool_polls: Vec<Vec<Value>>,
     retired_calls: Vec<String>,
+    put_pools: Vec<Value>,
     retire_status: Option<StatusCode>,
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
@@ -405,6 +425,10 @@ fn mock_app(state: SharedMock) -> Router {
             get(|State(s): State<SharedMock>| async move { Json(s.lock().await.releases.clone()) }),
         )
         .route(
+            "/admin/api/v1/warm-pool-policies",
+            get(|| async { Json(json!([])) }).put(|| async { StatusCode::OK }),
+        )
+        .route(
             "/admin/api/v1/warm-pools",
             get(|State(s): State<SharedMock>| async move {
                 let mut g = s.lock().await;
@@ -414,7 +438,13 @@ fn mock_app(state: SharedMock) -> Router {
                     g.pool_polls.remove(0)
                 };
                 Json(out)
-            }),
+            })
+            .put(
+                |State(s): State<SharedMock>, Json(body): Json<Value>| async move {
+                    s.lock().await.put_pools.push(body);
+                    StatusCode::OK
+                },
+            ),
         )
         .route(
             "/admin/api/v1/warm-pools/{id_action}",
@@ -509,16 +539,14 @@ async fn run_holding_state_lock(
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
+async fn spawn_seeded_mock() -> (SharedMock, TempDir, TestCtx, tokio::task::JoinHandle<()>) {
     let mock = Arc::new(Mutex::new(WarmPoolMock::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mock_srv = Arc::clone(&mock);
-    let _server = tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         axum::serve(listener, mock_app(mock_srv)).await.unwrap();
     });
-
     let dir = TempDir::new().unwrap();
     let state_path = dir.path().join("upgrade-state.json");
     let base_url = format!("http://{addr}");
@@ -528,11 +556,9 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
         client,
         state_path,
     };
-
-    // Seed pre-campaign rollback state on disk (as `runtime upgrade campaign` writes).
     let (e0, e1): (EnvironmentReference, EnvironmentReference) =
         (E0.parse().unwrap(), E1.parse().unwrap());
-    let store = UpgradeStateStore::new(
+    UpgradeStateStore::new(
         Some(&ctx.state_path),
         ClusterIdentity {
             id: uuid(CLUSTER_ID),
@@ -540,22 +566,28 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
         },
         false,
     )
+    .unwrap()
+    .update_for_target(e1, None, |st| {
+        st.campaign.source_environments = vec![e0];
+        st.campaign.baseline = Some(PreCampaignBaseline {
+            exclusively_on_sources: true,
+            non_target_releases: Some(1),
+            release_ids: vec![uuid(R_SRC)],
+            pool_ids: vec![uuid(P_SRC)],
+            build_keys: vec![format!("code@{}", H_CODE.trim_start_matches("sha256:"))],
+        });
+        st.campaign.twin_release_ids = vec![uuid(R_TWIN)];
+        st.created_warm_pool_ids = vec![uuid(P_TWIN)];
+        true
+    })
     .unwrap();
-    store
-        .update_for_target(e1, None, |st| {
-            st.campaign.source_environments = vec![e0];
-            st.campaign.baseline = Some(PreCampaignBaseline {
-                exclusively_on_sources: true,
-                non_target_releases: Some(1),
-                release_ids: vec![uuid(R_SRC)],
-                pool_ids: vec![uuid(P_SRC)],
-                build_keys: vec![format!("code@{}", H_CODE.trim_start_matches("sha256:"))],
-            });
-            st.campaign.twin_release_ids = vec![uuid(R_TWIN)];
-            st.created_warm_pool_ids = vec![uuid(P_TWIN)];
-            true
-        })
-        .unwrap();
+    (mock, dir, ctx, server)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
+    let (mock, _dir, ctx, _server) = spawn_seeded_mock().await;
 
     // Unready and zero-capacity twins are refused; `--allow-twinless-disable --dry-run` succeeds.
     let src_manual = manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4));
@@ -671,4 +703,45 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
         let (_, out) = ctx.upgrade_err(&t_cmd, "drain gate timed out").await;
         assert!(out.contains("lost readiness"), "{out}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
+    let (mock, _dir, ctx, _server) = spawn_seeded_mock().await;
+
+    // Failed `:retire` writes a pending entry at pre-resize sizing (4 slots).
+    mock.lock().await.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
+    assert!(matches!(
+        ctx.err("retire-warm-pools").await,
+        CliError::Unsupported(_)
+    ));
+    let pending = &ctx.read_state()["saved_warm_pools"][0];
+    assert_eq!(pending["target_ready_slots"], 4);
+    assert_eq!(pending["pending_retirement"], true);
+
+    // Operator resizes source pool (4 -> 7) and runs `guards snapshot` -> `guards restore-pools`.
+    mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
+    let sp = ctx.state_path.to_str().unwrap();
+    let snap = upgrade_cmd_with_state(&format!("guards snapshot --state-file {sp}"), None);
+    ctx.client.runtime_command(snap).await.unwrap();
+    let snapped = &ctx.read_state()["saved_warm_pools"][0];
+    assert_eq!(snapped["target_ready_slots"], 7);
+    assert!(snapped.get("pending_retirement").is_none());
+    assert_eq!(snapped["replacement_twin_pool_id"], P_TWIN);
+
+    let restore = upgrade_cmd_with_state(&format!("guards restore-pools --state-file {sp}"), None);
+    ctx.client.runtime_command(restore).await.unwrap();
+    let restored = mock.lock().await.put_pools.clone();
+    let src_put = restored
+        .iter()
+        .find(|p| p["template_release_id"] == R_SRC)
+        .unwrap();
+    assert_eq!(src_put["target_ready_slots"], 7);
+
+    // Live `--skip-drain-gate` omits stale pre-retirement `open_retired_slots` from report output.
+    mock.lock().await.retire_status = None;
+    let skipped = ctx.json("retire-warm-pools --skip-drain-gate").await;
+    assert!(skipped.get("open_retired_slots").is_none());
+    assert_eq!(skipped["drain_verified"], false);
 }
