@@ -182,8 +182,8 @@ pub(crate) enum RuntimeCommands {
         #[command(subcommand)]
         command: RuntimeCampaignCommands,
     },
-    /// Verify runtime upgrade readiness and manage local per-cluster rollback
-    /// state.
+    /// Verify runtime upgrade readiness, manage local per-cluster rollback
+    /// state, and run 0-day containment (`block`, `watch-population`).
     Upgrade {
         #[command(subcommand)]
         command: RuntimeUpgradeCommands,
@@ -240,6 +240,13 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Block one or more vulnerable environments in cluster policy, capture
+    /// rollback baseline state, and verify runtime-node convergence.
+    Block(crate::runtime::upgrade::block::RuntimeUpgradeBlockArgs),
+    /// Poll `/admin/api/v1/runtime-environments/population` until watched
+    /// environments reach the target population threshold.
+    #[command(name = "watch-population")]
+    WatchPopulation(crate::runtime::upgrade::watch_population::RuntimeUpgradeWatchPopulationArgs),
 }
 
 #[derive(Subcommand)]

@@ -17,9 +17,12 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true, features = ["derive", "env"] }
 comfy-table = { workspace = true }
+futures-util = { workspace = true }
 jiff = { workspace = true }
 pplx-space-admin-protocol = { workspace = true, features = ["serde"] }
+pplx-space-node-drain = { workspace = true, features = ["serde"] }
 pplx-space-node-model = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
 pplx-space-template-model = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
