@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 use super::{
     UpgradeStateStore,
-    guards::{GUARD_TAG_PREFIX, extract_twin_original_release_id, has_non_digest_tags},
+    guards::{
+        GUARD_TAG_PREFIX, extract_twin_original_release_id, has_non_digest_tags,
+        is_non_pool_delete_conflict,
+    },
     records::{PendingBuildJob, SavedWarmPoolConfig, SavedWarmPoolPolicy, WireWarmPoolPolicy},
     state::UpgradeState,
 };
@@ -138,6 +141,15 @@ fn cli_origin_flags_and_warm_pool_restore_projections() {
     assert_eq!(own, WarmPoolConfigOwner::Autoscaler);
     let msg = format!("cannot tag twin {R_TWIN}; tag its original release {R_SEED} instead");
     assert_eq!(extract_twin_original_release_id(&msg), Some(uid(R_SEED)));
+    assert!(is_non_pool_delete_conflict(
+        "template release is missing, still tagged latest, or serving a tag on its other spelling"
+    ));
+    assert!(is_non_pool_delete_conflict(
+        "template release has twins bound to other environments; delete them first"
+    ));
+    assert!(!is_non_pool_delete_conflict(
+        "template release is still referenced"
+    ));
     let raw_wp = wp_row(0, true, (2, 512), false, "manual");
     let saved_wp = SavedWarmPoolConfig::try_from(
         serde_json::from_value::<WarmPoolConfigResponse>(raw_wp).unwrap(),

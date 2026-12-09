@@ -186,6 +186,7 @@ pub(super) fn api_error(status: u16, body: String) -> CliError {
     CliError::Api { status, body }
 }
 
+#[cfg(test)]
 pub(super) fn has_non_digest_tags(tags: &[String], release_digest: &ContentHash) -> bool {
     has_non_digest_tags_except(tags, release_digest, &BTreeSet::new())
 }
@@ -217,6 +218,12 @@ pub(super) fn error_is_retryable_conflict(body: &str) -> bool {
         .ok()
         .and_then(|value| value.get("retryable")?.as_bool())
         .unwrap_or(false)
+}
+
+pub(super) fn is_non_pool_delete_conflict(body: &str) -> bool {
+    body.contains("still tagged latest")
+        || body.contains("serving a tag on its other spelling")
+        || body.contains("has twins bound to other environments")
 }
 
 pub(super) fn dedup_uuids(ids: &[Uuid]) -> Vec<Uuid> {
@@ -693,18 +700,11 @@ impl AdminClient {
                 && releases.iter().any(|other| {
                     other.id != release.id
                         && other.template_name == release.template_name
-                        && other.content_hash == release.content_hash
+                        && other.raw_hash == release.raw_hash
                         && other.is_spelling_twin(&releases)
                 });
-            let serves_other_tag = release.tags.iter().any(|t| t == "latest")
-                || (!release.is_spelling_twin(&releases)
-                    && releases.iter().any(|other| {
-                        other.id != release.id
-                            && other.template_name == release.template_name
-                            && other.content_hash == release.content_hash
-                            && has_non_digest_tags(&other.tags, &other.content_hash)
-                    }));
-            if has_blocking_twin || serves_other_tag {
+            let tagged_latest = release.tags.iter().any(|t| t == "latest");
+            if is_non_pool_delete_conflict(&delete_conflict) || has_blocking_twin || tagged_latest {
                 return Err(api_error(409, delete_conflict));
             }
             if release
