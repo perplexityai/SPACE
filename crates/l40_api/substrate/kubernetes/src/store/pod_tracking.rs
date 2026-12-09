@@ -733,15 +733,16 @@ impl K8sStore {
             };
             let expected_identity = match guarded_identity {
                 Some(identity) => Some(identity),
-                None => match (
-                    self.active_execution_row(&mut tx, sandbox_id).await?,
-                    self.lock_tracked_pod_in(&mut tx, sandbox_id, generation)
-                        .await?,
-                ) {
-                    (Some(row), Some(locked_pod)) if row.generation == generation => {
-                        Some((row.activation_attempt_id, locked_pod.pod_uid))
-                    }
-                    _ => None,
+                None => match self
+                    .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                    .await?
+                {
+                    Some(locked_pod) => self
+                        .active_execution_row(&mut tx, sandbox_id)
+                        .await?
+                        .filter(|row| row.generation == generation)
+                        .map(|row| (row.activation_attempt_id, locked_pod.pod_uid)),
+                    None => None,
                 },
             };
             if let Some((expected_attempt, expected_uid)) = expected_identity {

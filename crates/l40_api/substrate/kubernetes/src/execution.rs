@@ -2451,13 +2451,13 @@ impl KubernetesSubstrate {
                     // its upgrade in the claim's own transaction, so a claim
                     // with a record is never the drain's to join.
                     if target_state == SandboxLifecycle::Stopped
-                        && self
+                        && !self
                             .store
                             .stopped_runtime_upgrade_claim(sandbox_id)
                             .await?
                             .is_some_and(|claim| {
                                 claim.activation_attempt_id == owner_attempt_id
-                                    && claim.upgrade.is_some()
+                                    && claim.upgrade.is_none()
                             })
                     {
                         return Err(SubstrateError::Unavailable {

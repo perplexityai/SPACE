@@ -800,6 +800,34 @@ impl K8sStore {
             });
         }
 
+        let Some(owner) =
+            pplx_space_sandbox_store::k8s_executions::activation_fence::lock_attempt_owner(
+                &mut tx,
+                sandbox_uuid,
+                generation,
+            )
+            .await
+            .db_context("failed to lock Kubernetes execution before replacement")?
+        else {
+            tx.commit()
+                .await
+                .db_context("failed to commit Kubernetes execution transaction")?;
+            return Ok(None);
+        };
+        let fenced_out = match stopped_upgrade {
+            None => owner.runtime_upgrade_operation_id.is_some(),
+            Some(record) => {
+                activation_attempt.map(|(id, _)| id.as_uuid()) != owner.activation_attempt_id
+                    || owner.runtime_upgrade_operation_id != Some(record.upgrade.operation_id)
+            }
+        };
+        if fenced_out {
+            tx.commit()
+                .await
+                .db_context("failed to commit Kubernetes execution transaction")?;
+            return Ok(None);
+        }
+
         let recovery_in_flight = pplx_space_sandbox_store::k8s_executions::active_in_state(
             &mut tx,
             sandbox_uuid,

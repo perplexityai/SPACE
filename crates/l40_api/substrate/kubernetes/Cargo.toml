@@ -134,7 +134,6 @@ pplx-space-runtime-environment-policy-store = { workspace = true, features = ["t
 pplx-space-rustls-provider = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-sandbox-portability = { workspace = true, features = ["test-support"] }
-pplx-space-sandbox-residency = { workspace = true }
 pplx-space-sandbox-store = { workspace = true, features = ["test-support"] }
 pplx-space-sandbox-teardown = { workspace = true, features = ["test-support"] }
 pplx-space-sandbox-test-fixtures = { workspace = true }
