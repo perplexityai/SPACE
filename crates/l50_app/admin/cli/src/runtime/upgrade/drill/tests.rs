@@ -173,7 +173,17 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
         }
         ("GET", "/runtime-environments") => {
             assert_ne!(g.fault, "policy_down");
-            json!({ "generation": 2, "default_environment_ref": g.default_env, "legacy_unbound_allowed": false, "environments": [{ "environment_ref": E0, "state": "allowed", "is_default": g.default_env == Some(E0) }, { "environment_ref": E1, "state": g.e1_state, "is_default": g.default_env == Some(E1) }] })
+            let pol_gen = if g.fault == "pol_bump_final" && g.wake_count >= 2 {
+                3
+            } else {
+                2
+            };
+            let def = if g.fault == "pol_def_seed" && g.bld.0 {
+                Some(E0)
+            } else {
+                g.default_env
+            };
+            json!({ "generation": pol_gen, "default_environment_ref": def, "legacy_unbound_allowed": false, "environments": [{ "environment_ref": E0, "state": "allowed", "is_default": def == Some(E0) }, { "environment_ref": E1, "state": g.e1_state, "is_default": def == Some(E1) }] })
         }
         ("GET", "/runtime-environments/population") => {
             let z = json!({ "sandboxes": 0, "sandboxes_by_lifecycle": {}, "template_releases": 0 });
@@ -240,6 +250,9 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
             let ror = rel_row(ORIG_ID, INC_HASH, torig, &[], 20);
             let r12 = rel_row(&u("12"), INC_HASH, vec![], &[2, 4], 21);
             let mut rows = vec![r17, rst, r15, ror, r12];
+            if g.fault == "pol_def_seed" {
+                rows.push(rel_row(&u("9b"), SEED_HASH, vec![], &[], 20));
+            }
             if g.bld.0 && !g.eph.1 {
                 let mut eb = vec![SEED_HASH.strip_prefix("sha256:").unwrap().into()];
                 eb.extend((g.fault == "eph_adopted").then(|| "upgrade-retain-guard-0001".into()));
@@ -355,7 +368,12 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
             st = StatusCode::ACCEPTED;
             sbx_op("op_create")
         }
-        ("GET", "/sandboxes/sbx_55") => json!({ "id": "sbx_55", "active_node_id": g.current_node }),
+        ("GET", "/sandboxes/sbx_55") => json!({
+            "id": "sbx_55",
+            "active_node_id": g.current_node,
+            "content_hash": SEED_HASH,
+            "runtime": "firecracker"
+        }),
         ("POST", "/sandboxes/sbx_55:force-suspend") => {
             let suf = ["61", "62"][usize::from(!g.snapshots.is_empty())];
             let sid = format!("01900000-0000-7000-8000-0000000000{suf}");
@@ -365,7 +383,9 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
         }
         ("POST", "/sandboxes/sbx_55:force-wake") => {
             (g.wake_count, st) = (g.wake_count + 1, StatusCode::ACCEPTED);
-            if g.worker_a_cordoned || (g.wake_count == 1 && g.fault == "migrate_wake1") {
+            if (g.worker_a_cordoned && g.fault != "still_on")
+                || (g.wake_count == 1 && g.fault == "migrate_wake1")
+            {
                 g.current_node = WORKER_B.into();
             }
             let fail = usize::from(g.wake_count == 2 && g.fault == "wake2_fail");
@@ -420,6 +440,12 @@ async fn mock_api(State(s): MockSt, h: HeaderMap, m: Method, uri: Uri, body: Byt
             worker_json(WORKER_A, "worker-a", g.managed_by, g.worker_a_cordoned)
         }
         ("POST", p) if p.starts_with(&format!("/nodes/{WORKER_A}:")) => {
+            if p.ends_with(":cordon") && g.fault == "cordon_409" {
+                return err_resp(StatusCode::CONFLICT, "cordon_rejected", false);
+            }
+            if p.ends_with(":cordon") && g.fault == "cordon_503" {
+                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "cordon_unavailable", true);
+            }
             g.worker_a_cordoned = p.ends_with(":cordon");
             return StatusCode::OK.into_response();
         }
@@ -746,6 +772,49 @@ async fn pending_build_and_sandbox_recovery_preserve_journal() {
         set_pb(&fk(), Some(vec![]));
         assert!(run_drill(&c, sp, &co).await.is_ok() && mock.lock().await.eph.1);
         assert!(mock.lock().await.pol.0 == [1, 2] && store.reset().unwrap());
+    })
+    .await;
+}
+#[tokio::test]
+async fn cordon_errors_still_on_and_policy_drift_guards() {
+    let (dir, mock0) = (tempfile::tempdir().unwrap(), DrillMock::new("cordon_409"));
+    let (cid, mock) = (mock0.cluster_id, Arc::new(Mutex::new(mock0)));
+    with_server(admin_app(Arc::clone(&mock)), |c| async move {
+        let sp = &dir.path().join("guards.json");
+        let flags = format!("--environment {E1} --poll-interval 0.005s");
+        let store = test_store(sp, cid);
+        assert_drill_err(&c, sp, &flags, "cordon_rejected").await;
+        assert!(load_drill(&store).cordoned_node_ids.is_empty());
+
+        reset_mock(&mock, "cordon_503").await;
+        let short = format!("{flags} --operation-timeout 0.2s");
+        assert_drill_err(&c, sp, &short, "did not settle").await;
+        assert_eq!(
+            load_drill(&store).cordoned_node_ids,
+            vec![WORKER_A.parse::<Uuid>().unwrap()]
+        );
+        mock.lock().await.fault = "";
+        let _ = run_drill(&c, sp, &format!("{flags} --cleanup-only --uncordon-nodes"))
+            .await
+            .unwrap();
+        assert!(load_drill(&store).is_empty());
+
+        for (flt, msg, def_e1) in [
+            ("still_on", "still on", false),
+            ("pol_bump_final", "policy changed during drill", false),
+            (
+                "pol_def_seed",
+                "policy default changed during seed build",
+                true,
+            ),
+        ] {
+            reset_mock(&mock, flt).await;
+            if def_e1 {
+                mock.lock().await.default_env = Some(E1);
+            }
+            assert_drill_err(&c, sp, &flags, msg).await;
+            assert!(load_drill(&store).is_empty());
+        }
     })
     .await;
 }
