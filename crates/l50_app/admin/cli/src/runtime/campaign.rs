@@ -16,30 +16,36 @@ use crate::{
 /// `POST /runtime-upgrade-campaigns`'s body. An option left unset isn't
 /// sent, so the server's default applies.
 #[derive(Debug, Serialize)]
-struct StartBody {
-    kind: &'static str,
-    from_environment_ref: String,
-    to_environment_ref: String,
+pub(super) struct StartBody {
+    pub(super) kind: &'static str,
+    pub(super) from_environment_ref: String,
+    pub(super) to_environment_ref: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    canary_size: Option<u64>,
-    max_in_flight_per_cluster: u64,
+    pub(super) canary_size: Option<u64>,
+    pub(super) max_in_flight_per_cluster: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_in_flight_per_node: Option<u64>,
-    failure_budget: u64,
-    include_running: bool,
-    reason: String,
+    pub(super) max_in_flight_per_node: Option<u64>,
+    pub(super) failure_budget: u64,
+    pub(super) include_running: bool,
+    pub(super) reason: String,
 }
 
 /// The command that shows whether a campaign write landed.
-const CAMPAIGN_CHECK: &str = "runtime campaign list";
+pub(super) const CAMPAIGN_CHECK: &str = "runtime campaign list";
 
-#[derive(Debug, Deserialize)]
-struct ItemCounts {
-    pending: u64,
-    in_flight: u64,
-    done: u64,
-    failed: u64,
-    skipped: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct ItemCounts {
+    pub(super) pending: u64,
+    pub(super) in_flight: u64,
+    pub(super) done: u64,
+    pub(super) failed: u64,
+    pub(super) skipped: u64,
+}
+
+impl ItemCounts {
+    pub(super) const fn total(self) -> u64 {
+        self.pending + self.in_flight + self.done + self.failed + self.skipped
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,10 +73,10 @@ struct Campaign {
     held: Option<Held>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Held {
-    reason: String,
-    detail: String,
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Held {
+    pub(super) reason: String,
+    pub(super) detail: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,8 +92,8 @@ impl Paged for CampaignPage {
 }
 
 #[derive(Debug, Deserialize)]
-struct StartResponse {
-    id: Uuid,
+pub(super) struct StartResponse {
+    pub(super) id: Uuid,
     phase: String,
     generation: u64,
 }
@@ -101,7 +107,7 @@ struct PhaseResponse {
     draining: u64,
 }
 
-fn campaigns_url(base_url: &str, suffix: &str) -> String {
+pub(super) fn campaigns_url(base_url: &str, suffix: &str) -> String {
     format!("{base_url}{ADMIN_API_PREFIX}/runtime-upgrade-campaigns{suffix}")
 }
 

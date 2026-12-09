@@ -6,7 +6,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 mod upgrade_args;
-pub(crate) use upgrade_args::RuntimeUpgradeRetireWarmPoolsArgs;
+pub(crate) use upgrade_args::{RuntimeUpgradeCampaignArgs, RuntimeUpgradeRetireWarmPoolsArgs};
 
 /// Operator-facing SPACE CLI. The current command set is a thin wrapper over
 /// the `/admin/api/v1/...` surface (node drain / terminate / list); more SPACE
@@ -243,6 +243,9 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Start or attach template twin campaigns (`canary` -> `rolling` ->
+    /// `completed`), enforcing failure budgets and recording rollback state.
+    Campaign(RuntimeUpgradeCampaignArgs),
     /// Retire pre-upgrade warm-pool configs without cascading to active target
     /// twins, then wait for unclaimed retired warm slots to drain to 0.
     #[command(name = "retire-warm-pools")]
@@ -345,7 +348,7 @@ pub(crate) struct PhaseChange {
 /// The kinds `POST /runtime-upgrade-campaigns` accepts. The server owns the
 /// vocabulary; this copy lists them in `--help` and refuses a misspelled one
 /// before anything is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeCampaignKindArg {
     Templates,

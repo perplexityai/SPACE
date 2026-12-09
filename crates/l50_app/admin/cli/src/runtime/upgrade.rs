@@ -17,6 +17,7 @@ use crate::{
     cli::RuntimeUpgradeCommands,
 };
 
+mod campaign;
 pub(crate) mod guards;
 mod records;
 mod rollback;
@@ -442,6 +443,7 @@ impl AdminClient {
                     .await
             }
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
+            RuntimeUpgradeCommands::Campaign(args) => self.upgrade_campaign_command(args).await,
             RuntimeUpgradeCommands::RetireWarmPools(args) => {
                 self.upgrade_retire_warm_pools_command(args).await
             }
@@ -1149,6 +1151,8 @@ fn render_preflight_report(report: &PreflightReport) -> String {
     out
 }
 
+#[cfg(test)]
+mod campaign_tests;
 #[cfg(test)]
 mod guards_tests;
 #[cfg(test)]
