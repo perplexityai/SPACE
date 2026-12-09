@@ -45,7 +45,7 @@ fn reads_real_tables_and_leaves_drift_alone() {
                 host,
                 Arc::new(nft),
                 |_, _| None,
-                SWEEP_BUDGET,
+                SWEEP,
             ))
             .unwrap()
     });

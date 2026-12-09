@@ -370,6 +370,10 @@ fn evidence_is_the_observation_in_the_reports_terms() {
             revision_id: Uuid::from_u128(12),
             census: observe::Census { gaps },
             slots,
+            reread: 0,
+            passes: 0,
+            stop: observe::Stop::Converged,
+            provisional: 0,
         }),
     };
 

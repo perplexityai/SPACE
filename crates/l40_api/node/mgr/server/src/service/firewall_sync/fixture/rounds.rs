@@ -20,7 +20,7 @@ use crate::proto::{
     FirewallRulesSlotReason,
 };
 use crate::slot_pool::firewall_rules::observe::{
-    Apply, CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
+    Apply, CensusGap, Failure, Refusal, SWEEP, SlotEvidence, SlotOutcome, Unknown,
 };
 use crate::slot_pool::{FirewallObservation, NetworkPool, NotRunnable, SlotTarget};
 
@@ -238,13 +238,14 @@ impl FirewallSync {
                             host,
                             nft,
                             applying,
-                            SWEEP_BUDGET,
+                            SWEEP,
                         )
                         .await
                 }
                 Ok(None) => Err(Refusal::Assignment(NotRunnable::NoAssignment)),
                 Err(unavailable) => Err(Refusal::Assignment(unavailable.into())),
             };
+            summarize(round, &answer);
             // Released before the answer, so its callers see the watermark it leaves.
             sweeping.observed = answer.is_ok();
             drop(sweeping);
@@ -291,6 +292,65 @@ impl FirewallSync {
         let refused = wanted.refused.get(&slot_id);
         refused.and_then(|(_, error)| error.clone().map(Apply::Refused))
     }
+}
+
+/// How many gaps a round's line names.
+const GAPS_LOGGED: usize = 8;
+
+/// One line per round: how many gaps of each kind and slots of each outcome
+/// its census left, so a round that can't prove shows why without the slots.
+fn summarize(round: u64, answer: &Result<FirewallObservation, Refusal>) {
+    let observation = match answer {
+        Ok(observation) => observation,
+        Err(refusal) => {
+            tracing::info!(round, %refusal, "firewall census refused");
+            return;
+        }
+    };
+    let gaps = |kind: fn(&CensusGap) -> bool| {
+        observation
+            .census
+            .gaps
+            .iter()
+            .filter(|gap| kind(gap))
+            .count()
+    };
+    let slots = |outcome: &dyn Fn(&SlotOutcome) -> bool| {
+        (observation.slots.iter())
+            .filter(|slot| outcome(&slot.outcome))
+            .count()
+    };
+    let unknown = |reason| slots(&|outcome| *outcome == SlotOutcome::Unknown(reason));
+    // The first few, so a census that didn't converge names where.
+    let first_gaps: Vec<_> = (observation.census.gaps.iter().take(GAPS_LOGGED))
+        .map(|gap| match gap {
+            CensusGap::InventoryFailed => "inventory_failed".to_owned(),
+            CensusGap::Missing { slot_id } => format!("{slot_id}:missing"),
+            CensusGap::Unread { slot_id } => format!("{slot_id}:unread"),
+        })
+        .collect();
+    tracing::info!(
+        round,
+        generation = observation.generation,
+        complete = observation.census.complete(),
+        reread = observation.reread,
+        passes = observation.passes,
+        stop = ?observation.stop,
+        provisional = observation.provisional,
+        first_gaps = first_gaps.join(","),
+        inventory_failed = gaps(|gap| matches!(gap, CensusGap::InventoryFailed)),
+        missing = gaps(|gap| matches!(gap, CensusGap::Missing { .. })),
+        unread = gaps(|gap| matches!(gap, CensusGap::Unread { .. })),
+        verified = slots(&|outcome| matches!(outcome, SlotOutcome::Verified)),
+        applying = slots(&|outcome| matches!(outcome, SlotOutcome::Applying)),
+        failed = slots(&|outcome| matches!(outcome, SlotOutcome::Failed(_))),
+        ineligible = unknown(Unknown::Ineligible),
+        namespace_missing = unknown(Unknown::NamespaceMissing),
+        namespace_unreadable = unknown(Unknown::NamespaceUnreadable),
+        table_unreadable = unknown(Unknown::TableUnreadable),
+        unconfirmed = unknown(Unknown::Unconfirmed),
+        "firewall census taken"
+    );
 }
 
 /// Resolves to what the round's sweep sends, or `Unfinished` once it can't.
