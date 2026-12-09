@@ -157,9 +157,15 @@ impl SavedWarmPoolPolicy {
     }
 }
 
+fn default_fc_runtime() -> String {
+    "fc".to_string()
+}
+
 /// Wire representation returned by `GET /admin/api/v1/warm-pool-policies`.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct WireWarmPoolPolicy {
+    #[serde(default = "default_fc_runtime")]
+    pub(super) runtime: String,
     pub(super) template_name: TemplateName,
     pub(super) vcpu: u32,
     pub(super) memory_mib: u32,

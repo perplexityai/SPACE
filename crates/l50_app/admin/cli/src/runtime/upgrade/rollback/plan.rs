@@ -6,19 +6,20 @@ use jiff::Timestamp;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_template_model::{TemplateBuildJobState, TemplateName, TemplateTag};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::report::{
-    CampaignRollbackEntry, PolicyRollbackReport, PolicyStepReport, RollbackOutcome,
-    TagRollbackEntry, WireCampaign,
+    CampaignRollbackEntry, CandidateFenceEntry, PolicyRollbackReport, PolicyStepReport,
+    RollbackOutcome, TagRollbackEntry, WarmPoolPolicyRollbackEntry, WireCampaign,
 };
 use crate::{
-    admin_client::{CliError, WarmPoolConfigResponse},
+    admin_client::{CliError, WarmPoolConfigOwner, WarmPoolConfigResponse},
     cli::RuntimeCampaignKindArg,
     runtime::upgrade::{
         Paged, PolicyEnvironmentState, SavedPolicySnapshot, UpgradePolicy, UpgradeState,
         describe_legacy,
-        records::{SavedTemplateTag, SavedWarmPoolConfig},
+        records::{SavedTemplateTag, SavedWarmPoolConfig, SavedWarmPoolPolicy, WireWarmPoolPolicy},
     },
 };
 
@@ -786,4 +787,152 @@ impl CandidatePoolScope {
             allow_candidate_fences: camp_scope.allow_candidate_fences,
         }
     }
+}
+
+fn build_candidate_fence_body(
+    release_id: Uuid,
+    template_name: &TemplateName,
+    vcpu: u32,
+    memory_mib: u32,
+    disk_mib: Option<u32>,
+) -> Value {
+    json!({
+        "template_release_id": release_id,
+        "template_name": template_name.as_str(),
+        "vcpu": vcpu,
+        "memory_mib": memory_mib,
+        "disk_mib": disk_mib,
+        "reset_disk_to_template_default": false,
+        "target_ready_slots": 0,
+        "refill_per_tick": 1,
+        "max_warming_slots": 1,
+        "enabled": false,
+        "encryptable": false,
+    })
+}
+
+pub(super) fn plan_candidate_pool_fences<'a>(
+    allow_fences: bool,
+    standalone_releases: impl IntoIterator<Item = (Uuid, &'a TemplateName)>,
+    live_pools: &[WarmPoolConfigResponse],
+    retired_or_planned_ids: &BTreeSet<Uuid>,
+    effective_policies: &[SavedWarmPoolPolicy],
+    live_policies: &[WireWarmPoolPolicy],
+) -> Vec<CandidateFenceEntry> {
+    if !allow_fences {
+        return Vec::new();
+    }
+    let saved_by_key: BTreeMap<(&TemplateName, u32, u32), &SavedWarmPoolPolicy> =
+        effective_policies
+            .iter()
+            .map(|p| ((&p.template_name, p.vcpu, p.memory_mib), p))
+            .collect();
+    let mut out = Vec::new();
+    for (rel_id, tpl_name) in standalone_releases {
+        let mut shapes: BTreeMap<(u32, u32), Option<u32>> = BTreeMap::new();
+        for p in effective_policies
+            .iter()
+            .filter(|p| p.enabled && &p.template_name == tpl_name)
+        {
+            shapes.insert((p.vcpu, p.memory_mib), p.disk_mib);
+        }
+        for lp in live_policies
+            .iter()
+            .filter(|lp| lp.runtime == "fc" && lp.enabled && &lp.template_name == tpl_name)
+        {
+            let key = (&lp.template_name, lp.vcpu, lp.memory_mib);
+            if !saved_by_key.get(&key).is_some_and(|s| !s.enabled) {
+                shapes
+                    .entry((lp.vcpu, lp.memory_mib))
+                    .or_insert(lp.disk_mib);
+            }
+        }
+        for ((vcpu, memory_mib), disk_mib) in shapes {
+            let already_fenced = live_pools.iter().any(|p| {
+                !p.encryptable
+                    && p.managed_by == WarmPoolConfigOwner::Manual
+                    && (p.template_release_id, p.vcpu, p.memory_mib) == (rel_id, vcpu, memory_mib)
+                    && ((!p.enabled && p.target_ready_slots == 0)
+                        || retired_or_planned_ids.contains(&p.id))
+            });
+            let outcome = planned_or_unchanged(!already_fenced);
+            let upsert = (!already_fenced)
+                .then(|| build_candidate_fence_body(rel_id, tpl_name, vcpu, memory_mib, disk_mib));
+            out.push(CandidateFenceEntry {
+                template_release_id: rel_id,
+                template_name: tpl_name.clone(),
+                vcpu,
+                memory_mib,
+                disk_mib,
+                outcome,
+                upsert,
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn find_matching_live_pool<'a>(
+    saved: &SavedWarmPoolConfig,
+    live_pools: &'a [WarmPoolConfigResponse],
+) -> Option<&'a WarmPoolConfigResponse> {
+    let shape = pool_shape(saved);
+    live_pools
+        .iter()
+        .find(|p| !saved.id.is_nil() && p.id == saved.id)
+        .or_else(|| live_pools.iter().find(|p| live_pool_shape(p) == shape))
+}
+
+pub(super) fn matches_saved_warm_pool(
+    saved: &SavedWarmPoolConfig,
+    require_manual: bool,
+    live_pools: &[WarmPoolConfigResponse],
+) -> bool {
+    find_matching_live_pool(saved, live_pools)
+        .is_some_and(|live| saved.matches_live(live, require_manual))
+}
+
+pub(super) fn plan_warm_pool_policies(
+    saved_policies: &[SavedWarmPoolPolicy],
+    live_policies: &[WireWarmPoolPolicy],
+) -> Vec<WarmPoolPolicyRollbackEntry> {
+    saved_policies
+        .iter()
+        .map(|saved| {
+            let live = live_policies.iter().find(|p| {
+                p.runtime == "fc"
+                    && (&p.template_name, p.vcpu, p.memory_mib)
+                        == (&saved.template_name, saved.vcpu, saved.memory_mib)
+            });
+            let matches = live.is_some_and(|l| {
+                l.clone()
+                    .into_saved()
+                    .ok()
+                    .is_some_and(|live_saved| saved.matches_live(&live_saved))
+            });
+            WarmPoolPolicyRollbackEntry {
+                saved: saved.clone(),
+                outcome: planned_or_unchanged(!matches),
+                upsert: (!matches).then(|| saved.to_upsert_body()),
+                defer_until_fenced: saved.enabled,
+            }
+        })
+        .collect()
+}
+
+const TWIN_ORIGINAL_MARKER: &str = "tag its original release ";
+
+pub(super) fn extract_twin_original_id(body: &str) -> Option<Uuid> {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let text = parsed
+        .as_ref()
+        .and_then(|v| v.get("message").or_else(|| v.get("error")))
+        .and_then(Value::as_str)
+        .unwrap_or(body);
+    let token = text
+        .split_once(TWIN_ORIGINAL_MARKER)?
+        .1
+        .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+        .next()?;
+    Uuid::parse_str(token).ok()
 }
