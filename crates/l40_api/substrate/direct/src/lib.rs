@@ -88,6 +88,16 @@
 //!   `StartRequest` carries those fields. A readiness wait still blocks on
 //!   start. Default shapes and disk-only overrides can use one-shot create,
 //!   whose `CreateRequest` forwards disk size as `rootfs_size_mb`.
+//! - Execution-less node-held orphan census and settlement
+//!   (`list_node_held_executionless_sandboxes`,
+//!   `verify_node_held_execution_absent`,
+//!   `prepare_node_held_teardown_suspend`, `finish_node_held_settlement` in
+//!   `node_hold.rs`): lists Direct rows expecting a live execution without a
+//!   registered active worker while `sandbox_observed_states` still reports a
+//!   holding node, preserves Direct's raced-suspend live-source adoption for
+//!   `started` rows before treating a row as absent, dials the holding
+//!   worker's `PrepareTeardownSuspend(BeginOrJoin)`, and retains route
+//!   provenance before clearing `sandbox_direct_route_identities` once settled.
 //! - No-ops returning `None` or nothing: `list_inventory_nodes` (Postgres is
 //!   the inventory), `retire_fence_mismatch` and `observe_pod_identities`.
 //! - Direct-only: the node registry and the template pull and delete routes in
@@ -166,11 +176,13 @@ use pplx_space_substrate::controller_error::db_contention_error;
 use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
-    ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
+    ExecutionBinding, NodeApiTarget, NodeHeldAbsenceVerdict, NodeHeldExecutionlessSandbox,
+    NodeHeldTeardownSuspend, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
     PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
     RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient, SandboxResources,
-    SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder, connect_worker,
-    node_api_endpoint, substrate_db_error,
+    SubstrateAdapter, SubstrateCapabilities, SubstrateError, TerminatedNodeHeldPod,
+    connect_builder, connect_worker, node_api_endpoint, prepare_teardown_suspend_once,
+    substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use pplx_space_substrate_placement::environment_placement::{
@@ -5091,6 +5103,45 @@ impl SubstrateAdapter for DirectSubstrate {
         // its SQL query.
         Ok(None)
     }
+
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        live_lifecycles: &[&str],
+        pending_lifecycles: &[&str],
+        pending_stale_after: Duration,
+    ) -> Result<Option<Vec<NodeHeldExecutionlessSandbox>>, SubstrateError> {
+        self.list_node_held_executionless_sandboxes_impl(
+            live_lifecycles,
+            pending_lifecycles,
+            pending_stale_after,
+        )
+        .await
+    }
+
+    async fn verify_node_held_execution_absent(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+    ) -> Result<NodeHeldAbsenceVerdict, SubstrateError> {
+        self.verify_node_held_execution_absent_impl(candidate).await
+    }
+
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        rpc_timeout: Duration,
+    ) -> Result<NodeHeldTeardownSuspend, SubstrateError> {
+        self.prepare_node_held_teardown_suspend_impl(candidate, rpc_timeout)
+            .await
+    }
+
+    async fn finish_node_held_settlement(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        terminated_pod_to_clean: Option<&TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError> {
+        self.finish_node_held_settlement_impl(candidate, terminated_pod_to_clean)
+            .await
+    }
 }
 
 /// Direct's answer to any node-pool pin; see the module doc's gap table.
@@ -5109,6 +5160,8 @@ fn ensure_direct_create_supported(fork_disk_restore: bool) -> Result<(), Substra
     }
     Ok(())
 }
+
+mod node_hold;
 
 #[cfg(test)]
 mod tests;

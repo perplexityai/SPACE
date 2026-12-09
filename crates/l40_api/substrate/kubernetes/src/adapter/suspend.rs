@@ -492,27 +492,7 @@ pub(crate) fn published_generation_suspend_artifact(
     response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
     endpoint_addr: &str,
 ) -> Result<PublishedLocalArtifact, SubstrateError> {
-    let artifact = response
-        .published_artifact
-        .ok_or_else(|| SubstrateError::Failed {
-            message: format!(
-                "node-api at {endpoint_addr} reported durable generation suspend without an artifact"
-            ),
-        })?;
-    let origin = pplx_space_sbx_mgr_client::proto::ArtifactOrigin::try_from(artifact.origin)
-        .unwrap_or(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Unspecified);
-    if origin != pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend {
-        return Err(SubstrateError::Failed {
-            message: format!(
-                "node-api at {endpoint_addr} reported durable generation suspend with {origin:?} artifact origin"
-            ),
-        });
-    }
-    PublishedLocalArtifact::from_published(
-        Some(artifact),
-        "generation-bound suspend",
-        ArtifactKind::Full,
-    )
+    pplx_space_substrate::published_generation_suspend_artifact(response, endpoint_addr)
 }
 
 /// What a node's own records say about one execution generation's local
