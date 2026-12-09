@@ -458,13 +458,17 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         }
         let (recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
         assert!(recheck["evacuated"] == false && mock.lock().await.nodes_calls >= 4);
-        assert!(
-            recheck["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"),
-            "recheck={recheck}"
-        );
+        assert!(recheck["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"), "recheck={recheck}");
+
+        // Settled-wave dispatch-time `:cordon` repair also forces a wait inventory recheck via `wave_repaired_cordon`.
+        {
+            let mut g = mock.lock().await;
+            g.uncordon_d_on_nodes_call = None;
+            g.advance_drains_on_poll = false;
+            g.nodes[0].drain_phase = Some("drained");
+            g.nodes[1].cordoned = Some(false);
+        }
+        let (settled_recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
+        assert!(settled_recheck["evacuated"] == false && settled_recheck["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"));
     }).await;
 }
