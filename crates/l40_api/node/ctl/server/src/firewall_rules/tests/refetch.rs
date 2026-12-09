@@ -39,8 +39,9 @@ fn refused() -> Result<node_manager::SyncFirewallRulesResponse, Status> {
 }
 
 /// Catches a refetch that syncs an assignment node-manager already accepted,
-/// which restarts its node-wide pass, and one that drops a pending round's
-/// question or a changed assignment; a wake still syncs everything.
+/// which runs its node-wide pass again once the last run settled, and one
+/// that drops a pending round's question or a changed assignment; a wake
+/// still syncs everything.
 #[tokio::test(start_paused = true)]
 async fn a_refetch_syncs_only_what_node_manager_has_not_accepted() {
     let mut node = Node::refetching();
@@ -160,7 +161,7 @@ async fn only_a_round_about_the_refused_generation_brings_its_sync_forward() {
 /// Catches a refetch that asks an accepted assignment's node-manager about a
 /// round for an earlier generation, as an abort leaves pending: node-manager
 /// answers it with no observation, which forgets the acceptance, so the next
-/// refetch delivers in full and can restart the node-wide pass.
+/// refetch delivers in full and can run the node-wide pass again.
 #[tokio::test(start_paused = true)]
 async fn a_round_about_an_earlier_generation_is_not_asked_of_an_accepted_one() {
     let mut node = Node::refetching();
