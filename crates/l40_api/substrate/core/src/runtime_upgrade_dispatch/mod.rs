@@ -56,6 +56,7 @@ pub struct UpgradeWorkerStatus {
 pub struct UpgradeWorkerPlacement<W> {
     pub sandbox_id: SandboxId,
     pub operation_id: Uuid,
+    pub expected_fence_epoch: u64,
     pub source_worker: Option<W>,
     pub portable: bool,
     pub environment_constrained: bool,
@@ -105,6 +106,13 @@ where
     let unavail = |message| SubErr::Unavailable { message };
     let cur = store::get(pool, sbx).await;
     let cur = cur.map_err(|e| dispatch_store_error("read", &e))?;
+    let cur_ep = cur.as_ref().map_or(0, |r| r.fence_epoch);
+    if cur_ep != q.expected_fence_epoch {
+        return Err(unavail(format!(
+            "sandbox {sbx}'s upgrade fence_epoch moved from {} to {cur_ep}",
+            q.expected_fence_epoch
+        )));
+    }
     if let Some(r) = cur {
         if !r.is_settled() && r.operation_id == op {
             let id = r.node_id;
@@ -214,18 +222,18 @@ fn is_active(r: &Row, c: &GonePodDispatchContext) -> bool {
     match r.checkpoint_id {
         Some(cp) => match c.lifecycle {
             Life::Restoring | Life::Suspended => c.active_checkpoint_id.is_none_or(|a| a == cp),
+            Life::Starting | Life::Stopping | Life::Stopped => {
+                c.published_environment.as_ref() != Some(&r.target_environment_ref)
+            }
             Life::Deleting | Life::Quarantined | Life::Failed => true,
             Life::Created
             | Life::Creating
-            | Life::Starting
             | Life::Started
             | Life::Pausing
             | Life::Paused
             | Life::Resuming
             | Life::Checkpointing
-            | Life::Suspending
-            | Life::Stopping
-            | Life::Stopped => false,
+            | Life::Suspending => false,
         },
         None => match c.lifecycle {
             Life::Deleting | Life::Quarantined | Life::Failed => true,
@@ -269,6 +277,8 @@ async fn settle_with_fence(
     Ok(match cur {
         Some(c)
             if c.operation_id == r.operation_id
+                && c.node_id == r.node_id
+                && c.dispatched_at == r.dispatched_at
                 && c.is_settled()
                 && (!bump || c.fence_epoch > r.fence_epoch) =>
         {
@@ -280,7 +290,7 @@ async fn settle_with_fence(
 
 async fn settle_epoch(pool: impl Executor<'_> + Copy, r: &Row, bump: bool) -> SubRes<Option<u64>> {
     let f = if bump {
-        Fence::BumpEpoch(r.fence_epoch)
+        Fence::bump_for(r)
     } else {
         Fence::KeepEpoch(&r.attempt_id)
     };

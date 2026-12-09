@@ -721,14 +721,16 @@ fn a_malformed_reference_anywhere_in_a_row_fails_with_its_text() {
 
 #[test]
 fn operation_id_at_epoch_preserves_epoch_zero_and_rotates_on_fence_bump() {
-    let sbx = SandboxId::new();
+    let sbx = SandboxId::from_uuid(uuid::uuid!("0193a8f0-1111-7000-8000-000000000001"));
+    let snap = "0193a8f0-2222-7000-8000-000000000002";
     let mv = EnvironmentMove {
         from: e0(),
         to: e1(),
         cause: UpgradeCause::Blocked,
     };
-    let at = |ep| mv.operation_id_at_epoch(sbx, UpgradeActivation::Restore, "subj", ep);
-    let ep0 = mv.operation_id(sbx, UpgradeActivation::Restore, "subj");
-    assert_eq!(at(0), ep0);
+    let at = |ep| mv.operation_id_at_epoch(sbx, UpgradeActivation::Restore, snap, ep);
+    let ep0 = mv.operation_id(sbx, UpgradeActivation::Restore, snap);
+    let legacy = uuid::uuid!("6a12cc6f-9984-51ed-9554-2c9f361230f9");
+    assert_eq!((ep0, at(0)), (legacy, legacy));
     assert!(ep0 != at(1) && at(1) != at(2) && at(1) == at(1));
 }

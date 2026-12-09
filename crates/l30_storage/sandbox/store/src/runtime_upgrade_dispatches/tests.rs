@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{
     InvalidRuntimeUpgradeAttemptId as BadId, NewRuntimeUpgradeDispatch as NewDispatch,
     RuntimeUpgradeAttemptId as AttemptId, RuntimeUpgradeDispatchTargetState as TargetState,
-    SettlementFence::{BumpEpoch, KeepEpoch, KeepEpochIfSandboxUnchanged},
+    SettlementFence::{self as Fence, BumpEpoch, KeepEpoch, KeepEpochIfSandboxUnchanged},
     fence_epoch, get, record_attempt_id, record_dispatch, settle,
 };
 
@@ -60,7 +60,9 @@ async fn lifecycle_preserves_fence_epoch_and_enforces_guards() -> TestResult {
     let pre = || AttemptId::pre_create(Uuid::now_v7());
     let (pre1, pre2, stale) = (pre(), pre(), pre());
     let tgt = (TargetState::Started, env('1'), Some(SnapshotId::new()));
-    let mut d = NewDispatch::pod((sbx, op1, pre1.clone()), (node_a, Some(g(1))), tgt);
+    let mut d = NewDispatch::pod((sbx, op1, pre1.clone()), (node_a, Some(g(1))), tgt, 1);
+    assert_eq!(record_dispatch(&mut *tx, &d).await?, None);
+    d.expected_fence_epoch = 0;
     let r = record_dispatch(&mut *tx, &d).await?.unwrap();
     assert!(r.fence_epoch == 0 && !r.is_settled() && r.attempt_id.known_attempt_uid().is_none());
 
@@ -96,27 +98,56 @@ async fn lifecycle_preserves_fence_epoch_and_enforces_guards() -> TestResult {
     };
     assert_eq!(settle(&mut *tx, sbx, op1, ok_guard).await?, Some(0));
     d.attempt_id = pre2.clone();
-    assert_eq!(
-        record_dispatch(&mut *tx, &d).await?.unwrap().attempt_id,
-        pre2
-    );
+    let r2 = record_dispatch(&mut *tx, &d).await?.unwrap();
+    assert_eq!(r2.attempt_id, pre2);
+    assert!(r2.dispatched_at > r.dispatched_at);
+    // Stale fence acknowledgement for `r` (pre-replacement) must not settle `r2`.
+    assert_eq!(settle(&mut *tx, sbx, op1, Fence::bump_for(&r)).await?, None);
     assert!(!record_attempt_id(&mut *tx, sbx, op1, &pre1, &uid).await?);
     assert_eq!(settle(&mut *tx, sbx, op1, KeepEpoch(&uid)).await?, None);
 
     assert!(record_attempt_id(&mut *tx, sbx, op1, &pre2, &uid2).await?);
-    assert_eq!(settle(&mut *tx, sbx, op2, BumpEpoch(0)).await?, None);
-    assert_eq!(settle(&mut *tx, sbx, op1, BumpEpoch(1)).await?, None);
-    assert_eq!(settle(&mut *tx, sbx, op1, BumpEpoch(0)).await?, Some(1));
-    assert_eq!(settle(&mut *tx, sbx, op1, BumpEpoch(0)).await?, None);
+    let wrong_node = BumpEpoch {
+        node_id: node_b,
+        dispatched_at: r2.dispatched_at,
+        expected_fence_epoch: 0,
+    };
+    assert_eq!(settle(&mut *tx, sbx, op1, wrong_node).await?, None);
+    assert_eq!(
+        settle(&mut *tx, sbx, op2, Fence::bump_for(&r2)).await?,
+        None
+    );
+    let wrong_epoch = BumpEpoch {
+        node_id: node_a,
+        dispatched_at: r2.dispatched_at,
+        expected_fence_epoch: 1,
+    };
+    assert_eq!(settle(&mut *tx, sbx, op1, wrong_epoch).await?, None);
+    assert_eq!(
+        settle(&mut *tx, sbx, op1, Fence::bump_for(&r2)).await?,
+        Some(1)
+    );
+    assert_eq!(
+        settle(&mut *tx, sbx, op1, Fence::bump_for(&r2)).await?,
+        None
+    );
     tx.commit().await?;
 
     let s = get(p, sbx).await?.expect("settled row retained");
     assert!(s.is_settled() && s.fence_epoch == 1 && fence_epoch(p, sbx).await? == 1);
     assert!(s.settled_at.unwrap() >= s.dispatched_at);
+    // Dispatch prepared before the fence-epoch bump (`expected_fence_epoch = 0`) is rejected.
+    assert_eq!(record_dispatch(p, &d).await?, None);
 
-    (d.operation_id, d.node_id) = (op2, node_b);
+    (d.operation_id, d.node_id, d.expected_fence_epoch) = (op2, node_b, 1);
     (d.execution_generation, d.target_environment_ref) = (Some(g(2)), env('2'));
     let next = record_dispatch(p, &d).await?.unwrap();
+    let mut replay_ep1 = d.clone();
+    replay_ep1.attempt_id = AttemptId::new("pod-ep1-replay").unwrap();
+    assert_eq!(
+        record_dispatch(p, &replay_ep1).await?.unwrap().attempt_id,
+        next.attempt_id
+    );
     let s2 = settle(p, sbx, op2, KeepEpoch(&next.attempt_id)).await?;
     assert_eq!((next.fence_epoch, s2), (1, Some(1)));
 

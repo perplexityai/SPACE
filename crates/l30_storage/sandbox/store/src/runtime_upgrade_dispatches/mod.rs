@@ -1,5 +1,9 @@
 //! `sandbox_runtime_upgrade_dispatches`: durable control-plane record of a
 //! sandbox's latest dispatched runtime upgrade across started/stopped targets.
+//!
+//! Lock order when combining tables in one transaction: lock `sandboxes` before
+//! `sandbox_runtime_upgrade_dispatches` (matching `ON DELETE CASCADE` and
+//! [`SettlementFence::KeepEpochIfSandboxUnchanged`]).
 
 use std::{fmt, str::FromStr};
 
@@ -171,11 +175,12 @@ pub struct NewRuntimeUpgradeDispatch {
     pub target_environment_ref: EnvRef,
     pub checkpoint_id: Option<SnapshotId>,
     pub disk_backup_owed: bool,
+    pub expected_fence_epoch: u64,
 }
 
 impl NewRuntimeUpgradeDispatch {
-    /// Build a pod-backed dispatch (`disk_backup_owed = false`).
-    pub fn pod(ids: PodIds, loc: PodLoc, tgt: PodTgt) -> Self {
+    /// Build a pod-backed dispatch (`disk_backup_owed = false`) at `expected_fence_epoch`.
+    pub fn pod(ids: PodIds, loc: PodLoc, tgt: PodTgt, expected_fence_epoch: u64) -> Self {
         Self {
             sandbox_id: ids.0,
             operation_id: ids.1,
@@ -186,6 +191,7 @@ impl NewRuntimeUpgradeDispatch {
             target_environment_ref: tgt.1,
             checkpoint_id: tgt.2,
             disk_backup_owed: false,
+            expected_fence_epoch,
         }
     }
 }
@@ -202,9 +208,25 @@ pub enum SettlementFence<'a> {
         lifecycle: Life,
         sandbox_updated_at: Dt,
     },
-    /// Settle `(sandbox_id, operation_id)` across any attempt after worker
-    /// fencing (`AbandonRuntimeUpgrade`), incrementing `fence_epoch` from `0..`.
-    BumpEpoch(u64),
+    /// Settle the observed dispatch `(node_id, dispatched_at)` across placeholder
+    /// promotion after worker fencing (`AbandonRuntimeUpgrade`), incrementing
+    /// `fence_epoch` from `expected_fence_epoch`.
+    BumpEpoch {
+        node_id: NodeId,
+        dispatched_at: Dt,
+        expected_fence_epoch: u64,
+    },
+}
+
+impl SettlementFence<'_> {
+    /// Construct [`Self::BumpEpoch`] bound to the dispatch snapshot in `row`.
+    pub const fn bump_for(row: &Row) -> Self {
+        Self::BumpEpoch {
+            node_id: row.node_id,
+            dispatched_at: row.dispatched_at,
+            expected_fence_epoch: row.fence_epoch,
+        }
+    }
 }
 
 /// Store error returned by `runtime_upgrade_dispatches` queries.
@@ -214,6 +236,8 @@ pub enum RuntimeUpgradeDispatchStoreError {
     Db(#[from] DbError),
     #[error("sandbox {0} runtime upgrade dispatch row is corrupt: {1}")]
     CorruptRow(SandboxId, String),
+    #[error("sandbox {0} fence_epoch {1} exceeds i64 range")]
+    FenceEpochOverflow(SandboxId, u64),
 }
 
 type Row = RuntimeUpgradeDispatchRow;
@@ -255,23 +279,69 @@ pub async fn fence_epoch(ex: impl Executor<'_>, id: SandboxId) -> StoreRes<u64> 
         .map_or(Ok(0), |v| decode_epoch(id, v))
 }
 
-/// Insert a new dispatch, replace a settled row that doesn't owe a disk backup,
-/// or replay an identical unsettled dispatch (preserving `attempt_id` and `fence_epoch`).
+/// Insert a new dispatch at epoch `0`, replace a settled row at `d.expected_fence_epoch`
+/// that doesn't owe a disk backup, or replay an identical unsettled dispatch at
+/// `d.expected_fence_epoch` (preserving `attempt_id`, `dispatched_at`, and `fence_epoch`).
 pub async fn record_dispatch(ex: impl Executor<'_>, d: &NewRow) -> StoreRes<Option<Row>> {
-    let q = sql!(
-        "INSERT INTO sandbox_runtime_upgrade_dispatches AS cur (sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state, target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, clock_timestamp(), NULL)
-         ON CONFLICT (sandbox_id) DO UPDATE SET operation_id = EXCLUDED.operation_id, node_id = EXCLUDED.node_id, attempt_id = CASE WHEN cur.settled_at IS NULL THEN cur.attempt_id ELSE EXCLUDED.attempt_id END, execution_generation = EXCLUDED.execution_generation, target_state = EXCLUDED.target_state, target_environment_ref = EXCLUDED.target_environment_ref, checkpoint_id = EXCLUDED.checkpoint_id, disk_backup_owed = EXCLUDED.disk_backup_owed, settled_at = NULL, dispatched_at = CASE WHEN cur.settled_at IS NULL THEN cur.dispatched_at ELSE clock_timestamp() END
-          WHERE (cur.settled_at IS NOT NULL AND NOT cur.disk_backup_owed)
-             OR (cur.settled_at IS NULL AND cur.operation_id = EXCLUDED.operation_id AND cur.node_id = EXCLUDED.node_id AND cur.execution_generation IS NOT DISTINCT FROM EXCLUDED.execution_generation AND cur.target_state = EXCLUDED.target_state AND cur.disk_backup_owed = EXCLUDED.disk_backup_owed AND cur.target_environment_ref = EXCLUDED.target_environment_ref AND cur.checkpoint_id IS NOT DISTINCT FROM EXCLUDED.checkpoint_id)
-         RETURNING sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state, target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at"
-    );
-    let q = sqlx::query_as::<_, Row>(q).bind(d.sandbox_id);
-    let q = q.bind(d.operation_id).bind(d.attempt_id.as_str());
-    let q = q.bind(d.node_id).bind(d.execution_generation);
+    let exp = i64::try_from(d.expected_fence_epoch).map_err(|_| {
+        RuntimeUpgradeDispatchStoreError::FenceEpochOverflow(d.sandbox_id, d.expected_fence_epoch)
+    })?;
     let env_s = d.target_environment_ref.to_string();
-    let q = q.bind(d.target_state.as_str()).bind(env_s);
-    let q = q.bind(d.checkpoint_id).bind(d.disk_backup_owed);
-    map_row(d.sandbox_id, q.fetch_optional(ex.into_sqlx()).await)
+    let r = if exp == 0 {
+        let q = sql!(
+            "INSERT INTO sandbox_runtime_upgrade_dispatches AS cur (sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state, target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, clock_timestamp(), NULL)
+             ON CONFLICT (sandbox_id) DO UPDATE SET operation_id = EXCLUDED.operation_id, node_id = EXCLUDED.node_id, attempt_id = CASE WHEN cur.settled_at IS NULL THEN cur.attempt_id ELSE EXCLUDED.attempt_id END, execution_generation = EXCLUDED.execution_generation, target_state = EXCLUDED.target_state, target_environment_ref = EXCLUDED.target_environment_ref, checkpoint_id = EXCLUDED.checkpoint_id, disk_backup_owed = EXCLUDED.disk_backup_owed, settled_at = NULL, dispatched_at = CASE WHEN cur.settled_at IS NULL THEN cur.dispatched_at ELSE GREATEST(clock_timestamp(), cur.settled_at + INTERVAL '1 microsecond') END
+              WHERE cur.fence_epoch = 0
+                AND ((cur.settled_at IS NOT NULL AND NOT cur.disk_backup_owed)
+                  OR (cur.settled_at IS NULL AND cur.operation_id = EXCLUDED.operation_id AND cur.node_id = EXCLUDED.node_id AND cur.execution_generation IS NOT DISTINCT FROM EXCLUDED.execution_generation AND cur.target_state = EXCLUDED.target_state AND cur.disk_backup_owed = EXCLUDED.disk_backup_owed AND cur.target_environment_ref = EXCLUDED.target_environment_ref AND cur.checkpoint_id IS NOT DISTINCT FROM EXCLUDED.checkpoint_id))
+             RETURNING sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state, target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at"
+        );
+        sqlx::query_as::<_, Row>(q)
+            .bind(d.sandbox_id)
+            .bind(d.operation_id)
+            .bind(d.attempt_id.as_str())
+            .bind(d.node_id)
+            .bind(d.execution_generation)
+            .bind(d.target_state.as_str())
+            .bind(env_s)
+            .bind(d.checkpoint_id)
+            .bind(d.disk_backup_owed)
+            .fetch_optional(ex.into_sqlx())
+            .await
+    } else {
+        let q = sql!(
+            "UPDATE sandbox_runtime_upgrade_dispatches AS cur
+                SET operation_id = $2,
+                    node_id = $4,
+                    attempt_id = CASE WHEN cur.settled_at IS NULL THEN cur.attempt_id ELSE $3 END,
+                    execution_generation = $5,
+                    target_state = $6,
+                    target_environment_ref = $7,
+                    checkpoint_id = $8,
+                    disk_backup_owed = $9,
+                    settled_at = NULL,
+                    dispatched_at = CASE WHEN cur.settled_at IS NULL THEN cur.dispatched_at ELSE GREATEST(clock_timestamp(), cur.settled_at + INTERVAL '1 microsecond') END
+              WHERE cur.sandbox_id = $1
+                AND cur.fence_epoch = $10
+                AND ((cur.settled_at IS NOT NULL AND NOT cur.disk_backup_owed)
+                  OR (cur.settled_at IS NULL AND cur.operation_id = $2 AND cur.node_id = $4 AND cur.execution_generation IS NOT DISTINCT FROM $5 AND cur.target_state = $6 AND cur.disk_backup_owed = $9 AND cur.target_environment_ref = $7 AND cur.checkpoint_id IS NOT DISTINCT FROM $8))
+             RETURNING sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state, target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at"
+        );
+        sqlx::query_as::<_, Row>(q)
+            .bind(d.sandbox_id)
+            .bind(d.operation_id)
+            .bind(d.attempt_id.as_str())
+            .bind(d.node_id)
+            .bind(d.execution_generation)
+            .bind(d.target_state.as_str())
+            .bind(env_s)
+            .bind(d.checkpoint_id)
+            .bind(d.disk_backup_owed)
+            .bind(exp)
+            .fetch_optional(ex.into_sqlx())
+            .await
+    };
+    map_row(d.sandbox_id, r)
 }
 
 /// Promote an unsettled dispatch's `attempt_id` from `expected` to `next`.
@@ -341,14 +411,26 @@ pub async fn settle(
                 .fetch_optional(ex.into_sqlx())
                 .await
         }
-        SettlementFence::BumpEpoch(e) => {
-            let exp = i64::try_from(e).map_err(|_| corrupt(id, "overflow"))?;
+        SettlementFence::BumpEpoch {
+            node_id,
+            dispatched_at,
+            expected_fence_epoch,
+        } => {
+            let exp = i64::try_from(expected_fence_epoch)
+                .ok()
+                .filter(|&v| v < i64::MAX)
+                .ok_or(RuntimeUpgradeDispatchStoreError::FenceEpochOverflow(
+                    id,
+                    expected_fence_epoch,
+                ))?;
             let q = sql!(
-                "UPDATE sandbox_runtime_upgrade_dispatches SET settled_at = COALESCE(settled_at, GREATEST(clock_timestamp(), dispatched_at)), fence_epoch = fence_epoch + 1 WHERE sandbox_id = $1 AND operation_id = $2 AND fence_epoch = $3 RETURNING fence_epoch"
+                "UPDATE sandbox_runtime_upgrade_dispatches SET settled_at = COALESCE(settled_at, GREATEST(clock_timestamp(), dispatched_at)), fence_epoch = fence_epoch + 1 WHERE sandbox_id = $1 AND operation_id = $2 AND node_id = $3 AND dispatched_at = $4 AND fence_epoch = $5 RETURNING fence_epoch"
             );
             sqlx::query_scalar::<_, i64>(q)
                 .bind(id)
                 .bind(op)
+                .bind(node_id)
+                .bind(dispatched_at)
                 .bind(exp)
                 .fetch_optional(ex.into_sqlx())
                 .await

@@ -71,7 +71,7 @@ fn mk_row(sbx: SandboxId, op: Uuid, node: NodeId, cp: Option<SnapshotId>) -> New
         EnvRef::new(Digest::sha256([0x11; 32])),
         cp,
     );
-    NewRow::pod((sbx, op, att), (node, ExecGen::new(1).ok()), tgt)
+    NewRow::pod((sbx, op, att), (node, ExecGen::new(1).ok()), tgt, 0)
 }
 
 async fn mk_ctx(
@@ -184,9 +184,36 @@ async fn dispatch_takeover_guards_active_and_stale_contexts() -> TestResult {
     .await?;
     assert!(matches!(fenced, Out::Proceed(1)));
 
-    d.operation_id = Uuid::now_v7();
+    (d.operation_id, d.expected_fence_epoch) = (Uuid::now_v7(), 1);
     let r_fail = store::record_dispatch(p, &d).await?.unwrap();
     let fail_ctx = mk_ctx(p, &r_fail, Life::Restoring, Some(c1), None).await?;
+    // If `r_fail` settles without a bump and is replaced on another worker while worker X's
+    // fence RPC is in flight, X's acknowledgement must not settle the replacement.
+    let mut repl = d.clone();
+    (repl.node_id, repl.attempt_id) = (NodeId::new(), AttemptId::new("pod-y").unwrap());
+    let stale_fence = settle_gone_pod_dispatch_with(p, fail_ctx, |req| {
+        let repl = repl.clone();
+        async move {
+            store::settle(
+                p,
+                req.sandbox_id,
+                req.operation_id,
+                KeepEpoch(&req.attempt_id),
+            )
+            .await
+            .expect("settle x");
+            store::record_dispatch(p, &repl)
+                .await
+                .expect("replace on y");
+            Ok(Obs::Fenced)
+        }
+    })
+    .await?;
+    assert!(matches!(stale_fence, Out::Unknown(_)));
+    let y_row = store::get(p, sbx).await?.unwrap();
+    assert!(!y_row.is_settled() && y_row.fence_epoch == 1 && y_row.node_id == repl.node_id);
+
+    let y_ctx = mk_ctx(p, &y_row, Life::Restoring, Some(c1), None).await?;
     let bad = Obs::SettledFailure(
         SubErr::FailedPrecondition {
             message: "bad".into(),
@@ -194,7 +221,7 @@ async fn dispatch_takeover_guards_active_and_stale_contexts() -> TestResult {
         false,
     );
     assert!(matches!(
-        run(p, fail_ctx, Some(bad)).await?,
+        run(p, y_ctx, Some(bad)).await?,
         Out::SettledFailure(_)
     ));
     assert_eq!(store::fence_epoch(p, sbx).await?, 1);
@@ -230,10 +257,11 @@ async fn worker_selection_enforces_pin_and_backup_fence() -> TestResult {
     let (sw, ow) = (seed_sandbox(p, Life::Restoring).await?, Uuid::now_v7());
     let (n_a, n_b) = (NodeId::new(), NodeId::new());
     let dr = NodeDrain::from_columns(Some("v2"), Some(Draining.as_str()), None);
-    let pick = |op, src: Option<&'static str>, (port, cons), inv: Inv<&'static str>| async move {
+    let pick_at = |ep, op, src: Option<&'static str>, (port, cons), inv: Inv<&'static str>| async move {
         let req = Place {
             sandbox_id: sw,
             operation_id: op,
+            expected_fence_epoch: ep,
             source_worker: src,
             portable: port,
             environment_constrained: cons,
@@ -253,6 +281,11 @@ async fn worker_selection_enforces_pin_and_backup_fence() -> TestResult {
         let pin = |id| async move { Ok((id == n_a).then_some("node-a")) };
         select_runtime_upgrade_worker(p, req, || inv, pin, pr).await
     };
+    let pick = |op, src, flags, inv| pick_at(0, op, src, flags, inv);
+    assert!(matches!(
+        pick_at(1, ow, Some("node-a"), (false, false), Inv::SourceOnly).await,
+        Err(SubErr::Unavailable { .. })
+    ));
     assert!(matches!(
         pick(ow, None, (false, false), Inv::SourceOnly).await,
         Err(SubErr::FailedPrecondition { .. })
