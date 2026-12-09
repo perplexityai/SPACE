@@ -62,6 +62,7 @@ mod fetch;
 mod issue;
 mod lease;
 mod leased_item;
+mod offline;
 mod operator;
 mod read;
 mod removed;

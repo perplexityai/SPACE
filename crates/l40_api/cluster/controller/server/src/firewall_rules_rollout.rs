@@ -17,7 +17,9 @@
 //! its slot until the rollout is aborted: its check is never leased, so never
 //! failed. Its item lists the `node_offline` blocker, and the rollout's
 //! progress age, reported every tick period apart from the ticks
-//! ([`report`]), keeps growing.
+//! ([`report`]), keeps growing. A target never issued holds no slot; an
+//! offline node's never is, and holds only completion, until it returns or,
+//! with [`Config::offline_skip_after`], completion skips it.
 //!
 //! A removed node (deregistered, or its instance fenced for termination by a
 //! v2 drain) never returns as the same machine and may never answer, so its
@@ -50,12 +52,14 @@
 //!
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
-//! every saved target is done or pending on a removed node,
-//! [`complete_rollout`] finishes it and adopts its revision, moving the other
-//! live workers not on it yet to it and queuing their wakeups with
-//! [`RevivingWakeup`]. An abort moves each target still on the rollout's
-//! revision to the adopted one, if there is one, and queues the workers'
-//! wakeups itself, reviving held ones, since no check follows to ask them.
+//! every saved target is done or pending on a removed node, or, with
+//! [`Config::offline_skip_after`], unissued on a node offline past it within
+//! the store's budget and outage floor, [`complete_rollout`] finishes it and
+//! adopts its revision, moving the other live workers not on it yet to it and
+//! queuing their wakeups with [`RevivingWakeup`]. An abort moves each target
+//! still on the rollout's revision to the adopted one, if there is one, and
+//! queues the workers' wakeups itself, reviving held ones, since no check
+//! follows to ask them.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before
@@ -157,6 +161,9 @@ pub(crate) struct Config {
     pub(crate) policy: CheckPolicy,
     /// The epoch checks judge answers by.
     pub(crate) manager_epoch: u64,
+    /// How long past going offline a rolling rollout's pending target waits
+    /// before completion may skip it ([`complete_rollout`]); `None` never.
+    pub(crate) offline_skip_after: Option<Duration>,
 }
 
 /// One leased target, as a tick handled it.
@@ -326,7 +333,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
         });
     }
     if !canary {
-        complete(&mut conn, rollout).await;
+        complete(&mut conn, rollout, config.offline_skip_after).await;
     }
     Ok(handled)
 }
@@ -336,15 +343,36 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
 /// completes on any leader's next tick. The unlocked read spares the control
 /// lock, which starts and Fetch's saves wait on, while completion can't
 /// happen.
-async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
-    let completion = match all_targets_done(&mut *conn, rollout).await {
-        Ok(true) => complete_rollout(conn, rollout, &mut RevivingWakeup).await,
+async fn complete(
+    conn: &mut PgConnection,
+    rollout: RolloutId,
+    offline_skip_after: Option<Duration>,
+) {
+    let completion = match all_targets_done(&mut *conn, rollout, offline_skip_after).await {
+        Ok(true) => complete_rollout(conn, rollout, offline_skip_after, &mut RevivingWakeup).await,
         Ok(false) => return,
         Err(error) => Err(error.into()),
     };
     match completion {
-        Ok(Completion::Completed { revision, previous }) => {
+        Ok(Completion::Completed {
+            revision,
+            previous,
+            skipped_offline: 0,
+        }) => {
             tracing::info!(%rollout, %revision, %previous, "firewall rules rollout completed");
+        }
+        Ok(Completion::Completed {
+            revision,
+            previous,
+            skipped_offline,
+        }) => {
+            tracing::warn!(
+                %rollout,
+                %revision,
+                %previous,
+                skipped_offline,
+                "firewall rules rollout completed, skipping unissued targets whose nodes were offline past the cutoff; they proved nothing"
+            );
         }
         Ok(Completion::NotComplete) => {}
         Err(error) => {

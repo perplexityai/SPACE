@@ -6,7 +6,10 @@
 //! A removed node ([`crate::removed`]) is deregistered (its `nodes` row
 //! deleted) or fenced for termination by a v2 drain: it never returns as the
 //! same machine, and an issued target on it may never answer. Any other node
-//! can return to service, so its target holds completion until it proves.
+//! can return to service, so its target holds completion until it proves,
+//! unless the caller passes an offline cutoff and the target was never issued
+//! and its node has been offline past it ([`crate::offline`]), within that
+//! module's budget and outage floor: completion skips that one too.
 //!
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
 //! it and leaves the targets alone. Any other target holds completion while
@@ -14,11 +17,13 @@
 //! node that registers again, or whose drain lets it go with its row kept,
 //! holds it again. The
 //! targets it skipped stay pending, issued or not, with
-//! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`.
-//! Removal is judged at [`targets_done`]'s read, without locking `nodes`: a
-//! registration that clears a fence after it (a new instance under the same
-//! ID) doesn't undo the skip. That node is moved and woken as any skipped one
-//! is, and proves nothing, as a worker registered after the start doesn't.
+//! [`SKIPPED_UNREGISTERED`], [`SKIPPED_REMOVED`] or [`SKIPPED_OFFLINE`] as
+//! their `last_error`. Removal and being offline are judged at
+//! [`targets_done`]'s read, without locking `nodes` or the status snapshots:
+//! a registration that clears a fence after it (a new instance under the same
+//! ID), or a status published after it, doesn't undo the skip. That node is
+//! moved and woken as any skipped one is, and proves nothing, as a worker
+//! registered after the start doesn't.
 //! Every live worker on the previous default, or with none, it moves to the
 //! new one, one generation up, and wakes, as an abort does; none is asked to
 //! prove it. A skipped target on a live worker it moves from any other
@@ -40,6 +45,7 @@
 //! and their wakeups.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_registration_store::live_workers;
@@ -49,6 +55,7 @@ use pplx_space_sql_locator::sql;
 use sqlx::{Connection, PgConnection};
 
 use crate::lease::NO_FAILURE_BUDGET;
+use crate::offline::{CLOCK, CLOCK_CTE, offline_past_cutoff, offline_skip_allowed};
 use crate::operator::wake_moved;
 use crate::removed::removed;
 use crate::start::lock_control;
@@ -68,6 +75,12 @@ pub(crate) const SKIPPED_UNREGISTERED: &str =
 pub(crate) const SKIPPED_REMOVED: &str =
     "skipped: the node's instance was fenced for termination when completion read the targets";
 
+/// The `last_error` of a pending target completion skipped because it was
+/// never issued and its node had been offline past the cutoff when completion
+/// read the targets.
+pub(crate) const SKIPPED_OFFLINE: &str =
+    "skipped: the node had been offline past the cutoff when completion read the targets";
+
 /// What [`complete_rollout`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {
@@ -76,6 +89,9 @@ pub enum Completion {
     Completed {
         revision: RevisionId,
         previous: AdoptedRevision,
+        /// Targets it skipped because their nodes were offline past the
+        /// cutoff.
+        skipped_offline: u64,
     },
     /// Nothing changed.
     NotComplete,
@@ -83,12 +99,15 @@ pub enum Completion {
 
 /// Complete `rollout_id` and adopt its revision, if it's rolling and it has
 /// a done target and every other one is done or pending on a removed node,
-/// waking the workers it moves through `wakeup`. A canary waits for its
-/// promotion, and a failed target holds the rollout open: there's no failure
-/// budget. Commits before it returns; otherwise nothing is written.
+/// or, with `offline_skip_after`, unissued on one offline past it
+/// ([`crate::offline`]), waking the workers it moves through `wakeup`. A
+/// canary waits for its promotion, and a failed target holds the rollout
+/// open: there's no failure budget. Commits before it returns; otherwise
+/// nothing is written.
 pub async fn complete_rollout(
     conn: &mut PgConnection,
     rollout_id: RolloutId,
+    offline_skip_after: Option<Duration>,
     wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     // Its own transaction, never a savepoint: a caller's locks would break the
@@ -97,7 +116,7 @@ pub async fn complete_rollout(
         .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
         .await
         .map_err(DbError::from)?;
-    match complete(&mut tx, rollout_id, wakeup).await {
+    match complete(&mut tx, rollout_id, cutoff_secs(offline_skip_after), wakeup).await {
         Ok(completed @ Completion::Completed { .. }) => {
             tx.commit().await.map_err(DbError::from)?;
             Ok(completed)
@@ -115,19 +134,39 @@ pub async fn complete_rollout(
 pub async fn all_targets_done(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
+    offline_skip_after: Option<Duration>,
 ) -> Result<bool, DbError> {
-    Ok(targets_done(executor, rollout_id).await?)
+    Ok(targets_done(executor, rollout_id, cutoff_secs(offline_skip_after)).await?)
 }
 
-/// A done target, and every other one done or pending on a removed node.
+/// The cutoff in whole seconds, as the SQL binds it: NULL when off. Capped
+/// far below what the database's interval arithmetic overflows on.
+fn cutoff_secs(offline_skip_after: Option<Duration>) -> Option<i64> {
+    offline_skip_after.map(|after| i64::from(u32::try_from(after.as_secs()).unwrap_or(u32::MAX)))
+}
+
+/// SQL predicate over a pending item aliased `i` of rollout `rollout`
+/// (`pending` naming that phase): completion skips it. Its node is removed,
+/// or it's offline past the cutoff `cutoff_secs` with the guards holding, at
+/// the statement's [`CLOCK`].
+fn skipped(rollout: &str, pending: &str, cutoff_secs: &str) -> String {
+    let removed = removed("i.node_id");
+    let offline = offline_past_cutoff("i", cutoff_secs, CLOCK);
+    let allowed = offline_skip_allowed(rollout, pending, cutoff_secs, CLOCK);
+    format!("({removed} OR ({offline} AND {allowed}))")
+}
+
+/// A done target, and every other one pending and [`skipped`].
 async fn targets_done(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
+    cutoff_secs: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     static STATEMENT: LazyLock<String> = LazyLock::new(|| {
-        let removed = removed("i.node_id");
+        let skipped = skipped("$1", "$3", "$4");
         sql!(format!(
-            "SELECT EXISTS (
+            "WITH {CLOCK_CTE}
+             SELECT EXISTS (
                         SELECT 1
                         FROM firewall_rules_rollout_items
                         WHERE rollout_id = $1
@@ -137,13 +176,14 @@ async fn targets_done(
                         FROM firewall_rules_rollout_items i
                         WHERE i.rollout_id = $1
                           AND i.phase <> $2
-                          AND (i.phase <> $3 OR NOT {removed}))"
+                          AND (i.phase <> $3 OR NOT {skipped}))"
         ))
     });
     sqlx::query_scalar::<_, bool>(STATEMENT.as_str())
         .bind(rollout_id)
         .bind(ItemPhase::Done.as_str())
         .bind(ItemPhase::Pending.as_str())
+        .bind(cutoff_secs)
         .fetch_one(executor.into_sqlx())
         .await
 }
@@ -151,6 +191,7 @@ async fn targets_done(
 async fn complete(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
+    cutoff_secs: Option<i64>,
     wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     let previous = lock_control(&mut *tx)
@@ -160,7 +201,9 @@ async fn complete(
     let mut completing = Completing {
         tx: &mut *tx,
         rollout_id,
+        cutoff_secs,
         adopted: None,
+        skipped_offline: 0,
     };
     let completed = pplx_space_rollout_queue::complete_if_drained(&mut completing)
         .await
@@ -169,11 +212,13 @@ async fn complete(
     let Some(revision) = completing.adopted.filter(|_| completed) else {
         return Ok(Completion::NotComplete);
     };
+    let skipped_offline = completing.skipped_offline;
     let moved = move_others(&mut *tx, rollout_id, revision, previous).await?;
     wake_moved(&mut *tx, &moved, wakeup).await?;
     Ok(Completion::Completed {
         revision,
         previous: previous.into(),
+        skipped_offline,
     })
 }
 
@@ -253,7 +298,10 @@ async fn move_others(
 struct Completing<'c> {
     tx: &'c mut PgConnection,
     rollout_id: RolloutId,
+    cutoff_secs: Option<i64>,
     adopted: Option<RevisionId>,
+    /// Set with `adopted`.
+    skipped_offline: u64,
 }
 
 impl FailedItems for Completing<'_> {
@@ -286,17 +334,19 @@ impl PhaseStore for Completing<'_> {
         }))
     }
 
-    /// A pending target on a removed node isn't open. Defence in depth:
-    /// [`Self::write_completed`] rechecks [`targets_done`] before it writes.
+    /// A pending target completion skips ([`skipped`]) isn't open. Defence
+    /// in depth: [`Self::write_completed`] rechecks [`targets_done`] before
+    /// it writes.
     async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
         static STATEMENT: LazyLock<String> = LazyLock::new(|| {
-            let removed = removed("i.node_id");
+            let skipped = skipped("$1", "$2", "$6");
             sql!(format!(
-                "SELECT EXISTS (
+                "WITH {CLOCK_CTE}
+                 SELECT EXISTS (
                             SELECT 1
                             FROM firewall_rules_rollout_items i
                             WHERE i.rollout_id = $1
-                              AND (i.phase = $3 OR (i.phase = $2 AND NOT {removed}))),
+                              AND (i.phase = $3 OR (i.phase = $2 AND NOT {skipped}))),
                         (SELECT count(*)
                          FROM firewall_rules_rollout_items
                          WHERE rollout_id = $1
@@ -314,6 +364,7 @@ impl PhaseStore for Completing<'_> {
             .bind(ItemPhase::InFlight.as_str())
             .bind(ItemPhase::Failed.as_str())
             .bind(ItemPhase::Done.as_str())
+            .bind(self.cutoff_secs)
             .fetch_one(&mut *self.tx)
             .await?;
         Ok(Drain {
@@ -336,7 +387,7 @@ impl PhaseStore for Completing<'_> {
     /// claimed, and none is in flight to requeue, so the pending ones are the
     /// ones it skipped.
     async fn write_completed(&mut self) -> Result<bool, sqlx::Error> {
-        if !targets_done(&mut *self.tx, self.rollout_id).await? {
+        if !targets_done(&mut *self.tx, self.rollout_id, self.cutoff_secs).await? {
             return Ok(false);
         }
         let revision = sqlx::query_scalar::<_, RevisionId>(sql!(
@@ -361,24 +412,34 @@ impl PhaseStore for Completing<'_> {
         .execute(&mut *self.tx)
         .await?;
         // Every pending target is one `targets_done` skipped, even if its node
-        // has registered again or returned to service since, which only the
-        // reason can then misstate. `targets_done` doesn't lock `nodes`, so
-        // such a target is still moved and woken as a skipped one is.
-        sqlx::query(sql!(
-            "UPDATE firewall_rules_rollout_items i
-             SET last_error = CASE
-                     WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $4
-                     ELSE $3
-                 END
-             WHERE i.rollout_id = $1
-               AND i.phase = $2"
-        ))
-        .bind(self.rollout_id)
-        .bind(ItemPhase::Pending.as_str())
-        .bind(SKIPPED_UNREGISTERED)
-        .bind(SKIPPED_REMOVED)
-        .execute(&mut *self.tx)
-        .await?;
+        // has registered again, returned to service or come back online since,
+        // or a fence has landed since, which only the reason can then misstate.
+        // `targets_done` doesn't lock `nodes` or the status snapshots, so such
+        // a target is still moved and woken as a skipped one is. One whose
+        // node is registered and not removed was offline past the cutoff.
+        static REASONS: LazyLock<String> = LazyLock::new(|| {
+            let removed = removed("i.node_id");
+            sql!(format!(
+                "UPDATE firewall_rules_rollout_items i
+                 SET last_error = CASE
+                         WHEN NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $3
+                         WHEN {removed} THEN $4
+                         ELSE $5
+                     END
+                 WHERE i.rollout_id = $1
+                   AND i.phase = $2
+                 RETURNING i.last_error = $5"
+            ))
+        });
+        let offline = sqlx::query_scalar::<_, bool>(REASONS.as_str())
+            .bind(self.rollout_id)
+            .bind(ItemPhase::Pending.as_str())
+            .bind(SKIPPED_UNREGISTERED)
+            .bind(SKIPPED_REMOVED)
+            .bind(SKIPPED_OFFLINE)
+            .fetch_all(&mut *self.tx)
+            .await?;
+        self.skipped_offline = offline.into_iter().filter(|offline| *offline).count() as u64;
         self.adopted = Some(revision);
         Ok(true)
     }

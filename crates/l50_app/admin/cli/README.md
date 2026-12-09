@@ -164,7 +164,9 @@ against the default by rule ID. A rollout starts with a canary on one node.
 Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
 `rollout items` shows `node_offline` as a pending item's blocker while its node
 is offline: the controller doesn't lease it, so it holds the rollout open until
-the node returns or is removed, or the rollout is aborted. It shows
+the node returns or is removed, or the rollout is aborted, or, if it was never
+issued and the controller's `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS`
+is set, completion skips it once its node has been offline that long. It shows
 `node_removed` while its node is removed (its registration deleted, or its
 instance fenced for termination by a v2 drain): the controller never leases it,
 and completion skips it, issued or not, except an issued canary, which keeps

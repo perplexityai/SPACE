@@ -601,7 +601,7 @@ async fn a_null_terminate_instance_is_not_a_fence() -> TestResult {
     .bind(b)
     .execute(&db.pool)
     .await?;
-    assert!(!all_targets_done(&db.pool, rollout).await?);
+    assert!(!all_targets_done(&db.pool, rollout, None).await?);
     // Its due check is leased.
     sqlx::query(sql!(
         "UPDATE firewall_rules_rollout_items SET next_check_at = now() - interval '1 second'
