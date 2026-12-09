@@ -42,7 +42,7 @@ struct MockCluster {
     pool_reads: AtomicUsize,
 }
 macro_rules! flags { ($($n:ident = $b:expr),*) => { $(const $n: u16 = 1 << $b;)* }; }
-flags! { F_STALL_POST = 0, F_MID_POOL = 1, F_STATUS_503 = 2, F_STALL_RT = 3, F_CACHE_HIT = 4, F_STALE_TS = 5, F_STALL_POOL = 6, F_SWITCH_CL = 7, F_AUTO_SEED = 8, F_INTR_TAG = 9, F_GATE_EN = 10, F_EXT_LAT = 11 }
+flags! { F_STALL_POST = 0, F_MID_POOL = 1, F_STATUS_503 = 2, F_STALL_RT = 3, F_CACHE_HIT = 4, F_STALE_TS = 5, F_STALL_POOL = 6, F_SWITCH_CL = 7, F_AUTO_SEED = 8, F_INTR_TAG = 9, F_GATE_EN = 10, F_EXT_LAT = 11, F_GATE_RT = 12 }
 impl MockCluster {
     fn take_flag(&mut self, f: u16) -> bool {
         (self.flags & f != 0, self.flags &= !f).0
@@ -79,7 +79,8 @@ afns! {
         let dm = [b.get("disk_mib").cloned().unwrap_or(json!(8192)), Value::Null][usize::from(b["reset_disk_to_template_default"] == true)].clone();
         s.events.push(format!("put_pool:{tpl}:{}", sh.0));
         if let Some(i) = s.pools.iter().position(|p| p["template_release_id"] == rel_id && p["vcpu"] == sh.0) {
-            if tpl == "seed" && b["enabled"] == true && s.pools[i]["enabled"] == false && s.take_flag(F_GATE_EN) {
+            let gf = [F_GATE_RT, F_GATE_EN][usize::from(tpl == "seed")];
+            if (tpl == "seed" || tpl == "code-runtime") && b["enabled"] == true && s.pools[i]["enabled"] == false && s.take_flag(gf) {
                 return (s.sig_tx.take().map(|tx| tx.send(Some("SIGINT"))), (StatusCode::SERVICE_UNAVAILABLE, "gated").into_response()).1;
             }
             let ex = &mut s.pools[i];
@@ -188,7 +189,7 @@ afns! {
         av.push(sf.as_os_str().to_os_string()); av.extend(extra.split_whitespace().map(Into::into));
         let am = RebuildTemplatesArgs::augment_args(Command::new("t")).try_get_matches_from(av).unwrap();
         let (args, (sig_tx, sig_rx)) = (RebuildTemplatesArgs::from_arg_matches(&am).unwrap(), watch::channel(None));
-        m.sig_tx = (m.flags & (F_INTR_TAG | F_GATE_EN) != 0).then_some(sig_tx);
+        m.sig_tx = (m.flags & (F_INTR_TAG | F_GATE_EN | F_GATE_RT) != 0).then_some(sig_tx);
         let (shared, lis) = (Arc::new(Mutex::new(m)), TcpListener::bind("127.0.0.1:0").await.unwrap());
         let cl = AdminClient { base_url: format!("http://{}", lis.local_addr().unwrap()), http: HTTP.clone() };
         let srv = tokio::spawn({ let app = mock_router(Arc::clone(&shared)); async move { axum::serve(lis, app).await.unwrap() } });
@@ -206,10 +207,7 @@ dry_run_and_cli_parsing_contracts_validate_without_mutations {
     let fm = |s| RebuildTemplatesModeArg::from_str(s, false);
     assert!(["guest-kernel", "latest-refresh"].iter().all(|s| fm(s).unwrap().to_string() == *s) && fm("bogus").is_err());
     let (bare, exp_h, exp_id) = (H_EXTRA.strip_prefix("sha256:").unwrap(), H_EXTRA.parse().unwrap(), Uuid::parse_str(EXTRA_REL).ok());
-    for (sep, h) in [('@', H_EXTRA), (':', H_EXTRA), (':', bare)] {
-        let p = ExtraRebuiltSpec::from_str(&format!("worker-app{sep}{h}={EXTRA_REL}")).unwrap();
-        assert!((p.0.as_str(), p.1, p.2) == ("worker-app", exp_h, exp_id));
-    }
+    for (sep, h) in [('@', H_EXTRA), (':', H_EXTRA), (':', bare)] { let p = ExtraRebuiltSpec::from_str(&format!("worker-app{sep}{h}={EXTRA_REL}")).unwrap(); assert!((p.0.as_str(), p.1, p.2) == ("worker-app", exp_h, exp_id)); }
     assert!(["no-delim", "a@not-hex", "a@sha256:aa=bad"].iter().all(|b| ExtraRebuiltSpec::from_str(b).is_err()));
     let (dir, sf) = { let d = tempfile::tempdir().unwrap(); let s = d.path().join("state.json"); (d, s) };
     let (blk_e, nl_e, enc_e) = (merr! { |m| m.target_state = "blocked", "--dry-run", &sf }, merr! { |m| m.releases[1]["tags"] = json!([]), "--dry-run", &sf }, merr! { |m| m.pools[0]["encryptable"] = json!(true), "--dry-run", &sf });
@@ -217,70 +215,50 @@ dry_run_and_cli_parsing_contracts_validate_without_mutations {
     let extra = format!("--dry-run --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}");
     let (res, mock) = mrun! { |m| (m.releases[3]["tags"], m.releases[0]["tags"]) = (json!(["latest"]), json!(["t0"])), &extra, &sf };
     let out = res.unwrap();
-    let d_ok = out["dry_run"] == true && out["promoted_latest_tags"] == json!({}) && !sf.exists();
-    assert!(d_ok && out["templates"][2]["planned_latest_tag"] == EXTRA_REL && out["policy_guards"][0]["guarded_retain_releases"] == 3 && mock.lock().await.events.is_empty());
-    let ej = dir.path().join("ext.j");
-    let (ext_r, ext_m) = mrun! { |m| m.flags = F_EXT_LAT, "", &ej };
-    assert!(matches!(ext_r, Err(CliError::Api { status: 412, .. })));
-    rmk(cl_m(&ext_m, |_| {}).await, "", &ej).await.0.unwrap();
+    assert!(out["dry_run"] == true && out["promoted_latest_tags"] == json!({}) && !sf.exists() && out["templates"][2]["planned_latest_tag"] == EXTRA_REL && out["policy_guards"][0]["guarded_retain_releases"] == 3 && mock.lock().await.events.is_empty());
+    let (ej, (ext_r, ext_m)) = { let e = dir.path().join("ext.j"); let r = mrun! { |m| m.flags = F_EXT_LAT, "", &e }; (e, r) };
+    assert!(matches!(ext_r, Err(CliError::Api { status: 412, .. }))); rmk(cl_m(&ext_m, |_| {}).await, "", &ej).await.0.unwrap();
 }
 guest_kernel_rebuild_stages_pools_preserves_custom_disk_io_and_restores_policies {
     let dir = tempfile::tempdir().unwrap();
     let p = |n| dir.path().join(n);
     let (sf, io_s) = (p("state.json"), write_io(p("disk_io.json")));
     let pa = format!("--custom-manual-disk-io-json {io_s}");
-    let sh_e = merr! { |_| (), &format!("{pa} --pool-timeout 0.001s"), &p("sh.json") };
-    let (st_r, st_m) = mrun! { |m| m.flags = F_STALE_TS, &format!("{pa} --pool-timeout 0.05s"), &p("st.json") };
+    let (sh_e, (st_r, st_m)) = (merr! { |_| (), &format!("{pa} --pool-timeout 0.001s"), &p("sh.json") }, mrun! { |m| m.flags = F_STALE_TS, &format!("{pa} --pool-timeout 0.05s"), &p("st.json") });
     let (orig_rt, tw_rt) = (rel_row(RT_NEW_ORIG_REL, "code-runtime", H_RT_NEW, false, T_O), rel_row(RT_NEW_TWIN_REL, "code-runtime", H_RT_NEW, false, T_O));
     let pre_e = merr! { |m| (m.default_env, _) = (Some(E0), m.releases.extend([orig_rt, tw_rt])), &format!("{pa} --extra-rebuilt-spec code-runtime@{H_RT_NEW}={RT_NEW_TWIN_REL}"), &p("pre.json") };
     assert!(sh_e.contains("exceed") && st_r.unwrap_err().to_string().contains("seed") && pre_e.contains("digest twin") && st_m.lock().await.events.contains(&"stale_bar_poll".into()));
-    let extra = format!("{pa} --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}");
-    let (mut mock, mf) = (std_mock(), F_AUTO_SEED | F_MID_POOL | F_STATUS_503 | F_STALE_TS);
-    (mock.releases[3]["tags"], mock.default_env, mock.flags) = (json!(["latest"]), Some(E2), mf);
+    let (extra, mut mock) = (format!("{pa} --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}"), std_mock());
+    (mock.releases[3]["tags"], mock.default_env, mock.flags) = (json!(["latest"]), Some(E2), F_AUTO_SEED | F_MID_POOL | F_STATUS_503 | F_STALE_TS);
     (mock.seed_409_once, mock.err_counts) = (Some("retryable"), (1, 3, 0));
     let (r29, bare) = (rel_row(ID29, "code-runtime", H29, false, T_O), H_EXTRA.strip_prefix("sha256:").unwrap());
-    let mut tw_p = pool_row((EXTRA_TW, "worker-app", bare), (2, 1024, 9), "manual", true);
-    tw_p["created_at"] = json!(T_L);
-    mock.releases.extend([r29, rel_row(EXTRA_TW, "worker-app", H_EXTRA, false, T_L)]);
-    mock.pools.push(tw_p);
+    let mut tw_p = pool_row((EXTRA_TW, "worker-app", bare), (2, 1024, 9), "manual", true); tw_p["created_at"] = json!(T_L);
+    mock.releases.extend([r29, rel_row(EXTRA_TW, "worker-app", H_EXTRA, false, T_L)]); mock.pools.push(tw_p);
     mock.policies[0] = json!({ "template_name": "seed", "runtime": "fc", "vcpu": 2, "memory_mib": 1024, "min_ready_slots": 2, "max_ready_slots": 6, "refill_per_tick": 1, "max_warming_slots": 2, "retain_releases": 1, "disk_io_source": "warm_pool", "disk_io_max_operations_per_sec": 15000, "disk_io_max_bandwidth_mib_per_sec": 200, "enabled": true, "updated_at": "2026-06-01T00:00:00Z" });
-    let (res, shared) = rmk(mock, &extra, &sf).await;
-    let rpt = res.unwrap();
-    let e = json!({ "seed": SEED_NEW_REL, "code-runtime": RT_NEW_ORIG_REL, "worker-app": EXTRA_REL });
-    let es = json!(["code-runtime:2:2048", "seed:4:4096"]);
+    let (res, shared) = rmk(mock, &extra, &sf).await; let rpt = res.unwrap();
+    let (e, es) = (json!({ "seed": SEED_NEW_REL, "code-runtime": RT_NEW_ORIG_REL, "worker-app": EXTRA_REL }), json!(["code-runtime:2:2048", "seed:4:4096"]));
     let wa = rpt["pool_actions"].as_array().unwrap().iter().find(|a| a["template_name"] == "worker-app").unwrap();
     assert!(rpt["promoted_latest_tags"] == e && rpt["custom_disk_io_seeds"] == es && wa["target_ready_slots"] == 1);
     let g = shared.lock().await;
     let pos = |n: &str| g.events.iter().position(|e| e == n).unwrap();
     let (ord, tg) = (|a, b| pos(a) < pos(b), |i| format!("put_tag:{i}"));
     let (st_e, rt_e, cr2) = (tg(SEED_NEW_REL), tg(RT_NEW_TWIN_REL), "put_pool:code-runtime:2");
-    assert!(ord("put_policy:seed:2:retain=2", "post_build:seed") && ord(&st_e, &rt_e));
-    assert!(ord("autoscale_seed:seed", "put_pool:seed:2") && ord("put_pool:seed:4", &st_e));
-    assert!(ord("put_policy:code-runtime:2:retain=3", cr2) && ord("stale_bar_poll", cr2) && ord(cr2, &st_e));
+    assert!(ord("put_policy:seed:2:retain=2", "post_build:seed") && ord(&st_e, &rt_e) && ord("autoscale_seed:seed", "put_pool:seed:2") && ord("put_pool:seed:4", &st_e) && ord("put_policy:code-runtime:2:retain=3", cr2) && ord("stale_bar_poll", cr2) && ord(cr2, &st_e));
     let s2_n = g.events.iter().filter(|&e| e == "put_pool:seed:2").count();
-    assert!(s2_n == 2 && g.events.iter().any(|e| e == "put_pool:worker-app:2"));
-    assert!(g.submitted_builds.len() == 3 && g.submitted_builds[0].1 == g.submitted_builds[1].1);
-    assert!(g.submitted_builds[2].2["base"] == format!("seed@{H_SEED_NEW}"));
+    assert!(s2_n == 2 && g.events.iter().any(|e| e == "put_pool:worker-app:2") && g.submitted_builds.len() == 3 && g.submitted_builds[0].1 == g.submitted_builds[1].1 && g.submitted_builds[2].2["base"] == format!("seed@{H_SEED_NEW}"));
     let fp = |t, v| g.policies.iter().find(|p| p["template_name"] == t && p["vcpu"] == v).unwrap();
-    let (seed_pol, rt_pol) = (fp("seed", 2), fp("code-runtime", 2));
-    let rt_np = g.pools.iter().find(|p| p["template_release_id"] == RT_NEW_TWIN_REL).unwrap();
-    let sp_ok = seed_pol["retain_releases"] == 1 && seed_pol["max_ready_slots"] == 6;
-    assert!(sp_ok && rt_pol["enabled"] == false && rt_np["namespace"] == "custom-ns");
-    let mut saved_sf = rj_p(&sf);
-    let rb = &saved_sf["rebuild"];
-    assert!(rb["completed"] == true && saved_sf["release_environments"].get(EXTRA_REL).is_none());
-    assert!(rb.get("temp_policy_restores").is_none() && rb.get("seed_barriers").is_none() && rb.get("pending_latest_rollbacks").is_none());
-    let mut live_c = clone_mock(&g);
-    drop(g);
+    let ((seed_pol, rt_pol), rt_np) = ((fp("seed", 2), fp("code-runtime", 2)), g.pools.iter().find(|p| p["template_release_id"] == RT_NEW_TWIN_REL).unwrap());
+    assert!(seed_pol["retain_releases"] == 1 && seed_pol["max_ready_slots"] == 6 && rt_pol["enabled"] == false && rt_np["namespace"] == "custom-ns");
+    let mut saved_sf = rj_p(&sf); let rb = &saved_sf["rebuild"];
+    assert!(rb["completed"] == true && saved_sf["release_environments"].get(EXTRA_REL).is_none() && rb.get("temp_policy_restores").is_none() && rb.get("seed_barriers").is_none() && rb.get("pending_latest_rollbacks").is_none());
+    let mut live_c = clone_mock(&g); drop(g);
     rmk(clone_mock(&live_c), &format!("{extra} --mode latest-refresh"), &sf).await.0.unwrap();
     let rb_m = saved_sf["rebuild"].as_object_mut().unwrap();
     _ = ["patched_pool_ids", "pinned_autoscale_manual_pool_ids"].map(|k| rb_m[k] = json!([]));
     (rb_m["pinned_autoscale_shapes"], rb_m["completed"]) = (json!([format!("{SEED_NEW_REL}:2:1024")]), json!(false));
-    wr_p(&sf, &saved_sf);
-    assert!(r_err(clone_mock(&live_c), &extra, &sf).await.contains("ambiguous"));
+    wr_p(&sf, &saved_sf); assert!(r_err(clone_mock(&live_c), &extra, &sf).await.contains("ambiguous"));
     (saved_sf["rebuild"]["pinned_autoscale_shapes"], saved_sf["rebuild"]["seed_barriers"]) = (json!([]), json!([{ "shape": "seed:2:1024" }]));
-    wr_p(&sf, &saved_sf);
-    live_c.pools.iter_mut().find(|p| p["template_name"] == "seed" && p["vcpu"] == 2).unwrap()["enabled"] = json!(false);
+    wr_p(&sf, &saved_sf); live_c.pools.iter_mut().find(|p| p["template_name"] == "seed" && p["vcpu"] == 2).unwrap()["enabled"] = json!(false);
     assert!(r_err(live_c, "", &sf).await.contains("blocks disk_io seed"));
 }
 abort_and_latest_refresh_fences_preserve_rollback_safety {
@@ -290,8 +268,7 @@ abort_and_latest_refresh_fences_preserve_rollback_safety {
     let (sb_e, (rej_r, rej_m)) = (merr! { |m| m.flags = F_STALL_POST, "--build-timeout 0.01s", &p("sb.json") }, mrun! { |m| m.seed_409_once = Some("rejected"), "", &p("stall.json") });
     assert!(sb_e.contains("submitting") && rej_r.is_err() && rj("stall.json")["pending_builds"].is_null() && rej_m.lock().await.policies[0]["retain_releases"] == 1);
     let (j409_r, j409_m) = mrun! { |m| m.seed_409_once = Some("job"), "", &p("j409.json") };
-    let act_e = r_err(cl_m(&j409_m, |m| m.seed_build_list_state = Some("running")).await, &seed_ovr, &p("j409.json")).await;
-    let ext_e = merr! { |m| m.seed_build_list_state = Some("failed"), &seed_ovr, &p("j409.json") };
+    let (act_e, ext_e) = (r_err(cl_m(&j409_m, |m| m.seed_build_list_state = Some("running")).await, &seed_ovr, &p("j409.json")).await, merr! { |m| m.seed_build_list_state = Some("failed"), &seed_ovr, &p("j409.json") });
     assert!(j409_r.is_err() && rj("j409.json")["pending_builds"][0]["job_id"].is_null() && act_e.contains("still active") && ext_e.contains("edited externally"));
     rmk(cl_m(&j409_m, |m| m.seed_build_list_state = Some("failed")).await, &seed_ovr, &p("j409.json")).await.0.unwrap();
     let (unk_r, unk_m) = mrun! { |m| m.seed_409_once = Some("unknown"), "", &p("stall.json") };
@@ -301,11 +278,8 @@ abort_and_latest_refresh_fences_preserve_rollback_safety {
     assert!(matches!(rel_r, Err(CliError::Api { status: 503, .. })) && json!(rel_m.lock().await.submitted_builds[0].1) == idem0);
     let (res, stall_mock) = rmk(cl_m(&rel_m, |m| m.flags = F_STALL_RT).await, "--build-timeout 0.02s", &p("stall.json")).await;
     let (st_v, cid) = (rj("stall.json"), serde_json::from_value(json!({ "id": CID, "name": "a" })).unwrap());
-    assert!(res.is_err() && stall_mock.lock().await.submitted_builds.len() == 1 && st_v["pending_builds"][0]["template_name"] == "code-runtime");
-    assert!(st_v["rebuild"]["temp_policy_restores"]["seed:2:1024"]["retain_releases"] == 1 && stall_mock.lock().await.policies[0]["retain_releases"] == 3);
-    assert!(UpgradeStateStore::new(Some(&p("stall.json")), cid, false).unwrap().reset().unwrap_err().to_string().contains("active job"));
-    let (res2, resume_mock) = rmk(cl_m(&stall_mock, |_| {}).await, "", &p("stall.json")).await;
-    let (res3, ovr_rt) = mrun! { |_| (), &seed_ovr, &p("stall.json") };
+    assert!(res.is_err() && stall_mock.lock().await.submitted_builds.len() == 1 && st_v["pending_builds"][0]["template_name"] == "code-runtime" && st_v["rebuild"]["temp_policy_restores"]["seed:2:1024"]["retain_releases"] == 1 && stall_mock.lock().await.policies[0]["retain_releases"] == 3 && UpgradeStateStore::new(Some(&p("stall.json")), cid, false).unwrap().reset().unwrap_err().to_string().contains("active job"));
+    let ((res2, resume_mock), (res3, ovr_rt)) = (rmk(cl_m(&stall_mock, |_| {}).await, "", &p("stall.json")).await, mrun! { |_| (), &seed_ovr, &p("stall.json") });
     let sb = &ovr_rt.lock().await.submitted_builds;
     assert!(res2.is_ok() && resume_mock.lock().await.submitted_builds.is_empty() && res3.is_ok() && sb.len() == 1 && sb[0].2["base"] == format!("seed@{H_SEED_OLD}"));
     let (res, sw_mock) = mrun! { |m| m.flags = F_STALL_POOL | F_SWITCH_CL, "--pool-timeout 0.05s", &p("s.j") };
@@ -314,8 +288,7 @@ abort_and_latest_refresh_fences_preserve_rollback_safety {
     let (mut sw_j, exp_ret) = (rj("s.j"), sw_mock.lock().await.policies[0]["retain_releases"].clone());
     let mut sp = sw_j["saved_warm_pool_policies"][0].clone();
     (sp["retain_releases"], sw_j["rebuild"]["policy_written_revisions"]["seed:2:1024"]) = (exp_ret.clone(), json!("stale-r1"));
-    sw_j["rebuild"]["pending_policy_specs"] = json!({ "seed:2:1024": sp });
-    wrj("s.j", &sw_j);
+    sw_j["rebuild"]["pending_policy_specs"] = json!({ "seed:2:1024": sp }); wrj("s.j", &sw_j);
     let (dep_r, dep_m) = rmk(cl_m(&sw_mock, |m| m.target_state = "deprecated").await, "", &p("s.j")).await;
     assert!(dep_r.unwrap_err().to_string().contains("--reconcile-policy-revisions") && dep_m.lock().await.policies[0]["retain_releases"] == exp_ret && rj("s.j")["rebuild"]["temp_policy_restores"]["seed:2:1024"].is_object());
     let (_, rec_m) = rmk(cl_m(&dep_m, |m| m.target_state = "deprecated").await, "--reconcile-policy-revisions", &p("s.j")).await;
@@ -323,61 +296,51 @@ abort_and_latest_refresh_fences_preserve_rollback_safety {
 }
 latest_refresh_and_tag_rollback_fences_preserve_safety {
     let dir = tempfile::tempdir().unwrap();
-    let (p, seed_ovr) = (|n| dir.path().join(n), format!("--extra-rebuilt-spec seed@{H_SEED_OLD}={SEED_OLD_REL}"));
-    let (rj, wrj, io_d) = (|n| rj_p(&p(n)), |n, v: &Value| wr_p(&p(n), v), write_io(p("abort_io.json")));
-    let (te, ep) = (|i| format!("put_tag:{i}"), |evs: &[String], q: &str| evs.iter().position(|e| e == q).unwrap());
-    let (tn, to, rt_t) = (te(SEED_NEW_REL), te(SEED_OLD_REL), te(RT_NEW_TWIN_REL));
-    let (_, abort_mock) = mrun! { |m| m.flags = F_STALL_POOL, &format!("--pool-timeout 0.15s --custom-manual-disk-io-json {io_d}"), &p("abort.json") };
+    let (p, seed_ovr, rj, wrj) = (|n| dir.path().join(n), format!("--extra-rebuilt-spec seed@{H_SEED_OLD}={SEED_OLD_REL}"), |n| rj_p(&dir.path().join(n)), |n, v: &Value| wr_p(&dir.path().join(n), v));
+    let (io_d, ep, (tn, to, rt_t)) = (write_io(p("abort_io.json")), |evs: &[String], q: &str| evs.iter().position(|e| e == q).unwrap(), (format!("put_tag:{SEED_NEW_REL}"), format!("put_tag:{SEED_OLD_REL}"), format!("put_tag:{RT_NEW_TWIN_REL}")));
+    let (abort_res, abort_mock) = mrun! { |m| m.flags = F_STALL_POOL, &format!("--pool-timeout 0.3s --custom-manual-disk-io-json {io_d}"), &p("abort.json") };
     let ab_evs = abort_mock.lock().await.events.clone();
-    assert!(!ab_evs.contains(&tn) && ep(&ab_evs, &to) < ep(&ab_evs, "put_policy:seed:2:retain=1"));
+    assert!(abort_res.unwrap_err().to_string().contains("waiting for replacement warm pools") && !ab_evs.contains(&tn) && ep(&ab_evs, &to) < ep(&ab_evs, "put_policy:seed:2:retain=1"));
     let (retry_res, rm) = rmk(cl_m(&abort_mock, |_| {}).await, &format!("--pool-timeout 0.5s --custom-manual-disk-io-json {io_d}"), &p("abort.json")).await;
     assert!(retry_res.unwrap()["custom_disk_io_seeds"] == json!([]) && !has_pfx(&rm.lock().await.events, "put_policy:code-runtime:"));
     let (cid_c, mut dr_in, sn): (ClusterIdentity, _, _) = (serde_json::from_value(json!({ "id": CID, "name": "a" })).unwrap(), std_mock(), (SEED_NEW_REL, "seed", H_SEED_NEW));
     (dr_in.policies[0]["min_ready_slots"], dr_in.policies[0]["disk_mib"], dr_in.flags) = (json!(0), json!(4096), F_GATE_EN);
     let (mut ap_d, mut mp_d) = (pool_row(sn, (2, 1024, 3), "autoscaler", true), pool_row((RT_NEW_TWIN_REL, "code-runtime", H_RT_NEW), (2, 2048, 3), "manual", true));
     (ap_d["ready_slots"], mp_d["ready_slots"], mp_d["disk_mib"]) = (json!(3), json!(1), json!(4096)); dr_in.pools.extend([ap_d, mp_d]);
+    let mut rt_in = clone_mock(&dr_in); rt_in.flags = F_GATE_RT;
     let ((_, dr_m), dr_st) = (rmk(dr_in, "", &p("dr.j")).await, UpgradeStateStore::new(Some(&p("dr.j")), cid_c.clone(), false).unwrap());
     let (dp0, fp0) = (dr_m.lock().await.pools.clone(), |v: &[Value], id: &str| v.iter().find(|x| x["template_release_id"] == id).unwrap().clone());
     let (sd0, sd_uk) = (fp0(&dp0, SEED_NEW_REL), format!("{SEED_NEW_REL}:2:1024"));
     assert!(sd0["enabled"] == false && sd0["target_ready_slots"] == 0 && dr_st.reset().is_err() && rj("dr.j")["rebuild"]["pending_pool_upserts"][&sd_uk]["request"]["target_ready_slots"] == 3);
     let (orig_pu, mut bad_pu, ex_uk) = (rj("dr.j"), rj("dr.j"), format!("{EXTRA_REL}:2:1024"));
+    let mut sa_pu = orig_pu.clone(); sa_pu["pending_builds"] = json!([{ "idempotency_key": ID0, "template_name": "seed", "environment": E1, "force": true, "submitted_at": T_L, "job_id": ID29 }]); wrj("dr.j", &sa_pu);
     let (dep_r, dep_m) = rmk(cl_m(&dr_m, |m| m.target_state = "deprecated").await, "", &p("dr.j")).await;
     let dep_p = fp0(&dep_m.lock().await.pools, SEED_NEW_REL);
-    assert!(dep_r.is_err() && dep_p["enabled"] == true && dep_p["target_ready_slots"] == 3 && UpgradeStateStore::new(Some(&p("dr.j")), cid_c, true).unwrap().reset().is_ok());
+    assert!(dep_r.is_err() && dep_p["enabled"] == true && dep_p["target_ready_slots"] == 3 && rj("dr.j")["pending_builds"].as_array().unwrap().len() == 1 && UpgradeStateStore::new(Some(&p("dr.j")), cid_c, true).unwrap().reset().is_ok());
     bad_pu["rebuild"]["pending_pool_upserts"][&ex_uk] = json!({ "request": { "template_name": "worker-app", "vcpu": 2, "memory_mib": 1024 }, "pin_autoscale": false }); wrj("dr.j", &bad_pu);
-    assert!(r_err(cl_m(&dr_m, |_| {}).await, "", &p("dr.j")).await.contains("pending pool upsert"));
-    wrj("dr.j", &orig_pu);
-    let (dr_ok, dr_m2) = rmk(cl_m(&dr_m, |m| m.pools[0]["enabled"] = json!(false)).await, "", &p("dr.j")).await;
+    assert!(r_err(cl_m(&dr_m, |_| {}).await, "", &p("dr.j")).await.contains("pending pool upsert")); wrj("dr.j", &orig_pu);
+    let ((dr_ok, dr_m2), (_, rt_m)) = (rmk(cl_m(&dr_m, |m| m.pools[0]["enabled"] = json!(false)).await, "", &p("dr.j")).await, rmk(rt_in, "", &p("rt.j")).await);
     let (dp, dj) = (dr_m2.lock().await.pools.clone(), rj("dr.j"));
     let (dr_p, rt_p, pins) = (fp0(&dp, SEED_NEW_REL), fp0(&dp, RT_NEW_TWIN_REL), dj["rebuild"]["pinned_autoscale_manual_pool_ids"].as_array().unwrap());
     assert!(dr_ok.is_ok() && dr_p["target_ready_slots"] == 3 && dr_p["disk_mib"] == 4096 && !pins.contains(&rt_p["id"]) && dj["rebuild"].get("pending_pool_upserts").is_none());
-    for (f, intr) in [("partial.json", false), ("sig.json", true)] {
-        let (r, mk) = mrun! { |m| { m.flags = if intr { F_INTR_TAG } else { 0 }; (m.err_counts.1, m.fail_on_tag_call) = (usize::from(intr), (!intr).then_some(2)); }, "", &p(f) };
-        let evs = &mk.lock().await.events;
-        assert!((!intr || (r.unwrap_err().to_string().contains("interrupted by SIGINT") && evs.iter().filter(|&e| e == &rt_t).count() == 1)) && ep(evs, &tn) < ep(evs, &to) && rj(f)["rebuild"].get("pending_latest_rollbacks").is_none());
-    }
+    let (rt_ok, rt_m2) = rmk(cl_m(&rt_m, |m| m.pools[1]["enabled"] = json!(false)).await, "", &p("rt.j")).await;
+    let rt2 = fp0(&rt_m2.lock().await.pools, RT_NEW_TWIN_REL);
+    assert!(rt_ok.is_ok() && rt2["enabled"] == true && rt2["target_ready_slots"] == 3 && rj("rt.j")["rebuild"].get("pending_pool_upserts").is_none());
+    for (f, intr) in [("partial.json", false), ("sig.json", true)] { let (r, mk) = mrun! { |m| { m.flags = if intr { F_INTR_TAG } else { 0 }; (m.err_counts.1, m.fail_on_tag_call) = (usize::from(intr), (!intr).then_some(2)); }, "", &p(f) }; let evs = &mk.lock().await.events; assert!((!intr || (r.unwrap_err().to_string().contains("interrupted by SIGINT") && evs.iter().filter(|&e| e == &rt_t).count() == 1)) && ep(evs, &tn) < ep(evs, &to) && rj(f)["rebuild"].get("pending_latest_rollbacks").is_none()); }
     let (cache_res, cache_mock) = mrun! { |m| m.flags = F_CACHE_HIT, "", &p("c.j") };
     assert!(cache_res.unwrap_err().to_string().contains("omits execution_metadata") && rj("c.j")["pending_builds"][0]["content_hash"] == H_SEED_OLD);
     let (co_res, co_mock) = rmk(cl_m(&cache_mock, |_| {}).await, &seed_ovr, &p("c.j")).await;
     let (no_ovr, no_ovr_m) = rmk(cl_m(&co_mock, |_| {}).await, "", &p("c.j")).await;
     assert!(co_res.is_ok() && rj("c.j")["pending_builds"].is_null() && co_mock.lock().await.submitted_builds.len() == 1 && no_ovr.is_ok() && no_ovr_m.lock().await.submitted_builds[0].0 == "seed");
-    let mut bad_st = rj("c.j");
-    bad_st["drill_release_ids"] = json!([SEED_OLD_REL]); wrj("c.j", &bad_st);
-    assert!(merr! { |_| (), &seed_ovr, &p("c.j") }.contains("--drill"));
-    let (mut lr, ns) = (std_mock(), (SEED_NEW_REL, "seed", H_SEED_NEW));
-    let (pr, mp) = (|v, m, s| pol_row("seed", v, m, s, 2), |v, m| pool_row(ns, (v, m, 0), "manual", false));
-    lr.policies.extend([pr(4, 4096, 0), pr(8, 8192, 1)]);
-    let (mp2, mp4) = (mp(2, 1024), mp(4, 4096));
-    let (id2, id4) = (mp2["id"].clone(), mp4["id"].clone());
-    lr.pools.extend([pool_row(ns, (8, 8192, 1), "autoscaler", true), mp2, mp4]);
+    let mut bad_st = rj("c.j"); bad_st["drill_release_ids"] = json!([SEED_OLD_REL]); wrj("c.j", &bad_st); assert!(merr! { |_| (), &seed_ovr, &p("c.j") }.contains("--drill"));
+    let ((mut lr, ns), (pr, mp)) = ((std_mock(), (SEED_NEW_REL, "seed", H_SEED_NEW)), (|v, m, s| pol_row("seed", v, m, s, 2), |v, m| pool_row((SEED_NEW_REL, "seed", H_SEED_NEW), (v, m, 0), "manual", false)));
+    lr.policies.extend([pr(4, 4096, 0), pr(8, 8192, 1)]); let (mp2, mp4) = (mp(2, 1024), mp(4, 4096));
+    let (id2, id4) = (mp2["id"].clone(), mp4["id"].clone()); lr.pools.extend([pool_row(ns, (8, 8192, 1), "autoscaler", true), mp2, mp4]);
     let seed_acts = |v: Value| -> Vec<_> { v["pool_actions"].as_array().unwrap().iter().filter_map(|a| (a["template_name"] == "seed").then_some(a["action"].clone())).collect() };
     let (lr_e, fp) = (r_err(clone_mock(&lr), "--mode latest-refresh", &p("lr.json")).await, |v, m, id: Option<Value>| json!({ "template_release_id": SEED_NEW_REL, "template_name": "seed", "vcpu": v, "memory_mib": m, "disk_mib": 8192, "namespace": "space", "pool_id": id }));
-    let mut lr_j = rj("lr.json");
-    lr_j["fenced_pool_shapes"] = json!([fp(2, 1024, None), fp(4, 4096, None)]); wrj("lr.json", &lr_j);
-    assert!(lr_e.contains("disabled manual") && r_err(clone_mock(&lr), "--mode latest-refresh", &p("lr.json")).await.contains("disabled manual"));
+    let mut lr_j = rj("lr.json"); lr_j["fenced_pool_shapes"] = json!([fp(2, 1024, None), fp(4, 4096, None)]); wrj("lr.json", &lr_j); assert!(lr_e.contains("disabled manual") && r_err(clone_mock(&lr), "--mode latest-refresh", &p("lr.json")).await.contains("disabled manual"));
     lr_j["fenced_pool_shapes"] = json!([fp(2, 1024, Some(id2)), fp(4, 4096, Some(id4))]); wrj("lr.json", &lr_j);
-    let ((lr_res, lr_mock), (a0, a1)) = (rmk(lr, "--mode latest-refresh", &p("lr.json")).await, ("unfence_autoscale_manual", "keep_zero_min_fenced_disabled"));
-    let (r2, m2) = rmk(cl_m(&lr_mock, |m| m.policies[0]["min_ready_slots"] = json!(0)).await, "--mode latest-refresh", &p("lr.json")).await;
-    assert!(seed_acts(lr_res.unwrap()) == [a0, a1, "await_autoscaler"] && seed_acts(r2.unwrap())[0] == a1 && has_pfx(&m2.lock().await.events, "retire_pool:"));
+    let (((lr_res, lr_mock), (a0, a1)),) = ((rmk(lr, "--mode latest-refresh", &p("lr.json")).await, ("unfence_autoscale_manual", "keep_zero_min_fenced_disabled")),);
+    let (r2, m2) = rmk(cl_m(&lr_mock, |m| m.policies[0]["min_ready_slots"] = json!(0)).await, "--mode latest-refresh", &p("lr.json")).await; assert!(seed_acts(lr_res.unwrap()) == [a0, a1, "await_autoscaler"] && seed_acts(r2.unwrap())[0] == a1 && has_pfx(&m2.lock().await.events, "retire_pool:"));
 }
 }

@@ -475,26 +475,36 @@ async fn wait_drained(c: Ctx<'_>, k: (Uuid, u32, u32), dt: GetDl<'_>) -> Res<()>
 pub(super) async fn settle_pending_upserts(c: Ctx<'_>, s: &mut UpgradeState) -> Res<()> {
     chk!(!s.rebuild.pending_pool_upserts.is_empty(), Ok(()));
     let tmo = || "timed out settling pending pool upserts".to_string();
-    let dt: GetDl<'_> = (Instant::now() + c.args.pool_timeout, &tmo);
+    let (dt, mut err): (GetDl<'_>, Option<CliError>) =
+        ((Instant::now() + c.args.pool_timeout, &tmo), None);
     for (uk, raw) in s.rebuild.pending_pool_upserts.clone() {
         let ((req, pin), (_, v, m, _)) = (pend_req(&raw), up_shape(pend_req(&raw).0));
         let rid = req["template_release_id"]
             .as_str()
             .and_then(|x| x.parse().ok());
-        let Some(rid) = rid else {
-            return unsup!("pending pool upsert {uk} lacks release_id");
+        let step = async {
+            let rid =
+                rid.ok_or_else(|| CliError::Unsupported(format!("pending {uk} lacks release_id")))?;
+            wait_drained(c, (rid, v, m), dt).await?;
+            let out = put_cfg(c, s, (req, &mut None, dt)).await?;
+            let rb = &mut s.rebuild;
+            _ = (
+                rb.pending_pool_upserts.remove(&uk),
+                rb.patched_pool_ids.insert(out.id),
+            );
+            pin.then(|| rb.pinned_autoscale_manual_pool_ids.insert(out.id));
+            c.save_state(s)
         };
-        wait_drained(c, (rid, v, m), dt).await?;
-        let out = put_cfg(c, s, (req, &mut None, dt)).await?;
-        let rb = &mut s.rebuild;
-        _ = (
-            rb.pending_pool_upserts.remove(&uk),
-            rb.patched_pool_ids.insert(out.id),
-        );
-        pin.then(|| rb.pinned_autoscale_manual_pool_ids.insert(out.id));
-        c.save_state(s)?;
+        if let Err(e) = step.await {
+            let cm = matches!(
+                e,
+                CliError::StateFile(StateFileError::ClusterMismatch { .. })
+            );
+            chk!(!cm, Err(e));
+            err.get_or_insert(e);
+        }
     }
-    Ok(())
+    err.map_or(Ok(()), Err)
 }
 async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid> {
     let ((req, (rels, pools, pols), ((tpl, v, m, pin), (rid, dm)), dt), mut pk) = (a, None);
