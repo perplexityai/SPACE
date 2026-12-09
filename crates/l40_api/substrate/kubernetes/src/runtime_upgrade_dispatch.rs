@@ -338,11 +338,7 @@ impl KubernetesSubstrate {
         Ok(PrecheckedUpgrade(dec, false))
     }
 
-    pub(super) async fn precheck_restore(
-        &self,
-        sbx: Id,
-        q: RestIn<'_>,
-    ) -> SubRes<RestorePrecheck> {
+    pub(super) async fn precheck_restore(&self, sbx: Id, q: RestIn<'_>) -> SubRes<RestorePrecheck> {
         let (src, mut kept, allow_runtime_upgrade, dl) = q;
         let (uri, src_node) = src;
         let Some(mut kept) = kept.take() else {

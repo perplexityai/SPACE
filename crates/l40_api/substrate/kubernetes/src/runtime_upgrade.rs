@@ -167,6 +167,7 @@ impl KubernetesSubstrate {
 
     /// Decide the activation runtime plan before pod creation (`allow_runtime_upgrade`
     /// is `false` for node-drain evacuations; `memory_retired` always runs).
+    #[cfg(test)]
     pub(super) async fn decide_activation_runtime(
         &self,
         sandbox_id: SandboxId,
@@ -753,10 +754,14 @@ impl KubernetesSubstrate {
                         .plan_runtime_upgrade(sandbox_id, act, uri, true, false)
                         .await?
                     {
-                        PlannedActivation::ColdBootUpgrade(d) => Some(
-                            d.movement
-                                .operation_id_at_epoch(sandbox_id, d.activation, &d.subject, ep),
-                        ),
+                        PlannedActivation::ColdBootUpgrade(d) => {
+                            Some(d.movement.operation_id_at_epoch(
+                                sandbox_id,
+                                d.activation,
+                                &d.subject,
+                                ep,
+                            ))
+                        }
                         PlannedActivation::AsRecorded
                         | PlannedActivation::DropMemoryAndColdBoot(_) => None,
                     },
