@@ -96,6 +96,8 @@ struct BlockMock {
     scan_calls: usize,
     reallow: bool,
     fail_412: bool,
+    switch_cluster_on_412: bool,
+    cluster_id: &'static str,
     fail_409_strand: bool,
     fail_500: Option<&'static str>,
     puts: usize,
@@ -103,9 +105,11 @@ struct BlockMock {
 }
 
 fn block_router(state: SharedMock) -> Router {
-    let cluster = || async { Json(json!({"id": CLUSTER_A, "name": "alpha"})) };
     Router::new()
-        .route("/admin/api/v1/cluster", get(cluster))
+        .route("/admin/api/v1/cluster", get(|State(m): State<SharedMock>| async move {
+            let cid = m.lock().await.cluster_id;
+            Json(json!({"id": if cid.is_empty() { CLUSTER_A } else { cid }, "name": "alpha"}))
+        }))
         .route("/admin/api/v1/runtime-environments", get(|State(m): State<SharedMock>| async move {
             let g = m.lock().await;
             Json(json!({"generation": g.generation, "default_environment_ref": E1, "legacy_unbound_allowed": false, "environments": [{"environment_ref": E0, "state": g.e0_state, "is_default": false}, {"environment_ref": E1, "state": "allowed", "is_default": true}]}))
@@ -113,7 +117,11 @@ fn block_router(state: SharedMock) -> Router {
         .route("/admin/api/v1/runtime-environments/{env}/state", put(|State(m): State<SharedMock>, Path(env): Path<String>| async move {
             let mut g = m.lock().await;
             g.puts += 1;
-            if std::mem::take(&mut g.fail_412) { g.generation += 1; return err_resp(StatusCode::PRECONDITION_FAILED, "stale"); }
+            if std::mem::take(&mut g.fail_412) {
+                g.generation += 1;
+                if std::mem::take(&mut g.switch_cluster_on_412) { g.cluster_id = "01900000-0000-7000-8000-00000000c1b0"; g.e0_state = "allowed"; }
+                return err_resp(StatusCode::PRECONDITION_FAILED, "stale");
+            }
             if std::mem::take(&mut g.fail_409_strand) { return (StatusCode::CONFLICT, Json(json!({"error": "pass strand: true", "at_risk": {}}))).into_response(); }
             if g.fail_500 == Some(env.as_str()) { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ack lost"); }
             g.e0_state = "blocked";
@@ -237,6 +245,11 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         assert!(has_fail(&run_gate_raw(&c, &blk(&base)).await.0, "write outcome unconfirmed"));
         mock.lock().await.fail_500 = None;
         mock.lock().await.fail_412 = true;
+        mock.lock().await.switch_cluster_on_412 = true;
+        assert!(matches!(run_raw(&c, &blk(&base)).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
+        assert!(std::fs::read_to_string(&sf).unwrap().contains("\"deprecated\""));
+        { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412) = (CLUSTER_A, "deprecated", 4, true); }
+        std::fs::remove_file(&sf).unwrap();
         assert!(run_raw(&c, &blk(&format!("--target {E1} --strand --wait-timeout 500ms --poll-interval 10ms --reason cve"))).await.unwrap().contains("CONTAINED") && mock.lock().await.reconcile_calls >= 1);
         { let mut g = mock.lock().await; g.e0_state = "deprecated"; g.fail_nodes_once = true; }
         let se = run_gate_raw(&c, &blk(&base)).await.0;
@@ -264,6 +277,8 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         assert!(find(&fast_lag, WORKER_A)["cordoned"] == true && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
         { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.stall_scan2) = (Some(false), 0, true); }
         assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason to --json")).await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
+        { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.stall_scan2) = (Some(false), 0, true); }
+        assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 200ms --reason to2 --json")).await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
         tokio::time::resume();
         { let mut g = mock.lock().await; (g.stall_scan2, g.e0_state, g.reallow) = (false, "deprecated", true); g.cordons.clear(); }
         let ra = run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0;

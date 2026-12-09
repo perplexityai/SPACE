@@ -14,7 +14,6 @@ use super::{
     finish_upgrade_gate, lagging::dedup_environments, new_condensed_table, parse_duration,
     parse_positive_duration, poll_until_deadline,
 };
-
 #[derive(clap::Args)]
 pub(crate) struct RuntimeUpgradeWatchPopulationArgs {
     /// Environment to watch (`sha256:...` or `blake3:...`, repeatable).
@@ -42,7 +41,6 @@ pub(crate) struct RuntimeUpgradeWatchPopulationArgs {
     #[arg(long)]
     pub(crate) json: bool,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WatchPopulationTarget {
@@ -59,7 +57,6 @@ impl WatchPopulationTarget {
         }
     }
 }
-
 #[derive(Clone, Debug, Serialize)]
 struct WatchedBucketSummary {
     bucket: String,
@@ -74,7 +71,6 @@ struct WatchedBucketSummary {
     template_releases: u64,
     template_releases_in_use: u64,
 }
-
 #[derive(Debug, Serialize)]
 struct WatchPopulationReport {
     converged: bool,
@@ -230,7 +226,6 @@ fn evaluate_population_watch(
         gate_failures,
     }
 }
-
 impl AdminClient {
     pub(super) async fn upgrade_watch_population_command(
         &self,

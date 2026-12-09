@@ -85,7 +85,6 @@ impl LaggingNodeFenceStatus {
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct LaggingRuntimeNode {
     pub(super) node_id: Uuid,
@@ -122,7 +121,6 @@ impl LaggingRuntimeNode {
         }
     }
 }
-
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct BlockNodesSummary {
     pub(super) expected_generation: u64,
@@ -265,7 +263,6 @@ pub(super) fn evaluate_block_nodes(
     } else {
         blocked_environments.to_vec()
     };
-
     let blocked_policy_intact = dry_run
         || blocked_environments.iter().all(|&env| {
             policy
@@ -285,7 +282,6 @@ pub(super) fn evaluate_block_nodes(
         ..Default::default()
     };
     let mut paged_runtime_nodes = BTreeMap::new();
-
     for node in node_pages.iter().flat_map(|page| &page.nodes) {
         match node.role {
             NodeRole::Worker => summary.worker_nodes += 1,
@@ -304,7 +300,6 @@ pub(super) fn evaluate_block_nodes(
         {
             summary.evidence_consistent = false;
         }
-
         let legacy_state = node
             .enforced
             .as_ref()
@@ -322,7 +317,6 @@ pub(super) fn evaluate_block_nodes(
                 .legacy_unbound_nodes
                 .push(NodeIssue::from_node(node, detail));
         }
-
         if let Some(lag_reason) = node_lag_reason(
             node,
             timing,
@@ -349,11 +343,9 @@ pub(super) fn evaluate_block_nodes(
             summary.converged_runtime_nodes += 1;
         }
     }
-
     summary.inventory_consistent = paged_runtime_nodes == node_snapshot.runtime_nodes;
     summary
 }
-
 fn node_lag_reason(
     node: &UpgradeNodeStatus,
     timing: Option<&NodeStatusTiming>,
