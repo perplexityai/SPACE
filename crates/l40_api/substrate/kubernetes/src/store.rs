@@ -65,10 +65,10 @@ mod started_recovery;
 mod stopped_evacuation;
 mod suspend;
 
+pub(super) use activation_fence::{RecordedRuntimeUpgrade, StoppedUpgradeRecord};
 pub(super) use restore_lease::{
     is_memory_drop_in_progress, memory_drop_in_progress, memory_dropped_restore_pending,
 };
-pub(super) use activation_fence::{RecordedRuntimeUpgrade, StoppedUpgradeRecord};
 pub(super) use restore_source::RestoreSnapshotChoice;
 pub use stopped_evacuation::{LeftoverStoppedUpgrade, StoppedEvacuationOpening};
 
