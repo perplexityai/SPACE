@@ -46,6 +46,9 @@ space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-cu
 space-admin-cli runtime upgrade block --environment <environment> [--environment <environment> ...] [--target <environment>] \
   --reason TEXT [--strand] [--wait-timeout DURATION] [--poll-interval DURATION] [--cordon-lagging] \
   [--require-legacy-unbound-refused] [--state-file FILE] [--report-only] [--dry-run] [--json]
+space-admin-cli runtime upgrade evacuate (--node <node> ... | --lagging-nodes | --all-workers) [--environment <environment> ...] \
+  [--target <environment>] [--engine v1|v2] [--gentle | --hold DURATION] [--no-replace-after-terminate] \
+  [--cordon-fallback] [--max-parallel N] [--wait-timeout DURATION] [--poll-interval DURATION] [--report-only] [--dry-run] [--json]
 space-admin-cli runtime upgrade watch-population --environment <environment> [--environment <environment> ...] \
   [--until no-active|zero-runnable] [--include-unattributed] [--poll-interval DURATION] [--timeout DURATION] \
   [--report-only] [--dry-run] [--json]
@@ -158,6 +161,19 @@ checked here.
 `runtime upgrade` also provides 0-day containment subcommands:
 
 - `block` sets `--environment` entries to `blocked` (`If-Match` on generation), guards default/`--target`/saved target, requires `--strand` on at-risk work or unfinished `templates` campaigns, captures `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) plus one bounded final check (`min(--wait-timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last scan as stale or fails if none exists without starting a final check), nudges reconcile + refresh once, and optionally cordons lagging Kubernetes nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via `:cordon`/`:drain`, and Direct substrates return `501`.
+- `evacuate` drains targeted worker nodes via
+  `POST /admin/api/v1/nodes/{node}:drain` in waves of `--max-parallel` (default
+  `4`) from explicit `--node` values, `--lagging-nodes`, or `--all-workers`.
+  Live runs verify `default_environment_ref`, `--target`, and every
+  `--environment` is `blocked` (dry runs preview the per-node plan and mark
+  policy refusals as failed dry-run gates). Already-drained/terminating nodes
+  are handled idempotently (repairing drifted cordons via `:cordon` while
+  verifying drain and replacement intent), gentle v1 drains escalate to `forced`
+  in place, v1-refused workers auto-retry with `engine=v2` (`hold_seconds=0`)
+  when `--engine` and `--gentle` are omitted, `--cordon-fallback` cordons on
+  `409` while still failing the command, and `--wait-timeout` waits for each
+  wave to reach `drained` or `terminating` before starting the next wave
+  (stopping later waves on any failed submission or regressed prior target).
 - `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) plus one bounded final check (`min(--timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last report or fails if none exists without starting a final check) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
