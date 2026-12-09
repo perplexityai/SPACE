@@ -572,8 +572,8 @@ async fn only_an_answer_to_the_fetched_question_is_reported() {
 
 // Catches a lost acknowledgement taken as delivery or answered with a Sync, a
 // resend that changes the evidence, unbounded resends, a refusal or an older
-// control plane's UNIMPLEMENTED resent, or a delayed answer relabeled as the
-// newer round.
+// control plane's UNIMPLEMENTED resent rather than fetched again, or a delayed
+// answer relabeled as the newer round.
 #[tokio::test(start_paused = true)]
 async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
     use FirewallRulesReportOutcome::{Duplicate, NotPending};
@@ -593,7 +593,7 @@ async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
     reply.send(outcome(Duplicate)).unwrap();
     node.quiet().await;
 
-    // Two resends at most.
+    // Two resends at most; then the pass is fetched again.
     node.fetched(asked(round(8, 12, age))).await;
     let (_, reply) = node.sync().await;
     reply.send(Ok(answered(8, 12))).unwrap();
@@ -601,13 +601,15 @@ async fn only_the_same_report_is_resent_and_only_for_a_lost_answer() {
         let (_, reply) = node.report().await;
         reply.send(Err(Status::internal("commit"))).unwrap();
     }
+    node.fetch().await.send(Ok(nothing())).unwrap();
     node.quiet().await;
-    // Nor is an older control plane's UNIMPLEMENTED.
+    // An older control plane's UNIMPLEMENTED isn't resent either.
     node.fetched(asked(round(8, 12, age))).await;
     let (_, reply) = node.sync().await;
     reply.send(Ok(answered(8, 12))).unwrap();
     let (_, reply) = node.report().await;
     reply.send(Err(Status::unimplemented("older"))).unwrap();
+    node.fetch().await.send(Ok(nothing())).unwrap();
     node.quiet().await;
 
     // Round 10 opens while round 9's answer is on its way.
@@ -798,4 +800,124 @@ async fn a_withheld_report_is_never_sent() {
         reply.send(Ok(answered(number, 12))).unwrap();
         node.quiet().await;
     }
+}
+
+/// Each attempt at `report`, all failing with `error`.
+async fn fails_after_resends(
+    node: &mut Node,
+    report: ReportFirewallRulesRequest,
+    error: impl Fn() -> Result<ReportFirewallRulesResponse, Status>,
+) {
+    for _ in 0..=REPORT_RETRY.max_retries {
+        let (sent, reply) = node.report().await;
+        assert_eq!(sent, report);
+        reply.send(error()).unwrap();
+    }
+}
+
+/// A Report that still fails after its resends, as while the control plane
+/// restarts, leaves its pass unfinished: the pass is fetched again on the
+/// Fetch backoff, a wake ends the wait, and the retry follows what its own
+/// Fetch answers until a Report is answered or no round is left to report in
+/// time. Catches a failed Report taken as final, a retry without the backoff
+/// or one that ignores a wake, a retry that reports from memory rather than
+/// asking what the Fetch asks, a retry that asks a round too old to report
+/// (the gate that ends the loop), and an answer after a retry not taken as
+/// final.
+#[tokio::test(start_paused = true)]
+async fn a_failed_report_is_fetched_again_until_its_round_is_too_old() {
+    use FirewallRulesReportOutcome::{Accepted, Conflict};
+    let mut node = Node::started().await;
+    let age = Duration::from_secs(5);
+    let (assignment, sync_assignment) = assigned(12, "revision B");
+    let restarting = || Err(Status::unavailable("cluster API restarting"));
+    // Retried with the same evidence while the round is still asked.
+    node.fetched(asked(round(7, 12, age))).await;
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(7, 12))).unwrap();
+    for delay in [1, 2].map(Duration::from_secs) {
+        fails_after_resends(&mut node, reported(7, 12), restarting).await;
+        let failed_at = Instant::now();
+        node.fetch()
+            .await
+            .send(Ok(asked(round(7, 12, age))))
+            .unwrap();
+        assert_eq!(failed_at.elapsed(), delay);
+        let (request, reply) = node.sync().await;
+        assert_eq!(request, asking(7, 12));
+        reply.send(Ok(answered(7, 12))).unwrap();
+    }
+
+    // A status the helper doesn't resend fails at once, and a wake ends the
+    // wait. By then the round is too old to report in time, so only the
+    // assignment goes and the pass is done.
+    let (report, reply) = node.report().await;
+    assert_eq!(report, reported(7, 12));
+    reply
+        .send(Err(Status::permission_denied("not yet")))
+        .unwrap();
+    let failed_at = Instant::now();
+    node.wake().await;
+    node.fetch()
+        .await
+        .send(Ok(FetchFirewallRulesResponse {
+            pending_round: Some(round(7, 12, Duration::from_secs(280))),
+            ..assignment.clone()
+        }))
+        .unwrap();
+    assert_eq!(
+        failed_at.elapsed(),
+        Duration::ZERO,
+        "a wake retries at once"
+    );
+    let (request, reply, budget) = node.sync_within().await;
+    assert_eq!((request, budget), (sync_assignment.clone(), SYNC_BUDGET));
+    reply.send(Ok(Default::default())).unwrap();
+    node.quiet().await;
+
+    // A Report stored behind lost replies: the retry's Fetch has no round, so
+    // nothing is reported again.
+    node.fetched(asked(round(8, 12, age))).await;
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(8, 12))).unwrap();
+    let lost = || Err(Status::deadline_exceeded("reply lost"));
+    fails_after_resends(&mut node, reported(8, 12), lost).await;
+    node.fetch().await.send(Ok(assignment.clone())).unwrap();
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_assignment);
+    reply.send(Ok(Default::default())).unwrap();
+    node.quiet().await;
+
+    // A round replaced meanwhile: the retry asks and reports the new one only.
+    node.fetched(asked(round(9, 12, age))).await;
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(9, 12))).unwrap();
+    fails_after_resends(&mut node, reported(9, 12), restarting).await;
+    node.fetch()
+        .await
+        .send(Ok(asked(round(10, 12, age))))
+        .unwrap();
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, asking(10, 12));
+    reply.send(Ok(answered(10, 12))).unwrap();
+    let (report, reply) = node.report().await;
+    assert_eq!(report, reported(10, 12));
+    reply.send(outcome(Accepted)).unwrap();
+    node.quiet().await;
+
+    // An answer to a retried Report is final, even one that isn't acceptance.
+    node.fetched(asked(round(11, 12, age))).await;
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(11, 12))).unwrap();
+    fails_after_resends(&mut node, reported(11, 12), restarting).await;
+    node.fetch()
+        .await
+        .send(Ok(asked(round(11, 12, age))))
+        .unwrap();
+    let (_, reply) = node.sync().await;
+    reply.send(Ok(answered(11, 12))).unwrap();
+    let (report, reply) = node.report().await;
+    assert_eq!(report, reported(11, 12));
+    reply.send(outcome(Conflict)).unwrap();
+    node.quiet().await;
 }

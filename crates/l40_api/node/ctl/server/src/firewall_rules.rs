@@ -2,12 +2,14 @@
 //! once at start and again on each typed `FirewallRulesChanged` wake, sends
 //! them unchanged to node-manager, and reports node-manager's answer to a
 //! pending round. A wake means "fetch again", never "install this revision",
-//! and stays pending until a Fetch and the Sync it leads to are answered: a
-//! pass with either unanswered is fetched again after a capped backoff, so a
-//! retry delivers current instructions.
-//! A Report is only ever resent unchanged, after an error that may hide a
-//! stored report or a transient one; node-manager's replay protection and the
-//! control plane's acceptance decide the rest. A worker delivers only with
+//! and stays pending until a Fetch, the Sync it leads to and any Report are
+//! answered: a pass with any of them unanswered is fetched again after a
+//! capped backoff, so a retry delivers current instructions.
+//! Within a pass a Report is only ever resent unchanged, after an error that
+//! may hide a stored report or a transient one; one that still fails leaves
+//! its pass unfinished too, and the pass fetched again reports whatever
+//! node-manager answers then. node-manager's replay protection and the control
+//! plane's acceptance decide the rest. A worker delivers only with
 //! [`ENABLED_ENV`] on.
 
 use std::future::Future;
@@ -41,8 +43,9 @@ const WITHHOLD_REPORT_HOOK: &str = "SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_R
 const K8S_NODE_NAME_ENV: &str = "SPACE_K8S_NODE_NAME";
 
 const FETCH_BUDGET: Duration = Duration::from_secs(10);
-/// After a pass whose Fetch or Sync wasn't answered, the wait before the
-/// next: this, doubling up to [`FETCH_RETRY_MAX`]. A wake ends a wait early.
+/// After a pass whose Fetch or Sync wasn't answered, or whose Report failed,
+/// the wait before the next: this, doubling up to [`FETCH_RETRY_MAX`]. A wake
+/// ends a wait early.
 const FETCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 const FETCH_RETRY_MAX: Duration = Duration::from_secs(60);
 const SYNC_BUDGET: Duration = Duration::from_secs(10);
@@ -350,7 +353,8 @@ impl Question {
 /// The hop a pass ended at without a reply, and why.
 struct Unanswered(&'static str, Status);
 
-/// One pass, unfinished unless its Fetch and any Sync were answered.
+/// One pass, unfinished unless its Fetch, any Sync and any Report were
+/// answered.
 async fn deliver(hops: &impl Hops, reporting: Report) -> Result<(), Unanswered> {
     let FetchFirewallRulesResponse {
         node_id,
@@ -418,8 +422,9 @@ async fn sync_and_report(
             }
         };
     tracing::debug!(?reply.acceptance, ?reply.dispatch, "node-manager answered firewall sync");
-    // From here the pass is answered, so a Report is never retried by fetching
-    // again.
+    // From here node-manager has answered; only a failed Report leaves the
+    // pass unfinished, and fetching again asks the round again while it leaves
+    // time to report.
     let Some((question, _)) = question else {
         return Ok(());
     };
@@ -445,14 +450,22 @@ async fn sync_and_report(
         );
         return Ok(());
     };
-    send(hops, report, question.deadline).await;
-    Ok(())
+    send(hops, report, question.deadline)
+        .await
+        .map_err(|error| {
+            let message = format!("round {}: {}", question.round, error.message());
+            Unanswered("report", Status::new(error.code(), message))
+        })
 }
 
 /// Sends `report` until the control plane answers it, resending it unchanged
 /// after an error that may hide a stored report or a transient one, at most
-/// until `deadline`.
-async fn send(hops: &impl Hops, report: ReportFirewallRulesRequest, deadline: Instant) {
+/// until `deadline`. Any answer is final for this report; an error is not.
+async fn send(
+    hops: &impl Hops,
+    report: ReportFirewallRulesRequest,
+    deadline: Instant,
+) -> Result<(), Status> {
     let round = report.round;
     let context =
         GrpcRetryContext::with_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -483,14 +496,14 @@ async fn send(hops: &impl Hops, report: ReportFirewallRulesRequest, deadline: In
         },
     )
     .await;
-    match sent.map(|reply| reply.outcome()) {
-        Ok(FirewallRulesReportOutcome::Accepted | FirewallRulesReportOutcome::Duplicate) => {
+    match sent?.outcome() {
+        FirewallRulesReportOutcome::Accepted | FirewallRulesReportOutcome::Duplicate => {
             tracing::debug!(?round, "firewall rules report stored");
         }
-        // Final for this answer; the next wake fetches again.
-        Ok(outcome) => tracing::warn!(?round, ?outcome, "firewall rules report not accepted"),
-        Err(error) => tracing::warn!(?round, %error, "firewall rules report failed"),
+        // Final for this answer; the next wake, not a retry, fetches again.
+        outcome => tracing::warn!(?round, ?outcome, "firewall rules report not accepted"),
     }
+    Ok(())
 }
 
 /// Serve node-ctl's gRPC service on `listener` with firewall delivery on,
