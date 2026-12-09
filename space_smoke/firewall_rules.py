@@ -67,6 +67,9 @@ SETTINGS: Mapping[str, str] = {
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": "1",
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": "1",
     "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": "true",
+    # Off, so only a wake or its retry fetches: a refetch would deliver and
+    # answer a round past any path a fault case cuts.
+    "node-ctl:SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS": "0",
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_ENABLED": "true",
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": str(TICK_SECONDS),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": str(2 * TICK_SECONDS),
