@@ -100,9 +100,18 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     };
     let pool = &db.pool;
     let node_id = insert_k8s_node(pool).await?;
+    let stale_target_node = insert_k8s_node(pool).await?;
 
-    // Suspend winning + losing cases on an active execution.
+    // Suspend winning + losing cases on an active execution, including
+    // overwriting a stale target_node_id so durability protects holding_node_id.
     let sbx_suspend = insert_sandbox(pool, "started").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(sbx_suspend)
+    .bind(stale_target_node)
+    .execute(pool)
+    .await?;
     observe_sandbox(pool, sbx_suspend, node_id).await?;
     let exec = insert_execution(pool, sbx_suspend, 1, "started", true, Some("uid-1")).await?;
     let uid = PodUid::parse("uid-1").expect("valid pod uid");
@@ -150,21 +159,30 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
         execution_state(pool, exec.id).await?,
         (false, "suspended".to_string())
     );
-    let (lifecycle, active_node, target_node): (String, Option<NodeId>, Option<NodeId>) =
-        sqlx::query_as(sql!(
-            "SELECT lifecycle, active_node_id, target_node_id
-               FROM sandboxes
-              WHERE id = $1"
-        ))
-        .bind(sbx_suspend)
-        .fetch_one(pool)
-        .await?;
+    let (lifecycle, active_node, target_node, placement_changed_at_is_null): (
+        String,
+        Option<NodeId>,
+        Option<NodeId>,
+        bool,
+    ) = sqlx::query_as(sql!(
+        "SELECT lifecycle,
+                active_node_id,
+                target_node_id,
+                placement_changed_at IS NULL
+           FROM sandboxes
+          WHERE id = $1"
+    ))
+    .bind(sbx_suspend)
+    .fetch_one(pool)
+    .await?;
     assert_eq!(lifecycle, "suspended");
     assert_eq!(active_node, None);
     assert_eq!(target_node, Some(node_id));
+    assert!(placement_changed_at_is_null);
 
     // Quarantine pins `active_node_id = holding_node_id` so node termination
-    // keeps refusing while the holding node reports the local copy.
+    // keeps refusing while the holding node reports the local copy, stamps
+    // `placement_changed_at`, and reports the retired `pre.active_node_id`.
     let sbx_quarantine = insert_sandbox(pool, "started").await?;
     observe_sandbox(pool, sbx_quarantine, node_id).await?;
     let mut tx = pool.begin().await?;
@@ -182,14 +200,19 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     )
     .await?;
     tx.commit().await?;
-    assert!(quarantined.is_some());
-    let (q_lifecycle, q_active_node): (String, Option<NodeId>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sbx_quarantine)
-    .fetch_one(pool)
-    .await?;
+    let quarantined = quarantined.expect("quarantine must succeed");
+    assert_eq!(quarantined.active_node_id, None);
+    let (q_lifecycle, q_active_node, q_placement_changed_at_set): (String, Option<NodeId>, bool) =
+        sqlx::query_as(sql!(
+            "SELECT lifecycle, active_node_id, placement_changed_at IS NOT NULL
+               FROM sandboxes
+              WHERE id = $1"
+        ))
+        .bind(sbx_quarantine)
+        .fetch_one(pool)
+        .await?;
     assert_eq!(q_lifecycle, "quarantined");
     assert_eq!(q_active_node, Some(node_id));
+    assert!(q_placement_changed_at_set);
     Ok(())
 }

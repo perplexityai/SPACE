@@ -219,8 +219,9 @@ where
 /// `holding_node_id`, still matches `guard`, and is still observed by
 /// `holding_node_id` in `sandbox_observed_states`. Retires any active
 /// Kubernetes execution as `suspended`, resets open port exposures, unplaces
-/// the row, and backfills `target_node_id` from `holding_node_id` so snapshot
-/// upload durability gates keep protecting the source node.
+/// the row (clearing `placement_changed_at`), and pins `target_node_id` to
+/// `holding_node_id` so snapshot upload durability gates keep protecting the
+/// source node that captured `artifact_id`.
 #[allow(clippy::too_many_arguments)]
 pub async fn suspend_node_held_orphan<C>(
     tx: &mut C,
@@ -277,8 +278,8 @@ where
                         placement = 'unplaced',
                         active_node_id = NULL,
                         command_ready_pending = FALSE,
-                        target_node_id = COALESCE(s.target_node_id, $4),
-                        placement_changed_at = COALESCE(s.placement_changed_at, NOW()),
+                        target_node_id = $4,
+                        placement_changed_at = NULL,
                         current_local_artifact_id = $5,
                         current_local_artifact_kind = $6,
                         current_local_artifact_origin = $9
@@ -365,8 +366,8 @@ where
                         placement = 'unplaced',
                         active_node_id = NULL,
                         command_ready_pending = FALSE,
-                        target_node_id = COALESCE(s.target_node_id, $4),
-                        placement_changed_at = COALESCE(s.placement_changed_at, NOW()),
+                        target_node_id = $4,
+                        placement_changed_at = NULL,
                         current_local_artifact_id = $5,
                         current_local_artifact_kind = $6,
                         current_local_artifact_origin = $7
@@ -509,12 +510,18 @@ where
                         placement = 'on_node',
                         active_node_id = $4,
                         command_ready_pending = FALSE,
-                        target_node_id = NULL
+                        target_node_id = NULL,
+                        placement_changed_at = CASE
+                            WHEN pre.active_node_id IS DISTINCT FROM $4
+                              OR s.placement_changed_at IS NULL
+                            THEN NOW()
+                            ELSE s.placement_changed_at
+                        END
                    FROM pre
                   WHERE s.id = pre.id
                   RETURNING s.id,
                             pre.from_lifecycle,
-                            s.active_node_id,
+                            pre.active_node_id,
                             FALSE AS clear_marker
              ),
              retired_execution AS (
@@ -591,12 +598,18 @@ where
                         placement = 'on_node',
                         active_node_id = $4,
                         command_ready_pending = FALSE,
-                        target_node_id = NULL
+                        target_node_id = NULL,
+                        placement_changed_at = CASE
+                            WHEN pre.active_node_id IS DISTINCT FROM $4
+                              OR s.placement_changed_at IS NULL
+                            THEN NOW()
+                            ELSE s.placement_changed_at
+                        END
                    FROM pre
                   WHERE s.id = pre.id
                   RETURNING s.id,
                             pre.from_lifecycle,
-                            s.active_node_id,
+                            pre.active_node_id,
                             FALSE AS clear_marker
              ),
              reset_port_exposures AS (
