@@ -754,6 +754,15 @@ jobs:
         run: |
           dir="${RUNNER_TEMP}/kind-node-diagnostics"
           mkdir -p "${dir}"
+          {
+            uname -a || true
+            if [[ -r /etc/os-release ]]; then
+              cat /etc/os-release
+            fi
+          } >"${dir}/host-kernel.txt" 2>&1 || true
+          # Kind runs on ephemeral GitHub-hosted runners, so the kernel log covers only this job.
+          (timeout 15s sudo -n dmesg -T 2>/dev/null || timeout 15s dmesg -T 2>/dev/null || true) \
+            | tail -n 500 >"${dir}/host-dmesg.txt" 2>&1 || true
           # Keep startup/evaluation output even when Tilt has not registered a
           # cluster or any application resources yet.
           tilt_log="${SPACE_TILT_LOG:-$HOME/.space-devbox/kind/tilt-${SPACE_KIND_CLUSTER:-space-local}.log}"

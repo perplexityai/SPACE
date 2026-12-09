@@ -12,6 +12,8 @@ const FIRECRACKER_LAUNCH_READINESS_POLL: Duration = Duration::from_millis(1);
 const FIRECRACKER_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of each output stream a timed-out jailer left behind to report.
 const JAILER_OUTPUT_TAIL_BYTES: usize = 1024;
+/// How much of Firecracker's log file to capture on launch failure.
+const FIRECRACKER_DIAG_TAIL_BYTES: usize = 4096;
 
 fn read_firecracker_pidfile(pid_file: &str) -> Option<String> {
     std::fs::read_to_string(pid_file)
@@ -431,10 +433,103 @@ pub fn launch_via_jailer(config: JailerLaunch<'_>) -> Result<u32, String> {
         Ok(pid)
     });
 
-    let pid = pid_result?;
-    wait_for_firecracker_api_socket(sandbox_id, chroot_base_dir)?;
+    let pid = match pid_result {
+        Ok(pid) => pid,
+        Err(error) => {
+            log_firecracker_launch_diagnostics(
+                sandbox_id,
+                chroot_base_dir,
+                fc_log_path,
+                None,
+                &error,
+            );
+            return Err(error);
+        }
+    };
+    if let Err(error) = wait_for_firecracker_api_socket(sandbox_id, chroot_base_dir) {
+        log_firecracker_launch_diagnostics(
+            sandbox_id,
+            chroot_base_dir,
+            fc_log_path,
+            Some(pid),
+            &error,
+        );
+        return Err(error);
+    }
 
     Ok(pid)
+}
+
+fn firecracker_chroot_log_path(
+    chroot_base_dir: &str,
+    sandbox_id: &str,
+    fc_log_path: &str,
+) -> Option<std::path::PathBuf> {
+    let relative = fc_log_path.trim_start_matches('/');
+    if relative.is_empty() {
+        return None;
+    }
+    let rel_path = std::path::Path::new(relative);
+    let mut components = rel_path.components().peekable();
+    components.peek()?;
+    if !components.all(|component| matches!(component, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(
+        std::path::Path::new(chroot_base_dir)
+            .join("firecracker")
+            .join(sandbox_id)
+            .join("root")
+            .join(rel_path),
+    )
+}
+
+fn read_bounded_file_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let len = metadata.len();
+    if len == 0 {
+        return None;
+    }
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if len > max_bytes_u64 {
+        file.seek(SeekFrom::Start(len - max_bytes_u64)).ok()?;
+    }
+    let capacity = usize::try_from(len.min(max_bytes_u64)).unwrap_or(max_bytes);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(max_bytes_u64).read_to_end(&mut buf).ok()?;
+    let trimmed = String::from_utf8_lossy(&buf).trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn log_firecracker_launch_diagnostics(
+    sandbox_id: &str,
+    chroot_base_dir: &str,
+    fc_log_path: &str,
+    pid: Option<u32>,
+    error: &str,
+) {
+    let pid_alive = pid.map(crate::launch::is_pid_alive);
+    let fc_log_tail = firecracker_chroot_log_path(chroot_base_dir, sandbox_id, fc_log_path)
+        .and_then(|path| read_bounded_file_tail(&path, FIRECRACKER_DIAG_TAIL_BYTES));
+
+    tracing::warn!(
+        sandbox_id,
+        pid = ?pid,
+        pid_alive = ?pid_alive,
+        fc_log_tail = fc_log_tail.as_deref().unwrap_or(""),
+        error,
+        "firecracker launch readiness failed; captured pre-cleanup diagnostics"
+    );
 }
 
 fn firecracker_api_socket_path(chroot_base_dir: &str, sandbox_id: &str) -> String {
