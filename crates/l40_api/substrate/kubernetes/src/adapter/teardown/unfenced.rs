@@ -2,7 +2,38 @@
 
 use super::*;
 
+pub(super) enum UnfencedNodeCheck {
+    Absent,
+    Consistent(Option<String>),
+    Conflicting,
+}
+
 impl KubernetesSubstrate {
+    pub(super) async fn check_unfenced_execution_node(
+        &self,
+        sandbox_id: SandboxId,
+        resolved: Option<&(i64, Option<PodUid>, Option<String>)>,
+    ) -> Result<UnfencedNodeCheck, SubstrateError> {
+        let Some((g, r_uid, r_node)) = resolved else {
+            return Ok(UnfencedNodeCheck::Conflicting);
+        };
+        let Some(active) = self.store.active_execution_status(sandbox_id).await? else {
+            return Ok(UnfencedNodeCheck::Absent);
+        };
+        let ok = active.generation == *g
+            && !crate::is_suspended_lifecycle(&active.lifecycle)
+            && !active.records_stopped_runtime_upgrade
+            && (active.pod_uid.is_none() || active.pod_uid.as_ref() == r_uid.as_ref())
+            && (active.k8s_node_name.is_none()
+                || r_node.is_none()
+                || active.k8s_node_name.as_ref() == r_node.as_ref());
+        Ok(if ok {
+            UnfencedNodeCheck::Consistent(active.k8s_node_name.or_else(|| r_node.clone()))
+        } else {
+            UnfencedNodeCheck::Conflicting
+        })
+    }
+
     /// The address an unfenced teardown stops and deletes the active
     /// execution's runtime at (see [`Self::confirmed_runtime`]).
     pub(super) async fn confirmed_unfenced_runtime(
@@ -18,7 +49,23 @@ impl KubernetesSubstrate {
         *unfenced_resolved = Some((pod.generation, pod.pod_uid.clone(), pod.node_name.clone()));
         let node_name = match pod.source {
             PodIpSource::Published => None,
-            PodIpSource::NodeReported => pod.node_name,
+            PodIpSource::NodeReported => {
+                match self
+                    .check_unfenced_execution_node(sandbox_id, unfenced_resolved.as_ref())
+                    .await?
+                {
+                    UnfencedNodeCheck::Absent => return Ok(None),
+                    UnfencedNodeCheck::Consistent(node) => node,
+                    UnfencedNodeCheck::Conflicting => {
+                        return Err(SubstrateError::Failed {
+                            message: format!(
+                                "observed pod for sandbox {sandbox_id} conflicts with active execution; \
+                                 keeping execution tracked for retry"
+                            ),
+                        });
+                    }
+                }
+            }
         };
         let pod_name = K8sStore::execution_pod_name(sandbox_id, pod.generation);
         let target = PodProxyWaitTarget {

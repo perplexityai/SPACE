@@ -976,7 +976,8 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     *reply_pod.lock().unwrap() = pend58.clone();
     let rv56 = running_pod("new-uid-4", "10.0.8.12", Some("56"));
     apply_pod(&writer, &events_tx, pod_name, rv56.clone());
-    let (ctx, obs) = ((sbx, &target, (Instant::now(), far)), (&obs_tx, None));
+    let step_t0 = Instant::now();
+    let (ctx, obs) = ((sbx, &target, (step_t0, far)), (&obs_tx, None));
     macro_rules! step_w {
         () => {{
             let cp = sub.lookup_sandbox_pod(pod_name).unwrap();
@@ -988,12 +989,12 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     assert!(is_skipped_cached_pod(
         skip.as_ref(),
         &SandboxPodView::from(rv56),
-        Instant::now()
+        step_t0
     ));
     assert!(!is_skipped_cached_pod(
         skip.as_ref(),
         &SandboxPodView::from(pend58),
-        Instant::now()
+        step_t0
     ));
     let c = crate::store::PodTrackingCleanupCause::ExplicitTeardown;
     store.forget_pod_tracking_if_generation(sbx, 1, c).await?;

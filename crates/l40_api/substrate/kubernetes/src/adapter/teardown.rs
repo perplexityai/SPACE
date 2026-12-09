@@ -886,23 +886,14 @@ impl KubernetesSubstrate {
                 // sandbox, reads the execution's node here.
                 let execution_node = match (&fenced, node_name) {
                     (Some(_), node) => node.map(str::to_owned),
-                    (None, _) => {
-                        let active = self.store.active_execution_status(sandbox_id).await?;
-                        match (active, unfenced_resolved) {
-                            (Some(active), Some((g, r_uid, r_node)))
-                                if active.generation == g
-                                    && !crate::is_suspended_lifecycle(&active.lifecycle)
-                                    && !active.records_stopped_runtime_upgrade
-                                    && (active.pod_uid.is_none() || active.pod_uid == r_uid)
-                                    && (active.k8s_node_name.is_none()
-                                        || r_node.is_none()
-                                        || active.k8s_node_name == r_node) =>
-                            {
-                                active.k8s_node_name.or(r_node)
-                            }
-                            _ => None,
-                        }
-                    }
+                    (None, _) => match self
+                        .check_unfenced_execution_node(sandbox_id, unfenced_resolved.as_ref())
+                        .await?
+                    {
+                        unfenced::UnfencedNodeCheck::Consistent(node) => node,
+                        unfenced::UnfencedNodeCheck::Absent
+                        | unfenced::UnfencedNodeCheck::Conflicting => None,
+                    },
                 };
                 if let Some(node) = execution_node.as_deref() {
                     let unreachable = worker.as_ref().err().cloned().unwrap_or_default();
