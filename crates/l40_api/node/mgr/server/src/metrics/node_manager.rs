@@ -82,7 +82,8 @@ metric_vocabulary!(
         AcceptanceRunning => "acceptance_running",
         /// The binding's worker ended.
         BindingEnded => "binding_ended",
-        /// The node-wide pass was still running at the end of the wait.
+        /// The node-wide pass was still applying the launch's slot at the end
+        /// of the wait.
         PassRunning => "pass_running",
         /// The assignment record could not be read or confirmed.
         StoreUnavailable => "store_unavailable",
