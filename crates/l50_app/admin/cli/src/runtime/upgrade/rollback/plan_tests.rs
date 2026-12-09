@@ -307,6 +307,8 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
     assert!(restorable[0].1);
     assert_eq!(restorable[1].0.target_ready_slots, 2);
     assert!(!restorable[1].1);
+    assert_eq!(rest_warnings.len(), 1);
+    assert!(rest_warnings[0].contains("manual ownership"));
 
     // Scale-from-zero fenced shape emits a warning instead of fabricating a 0-slot restore.
     let mut sfz_st = new_state();
@@ -339,24 +341,37 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
         CandidatePoolScope::from_releases(&b, e1, CampaignScope::default(), &[], &build_rels);
     assert!(build_sc.standalone_release_ids.contains(&uid(REL_E1)));
 
-    // Release bound to target env in `release_environments` that shares an excluded digest is
-    // tracked in `release_ids` (twin) rather than `standalone_release_ids`.
+    // Release bound to target env or explicitly recorded in `rebuilt_release_ids` that shares an
+    // excluded digest (even across bare vs `sha256:` hash spellings) stays in `release_ids`
+    // (twin retirement) and out of `standalone_release_ids` (no manual fencing).
     let wire_rels: Vec<WireTemplateRelease> = serde_json::from_value(json!([
-        { "id": REL_TWIN_E1, "template_name": "seed", "content_hash": HASH_ORIG, "tags": [], "created_at": "2026-12-01T12:05:00.123451Z" },
+        { "id": REL_TWIN_E1, "template_name": "seed", "content_hash": format!("sha256:{HASH_ORIG}"), "tags": [], "created_at": "2026-12-01T12:05:00.123451Z" },
         { "id": REL_TWIN, "template_name": "seed", "content_hash": HASH_ORIG, "tags": ["canary"], "created_at": "2026-12-01T12:00:00.123451Z" },
         { "id": REL_ORIG, "template_name": "seed", "content_hash": HASH_ORIG, "tags": [], "created_at": "2026-12-01T12:00:00.12345Z" },
     ]))
     .unwrap();
     let mut twin_st = new_state();
     twin_st.saved_template_tags = vec![saved_tag("latest", REL_ORIG)];
-    twin_st
-        .release_environments
-        .insert(uid(REL_TWIN_E1), env_ref(E1));
+    twin_st.rebuilt_release_ids = vec![uid(REL_TWIN_E1)];
     let bound =
         CandidatePoolScope::from_releases(&twin_st, e1, CampaignScope::default(), &[], &wire_rels);
     assert!(
         bound.release_ids.contains(&uid(REL_TWIN_E1))
             && !bound.standalone_release_ids.contains(&uid(REL_TWIN_E1))
+    );
+    // Campaign-inferred twin also matches across bare vs `sha256:` hash spellings.
+    let mut camp_twin_st = new_state();
+    camp_twin_st.saved_template_tags = vec![saved_tag("latest", REL_ORIG)];
+    let camp_scope = CampaignScope {
+        allow_unrecorded_twin_digest: true,
+        allow_candidate_fences: true,
+        earliest_target_campaign_ts: None,
+    };
+    let inferred =
+        CandidatePoolScope::from_releases(&camp_twin_st, e1, camp_scope, &[], &wire_rels);
+    assert!(
+        inferred.release_ids.contains(&uid(REL_TWIN_E1))
+            && !inferred.standalone_release_ids.contains(&uid(REL_TWIN_E1))
     );
 
     // Template tag planning: unchanged on digest match, planned when moved, conflict when temporary tag moved.

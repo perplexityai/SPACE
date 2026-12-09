@@ -582,7 +582,7 @@ impl CandidatePoolScope {
         let mut earliest_by_hash: BTreeMap<(&str, &str), (Timestamp, Uuid)> = BTreeMap::new();
         let mut unparseable_hashes: BTreeSet<(&str, &str)> = BTreeSet::new();
         for r in releases {
-            let key = (r.template_name.as_str(), r.content_hash.as_str());
+            let key = (r.template_name.as_str(), strip_sha256(&r.content_hash));
             let Ok(ts) = r.created_at.parse::<Timestamp>() else {
                 unparseable_hashes.insert(key);
                 continue;
@@ -595,7 +595,7 @@ impl CandidatePoolScope {
         let inferred_twin_ids: BTreeSet<Uuid> = releases
             .iter()
             .filter(|r| {
-                let key = (r.template_name.as_str(), r.content_hash.as_str());
+                let key = (r.template_name.as_str(), strip_sha256(&r.content_hash));
                 r.tags.is_empty()
                     && !unparseable_hashes.contains(&key)
                     && earliest_by_hash
@@ -722,34 +722,20 @@ impl CandidatePoolScope {
         };
 
         let drill_ids: BTreeSet<Uuid> = state.drill_release_ids.iter().copied().collect();
-        let mut twin_set: BTreeSet<Uuid> = BTreeSet::new();
-        for &id in &pool_backed_releases {
-            if inferred_twin_ids.contains(&id) {
-                twin_set.insert(id);
-            }
-        }
-        let non_twin_release_ids: BTreeSet<Uuid> = verified_candidates
-            .into_iter()
-            .chain(pool_backed_releases)
-            .chain(target_build_releases)
-            .chain(
-                known_envs
-                    .iter()
-                    .filter(|(id, env)| Some(**env) == target_environment && !twin_set.contains(id))
-                    .map(|(&id, _)| id),
-            )
-            .filter(|&id| !non_target_env(id) && is_safe_standalone(id))
+        let non_twin_release_ids: BTreeSet<Uuid> = explicit_candidates
+            .iter()
+            .copied()
+            .filter(|&id| is_safe_standalone(id))
             .collect();
         let standalone_release_ids: BTreeSet<Uuid> = non_twin_release_ids
             .iter()
             .copied()
             .filter(|id| !drill_ids.contains(id))
             .collect();
-        for (&id, &env) in &known_envs {
-            if Some(env) == target_environment && !non_twin_release_ids.contains(&id) {
-                twin_set.insert(id);
-            }
-        }
+        let twin_set: BTreeSet<Uuid> = explicit_candidates
+            .into_iter()
+            .filter(|id| !non_twin_release_ids.contains(id))
+            .collect();
 
         let mut unrecorded_twins = Vec::new();
         if camp_scope.allow_unrecorded_twin_digest {

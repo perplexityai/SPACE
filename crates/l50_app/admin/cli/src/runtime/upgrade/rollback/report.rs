@@ -311,6 +311,10 @@ impl UpgradeState {
                         == (fenced.template_release_id, fenced.vcpu, fenced.memory_mib)
             }) {
                 if auto_pool.enabled {
+                    warnings.push(format!(
+                        "restoring fenced autoscaler shape {} ({} vCPU / {} MiB) on release {} via warm-pool upsert restores slots under manual ownership because the Admin API exposes no endpoint to return ownership to autoscaler",
+                        fenced.template_name, fenced.vcpu, fenced.memory_mib, fenced.template_release_id
+                    ));
                     out.push((auto_pool.clone(), false));
                 }
                 continue;
@@ -323,6 +327,10 @@ impl UpgradeState {
                 })
             {
                 if policy.min_ready_slots > 0 {
+                    warnings.push(format!(
+                        "restoring fenced autoscaler shape {} ({} vCPU / {} MiB) on release {} via warm-pool upsert restores slots under manual ownership because the Admin API exposes no endpoint to return ownership to autoscaler",
+                        fenced.template_name, fenced.vcpu, fenced.memory_mib, fenced.template_release_id
+                    ));
                     out.push((SavedWarmPoolConfig::from_fenced(fenced, policy), false));
                 } else if policy.max_ready_slots > 0 {
                     warnings.push(format!(
