@@ -157,7 +157,8 @@
 //!   crate declares, mostly inside a larger transaction, move into modules
 //!   named for the table: [`port_exposures`],
 //!   [`snapshot_inventory`], [`node_local_backup_pending`],
-//!   [`ecw_credential_epochs`] and [`k8s_executions`]. [`k8s_executions`]
+//!   [`ecw_credential_epochs`], [`runtime_upgrade_dispatches`] and
+//!   [`k8s_executions`]. [`k8s_executions`]
 //!   holds the table's unlocked reads; its submodules, named for the
 //!   transition or the path that issues them, hold the execution-ownership
 //!   transitions and lock verbs, such as [`k8s_executions::activation_fence`],
@@ -294,6 +295,7 @@ pub mod row_locks;
 pub mod row_reads;
 pub mod runtime_access;
 pub mod runtime_population;
+pub mod runtime_upgrade_dispatches;
 pub mod sandbox_id_bounds;
 pub mod snapshot_capture_fields;
 pub mod snapshot_inventory;

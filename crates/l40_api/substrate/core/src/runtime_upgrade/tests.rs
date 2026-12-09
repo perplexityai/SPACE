@@ -718,3 +718,17 @@ fn a_malformed_reference_anywhere_in_a_row_fails_with_its_text() {
         "sha256:bad"
     );
 }
+
+#[test]
+fn operation_id_at_epoch_preserves_epoch_zero_and_rotates_on_fence_bump() {
+    let sbx = SandboxId::new();
+    let mv = EnvironmentMove {
+        from: e0(),
+        to: e1(),
+        cause: UpgradeCause::Blocked,
+    };
+    let at = |ep| mv.operation_id_at_epoch(sbx, UpgradeActivation::Restore, "subj", ep);
+    let ep0 = mv.operation_id(sbx, UpgradeActivation::Restore, "subj");
+    assert_eq!(at(0), ep0);
+    assert!(ep0 != at(1) && at(1) != at(2) && at(1) == at(1));
+}

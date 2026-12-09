@@ -1496,6 +1496,13 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError> {
         panic!("unused")
     }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        panic!("unused")
+    }
 }
 
 /// The real Kubernetes substrate with only its node RPC faked: admitted-claim
@@ -1748,6 +1755,13 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
             .unwrap()
             .push((claim.sandbox_id, wait_until_ready));
         Ok(())
+    }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        panic!("unused")
     }
 }
 

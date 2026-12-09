@@ -1225,4 +1225,15 @@ impl SubstrateAdapter for KubernetesSubstrate {
         }
         Ok(Some(dedupe_inventory_entries(candidates)))
     }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _request: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        let msg =
+            "runtime-upgrade worker observation/fencing not yet wired on kubernetes substrate";
+        Err(SubstrateError::Unsupported {
+            message: msg.into(),
+        })
+    }
 }
