@@ -608,3 +608,104 @@ async fn bound_unmatched_kernel_digest_still_requires_artifact_match_when_pin_is
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sibling_env_gate_reads_retirement_from_runtime_environment_states() -> TestDbResult<()> {
+    const ENV_REF: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const SIBLING_REF: &str =
+        "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const PINNED_KERNEL: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let holder = worker(pool, "sibling-retired-gate").await?;
+    snapshot(pool, holder, "ready", false).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE node_status_snapshots
+         SET execution_inventory_status = 'complete',
+             execution_inventory_received_at = NOW(),
+             environment_refs_received_at = NOW(),
+             known_environment_refs = ARRAY[$2, $3],
+             usable_environment_refs = ARRAY[$3],
+             execution_policy = jsonb_build_object(
+                 'schema_version', 2,
+                 'cluster_policy_unreadable', false,
+                 'allowed_environment_references', jsonb_build_array($2, $3)
+             ),
+             execution_policy_received_at = NOW()
+         WHERE node_id = $1"
+    ))
+    .bind(holder)
+    .bind(ENV_REF)
+    .bind(SIBLING_REF)
+    .execute(pool)
+    .await?;
+    inventory(pool, holder, TEMPLATE, HASH, true, 1).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO node_artifact_components (node_id, kind, role_key, digest, default_for_new, legacy_default)
+         VALUES ($1, 'kernel', 'boot', $2, FALSE, FALSE)"
+    ))
+    .bind(holder)
+    .bind(PINNED_KERNEL)
+    .execute(pool)
+    .await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO runtime_environments (
+             environment_ref, runtime, runtime_version, kernel_version,
+             state_format_name, state_format_version
+         )
+         VALUES ($1, 'fc', '1.17.0', '6.1.155', 'firecracker-snapshot', '12.0.0')"
+    ))
+    .bind(ENV_REF)
+    .execute(pool)
+    .await?;
+
+    let env_refs = [ENV_REF.into(), SIBLING_REF.into()];
+    let rt_digests = ["sha256:bbbb".into(), "sha256:bbbb".into()];
+    let stock_kernels = [Some("sha256:dddd".into()), Some("sha256:dddd".into())];
+    let allows_pinned = [true, true];
+    let binds = CreateCandidateBinds {
+        content_hash: Some(HASH),
+        refuse: false,
+        release_environment: Some(ENV_REF),
+        release_kernel_digest: Some(PINNED_KERNEL),
+        catalog: EnvironmentCatalogBinds {
+            environment_refs: &env_refs,
+            runtime_digests: &rt_digests,
+            stock_kernel_digests: &stock_kernels,
+            allows_pinned_kernels: &allows_pinned,
+        },
+        ..create_binds(true)
+    };
+    let admitted = placement_candidates::cached_ready_worker_create_candidates(pool, binds).await?;
+    assert_eq!(
+        (
+            admitted.len(),
+            admitted[0].id,
+            admitted[0].environment_refusal.as_deref()
+        ),
+        (1, holder, None)
+    );
+
+    // Retiring ENV_REF in runtime_environment_states blocks the sibling fallback.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, NOW(), 'test', NOW(), 'test')"
+    ))
+    .bind(ENV_REF)
+    .execute(pool)
+    .await?;
+    let refused = placement_candidates::cached_ready_worker_create_candidates(pool, binds).await?;
+    assert_eq!(
+        (
+            refused.len(),
+            refused[0].id,
+            refused[0].environment_refusal.as_deref()
+        ),
+        (1, holder, Some("environment_not_usable"))
+    );
+    Ok(())
+}

@@ -104,6 +104,7 @@ pub async fn cached_ready_worker_create_candidates(
                  SELECT COALESCE(nti.execution_metadata->>'environment', $7::TEXT) AS environment
              ) bound_env
              LEFT JOIN runtime_environments re ON re.environment_ref = bound_env.environment
+             LEFT JOIN runtime_environment_states res ON res.environment_ref = bound_env.environment
              LEFT JOIN LATERAL (
                  SELECT entry.runtime_digest, entry.stock_kernel_digest, entry.allows_pinned_kernel
                  FROM unnest($9::text[], $10::text[], $11::text[], $12::bool[])
@@ -256,6 +257,7 @@ pub async fn last_known_worker_create_candidates(
                  SELECT COALESCE(nti.execution_metadata->>'environment', $7::TEXT) AS environment
              ) bound_env
              LEFT JOIN runtime_environments re ON re.environment_ref = bound_env.environment
+             LEFT JOIN runtime_environment_states res ON res.environment_ref = bound_env.environment
              LEFT JOIN LATERAL (
                  SELECT entry.runtime_digest, entry.stock_kernel_digest, entry.allows_pinned_kernel
                  FROM unnest($9::text[], $10::text[], $11::text[], $12::bool[])
@@ -442,6 +444,7 @@ pub async fn pull_on_create_worker_candidates(
                  SELECT CASE WHEN held.holds THEN held.environment ELSE $3::TEXT END AS environment
              ) bound_env
              LEFT JOIN runtime_environments re ON re.environment_ref = bound_env.environment
+             LEFT JOIN runtime_environment_states res ON res.environment_ref = bound_env.environment
              LEFT JOIN LATERAL (
                  SELECT entry.runtime_digest, entry.stock_kernel_digest, entry.allows_pinned_kernel
                  FROM unnest($9::text[], $10::text[], $11::text[], $12::bool[])
@@ -663,6 +666,7 @@ pub async fn pooled_worker_candidates(
                  SELECT COALESCE(nti.execution_metadata->>'environment', $6::TEXT) AS environment
              ) bound_env
              LEFT JOIN runtime_environments re ON re.environment_ref = bound_env.environment
+             LEFT JOIN runtime_environment_states res ON res.environment_ref = bound_env.environment
              LEFT JOIN LATERAL (
                  SELECT entry.runtime_digest, entry.stock_kernel_digest, entry.allows_pinned_kernel
                  FROM unnest($8::text[], $9::text[], $10::text[], $11::bool[])
@@ -879,7 +883,7 @@ fn environment_gate_sql(refusal: &str, refs_param: &str, runtime_digests_param: 
                     WHEN base_gate.refusal IS NULL
                     THEN NULL
                     WHEN bound_env.environment = ANY(COALESCE(nss.known_environment_refs, ARRAY[]::TEXT[]))
-                         AND re.retired_at IS NULL
+                         AND (to_jsonb(res) ->> 'retired_at') IS NULL
                          AND nss.execution_policy IS NOT NULL
                          AND nss.execution_policy_received_at + (nss.stale_after - nss.observed_at) > NOW()
                          AND nss.execution_policy->'schema_version' IN ('1'::jsonb, '2'::jsonb)

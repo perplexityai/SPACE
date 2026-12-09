@@ -666,6 +666,178 @@ async fn memory_retirement_transitions_pre_migration_and_locks() -> TestResult {
     Ok(())
 }
 
+async fn retire_committed(
+    pool: &PgPool,
+    environment: EnvironmentReference,
+    reason: &str,
+) -> Result<u64, RetireEnvironmentError> {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let generation = retire_environment(&mut *tx, environment, &change(reason)).await?;
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(generation)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retire_environment_requires_blocked_and_memory_retired_and_is_irreversible() -> TestResult
+{
+    use RetireEnvironmentError as E;
+    use RuntimeEnvironmentState as S;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (p, e0, e1, e2) = (&db.pool, environment(0), environment(1), environment(2));
+    set_default_committed(p, e0).await?;
+
+    // No state row -> refused.
+    assert!(matches!(
+        retire_committed(p, e1, "retire missing").await,
+        Err(E::RequiresBlockedAndMemoryRetired {
+            current: None,
+            memory_retired: false,
+            ..
+        })
+    ));
+
+    // Allowed -> refused.
+    assert!(matches!(
+        retire_committed(p, e0, "retire allowed").await,
+        Err(E::RequiresBlockedAndMemoryRetired {
+            current: Some(S::Allowed),
+            memory_retired: false,
+            ..
+        })
+    ));
+
+    // Deprecated without memory_retired -> refused.
+    set_state_committed(p, e1, S::Deprecated).await?;
+    assert!(matches!(
+        retire_committed(p, e1, "retire deprecated").await,
+        Err(E::RequiresBlockedAndMemoryRetired {
+            current: Some(S::Deprecated),
+            memory_retired: false,
+            ..
+        })
+    ));
+
+    // Deprecated with memory_retired = true -> still refused (must be blocked).
+    set_memory_committed(p, e1, true, "retire memory").await?;
+    assert!(matches!(
+        retire_committed(p, e1, "retire deprecated mem").await,
+        Err(E::RequiresBlockedAndMemoryRetired {
+            current: Some(S::Deprecated),
+            memory_retired: true,
+            ..
+        })
+    ));
+
+    // Blocked without memory_retired -> refused.
+    set_state_committed(p, e2, S::Blocked).await?;
+    assert!(matches!(
+        retire_committed(p, e2, "retire blocked no mem").await,
+        Err(E::RequiresBlockedAndMemoryRetired {
+            current: Some(S::Blocked),
+            memory_retired: false,
+            ..
+        })
+    ));
+
+    // Unknown stored state -> UnknownState.
+    let e3 = environment(3);
+    sqlx::query(sql!(
+        "INSERT INTO runtime_environment_states (environment_ref, state, reason)
+         VALUES ($1, 'quarantined', 'future')"
+    ))
+    .bind(e3.to_string())
+    .execute(p)
+    .await?;
+    assert!(matches!(
+        retire_committed(p, e3, "retire unknown").await,
+        Err(E::UnknownState { environment, .. }) if environment == e3
+    ));
+    sqlx::query(sql!(
+        "DELETE FROM runtime_environment_states WHERE environment_ref = $1"
+    ))
+    .bind(e3.to_string())
+    .execute(p)
+    .await?;
+
+    // Blocked + memory_retired = true -> succeeds, stamps metadata, bumps generation.
+    let gen_before = set_state_committed(p, e1, S::Blocked).await?;
+    let state_change_before = get_record(p).await?.environment_changes[&e1].clone();
+    let gen_after = retire_committed(p, e1, "eol retirement").await?;
+    assert_eq!(gen_after, gen_before + 1);
+    assert_eq!(
+        get_record(p).await?.environment_changes[&e1],
+        state_change_before
+    );
+
+    let (retired_at, retired_by, retired_reason): (
+        Option<time::OffsetDateTime>,
+        Option<UserId>,
+        Option<String>,
+    ) = sqlx::query_as(sql!(
+        "SELECT retired_at, retired_by_user_id, retired_reason
+         FROM runtime_environment_states
+         WHERE environment_ref = $1"
+    ))
+    .bind(e1.to_string())
+    .fetch_one(p)
+    .await?;
+    assert!(retired_at.is_some());
+    assert_eq!(retired_by, change("eol retirement").actor);
+    assert_eq!(retired_reason.as_deref(), Some("eol retirement"));
+
+    // Already retired -> AlreadyRetired, generation unchanged.
+    assert!(matches!(
+        retire_committed(p, e1, "retire again").await,
+        Err(E::AlreadyRetired(env)) if env == e1
+    ));
+    assert_eq!(get_generation(p).await?, gen_after);
+
+    // Any state write on a retired environment (including blocked) is refused and leaves generation unchanged.
+    assert!(matches!(
+        set_state_committed(p, e1, S::Deprecated).await,
+        Err(SetEnvironmentStateError::Retired(env)) if env == e1
+    ));
+    assert!(matches!(
+        set_state_committed(p, e1, S::Allowed).await,
+        Err(SetEnvironmentStateError::Retired(env)) if env == e1
+    ));
+    assert!(matches!(
+        set_state_committed(p, e1, S::Blocked).await,
+        Err(SetEnvironmentStateError::Retired(env)) if env == e1
+    ));
+    assert_eq!(get_generation(p).await?, gen_after);
+
+    // Pre-migration schema -> SchemaNotMigrated.
+    let e4 = environment(4);
+    set_state_committed(p, e4, S::Deprecated).await?;
+    set_memory_committed(p, e4, true, "retire memory").await?;
+    set_state_committed(p, e4, S::Blocked).await?;
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_states
+         DROP COLUMN retired_at, DROP COLUMN retired_by_user_id, DROP COLUMN retired_reason"
+    ))
+    .execute(p)
+    .await?;
+    assert!(matches!(
+        retire_committed(p, e4, "pre-migration").await,
+        Err(E::SchemaNotMigrated)
+    ));
+    // set_environment_state still works on a pre-migration schema without retired_at.
+    set_state_committed(p, e4, S::Deprecated).await?;
+
+    // Missing singleton policy row -> PolicyRowMissing.
+    sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
+        .execute(p)
+        .await?;
+    assert!(matches!(
+        retire_committed(p, e4, "missing policy").await,
+        Err(E::PolicyRowMissing)
+    ));
+    Ok(())
+}
+
 async fn wait_for_locked_query<T>(
     p: &PgPool,
     pat: &str,

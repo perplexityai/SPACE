@@ -925,6 +925,12 @@ pub(super) async fn set_runtime_environment_state(
                     ),
                 );
             }
+            Err(SetEnvironmentStateError::Retired(environment)) => {
+                return audit.refuse(
+                    StatusCode::CONFLICT,
+                    format!("environment {environment} is retired and must stay blocked"),
+                );
+            }
             Err(error @ SetEnvironmentStateError::PolicyRowMissing) => {
                 tracing::error!(%error, "set runtime environment state");
                 return audit.refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());

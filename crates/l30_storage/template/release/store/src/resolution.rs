@@ -12,7 +12,7 @@
 //! 3. else a twin in a `deprecated` environment, the same way;
 //! 4. else the original.
 //!
-//! Never a release whose environment is `blocked`, and never a twin whose
+//! Never a release whose environment is `blocked` or retired, and never a twin whose
 //! environment has no state at all. A release recorded without an
 //! environment counts as the initial environment's, whose legacy partition
 //! nodes cache it in, for both its state and the default match. When nothing
@@ -118,6 +118,7 @@ pub fn resolved_release_sql(template_name: &str, hash: &str, initial_environment
                      WHERE resolve_any.template_name = resolve_r.template_name
                        AND resolve_any.hash IN {candidate_spellings}))
             AND resolve_s.state IS DISTINCT FROM 'blocked'
+            AND (to_jsonb(resolve_s) ->> 'retired_at') IS NULL
             AND (resolve_k.is_default
                  OR resolve_k.is_original
                  OR resolve_s.state IN ('allowed', 'deprecated'))

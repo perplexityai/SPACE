@@ -5,7 +5,8 @@
 //! Each catalog row is an environment some node build has published as
 //! certified in its compiled catalog. Rows aren't removed when builds stop
 //! publishing them; an operator retires an environment instead, by setting
-//! `retired_at`. Besides that, [`record_node_certifications`] writes rows and
+//! `runtime_environment_states.retired_at`. Besides that,
+//! [`record_node_certifications`] writes rows and
 //! edges from publications, and [`recompute_all_edges`] rewrites edges from the
 //! cluster controller's periodic pass.
 //!
@@ -109,11 +110,13 @@ pub async fn list_unretired_within(
     known: Option<&[String]>,
 ) -> Result<Vec<EnvironmentReference>, ListUnretiredError> {
     let rows = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT environment_ref
-         FROM runtime_environments
-         WHERE retired_at IS NULL
-           AND ($1::TEXT[] IS NULL OR environment_ref = ANY($1::TEXT[]))
-         ORDER BY environment_ref"
+        "SELECT re.environment_ref
+         FROM runtime_environments re
+         LEFT JOIN runtime_environment_states s
+           ON s.environment_ref = re.environment_ref
+         WHERE (to_jsonb(s) ->> 'retired_at') IS NULL
+           AND ($1::TEXT[] IS NULL OR re.environment_ref = ANY($1::TEXT[]))
+         ORDER BY re.environment_ref"
     ))
     .bind(known)
     .fetch_all(executor.into_sqlx())
@@ -151,10 +154,12 @@ pub async fn upgrade_edges_certified(
              AS edge(source, target, position)
          WHERE EXISTS (
              SELECT 1
-             FROM runtime_environments
-             WHERE environment_ref = edge.source
-               AND retired_at IS NULL
-               AND edge.target = ANY(upgrade_edges)
+             FROM runtime_environments re
+             LEFT JOIN runtime_environment_states s
+               ON s.environment_ref = re.environment_ref
+             WHERE re.environment_ref = edge.source
+               AND (to_jsonb(s) ->> 'retired_at') IS NULL
+               AND edge.target = ANY(re.upgrade_edges)
          )"
     ))
     .bind(sources)
@@ -173,16 +178,16 @@ pub async fn upgrade_edges_certified(
     Ok(answers)
 }
 
-/// Which of `environments` the catalog holds as retired. Accepts a pool or a
-/// transaction connection; takes no lock.
+/// Which of `environments` are retired in `runtime_environment_states`.
+/// Accepts a pool or a transaction connection; takes no lock.
 pub async fn retired_among(
     executor: impl Executor<'_>,
     environments: &[String],
 ) -> Result<BTreeSet<String>, DbError> {
     let retired = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT environment_ref
-         FROM runtime_environments
-         WHERE environment_ref = ANY($1) AND retired_at IS NOT NULL"
+        "SELECT s.environment_ref
+         FROM runtime_environment_states s
+         WHERE s.environment_ref = ANY($1) AND (to_jsonb(s) ->> 'retired_at') IS NOT NULL"
     ))
     .bind(environments)
     .fetch_all(executor.into_sqlx())
@@ -211,11 +216,13 @@ pub async fn unretired_environments(
     executor: impl Executor<'_>,
 ) -> Result<Vec<CatalogEnvironmentRow>, DbError> {
     Ok(sqlx::query_as::<_, CatalogEnvironmentRow>(sql!(
-        "SELECT environment_ref, runtime, runtime_version, kernel_version,
-                state_format_name, state_format_version, upgrade_edges, memory_edges
-           FROM runtime_environments
-          WHERE retired_at IS NULL
-          ORDER BY environment_ref"
+        "SELECT re.environment_ref, re.runtime, re.runtime_version, re.kernel_version,
+                re.state_format_name, re.state_format_version, re.upgrade_edges, re.memory_edges
+           FROM runtime_environments re
+           LEFT JOIN runtime_environment_states s
+             ON s.environment_ref = re.environment_ref
+          WHERE (to_jsonb(s) ->> 'retired_at') IS NULL
+          ORDER BY re.environment_ref"
     ))
     .fetch_all(executor.into_sqlx())
     .await?)

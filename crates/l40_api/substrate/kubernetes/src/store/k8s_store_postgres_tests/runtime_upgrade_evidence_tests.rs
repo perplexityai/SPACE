@@ -398,9 +398,20 @@ async fn the_catalog_lists_unretired_environments_with_their_edges() -> TestResu
     if outcome != CertificationOutcome::Recorded {
         return Err(format!("the certification recorded nothing: {outcome:?}").into());
     }
-    // Only an operator retires an environment; no SPACE writer does.
+    // Retire e2 in runtime_environment_states.
     sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = NOW() WHERE environment_ref = $1"
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, NOW(), 'test', NOW(), 'test')
+         ON CONFLICT (environment_ref) DO UPDATE
+         SET state = 'blocked',
+             memory_retired = TRUE,
+             memory_updated_at = COALESCE(runtime_environment_states.memory_updated_at, NOW()),
+             memory_reason = COALESCE(runtime_environment_states.memory_reason, 'test'),
+             retired_at = NOW(),
+             retired_reason = 'test'"
     ))
     .bind(e2)
     .execute(&fixture.pool)

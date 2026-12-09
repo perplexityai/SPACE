@@ -107,6 +107,8 @@ pub enum SetEnvironmentStateError {
     BlockRequiresDefault(EnvironmentReference),
     #[error("environment {0}'s memory is retired and it can't become allowed")]
     MemoryRetired(EnvironmentReference),
+    #[error("environment {0} is retired and its state can't be modified")]
+    Retired(EnvironmentReference),
     #[error(transparent)]
     Database(#[from] DbError),
 }
@@ -143,6 +145,37 @@ pub enum SetEnvironmentMemoryError {
         source: UnknownRuntimeEnvironmentState,
     },
     #[error("the runtime_environment_states memory-retirement migration has not been applied yet")]
+    SchemaNotMigrated,
+    #[error(transparent)]
+    Database(#[from] DbError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetireEnvironmentError {
+    #[error("the runtime environment policy row is missing")]
+    PolicyRowMissing,
+    #[error(
+        "retiring environment {environment} requires state 'blocked' and memory_retired = true, \
+         got {} with memory_retired = {memory_retired}",
+        match .current {
+            Some(state) => format!("'{state}'"),
+            None => "no recorded state".to_owned(),
+        }
+    )]
+    RequiresBlockedAndMemoryRetired {
+        environment: EnvironmentReference,
+        current: Option<RuntimeEnvironmentState>,
+        memory_retired: bool,
+    },
+    #[error("environment {0} is already retired")]
+    AlreadyRetired(EnvironmentReference),
+    #[error("environment {environment} has an unknown stored state")]
+    UnknownState {
+        environment: EnvironmentReference,
+        #[source]
+        source: UnknownRuntimeEnvironmentState,
+    },
+    #[error("the runtime_environment_states retirement migration has not been applied yet")]
     SchemaNotMigrated,
     #[error(transparent)]
     Database(#[from] DbError),
@@ -275,20 +308,24 @@ where
         }
         _ => {}
     }
-    if state == RuntimeEnvironmentState::Allowed {
-        // Read only `memory_retired`, never `state`, so an unknown stored
-        // `state` string can still be repaired by this write. `to_jsonb(s)`
-        // defaults to `FALSE` before the memory-retirement migration runs.
-        let memory_retired = sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE)
-             FROM runtime_environment_states s
-             WHERE s.environment_ref = $1"
-        ))
-        .bind(&environment_ref)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
-        if memory_retired == Some(true) {
+    // Read only `memory_retired` and `retired_at`, never `state`, so an
+    // unknown stored `state` string can still be repaired by this write.
+    // `to_jsonb(s)` defaults both to false/NULL before their migrations run.
+    let flags = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "SELECT COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE),
+                (to_jsonb(s) ->> 'retired_at') IS NOT NULL
+         FROM runtime_environment_states s
+         WHERE s.environment_ref = $1"
+    ))
+    .bind(&environment_ref)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if let Some((memory_retired, retired)) = flags {
+        if retired {
+            return Err(SetEnvironmentStateError::Retired(environment));
+        }
+        if state == RuntimeEnvironmentState::Allowed && memory_retired {
             return Err(SetEnvironmentStateError::MemoryRetired(environment));
         }
     }
@@ -363,6 +400,101 @@ where
             return Err(E::SchemaNotMigrated);
         }
         return Err(E::Database(db_err));
+    }
+    Ok(bump_generation(tx, change).await?)
+}
+
+/// Permanently retire `environment` in the caller's open transaction.
+///
+/// Requires `state = 'blocked'` and `memory_retired = true` and refuses an
+/// already-retired environment. Locks the policy row `FOR UPDATE`, locks the
+/// environment's state row `FOR UPDATE`, stamps `retired_at = NOW()` with the
+/// actor and reason under the `WHERE` guard, and increments the policy
+/// generation in the same transaction.
+///
+/// Callers that require zero runnable sandboxes and zero in-use template
+/// releases check those populations in the same transaction before calling
+/// this verb.
+pub async fn retire_environment<C>(
+    tx: &mut C,
+    environment: EnvironmentReference,
+    change: &PolicyChange,
+) -> Result<u64, RetireEnvironmentError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    use RetireEnvironmentError as E;
+    if lock_policy(tx).await?.is_none() {
+        return Err(E::PolicyRowMissing);
+    }
+    let env_ref = environment.to_string();
+    let row = sqlx::query_as::<_, (String, bool, bool)>(sql!(
+        "SELECT s.state,
+                COALESCE((to_jsonb(s) ->> 'memory_retired')::boolean, FALSE),
+                (to_jsonb(s) ->> 'retired_at') IS NOT NULL
+         FROM runtime_environment_states s
+         WHERE s.environment_ref = $1
+         FOR UPDATE"
+    ))
+    .bind(&env_ref)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    let Some((state, memory_retired, retired)) = row else {
+        return Err(E::RequiresBlockedAndMemoryRetired {
+            environment,
+            current: None,
+            memory_retired: false,
+        });
+    };
+    let current = state
+        .parse::<RuntimeEnvironmentState>()
+        .map_err(|source| E::UnknownState {
+            environment,
+            source,
+        })?;
+    if retired {
+        return Err(E::AlreadyRetired(environment));
+    }
+    if current != RuntimeEnvironmentState::Blocked || !memory_retired {
+        return Err(E::RequiresBlockedAndMemoryRetired {
+            environment,
+            current: Some(current),
+            memory_retired,
+        });
+    }
+    let upd = sql!(
+        "UPDATE runtime_environment_states
+         SET retired_at = NOW(),
+             retired_by_user_id = $2,
+             retired_reason = $3
+         WHERE environment_ref = $1
+           AND state = 'blocked'
+           AND memory_retired
+           AND retired_at IS NULL"
+    );
+    let result = match sqlx::query(upd)
+        .bind(&env_ref)
+        .bind(change.actor)
+        .bind(change.reason.as_str())
+        .execute((&mut *tx).into_sqlx())
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            let db_err = DbError::from(err);
+            if db_err.sqlstate() == Some("42703") {
+                return Err(E::SchemaNotMigrated);
+            }
+            return Err(E::Database(db_err));
+        }
+    };
+    if result.rows_affected() == 0 {
+        return Err(E::RequiresBlockedAndMemoryRetired {
+            environment,
+            current: Some(current),
+            memory_retired,
+        });
     }
     Ok(bump_generation(tx, change).await?)
 }

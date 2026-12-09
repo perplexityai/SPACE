@@ -20,27 +20,43 @@ async fn insert(pool: &PgPool, environment: &str, retired: bool) -> TestResult {
     sqlx::query(sql!(
         "INSERT INTO runtime_environments (
              environment_ref, runtime, runtime_version, version_sort_key,
-             kernel_version, state_format_name, state_format_version, retired_at
+             kernel_version, state_format_name, state_format_version
          )
          VALUES ($1, 'firecracker', '1.17.0', '{1,17,0}', '6.1.155',
-                 'firecracker-snapshot', '12.0.0',
-                 CASE WHEN $2 THEN now() END)"
+                 'firecracker-snapshot', '12.0.0')"
     ))
     .bind(environment)
-    .bind(retired)
+    .execute(pool)
+    .await?;
+    if retired {
+        retire_ref(pool, environment).await?;
+    }
+    Ok(())
+}
+
+async fn retire_ref(pool: &PgPool, environment: &str) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO runtime_environment_states (
+             environment_ref, state, reason, memory_retired, memory_updated_at,
+             memory_reason, retired_at, retired_reason
+         )
+         VALUES ($1, 'blocked', 'test', TRUE, now(), 'test', now(), 'test')
+         ON CONFLICT (environment_ref) DO UPDATE
+         SET state = 'blocked',
+             memory_retired = TRUE,
+             memory_updated_at = COALESCE(runtime_environment_states.memory_updated_at, now()),
+             memory_reason = COALESCE(runtime_environment_states.memory_reason, 'test'),
+             retired_at = now(),
+             retired_reason = 'test'"
+    ))
+    .bind(environment)
     .execute(pool)
     .await?;
     Ok(())
 }
 
 async fn retire(pool: &PgPool, environment: EnvironmentReference) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
-    ))
-    .bind(environment.to_string())
-    .execute(pool)
-    .await?;
-    Ok(())
+    retire_ref(pool, &environment.to_string()).await
 }
 
 /// A fresh status row as a publication leaves it, with `known` as the node's
@@ -717,5 +733,66 @@ async fn hold_certified_edges_shared_defers_concurrent_edge_recomputation() -> T
         recompute_all_edges(&pool_db).await?,
         RecomputeOutcome::Recomputed { .. }
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retirement_reads_follow_runtime_environment_states() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (active, state_retired, target) = (environment(0), environment(1), environment(2));
+    insert(&db.pool, &active.to_string(), false).await?;
+    insert(&db.pool, &state_retired.to_string(), false).await?;
+    for source in [active, state_retired] {
+        sqlx::query(sql!(
+            "UPDATE runtime_environments SET upgrade_edges = ARRAY[$2] WHERE environment_ref = $1"
+        ))
+        .bind(source.to_string())
+        .bind(target.to_string())
+        .execute(&db.pool)
+        .await?;
+    }
+    // Setting runtime_environment_states.retired_at retires the environment.
+    retire(&db.pool, state_retired).await?;
+
+    assert_eq!(list_unretired_within(&db.pool, None).await?, vec![active]);
+    assert_eq!(
+        upgrade_edges_certified(&db.pool, &[(active, target), (state_retired, target)]).await?,
+        [true, false]
+    );
+    assert_eq!(
+        retired_among(&db.pool, &[active.to_string(), state_retired.to_string()]).await?,
+        BTreeSet::from([state_retired.to_string()])
+    );
+    let unretired: Vec<String> = unretired_environments(&db.pool)
+        .await?
+        .into_iter()
+        .map(|row| row.environment_ref)
+        .collect();
+    assert_eq!(unretired, vec![active.to_string()]);
+
+    // Pre-migration schema (before runtime_environment_states.retired_at exists):
+    // every read degrades cleanly and treats rows as unretired.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_states
+         DROP COLUMN retired_at, DROP COLUMN retired_by_user_id, DROP COLUMN retired_reason"
+    ))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        list_unretired_within(&db.pool, None).await?,
+        vec![active, state_retired]
+    );
+    assert_eq!(
+        upgrade_edges_certified(&db.pool, &[(active, target), (state_retired, target)]).await?,
+        [true, true]
+    );
+    assert!(
+        retired_among(&db.pool, &[active.to_string(), state_retired.to_string()])
+            .await?
+            .is_empty()
+    );
+    assert_eq!(unretired_environments(&db.pool).await?.len(), 2);
     Ok(())
 }
