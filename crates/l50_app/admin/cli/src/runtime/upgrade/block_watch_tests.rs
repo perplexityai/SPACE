@@ -245,11 +245,10 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
 
         let (dry, _) = run_gate_raw(&c, &blk(&format!("--target {E1} --reason cve --dry-run --json"))).await;
         assert!(dry["contained"] == false && dry["environments"][0]["outcome"] == "requires_strand" && mock.lock().await.puts == 0 && !std::path::Path::new(&sf).exists());
-        mock.lock().await.fail_500 = Some(E0);
-        assert!(has_fail(&run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0, "write outcome unconfirmed") && mock.lock().await.cordons.is_empty());
-        mock.lock().await.fail_500 = None;
-        mock.lock().await.fail_412 = true;
-        mock.lock().await.switch_cluster_on_412 = true;
+        { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current) = (Some(E0), 3, false); }
+        let s500 = run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0;
+        assert!(has_fail(&s500, "write outcome unconfirmed") && !s500["nodes"]["lagging_nodes"].as_array().unwrap().is_empty() && mock.lock().await.cordons.is_empty());
+        { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current, g.fail_412, g.switch_cluster_on_412) = (None, 4, true, true, true); }
         assert!(matches!(run_raw(&c, &blk(&base)).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
         { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412, g.switch_cluster_on_412) = (CLUSTER_A, "deprecated", 4, true, true); }
         std::fs::remove_file(&sf).unwrap();
