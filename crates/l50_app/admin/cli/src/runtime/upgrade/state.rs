@@ -461,7 +461,6 @@ impl UpgradeStateStore {
 
     /// Load the rollback state file under an exclusive non-blocking lock when
     /// `!self.dry_run`, serializing `rollback` against concurrent writers.
-    #[allow(dead_code)] // Consumed by the `runtime upgrade rollback` command handler.
     pub(super) fn load_locked(
         &self,
     ) -> Result<Option<(UpgradeState, Option<StateFileLock>)>, StateFileError> {

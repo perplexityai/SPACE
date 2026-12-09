@@ -43,6 +43,7 @@ space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
+space-admin-cli runtime upgrade rollback [--target <environment>] [--default <environment>] [--abort-campaign ID] [--strand] [--reason TEXT] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -146,8 +147,20 @@ independent `policy_received_at` freshness, inventory consistency across
 per-node allowlists where cluster policy hasn't narrowed them out, and
 unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
-on stdout. Deployment-side configuration outside those Admin API endpoints isn't
-checked here.
+on stdout. `rollback` reads the cluster-verified `0600` rollback state file,
+re-confirms cluster identity after reading live state, aborts unfinished
+campaigns recorded in the state file, passed via `--abort-campaign`, or
+targeting `--target` (defaulting to `target_environment` in the state file),
+restores saved runtime environment policy states, checkpoint-memory retirement
+flags, and `default_environment_ref` with chained `If-Match` generations (using
+`--default` when the baseline had no `default_environment_ref`, since a set
+cluster default can't be cleared to `null`), restores saved template release
+tags (redirecting twin release IDs to their digest original) and removes
+temporary tags, retires candidate warm-pool configs, and restores saved
+warm-pool configs and policies. `--dry-run` performs the read sweep and prints
+every planned rollback step without mutating the cluster or state file.
+Deployment-side configuration outside those Admin API endpoints isn't checked
+here.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

@@ -1,0 +1,746 @@
+#![cfg(unix)]
+
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _, sync::Arc};
+
+use axum::{
+    Json, Router,
+    body::to_bytes,
+    extract::{Request, State},
+    http::{
+        Method, StatusCode,
+        header::{ALLOW, IF_MATCH},
+    },
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use super::{
+    super::{
+        PolicyEnvironmentState::{Allowed, Deprecated},
+        SavedPolicySnapshot, StateFileError, UpgradeStateStore,
+        tests::{
+            CLUSTER_A, CLUSTER_B, E2, cluster_a, env_ref, new_state, run_arg_err, run_err,
+            run_json, run_ok, save_state, uid, ws,
+        },
+    },
+    plan_tests::{
+        CAMP_E1, CAMP_E2, CampRow, HASH_E1, HASH_ORIG, POOL_E0, POOL_E1, POOL_RACE_E1,
+        POOL_TWIN_E1, REL_E1, REL_ORIG, REL_TWIN, REL_TWIN_E1, camp, camp_json, pool_row, rel,
+        rel_json, saved_policy, saved_pool, saved_tag, snap,
+    },
+};
+use crate::{
+    admin_client::{ADMIN_API_PREFIX, CliError},
+    runtime::tests::{E0, E1, with_server},
+};
+
+const CAMP_DONE: &str = "01900000-0000-7000-8000-00000000ca03";
+const POOL_TWIN: &str = "01900000-0000-7000-8000-00000000f003";
+const CAMP_RACED: &str = "01900000-0000-7000-8000-00000000ca04";
+const CAMP_MEM: &str = "01900000-0000-7000-8000-00000000ca05";
+
+fn policy_row(vcpu: u32, memory_mib: u32, min: u32, max: u32, retain: u32, dirty: bool) -> Value {
+    let (d, o, b, en) = if dirty {
+        (json!(8192), json!(5000), json!(250), false)
+    } else {
+        (Value::Null, Value::Null, Value::Null, true)
+    };
+    json!({
+        "template_name": "seed", "vcpu": vcpu, "memory_mib": memory_mib, "disk_mib": d,
+        "min_ready_slots": min, "max_ready_slots": max, "refill_per_tick": min,
+        "max_warming_slots": max / 2, "retain_releases": retain,
+        "disk_io_max_operations_per_sec": o, "disk_io_max_bandwidth_mib_per_sec": b, "enabled": en,
+    })
+}
+
+fn sf<'a>(cmd: &'a str, path: &'a str) -> Vec<&'a str> {
+    let mut out = ws(cmd);
+    out.extend(["--state-file", path]);
+    out
+}
+
+#[derive(Default)]
+struct RollbackMock {
+    cluster: (&'static str, &'static str),
+    flip_cluster_after_campaigns: bool,
+    bump_gen_on_first_write: bool,
+    e1_has_sandboxes: bool,
+    pools_501: bool,
+    retire_405: (bool, bool),
+    missing_temp_tag_404: bool,
+    fail_first_retire: bool,
+    require_early_policy_disabled: bool,
+    reenable_pool_on_abort: Option<&'static str>,
+    spawn_pool_on_abort: Option<Value>,
+    policy_gen: u64,
+    default_env: Option<String>,
+    legacy_unbound: Option<bool>,
+    envs: BTreeMap<String, (String, bool)>,
+    campaigns: Vec<CampRow>,
+    race_abort_id: Option<String>,
+    releases: Vec<(String, &'static str, String, Vec<String>)>,
+    pools: Vec<Value>,
+    pool_policies: Vec<Value>,
+    mutations: Vec<(String, Value)>,
+}
+
+impl RollbackMock {
+    fn base() -> Self {
+        Self {
+            cluster: (CLUSTER_A, "alpha-cluster"),
+            policy_gen: 3,
+            default_env: Some(E1.into()),
+            legacy_unbound: Some(false),
+            envs: [(E1.into(), ("allowed".into(), false))]
+                .into_iter()
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+type Shared = Arc<Mutex<RollbackMock>>;
+
+fn j(v: Value) -> Response {
+    Json(v).into_response()
+}
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
+    let (method, full_path) = (req.method().clone(), req.uri().path().to_owned());
+    let im = req
+        .headers()
+        .get(IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let path = full_path.strip_prefix(ADMIN_API_PREFIX).unwrap();
+
+    let mut g = s.lock().await;
+    if method == Method::GET {
+        return match path {
+            "/cluster" => j(json!({ "id": g.cluster.0, "name": g.cluster.1 })),
+            // Cursor pagination is covered at `runtime::campaign::tests::list_follows_every_page`.
+            "/runtime-upgrade-campaigns" => {
+                if std::mem::replace(&mut g.flip_cluster_after_campaigns, false) {
+                    g.cluster = (CLUSTER_B, "beta");
+                }
+                let list: Vec<Value> = g.campaigns.iter().map(camp_json).collect();
+                j(json!({ "campaigns": list, "next_after": null }))
+            }
+            p if p.starts_with("/runtime-upgrade-campaigns/") => {
+                let id = p.trim_start_matches("/runtime-upgrade-campaigns/");
+                g.campaigns.iter().find(|c| c.0 == id).map_or_else(
+                    || err_resp(StatusCode::NOT_FOUND, "404"),
+                    |c| j(camp_json(c)),
+                )
+            }
+            "/runtime-environments" => {
+                let envs: Vec<Value> = g
+                    .envs
+                    .iter()
+                    .map(|(k, (st, m))| json!({ "environment_ref": k, "state": st, "memory_retired": m }))
+                    .collect();
+                j(json!({
+                    "generation": g.policy_gen, "default_environment_ref": g.default_env,
+                    "legacy_unbound_allowed": g.legacy_unbound, "environments": envs,
+                }))
+            }
+            "/template-releases" => {
+                let rows: Vec<Value> = g.releases.iter().map(rel_json).collect();
+                j(json!(rows))
+            }
+            "/warm-pools" if g.pools_501 => err_resp(StatusCode::NOT_IMPLEMENTED, "direct"),
+            "/warm-pools" => j(json!(g.pools)),
+            p if p.starts_with("/warm-pools/") => {
+                let allow = if g.retire_405.0 {
+                    "DELETE"
+                } else {
+                    "DELETE,POST"
+                };
+                if g.retire_405.1 {
+                    StatusCode::METHOD_NOT_ALLOWED.into_response()
+                } else {
+                    (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, allow)], "").into_response()
+                }
+            }
+            "/warm-pool-policies" => j(json!(g.pool_policies)),
+            other => panic!("unexpected GET {other}"),
+        };
+    }
+    if method == Method::POST && path.starts_with("/warm-pools/") && path.ends_with(":probe") {
+        return match g.retire_405 {
+            (true, false) => err_resp(StatusCode::METHOD_NOT_ALLOWED, "probe"),
+            (true, true) => err_resp(StatusCode::NOT_FOUND, "gateway route not found"),
+            (false, _) => err_resp(
+                StatusCode::NOT_FOUND,
+                "unknown warm-pool action \"probe\"; expected retire",
+            ),
+        };
+    }
+
+    if path.starts_with("/runtime-environments") {
+        if std::mem::replace(&mut g.bump_gen_on_first_write, false) {
+            g.policy_gen += 1;
+        }
+        if im.as_deref() != Some(&g.policy_gen.to_string()) {
+            return err_resp(StatusCode::PRECONDITION_FAILED, "stale generation");
+        }
+    }
+    let sfx = im.map_or_else(String::new, |v| format!(" @{v}"));
+    g.mutations
+        .push((format!("{method} {path}{sfx}"), body.clone()));
+
+    if method == Method::POST
+        && let Some(spec) = path.strip_prefix("/runtime-upgrade-campaigns/")
+    {
+        let (id, verb) = spec.split_once(':').unwrap();
+        assert_eq!(verb, "abort");
+        if g.race_abort_id.as_deref() == Some(id) {
+            if let Some(c) = g.campaigns.iter_mut().find(|c| c.0 == id) {
+                c.4 = "completed".into();
+            }
+            return err_resp(StatusCode::CONFLICT, "already completed");
+        }
+        let Some(c) = g.campaigns.iter_mut().find(|c| c.0 == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "missing");
+        };
+        if matches!(c.4.as_str(), "completed" | "aborted") {
+            return err_resp(StatusCode::CONFLICT, "finished");
+        }
+        c.4 = "aborted".into();
+        if let Some(pid) = g.reenable_pool_on_abort.take()
+            && let Some(p) = g.pools.iter_mut().find(|p| p["id"] == pid)
+        {
+            p["enabled"] = Value::Bool(true);
+            p["target_ready_slots"] = json!(4);
+        }
+        if let Some(spawned) = g.spawn_pool_on_abort.take() {
+            g.pools.push(spawned);
+        }
+        return j(json!({ "draining": 2 }));
+    }
+    if method == Method::PUT && path == "/runtime-environments/default" {
+        let env = body["environment_ref"].as_str().unwrap().to_owned();
+        if g.envs
+            .get(&env)
+            .is_some_and(|(st, m)| st == "blocked" || *m)
+        {
+            return err_resp(StatusCode::CONFLICT, "blocked or memory_retired");
+        }
+        g.default_env = Some(env.clone());
+        g.envs.insert(env, ("allowed".into(), false));
+        g.policy_gen += 1;
+        return j(json!({ "generation": g.policy_gen }));
+    }
+    if method == Method::PUT
+        && let Some(s) = path.strip_prefix("/runtime-environments/")
+    {
+        if let Some(env) = s.strip_suffix("/state") {
+            let (next, strand) = (
+                body["state"].as_str().unwrap().to_owned(),
+                body["strand"] == true,
+            );
+            let cur_mem = g.envs.get(env).is_some_and(|(_, m)| *m);
+            if (g.default_env.is_none() && next == "blocked")
+                || (g.default_env.as_deref() == Some(env) && next != "allowed")
+                || (next == "allowed" && cur_mem)
+            {
+                return err_resp(StatusCode::CONFLICT, "invalid transition");
+            }
+            if next == "blocked" && env == E1 {
+                let tagged = g
+                    .releases
+                    .iter()
+                    .any(|r| r.0 == REL_E1 && r.3.iter().any(|t| !t.starts_with("sha256:")));
+                let pooled = g.pools.iter().any(|p| {
+                    matches!(
+                        p["id"].as_str(),
+                        Some(POOL_E1 | POOL_TWIN_E1 | POOL_RACE_E1)
+                    ) && p["enabled"] == true
+                });
+                if tagged || pooled || (g.e1_has_sandboxes && !strand) {
+                    return err_resp(StatusCode::CONFLICT, "E1 in use");
+                }
+            }
+            g.envs.insert(env.to_owned(), (next, cur_mem));
+            g.policy_gen += 1;
+            return j(json!({ "generation": g.policy_gen }));
+        }
+        if let Some(env) = s.strip_suffix("/memory") {
+            if g.envs.get(env).map(|(st, _)| st.as_str()) != Some("deprecated") {
+                return err_resp(StatusCode::CONFLICT, "requires deprecated");
+            }
+            g.envs.insert(
+                env.to_owned(),
+                ("deprecated".into(), body["action"] == "retire"),
+            );
+            g.policy_gen += 1;
+            return j(json!({ "generation": g.policy_gen }));
+        }
+    }
+    if let Some(s) = path.strip_prefix("/template-releases/") {
+        if method == Method::PUT
+            && let Some(id) = s.strip_suffix("/tag")
+        {
+            if id == REL_TWIN {
+                return err_resp(
+                    StatusCode::CONFLICT,
+                    format!("twin; tag its original release {REL_ORIG}."),
+                );
+            }
+            let tag = body["tag"].as_str().unwrap().to_owned();
+            let tpl = g.releases.iter().find(|r| r.0 == id).unwrap().1;
+            let cur = g
+                .releases
+                .iter()
+                .find(|r| r.1 == tpl && r.3.contains(&tag))
+                .map(|r| r.0.as_str());
+            if let Some(exp) = body.get("expected_current_release_id")
+                && exp.as_str() != cur
+            {
+                return err_resp(StatusCode::PRECONDITION_FAILED, "stale tag holder");
+            }
+            for rel in &mut g.releases {
+                if rel.1 == tpl {
+                    rel.3.retain(|t| t != &tag);
+                }
+                if rel.0 == id {
+                    rel.3.push(tag.clone());
+                }
+            }
+            return j(json!({ "id": id }));
+        }
+        if method == Method::DELETE
+            && let Some((id, tag)) = s.split_once("/tags/")
+        {
+            for rel in g.releases.iter_mut().filter(|r| r.0 == id) {
+                rel.3.retain(|t| t != tag);
+            }
+            if std::mem::replace(&mut g.missing_temp_tag_404, false) {
+                return err_resp(StatusCode::NOT_FOUND, "tag already deleted");
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    }
+    if method == Method::PUT && path == "/warm-pools" {
+        assert_ne!(g.default_env.as_deref(), Some(E1));
+        let rel_id = body["template_release_id"].as_str().unwrap();
+        let (vcpu, mem) = (&body["vcpu"], &body["memory_mib"]);
+        let mut matched = false;
+        for p in &mut g.pools {
+            let same_shape = (&p["vcpu"], &p["memory_mib"]) == (vcpu, mem);
+            if same_shape
+                && (p["template_release_id"] == rel_id
+                    || (rel_id == REL_ORIG && p["template_release_id"] == REL_TWIN))
+            {
+                if body["reset_disk_to_template_default"] == true {
+                    p["disk_mib"] = Value::Null;
+                }
+                p["target_ready_slots"] = body["target_ready_slots"].clone();
+                p["enabled"] = body["enabled"].clone();
+                p["managed_by"] = json!("manual");
+                matched = true;
+            }
+        }
+        if !matched {
+            let mut created = pool_row(
+                "01900000-0000-7000-8000-000000000099",
+                rel_id,
+                HASH_E1,
+                body["target_ready_slots"].as_u64().unwrap() as u32,
+                body["enabled"] == true,
+            );
+            created["vcpu"] = vcpu.clone();
+            created["memory_mib"] = mem.clone();
+            g.pools.push(created);
+        }
+        return j(json!({ "ok": true }));
+    }
+    if method == Method::POST
+        && let Some(spec) = path.strip_prefix("/warm-pools/")
+        && let Some(id) = spec.strip_suffix(":retire")
+    {
+        if g.require_early_policy_disabled && g.pool_policies[0]["enabled"] == true {
+            return err_resp(StatusCode::CONFLICT, "early policy still enabled");
+        }
+        if std::mem::replace(&mut g.fail_first_retire, false) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "transient retire error");
+        }
+        let Some(p) = g.pools.iter_mut().find(|p| p["id"] == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "not found");
+        };
+        p["enabled"] = Value::Bool(false);
+        p["target_ready_slots"] = json!(0);
+        return j(p.clone());
+    }
+    if method == Method::PUT && path == "/warm-pool-policies" {
+        for p in &mut g.pool_policies {
+            if (&p["template_name"], &p["vcpu"], &p["memory_mib"])
+                == (&body["template_name"], &body["vcpu"], &body["memory_mib"])
+            {
+                if body["reset_disk_to_template_default"] == true {
+                    p["disk_mib"] = Value::Null;
+                }
+                if body["reset_disk_io_to_default"] == true {
+                    p["disk_io_max_operations_per_sec"] = Value::Null;
+                    p["disk_io_max_bandwidth_mib_per_sec"] = Value::Null;
+                }
+                p["retain_releases"] = body["retain_releases"].clone();
+                p["enabled"] = body["enabled"].clone();
+            }
+        }
+        return j(json!({ "ok": true }));
+    }
+    panic!("unexpected {method} {path}");
+}
+
+fn app(state: Shared) -> Router {
+    Router::new().fallback(handle_admin).with_state(state)
+}
+
+async fn assert_api_status(c: &crate::admin_client::AdminClient, args: &[&str], expected: u16) {
+    assert!(matches!(
+        run_err(c, args).await,
+        CliError::Api { status, .. } if status == expected
+    ));
+}
+
+#[tokio::test]
+async fn rollback_guards_bootstrap_and_concurrency_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("with space");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state_path = sub.join("guards.json");
+    let mock = Arc::new(Mutex::new(RollbackMock::base()));
+
+    with_server(app(Arc::clone(&mock)), |client| async move {
+        let f = state_path.to_str().unwrap();
+        run_arg_err(&client, &sf("rollback", f)).await;
+
+        let mut st = new_state();
+        st.target_environment = Some(env_ref(E1));
+        save_state(&state_path, &st);
+        let bad_target = run_err(&client, &sf(&format!("rollback --target {E2}"), f)).await;
+        assert!(matches!(
+            bad_target,
+            CliError::StateFile(StateFileError::TargetMismatch { .. })
+        ));
+        for d in [E0, E1] {
+            run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
+        }
+        {
+            let store = UpgradeStateStore::new(Some(&state_path), cluster_a(), false).unwrap();
+            let held = store.lock_for_capture().unwrap();
+            let locked = run_err(&client, &sf("rollback", f)).await;
+            assert!(matches!(
+                locked,
+                CliError::StateFile(StateFileError::Locked { .. })
+            ));
+            let _ = run_ok(&client, &sf("rollback --dry-run", f)).await;
+            drop(held);
+        }
+
+        st.baseline_policy = Some(snap(Some(E0), false, &[(E0, Allowed, false)]));
+        save_state(&state_path, &st);
+        for d in [E0, E2] {
+            run_arg_err(&client, &sf(&format!("rollback --default {d}"), f)).await;
+        }
+        st.baseline_policy = None;
+        st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
+        save_state(&state_path, &st);
+        run_arg_err(&client, &sf("rollback", f)).await;
+
+        // Bootstrap baseline (`default_environment_ref: None`) preserves unrecorded E2 + 501 /warm-pools.
+        let mut boot = new_state();
+        boot.baseline_policy = Some(SavedPolicySnapshot {
+            generation: 0,
+            ..snap(None, true, &[(E0, Deprecated, true)])
+        });
+        save_state(&state_path, &boot);
+        {
+            let mut g = mock.lock().await;
+            g.pools_501 = true;
+            for (e, s) in [(E0, "blocked"), (E1, "deprecated"), (E2, "blocked")] {
+                g.envs.insert(e.into(), (s.into(), true));
+            }
+            g.campaigns
+                .push(camp(CAMP_E1, "sandboxes", E1, E2, "rolling"));
+        }
+        let cmd = format!("rollback --target {E1} --default {E0}");
+        run_arg_err(&client, &sf("rollback", f)).await;
+        run_arg_err(&client, &sf(&format!("rollback --target {E1}"), f)).await;
+        let warn_cmd =
+            format!("rollback --dry-run --default {E0} --abort-campaign {CAMP_E1} --json");
+        assert!(run_json(&client, &sf(&warn_cmd, f)).await["warnings"][0].is_string());
+
+        mock.lock().await.flip_cluster_after_campaigns = true;
+        let flip = run_err(&client, &sf(&cmd, f)).await;
+        assert!(matches!(
+            flip,
+            CliError::StateFile(StateFileError::ClusterMismatch { .. })
+        ));
+        assert!(mock.lock().await.mutations.is_empty());
+        mock.lock().await.cluster = (CLUSTER_A, "alpha-cluster");
+
+        mock.lock().await.bump_gen_on_first_write = true;
+        assert_api_status(&client, &sf(&cmd, f), 412).await;
+
+        let out = run_ok(&client, &sf(&cmd, f)).await;
+        assert!(
+            out.contains("Runtime upgrade rollback: COMPLETED")
+                && out.contains("legacy_unbound_allowed"),
+            "{out}"
+        );
+        let envs = mock.lock().await.envs.clone();
+        assert_eq!(envs.get(E0), Some(&("allowed".into(), false)));
+        assert_eq!(envs.get(E1), Some(&("blocked".into(), true)));
+        assert_eq!(envs.get(E2), Some(&("blocked".into(), true)));
+
+        {
+            let mut g = mock.lock().await;
+            g.default_env = None;
+            g.campaigns.clear();
+            g.envs.insert(E0.into(), ("deprecated".into(), true));
+            g.envs.insert(E1.into(), ("allowed".into(), false));
+            g.mutations.clear();
+        }
+        run_arg_err(&client, &sf(&cmd, f)).await;
+        let no_def = run_json(&client, &sf(&format!("rollback --target {E1} --json"), f)).await;
+        assert_eq!(no_def["policy"]["outcome"], "unchanged");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rollback_dry_run_executes_causally_repairs_cascades_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("rollback.json");
+    let sha_orig = format!("sha256:{HASH_ORIG}");
+
+    let mut saved = new_state();
+    saved.target_environment = Some(env_ref(E1));
+    saved.baseline_policy = Some(snap(
+        Some(E0),
+        false,
+        &[(E0, Allowed, false), (E2, Deprecated, true)],
+    ));
+    saved.campaign_ids = vec![uid(CAMP_DONE)];
+    saved.saved_template_tags = vec![saved_tag("latest", REL_TWIN)];
+    saved.temporary_template_tags = vec![
+        saved_tag("drill-canary", REL_E1),
+        saved_tag("drill-retain-guard-1", REL_ORIG),
+    ];
+    saved.created_warm_pool_ids = vec![uid(POOL_E1)];
+    saved.saved_warm_pools = vec![
+        saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4),
+        saved_pool(POOL_TWIN, REL_TWIN, &sha_orig, 2),
+    ];
+    let mut early_pol = saved_policy(2, 2048, 2, 8);
+    early_pol.enabled = false;
+    saved.saved_warm_pool_policies = vec![early_pol, saved_policy(4, 4096, 1, 4)];
+    save_state(&state_path, &saved);
+
+    let mut m = RollbackMock::base();
+    m.policy_gen = 7;
+    m.e1_has_sandboxes = true;
+    m.missing_temp_tag_404 = true;
+    m.fail_first_retire = true;
+    m.require_early_policy_disabled = true;
+    m.reenable_pool_on_abort = Some(POOL_E1);
+    m.envs.insert(E0.into(), ("blocked".into(), true));
+    m.envs.insert(E2.into(), ("allowed".into(), false));
+    m.campaigns = vec![
+        camp(CAMP_E1, "templates", E0, E1, "canary"),
+        camp(CAMP_E2, "sandboxes", E0, E2, "rolling"),
+        camp(CAMP_DONE, "templates", E0, E1, "completed"),
+        camp(CAMP_RACED, "sandboxes", E0, E1, "paused"),
+        camp(CAMP_MEM, "sandbox_memory_drops", E2, E0, "rolling"),
+    ];
+    m.race_abort_id = Some(CAMP_RACED.into());
+    m.spawn_pool_on_abort = Some(pool_row(POOL_RACE_E1, REL_TWIN_E1, HASH_ORIG, 4, true));
+    let sha_e1 = format!("sha256:{HASH_E1}");
+    m.releases = vec![
+        rel(REL_ORIG, HASH_ORIG, &["drill-retain-guard-1", &sha_orig]),
+        rel(REL_TWIN, &sha_orig, &[]),
+        rel(REL_TWIN_E1, HASH_ORIG, &[]),
+        rel(REL_E1, HASH_E1, &["latest", "drill-canary", &sha_e1]),
+    ];
+    let mut auto_e1 = pool_row(POOL_E1, REL_E1, HASH_E1, 0, false);
+    auto_e1["managed_by"] = json!("autoscaler");
+    m.pools = vec![
+        pool_row(POOL_E0, REL_ORIG, HASH_ORIG, 1, true),
+        pool_row(POOL_TWIN, REL_TWIN, HASH_ORIG, 2, true),
+        pool_row(POOL_TWIN_E1, REL_TWIN_E1, HASH_ORIG, 2, true),
+        auto_e1,
+    ];
+    m.pool_policies = vec![
+        policy_row(2, 2048, 2, 8, 4, false),
+        policy_row(4, 4096, 1, 4, 2, true),
+    ];
+    let mock = Arc::new(Mutex::new(m));
+
+    with_server(app(Arc::clone(&mock)), |client| async move {
+        let f = state_path.to_str().unwrap();
+        let (dry, apply) = (
+            sf("rollback --dry-run --strand --json", f),
+            sf("rollback --strand --json", f),
+        );
+        let state_json = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap()
+        };
+        let out = |v: &Value, k: &str| -> Vec<String> {
+            v[k].as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["outcome"].as_str().unwrap().into())
+                .collect()
+        };
+        mock.lock().await.retire_405 = (true, false);
+        assert_api_status(&client, &dry, 405).await;
+        mock.lock().await.retire_405 = (true, true);
+        let unv = run_json(&client, &dry).await;
+        assert_eq!(
+            (unv["complete"].as_bool(), out(&unv, "disabled_warm_pools")),
+            (Some(false), vec!["unchanged".into(), "unverified".into()])
+        );
+        assert_api_status(&client, &apply, 405).await;
+        assert!(mock.lock().await.mutations.is_empty());
+        mock.lock().await.retire_405 = (false, false);
+
+        let p = run_json(&client, &dry).await;
+        assert!(mock.lock().await.mutations.is_empty());
+        assert_eq!(
+            (
+                p["dry_run"].as_bool(),
+                p["complete"].as_bool(),
+                p["policy"]["final_generation"].as_u64(),
+                p["campaigns"].as_array().unwrap().len()
+            ),
+            (Some(true), Some(true), Some(13), 4)
+        );
+        assert_eq!(out(&p, "disabled_warm_pools"), ["unchanged", "planned"]);
+        assert_eq!(out(&p, "candidate_pool_fences"), ["planned"]);
+        assert_eq!(out(&p, "warm_pools"), ["planned", "unchanged"]);
+        assert_eq!(out(&p, "warm_pool_policies"), ["planned", "planned"]);
+
+        // First live attempt persists inferred candidate pool IDs separately from
+        // `created_warm_pool_ids`, disables Policy 0 early, then fails on `:retire` (`500`).
+        assert_api_status(&client, &apply, 500).await;
+        let mid_disk = state_json();
+        assert_eq!(mid_disk["created_warm_pool_ids"], json!([POOL_E1]));
+        assert_eq!(
+            mid_disk["rollback_inferred_pool_ids"],
+            json!([POOL_TWIN_E1, POOL_RACE_E1])
+        );
+
+        assert_eq!(
+            out(&run_json(&client, &dry).await, "retention_tag_touches"),
+            ["planned"]
+        );
+        let retry_txt = run_ok(&client, &sf("rollback --dry-run --strand", f)).await;
+        assert!(
+            retry_txt.contains(&format!("refresh seed:latest on {REL_ORIG} (planned)")),
+            "{retry_txt}"
+        );
+
+        let a = run_json(&client, &apply).await;
+        assert_eq!(
+            (a["complete"].as_bool(), a["policy"]["outcome"].as_str()),
+            (Some(true), Some("applied"))
+        );
+        assert_eq!(out(&a, "template_tags"), ["unchanged"]);
+        assert_eq!(out(&a, "temporary_template_tags"), ["unchanged", "applied"]);
+        assert_eq!(out(&a, "retention_tag_touches"), ["applied"]);
+        assert_eq!(out(&a, "candidate_pool_fences"), ["applied"]);
+        assert_eq!(out(&a, "warm_pools"), ["applied", "applied"]);
+        assert_eq!(out(&a, "warm_pool_policies"), ["unchanged", "applied"]);
+        let end_disk = state_json();
+        assert_eq!(end_disk["created_warm_pool_ids"], json!([POOL_E1]));
+        assert!(end_disk.get("rollback_inferred_pool_ids").is_none());
+
+        let g = mock.lock().await;
+        assert_eq!(
+            g.campaigns.iter().find(|c| c.0 == CAMP_E2).unwrap().4,
+            "rolling"
+        );
+        let calls: Vec<&str> = g.mutations.iter().map(|m| m.0.as_str()).collect();
+        let expected_calls = format!(
+            "POST /runtime-upgrade-campaigns/{CAMP_E1}:abort\n\
+             POST /runtime-upgrade-campaigns/{CAMP_RACED}:abort\n\
+             POST /runtime-upgrade-campaigns/{CAMP_MEM}:abort\n\
+             PUT /runtime-environments/{E0}/state @7\n\
+             PUT /runtime-environments/{E0}/memory @8\n\
+             PUT /runtime-environments/{E2}/state @9\n\
+             PUT /runtime-environments/default @10\n\
+             PUT /template-releases/{REL_TWIN}/tag\n\
+             PUT /template-releases/{REL_ORIG}/tag\n\
+             DELETE /template-releases/{REL_E1}/tags/drill-canary\n\
+             PUT /warm-pool-policies\n\
+             POST /warm-pools/{POOL_E1}:retire\n\
+             POST /warm-pools/{POOL_E1}:retire\n\
+             POST /warm-pools/{POOL_TWIN_E1}:retire\n\
+             POST /warm-pools/{POOL_RACE_E1}:retire\n\
+             PUT /warm-pools\n\
+             PUT /runtime-environments/{E1}/state @11\n\
+             PUT /runtime-environments/{E2}/memory @12\n\
+             PUT /template-releases/{REL_ORIG}/tag\n\
+             PUT /warm-pool-policies\n\
+             DELETE /template-releases/{REL_ORIG}/tags/drill-retain-guard-1\n\
+             PUT /warm-pools\n\
+             PUT /warm-pools"
+        );
+        assert_eq!(calls.join("\n"), expected_calls);
+        let m = &g.mutations;
+        assert_eq!(
+            (
+                &m[7].1["expected_current_release_id"],
+                &m[8].1["expected_current_release_id"]
+            ),
+            (&json!(REL_E1), &json!(REL_E1))
+        );
+        assert_eq!(m[10].1["enabled"], json!(false));
+        assert_eq!(
+            (
+                &m[15].1["template_release_id"],
+                &m[15].1["vcpu"],
+                &m[15].1["target_ready_slots"]
+            ),
+            (&json!(REL_E1), &json!(4), &json!(0))
+        );
+        assert_eq!(m[18].1["expected_current_release_id"], json!(REL_ORIG));
+        assert_eq!(
+            (&m[19].1["enabled"], &m[19].1["reset_disk_io_to_default"]),
+            (&json!(true), &json!(true))
+        );
+        assert!(m[21].1.get("content_hash").is_none() && m[21].1.get("namespace").is_none());
+        assert_eq!(
+            (
+                &m[21].1["target_ready_slots"],
+                &m[22].1["template_release_id"],
+                &m[22].1["target_ready_slots"]
+            ),
+            (&json!(4), &json!(REL_TWIN), &json!(2))
+        );
+        drop(g);
+
+        mock.lock().await.mutations.clear();
+        let rerun = run_json(&client, &apply).await;
+        assert!(mock.lock().await.mutations.is_empty());
+        assert_eq!(
+            (
+                rerun["policy"]["outcome"].as_str(),
+                rerun["candidate_pool_fences"][0]["outcome"].as_str(),
+                rerun["warm_pools"][0]["outcome"].as_str()
+            ),
+            (Some("unchanged"), Some("unchanged"), Some("unchanged"))
+        );
+    })
+    .await;
+}
