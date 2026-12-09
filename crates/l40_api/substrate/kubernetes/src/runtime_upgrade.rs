@@ -989,20 +989,21 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
     ) -> SubstrateError {
         let mut lease_remaining = None;
-        if let Ok(Ok(obs)) = tokio::time::timeout(
+        if let Ok(obs) = tokio::time::timeout(
             FINAL_RESTORE_OBSERVATION_MAX_RESERVE,
             self.store.observe_user_restore(sandbox_id),
         )
         .await
         {
             match obs {
-                UserRestoreObservation::MemoryDropped => {
+                Ok(UserRestoreObservation::MemoryDropped) => {
                     return super::store::memory_dropped_restore_pending();
                 }
-                UserRestoreObservation::InFlight {
+                Ok(UserRestoreObservation::InFlight {
                     lease_remaining: remaining,
-                } => lease_remaining = Some(remaining),
-                _ => {}
+                }) => lease_remaining = Some(remaining),
+                Err(err @ SubstrateError::NotFound { .. }) => return err,
+                Ok(_) | Err(_) => {}
             }
         }
         SubstrateError::RestoreInFlight {

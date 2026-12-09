@@ -550,6 +550,11 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
     release.notify_one();
     assert_memory_dropped(&retry.await?);
     assert_eq!(drop.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        sub.in_flight_detached_restore_memory_drop(SandboxId::from_uuid(Uuid::now_v7()))
+            .await,
+        SubstrateError::NotFound { .. }
+    ));
 
     set_e0_policy(&db.pool, Some(Allowed), Some(false)).await?;
     let (id2, ..) = seed_sandbox_on_env(&db.pool, E0).await?;
