@@ -422,17 +422,22 @@ impl KubernetesSubstrate {
             }
             Ok(res)
         };
+        let fallback_state = if claim.created {
+            UpgradePod::Absent
+        } else {
+            UpgradePod::MayRun
+        };
         let row = match self.dispatch_row(sbx).await {
             Ok(r) => r,
-            Err(e) => return end(Err(e), UpgradePod::Absent).await,
+            Err(e) => return end(Err(e), fallback_state).await,
         };
         let ep = row.as_ref().map_or(0, |r| r.fence_epoch);
         let decide = |ep| self.activation_runtime_upgrade(sbx, act, uri, src_node, ep);
         let Some(row) = row.filter(|r| !r.is_settled()) else {
-            return end(decide(ep).await, UpgradePod::Absent).await;
+            return end(decide(ep).await, fallback_state).await;
         };
         match self.dispatch_pod_gone(sbx, &row, dl).await {
-            Ok(false) => return end(decide(ep).await, UpgradePod::Absent).await,
+            Ok(false) => return end(decide(ep).await, UpgradePod::MayRun).await,
             Ok(true) => {}
             Err(e) => return end(Err(e), UpgradePod::MayRun).await,
         }

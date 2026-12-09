@@ -267,7 +267,16 @@ impl SubstrateAdapter for KubernetesSubstrate {
         let resolves_start_upgrade = normalize_lifecycle(&sandbox.lifecycle) == "stopped";
         let prechecked_upgrade = if resolves_start_upgrade {
             let q = (UpgradeActivation::Start, (None, None), phase_deadline);
-            self.precheck_upgrade(sandbox_id, q).await?
+            tokio::time::timeout_at(wait_deadline, self.precheck_upgrade(sandbox_id, q))
+                .await
+                .map_err(|_elapsed| SubstrateError::Timeout {
+                    message: format!(
+                        "sandbox start did not reach readiness within {}s; the node is still \
+                         starting — retry the same sandbox to converge",
+                        wait_budget.as_secs()
+                    ),
+                    phase: None,
+                })??
         } else {
             crate::runtime_upgrade_dispatch::PRECHECK_NONE
         };
