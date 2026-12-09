@@ -4,7 +4,9 @@ use pplx_space_sbx_mgr_client::proto::{
 };
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
-use super::{NodeHeldTeardownSuspend, classify_teardown_suspend_response};
+use super::{
+    NodeHeldTeardownSuspend, classify_teardown_suspend_response, classify_teardown_suspend_status,
+};
 
 #[test]
 fn classify_teardown_suspend_response_maps_all_outcomes() {
@@ -73,6 +75,37 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
                 NodeHeldTeardownSuspend::Unrecoverable(_)
             ),
             "expected Unrecoverable outcome"
+        );
+    }
+}
+
+#[test]
+fn classify_teardown_suspend_status_treats_transport_timeouts_as_unreachable() {
+    for status in [
+        tonic::Status::unavailable("connection refused"),
+        tonic::Status::deadline_exceeded("deadline exceeded"),
+        tonic::Status::cancelled("Timeout expired"),
+    ] {
+        assert!(
+            matches!(
+                classify_teardown_suspend_status(&status, "127.0.0.1:50051"),
+                NodeHeldTeardownSuspend::WorkerUnreachable(_)
+            ),
+            "expected WorkerUnreachable for {status:?}"
+        );
+    }
+
+    for status in [
+        tonic::Status::not_found("missing sandbox"),
+        tonic::Status::failed_precondition("not suspendable"),
+        tonic::Status::internal("unexpected failure"),
+    ] {
+        assert!(
+            matches!(
+                classify_teardown_suspend_status(&status, "127.0.0.1:50051"),
+                NodeHeldTeardownSuspend::Unrecoverable(_)
+            ),
+            "expected Unrecoverable for {status:?}"
         );
     }
 }

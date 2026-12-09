@@ -75,11 +75,12 @@ pub enum NodeHeldTeardownSuspend {
     /// The node started or is actively driving the teardown-suspend upload;
     /// poll again within the settle window before quarantining.
     InProgress,
-    /// Transport or timeout failure talking to the holding node's `node-api`
-    /// (`Unavailable`, `DeadlineExceeded`, or connection failure). Settles to
-    /// `quarantined` when no teardown-suspend was previously confirmed in
-    /// progress, and defers within `node_hold_teardown_settle` when a prior
-    /// tick already confirmed `InProgress`.
+    /// Transport, timeout, or cancellation failure talking to the holding
+    /// node's `node-api` (`Unavailable`, `DeadlineExceeded`, `Cancelled`, or
+    /// connection failure). Settles to `quarantined` when no teardown-suspend
+    /// was previously confirmed in progress, and defers within
+    /// `node_hold_teardown_settle` when a prior tick already confirmed
+    /// `InProgress`.
     WorkerUnreachable(String),
     /// The node answered that it cannot produce a durable suspend artifact for
     /// this row (missing generation, refused, superseded, or deleted).
@@ -168,6 +169,32 @@ fn truncate_optional_reason(reason: Option<&str>) -> Option<String> {
     })
 }
 
+pub(crate) fn classify_teardown_suspend_status(
+    status: &tonic::Status,
+    endpoint_addr: &str,
+) -> NodeHeldTeardownSuspend {
+    let message = pplx_space_grpc_server::truncate_utf8_for_log(
+        status.message(),
+        MAX_TEARDOWN_SUSPEND_REASON_BYTES,
+    )
+    .value;
+    let detail = format!(
+        "node-api teardown suspend at {endpoint_addr} failed ({}): {message}",
+        status.code()
+    );
+    // Tonic turns channel request timeouts (`TimeoutExpired`) into
+    // `Code::Cancelled`, so treat `Cancelled` alongside `Unavailable` and
+    // `DeadlineExceeded` as retryable worker unreachability.
+    if matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    ) {
+        NodeHeldTeardownSuspend::WorkerUnreachable(detail)
+    } else {
+        NodeHeldTeardownSuspend::Unrecoverable(detail)
+    }
+}
+
 /// Issue one bounded `PrepareTeardownSuspend(BeginOrJoin)` RPC with
 /// `x-space-suspend-trigger: system` against `target`.
 pub async fn prepare_teardown_suspend_once<A>(
@@ -215,25 +242,7 @@ where
     };
     match tokio::time::timeout(rpc_timeout, call).await {
         Ok(Ok(response)) => classify_teardown_suspend_response(response, &endpoint_addr),
-        Ok(Err(status)) => {
-            let message = pplx_space_grpc_server::truncate_utf8_for_log(
-                status.message(),
-                MAX_TEARDOWN_SUSPEND_REASON_BYTES,
-            )
-            .value;
-            let detail = format!(
-                "node-api teardown suspend at {endpoint_addr} failed ({}): {message}",
-                status.code()
-            );
-            if matches!(
-                status.code(),
-                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-            ) {
-                NodeHeldTeardownSuspend::WorkerUnreachable(detail)
-            } else {
-                NodeHeldTeardownSuspend::Unrecoverable(detail)
-            }
-        }
+        Ok(Err(status)) => classify_teardown_suspend_status(&status, &endpoint_addr),
         Err(_) => NodeHeldTeardownSuspend::WorkerUnreachable(format!(
             "node-api teardown suspend at {endpoint_addr} timed out after {rpc_timeout:?}"
         )),
