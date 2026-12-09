@@ -38,18 +38,18 @@ async fn sel_ids(d: &Db, c: CampaignId, ids: &[Uuid], l: u32) -> TestResult<Vec<
 
 async fn reset_all(p: &PgPool, cid: CampaignId) -> TestResult {
     let q = sql!(
-        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL WHERE campaign_id = $1"
+        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL, started = FALSE WHERE campaign_id = $1"
     );
     sqlx::query(q).bind(cid).execute(p).await?;
     Ok(())
 }
 
-async fn set_mark(p: &PgPool, it: (CampaignId, Uuid), m: (i64, Option<&str>)) -> TestResult {
+async fn set_mark(p: &PgPool, it: (CampaignId, Uuid), m: (bool, i64, Option<&str>)) -> TestResult {
     let q = sql!(
-        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = $3, last_error = $4 WHERE campaign_id = $1 AND subject_id = $2"
+        "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, started = $3, attempts = $4, last_error = $5 WHERE campaign_id = $1 AND subject_id = $2"
     );
     let q = sqlx::query(q).bind(it.0).bind(it.1);
-    q.bind(m.0).bind(m.1).execute(p).await?;
+    q.bind(m.0).bind(m.1).bind(m.2).execute(p).await?;
     Ok(())
 }
 
@@ -101,22 +101,64 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         };
         insert_pending(&db, cid, kind.subject_kind(), &ids, 5).await?;
 
-        let u_h = format!("{UNSTARTED_PREFIX}gated");
-        let mut unstarted = vec![(0, None), (1, None), (0, Some(&*u_h)), (1, Some(&*u_h))];
-        if kind != Fr {
-            unstarted.push((0, Some("not ready yet")));
-        }
-        for (att, err) in unstarted {
-            set_mark(pool, (cid, ids[1]), (att, err)).await?;
-            let got = sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0];
-            assert_eq!(got, ids[0], "{kind:?} ({att}, {err:?})");
-            reset_all(pool, cid).await?;
-            set_mark(pool, (cid, ids[1]), (att, err)).await?;
-            let mut cur = Some(ids[1]);
-            let rot = after_ids(&db, cid, &mut cur, 2).await?[0];
-            assert_eq!(rot, ids[2], "{kind:?} ({att}, {err:?})");
-            reset_all(pool, cid).await?;
-        }
+        // Real store transitions: unstarted Release and Skipped->insert_pending keep started=false;
+        // Retry, mark_leased_partial_move+Release, redrive_expired, and mixed-version partial-move
+        // receipts promote/keep started=true and pin the canary across all selection verbs.
+        let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l1[0], &ItemOutcome::Release(ItemError::new("gated"))).await?);
+        assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
+        reset_all(pool, cid).await?;
+        let l_sk = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_sk[0],
+                &ItemOutcome::Skipped(ItemError::new("done"))
+            )
+            .await?
+        );
+        insert_pending(&db, cid, kind.subject_kind(), &[ids[1]], 5).await?;
+        let mut cur = Some(ids[1]);
+        assert_eq!(after_ids(&db, cid, &mut cur, 2).await?[0], ids[2]);
+        reset_all(pool, cid).await?;
+
+        let l_pm = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        let mut tx = pool.begin().await?;
+        assert!(mark_leased_partial_move(&mut *tx, &l_pm[0]).await?);
+        tx.commit().await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_pm[0],
+                &ItemOutcome::Release(ItemError::new("held"))
+            )
+            .await?
+        );
+        assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
+        reset_all(pool, cid).await?;
+
+        let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        sqlx::query(sql!("UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"))
+            .bind(cid)
+            .bind(l_exp[0].subject_id)
+            .execute(pool)
+            .await?;
+        assert_eq!(redrive_expired(pool, cid, 5).await?.requeued, 1);
+        assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
+        reset_all(pool, cid).await?;
+
+        set_mark(pool, (cid, ids[1]), (false, 0, Some(RUN_STARTED))).await?;
+        let l_mv = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_mv[0],
+                &ItemOutcome::Release(ItemError::new("held"))
+            )
+            .await?
+        );
+        assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
+        reset_all(pool, cid).await?;
 
         let p_h = format!("{STARTED_HOLD_PREFIX}held");
         let mut started = vec![(1, "transient rpc error"), (0, &*p_h)];
@@ -124,28 +166,28 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
             started.push((0, "run started"));
         }
         for (att, err) in started {
-            set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+            set_mark(pool, (cid, ids[1]), (true, att, Some(err))).await?;
             let got = sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0];
             assert_eq!(got, ids[1], "{kind:?} ({att}, {err})");
             reset_all(pool, cid).await?;
             for start_cur in [None, Some(ids[0]), Some(ids[1]), Some(ids[2])] {
-                set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+                set_mark(pool, (cid, ids[1]), (true, att, Some(err))).await?;
                 let mut cur = start_cur;
                 let pin = after_ids(&db, cid, &mut cur, 2).await?[0];
                 assert_eq!(pin, ids[1], "{kind:?} ({att}, {err})");
                 reset_all(pool, cid).await?;
             }
             if kind.paces_per_node() {
-                set_mark(pool, (cid, ids[1]), (att, Some(err))).await?;
+                set_mark(pool, (cid, ids[1]), (true, att, Some(err))).await?;
                 set_reach(pool, nb, false).await?;
                 let mut cur = Some(ids[1]);
                 assert!(lease_items(&db, cid, LEASE, 3).await?.is_empty());
                 assert!(after_ids(&db, cid, &mut cur, 3).await?.is_empty());
-                set_mark(pool, (cid, ids[0]), (att, Some(err))).await?;
+                set_mark(pool, (cid, ids[0]), (true, att, Some(err))).await?;
                 assert_eq!(lease_items(&db, cid, LEASE, 3).await?[0].subject_id, ids[0]);
                 reset_all(pool, cid).await?;
                 set_reach(pool, na, false).await?;
-                set_mark(pool, (cid, ids[0]), (att, Some(err))).await?;
+                set_mark(pool, (cid, ids[0]), (true, att, Some(err))).await?;
                 assert!(lease_items(&db, cid, LEASE, 3).await?.is_empty());
                 set_reach(pool, na, true).await?;
                 set_reach(pool, nb, true).await?;
@@ -214,7 +256,7 @@ async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> Te
     let a2_lease = lease_items_after(&db, s_cid, &mut live, LEASE, 2).await?;
     assert_eq!((a2_lease.len(), a2_lease[0].subject_id), (1, s[2]));
     assert!(live == Some(s[2]) && finish_item(pool, &b_lease[0], &ItemOutcome::Done).await?);
-    set_mark(pool, (s_cid, s[1]), (0, None)).await?;
+    set_mark(pool, (s_cid, s[1]), (false, 0, None)).await?;
     assert!(after_ids(&db, s_cid, &mut live, 2).await?.is_empty() && live == Some(s[2]));
     let (nc, m_cid) = (
         node(pool).await?,
@@ -307,7 +349,7 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
 
         for verb in 0..3 {
             reset_all(pool, cid).await?;
-            set_mark(pool, (cid, t_sbx), (1, Some(marker))).await?;
+            set_mark(pool, (cid, t_sbx), (true, 1, Some(marker))).await?;
             set_reach(pool, worker, false).await?;
             let mut cur = None;
             let off_n = match verb {

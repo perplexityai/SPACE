@@ -169,17 +169,18 @@ where
         .bind(item.subject_id)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?;
-    let active = [ItemPhase::InFlight.as_str(), ItemPhase::Pending.as_str()];
     let q = sqlx::query(sql!(
         "UPDATE runtime_upgrade_items
-         SET last_error = CASE WHEN last_error = $6 OR starts_with(last_error, $7) THEN last_error
+         SET started = TRUE,
+             last_error = CASE WHEN last_error = $6 OR starts_with(last_error, $7) THEN last_error
              WHEN last_error IS NULL OR last_error = '' OR starts_with(last_error, $8) THEN $6 ELSE left($7 || last_error, $9) END
          WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 AND phase = $4 AND lease_token = $5 AND lease_expires_at > clock_timestamp()
            AND (NOT $13 OR last_error IS NULL OR (last_error <> $6 AND NOT starts_with(last_error, $7)))
            AND (NOT $10 OR (NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $11 AND o.subject_id <> $3)
-               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = ANY($12) AND o.subject_id <> $3
-                                 AND o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)
-                                     OR o.last_error = ANY($14) OR EXISTS (SELECT 1 FROM unnest($15::text[]) p WHERE starts_with(o.last_error, p))))))"
+               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $12 AND o.started = TRUE AND o.subject_id <> $3)
+               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $4 AND o.subject_id <> $3
+                                 AND (o.started OR (o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)
+                                     OR o.last_error = ANY($14) OR EXISTS (SELECT 1 FROM unnest($15::text[]) p WHERE starts_with(o.last_error, p))))))))"
     ));
     let n = q
         .bind(item.campaign_id)
@@ -193,7 +194,7 @@ where
         .bind(ItemError::MAX_CHARS as i32)
         .bind(lp == CampaignPhase::Canary)
         .bind(ItemPhase::Done.as_str())
-        .bind(&active[..])
+        .bind(ItemPhase::Pending.as_str())
         .bind(lk == CampaignKind::SandboxMemoryDrops.as_str())
         .bind(TARGET_RECEIPT_EXACT)
         .bind(TARGET_RECEIPT_PREFIXES)

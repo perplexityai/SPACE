@@ -7,7 +7,6 @@ use uuid::Uuid;
 
 use super::LeaseHeader;
 use super::candidates::NodeCandidates;
-use super::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
 use crate::{CampaignId, CampaignKind, ItemPhase, SubjectKind};
 
 /// Marks pending `template_release` items of a rolling `templates` campaign
@@ -125,9 +124,7 @@ pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND i.last_error IS NOT NULL
-               AND NOT starts_with(i.last_error, $6)
-               AND (i.attempts > 0 OR starts_with(i.last_error, $7))
+               AND i.started = TRUE
          ) AS yes
      )
      SELECT (SELECT total FROM in_flight), ARRAY(
@@ -146,10 +143,7 @@ pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND (NOT (SELECT yes FROM has_started)
-                    OR (i.last_error IS NOT NULL
-                        AND NOT starts_with(i.last_error, $6)
-                        AND (i.attempts > 0 OR starts_with(i.last_error, $7))))
+               AND (NOT (SELECT yes FROM has_started) OR i.started = TRUE)
          ) c
          ORDER BY c.vca DESC, c.ca DESC, c.subject_id DESC
          LIMIT $3)"
@@ -164,9 +158,7 @@ pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND i.last_error IS NOT NULL
-               AND NOT starts_with(i.last_error, $6)
-               AND (i.attempts > 0 OR starts_with(i.last_error, $8))
+               AND i.started = TRUE
          ) AS yes
      ),
      cursor_key AS MATERIALIZED (
@@ -179,7 +171,7 @@ pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
                 ) AS vca,
                 COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
          FROM template_releases r
-         WHERE r.id = $7
+         WHERE r.id = $6
      )
      SELECT (SELECT total FROM in_flight), ARRAY(
          SELECT c.subject_id FROM (
@@ -197,15 +189,12 @@ pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND (NOT (SELECT yes FROM has_started)
-                    OR (i.last_error IS NOT NULL
-                        AND NOT starts_with(i.last_error, $6)
-                        AND (i.attempts > 0 OR starts_with(i.last_error, $8))))
+               AND (NOT (SELECT yes FROM has_started) OR i.started = TRUE)
          ) c
          ORDER BY ((c.vca, c.ca, c.subject_id) >= (
                       COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
                       COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
-                      $7)) ASC,
+                      $6)) ASC,
                   c.vca DESC,
                   c.ca DESC,
                   c.subject_id DESC
@@ -232,49 +221,56 @@ const NODELESS_SELECTED: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
      SELECT (SELECT total FROM in_flight), ARRAY(SELECT i.subject_id FROM runtime_upgrade_items i
          WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.subject_kind = $6 AND i.phase = $2 AND i.subject_id = ANY($7)
-           AND (NOT $8 OR (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $9) AND (i.attempts > 0 OR starts_with(i.last_error, $10)))
-                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = 'pending' AND s.phase = $2 AND s.last_error IS NOT NULL
-                                 AND NOT starts_with(s.last_error, $9) AND (s.attempts > 0 OR starts_with(s.last_error, $10))))
+           AND (NOT $8 OR i.started = TRUE
+                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = $2 AND s.started = TRUE))
          ORDER BY array_position($7, i.subject_id), i.subject_id LIMIT $3)"
 );
 
 pub(crate) const NODELESS_CANARY_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
      started_pending AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6) AND (i.attempts > 0 OR starts_with(i.last_error, $7)) ORDER BY i.subject_id LIMIT $3),
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE
+         ORDER BY i.subject_id LIMIT $3),
      untouched_pending AS (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE NOT EXISTS (SELECT 1 FROM started_pending) AND (SELECT total FROM in_flight) < $5
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE NOT EXISTS (SELECT 1 FROM started_pending) AND (SELECT total FROM in_flight) < $5
            AND i.campaign_id = $1 AND i.phase = $2 ORDER BY i.subject_id LIMIT $3)
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT c.subject_id FROM (SELECT 0 AS p, sp.subject_id FROM started_pending sp UNION ALL SELECT 1 AS p, up.subject_id FROM untouched_pending up) c ORDER BY c.p, c.subject_id LIMIT $3)"
+         SELECT sp.subject_id FROM started_pending sp
+         UNION ALL SELECT up.subject_id FROM untouched_pending up
+         LIMIT $3)"
 );
 
 pub(crate) const NODELESS_CANARY_AFTER: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
      started_forward AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2 AND i.subject_id > $7
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6) AND (i.attempts > 0 OR starts_with(i.last_error, $8)) ORDER BY i.subject_id LIMIT $3),
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND i.subject_id > $6
+         ORDER BY i.subject_id LIMIT $3),
      started_forward_stats AS MATERIALIZED (SELECT count(*)::bigint AS scanned FROM started_forward),
      started_wrap AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE (SELECT total FROM in_flight) < $5 AND (SELECT scanned FROM started_forward_stats) < $3
-           AND i.campaign_id = $1 AND i.phase = 'pending' AND i.phase = $2 AND i.subject_id <= $7
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6) AND (i.attempts > 0 OR starts_with(i.last_error, $8))
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE (SELECT total FROM in_flight) < $5 AND (SELECT scanned FROM started_forward_stats) < $3
+           AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND i.subject_id <= $6
          ORDER BY i.subject_id LIMIT GREATEST($3 - (SELECT scanned FROM started_forward_stats), 0)),
      has_started AS MATERIALIZED (SELECT ((SELECT scanned FROM started_forward_stats) > 0 OR EXISTS (SELECT 1 FROM started_wrap)) AS yes),
      untouched_forward AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight) < $5
-           AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > $7 ORDER BY i.subject_id LIMIT $3),
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight) < $5
+           AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > $6 ORDER BY i.subject_id LIMIT $3),
      untouched_forward_stats AS MATERIALIZED (SELECT count(*)::bigint AS scanned FROM untouched_forward),
      untouched_wrap AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight) < $5
-           AND (SELECT scanned FROM untouched_forward_stats) < $3 AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id <= $7
+         SELECT i.subject_id FROM runtime_upgrade_items i
+         WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight) < $5
+           AND (SELECT scanned FROM untouched_forward_stats) < $3 AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id <= $6
          ORDER BY i.subject_id LIMIT GREATEST($3 - (SELECT scanned FROM untouched_forward_stats), 0))
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT c.subject_id FROM (
-             SELECT 0 AS p, 0 AS w, sf.subject_id FROM started_forward sf UNION ALL SELECT 0 AS p, 1 AS w, sw.subject_id FROM started_wrap sw
-             UNION ALL SELECT 1 AS p, 0 AS w, uf.subject_id FROM untouched_forward uf UNION ALL SELECT 1 AS p, 1 AS w, uw.subject_id FROM untouched_wrap uw
-         ) c ORDER BY c.p, c.w, c.subject_id LIMIT $3)"
+         SELECT sf.subject_id FROM started_forward sf
+         UNION ALL SELECT sw.subject_id FROM started_wrap sw
+         UNION ALL SELECT uf.subject_id FROM untouched_forward uf
+         UNION ALL SELECT uw.subject_id FROM untouched_wrap uw
+         LIMIT $3)"
 );
 
 fn pack(inf: i64, p: Vec<Uuid>, lim: u32) -> NodeCandidates {
@@ -343,18 +339,13 @@ pub(super) async fn nodeless_candidates(
             .bind(h.subject_kind.as_str())
             .bind(s)
             .bind(h.canary)
-            .bind(UNSTARTED_PREFIX)
-            .bind(STARTED_HOLD_PREFIX)
     } else if h.canary {
         match (is_templates, after) {
-            (true, Some(cur)) => head(TEMPLATES_CANARY_AFTER)
-                .bind(UNSTARTED_PREFIX)
-                .bind(cur),
-            (true, None) => head(TEMPLATES_CANARY_FIRST).bind(UNSTARTED_PREFIX),
-            (false, Some(cur)) => head(NODELESS_CANARY_AFTER).bind(UNSTARTED_PREFIX).bind(cur),
-            (false, None) => head(NODELESS_CANARY_FIRST).bind(UNSTARTED_PREFIX),
+            (true, Some(cur)) => head(TEMPLATES_CANARY_AFTER).bind(cur),
+            (true, None) => head(TEMPLATES_CANARY_FIRST),
+            (false, Some(cur)) => head(NODELESS_CANARY_AFTER).bind(cur),
+            (false, None) => head(NODELESS_CANARY_FIRST),
         }
-        .bind(STARTED_HOLD_PREFIX)
     } else {
         match (is_templates, after) {
             (true, Some(cur)) => head(TEMPLATES_ROLLING_AFTER).bind(cur),

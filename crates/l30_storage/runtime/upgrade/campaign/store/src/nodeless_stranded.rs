@@ -6,7 +6,7 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
-use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
+use crate::items::receipts::STARTED_HOLD_PREFIX;
 use crate::{CampaignId, CampaignPhase, ItemPhase, SubjectKind};
 
 /// One bounded probe window returned by [`pending_nodeless_subjects`].
@@ -40,24 +40,23 @@ pub(crate) const PENDING_NODELESS_FIRST: &str = sql!(
            AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $9 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) f) < c.failure_budget),
      started_canary AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
-         WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $13) AND (i.attempts > 0 OR starts_with(i.last_error, $10)) ORDER BY i.subject_id LIMIT $11),
+         WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE ORDER BY i.subject_id LIMIT $11),
      untouched_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
          WHERE EXISTS (SELECT 1 FROM campaign_gate) AND NOT EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 ORDER BY i.subject_id LIMIT $11),
      pending_window AS MATERIALIZED (SELECT sc.subject_id, sc.has_partial_move FROM started_canary sc UNION ALL SELECT uw.subject_id, uw.has_partial_move FROM untouched_window uw),
      other_active_campaigns AS MATERIALIZED (
-         SELECT oc.id FROM runtime_upgrade_campaigns oc WHERE EXISTS (SELECT 1 FROM campaign_gate) AND oc.id <> $1 AND oc.phase <> $5 AND oc.kind = ANY($14)
+         SELECT oc.id FROM runtime_upgrade_campaigns oc WHERE EXISTS (SELECT 1 FROM campaign_gate) AND oc.id <> $1 AND oc.phase <> $5 AND oc.kind = ANY($13)
            AND EXISTS (SELECT 1 FROM runtime_upgrade_items hi WHERE hi.campaign_id = oc.id AND hi.phase = $4 AND hi.lease_expires_at > clock_timestamp())),
      held_subjects AS MATERIALIZED (
          SELECT DISTINCT pw.subject_id FROM other_active_campaigns oac CROSS JOIN pending_window pw
          JOIN LATERAL (SELECT 1 FROM runtime_upgrade_items i WHERE i.campaign_id = oac.id AND i.phase = $4 AND i.subject_id = pw.subject_id AND i.subject_kind = $2 AND i.lease_expires_at > clock_timestamp() LIMIT 1) held ON TRUE),
      window_summary AS (
          SELECT EXISTS (SELECT 1 FROM campaign_gate) AS gate_open, COALESCE((SELECT cg.remaining_cluster_slots FROM campaign_gate cg), 0)::bigint AS remaining_cluster_slots,
-                count(*)::bigint AS probed_count, (SELECT pw_last.subject_id FROM pending_window pw_last ORDER BY pw_last.subject_id DESC LIMIT 1) AS last_probed FROM pending_window pw),
+                count(*)::bigint AS probed_count, (array_agg(pw.subject_id))[count(*)] AS last_probed FROM pending_window pw),
      available_subjects AS (SELECT pw.subject_id, pw.has_partial_move FROM pending_window pw WHERE NOT EXISTS (SELECT 1 FROM held_subjects hs WHERE hs.subject_id = pw.subject_id))
      SELECT ws.gate_open, ws.remaining_cluster_slots, ws.probed_count, ws.last_probed, av.subject_id, COALESCE(av.has_partial_move, false) AS has_partial_move
-     FROM window_summary ws LEFT JOIN available_subjects av ON TRUE ORDER BY av.subject_id"
+     FROM window_summary ws LEFT JOIN available_subjects av ON TRUE"
 );
 
 pub(crate) const PENDING_NODELESS_AFTER: &str = sql!(
@@ -69,28 +68,26 @@ pub(crate) const PENDING_NODELESS_AFTER: &str = sql!(
            AND (c.phase <> $7 OR (SELECT count(*) FROM (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $8 ORDER BY done_i.subject_id LIMIT 1) d) = 0)
            AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $9 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) f) < c.failure_budget),
      started_canary AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $14) AND (i.attempts > 0 OR starts_with(i.last_error, $10)) ORDER BY i.subject_id LIMIT 1),
+         SELECT i.subject_id FROM runtime_upgrade_items i WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE ORDER BY i.subject_id LIMIT 1),
      started_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
-         WHERE EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.subject_id > $12
-           AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $14) AND (i.attempts > 0 OR starts_with(i.last_error, $10)) ORDER BY i.subject_id LIMIT $11),
+         WHERE EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE AND i.subject_id > $12 ORDER BY i.subject_id LIMIT $11),
      untouched_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
          WHERE EXISTS (SELECT 1 FROM campaign_gate) AND NOT EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.subject_id > $12 ORDER BY i.subject_id LIMIT $11),
      pending_window AS MATERIALIZED (SELECT sw.subject_id, sw.has_partial_move FROM started_window sw UNION ALL SELECT uw.subject_id, uw.has_partial_move FROM untouched_window uw),
      other_active_campaigns AS MATERIALIZED (
-         SELECT oc.id FROM runtime_upgrade_campaigns oc WHERE EXISTS (SELECT 1 FROM campaign_gate) AND oc.id <> $1 AND oc.phase <> $5 AND oc.kind = ANY($15)
+         SELECT oc.id FROM runtime_upgrade_campaigns oc WHERE EXISTS (SELECT 1 FROM campaign_gate) AND oc.id <> $1 AND oc.phase <> $5 AND oc.kind = ANY($14)
            AND EXISTS (SELECT 1 FROM runtime_upgrade_items hi WHERE hi.campaign_id = oc.id AND hi.phase = $4 AND hi.lease_expires_at > clock_timestamp())),
      held_subjects AS MATERIALIZED (
          SELECT DISTINCT pw.subject_id FROM other_active_campaigns oac CROSS JOIN pending_window pw
          JOIN LATERAL (SELECT 1 FROM runtime_upgrade_items i WHERE i.campaign_id = oac.id AND i.phase = $4 AND i.subject_id = pw.subject_id AND i.subject_kind = $2 AND i.lease_expires_at > clock_timestamp() LIMIT 1) held ON TRUE),
      window_summary AS (
          SELECT EXISTS (SELECT 1 FROM campaign_gate) AS gate_open, COALESCE((SELECT cg.remaining_cluster_slots FROM campaign_gate cg), 0)::bigint AS remaining_cluster_slots,
-                count(*)::bigint AS probed_count, (SELECT pw_last.subject_id FROM pending_window pw_last ORDER BY pw_last.subject_id DESC LIMIT 1) AS last_probed FROM pending_window pw),
+                count(*)::bigint AS probed_count, (array_agg(pw.subject_id))[count(*)] AS last_probed FROM pending_window pw),
      available_subjects AS (SELECT pw.subject_id, pw.has_partial_move FROM pending_window pw WHERE NOT EXISTS (SELECT 1 FROM held_subjects hs WHERE hs.subject_id = pw.subject_id))
      SELECT ws.gate_open, ws.remaining_cluster_slots, ws.probed_count, ws.last_probed, av.subject_id, COALESCE(av.has_partial_move, false) AS has_partial_move
-     FROM window_summary ws LEFT JOIN available_subjects av ON TRUE ORDER BY av.subject_id"
+     FROM window_summary ws LEFT JOIN available_subjects av ON TRUE"
 );
 
 /// Probe up to `limit` pending `subject_kind` items of nodeless `campaign_id`
@@ -140,7 +137,6 @@ pub async fn pending_nodeless_subjects(
         None => head(PENDING_NODELESS_FIRST),
     }
     .bind(&kinds[..])
-    .bind(UNSTARTED_PREFIX)
     .bind(&sks[..]);
     let rows = q.fetch_all(executor.into_sqlx()).await?;
     let Some(f) = rows.first() else {
@@ -160,5 +156,6 @@ pub async fn pending_nodeless_subjects(
             let _ = r.has_partial_move && page.partial_move_subject_ids.insert(id);
         }
     }
+    page.subject_ids.sort_unstable();
     Ok(page)
 }

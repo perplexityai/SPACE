@@ -28,7 +28,7 @@ pub(crate) use super::nodeless::{
 use super::{
     LeaseHeader, STARTED_HOLD_PREFIX, TARGET_START_FAILED_CLEANUP_PREFIX,
     TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX, TARGET_START_SETTLED, TARGET_START_SETTLED_PREFIX,
-    TARGET_STARTING, TARGET_STARTING_PREFIX, UNSTARTED_PREFIX,
+    TARGET_STARTING, TARGET_STARTING_PREFIX,
 };
 use crate::{CampaignId, CampaignKind, ItemPhase, SubjectKind};
 
@@ -184,9 +184,7 @@ static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
          pending AS (
              SELECT i.subject_id,
                     CASE WHEN {det} THEN NULL::uuid ELSE o.node_id END AS node_id,
-                    CASE WHEN $8 AND NOT starts_with(i.last_error, '{UNSTARTED_PREFIX}')
-                          AND ($9 OR (i.attempts > 0 OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')))
-                         THEN 0 ELSE 1 END AS priority
+                    CASE WHEN $8 AND i.started = TRUE THEN 0 ELSE 1 END AS priority
              FROM runtime_upgrade_items i
              LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
              LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
@@ -194,12 +192,10 @@ static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
                AND i.campaign_id = $1 AND i.subject_kind = $6 AND i.phase = $2 AND i.subject_id = ANY($7)
                AND ({det} OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {evidence}))
                AND (NOT $8
-                    OR (NOT starts_with(i.last_error, '{UNSTARTED_PREFIX}') AND ($9 OR (i.attempts > 0 OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}'))))
+                    OR i.started = TRUE
                     OR NOT EXISTS (
                         SELECT 1 FROM runtime_upgrade_items started
-                        WHERE started.campaign_id = $1 AND started.phase = $2
-                          AND NOT starts_with(started.last_error, '{UNSTARTED_PREFIX}')
-                          AND ($9 OR (started.attempts > 0 OR starts_with(started.last_error, '{STARTED_HOLD_PREFIX}')))))
+                        WHERE started.campaign_id = $1 AND started.phase = $2 AND started.started = TRUE))
              ORDER BY priority, array_position($7, i.subject_id), i.subject_id LIMIT $3)
          SELECT node_id, items, NULL::uuid AS subject_id, NULL::int4 AS priority FROM in_flight
          UNION ALL SELECT node_id, NULL::bigint, subject_id, priority FROM pending",
@@ -220,21 +216,23 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
              ) o ON TRUE
              WHERE i.campaign_id = $1 AND i.phase = $4 GROUP BY o.node_id),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
-         started_pending AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
-               AND NOT starts_with(i.last_error, '{UNSTARTED_PREFIX}')
-               AND ($6 OR (i.attempts > 0 OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')))
-             ORDER BY i.subject_id),
-         has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_pending) AS yes),
+         has_started AS MATERIALIZED (
+             SELECT EXISTS (
+                 SELECT 1 FROM runtime_upgrade_items i
+                 WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
+                   AND i.started = TRUE
+             ) AS yes),
          ready_started AS (
-             SELECT sp.subject_id, obs.node_id, 0::int4 AS priority FROM started_pending sp
+             SELECT sp.subject_id, obs.node_id, 0::int4 AS priority FROM runtime_upgrade_items sp
              LEFT JOIN LATERAL (
                  SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
                  FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
                  WHERE NOT {det_sp} AND o.sandbox_id = sp.subject_id LIMIT 1
              ) obs ON TRUE
-             WHERE obs.node_id IS NULL OR obs.node_ready ORDER BY sp.subject_id LIMIT $3),
+             WHERE (SELECT yes FROM has_started)
+               AND sp.campaign_id = $1 AND sp.phase = $2 AND sp.started = TRUE
+               AND (obs.node_id IS NULL OR obs.node_ready)
+             ORDER BY sp.subject_id LIMIT $3),
          first_untouched AS MATERIALIZED (
              SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
              WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight_cluster) < $5
@@ -291,30 +289,39 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
              ) o ON TRUE
              WHERE i.campaign_id = $1 AND i.phase = $4 GROUP BY o.node_id),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
-         started_forward AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > $6
-               AND NOT starts_with(i.last_error, '{UNSTARTED_PREFIX}')
-               AND ($7 OR (i.attempts > 0 OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')))
-             ORDER BY i.subject_id),
-         started_wrap AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.subject_id <= $6
-               AND NOT starts_with(i.last_error, '{UNSTARTED_PREFIX}')
-               AND ($7 OR (i.attempts > 0 OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')))
-             ORDER BY i.subject_id),
-         started_window AS MATERIALIZED (
-             SELECT 0::int4 AS wrap_rank, sf.subject_id, sf.last_error FROM started_forward sf
-             UNION ALL SELECT 1::int4 AS wrap_rank, sw.subject_id, sw.last_error FROM started_wrap sw),
-         has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_window) AS yes),
-         ready_started AS (
-             SELECT sw.subject_id, obs.node_id, 0::int4 AS priority FROM started_window sw
+         has_started AS MATERIALIZED (
+             SELECT EXISTS (
+                 SELECT 1 FROM runtime_upgrade_items i
+                 WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
+                   AND i.started = TRUE
+             ) AS yes),
+         ready_started_forward AS MATERIALIZED (
+             SELECT sw.subject_id, obs.node_id, 0::int4 AS priority FROM runtime_upgrade_items sw
              LEFT JOIN LATERAL (
                  SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
                  FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
                  WHERE NOT {det_sw} AND o.sandbox_id = sw.subject_id LIMIT 1
              ) obs ON TRUE
-             WHERE obs.node_id IS NULL OR obs.node_ready ORDER BY sw.wrap_rank, sw.subject_id LIMIT $3),
+             WHERE (SELECT yes FROM has_started)
+               AND sw.campaign_id = $1 AND sw.phase = $2 AND sw.started = TRUE AND sw.subject_id > $6
+               AND (obs.node_id IS NULL OR obs.node_ready)
+             ORDER BY sw.subject_id LIMIT $3),
+         ready_started_wrap AS (
+             SELECT sw.subject_id, obs.node_id, 0::int4 AS priority FROM runtime_upgrade_items sw
+             LEFT JOIN LATERAL (
+                 SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
+                 FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                 WHERE NOT {det_sw} AND o.sandbox_id = sw.subject_id LIMIT 1
+             ) obs ON TRUE
+             WHERE (SELECT yes FROM has_started)
+               AND (SELECT count(*)::bigint FROM ready_started_forward) < $3
+               AND sw.campaign_id = $1 AND sw.phase = $2 AND sw.started = TRUE AND sw.subject_id <= $6
+               AND (obs.node_id IS NULL OR obs.node_ready)
+             ORDER BY sw.subject_id
+             LIMIT GREATEST($3 - (SELECT count(*)::bigint FROM ready_started_forward), 0)),
+         ready_started AS (
+             SELECT subject_id, node_id, priority FROM ready_started_forward
+             UNION ALL SELECT subject_id, node_id, priority FROM ready_started_wrap),
          untouched_forward AS MATERIALIZED (
              SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
              WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight_cluster) < $5
