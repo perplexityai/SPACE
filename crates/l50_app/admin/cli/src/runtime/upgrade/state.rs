@@ -113,6 +113,8 @@ pub(super) struct UpgradeState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) created_warm_pool_ids: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) rollback_inferred_pool_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) saved_warm_pool_policies: Vec<SavedWarmPoolPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) saved_template_tags: Vec<SavedTemplateTag>,
@@ -147,6 +149,7 @@ impl UpgradeState {
             campaign_ids: Vec::new(),
             saved_warm_pools: Vec::new(),
             created_warm_pool_ids: Vec::new(),
+            rollback_inferred_pool_ids: Vec::new(),
             saved_warm_pool_policies: Vec::new(),
             saved_template_tags: Vec::new(),
             temporary_template_tags: Vec::new(),
@@ -454,6 +457,25 @@ impl UpgradeStateStore {
     /// `0600`, cluster-ownership and schema invariants.
     pub(super) fn load(&self) -> Result<Option<UpgradeState>, StateFileError> {
         self.load_with_lock(None)
+    }
+
+    /// Load the rollback state file under an exclusive non-blocking lock when
+    /// `!self.dry_run`, serializing `rollback` against concurrent writers.
+    #[allow(dead_code)] // Consumed by the `runtime upgrade rollback` command handler.
+    pub(super) fn load_locked(
+        &self,
+    ) -> Result<Option<(UpgradeState, Option<StateFileLock>)>, StateFileError> {
+        let file_name = validate_file_path(&self.path)?;
+        if self.dry_run {
+            return Ok(self.load()?.map(|state| (state, None)));
+        }
+        if is_empty_for_reset(&self.path, file_name)? {
+            return Ok(None);
+        }
+        let lock = acquire_state_lock(&self.path, file_name)?;
+        Ok(self
+            .load_with_lock(Some(&lock))?
+            .map(|state| (state, Some(lock))))
     }
 
     pub(super) fn load_with_lock(
