@@ -293,8 +293,17 @@ impl AdminClient {
     /// Send `request` with a 30-second budget and return its pretty-printed
     /// body, or the server's status and error body as [`CliError::Api`].
     pub(crate) async fn send(&self, request: reqwest::RequestBuilder) -> Result<String, CliError> {
+        self.send_with_timeout(request, std::time::Duration::from_secs(30))
+            .await
+    }
+
+    pub(crate) async fn send_with_timeout(
+        &self,
+        request: reqwest::RequestBuilder,
+        timeout: std::time::Duration,
+    ) -> Result<String, CliError> {
         let response = request
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|err| CliError::Transport(err.to_string()))?;
