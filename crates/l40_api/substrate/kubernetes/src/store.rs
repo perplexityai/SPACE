@@ -52,6 +52,7 @@ mod execution_rows;
 mod node_inventory;
 mod pod_placement;
 mod pod_tracking;
+pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
 mod pool_template_lock;
 mod restore_lease;
 mod restore_source;
@@ -61,12 +62,15 @@ mod restore_dispatch_fence;
 pub(crate) use restore_dispatch_fence::RestoreDispatch;
 mod runtime_upgrade;
 mod started_recovery;
+mod stopped_evacuation;
 mod suspend;
 
+pub(super) use activation_fence::{RecordedRuntimeUpgrade, StoppedUpgradeRecord};
 pub(super) use restore_lease::{
     is_memory_drop_in_progress, memory_drop_in_progress, memory_dropped_restore_pending,
 };
 pub(super) use restore_source::RestoreSnapshotChoice;
+pub use stopped_evacuation::{LeftoverStoppedUpgrade, StoppedEvacuationOpening};
 
 #[derive(Clone)]
 pub(super) struct K8sStore {
@@ -369,6 +373,8 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
+    /// Whether this execution records a stay-stopped runtime upgrade.
+    pub(super) records_stopped_runtime_upgrade: bool,
 }
 
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
@@ -400,6 +406,7 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             activation_attempt_id: status.activation_attempt_id,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
+            records_stopped_runtime_upgrade: status.records_stopped_runtime_upgrade,
         })
     }
 }
