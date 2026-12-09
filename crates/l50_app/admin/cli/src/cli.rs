@@ -237,6 +237,10 @@ pub(crate) enum RuntimeUpgradeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Build `seed` or `code-runtime` on `--environment`, recording durable
+    /// `Idempotency-Key` and release tracking in the local `0600` rollback
+    /// state file.
+    Build(crate::runtime::upgrade::build_runner::RuntimeUpgradeBuildArgs),
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),

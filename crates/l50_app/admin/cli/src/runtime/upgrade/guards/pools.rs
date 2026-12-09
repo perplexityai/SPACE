@@ -122,7 +122,8 @@ pub(super) async fn capture_snapshot(
             let latest_tag = TemplateTag::latest();
             let mut seen_templates = BTreeSet::new();
             for release in ctx.client.fetch_template_releases().await? {
-                if release.tags.iter().any(|tag| tag == latest_tag.as_str())
+                if release.is_firecracker()
+                    && release.tags.iter().any(|tag| tag == latest_tag.as_str())
                     && seen_templates.insert(release.template_name.clone())
                 {
                     state.saved_template_tags.push(SavedTemplateTag {
