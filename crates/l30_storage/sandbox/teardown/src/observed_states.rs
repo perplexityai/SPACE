@@ -133,16 +133,32 @@ pub async fn delete_absent_on_node(
     node_id: NodeId,
     sandbox_ids: &[SandboxId],
 ) -> Result<u64, DbError> {
-    let result = sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states sos
-         WHERE sos.node_id = $1
-           AND sos.sandbox_id = ANY($2)"
+    let deleted = sqlx::query_scalar::<_, i64>(sql!(
+        "WITH deleted AS (
+             DELETE FROM sandbox_observed_states sos
+              WHERE sos.node_id = $1
+                AND sos.sandbox_id = ANY($2)
+             RETURNING sos.node_id, sos.sandbox_id::TEXT AS element
+         ),
+         cleared AS (
+             UPDATE node_facet_observed_status nfos
+                SET observed_payload = nfos.observed_payload - $4::TEXT,
+                    updated_at = NOW()
+               FROM deleted
+              WHERE nfos.node_id = deleted.node_id
+                AND nfos.facet = $3
+                AND nfos.element = deleted.element
+                AND nfos.observed_payload ? $4::TEXT
+         )
+         SELECT COUNT(*) FROM deleted"
     ))
     .bind(node_id)
     .bind(sandbox_ids)
-    .execute(executor.into_sqlx())
+    .bind(FACET_SANDBOX_INVENTORY)
+    .bind(SANDBOX_GUEST_EXECUTION_KEY)
+    .fetch_one(executor.into_sqlx())
     .await?;
-    Ok(result.rows_affected())
+    Ok(u64::try_from(deleted).unwrap_or(0))
 }
 
 /// Drop the sandbox's observed state, whatever it says (an operation step):
@@ -152,9 +168,23 @@ pub async fn delete_absent_on_node(
 /// table's foreign-key cascade.
 pub async fn delete(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Result<(), DbError> {
     sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"
+        "WITH deleted AS (
+             DELETE FROM sandbox_observed_states
+              WHERE sandbox_id = $1
+             RETURNING node_id, sandbox_id::TEXT AS element
+         )
+         UPDATE node_facet_observed_status nfos
+            SET observed_payload = nfos.observed_payload - $3::TEXT,
+                updated_at = NOW()
+           FROM deleted
+          WHERE nfos.node_id = deleted.node_id
+            AND nfos.facet = $2
+            AND nfos.element = deleted.element
+            AND nfos.observed_payload ? $3::TEXT"
     ))
     .bind(sandbox_id)
+    .bind(FACET_SANDBOX_INVENTORY)
+    .bind(SANDBOX_GUEST_EXECUTION_KEY)
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
@@ -172,10 +202,23 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states
-          WHERE sandbox_id = $1 AND status = 'failed' AND pid IS NULL"
+        "WITH deleted AS (
+             DELETE FROM sandbox_observed_states
+              WHERE sandbox_id = $1 AND status = 'failed' AND pid IS NULL
+             RETURNING node_id, sandbox_id::TEXT AS element
+         )
+         UPDATE node_facet_observed_status nfos
+            SET observed_payload = nfos.observed_payload - $3::TEXT,
+                updated_at = NOW()
+           FROM deleted
+          WHERE nfos.node_id = deleted.node_id
+            AND nfos.facet = $2
+            AND nfos.element = deleted.element
+            AND nfos.observed_payload ? $3::TEXT"
     ))
     .bind(sandbox_id)
+    .bind(FACET_SANDBOX_INVENTORY)
+    .bind(SANDBOX_GUEST_EXECUTION_KEY)
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
