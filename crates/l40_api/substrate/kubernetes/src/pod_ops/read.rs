@@ -1971,6 +1971,16 @@ impl KubernetesSubstrate {
                 clear_observed();
                 return Err(teardown_contention());
             }
+            let pod_ip_s = assigned_pod_ip(&pod)?.map(|ip| ip.to_string());
+            if pod.uid().is_some()
+                && cur_uid == pod.uid()
+                && pod_ip_s.is_some()
+                && cur.pod_ip.is_some()
+                && cur.pod_ip != pod_ip_s
+            {
+                clear_observed();
+                return Err(teardown_contention());
+            }
             resolved = resolve_for(&pod, &cur)?;
             confirmed_state = row_state(&cur);
             latest_live = Some(cur);

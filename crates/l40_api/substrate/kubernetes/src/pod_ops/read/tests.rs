@@ -770,6 +770,31 @@ async fn teardown_settled_keeps_only_tracked_deleting_pod_while_ip_resolution_dr
     sqlx::query(cq).bind(sbx).execute(&db.pool).await?;
     set_live(&mut feed, deleting);
     assert_eq!(inst_ip().await?, ip77);
+    let ((db2, sbx2, (g2, pn2)), st2) = seeded_exec("tracked-uid", Some("10.244.0.77")).await?;
+    let st2_c = st2.clone();
+    let pn2_c = pn2.clone();
+    let (client2, _) = scripted_kube_client_async(move |_| {
+        let (sc, pn) = (st2_c.clone(), pn2_c.clone());
+        async move {
+            sc.persist_pod_metadata(sbx2, g2, Some("tracked-uid"), Some("10.244.0.99"), None)
+                .await
+                .unwrap();
+            let pod = sandbox_pod(
+                &pn,
+                "tracked-uid",
+                "Running",
+                Some("10.244.0.77"),
+                None,
+                None,
+            );
+            pod_reply(&pod)
+        }
+    });
+    let (mut sub2, _) =
+        substrate_with_pod_cache_feed(db2.pool.clone(), client2, 9090, vec![], true);
+    sub2.budgets.reflector_wait = Duration::from_millis(5);
+    let race = sub2.resolve_pod_instance_settled(sbx2).await;
+    assert!(matches!(race, Err(SubstrateError::LockContention { .. })));
     Ok(())
 }
 
