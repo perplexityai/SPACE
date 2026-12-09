@@ -474,10 +474,34 @@ async fn dry_run_loopback_worker_read_error_and_template_gates() {
         let ws = [w];
         let now = ["2026-10-26T12:01:00Z", "2026-10-26T12:10:00Z"][usize::from(p[4] == "stalepol")];
         let ts = (None, None, now.parse().unwrap());
-        let fl = Fleet::new(&ws, &pages, (env_ref, &spec, ts));
+        let fl = Fleet::new(&ws, &pages, (env_ref, &spec, ts, 2));
         let got = (fl.allows(&ws[0]), fl.can_place(&ws[0]));
         assert_eq!(got, (p[5].starts_with('1'), p[5].ends_with('1')));
     }
+    let w_ok: AdminNodeResponse =
+        serde_json::from_value(worker_json(WORKER_A, "w", "k8s", false)).unwrap();
+    let ts_ok = (None, None, "2026-10-26T12:01:00Z".parse().unwrap());
+    let mut lag_node = runtime_node_json(WORKER_A, "w");
+    lag_node["applied_current"] = json!(false);
+    lag_node["conformance"] = json!("diverges");
+    let lag_pg: UpgradeNodePage =
+        serde_json::from_value(json!({ "generation": 2, "nodes": [lag_node] })).unwrap();
+    assert!(
+        !Fleet::new(
+            std::slice::from_ref(&w_ok),
+            &[lag_pg],
+            (env_ref, &spec, ts_ok, 2)
+        )
+        .allows(&w_ok)
+    );
+    assert!(
+        !Fleet::new(
+            std::slice::from_ref(&w_ok),
+            &pages,
+            (env_ref, &spec, ts_ok, 3)
+        )
+        .allows(&w_ok)
+    );
     let (dir, mock0) = (tempfile::tempdir().unwrap(), DrillMock::new(""));
     let (cid, mock) = (mock0.cluster_id, Arc::new(Mutex::new(mock0)));
     let state_path = dir.path().join("drill state.json");

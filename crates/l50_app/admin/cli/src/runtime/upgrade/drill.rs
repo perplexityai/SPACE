@@ -455,7 +455,7 @@ async fn run_dry_drill(c: &AdminClient, a: DryA<'_>, b: DryB<'_>) -> Res<String>
     let spec = fetch_env_spec(c, env).await?;
     let (workers, pages, grps) = fetch_workers(c, org_id).await?;
     confirm_cluster(c, store, cl).await?;
-    let fl = Fleet::new(&workers, &pages, (env, &spec, grps));
+    let fl = Fleet::new(&workers, &pages, (env, &spec, grps, policy.generation));
     let (eligible, cross_ok, skip, has_direct) = fl.dry_summary();
     let sp_ok = twins <= 1 || !has_direct;
     ensure_drill!(sp_ok, "Direct workers don't boot template twins");
@@ -488,7 +488,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     }
     let init_n = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
     let (w0, p0, g0) = fetch_workers(ctx.client, org_id).await?;
-    Fleet::new(&w0, &p0, (env, &sys_spec, g0)).ensure_node(init_n, "initial")?;
+    Fleet::new(&w0, &p0, (env, &sys_spec, g0, pol.generation)).ensure_node(init_n, "initial")?;
     let sp =
         |w: &AdminNodeResponse| (w.id.as_uuid(), w.managed_by) == (init_n, NodeManagedBy::Space);
     let sp_ok = twins <= 1 || !w0.iter().any(sp);
@@ -513,7 +513,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     ensure_drill!(origin == init_n, "same-node wake moved to {origin}");
     let (snap_id, snap_loc) = suspend_and_verify_s3(ctx, &sbx).await?;
     let (workers, pages, grps) = fetch_workers(ctx.client, org_id).await?;
-    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps));
+    let fleet = Fleet::new(&workers, &pages, (env, &sys_spec, grps, pol.generation));
     let (elig_n, ..) = fleet.dry_summary();
     let (cordon_origin, expect_cross, skip_reason) = match fleet.cross_node_plan(origin)? {
         Ok(cordon_origin) => (cordon_origin, true, None),
@@ -545,7 +545,7 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
     let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
     ensure_drill!(!expect_cross || dest != origin, "still on {origin}");
     let (w2, p2, g2) = fetch_workers(ctx.client, org_id).await?;
-    Fleet::new(&w2, &p2, (env, &sys_spec, g2)).ensure_node(dest, "destination")?;
+    Fleet::new(&w2, &p2, (env, &sys_spec, g2, pol.generation)).ensure_node(dest, "destination")?;
     ensure_target_executes(&ctx.client.fetch_upgrade_policy().await?, env)?;
     let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
     verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
@@ -742,18 +742,18 @@ async fn fetch_workers(c: &AdminClient, org_id: Uuid) -> Res<WorkerSet> {
     let now = super::advance_eval_now(now0, t0.elapsed());
     Ok((ws, pages, (def_g, tgt_g, now)))
 }
-type NodeMap<'a> = BTreeMap<Uuid, &'a UpgradeNodeStatus>;
-type FleetCfg<'a> = (EnvRef, &'a EnvSpec, GroupMap);
+type NodeMap<'a> = BTreeMap<Uuid, (u64, &'a UpgradeNodeStatus)>;
+type FleetCfg<'a> = (EnvRef, &'a EnvSpec, GroupMap, u64);
 type Nodes<'a> = &'a [AdminNodeResponse];
 type Pages<'a> = &'a [UpgradeNodePage];
-pub(super) struct Fleet<'a>(Nodes<'a>, NodeMap<'a>, EnvRef, &'a EnvSpec, GroupMap);
+pub(super) struct Fleet<'a>(Nodes<'a>, NodeMap<'a>, EnvRef, &'a EnvSpec, GroupMap, u64);
 impl<'a> Fleet<'a> {
     pub(super) fn new(w: Nodes<'a>, pg: Pages<'a>, c: FleetCfg<'a>) -> Self {
         let mut by_node = BTreeMap::new();
         for p in pg {
-            by_node.extend(p.nodes.iter().map(|n| (n.node_id, n)));
+            by_node.extend(p.nodes.iter().map(|n| (n.node_id, (p.generation, n))));
         }
-        Self(w, by_node, c.0, c.1, c.2)
+        Self(w, by_node, c.0, c.1, c.2, c.3)
     }
     pub(super) fn allows(&self, w: &AdminNodeResponse) -> bool {
         let state_ok = match w.managed_by {
@@ -764,10 +764,14 @@ impl<'a> Fleet<'a> {
             return false;
         };
         let inv = st.execution_inventory.as_ref();
-        let Some(p) = self.1.get(&w.id.as_uuid()) else {
+        let Some(&(page_gen, p)) = self.1.get(&w.id.as_uuid()) else {
             return false;
         };
-        if p.status_fresh != Some(true) {
+        let pol_ok = page_gen == self.5
+            && p.status_fresh == Some(true)
+            && p.applied_current == Some(true)
+            && p.conformance == super::NodeConformance::Conforms;
+        if !pol_ok {
             return false;
         }
         let rx0 = inv.and_then(|i| i.policy_received_at.as_deref());

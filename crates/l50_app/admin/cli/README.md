@@ -155,7 +155,10 @@ on stdout. `rebuild-templates` rebuilds SPACE Firecracker templates for `--envir
 `space-admin-cli`, `drill --environment <env>` tests a Firecracker execution
 environment over the public SPACE Admin API and data-plane SSE stream (untagged
 `seed` build or `--drill-template`, guest `uname -r`, snapshot upload, wake,
-and cordoned restore with local state cleanup). To recover an interrupted run,
+and cordoned restore with local state cleanup). Pass `--data-plane-url <URL>`
+(an HTTPS or loopback HTTP origin) whenever the Admin API returns a relative
+`events_url` (such as when `SPACE_DATA_PLANE_PUBLIC_URL` isn't configured on
+the API server); it's optional when the API returns an absolute URL. To recover an interrupted run,
 pass `runtime upgrade drill --environment <env> --state-file FILE --cleanup-only`
 against the same rollback file (adding `--uncordon-nodes` only after confirming
 no maintenance cordon applies to a recorded worker, and `--clear-pending` only
