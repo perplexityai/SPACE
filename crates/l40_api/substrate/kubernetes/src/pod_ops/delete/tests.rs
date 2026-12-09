@@ -561,6 +561,15 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         cur_l.pod_uid.as_ref().map(|u| u.as_str()),
         Some("revoked-lease-uid")
     );
+    assert_eq!(
+        st.revoked_step((
+            (sid_l, g_l),
+            (Some("revoked-lease-uid"), claim_l),
+            (Some(new_lease), None),
+        ))
+        .await?,
+        crate::store::PodTrackingCleanup::ExecutionChanged
+    );
     assert!(
         st.replace_claim_fenced(
             sid_l,

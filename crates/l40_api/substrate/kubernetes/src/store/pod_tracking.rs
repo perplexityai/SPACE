@@ -990,7 +990,7 @@ impl K8sStore {
         let l_ok = !live || l_match;
         let uid_ok = normalize_pod_uid(p.pod_uid.as_deref()).map_or(
             p.pod_ip.is_none() && l_ok && (!live || p.updated_at == claim_ts),
-            |u| l_ok && uid == Some(u),
+            |u| !live && uid == Some(u),
         );
         Ok(uid_ok
             .then(|| att.filter(|_| live))
