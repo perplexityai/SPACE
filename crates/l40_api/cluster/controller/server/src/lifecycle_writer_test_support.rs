@@ -264,28 +264,54 @@ pub(crate) async fn insert_unsettled_stopped_runtime_upgrade(
     Ok(sandbox_id)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub(crate) struct UnsettledUpgradeRow {
-    pub(crate) lifecycle: String,
-    pub(crate) placement: String,
-    pub(crate) active_node_id: Option<NodeId>,
-    pub(crate) generation: Option<i64>,
-    pub(crate) target_state: Option<String>,
-    pub(crate) has_upgrade_record: bool,
-    pub(crate) snapshot: serde_json::Value,
+pub(crate) async fn seed_stopped_upgrade_row(
+    pool: &PgPool,
+    lease_secs: i64,
+    command_ready_pending: bool,
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let node_id = insert_node(pool, None, None).await?;
+    insert_sandbox(
+        pool,
+        id,
+        &SandboxSeed::new("stopped", "k8s").on_node(node_id),
+    )
+    .await?;
+    insert_execution(pool, id, ExecutionSeed::RUNNING).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = a.id, route_activation_id = a.id,
+                activation_attempt_expires_at = NOW() + make_interval(secs => $2::BIGINT),
+                activation_attempt_target_state = 'stopped', updated_at = NOW() - INTERVAL '1 hour'
+           FROM (SELECT space_uuid_v7() AS id) a
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(id)
+    .bind(lease_secs)
+    .execute(pool)
+    .await?;
+    if command_ready_pending {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour', command_ready_pending = TRUE WHERE id = $1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(id)
 }
 
 pub(crate) async fn unsettled_upgrade_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> TestResult<Option<UnsettledUpgradeRow>> {
-    Ok(sqlx::query_as::<_, UnsettledUpgradeRow>(sql!(
-        "SELECT s.lifecycle, s.placement, s.active_node_id, e.generation,
-                e.activation_attempt_target_state AS target_state,
-                (e.runtime_upgrade_operation_id IS NOT NULL
-                 AND e.runtime_upgrade_target_environment_ref IS NOT NULL
-                 AND e.runtime_upgrade_authorization_id IS NOT NULL) AS has_upgrade_record,
-                jsonb_build_array(
+) -> TestResult<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT jsonb_build_array(
+                    s.lifecycle, s.placement, s.active_node_id IS NOT NULL, e.generation,
+                    e.activation_attempt_target_state,
+                    (e.runtime_upgrade_operation_id IS NOT NULL
+                     AND e.runtime_upgrade_target_environment_ref IS NOT NULL
+                     AND e.runtime_upgrade_authorization_id IS NOT NULL),
                     s.lifecycle_changed_at::text, s.target_node_id, s.command_ready_pending,
                     EXISTS (SELECT 1 FROM sandbox_quarantine_state q WHERE q.sandbox_id = s.id),
                     (SELECT COUNT(*) FROM sandbox_k8s_executions x WHERE x.sandbox_id = s.id),
@@ -293,7 +319,7 @@ pub(crate) async fn unsettled_upgrade_row(
                     e.activation_attempt_id, e.route_activation_id,
                     e.activation_attempt_expires_at::text, e.runtime_upgrade_operation_id,
                     e.runtime_upgrade_target_environment_ref, e.runtime_upgrade_authorization_id
-                ) AS snapshot
+                )
            FROM sandboxes s
            LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
           WHERE s.id = $1"
@@ -304,24 +330,18 @@ pub(crate) async fn unsettled_upgrade_row(
 }
 
 pub(crate) fn assert_left_for_retry(
-    before: &UnsettledUpgradeRow,
-    after: Option<&UnsettledUpgradeRow>,
+    before: &serde_json::Value,
+    after: Option<&serde_json::Value>,
     context: &str,
 ) {
     assert_eq!(after, Some(before), "{context}");
+    let arr = before.as_array().expect("snapshot array");
     assert_eq!(
-        (
-            &*before.lifecycle,
-            &*before.placement,
-            before.generation,
-            before.target_state.as_deref()
-        ),
-        ("stopped", "on_node", Some(2), Some("stopped")),
+        &arr[..6],
+        &serde_json::json!(["stopped", "on_node", true, 2, "stopped", true])
+            .as_array()
+            .unwrap()[..],
         "{context}"
-    );
-    assert!(
-        before.active_node_id.is_some() && before.has_upgrade_record,
-        "{context}: {before:?}"
     );
 }
 

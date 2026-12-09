@@ -174,13 +174,9 @@ async fn claim_never_overwrites_other_operation_and_stale_retry_does_not_restore
 }
 
 /// Before a drain checks the node for a fresh stopped evacuation, it settles
-/// a stay-stopped upgrade whose lease ended: a boot the upgrade verified but
-/// never stopped would leave the node reporting the sandbox running, and the
-/// node check would defer on it forever. The settle reserves the expired
-/// claim, deletes the pod (deferring until it's gone) and abandons the
-/// operation on the node, which stops a verified boot; then it ends the
-/// reservation's lease again, leaving the execution and its record for the
-/// evacuation to take over. A claim whose lease still runs is left alone.
+/// a stay-stopped upgrade whose lease ended: reserves the expired claim,
+/// deletes the pod (deferring until gone), abandons the operation on the node,
+/// and ends the reservation lease again; a live lease is left alone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Result<(), BoxError> {
     if !pplx_space_node_api_sim::enter_sim_worker_process() {

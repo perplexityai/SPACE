@@ -10,12 +10,6 @@ use super::stopped_evacuation_tests::{
 };
 use super::*;
 
-#[derive(Clone, Copy)]
-enum Lease {
-    Live,
-    Expired,
-}
-
 fn upgrade_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
     let sink = SubstrateSink::with_stopped_path(pool.clone(), enqueued(pin));
     *sink.stopped_path().upgrade_pod.lock().unwrap() = TestUpgradePod::Running;
@@ -47,12 +41,15 @@ fn stale_pinned_sink(pool: &PgPool, pin: LocalArtifactId) -> SubstrateSink {
 }
 
 fn one_slot_reconciler(sink: SubstrateSink) -> Reconciler<SubstrateSink, NoopInstanceTerminator> {
-    let cfg = ReconcilerConfig {
-        max_per_node: 1,
-        max_per_cluster: 1,
-        ..ReconcilerConfig::default()
-    };
-    Reconciler::new(cfg, sink, NoopInstanceTerminator)
+    Reconciler::new(
+        ReconcilerConfig {
+            max_per_node: 1,
+            max_per_cluster: 1,
+            ..ReconcilerConfig::default()
+        },
+        sink,
+        NoopInstanceTerminator,
+    )
 }
 
 async fn assert_tick(
@@ -70,21 +67,13 @@ async fn assert_tick(
     Ok(())
 }
 
-async fn unfinished_upgrade_execution(
-    pool: &PgPool,
-    sandbox: SandboxId,
-    lease: Lease,
-) -> TestResult {
+async fn unfinished_upgrade_execution(pool: &PgPool, sandbox: SandboxId, live: bool) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
     ))
     .bind(sandbox)
     .execute(pool)
     .await?;
-    let secs: f64 = match lease {
-        Lease::Live => 3600.0,
-        Lease::Expired => -60.0,
-    };
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
              (sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name, state,
@@ -97,7 +86,7 @@ async fn unfinished_upgrade_execution(
     .bind(sandbox)
     .bind(format!("space-sbx-{}-g3", sandbox.as_uuid().simple()))
     .bind(uuid::Uuid::now_v7())
-    .bind(secs)
+    .bind(if live { 3600.0_f64 } else { -60.0_f64 })
     .bind(uuid::Uuid::now_v7())
     .bind(format!("sha256:{}", "e1".repeat(32)))
     .execute(pool)
@@ -107,11 +96,11 @@ async fn unfinished_upgrade_execution(
 
 async fn setup_draining_upgrade(
     pool: &PgPool,
-    lease: Lease,
+    live: bool,
 ) -> TestResult<(NodeId, SandboxId, LocalArtifactId)> {
     let node_id = forced_draining_node(pool).await?;
     let sandbox = insert_sandbox(pool, Some(node_id), "stopped").await?;
-    unfinished_upgrade_execution(pool, sandbox, lease).await?;
+    unfinished_upgrade_execution(pool, sandbox, live).await?;
     Ok((node_id, sandbox, LocalArtifactId::new()))
 }
 
@@ -154,21 +143,24 @@ fn assert_deferred(outcome: &StoppedEvacuationOutcome) {
 }
 
 fn assert_awaiting(outcome: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
-    assert!(
-        matches!(outcome, StoppedEvacuationOutcome::AwaitingDurableDisk { local_artifact_id } if *local_artifact_id == expected)
-    );
+    assert!(matches!(
+        outcome,
+        StoppedEvacuationOutcome::AwaitingDurableDisk { local_artifact_id } if *local_artifact_id == expected
+    ));
 }
 
 fn assert_released(outcome: &StoppedEvacuationOutcome, expected: LocalArtifactId) {
-    assert!(
-        matches!(outcome, StoppedEvacuationOutcome::Released { local_artifact_id } if *local_artifact_id == Some(expected))
-    );
+    assert!(matches!(
+        outcome,
+        StoppedEvacuationOutcome::Released { local_artifact_id } if *local_artifact_id == Some(expected)
+    ));
 }
 
 fn assert_refused(outcome: &StoppedEvacuationOutcome, expected_newly: bool) {
-    assert!(
-        matches!(outcome, StoppedEvacuationOutcome::UpgradeAbandonRefused { newly_refused, .. } if *newly_refused == expected_newly)
-    );
+    assert!(matches!(
+        outcome,
+        StoppedEvacuationOutcome::UpgradeAbandonRefused { newly_refused, .. } if *newly_refused == expected_newly
+    ));
 }
 
 async fn ready_disk_backup(pool: &PgPool, sb: SandboxId, pin: LocalArtifactId) -> TestResult {
@@ -192,45 +184,79 @@ async fn finish_from_the_mint(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_sandbox_whose_upgrade_retired_is_still_offered_for_evacuation() -> TestResult {
+async fn a_leftover_upgrade_pod_is_gone_before_the_evacuation_mints() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let (node_id, sandbox, _) = setup_draining_upgrade(&db.pool, Lease::Expired).await?;
+    let (ret_node, ret_sb, _) = setup_draining_upgrade(&db.pool, false).await?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET active = FALSE, activation_attempt_id = NULL,
                 activation_attempt_expires_at = NULL, activation_attempt_target_state = NULL
           WHERE sandbox_id = $1"
     ))
-    .bind(sandbox)
+    .bind(ret_sb)
     .execute(&db.pool)
     .await?;
-    let offered =
-        list_evacuatable_sandbox_rows(&db.pool, node_id, ResidencyEvidence::LifecycleOnly, true)
-            .await?;
-    assert_eq!(offered, vec![(sandbox, SandboxLifecycle::Stopped)]);
-    Ok(())
-}
+    assert_eq!(
+        list_evacuatable_sandbox_rows(&db.pool, ret_node, ResidencyEvidence::LifecycleOnly, true)
+            .await?,
+        vec![(ret_sb, SandboxLifecycle::Stopped)]
+    );
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_leftover_upgrade_pod_is_gone_before_the_evacuation_mints() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (node_id, sb, pin) = setup_draining_upgrade(&db.pool, Lease::Expired).await?;
+    let (node_id, sb, pin) = setup_draining_upgrade(&db.pool, false).await?;
     let sink = upgrade_sink(&db.pool, pin);
 
+    // A leftover upgrade pod on an unclaimed evacuation is deleted before minting.
     assert_deferred(&sink.evacuate_stopped_sandbox(sb, node_id).await?);
     assert_eq!(marker_of(&db.pool, sb).await?, None);
     assert_eq!(
         (settles_of(&sink), events_of(&sink)),
         (vec![sb], vec!["del_pod"])
     );
-
     finish_from_the_mint(&db.pool, &sink, sb, node_id, pin).await?;
     assert_eq!(marker_of(&db.pool, sb).await?.as_deref(), Some("stopped"));
     assert_eq!(events_of(&sink), ["del_pod", "pod_gone", "publish"]);
     assert_eq!(upgrade_active(&db.pool, sb).await?, Some(false));
+
+    // A claimed evacuation deletes its leftover pod before queueing backup, and
+    // a resumed durable evacuation waits out its leftover pod before teardown.
+    use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
+    use tracing_subscriber::layer::SubscriberExt;
+    let (node1, sb1, pin1) = setup_draining_upgrade(&db.pool, false).await?;
+    claim(&db.pool, sb1, node1).await?;
+    let sink1 = upgrade_sink(&db.pool, pin1);
+    let layer = CapturedEventsLayer::new().with_event_filter(|ev| {
+        field_value(ev, "event_type") == Some(SandboxEventType::ArtifactBackupQueued.as_str())
+    });
+    let queued = layer.events();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    assert_deferred(&sink1.evacuate_stopped_sandbox(sb1, node1).await?);
+    assert!(settles_of(&sink1).is_empty() && queued.events().is_empty());
+    assert_eq!(events_of(&sink1), ["del_pod"]);
+    assert_awaiting(&sink1.evacuate_stopped_sandbox(sb1, node1).await?, pin1);
+    assert_eq!(queued.events().len(), 1);
+    finish_from_the_mint(&db.pool, &sink1, sb1, node1, pin1).await?;
+    assert_eq!(queued.events().len(), 1);
+    assert_eq!(
+        events_of(&sink1),
+        ["del_pod", "pod_gone", "publish", "publish"]
+    );
+
+    let node2 = forced_draining_node(&db.pool).await?;
+    let sb2 = insert_sandbox(&db.pool, Some(node2), "stopped").await?;
+    let pin2 = LocalArtifactId::new();
+    let sink2 = upgrade_sink(&db.pool, pin2);
+    assert_awaiting(&sink2.evacuate_stopped_sandbox(sb2, node2).await?, pin2);
+    ready_disk_backup(&db.pool, sb2, pin2).await?;
+    unfinished_upgrade_execution(&db.pool, sb2, false).await?;
+    assert_deferred(&sink2.evacuate_stopped_sandbox(sb2, node2).await?);
+    assert!(
+        sink2.recorded_teardowns().is_empty() && upgrade_active(&db.pool, sb2).await? == Some(true)
+    );
+    assert_released(&sink2.evacuate_stopped_sandbox(sb2, node2).await?, pin2);
+    assert_eq!(events_of(&sink2), ["publish", "del_pod", "pod_gone"]);
+    assert_eq!(sink2.recorded_teardowns(), vec![sb2]);
+    assert_eq!(upgrade_active(&db.pool, sb2).await?, Some(false));
     Ok(())
 }
 
@@ -248,10 +274,10 @@ async fn an_undrained_node_never_settles_an_expired_upgrade() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
-    let (node_id, draining, _) = setup_draining_upgrade(pool, Lease::Expired).await?;
-    let (undrained_node, undrained, _) = setup_draining_upgrade(pool, Lease::Expired).await?;
+    let (node_id, draining, _) = setup_draining_upgrade(pool, false).await?;
+    let (undrained_node, undrained, _) = setup_draining_upgrade(pool, false).await?;
     clear_drain(pool, undrained_node).await?;
-    let (v2_node, v2_sb, _) = setup_draining_upgrade(pool, Lease::Expired).await?;
+    let (v2_node, v2_sb, _) = setup_draining_upgrade(pool, false).await?;
     sqlx::query(sql!("UPDATE nodes SET drain_engine = 'v2', drain_status = '{\"generation\": 1, \"deadline_at\": 0}'::JSONB WHERE id = $1"))
         .bind(v2_node)
         .execute(pool)
@@ -281,7 +307,7 @@ async fn an_undrained_node_never_settles_an_expired_upgrade() -> TestResult {
     assert_deferred(&settled.unwrap());
     assert_eq!(upgrade_execution_of(pool, undrained).await?, undrained_exec);
 
-    let (claimed_node, claimed_sb, _) = setup_draining_upgrade(pool, Lease::Expired).await?;
+    let (claimed_node, claimed_sb, _) = setup_draining_upgrade(pool, false).await?;
     assert_eq!(
         claim(pool, claimed_sb, claimed_node).await?,
         StoppedEvacuationClaim::Claimed
@@ -300,54 +326,42 @@ async fn an_undrained_node_never_settles_an_expired_upgrade() -> TestResult {
         .evacuate_stopped_sandbox(draining, node_id)
         .await?;
     assert_eq!(settles_of(&draining_sink), [draining]);
-    Ok(())
-}
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_row_refused_on_its_pin_keeps_its_expired_upgrade() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (node_id, sb, pin) = setup_draining_upgrade(&db.pool, Lease::Expired).await?;
-    set_current_artifact(&db.pool, sb, pin, ArtifactKind::Disk).await?;
-    let sink = upgrade_sink(&db.pool, pin);
-    let out = sink.evacuate_stopped_sandbox(sb, node_id).await?;
+    // A row refused on its cluster pin also keeps its expired upgrade untouched.
+    let (pin_node, pin_sb, pin) = setup_draining_upgrade(pool, false).await?;
+    set_current_artifact(pool, pin_sb, pin, ArtifactKind::Disk).await?;
+    let pin_sink = upgrade_sink(pool, pin);
+    let out = pin_sink.evacuate_stopped_sandbox(pin_sb, pin_node).await?;
     assert!(
         matches!(out, StoppedEvacuationOutcome::UnattributableArtifact { local_artifact_id } if local_artifact_id == Some(pin))
     );
-    assert!(settles_of(&sink).is_empty() && events_of(&sink).is_empty());
-    Ok(())
-}
+    assert!(settles_of(&pin_sink).is_empty() && events_of(&pin_sink).is_empty());
 
-#[tokio::test(flavor = "current_thread")]
-async fn an_open_evacuation_deletes_a_leftover_upgrade_pod_before_it_mints() -> TestResult {
-    use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (node_id, sb, pin) = setup_draining_upgrade(&db.pool, Lease::Expired).await?;
-    claim(&db.pool, sb, node_id).await?;
-    let sink = upgrade_sink(&db.pool, pin);
-    let layer = CapturedEventsLayer::new().with_event_filter(|ev| {
-        field_value(ev, "event_type") == Some(SandboxEventType::ArtifactBackupQueued.as_str())
-    });
-    let queued = layer.events();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
-
-    assert_deferred(&sink.evacuate_stopped_sandbox(sb, node_id).await?);
-    assert!(settles_of(&sink).is_empty() && queued.events().is_empty());
-    assert_eq!(events_of(&sink), ["del_pod"]);
-
-    assert_awaiting(&sink.evacuate_stopped_sandbox(sb, node_id).await?, pin);
-    assert_eq!(queued.events().len(), 1);
-    finish_from_the_mint(&db.pool, &sink, sb, node_id, pin).await?;
-    assert_eq!(queued.events().len(), 1);
-    assert_eq!(
-        events_of(&sink),
-        ["del_pod", "pod_gone", "publish", "publish"]
+    // An undrain during the state read followed by a re-drain before the claim
+    // must defer rather than skip node provenance and publish against an old pin.
+    let redrain_node = forced_draining_node(pool).await?;
+    let redrain_sb = insert_sandbox(pool, Some(redrain_node), "stopped").await?;
+    clear_drain(pool, redrain_node).await?;
+    let redrain_sink = stale_pinned_sink(pool, LocalArtifactId::new());
+    redrain_sink
+        .stopped_path()
+        .redrain_after_state_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_deferred(
+        &redrain_sink
+            .evacuate_stopped_sandbox(redrain_sb, redrain_node)
+            .await?,
     );
+    assert_eq!(marker_of(pool, redrain_sb).await?, None);
+    assert!(events_of(&redrain_sink).is_empty());
+    let next = redrain_sink
+        .evacuate_stopped_sandbox(redrain_sb, redrain_node)
+        .await?;
+    assert!(matches!(
+        next,
+        StoppedEvacuationOutcome::UnattributableArtifact { .. }
+    ));
+    assert!(events_of(&redrain_sink).is_empty() && redrain_sink.recorded_teardowns().is_empty());
     Ok(())
 }
 
@@ -357,7 +371,7 @@ async fn an_upgrade_claimed_before_the_drain_opens_finishes_or_ends_first() -> T
         return Ok(());
     };
     let pool = &db.pool;
-    let (node_id, sb, pin) = setup_draining_upgrade(pool, Lease::Live).await?;
+    let (node_id, sb, pin) = setup_draining_upgrade(pool, true).await?;
     let stale_out = stale_pinned_sink(pool, pin)
         .evacuate_stopped_sandbox(sb, node_id)
         .await?;
@@ -436,18 +450,13 @@ async fn a_live_upgrade_defers_only_its_own_sandbox() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let (node_id, l0, pin) = setup_draining_upgrade(&db.pool, Lease::Live).await?;
+    let (node_id, l0, pin) = setup_draining_upgrade(&db.pool, true).await?;
     let mut live = vec![l0];
     for idx in 1..4 {
         let sb = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
-        unfinished_upgrade_execution(&db.pool, sb, Lease::Live).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(secs => $2) WHERE id = $1"
-        ))
-        .bind(sb)
-        .bind(3600.0 - f64::from(idx))
-        .execute(&db.pool)
-        .await?;
+        unfinished_upgrade_execution(&db.pool, sb, true).await?;
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(secs => $2) WHERE id = $1"))
+            .bind(sb).bind(3600.0 - f64::from(idx)).execute(&db.pool).await?;
         live.push(sb);
     }
     let held = upgrade_execution_of(&db.pool, l0).await?;
@@ -456,46 +465,18 @@ async fn a_live_upgrade_defers_only_its_own_sandbox() -> TestResult {
     let sink = &*rec.sink;
     let expired = LIVE_UPGRADE_DEFER_TTL + Duration::from_secs(1);
 
-    assert_tick(
-        &rec,
-        node_id,
-        &[live[0], live[1], live[2], live[3], healthy],
-    )
-    .await?;
-    assert_tick(
-        &rec,
-        node_id,
-        &[live[1], live[2], live[3], healthy, live[0]],
-    )
-    .await?;
-    sink.upgrade_waits().evict_expired(Instant::now() + expired);
-    assert_tick(
-        &rec,
-        node_id,
-        &[live[2], live[3], healthy, live[0], live[1]],
-    )
-    .await?;
-    assert_tick(
-        &rec,
-        node_id,
-        &[live[3], healthy, live[0], live[1], live[2]],
-    )
-    .await?;
-    sink.upgrade_waits().evict_expired(Instant::now() + expired);
+    let mut order = [live[0], live[1], live[2], live[3], healthy];
+    for evict in [false, true, false, true] {
+        assert_tick(&rec, node_id, &order).await?;
+        order.rotate_left(1);
+        if evict {
+            sink.upgrade_waits().evict_expired(Instant::now() + expired);
+        }
+    }
     assert!(events_of(sink).is_empty());
-    assert_tick(
-        &rec,
-        node_id,
-        &[healthy, live[0], live[1], live[2], live[3]],
-    )
-    .await?;
+    assert_tick(&rec, node_id, &order).await?;
     ready_disk_backup(&db.pool, healthy, pin).await?;
-    assert_tick(
-        &rec,
-        node_id,
-        &[healthy, live[0], live[1], live[2], live[3]],
-    )
-    .await?;
+    assert_tick(&rec, node_id, &order).await?;
     assert_eq!(sink.recorded_teardowns(), vec![healthy]);
     assert!(disk_backup_ready(&db.pool, healthy).await?);
     for &sb in &live {
@@ -504,46 +485,30 @@ async fn a_live_upgrade_defers_only_its_own_sandbox() -> TestResult {
     assert_eq!(upgrade_execution_of(&db.pool, l0).await?, held);
     assert_eq!(held.map(|(_, _, live)| live), Some(true));
     assert_eq!(events_of(sink), ["publish"]);
+
+    // A pre-dispatch leftover-pod failure releases its lease and rotates the
+    // cursor so a healthy neighbor still publishes under one slot.
+    let (n2, failing, pin2) = setup_draining_upgrade(&db.pool, false).await?;
+    let neighbour = insert_sandbox(&db.pool, Some(n2), "stopped").await?;
+    let s2 = SubstrateSink::with_stopped_path(db.pool.clone(), enqueued(pin2));
+    s2.stopped_path()
+        .abandon_fault
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    let rec2 = one_slot_reconciler(s2);
+    assert_tick(&rec2, n2, &[failing, neighbour]).await?;
+    assert_eq!(
+        upgrade_execution_of(&db.pool, failing)
+            .await?
+            .map(|(_, _, live)| live),
+        Some(false)
+    );
+    assert_tick(&rec2, n2, &[neighbour, failing]).await?;
+    assert_eq!(events_of(&rec2.sink), ["lookup_failed", "publish"]);
+    assert_eq!(
+        marker_of(&db.pool, neighbour).await?.as_deref(),
+        Some("stopped")
+    );
     Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_resumed_durable_evacuation_waits_out_a_leftover_upgrade_pod() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let node_id = forced_draining_node(&db.pool).await?;
-    let sb = insert_sandbox(&db.pool, Some(node_id), "stopped").await?;
-    let pin = LocalArtifactId::new();
-    let sink = upgrade_sink(&db.pool, pin);
-
-    assert_awaiting(&sink.evacuate_stopped_sandbox(sb, node_id).await?, pin);
-    ready_disk_backup(&db.pool, sb, pin).await?;
-    unfinished_upgrade_execution(&db.pool, sb, Lease::Expired).await?;
-
-    assert_deferred(&sink.evacuate_stopped_sandbox(sb, node_id).await?);
-    assert!(sink.recorded_teardowns().is_empty());
-    assert_eq!(upgrade_active(&db.pool, sb).await?, Some(true));
-
-    assert_released(&sink.evacuate_stopped_sandbox(sb, node_id).await?, pin);
-    assert_eq!(events_of(&sink), ["publish", "del_pod", "pod_gone"]);
-    assert_eq!(sink.recorded_teardowns(), vec![sb]);
-    assert_eq!(upgrade_active(&db.pool, sb).await?, Some(false));
-    Ok(())
-}
-
-async fn set_lifecycle(pool: &PgPool, sandbox: SandboxId, lifecycle: &str) -> TestResult {
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox)
-        .bind(lifecycle)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn terminator_would_advance(pool: &PgPool, node: NodeId) -> TestResult<bool> {
-    use pplx_space_node_registration_store::drained_node::mark_terminating;
-    Ok(mark_terminating(pool, node, ResidencyEvidence::NodeCensusAware).await?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -552,7 +517,7 @@ async fn a_refused_abandon_needs_an_operator_and_holds_the_node() -> TestResult 
         return Ok(());
     };
     let pool = &db.pool;
-    let (node_id, refused, pin) = setup_draining_upgrade(pool, Lease::Expired).await?;
+    let (node_id, refused, pin) = setup_draining_upgrade(pool, false).await?;
     let neighbour = insert_sandbox(pool, Some(node_id), "stopped").await?;
     let rec = one_slot_reconciler(refused_sink(pool, pin));
     let sink = &*rec.sink;
@@ -581,32 +546,48 @@ async fn a_refused_abandon_needs_an_operator_and_holds_the_node() -> TestResult 
     assert!(
         !NodeDrainSink::set_drain_phase(sink, node_id, PHASE_DRAINING, PHASE_DRAINED, None).await?
     );
-    set_lifecycle(pool, refused, "failed").await?;
-    assert!(
-        NodeDrainSink::set_drain_phase(sink, node_id, PHASE_DRAINING, PHASE_DRAINED, None).await?
-    );
-    set_lifecycle(pool, refused, "stopped").await?;
-    assert!(!terminator_would_advance(pool, node_id).await?);
-    set_lifecycle(pool, refused, "failed").await?;
-    assert!(terminator_would_advance(pool, node_id).await?);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn an_open_evacuations_refused_abandon_is_asked_once() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let (node_id, sb, pin) = setup_draining_upgrade(&db.pool, Lease::Expired).await?;
-    claim(&db.pool, sb, node_id).await?;
-    let sink = refused_sink(&db.pool, pin);
-
-    for newly in [true, false] {
-        assert_refused(&sink.evacuate_stopped_sandbox(sb, node_id).await?, newly);
+    for (lc, check_drain, expected) in [
+        ("failed", true, true),
+        ("stopped", false, false),
+        ("failed", false, true),
+    ] {
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(refused)
+            .bind(lc)
+            .execute(pool)
+            .await?;
+        let advanced = if check_drain {
+            NodeDrainSink::set_drain_phase(sink, node_id, PHASE_DRAINING, PHASE_DRAINED, None)
+                .await?
+        } else {
+            pplx_space_node_registration_store::drained_node::mark_terminating(
+                pool,
+                node_id,
+                ResidencyEvidence::NodeCensusAware,
+            )
+            .await?
+        };
+        assert_eq!(advanced, expected, "{lc} drain={check_drain}");
     }
-    assert_eq!(events_of(&sink), ["refused"]);
-    assert!(settles_of(&sink).is_empty());
-    assert_eq!(marker_of(&db.pool, sb).await?.as_deref(), Some("stopped"));
+
+    // An already-claimed evacuation also asks the node once and caches the refusal.
+    let (claimed_node, claimed_sb, claimed_pin) = setup_draining_upgrade(pool, false).await?;
+    claim(pool, claimed_sb, claimed_node).await?;
+    let claimed_sink = refused_sink(pool, claimed_pin);
+    for newly in [true, false] {
+        assert_refused(
+            &claimed_sink
+                .evacuate_stopped_sandbox(claimed_sb, claimed_node)
+                .await?,
+            newly,
+        );
+    }
+    assert_eq!(events_of(&claimed_sink), ["refused"]);
+    assert!(settles_of(&claimed_sink).is_empty());
+    assert_eq!(
+        marker_of(pool, claimed_sb).await?.as_deref(),
+        Some("stopped")
+    );
     Ok(())
 }
 

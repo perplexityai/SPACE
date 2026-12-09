@@ -1195,6 +1195,8 @@ struct TestStoppedPath {
     /// Fault scripted once the upgrade pod is gone (`0` none, `1` permanent
     /// refusal, `2` one in-flight timeout/error, `3` one pre-dispatch error).
     abandon_fault: std::sync::atomic::AtomicU8,
+    /// When true, re-drain the node right after `stopped_evacuation_state` runs.
+    redrain_after_state_read: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1744,6 +1746,7 @@ impl SubstrateSink {
                 events: std::sync::Mutex::new(Vec::new()),
                 settled: std::sync::Mutex::new(Vec::new()),
                 abandon_fault: std::sync::atomic::AtomicU8::new(0),
+                redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
             })),
             promotion_node_api_clients: tokio::sync::Mutex::new(HashMap::new()),
             restore_listener: tokio::sync::Mutex::new(None),
@@ -1805,6 +1808,7 @@ impl SubstrateSink {
             events: std::sync::Mutex::new(Vec::new()),
             settled: std::sync::Mutex::new(Vec::new()),
             abandon_fault: std::sync::atomic::AtomicU8::new(0),
+            redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
         }));
         sink
     }
@@ -1830,6 +1834,7 @@ impl SubstrateSink {
             events: std::sync::Mutex::new(Vec::new()),
             settled: std::sync::Mutex::new(Vec::new()),
             abandon_fault: std::sync::atomic::AtomicU8::new(0),
+            redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
         }));
         sink
     }
@@ -2465,6 +2470,8 @@ impl SubstrateSink {
                 }))
             }
             LeftoverPodRemoval::Failed { error, .. } => {
+                self.upgrade_waits()
+                    .advance_cursor(source_node_id, sandbox_id, settled_at);
                 Err(EvacuateError::LocalTeardown(error.to_string()))
             }
         }
@@ -4531,6 +4538,20 @@ impl NodeDrainSink for SubstrateSink {
         let state = self
             .stopped_evacuation_state(sandbox_id, source_node_id)
             .await?;
+        #[cfg(test)]
+        if let SubstrateSinkBackend::StoppedPath(fake) = &self.substrate
+            && fake
+                .redrain_after_state_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            sqlx::query(sql!(
+                "UPDATE nodes SET drain_phase = 'draining', drain_mode = 'forced' WHERE id = $1"
+            ))
+            .bind(source_node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| EvacuateError::Lookup(err.to_string()))?;
+        }
         if !state.resident && !state.claim_holds {
             self.upgrade_waits().entries.remove(&sandbox_id);
         }
@@ -4580,8 +4601,15 @@ impl NodeDrainSink for SubstrateSink {
         // Set only when the cluster row already pins an artifact this
         // evacuation can take as describing the rootfs: see 0d.
         let mut reused_durable_artifact: Option<LocalArtifactId> = None;
-        if !state.claim_holds && !state.marked && self.evacuate_stopped_residents && state.resident
-        {
+        if !state.claim_holds && !state.marked && !state.resident {
+            return Ok(StoppedEvacuationOutcome::Deferred {
+                reason: format!(
+                    "stopped sandbox {sandbox_id} is no longer an eligible resident on \
+                     draining node {source_node_id}"
+                ),
+            });
+        }
+        if !state.claim_holds && !state.marked && self.evacuate_stopped_residents {
             // 0b. The cluster row's own pin. `claim_stopped_evacuation` enforces
             //     this too — it is the atomic guard — but repeating it here is
             //     what makes the refusal *reportable*: the claim's `UPDATE`

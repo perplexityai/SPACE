@@ -11,8 +11,6 @@ use uuid::Uuid;
 use super::*;
 use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
 
-use crate::lifecycle_writer_test_support::pod_name;
-
 const THRESHOLD_SECS: u64 = 600;
 
 fn threshold() -> Duration {
@@ -1124,29 +1122,9 @@ async fn a_stopped_runtime_upgrade_pod_is_never_reaped() {
     .unwrap();
     let snapshot = PodSnapshot::from_pod(&SandboxPodView::from(pod));
     assert!(is_stuck_shaped(&snapshot), "{snapshot:?}");
-    let (mut reconciler, _clock) = build(test_config(60), FakeBackend::new(vec![snapshot]));
-    let report = reconciler.tick().await;
-    assert_eq!(
-        (
-            report.deleted,
-            skip_count(&report, SkipReason::RestorePod),
-            reconciler.backend.delete_count()
-        ),
-        (0, 1, 0)
-    );
-}
-
-#[tokio::test]
-async fn an_unsettled_stopped_runtime_upgrade_pod_is_left_for_its_retry() {
-    let sandbox_id = SandboxId::new();
-    let upgrade = PodSnapshot {
-        sandbox_id: Some(sandbox_id),
-        is_restore: true,
-        ..stuck_snapshot(&pod_name(sandbox_id, 2))
-    };
     let (mut reconciler, _clock) = build(
         test_config(60),
-        FakeBackend::new(vec![stuck_snapshot("unrelated"), upgrade]),
+        FakeBackend::new(vec![stuck_snapshot("unrelated"), snapshot]),
     );
     let report = reconciler.tick().await;
     assert_eq!(

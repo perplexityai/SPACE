@@ -87,25 +87,10 @@ async fn seed_exec(
 
 async fn run_reserve(
     pool: &PgPool,
-    sandbox_id: SandboxId,
-    source_node_id: NodeId,
-    guard: StoppedEvacuationUpgradeGuard,
-    generation: i64,
-    expired: SandboxActivationAttemptId,
-    reserved: SandboxActivationAttemptId,
+    r: ExpiredUpgradeReservation,
 ) -> TestResult<ExpiredUpgradeReservationOutcome> {
     let mut tx = Db::from(pool.clone()).begin().await?;
-    assert_eq!(lock_id(&mut tx, sandbox_id).await?, Some(sandbox_id));
-    let lease_ttl = PositiveDuration::new_panic(LEASE_TTL);
-    let r = ExpiredUpgradeReservation {
-        sandbox_id,
-        source_node_id,
-        guard,
-        generation,
-        expired,
-        reserved,
-        lease_ttl,
-    };
+    assert_eq!(lock_id(&mut tx, r.sandbox_id).await?, Some(r.sandbox_id));
     let out = reserve_expired_upgrade(&mut tx, r).await?;
     tx.commit().await?;
     Ok(out)
@@ -120,7 +105,8 @@ async fn run_refresh(pool: &PgPool, r: UpgradeReservationRefresh) -> TestResult<
 }
 
 #[tokio::test]
-async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> TestResult {
+async fn reserve_and_refresh_expired_upgrade_enforce_drain_residency_and_claim_guards() -> TestResult
+{
     use ExpiredUpgradeReservationOutcome::{ClaimMoved, GuardLost, Reserved};
 
     let Some(db) = try_pg_test_db().await? else {
@@ -142,6 +128,19 @@ async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> 
     };
     let under = StoppedEvacuationUpgradeGuard::UnderClaim;
     let mk = Some("stopped");
+
+    let lease_ttl = PositiveDuration::new_panic(LEASE_TTL);
+    let make_req = |sandbox_id, source_node_id, guard, generation, expired, reserved| {
+        ExpiredUpgradeReservation {
+            sandbox_id,
+            source_node_id,
+            guard,
+            generation,
+            expired,
+            reserved,
+            lease_ttl,
+        }
+    };
 
     for (case, lc, n, marker, pinned, g) in [
         ("undrain before", "stopped", undrained, None, false, open),
@@ -166,7 +165,7 @@ async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> 
         let before = execution_version(pool, exec_id).await?;
         let ask = if case == "moved node" { v1_forced } else { n };
         assert_eq!(
-            run_reserve(pool, sb, ask, g, 1, exp, attempt()).await?,
+            run_reserve(pool, make_req(sb, ask, g, 1, exp, attempt())).await?,
             GuardLost,
             "{case}"
         );
@@ -187,7 +186,7 @@ async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> 
         let before = execution_version(pool, exec_id).await?;
         let asked = if wrong { attempt() } else { h };
         assert_eq!(
-            run_reserve(pool, sb, v1_forced, open, gen_n, asked, attempt()).await?,
+            run_reserve(pool, make_req(sb, v1_forced, open, gen_n, asked, attempt())).await?,
             ClaimMoved,
             "{case}"
         );
@@ -200,7 +199,7 @@ async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> 
         let (exp, res, op) = (attempt(), attempt(), Uuid::now_v7());
         seed_exec(pool, sb, exp, "stopped", false, Some(op)).await?;
         assert_eq!(
-            run_reserve(pool, sb, v1_forced, guard, 1, exp, res).await?,
+            run_reserve(pool, make_req(sb, v1_forced, guard, 1, exp, res)).await?,
             Reserved,
             "{case}"
         );
@@ -216,8 +215,17 @@ async fn reserve_expired_upgrade_enforces_drain_residency_and_claim_guards() -> 
         r.reserved = attempt();
         assert!(!run_refresh(pool, r).await?, "{case} wrong holder");
         r.reserved = res;
-        r.drain_guard = Some((undrained, guard));
+        sqlx::query(sql!("UPDATE nodes SET drain_phase = NULL WHERE id = $1"))
+            .bind(v1_forced)
+            .execute(pool)
+            .await?;
         assert!(!run_refresh(pool, r).await?, "{case} lost drain");
+        sqlx::query(sql!(
+            "UPDATE nodes SET drain_phase = 'draining' WHERE id = $1"
+        ))
+        .bind(v1_forced)
+        .execute(pool)
+        .await?;
         r.drain_guard = None;
         assert_eq!(
             run_refresh(pool, r).await?,

@@ -59,7 +59,7 @@ use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 
 use crate::lifecycle_writer_test_support::{
     UnsettledUpgradePod, assert_left_for_retry, insert_unsettled_stopped_runtime_upgrade,
-    kubernetes_substrate, unsettled_upgrade_row,
+    kubernetes_substrate, seed_stopped_upgrade_row, unsettled_upgrade_row,
 };
 
 use std::collections::BTreeMap;
@@ -1233,29 +1233,7 @@ async fn a_stopped_runtime_upgrade_execution_is_never_an_orphan_candidate() -> T
     };
     let cursor = SandboxId::from_uuid(Uuid::max());
     for lease_secs in [300_i64, -3600] {
-        let (node_id, sandbox_id) = (NodeId::new(), SandboxId::new());
-        insert_node(&db.pool, node_id).await?;
-        insert_started_sandbox_with_active_execution(&db.pool, sandbox_id, node_id).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = $2, route_activation_id = $2,
-                    activation_attempt_target_state = 'stopped',
-                    activation_attempt_expires_at = NOW() + make_interval(secs => $3::BIGINT),
-                    updated_at = NOW() - INTERVAL '1 hour'
-              WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(Uuid::now_v7())
-        .bind(lease_secs)
-        .execute(&db.pool)
-        .await?;
-
+        let sandbox_id = seed_stopped_upgrade_row(&db.pool, lease_secs, false).await?;
         let rows = list_candidates_after(&Db::from(db.pool.clone()), None, cursor, 100).await?;
         assert!(
             rows.iter().all(|row| row.sandbox_id != sandbox_id),
