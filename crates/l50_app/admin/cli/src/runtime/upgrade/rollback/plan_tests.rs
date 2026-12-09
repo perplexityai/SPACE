@@ -222,7 +222,13 @@ fn rollback_validation_policy_and_campaign_planning() {
         snap(Some(E0), false, &[(E0, Blocked, false)]),
         snap(Some(E0), false, &[(E0, Deprecated, false)]),
         snap(Some(E0), false, &[(E0, Allowed, true)]),
+        snap(
+            Some(E0),
+            false,
+            &[(E0, Allowed, false), (E2, Allowed, true)],
+        ),
         snap(None, true, &[(E0, Blocked, false)]),
+        snap(None, true, &[(E0, Deprecated, true)]),
         snap(
             Some(E0),
             false,
@@ -230,6 +236,14 @@ fn rollback_validation_policy_and_campaign_planning() {
         ),
     ] {
         assert!(plan_policy_restore(&bad, &live, e1, None, false, &mut vec![]).is_err());
+    }
+    // Reject `--default` override when saved baseline already records `default_environment_ref`.
+    let has_def = snap(Some(E0), false, &[(E0, Allowed, false)]);
+    for req in [E0, E2] {
+        assert!(matches!(
+            plan_policy_restore(&has_def, &live, e1, Some(env_ref(req)), false, &mut vec![]),
+            Err(CliError::Argument(_))
+        ));
     }
 
     // Valid policy restore chains deprecate -> unretire -> default -> block target in order.
@@ -285,10 +299,12 @@ fn rollback_validation_policy_and_campaign_planning() {
     let camp_entries = plan_campaigns(camps(&[
         camp(CAMP_E1, "templates", E0, E1, "rolling"),
         camp(CAMP_E2, "sandboxes", E0, E1, "completed"),
+        camp(CAMP_E2, "future_kind", E0, E1, "canary"),
     ]));
     assert_eq!(camp_entries[0].outcome, RollbackOutcome::Planned);
     assert_eq!(camp_entries[0].campaign.phase, CampaignPhase::Rolling);
     assert_eq!(camp_entries[1].outcome, RollbackOutcome::Unchanged);
+    assert_eq!(camp_entries[2].campaign.kind, "future_kind");
 
     let e1_only = camps(&[camp(CAMP_E1, "templates", E0, E1, "completed")]);
     let e1_and_e2 = camps(&[
@@ -298,6 +314,14 @@ fn rollback_validation_policy_and_campaign_planning() {
     let s_only = classify_template_campaign_scope(e1, &e1_only, Some(&live), None);
     let s_both = classify_template_campaign_scope(e1, &e1_and_e2, Some(&live), None);
     assert!(s_only.allow_unrecorded_twin_digest && !s_both.allow_unrecorded_twin_digest);
+    // Missing/unparseable `created_at` on a target template campaign disables unrecorded-twin inference.
+    let bad_ts_camp: Vec<WireCampaign> = serde_json::from_value(json!([{
+        "id": CAMP_E1, "kind": "templates", "from_environment_ref": E0,
+        "to_environment_ref": E1, "phase": "completed", "created_at": "not-a-timestamp",
+    }]))
+    .unwrap();
+    let s_bad_ts = classify_template_campaign_scope(e1, &bad_ts_camp, Some(&live), None);
+    assert!(!s_bad_ts.allow_unrecorded_twin_digest);
 
     let blocked_e0 = live_pol(E0, "blocked");
     let unblock_s = snap(Some(E0), false, &[(E0, Allowed, false)]);
@@ -550,6 +574,17 @@ async fn verify_retire_endpoint_handles_allow_404_and_probe() {
     with_server(app_no_allow, |client| async move {
         assert!(!client.verify_retire_endpoint(true).await.unwrap());
         assert!(client.verify_retire_endpoint(false).await.unwrap());
+    })
+    .await;
+
+    // Unexpected 2xx from GET /warm-pools/{spec} does not prove POST :retire support.
+    let app_200 = Router::new().route(
+        &format!("{ADMIN_API_PREFIX}/warm-pools/{{id}}"),
+        get(|| async { StatusCode::OK }),
+    );
+    with_server(app_200, |client| async move {
+        assert!(!client.verify_retire_endpoint(true).await.unwrap());
+        assert!(!client.verify_retire_endpoint(false).await.unwrap());
     })
     .await;
 }

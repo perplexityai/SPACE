@@ -214,6 +214,18 @@ fn validate_baseline_snapshot(baseline: &SavedPolicySnapshot) -> Result<(), CliE
                 env.environment_ref
             )));
         }
+        if env.state == PolicyEnvironmentState::Allowed && env.memory_retired {
+            return Err(CliError::Argument(format!(
+                "saved baseline_policy marks {} as allowed with memory_retired=true",
+                env.environment_ref
+            )));
+        }
+        if baseline.default_environment_ref.is_none() && env.memory_retired {
+            return Err(CliError::Argument(format!(
+                "saved baseline_policy marks {} as memory_retired=true without a default_environment_ref",
+                env.environment_ref
+            )));
+        }
     }
     if let Some(def) = baseline.default_environment_ref
         && let Some(entry) = baseline
@@ -278,7 +290,14 @@ pub(super) fn plan_policy_restore(
     }
 
     let desired_default = match (baseline.default_environment_ref, live.default_environment_ref) {
-        (Some(saved_def), _) => Some(saved_def),
+        (Some(saved_def), _) => {
+            if let Some(req_def) = default_override {
+                return Err(CliError::Argument(format!(
+                    "--default {req_def} is not allowed when saved baseline_policy already records default_environment_ref {saved_def}"
+                )));
+            }
+            Some(saved_def)
+        }
         (None, None) => {
             if let Some(req_def) = default_override {
                 return Err(CliError::Argument(format!(
@@ -536,9 +555,10 @@ pub(super) fn classify_template_campaign_scope(
     let mut has_target_templates = false;
     let mut other_twin_risk = false;
     let mut outgoing_twin_risk = false;
+    let mut unparseable_target_ts = false;
     let mut earliest_target_campaign_ts: Option<Timestamp> = None;
     for camp in all_campaigns {
-        if camp.kind != RuntimeCampaignKindArg::Templates {
+        if camp.kind != RuntimeCampaignKindArg::Templates.as_str() {
             continue;
         }
         if camp.to_environment_ref == target {
@@ -546,6 +566,8 @@ pub(super) fn classify_template_campaign_scope(
             if let Ok(ts) = camp.created_at.parse::<Timestamp>() {
                 earliest_target_campaign_ts =
                     Some(earliest_target_campaign_ts.map_or(ts, |cur| cur.min(ts)));
+            } else {
+                unparseable_target_ts = true;
             }
         } else if !is_blocked(camp.to_environment_ref) {
             other_twin_risk = true;
@@ -555,7 +577,9 @@ pub(super) fn classify_template_campaign_scope(
         }
     }
     CampaignScope {
-        allow_unrecorded_twin_digest: has_target_templates && !other_twin_risk,
+        allow_unrecorded_twin_digest: has_target_templates
+            && !other_twin_risk
+            && !unparseable_target_ts,
         allow_candidate_fences: !outgoing_twin_risk,
         earliest_target_campaign_ts,
     }

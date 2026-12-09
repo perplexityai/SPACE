@@ -18,7 +18,6 @@ use crate::{
         ADMIN_API_PREFIX, AdminClient, CliError, WarmPoolConfigOwner, WarmPoolConfigResponse,
         warm_pool_retire_url,
     },
-    cli::RuntimeCampaignKindArg,
     runtime::upgrade::{
         UpgradeState, opt_env,
         records::{FencedPoolShape, SavedTemplateTag, SavedWarmPoolConfig, SavedWarmPoolPolicy},
@@ -491,7 +490,7 @@ impl fmt::Display for CampaignPhase {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(in crate::runtime::upgrade) struct WireCampaign {
     pub(super) id: Uuid,
-    pub(super) kind: RuntimeCampaignKindArg,
+    pub(super) kind: String,
     pub(super) from_environment_ref: EnvironmentReference,
     pub(super) to_environment_ref: EnvironmentReference,
     #[serde(rename(serialize = "previous_phase", deserialize = "phase"))]
@@ -609,7 +608,7 @@ pub(super) fn render_rollback_report(r: &RollbackReport) -> String {
         out.push_str("Campaigns:");
         for c in &r.campaigns {
             let (id, kind, phase, outc) =
-                (c.campaign.id, c.campaign.kind, c.campaign.phase, c.outcome);
+                (c.campaign.id, &c.campaign.kind, c.campaign.phase, c.outcome);
             let drain = c
                 .draining_items
                 .map_or_else(String::new, |n| format!(", {n} draining"));
@@ -751,7 +750,7 @@ impl AdminClient {
                 });
             }
             if status.is_success() {
-                return Ok(true);
+                return Ok(false);
             }
             if dry_run {
                 return Ok(false);
