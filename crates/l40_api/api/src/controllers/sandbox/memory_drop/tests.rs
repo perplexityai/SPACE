@@ -246,6 +246,17 @@ fn an_artifact_the_projection_cant_vouch_for_is_refused() {
             "{field} should refuse"
         );
     }
+    // Encrypted metadata with a valid template digest still fails the
+    // encryption-mismatch guard on a plaintext candidate rather than falling
+    // through to the encrypted branch.
+    let mut encrypted_on_plaintext = full_metadata(sandbox_id, &candidate);
+    encrypted_on_plaintext["encrypted"] = json!(true);
+    encrypted_on_plaintext["source"]["content_hash"] =
+        json!("sha256:5e0f1d2c3b4a59687766554433221100ffeeddccbbaa99887766554433221100");
+    assert_eq!(
+        project(&encrypted_on_plaintext, sandbox_id, &candidate),
+        Err("encryption mismatch")
+    );
     // Un-normalized v1 metadata lacks `execution` and is refused; v1 metadata
     // normalized on upload carries `execution` and projects to v2.
     let mut v1 = full_metadata(sandbox_id, &candidate);

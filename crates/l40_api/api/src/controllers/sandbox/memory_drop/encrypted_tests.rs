@@ -54,6 +54,7 @@ fn an_encrypted_full_artifact_projects_to_cow_luks() {
     assert_eq!(projected["encrypted"], true);
     assert_eq!(projected["size_bytes"], 4);
     assert_eq!(projected["rootfs_size_bytes"], 4);
+    assert!(projected.get("rootfs_diff_format").is_none());
     assert!(projected.get("rootfs_encryption_source").is_none());
     assert!(projected.get("rootfs_send_source_id").is_none());
     assert!(projected.get("artifact_snapshot_name").is_none());

@@ -93,13 +93,6 @@ pub(super) fn project_disk_metadata(
     if pinned != Some(candidate.pinned_artifact_id.as_uuid()) {
         return Err("metadata names another local artifact");
     }
-    let diff_format = match object.get("rootfs_diff_format") {
-        None | Some(Value::Null) => SnapshotFile::Rootfs,
-        Some(Value::String(format)) if format == ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1 => {
-            SnapshotFile::RootfsBtrfsSend
-        }
-        Some(_) => return Err("unknown rootfs format"),
-    };
     let (rootfs, rootfs_size, content_hash) = if encrypted {
         let raw_hash = object
             .get("source")
@@ -144,6 +137,13 @@ pub(super) fn project_disk_metadata(
             Some(content_hash),
         )
     } else {
+        let diff_format = match object.get("rootfs_diff_format") {
+            None | Some(Value::Null) => SnapshotFile::Rootfs,
+            Some(Value::String(format)) if format == ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1 => {
+                SnapshotFile::RootfsBtrfsSend
+            }
+            Some(_) => return Err("unknown rootfs format"),
+        };
         let rootfs_size = object
             .get("rootfs_size_bytes")
             .and_then(Value::as_u64)
@@ -181,6 +181,9 @@ pub(super) fn project_disk_metadata(
     );
     // The disk has the stream or COW, never a foreign key or the full
     // artifact's node-local bundle.
+    if encrypted {
+        object.remove("rootfs_diff_format");
+    }
     object.remove("rootfs_encryption_source");
     object.remove("rootfs_send_source_id");
     object.remove("artifact_snapshot_name");
