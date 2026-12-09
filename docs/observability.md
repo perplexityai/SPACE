@@ -1662,11 +1662,11 @@ skips it, except an issued canary, which keeps the rollout in canary until its
 node is no longer removed and its check proves it, or an operator aborts. One
 whose check was leased before its node was removed stays `in_flight`, holding
 its slot and completion, until its check ends or its lease lapses; a lapse, its
-last included, returns it to pending, and completion then skips it. Only
-pending targets are given a blocker: a removed node's target whose check fails,
-as when it spends its last attempt on a fresh mismatch, refusal or unowned
-census, counts as `failed`, shows no blocker and holds completion until an
-operator aborts.
+last included, returns it to pending, and completion then skips it, except an
+issued canary, which still holds as above. Only pending targets are given a
+blocker: a removed node's target whose check fails, as when it spends its last
+attempt on a fresh mismatch, refusal or unowned census, counts as `failed`,
+shows no blocker and holds completion until an operator aborts.
 
 ## Environment placement shadow
 
