@@ -12,6 +12,14 @@ impl Node {
         Self::delivering(Report::Send, Refetch::Every(PERIOD))
     }
 
+    /// The next hop, waiting up to `limit` rather than [`QUIET`].
+    async fn next_within(&mut self, limit: Duration) -> Call {
+        tokio::time::timeout(limit, self.calls.recv())
+            .await
+            .expect("a hop within the limit")
+            .expect("delivery task alive")
+    }
+
     /// The next hop is a refetch's Fetch, a jittered period after `since`.
     async fn refetch(&mut self, since: Instant) -> Reply<FetchFirewallRulesResponse> {
         let fetch = self.fetch().await;
@@ -82,11 +90,13 @@ async fn a_refetch_syncs_only_what_node_manager_has_not_accepted() {
 
 /// Catches a refused ruleset that a refetch never syncs again, or syncs
 /// before its backoff is due, a backoff that doesn't double or isn't capped,
-/// a refusal's pending round left unasked inside the backoff, and a round too
-/// old to ask, or about another generation, that retries the trial anyway.
+/// a retry that waits for a regular refetch rather than its own deadline, and
+/// retries all exactly on their backoff.
 #[tokio::test(start_paused = true)]
 async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
-    let mut node = Node::refetching();
+    // Regular refetches come at least 18 h apart, so any Fetch within the
+    // backoff's range is the refusal's.
+    let mut node = Node::delivering(Report::Send, Refetch::Every(REFETCH_CEILING));
     let (a, sync_a) = assigned(2, "revision A");
 
     node.fetch().await.send(Ok(a.clone())).unwrap();
@@ -94,41 +104,40 @@ async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
     assert_eq!(request, sync_a);
     reply.send(refused()).unwrap();
 
-    // Each retry comes within a fifth of its backoff, and not all exactly on
-    // it, so refused workers stay spread out.
     let mut on_the_backoff = 0;
     for backoff in [300, 600, 1200, 2400, 3600, 3600].map(Duration::from_secs) {
         let refused_at = Instant::now();
-        let mut fetch = node.fetch().await;
-        loop {
-            let waited = refused_at.elapsed();
-            fetch.send(Ok(a.clone())).unwrap();
-            match node.next().await {
-                Call::Sync(request, _, reply) => {
-                    assert!(
-                        (backoff * 4 / 5..=backoff * 6 / 5).contains(&waited),
-                        "retried {waited:?} into {backoff:?}"
-                    );
-                    on_the_backoff += usize::from(waited == backoff);
-                    assert_eq!(request, sync_a);
-                    reply.send(refused()).unwrap();
-                    break;
-                }
-                Call::Fetch(next) => {
-                    assert!(
-                        waited < backoff * 6 / 5,
-                        "no retry {waited:?} into {backoff:?}"
-                    );
-                    fetch = next;
-                }
-                call => panic!("unexpected hop: {call:?}"),
-            }
-        }
+        let Call::Fetch(fetch) = node.next_within(backoff * 2).await else {
+            panic!("expected the refusal's Fetch");
+        };
+        let waited = refused_at.elapsed();
+        assert!(
+            (backoff * 4 / 5..=backoff * 6 / 5).contains(&waited),
+            "retried {waited:?} into {backoff:?}"
+        );
+        on_the_backoff += usize::from(waited == backoff);
+        fetch.send(Ok(a.clone())).unwrap();
+        let (request, reply) = node.sync().await;
+        assert_eq!(request, sync_a);
+        reply.send(refused()).unwrap();
     }
     assert!(
         on_the_backoff < 6,
         "every retry came exactly on its backoff"
     );
+}
+
+/// Catches a refusal's pending round left unasked inside the backoff, and a
+/// round too old to ask, or about another generation, that retries the trial
+/// anyway.
+#[tokio::test(start_paused = true)]
+async fn only_a_round_about_the_refused_generation_brings_its_sync_forward() {
+    let mut node = Node::refetching();
+    let (a, sync_a) = assigned(2, "revision A");
+
+    node.fetch().await.send(Ok(a.clone())).unwrap();
+    let (_, reply) = node.sync().await;
+    reply.send(refused()).unwrap();
 
     // Inside the backoff, a round about the refused generation is asked with
     // it, since node-manager answers it only alongside the delivery.
@@ -158,6 +167,90 @@ async fn a_refused_ruleset_is_synced_again_once_its_doubling_backoff_is_due() {
         let since = Instant::now();
         node.refetch(since).await.send(Ok(fetched)).unwrap();
     }
+    let since = Instant::now();
+    node.refetch(since).await;
+}
+
+/// Catches a refusal deadline dropped because it passed between the Fetch
+/// that found it not yet due and the next schedule, leaving the worker on the
+/// refused ruleset for a whole period, and one never retired by a Fetch
+/// answered after it, which would refetch at once forever.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_stays_due_until_a_fetch_is_answered_after_it() {
+    let hops = Remembering::new(());
+    let refetch = Refetch::Every(REFETCH_CEILING);
+    let due = Instant::now() + Duration::from_secs(300);
+    *hops.last() = Some((
+        Synced {
+            node_id: NODE.to_owned(),
+            generation: 2,
+            revision_id: "revision A".to_owned(),
+        },
+        Answer::Refused {
+            due,
+            backoff: Duration::from_secs(300),
+        },
+    ));
+    // A Fetch answered a second before the deadline, then scheduling after it.
+    tokio::time::advance(Duration::from_secs(299)).await;
+    *hops.fetched() = Some(Instant::now());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(hops.refused_due(), Some(due));
+    assert_eq!(refetch.due(hops.refused_due()), Some(due), "due at once");
+
+    *hops.fetched() = Some(Instant::now());
+    assert_eq!(hops.refused_due(), None);
+    let next = refetch.due(hops.refused_due()).unwrap();
+    assert!(next >= Instant::now() + REFETCH_CEILING * 3 / 4);
+}
+
+/// Catches a Fetch that doesn't retire a refusal deadline it was answered
+/// after, so a worker whose refused assignment went away refetches at once,
+/// forever.
+#[tokio::test(start_paused = true)]
+async fn a_passed_refusal_is_retired_by_the_fetch_after_it() {
+    let mut node = Node::refetching();
+    let (a, _) = assigned(2, "revision A");
+    node.fetch().await.send(Ok(a)).unwrap();
+    let (_, reply) = node.sync().await;
+    reply.send(refused()).unwrap();
+
+    // The assignment is gone by the deadline, at most 360 s on, so no Sync
+    // replaces the refusal.
+    let refused_at = Instant::now();
+    for fetches in 0.. {
+        assert!(fetches < 20, "refetching at once after the refusal passed");
+        let fetch = node.fetch().await;
+        let past = refused_at.elapsed() > Duration::from_secs(360);
+        fetch.send(Ok(nothing())).unwrap();
+        if past {
+            break;
+        }
+    }
+    let since = Instant::now();
+    node.refetch(since).await;
+}
+
+/// Catches a refetch that asks an accepted assignment's node-manager about a
+/// round for an earlier generation, as an abort leaves pending: node-manager
+/// answers it with no observation, which forgets the acceptance, so the next
+/// refetch delivers in full and can restart the node-wide pass.
+#[tokio::test(start_paused = true)]
+async fn a_round_about_an_earlier_generation_is_not_asked_of_an_accepted_one() {
+    let mut node = Node::refetching();
+    let (b, sync_b) = assigned(2, "revision B");
+    node.fetch().await.send(Ok(b.clone())).unwrap();
+    let (request, reply) = node.sync().await;
+    assert_eq!(request, sync_b);
+    reply.send(accepted(2)).unwrap();
+
+    let mut b_earlier = b.clone();
+    b_earlier.pending_round = Some(round(7, 1, Duration::ZERO));
+    let since = Instant::now();
+    node.refetch(since).await.send(Ok(b_earlier)).unwrap();
+    // Neither that refetch nor the next syncs: the acceptance stands.
+    let since = Instant::now();
+    node.refetch(since).await.send(Ok(b)).unwrap();
     let since = Instant::now();
     node.refetch(since).await;
 }

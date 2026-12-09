@@ -279,7 +279,8 @@ enum Cause {
 /// assignment only once it differs from what node-manager last accepted or
 /// refused, or a refusal's backoff is due, since node-manager restarts its
 /// node-wide pass, which launches wait for, on every delivery. A pending
-/// round's question is still asked, without the assignment.
+/// round's question about the accepted generation is still asked, alone; one
+/// about another isn't.
 ///
 /// Not covered: node-manager losing an accepted record while node-ctl keeps
 /// running. A refetch trusts node-ctl's memory of the acceptance, so only a
@@ -337,11 +338,9 @@ impl Refetch {
         let Self::Every(period) = self else {
             return None;
         };
-        let now = Instant::now();
-        let due = now + jittered(period, 4);
-        // One already past waits a period: the refetch that found it due has
-        // run, or found another assignment.
-        let refused_due = refused_due.filter(|refused| *refused > now);
+        let due = Instant::now() + jittered(period, 4);
+        // One already past is due at once: no Fetch has been answered since
+        // it fell due, or `refused_due` would have retired it.
         Some(refused_due.map_or(due, |refused| due.min(refused)))
     }
 
@@ -489,6 +488,8 @@ enum Recall {
 struct Remembering<H> {
     hops: H,
     last: std::sync::Mutex<Option<(Synced, Answer)>>,
+    /// When the last Fetch was answered.
+    fetched: std::sync::Mutex<Option<Instant>>,
 }
 
 impl<H> Remembering<H> {
@@ -496,11 +497,18 @@ impl<H> Remembering<H> {
         Self {
             hops,
             last: std::sync::Mutex::new(None),
+            fetched: std::sync::Mutex::new(None),
         }
     }
 
     fn last(&self) -> std::sync::MutexGuard<'_, Option<(Synced, Answer)>> {
         self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn fetched(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.fetched
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -516,12 +524,19 @@ impl<H> Remembering<H> {
         }
     }
 
-    /// When the remembered refusal is due again.
+    /// When the remembered refusal is due again, until a Fetch is answered
+    /// at or after then, even once it has passed: a Fetch answered just
+    /// before it found it not yet due, and the next is due then, not a period
+    /// later. One answered after it has seen it due, or another assignment.
     fn refused_due(&self) -> Option<Instant> {
-        match &*self.last() {
-            Some((_, Answer::Refused { due, .. })) => Some(*due),
-            _ => None,
-        }
+        // Copied out, so the two locks are never held together.
+        let due = match &*self.last() {
+            Some((_, Answer::Refused { due, .. })) => *due,
+            _ => return None,
+        };
+        self.fetched()
+            .is_none_or(|fetched| fetched < due)
+            .then_some(due)
     }
 
     /// Whether `node_id` and `assignment` differ from the last assignment
@@ -535,8 +550,12 @@ impl<H> Remembering<H> {
 }
 
 impl<H: Hops> Hops for Remembering<H> {
-    fn fetch(&self) -> impl Future<Output = Result<FetchFirewallRulesResponse, Status>> + Send {
-        self.hops.fetch()
+    async fn fetch(&self) -> Result<FetchFirewallRulesResponse, Status> {
+        let fetched = self.hops.fetch().await;
+        if fetched.is_ok() {
+            *self.fetched() = Some(Instant::now());
+        }
+        fetched
     }
 
     async fn sync(
@@ -725,7 +744,7 @@ async fn deliver<H: Hops>(
         }
     };
     // Read once, so the Sync asks what admitted it, with the budget that did.
-    let question = Question::asked(pending_round);
+    let mut question = Question::asked(pending_round);
     let assignment = match cause {
         Cause::Wake => assignment,
         Cause::Timer => {
@@ -736,24 +755,33 @@ async fn deliver<H: Hops>(
                     "firewall rules refetch found an assignment no wake delivered"
                 );
             }
+            // Whether the question is about the fetched generation.
+            // node-manager answers one about another, as an abort leaves
+            // pending, with no observation, alone or after a refused trial.
+            let generation = assignment.as_ref().map(|it| it.generation);
+            let about_it = question
+                .as_ref()
+                .is_some_and(|(asked, _)| Some(asked.generation) == generation);
             match assignment.as_ref().map(|it| hops.recall(&node_id, it)) {
-                // A question still goes, alone, so no delivery restarts the pass.
-                Some(Recall::Accepted) => None,
+                // A question about it still goes, alone, so no delivery
+                // restarts the pass; one about another isn't asked, since its
+                // missing observation would forget the acceptance.
+                Some(Recall::Accepted) => {
+                    if !about_it && let Some((asked, _)) = question.take() {
+                        tracing::debug!(
+                            round = asked.round,
+                            asked = asked.generation,
+                            accepted = generation,
+                            "firewall round about another generation not asked"
+                        );
+                    }
+                    None
+                }
                 // node-manager answers a refused generation's question only
                 // with its delivery, so a question this pass asks about that
                 // generation brings the delivery forward; a round too old to
-                // ask, or one about another generation, as an abort leaves,
-                // doesn't.
-                Some(Recall::Refused) => {
-                    let refused = assignment.as_ref().map(|it| it.generation);
-                    let about_it = question
-                        .as_ref()
-                        .is_some_and(|(asked, _)| Some(asked.generation) == refused);
-                    if !about_it {
-                        return Ok(());
-                    }
-                    assignment
-                }
+                // ask, or one about another generation, doesn't.
+                Some(Recall::Refused) if !about_it => return Ok(()),
                 _ => assignment,
             }
         }
