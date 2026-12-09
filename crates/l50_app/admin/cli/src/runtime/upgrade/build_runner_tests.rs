@@ -132,12 +132,14 @@ fn build_cli_flags_and_pending_job_validation() {
     for bad in [
         "build seed",
         "build --settle-pending --clear-pending",
+        "build --settle-pending --force",
         "build --settle-pending --timeout 0s",
         &e1_no_t,
         &e1_sp,
     ] {
         let _ = parse_cmd(bad).err().unwrap();
     }
+    assert!(parse_build("build --clear-pending --force").force);
     let mut job_v = serde_json::to_value(seed_drill_job()).unwrap();
     assert_eq!(job_v["template_name"], "seed");
     job_v["extra"] = json!(1);
@@ -364,8 +366,21 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     upd(&store, |s| s.upsert_pending_build(expired));
     let _ = err_s(c, &set_cmd).await;
     let _ = err_s(c, &clr_js).await;
+    assert!(
+        err_s(c, format!("{clr_cmd} --dry-run"))
+            .await
+            .contains("23h")
+    );
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     assert_eq!(ld(&store).pending_builds[0].idempotency_key, exp_key);
+    assert_eq!(
+        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
+        1
+    );
+    assert!(ld(&store).pending_builds.is_empty());
+    upd(&store, |s| s.upsert_pending_build(seed_drill_job()));
+    let dry_clr = rj(c, format!("{clr_cmd} --dry-run --json")).await;
+    assert_eq!(dry_clr["unverified_pending_builds"], 1);
     upd(&store, |s| s.pending_builds.clear());
     let mut fail = seed_drill_job();
     fail.job_id = Some(J_FAIL.parse().unwrap());
@@ -380,7 +395,16 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             .await
             .contains("refusing build")
     );
-    let _ = err_s(c, format!("guards cleanup --state-file {sf}")).await;
+    assert!(
+        err_s(c, format!("guards cleanup --state-file {sf}"))
+            .await
+            .contains("pending")
+    );
+    assert!(
+        err_s(c, format!("{clr_cmd} --timeout 9223372036854775807s"))
+            .await
+            .contains("clock range")
+    );
     mock.lock().unwrap().hang_once = true;
     assert!(
         err_s(c, format!("{clr_cmd} --timeout 40ms"))
@@ -393,6 +417,27 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         1
     );
     assert!(store.load().unwrap().unwrap().pending_builds.is_empty());
+    {
+        let mut m = mock.lock().unwrap();
+        m.listed = vec![json!({"job_id": J_TWO, "state": "running"})];
+    }
+    assert!(
+        err_s(c, format!("{bcmd} --dry-run"))
+            .await
+            .contains("active job")
+    );
+    {
+        let mut m = mock.lock().unwrap();
+        m.listed = (0..50)
+            .map(|_| json!({"job_id": J_TWO, "state": "succeeded"}))
+            .collect();
+    }
+    assert!(
+        err_s(c, format!("{bcmd} --dry-run"))
+            .await
+            .contains("page limit")
+    );
+    mock.lock().unwrap().listed.clear();
     upd(&store, |s| s.target_environment = Some(E0.parse().unwrap()));
     assert!(
         err_s(
@@ -417,11 +462,12 @@ async fn build_runner_http_contracts() {
     api.on_job_done
         .insert(J_ONE.into(), rel_row((R_NEW, "seed", H_S1), 2, &[H_S1]));
     let e500 = err_r(StatusCode::INTERNAL_SERVER_ERROR, "t");
-    let (jr, js1) = (
+    let (jr, ju, js1) = (
         job_ok(J_ONE, "running", None, None),
+        job_ok(J_ONE, "unspecified", None, None),
         job_ok(J_ONE, "succeeded", Some(H_S1), None),
     );
-    api.statuses.insert(J_ONE.into(), vec![e500, jr, js1]);
+    api.statuses.insert(J_ONE.into(), vec![e500, jr, ju, js1]);
     api.statuses.insert(
         J_FAIL.into(),
         vec![job_ok(J_FAIL, "failed", None, Some("rootfs failed"))],
