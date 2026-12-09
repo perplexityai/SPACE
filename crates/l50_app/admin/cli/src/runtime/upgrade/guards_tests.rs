@@ -128,9 +128,12 @@ fn cli_origin_flags_and_warm_pool_restore_projections() {
     let _ = AdminClient::new("https://api.example.com", "tok").unwrap();
     let _ = parse_cmd("guards").err().unwrap();
     let _ = parse_cmd(&format!("guards protect {R_SEED} --dry-run")).unwrap();
+    let h_s0: pplx_space_content_digest::ContentHash = H_S0.parse().unwrap();
     let bare = H_S0.trim_start_matches("sha256:").into();
-    assert!(!has_non_digest_tags(&[H_S0.into(), bare]));
-    assert!(has_non_digest_tags(&[H_S0.into(), "latest".into()]));
+    let other_hex = H_S1.trim_start_matches("sha256:").into();
+    assert!(!has_non_digest_tags(&[H_S0.into(), bare], &h_s0));
+    assert!(has_non_digest_tags(&[H_S0.into(), other_hex], &h_s0));
+    assert!(has_non_digest_tags(&[H_S0.into(), "latest".into()], &h_s0));
     let own: WarmPoolConfigOwner = serde_json::from_value(json!("autoscaler")).unwrap();
     assert_eq!(own, WarmPoolConfigOwner::Autoscaler);
     let msg = format!("cannot tag twin {R_TWIN}; tag its original release {R_SEED} instead");
@@ -319,12 +322,16 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         format!("guards cleanup {R_SEED}"),
         format!("guards snapshot {R_SEED}"),
         format!("guards restore-pools {R_SEED}"),
-        "guards protect".into(),
-        "guards fence-release".into(),
         "guards cleanup --tag latest".into(),
     ] {
         let _ = run_cli(c, bad).await.unwrap_err();
     }
+    assert!(err_s(c, "guards protect").await.contains("release ID"));
+    assert!(
+        err_s(c, "guards fence-release")
+            .await
+            .contains("release ID")
+    );
     let g = |sub: &str| format!("guards {sub} --poll-interval 10ms --state-file {sf} --json");
     assert!(
         err_s(c, g(&format!("fence-release {R_SEED}")))
@@ -419,7 +426,7 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     assert!(err_pp.len() == 2 && err_pp[0]["enabled"] == false && err_pp[1]["enabled"] == true);
     assert_eq!(err_pp[1]["retain_releases"], 2);
     let loaded = store.load().unwrap().unwrap();
-    assert!(loaded.clamped_policy_templates.is_empty());
+    assert!(loaded.clamped_warm_pool_policies.is_empty());
     upd(&store, |s| s.drill_release_ids.retain(|x| *x != seed_id));
     {
         let mut m = mock.lock().unwrap();
@@ -428,7 +435,7 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     }
     let _ = run_cli(c, g("cleanup")).await.unwrap_err();
     let mid_st = store.load().unwrap().unwrap();
-    assert!(mid_st.drill_release_ids.is_empty() && mid_st.clamped_policy_templates.len() == 1);
+    assert!(mid_st.drill_release_ids.is_empty() && mid_st.clamped_warm_pool_policies.len() == 1);
     mock.lock().unwrap().policy_puts.clear();
     let cleaned = rj(c, g("cleanup")).await;
     assert_eq!(cleaned["deleted_drill_releases"], json!([]));
@@ -439,7 +446,7 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     assert!(!mock.lock().unwrap().releases.iter().any(has_g));
     let st = store.load().unwrap().unwrap();
     assert!(st.temporary_template_tags.is_empty() && st.drill_release_ids.is_empty());
-    assert!(st.clamped_policy_templates.is_empty());
+    assert!(st.clamped_warm_pool_policies.is_empty());
     let _ = rj(c, g(&format!("protect {R_UNTAG}"))).await;
     upd(&store, |s| s.drill_release_ids.push(uid(R_UNTAG)));
     let guarded_drill = rj(c, g("cleanup")).await;

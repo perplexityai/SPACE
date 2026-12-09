@@ -2,14 +2,13 @@
 //! fenced against cross-cluster port-forward reuse).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fmt, io,
     path::{Component, Path, PathBuf},
 };
 
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_template_model::TemplateName;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -125,8 +124,8 @@ pub(super) struct UpgradeState {
     pub(super) saved_autoscaler_warm_pools: Vec<SavedWarmPoolConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) fenced_pool_shapes: Vec<FencedPoolShape>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(super) clamped_policy_templates: BTreeSet<TemplateName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) clamped_warm_pool_policies: Vec<SavedWarmPoolPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) rebuilt_release_ids: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -154,7 +153,7 @@ impl UpgradeState {
             warm_pool_snapshot_captured: false,
             saved_autoscaler_warm_pools: Vec::new(),
             fenced_pool_shapes: Vec::new(),
-            clamped_policy_templates: BTreeSet::new(),
+            clamped_warm_pool_policies: Vec::new(),
             rebuilt_release_ids: Vec::new(),
             drill_release_ids: Vec::new(),
             release_environments: BTreeMap::new(),

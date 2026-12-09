@@ -21,8 +21,37 @@ use crate::{
 
 fn has_warm_pool_snapshot(state: &UpgradeState) -> bool {
     state.warm_pool_snapshot_captured
-        || !state.saved_warm_pools.is_empty()
-        || !state.saved_warm_pool_policies.is_empty()
+}
+
+fn required_retention_for_guarded(
+    releases: &[TemplateReleaseRow],
+    template_name: &TemplateName,
+    active_guarded_ids: &BTreeSet<Uuid>,
+) -> u32 {
+    let mut originals: Vec<&TemplateReleaseRow> = releases
+        .iter()
+        .filter(|r| &r.template_name == template_name && !r.is_spelling_twin(releases))
+        .collect();
+    originals.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let max_rank = originals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| active_guarded_ids.contains(&r.id).then_some(idx + 1))
+        .max()
+        .unwrap_or(0);
+    let guarded_count = active_guarded_ids
+        .iter()
+        .filter(|id| {
+            releases
+                .iter()
+                .any(|r| r.id == **id && &r.template_name == template_name)
+        })
+        .count();
+    u32::try_from(max_rank.max(guarded_count)).unwrap_or(u32::MAX)
 }
 
 fn build_pool_fence_body(release: &TemplateReleaseRow, shape: &FencedPoolShape) -> Value {
@@ -180,17 +209,15 @@ pub(super) async fn sync_warm_pool_policies(
     }
     let live_policies = ctx.client.fetch_saved_policies().await?;
     if !ctx.dry_run {
-        let clamped_template = match mode {
-            PolicySyncMode::ClampForDrillCleanup { template_name, .. }
-                if live_policies
-                    .iter()
-                    .any(|p| p.enabled && &p.template_name == template_name) =>
-            {
-                Some(template_name.clone())
-            }
-            _ => None,
+        let clamped_policies: Vec<SavedWarmPoolPolicy> = match mode {
+            PolicySyncMode::ClampForDrillCleanup { template_name, .. } => live_policies
+                .iter()
+                .filter(|p| p.enabled && &p.template_name == template_name)
+                .cloned()
+                .collect(),
+            PolicySyncMode::RaiseRetentionForProtected => Vec::new(),
         };
-        if !live_policies.is_empty() || clamped_template.is_some() {
+        if !live_policies.is_empty() || !clamped_policies.is_empty() {
             let snapshot_policies = live_policies.clone();
             ctx.update_state(|state| {
                 for policy in snapshot_policies {
@@ -203,8 +230,15 @@ pub(super) async fn sync_warm_pool_policies(
                         state.saved_warm_pool_policies.push(policy);
                     }
                 }
-                if let Some(template) = clamped_template {
-                    state.clamped_policy_templates.insert(template);
+                for clamped in clamped_policies {
+                    let key = (&clamped.template_name, clamped.vcpu, clamped.memory_mib);
+                    let exists = state
+                        .clamped_warm_pool_policies
+                        .iter()
+                        .any(|saved| (&saved.template_name, saved.vcpu, saved.memory_mib) == key);
+                    if !exists {
+                        state.clamped_warm_pool_policies.push(clamped);
+                    }
                 }
             })?;
         }
@@ -220,12 +254,12 @@ pub(super) async fn sync_warm_pool_policies(
                 Some((count > 0).then(|| policy.retain_releases.min(count)))
             }
             PolicySyncMode::RaiseRetentionForProtected => {
-                let matching = active_guarded_ids
-                    .iter()
-                    .filter(|id| release_templates.get(id) == Some(&&policy.template_name))
-                    .count();
-                let count = u32::try_from(matching).unwrap_or(u32::MAX);
-                (count > policy.retain_releases).then_some(Some(count))
+                let needed = required_retention_for_guarded(
+                    releases,
+                    &policy.template_name,
+                    &active_guarded_ids,
+                );
+                (needed > policy.retain_releases).then_some(Some(needed))
             }
         };
         if let Some(target_retain) = desired_retention
@@ -416,8 +450,8 @@ pub(super) async fn restore_warm_pools(
         .map(SavedWarmPoolPolicy::to_upsert_body)
         .collect();
     put_json_items(ctx, "/warm-pool-policies", &policy_bodies).await?;
-    if !ctx.dry_run && !state.clamped_policy_templates.is_empty() {
-        ctx.update_state(|updated| updated.clamped_policy_templates.clear())?;
+    if !ctx.dry_run && !state.clamped_warm_pool_policies.is_empty() {
+        ctx.update_state(|updated| updated.clamped_warm_pool_policies.clear())?;
     }
 
     let mut seen_shapes = BTreeSet::new();
@@ -509,46 +543,34 @@ pub(super) async fn restore_clamped_policies(ctx: &GuardsContext<'_>) -> Result<
     let Some(state) = ctx.load_state()? else {
         return Ok(());
     };
-    if state.clamped_policy_templates.is_empty() {
+    if state.clamped_warm_pool_policies.is_empty() {
         return Ok(());
     }
-    let mut restored_templates = BTreeSet::new();
+    let mut restored_keys = BTreeSet::new();
     let mut first_error: Option<CliError> = None;
     let url = ctx.client.admin_url("/warm-pool-policies");
-    for template_name in &state.clamped_policy_templates {
-        let matching: Vec<_> = state
-            .saved_warm_pool_policies
-            .iter()
-            .filter(|p| &p.template_name == template_name)
-            .collect();
-        if matching.is_empty() {
-            if first_error.is_none() {
-                first_error = Some(CliError::Argument(format!(
-                    "clamped policy for {template_name} has no saved baseline in {}",
-                    ctx.store.path().display()
-                )));
+    for policy in &state.clamped_warm_pool_policies {
+        let body = policy.to_upsert_body();
+        match ctx.client.send(ctx.client.http.put(&url).json(&body)).await {
+            Ok(_) => {
+                restored_keys.insert((
+                    policy.template_name.clone(),
+                    policy.vcpu,
+                    policy.memory_mib,
+                ));
             }
-            continue;
-        }
-        let mut template_ok = true;
-        for policy in matching {
-            let body = policy.to_upsert_body();
-            if let Err(err) = ctx.client.send(ctx.client.http.put(&url).json(&body)).await {
-                template_ok = false;
+            Err(err) => {
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
             }
         }
-        if template_ok {
-            restored_templates.insert(template_name.clone());
-        }
     }
-    if !restored_templates.is_empty() {
+    if !restored_keys.is_empty() {
         ctx.update_state(|updated| {
-            updated
-                .clamped_policy_templates
-                .retain(|t| !restored_templates.contains(t));
+            updated.clamped_warm_pool_policies.retain(|p| {
+                !restored_keys.contains(&(p.template_name.clone(), p.vcpu, p.memory_mib))
+            });
         })?;
     }
     first_error.map_or(Ok(()), Err)

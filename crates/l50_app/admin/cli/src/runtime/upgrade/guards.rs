@@ -185,16 +185,20 @@ pub(super) fn api_error(status: u16, body: String) -> CliError {
 }
 
 #[cfg(test)]
-pub(super) fn has_non_digest_tags(tags: &[String]) -> bool {
-    has_non_digest_tags_except(tags, &BTreeSet::new())
+pub(super) fn has_non_digest_tags(tags: &[String], release_digest: &ContentHash) -> bool {
+    has_non_digest_tags_except(tags, release_digest, &BTreeSet::new())
 }
 
-fn has_non_digest_tags_except(tags: &[String], allowed_tags: &BTreeSet<String>) -> bool {
+fn has_non_digest_tags_except(
+    tags: &[String],
+    release_digest: &ContentHash,
+    allowed_tags: &BTreeSet<String>,
+) -> bool {
     tags.iter().any(|tag| {
         let trimmed = tag.trim();
         !trimmed.is_empty()
             && !allowed_tags.contains(trimmed)
-            && trimmed.parse::<ContentHash>().is_err()
+            && trimmed.parse::<ContentHash>().ok().as_ref() != Some(release_digest)
     })
 }
 
@@ -407,7 +411,11 @@ async fn protect_releases(
                 attached.push(record);
             }
             Err(err) => {
-                match ctx.client.find_tag_owner(guard_tag.as_str()).await {
+                match ctx
+                    .client
+                    .find_tag_owner(&release.template_name, guard_tag.as_str())
+                    .await
+                {
                     Ok(Some(owner_id)) if owner_id != release_id => {
                         let redirected = SavedTemplateTag {
                             template_name: release.template_name.clone(),
@@ -459,7 +467,11 @@ async fn remove_matching_guard_tags(
         if !ctx.dry_run {
             let primary = format!("/template-releases/{}/tags/{}", entry.release_id, entry.tag);
             let mut conflict = ctx.client.delete_idempotent(primary).await?;
-            if let Some(owner_id) = ctx.client.find_tag_owner(entry.tag.as_str()).await? {
+            if let Some(owner_id) = ctx
+                .client
+                .find_tag_owner(&entry.template_name, entry.tag.as_str())
+                .await?
+            {
                 if owner_id != entry.release_id {
                     let owner_path = format!("/template-releases/{owner_id}/tags/{}", entry.tag);
                     conflict = ctx.client.delete_idempotent(owner_path).await?;
@@ -467,7 +479,7 @@ async fn remove_matching_guard_tags(
                 if let Some(body) = conflict
                     && ctx
                         .client
-                        .find_tag_owner(entry.tag.as_str())
+                        .find_tag_owner(&entry.template_name, entry.tag.as_str())
                         .await?
                         .is_some()
                 {
@@ -515,7 +527,7 @@ async fn delete_drill_releases(
                 .filter(|e| e.release_id == release_id)
                 .map(|e| e.tag.to_string())
                 .collect();
-            if has_non_digest_tags_except(&release.tags, &own_guard_tags) {
+            if has_non_digest_tags_except(&release.tags, &release.content_hash, &own_guard_tags) {
                 return Err(CliError::Argument(format!("tagged release {release_id}")));
             }
             if release
@@ -601,12 +613,18 @@ impl AdminClient {
         self.fetch_admin_list("/template-releases").await
     }
 
-    pub(super) async fn find_tag_owner(&self, tag: &str) -> Result<Option<Uuid>, CliError> {
+    pub(super) async fn find_tag_owner(
+        &self,
+        template_name: &TemplateName,
+        tag: &str,
+    ) -> Result<Option<Uuid>, CliError> {
         Ok(self
             .fetch_template_releases()
             .await?
             .into_iter()
-            .find(|r| r.tags.iter().any(|candidate| candidate == tag))
+            .find(|r| {
+                &r.template_name == template_name && r.tags.iter().any(|candidate| candidate == tag)
+            })
             .map(|r| r.id))
     }
 
@@ -654,13 +672,24 @@ impl AdminClient {
         poll_interval: Duration,
     ) -> Result<(), CliError> {
         let release_path = format!("/template-releases/{release_id}");
+        let mut saw_empty_pools = false;
         for attempt in 0..DRILL_DELETE_ATTEMPTS {
             let Some(delete_conflict) = self.delete_idempotent(release_path.clone()).await? else {
                 return Ok(());
             };
-            let Some(release) = self.find_release_by_id(release_id).await? else {
+            let releases = self.fetch_template_releases().await?;
+            let Some(release) = releases.iter().find(|r| r.id == release_id) else {
                 return Ok(());
             };
+            let has_blocking_twin = releases.iter().any(|other| {
+                other.id != release.id
+                    && other.template_name == release.template_name
+                    && other.raw_hash == release.raw_hash
+                    && other.is_spelling_twin(&releases)
+            });
+            if has_blocking_twin {
+                return Err(api_error(409, delete_conflict));
+            }
             if release
                 .warm_pools
                 .iter()
@@ -669,6 +698,14 @@ impl AdminClient {
                 return Err(CliError::Argument(format!(
                     "release {release_id} has manual warm-pool row"
                 )));
+            }
+            if release.warm_pools.is_empty() {
+                if saw_empty_pools {
+                    return Err(api_error(409, delete_conflict));
+                }
+                saw_empty_pools = true;
+            } else {
+                saw_empty_pools = false;
             }
             for pool in &release.warm_pools {
                 if (pool.enabled || pool.target_ready_slots > 0)
@@ -689,6 +726,7 @@ impl AdminClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<(u16, String), CliError> {
+        const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
         let map_transport = |err: reqwest::Error| {
             let detail = if err.is_timeout() {
                 format!("request timed out: {err}")
@@ -697,7 +735,11 @@ impl AdminClient {
             };
             CliError::Transport(detail)
         };
-        let response = request.send().await.map_err(map_transport)?;
+        let response = request
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(map_transport)?;
         Ok((
             response.status().as_u16(),
             response.text().await.map_err(map_transport)?,
@@ -775,8 +817,30 @@ impl AdminClient {
         };
         match args.op {
             GuardOp::Snapshot => pools::capture_snapshot(&ctx, json_output).await,
-            GuardOp::Protect => protect_releases(&ctx, &args.ids, json_output).await,
-            GuardOp::FenceRelease => pools::fence_releases(&ctx, &args.ids, json_output).await,
+            GuardOp::Protect => {
+                let protect_lock = if dry_run {
+                    None
+                } else {
+                    store.lock_for_capture()?
+                };
+                let locked_ctx = GuardsContext {
+                    held_lock: protect_lock.as_ref(),
+                    ..ctx
+                };
+                protect_releases(&locked_ctx, &args.ids, json_output).await
+            }
+            GuardOp::FenceRelease => {
+                let fence_lock = if dry_run {
+                    None
+                } else {
+                    store.lock_for_capture()?
+                };
+                let locked_ctx = GuardsContext {
+                    held_lock: fence_lock.as_ref(),
+                    ..ctx
+                };
+                pools::fence_releases(&locked_ctx, &args.ids, json_output).await
+            }
             GuardOp::RestorePools => pools::restore_warm_pools(&ctx, json_output).await,
             GuardOp::Cleanup => {
                 let cleanup_lock = store.lock_for_capture()?;
