@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub(crate) mod build_runner;
+mod drill;
 pub(crate) mod guards;
 pub(crate) mod rebuild;
 mod records;
@@ -546,7 +547,7 @@ impl AdminClient {
         json: bool,
     ) -> Result<String, CliError> {
         let cluster = self.fetch_cluster_identity().await?;
-        let store = UpgradeStateStore::new(state_file, cluster.clone(), dry_run)?;
+        let mut store = UpgradeStateStore::new(state_file, cluster.clone(), dry_run)?;
         let path_display = store.path().display().to_string();
 
         let report = if reset {
@@ -557,8 +558,12 @@ impl AdminClient {
                 ..StateReport::base(StateAction::Reset, dry_run, &cluster, path_display)
             }
         } else if capture {
+            store.hold_lock_no_drill()?;
             let lock = store.lock_for_capture()?;
             let existing = store.load_with_lock(lock.as_ref())?;
+            if let Some(s) = &existing {
+                s.ensure_no_active_drill(store.path())?;
+            }
             let existed_before = existing.is_some();
             let mut current = existing.unwrap_or_else(|| UpgradeState::new(&cluster));
             let bound_target = target
@@ -659,12 +664,12 @@ pub(super) fn render_output<T: Serialize>(
     }
 }
 
-fn parse_http_date(headers: &header::HeaderMap) -> Option<Timestamp> {
+pub(super) fn parse_http_date(headers: &header::HeaderMap) -> Option<Timestamp> {
     let raw = headers.get(header::DATE)?.to_str().ok()?.trim();
     jiff::fmt::rfc2822::parse(raw).ok().map(|z| z.timestamp())
 }
 
-fn advance_eval_now(response_now: Timestamp, elapsed: Duration) -> Timestamp {
+pub(super) fn advance_eval_now(response_now: Timestamp, elapsed: Duration) -> Timestamp {
     let signed = SignedDuration::try_from(elapsed).unwrap_or(SignedDuration::MAX);
     response_now
         .saturating_add(signed)
@@ -1028,6 +1033,9 @@ fn render_state_report(report: &StateReport) -> String {
     for line in state.summary_lines() {
         out.push('\n');
         out.push_str(&line);
+    }
+    if let Some(drill) = state.drill.summary_line() {
+        out.push_str(&format!("\nPending drill cleanup: {drill}"));
     }
     out
 }

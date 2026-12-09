@@ -399,6 +399,43 @@ fn has_live_replay_window(submitted_at: Timestamp) -> bool {
     Timestamp::now().duration_since(submitted_at) < KEY_REPLAY_RETENTION_WINDOW
 }
 
+pub(super) type ProbeCtx<'a> = (&'a AdminClient, Instant, Option<Duration>);
+
+pub(super) async fn probe_key_conflict(
+    (client, deadline, retry_delay): ProbeCtx<'_>,
+    header_value: &HeaderValue,
+) -> Result<bool, CliError> {
+    let options = IdempotentPostOptions {
+        deadline,
+        retry_delay,
+        max_attempts: if retry_delay.is_some() { usize::MAX } else { 1 },
+    };
+    let probe_url = client.admin_url("/system-templates/code-runtime/builds");
+    let probe_req = IdempotentBuildRequest {
+        header_value: header_value.clone(),
+        payload: json!({
+            "base": "seed@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }),
+    };
+    let (probe_status, probe_body) =
+        post_with_idempotency_key(client, options, &probe_url, &probe_req).await?;
+    if probe_status == 404 {
+        return Ok(false);
+    }
+    if probe_status == 409 && error_is_retryable_conflict(&probe_body) {
+        let s = header_value.to_str().unwrap_or("");
+        return Err(CliError::Argument(format!("active submission {s}")));
+    }
+    if probe_status != 409
+        || !probe_body
+            .to_ascii_lowercase()
+            .contains("different request")
+    {
+        return Err(api_error(probe_status, probe_body));
+    }
+    Ok(true)
+}
+
 fn expired_key_replay_error(job: &PendingBuildJob) -> CliError {
     CliError::Argument(format!(
         "pending build {} has no recorded job_id and its replay window expired (submitted_at={}); inspect /templates/{}/builds and /template-releases before --clear-pending --force",
@@ -1069,6 +1106,10 @@ impl AdminClient {
         &self,
         args: RuntimeUpgradeBuildArgs,
     ) -> Result<String, CliError> {
+        let need_j = !args.settle_pending && !args.clear_pending;
+        let job = need_j
+            .then(|| PendingBuildJob::from_args(&args))
+            .transpose()?;
         let deadline = Instant::now().checked_add(args.timeout).ok_or_else(|| {
             CliError::Argument(format!("--timeout {:?} exceeds clock range", args.timeout))
         })?;
@@ -1078,11 +1119,12 @@ impl AdminClient {
         if !(200..300).contains(&status) {
             return Err(api_error(status, body));
         }
-        let store = UpgradeStateStore::new(
+        let mut store = UpgradeStateStore::new(
             args.common.state_file.as_deref(),
             decode(&body, "cluster")?,
             dry_run,
         )?;
+        store.hold_lock_no_drill()?;
         let ctx = BuildRunnerContext {
             client: self,
             store: &store,
@@ -1120,6 +1162,6 @@ impl AdminClient {
                 summary,
             );
         }
-        run_build(&ctx, PendingBuildJob::from_args(&args)?, json_output).await
+        run_build(&ctx, job.expect("validated"), json_output).await
     }
 }
