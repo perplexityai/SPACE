@@ -632,6 +632,21 @@ impl SandboxController {
             .check_node_pool_placement(node_pool)
     }
 
+    /// Clear any cached runtime environment policy after a local admin write.
+    pub fn invalidate_runtime_policy_cache(&self) {
+        self.lifecycle.substrate.invalidate_runtime_policy_cache();
+    }
+
+    #[cfg(all(test, feature = "kubernetes"))]
+    pub(crate) async fn cached_runtime_policy_for_test(
+        &self,
+    ) -> Result<
+        std::sync::Arc<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord>,
+        SubstrateError,
+    > {
+        super::substrate::cached_runtime_policy_for_test(&self.lifecycle.substrate).await
+    }
+
     /// Whether this deployment records activating clients (see
     /// [`super::substrate::ActivationClientAttribution`]).
     pub fn activation_client_attribution(&self) -> super::substrate::ActivationClientAttribution {
