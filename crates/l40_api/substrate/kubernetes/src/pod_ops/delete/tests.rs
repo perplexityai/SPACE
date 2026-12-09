@@ -639,6 +639,26 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         .await?
         .is_none()
     );
+    st.persist_pod_metadata(sid_l, g_l, Some("revoked-lease-uid"), None, None)
+        .await?;
+    assert_eq!(
+        st.revoked_step((
+            (sid_l, g_l),
+            (Some("revoked-lease-uid"), cur_l.updated_at),
+            (Some(new_lease), None),
+        ))
+        .await?,
+        crate::store::PodTrackingCleanup::ExecutionChanged
+    );
+    assert_eq!(
+        st.active_execution_status(sid_l)
+            .await?
+            .unwrap()
+            .pod_uid
+            .as_ref()
+            .map(|u| u.as_str()),
+        Some("revoked-lease-uid")
+    );
     pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
         &db.pool,
         sid,
