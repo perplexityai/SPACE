@@ -335,35 +335,87 @@ where
     .rows_affected())
 }
 
+/// Outcome of [`keep_recorded_upgrade_after_stale_pod`].
+///
+/// Distinguishes a fence miss (another attempt or successor pod moved the
+/// execution on, so the caller must no-op) from a matched execution that
+/// records no upgrade (so the caller may retire the stale execution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StalePodRecordedUpgradeOutcome {
+    /// The fenced execution recorded an upgrade and was reset to an
+    /// unmaterialized `creating` claim with its lease ended.
+    Reset,
+    /// The fenced execution matched, but records no runtime upgrade; the
+    /// caller may retire it as an ordinary stale execution.
+    NoUpgradeRecorded,
+    /// The generation isn't active, changed attempt ownership, or now tracks
+    /// a different pod UID; nothing changed and the caller must not retire it.
+    FenceMismatch,
+}
+
 /// Put the active execution at `generation` back to an unmaterialized
 /// `creating` claim with its lease ended, keeping the upgrade it records,
-/// after its pod was found stale and deleted. Fenced on the observed
-/// `expected_activation_attempt_id` and `expected_pod_uid` (`None` matches a
-/// NULL or blank value) so stale-pod cleanup can't clear a successor pod or
-/// expire a successor attempt's lease. Writes an **operation step** (the
-/// execution's reset). Returns whether it did: `false` when that generation
-/// isn't active, changed hands, tracks a different pod, or records no upgrade.
-pub async fn keep_recorded_upgrade_after_stale_pod(
-    executor: impl Executor<'_>,
+/// after its pod was found stale and deleted.
+///
+/// Locks the active execution row `FOR UPDATE` in the caller's open
+/// transaction and fences on `expected_activation_attempt_id` and
+/// `expected_pod_uid` (`None` matches a NULL or blank value) so stale-pod
+/// cleanup can't clear a successor pod, expire a successor attempt's lease,
+/// or race with a concurrent `record_upgrade` before returning
+/// [`StalePodRecordedUpgradeOutcome::NoUpgradeRecorded`]. Writes an
+/// **operation step** (the execution's reset) only on
+/// [`StalePodRecordedUpgradeOutcome::Reset`].
+pub async fn keep_recorded_upgrade_after_stale_pod<C>(
+    conn: &mut C,
     sandbox_id: SandboxId,
     generation: i64,
     expected_activation_attempt_id: Option<SandboxActivationAttemptId>,
     expected_pod_uid: Option<&str>,
-) -> Result<bool, DbError> {
+) -> Result<StalePodRecordedUpgradeOutcome, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let expected_pod_uid = expected_pod_uid
         .map(str::trim)
         .filter(|uid| !uid.is_empty());
+    type LockedRow = (Option<SandboxActivationAttemptId>, Option<String>, bool);
+    let locked: Option<LockedRow> = sqlx::query_as(sql!(
+        "SELECT activation_attempt_id,
+                NULLIF(BTRIM(pod_uid), ''),
+                runtime_upgrade_operation_id IS NOT NULL
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 AND generation = $2 AND active
+          FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_optional((&mut *conn).into_sqlx())
+    .await?;
+    let Some((current_attempt, current_pod_uid, records_upgrade)) = locked else {
+        return Ok(StalePodRecordedUpgradeOutcome::FenceMismatch);
+    };
+    if current_attempt != expected_activation_attempt_id
+        || current_pod_uid.as_deref() != expected_pod_uid
+    {
+        return Ok(StalePodRecordedUpgradeOutcome::FenceMismatch);
+    }
+    if !records_upgrade {
+        return Ok(StalePodRecordedUpgradeOutcome::NoUpgradeRecorded);
+    }
+    // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't leave
+    // an expired lease timestamp behind the current clock.
     let kept = sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET state = 'creating',
                     pod_materialized_at = COALESCE(
                         pod_materialized_at,
-                        CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN NOW() END
+                        CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN clock.sample_now END
                     ),
                     pod_uid = NULL,
                     pod_ip = NULL,
-                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
-                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock.sample_now)),
+                    updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond')
+               FROM (SELECT clock_timestamp() AS sample_now) AS clock
               WHERE sandbox_id = $1
                 AND active
                 AND generation = $2
@@ -375,10 +427,14 @@ pub async fn keep_recorded_upgrade_after_stale_pod(
     .bind(generation)
     .bind(expected_activation_attempt_id)
     .bind(expected_pod_uid)
-    .execute(executor.into_sqlx())
+    .execute((&mut *conn).into_sqlx())
     .await?
     .rows_affected();
-    Ok(kept > 0)
+    if kept > 0 {
+        Ok(StalePodRecordedUpgradeOutcome::Reset)
+    } else {
+        Ok(StalePodRecordedUpgradeOutcome::FenceMismatch)
+    }
 }
 
 /// An active execution whose claim toward `stopped` records an upgrade, as

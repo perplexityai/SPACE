@@ -559,51 +559,60 @@ async fn a_stale_pods_execution_is_kept_only_when_it_records_an_upgrade() -> Tes
     let owner = attempt();
     let operation = Uuid::now_v7();
 
-    // No record, retired execution, another generation, another attempt, or
-    // another materialized pod UID (successor pod must not be clobbered).
-    for (row, generation, expected_attempt, expected_uid) in [
+    // Distinguish `NoUpgradeRecorded` (fence matched, caller may retire) from
+    // `FenceMismatch` (retired, another generation, another attempt, or another
+    // materialized pod UID: successor must not be clobbered or retired).
+    for (row, generation, expected_attempt, expected_uid, expected_outcome) in [
         (
             Row::claim(owner, None).materialized(),
             1,
             Some(owner),
             Some("pod-uid-1"),
+            StalePodRecordedUpgradeOutcome::NoUpgradeRecorded,
         ),
         (
             Row::claim(owner, Some(operation)).materialized().retired(),
             1,
             Some(owner),
             Some("pod-uid-1"),
+            StalePodRecordedUpgradeOutcome::FenceMismatch,
         ),
         (
             Row::claim(owner, Some(operation)).materialized(),
             2,
             Some(owner),
             Some("pod-uid-1"),
+            StalePodRecordedUpgradeOutcome::FenceMismatch,
         ),
         (
             Row::claim(owner, Some(operation)).materialized(),
             1,
             Some(attempt()),
             Some("pod-uid-1"),
+            StalePodRecordedUpgradeOutcome::FenceMismatch,
         ),
         (
             Row::claim(owner, Some(operation)).materialized(),
             1,
             Some(owner),
             Some("pod-uid-other"),
+            StalePodRecordedUpgradeOutcome::FenceMismatch,
         ),
     ] {
         let sandbox_id = seed(pool, "stopped", &row).await?;
-        assert!(
-            !keep_recorded_upgrade_after_stale_pod(
-                pool,
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            keep_recorded_upgrade_after_stale_pod(
+                &mut *tx,
                 sandbox_id,
                 generation,
                 expected_attempt,
                 expected_uid,
             )
-            .await?
+            .await?,
+            expected_outcome
         );
+        tx.commit().await?;
         assert_eq!(read_row(pool, sandbox_id, 1).await?, row);
     }
 
@@ -613,10 +622,19 @@ async fn a_stale_pods_execution_is_kept_only_when_it_records_an_upgrade() -> Tes
         &Row::claim(owner, Some(operation)).materialized(),
     )
     .await?;
-    assert!(
-        keep_recorded_upgrade_after_stale_pod(pool, sandbox_id, 1, Some(owner), Some("pod-uid-1"))
-            .await?
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        keep_recorded_upgrade_after_stale_pod(
+            &mut *tx,
+            sandbox_id,
+            1,
+            Some(owner),
+            Some("pod-uid-1"),
+        )
+        .await?,
+        StalePodRecordedUpgradeOutcome::Reset
     );
+    tx.commit().await?;
     assert_eq!(
         read_row(pool, sandbox_id, 1).await?,
         Row::claim(owner, Some(operation)).expired()
