@@ -570,7 +570,8 @@ impl AdminClient {
             state = store.update_for_target(args.to, lock.as_ref(), |st| {
                 let s_changed = st.campaign.record_sources(srcs);
                 let t_changed = extend_unique(&mut st.created_warm_pool_ids, twin_ids);
-                let r_changed = record_saved_warm_pools(&mut st.saved_warm_pools, saved);
+                let preserve = st.warm_pool_snapshot_captured;
+                let r_changed = record_saved_warm_pools(&mut st.saved_warm_pools, saved, preserve);
                 let m_changed = mark_warm_pools_retired(&mut st.saved_warm_pools, &already_retired);
                 s_changed || t_changed || r_changed || m_changed
             })?;
@@ -834,12 +835,10 @@ pub(super) fn count_open_retired_slots(
         .filter(|row| {
             !row.enabled
                 && (gate.retired_manual_ids.contains(&row.id)
-                    || matches!(gate.origin_of(row), PoolOrigin::PreUpgradeSource)
-                    || (row.managed_by == WarmPoolConfigOwner::Autoscaler
-                        && !matches!(
-                            gate.origin_of(row),
-                            PoolOrigin::TargetTwin | PoolOrigin::PostCutoverBuild
-                        )))
+                    || !matches!(
+                        gate.origin_of(row),
+                        PoolOrigin::TargetTwin | PoolOrigin::PostCutoverBuild
+                    ))
         })
         .map(|row| row.warming_slots.saturating_add(row.ready_slots))
         .fold(0u32, u32::saturating_add)

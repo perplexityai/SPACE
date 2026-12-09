@@ -282,6 +282,7 @@ pub(super) const PRE_WRITE_TIMEOUT: &str = "operation timed out before write req
 pub(super) fn record_saved_warm_pools(
     target: &mut Vec<SavedWarmPoolConfig>,
     items: impl IntoIterator<Item = SavedWarmPoolConfig>,
+    preserve_existing_sizing: bool,
 ) -> bool {
     let mut changed = false;
     for item in items {
@@ -289,6 +290,14 @@ pub(super) fn record_saved_warm_pools(
             None => {
                 target.push(item);
                 changed = true;
+            }
+            Some(existing) if preserve_existing_sizing => {
+                if existing.replacement_twin_pool_id.is_none()
+                    && item.replacement_twin_pool_id.is_some()
+                {
+                    existing.replacement_twin_pool_id = item.replacement_twin_pool_id;
+                    changed = true;
+                }
             }
             Some(existing) if !existing.retired && *existing != item => {
                 *existing = item;

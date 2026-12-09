@@ -99,14 +99,19 @@ pub(super) async fn capture_snapshot(
         .unwrap_or_else(|| UpgradeState::new(&cluster));
     let captured_now = !state.warm_pool_snapshot_captured;
     if captured_now {
-        if state.saved_warm_pools.is_empty() && state.saved_autoscaler_warm_pools.is_empty() {
+        if state.saved_autoscaler_warm_pools.is_empty() {
             let wire_pools: Vec<WarmPoolConfigResponse> =
                 ctx.client.fetch_admin_list("/warm-pools").await?;
+            let existing_manual_ids: BTreeSet<Uuid> =
+                state.saved_warm_pools.iter().map(|p| p.id).collect();
             for wire_pool in wire_pools {
                 let owner = wire_pool.managed_by;
                 let saved = SavedWarmPoolConfig::try_from(wire_pool)?;
                 match owner {
-                    WarmPoolConfigOwner::Manual => state.saved_warm_pools.push(saved),
+                    WarmPoolConfigOwner::Manual if !existing_manual_ids.contains(&saved.id) => {
+                        state.saved_warm_pools.push(saved);
+                    }
+                    WarmPoolConfigOwner::Manual => {}
                     WarmPoolConfigOwner::Autoscaler if !saved.encryptable && saved.enabled => {
                         state.saved_autoscaler_warm_pools.push(saved);
                     }

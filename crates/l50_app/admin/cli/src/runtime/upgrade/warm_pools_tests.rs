@@ -1,9 +1,12 @@
+#[cfg(unix)]
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
+#[cfg(unix)]
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, State},
@@ -14,13 +17,17 @@ use axum::{
 use clap::Parser;
 use pplx_space_execution_spec::EnvironmentReference;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
+#[cfg(unix)]
+use super::state::UpgradeStateStore;
 use super::{
     UpgradeState,
-    state::{ClusterIdentity, UpgradeStateStore},
+    state::ClusterIdentity,
     support::{
         CampaignRollbackState, PreCampaignBaseline, WireTemplateRelease, mark_warm_pools_retired,
         pool_shape_key, record_saved_warm_pools, to_saved_config,
@@ -31,9 +38,14 @@ use super::{
     },
 };
 use crate::{
-    admin_client::{AdminClient, CliError, WarmPoolConfigResponse},
-    cli::{Cli, Commands, RuntimeCommands},
+    admin_client::WarmPoolConfigResponse,
+    cli::Cli,
     runtime::tests::{E0, E1},
+};
+#[cfg(unix)]
+use crate::{
+    admin_client::{AdminClient, CliError},
+    cli::{Commands, RuntimeCommands},
 };
 
 const CLUSTER_ID: &str = "11111111-1111-1111-1111-111111111111";
@@ -51,6 +63,7 @@ const H_CODE: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const H_POST: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const H_NEW: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
+#[cfg(unix)]
 fn upgrade_cmd_with_state(cmdline: &str, state_file: Option<&Path>) -> RuntimeCommands {
     let mut argv = vec![
         "space-admin-cli".to_string(),
@@ -82,6 +95,7 @@ fn release_json(id: &str, hash: &str, tags: &[&str]) -> Value {
     json!({ "id": id, "template_name": "code", "content_hash": hash, "tags": tags })
 }
 
+#[cfg(unix)]
 fn pop_bucket(n: u64) -> Value {
     json!({
         "sandboxes": 0, "sandboxes_by_lifecycle": {},
@@ -89,6 +103,7 @@ fn pop_bucket(n: u64) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn pop_env(env: &str, state: &str, is_default: bool, n: u64) -> Value {
     json!({
         "environment_ref": env, "state": state, "is_default": is_default,
@@ -238,18 +253,52 @@ async fn retire_warm_pools_cli_pool_origin_drain_gate_and_snapshot_invariants() 
     reshaped[1].target_ready_slots = 0;
     assert!(has_issue(&reshaped, &m_gate, "lost readiness"));
 
-    // Pending `saved_warm_pools` snapshots refresh on retry until retirement is confirmed.
-    let saved_cfg = |slots: u32| {
+    // Pending `saved_warm_pools` snapshots refresh on retry until retirement is confirmed,
+    // while `preserve_existing_sizing` keeps a guard snapshot's sizing immutable.
+    let saved_cfg = |slots: u32, twin: Option<Uuid>| {
         let raw = manual_pool(P_SRC, R_SRC, H_CODE, true, (slots, 0, slots));
         let row: WarmPoolConfigResponse = serde_json::from_value(raw).unwrap();
-        to_saved_config(&row, Some(uuid(P_TWIN))).unwrap()
+        to_saved_config(&row, twin).unwrap()
     };
     let mut saved_list = Vec::new();
-    assert!(record_saved_warm_pools(&mut saved_list, [saved_cfg(4)]));
-    assert!(record_saved_warm_pools(&mut saved_list, [saved_cfg(8)]));
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(4, None)],
+        false
+    ));
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(6, Some(uuid(P_TWIN)))],
+        true
+    ));
+    assert_eq!(saved_list[0].target_ready_slots, 4);
+    assert_eq!(saved_list[0].replacement_twin_pool_id, Some(uuid(P_TWIN)));
+    assert!(record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(8, Some(uuid(P_TWIN)))],
+        false
+    ));
     assert!(mark_warm_pools_retired(&mut saved_list, &[uuid(P_SRC)]));
-    assert!(!record_saved_warm_pools(&mut saved_list, [saved_cfg(1)]));
+    assert!(!record_saved_warm_pools(
+        &mut saved_list,
+        [saved_cfg(1, Some(uuid(P_TWIN)))],
+        false
+    ));
     assert_eq!(saved_list[0].target_ready_slots, 8);
+
+    // Unverified disabled manual pool with open slots counts toward open_retired_slots.
+    let unv_disabled: Vec<WarmPoolConfigResponse> =
+        serde_json::from_value(json!([manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 3))]))
+            .unwrap();
+    let unv_orig = classify(&unv_disabled, &no_base, (1, 0, 1), (true, true));
+    let unv_gate = gate_for(
+        &unv_disabled,
+        &unv_orig,
+        &no_base,
+        PreservedTwinMap::new(),
+        vec![],
+    );
+    assert_eq!(count_open_retired_slots(&unv_disabled, &unv_gate), 3);
 
     // Empty namespace normalizes identically across live `pool_shape_key` and `saved_pool_shape_key`.
     let mut empty_ns: WarmPoolConfigResponse =
@@ -263,6 +312,7 @@ async fn retire_warm_pools_cli_pool_origin_drain_gate_and_snapshot_invariants() 
     );
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct WarmPoolMock {
     policy: Value,
@@ -275,6 +325,7 @@ struct WarmPoolMock {
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
+#[cfg(unix)]
 impl WarmPoolMock {
     fn new() -> Self {
         Self {
@@ -305,8 +356,10 @@ impl WarmPoolMock {
     }
 }
 
+#[cfg(unix)]
 type SharedMock = Arc<Mutex<WarmPoolMock>>;
 
+#[cfg(unix)]
 async fn retire_pool_handler(
     State(s): State<SharedMock>,
     AxumPath(id_action): AxumPath<String>,
@@ -332,6 +385,7 @@ async fn retire_pool_handler(
     (StatusCode::NOT_FOUND, Json(json!({ "error": "missing" }))).into_response()
 }
 
+#[cfg(unix)]
 fn mock_app(state: SharedMock) -> Router {
     let cluster = json!({ "id": CLUSTER_ID, "name": "prod-1" });
     Router::new()
@@ -371,12 +425,14 @@ fn mock_app(state: SharedMock) -> Router {
         .with_state(state)
 }
 
+#[cfg(unix)]
 struct TestCtx {
     base_url: String,
     client: AdminClient,
     state_path: PathBuf,
 }
 
+#[cfg(unix)]
 impl TestCtx {
     async fn run(&self, args: &str) -> Result<String, CliError> {
         let cmd = upgrade_cmd_with_state(&format!("{args} --to {E1}"), Some(&self.state_path));
@@ -411,6 +467,7 @@ impl TestCtx {
     }
 }
 
+#[cfg(unix)]
 async fn run_holding_state_lock(
     ctx: &TestCtx,
     cmd: &str,
@@ -420,11 +477,18 @@ async fn run_holding_state_lock(
     let client = AdminClient::new(&ctx.base_url, "test-token").unwrap();
     let path = ctx.state_path.clone();
     let full = format!("{cmd} --json --to {E1}");
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         let parsed = upgrade_cmd_with_state(&full, Some(&path));
         client.runtime_command(parsed).await
     });
-    entered.notified().await;
+    tokio::select! {
+        () = entered.notified() => {}
+        done = &mut task => panic!("retire command exited before reaching retire handler: {done:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => {
+            task.abort();
+            panic!("timed out waiting for retire handler to enter");
+        }
+    }
     let store = UpgradeStateStore::new(
         Some(&ctx.state_path),
         ClusterIdentity {
@@ -444,6 +508,7 @@ async fn run_holding_state_lock(
     serde_json::from_str(&out).expect("json")
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
     let mock = Arc::new(Mutex::new(WarmPoolMock::new()));
