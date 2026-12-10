@@ -1,0 +1,9 @@
+module(
+    name = "space",
+    version = "0.8.2",
+    bazel_compatibility = [">=9.2.0"],
+)
+
+bazel_dep(name = "platforms", version = "1.1.0")
+
+bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
