@@ -1056,8 +1056,14 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 seen["connected"] = (sandbox_id, timeout, kwargs)
                 return cls()
 
-        with mock.patch.dict(
-            sys.modules, {"e2b": types.SimpleNamespace(Sandbox=Sandbox)}
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
+        with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
+            mock.patch.dict(
+                sys.modules, {"e2b": types.SimpleNamespace(Sandbox=Sandbox)}
+            ),
         ):
             sandbox = EcwSdk(
                 EcwConfig(
@@ -2235,7 +2241,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
     def test_deployed_backend_uses_public_sdk_defaults_and_caller_credentials(
         self,
     ) -> None:
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
         with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
             mock.patch(
                 "space_smoke.services.importlib.util.find_spec",
                 return_value=object(),
@@ -2271,7 +2281,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
         )
 
     def test_deployed_backend_routes_through_in_cluster_endpoints(self) -> None:
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
         with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
             mock.patch(
                 "space_smoke.services.importlib.util.find_spec",
                 return_value=object(),

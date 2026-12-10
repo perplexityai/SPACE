@@ -592,7 +592,13 @@ class SdkBuild(unittest.TestCase):
                 return SimpleNamespace(template_id="tpl-1", build_id="bld-1")
 
         fake = types.SimpleNamespace(Template=Template, wait_for_timeout=lambda t: f"wait:{t}")
-        with mock.patch.dict(sys.modules, {"e2b": fake}):
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
+        with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
+            mock.patch.dict(sys.modules, {"e2b": fake}),
+        ):
             result = EcwSdk(
                 EcwConfig(api_key="key", domain="local.e2b.test", api_url="http://127.0.0.1:8080", api_host="api.local.e2b.test")
             ).build_template(oci_recipe(), alias="space-smoke-oci-0123abcd", cpu_count=1, memory_mb=1024, tags=("latest", "kind-smoke"))
