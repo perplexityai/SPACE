@@ -45,8 +45,8 @@ uv run --frozen --python 3.11 -m space_smoke run local.garbage_collectors_reclai
 ```
 
 Kind Firewall Rules CI runs the four `local.firewall_rules_*` scenarios by name
-hourly, each on its own bench ("Firewall rules lane in CI" in
-`infra/space/kind/README.md`).
+nightly and on pull requests that change the firewall rules code, each on its
+own bench ("Firewall rules lane in CI" in `infra/space/kind/README.md`).
 
 A set that runs by name, manual scenarios included, splits across benches
 with the same duration hints as `--shard` (`space_smoke/sharding.py`): `list`

@@ -45,10 +45,11 @@ on:
 # Actions reads only inspect a producer in this run; never elevate a PR writer.
 
 # Cancel superseded PR validation, but keep every main commit's evidence.
-# The Direct lane runs in a run of its own for the same PR, so its group is
-# its own: sharing one would cancel the required Kubernetes lane.
+# The Direct and firewall rules lanes run in runs of their own for the same
+# PR, so each group is its own: sharing one would cancel the required
+# Kubernetes lane.
 concurrency:
-  group: kind-ci-${{ inputs.substrate == 'direct' && 'direct-' || '' }}${{ github.event.pull_request.number || github.run_id }}
+  group: kind-ci-${{ inputs.substrate == 'direct' && 'direct-' || '' }}${{ inputs.scenarios && 'scenarios-' || '' }}${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:

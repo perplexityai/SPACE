@@ -791,8 +791,12 @@ does on its own. Each scenario that did not pass prints a `rerun:` command.
 ## Firewall rules lane in CI
 
 `Kind Firewall Rules CI` (`.github/workflows/kind-firewall-rules-ci.yml`)
-runs the four firewall rules scenarios hourly on `main` and on demand
-(`workflow_dispatch`), never on a pull request:
+runs the four firewall rules scenarios nightly on `main`, on demand
+(`workflow_dispatch`), and on pull requests that change a path in its filter:
+the firewall rules crates and modules (any path under `crates/` named for the
+firewall), their migrations, the scenarios and their helpers, and the lane's
+own wiring. The nightly run covers every other change, as
+[Direct lane in CI](#direct-lane-in-ci) does. The four scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`
@@ -813,14 +817,17 @@ does, runs the baseline, and then runs its one scenario by name
 with `SMOKE_SCENARIO`).
 
 Because every bench is fresh, `proves_and_adopts` never meets a worker an
-earlier firewall rules run assigned. Runs don't overlap: one that outlasts the
-hour holds the next pending. Each job uploads its bring-up timeline as
+earlier firewall rules run assigned. A pull request's runs have a concurrency
+group of their own, so a new push cancels its superseded run and never the
+required Kubernetes lane. Each job uploads its bring-up timeline as
 `kind-bringup-timeline-<scenario id>-<attempt>`, and a failed one its node and
 telemetry evidence as `kind-node-diagnostics-<scenario id>-<attempt>`. The job
 gets 240 minutes in place of a shard's 180: a cold Rust build, bring-up, the
 baseline and a 105-minute scenario can outlast 180, and a job timeout skips the
-failure evidence. No required check depends on the lane, and GitHub emails a
-failed scheduled run only to whoever last edited the cron line.
+failure evidence. No required check depends on the lane. Its owner is
+[gilalon-pplx](https://github.com/gilalon-pplx); nightly failures are not yet
+routed to the owner, as GitHub emails a failed scheduled run only to whoever
+last edited the cron line.
 
 To run one of them on a local bench as the lane does:
 
