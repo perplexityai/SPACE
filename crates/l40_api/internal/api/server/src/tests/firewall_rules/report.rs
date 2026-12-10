@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use pplx_space_firewall_rules_store::test_support::wait_for_lock_waiters;
 use pplx_space_firewall_rules_store::{REPORT_MAX_AGE, fetch_instructions};
 use pplx_space_node_mgr_client::proto::{
     FirewallRulesCensus as Census, FirewallRulesCensusGap, FirewallRulesCensusGapKind as Gap,
@@ -22,6 +21,18 @@ const LEASE: Duration = Duration::from_secs(600);
 /// When an issued target's first check falls due; no test here reaches a
 /// check.
 const FIRST_CHECK_IN: Duration = Duration::from_secs(90);
+
+/// The node's real wakeup, as the controller queues it.
+struct Wake;
+
+impl Wakeup for Wake {
+    async fn wake<C>(&mut self, tx: &mut C, node: NodeId) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        enqueue_triggers_tx(tx, [node], ReconcileReason::FirewallRulesChanged).await
+    }
+}
 
 async fn report(
     client: &mut ClusterApiClient<Channel>,
@@ -320,7 +331,10 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
     let mut conn = pool.acquire().await?;
     let rollout = rollout(pool, "rolling").await?;
     save_targets(pool, rollout, &[a]).await?;
-    let (target, _) = issue_one(&mut conn, rollout).await?;
+    let target = issue_targets(pool, rollout, 1, &mut Wake)
+        .await?
+        .remove(0)
+        .target;
     let Opening::Opened(question) = open_round(&mut conn, &target, 1, &mut Wake).await? else {
         panic!("no round was opened");
     };
