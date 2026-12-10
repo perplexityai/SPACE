@@ -31,16 +31,25 @@ on:
       console_scenarios:
         type: boolean
         default: false
+      # A JSON array of scenario IDs, from kind-firewall-rules-ci.yml. When
+      # set, the smoke job runs one job per listed scenario, each on its own
+      # bench and by name (so manual-tier scenarios run), in place of the
+      # fourteen shards; smoke_tiers and the shards' selections don't apply.
+      # Every other caller leaves it empty and gets the shards.
+      scenarios:
+        type: string
+        default: ''
 
 # The caller owns permissions: pull-ci.yml grants contents:read and
 # packages:read and actions:read; main-ci.yml grants packages:write to this call.
 # Actions reads only inspect a producer in this run; never elevate a PR writer.
 
 # Cancel superseded PR validation, but keep every main commit's evidence.
-# The Direct lane runs in a run of its own for the same PR, so its group is
-# its own: sharing one would cancel the required Kubernetes lane.
+# The Direct and firewall rules lanes run in runs of their own for the same
+# PR, so each group is its own: sharing one would cancel the required
+# Kubernetes lane.
 concurrency:
-  group: kind-ci-${{ inputs.substrate == 'direct' && 'direct-' || '' }}${{ github.event.pull_request.number || github.run_id }}
+  group: kind-ci-${{ inputs.substrate == 'direct' && 'direct-' || '' }}${{ inputs.scenarios && 'scenarios-' || '' }}${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -335,7 +344,7 @@ jobs:
     # !cancelled(): the gate only orders the requests, so its failure or skip
     # must not skip the shards.
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && inputs.substrate != 'direct' }}
-    name: Kind / Firecracker smoke (${{ matrix.shard }}/14)
+    name: Kind / Firecracker smoke (${{ inputs.scenarios && matrix.shard || format('{0}/14', matrix.shard) }})
     permissions:
       actions: read
       contents: read
@@ -345,8 +354,9 @@ jobs:
       # Fourteen shards, balanced across both API surfaces together by
       # space_smoke/sharding.py. Keep the list, the job name and SMOKE_SHARD's
       # count in step; optimize scenario latency within this parallelism.
+      # With the scenarios input, each entry is a scenario ID instead.
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        shard: ${{ fromJSON(inputs.scenarios || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]') }}
     env:
       # Image builds, the charts' images and the observability backends'
       # images come from the GHCR mirror; see ci/mirrored-images.txt.
@@ -370,7 +380,10 @@ jobs:
       SPACE_SMOKE_TIERS: ${{ inputs.smoke_tiers }}
       SPACE_SMOKE_INCLUDE_SCENARIOS: ${{ inputs.placement_scenarios && 'local.node_selector_extras_render_and_enforce' || '' }}
     runs-on: ubuntu-24.04-16core
-    timeout-minutes: 180
+    # A scenario job's worst case (a cold Rust build, bring-up, the baseline
+    # and a 105-minute firewall rules scenario) can outlast a shard's 180; a
+    # job timeout skips the failure evidence.
+    timeout-minutes: ${{ inputs.scenarios && 240 || 180 }}
     steps:
       - &checkout-history
         name: Check out SPACE
@@ -671,7 +684,8 @@ jobs:
       - name: Run this shard of the typed Kind smoke
         env:
           SKIP_BOOTSTRAP: "1"
-          SMOKE_SHARD: ${{ matrix.shard }}/14
+          SMOKE_SHARD: ${{ !inputs.scenarios && format('{0}/14', matrix.shard) || '' }}
+          SMOKE_SCENARIO: ${{ inputs.scenarios && matrix.shard || '' }}
           SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
           SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE: ${{ runner.temp }}/space-smoke-admin-token
           SPACE_SMOKE_KIND_COLD_RECEIPTS: ${{ runner.temp }}/space-smoke-cold-receipts
