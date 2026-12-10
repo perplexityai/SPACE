@@ -21,5 +21,8 @@ space_rust_crate(
     library_name = "pplx_space_netns",
     package = "pplx-space-netns",
     proc_macro = False,
+    unit_test_tags = [
+        "no-remote-exec",
+    ],
     version = "0.8.2",
 )
