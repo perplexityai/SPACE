@@ -59,6 +59,13 @@ RESTART_TIMEOUT_SECONDS = 180.0
 CONVERGE_TIMEOUT_SECONDS = 60.0
 # A round's answer must come before REPORT_MAX_AGE (300 s) lets a new round rescue it.
 SAME_ROUND_SECONDS = 240.0
+# Past node-ctl's last resend of a Report it sent before a cut: REPORT_RETRY's
+# three attempts of REPORT_BUDGET plus CONNECT_MARGIN (12 s), and two backoffs
+# of at most 2.4 s.
+REPORT_RESENDS_SECONDS = 45.0
+# What kill_mid_check spends between finding R and the kill: both cuts and the
+# crash's own reads.
+KILL_SETUP_SECONDS = 15
 # The issuance's lease (60 s) lapses, and the controller retakes it.
 REISSUE_TIMEOUT_SECONDS = 240.0
 # ATTEMPT_DEADLINE (600 s) plus MAX_ATTEMPTS (3) charged revisits.
@@ -553,8 +560,8 @@ class FirewallRulesFaults:
     # --- case 2: node-manager killed mid-check ---------------------------------------
 
     def kill_mid_check(self, run: str, default: Pushed, on: Worker, guests: Sequence[Any]) -> None:
-        """Stopped after its pass, killed while node-ctl's Sync for round R waits on it, with wakes cut:
-        node-ctl's retry reaches the new node-manager, which answers R."""
+        """Stopped after its pass and killed with round R pending, wakes cut: node-ctl's retry reaches the
+        new node-manager, which answers R."""
 
         for attempt in range(ATTEMPTS):
             before = self.baseline(default)
@@ -580,7 +587,7 @@ class FirewallRulesFaults:
                     if pending is not None and _stamp(pending) >= issued_at and self.trigger(on) is None:
                         asked = round_
                         break
-                    if self._wall() - held.stopped_at > bound - 10:
+                    if self._wall() - held.stopped_at > bound - KILL_SETUP_SECONDS:
                         break
                     self._wait(0.5)
                 if asked is None:
@@ -589,25 +596,39 @@ class FirewallRulesFaults:
                     continue
                 self._fixture.record(f"mid_check_{attempt}", {"held": vars(held), "round": asked, "item": item})
                 with self.blocked(on, NODE_API):
-                    self.crash(on, NODE_MANAGER, held)
-                    deadline = self._clock() + SAME_ROUND_SECONDS
-                    while True:
-                        item = self._firewall.item(pushed, on)
-                        if item.get("phase") == "done":
-                            break
+                    # The old node-manager may have answered R just before the stop. Its Report fails
+                    # under this cut, and outlasting the Report's resends ends that pass unanswered; one
+                    # internal-api already received commits within its statement timeouts, well inside
+                    # the wait. R still pending then can only be answered by a later pass's Sync to the
+                    # new node-manager.
+                    with self.blocked(on, NODE_CTL_INTERNAL_API):
+                        cut_at = self._clock()
+                        self.crash(on, NODE_MANAGER, held)
+                        self._wait(max(0.0, cut_at + REPORT_RESENDS_SECONDS - self._clock()))
+                        cut = self.round(on)
+                    unanswered = cut.get("pending_round") == asked["pending_round"]
+                    if unanswered:
+                        deadline = self._clock() + SAME_ROUND_SECONDS
+                        while True:
+                            item = self._firewall.item(pushed, on)
+                            if item.get("phase") == "done":
+                                break
+                            self._fixture.verify(
+                                self._clock() < deadline and item.get("phase") != "failed",
+                                "with wakes cut, node-ctl's Sync retry must get round R answered",
+                                item=item,
+                                round=asked,
+                            )
+                            self._wait(POLL_SECONDS)
                         self._fixture.verify(
-                            self._clock() < deadline and item.get("phase") != "failed",
-                            "with wakes cut, node-ctl's Sync retry must get round R answered",
+                            (item.get("evidence") or {}).get("accepted_round") == asked["pending_round"],
+                            "the item is done from round R itself",
                             item=item,
                             round=asked,
                         )
-                        self._wait(POLL_SECONDS)
-                    self._fixture.verify(
-                        (item.get("evidence") or {}).get("accepted_round") == asked["pending_round"],
-                        "the item is done from round R itself",
-                        item=item,
-                        round=asked,
-                    )
+            if not unanswered:
+                self._retry(pushed, before, on, guests, default, f"round R was answered before the kill: {cut}")
+                continue
             self.finish_case(pushed, before, on, guests, default=default)
             return
         raise InconclusiveSmoke(f"no stop landed mid-check in {ATTEMPTS} attempts")

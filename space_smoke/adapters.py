@@ -1248,6 +1248,7 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": {"0", "1"}.__contains__,
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": {"0", "1"}.__contains__,
     "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    "node-ctl:SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS": {"", "0"}.__contains__,
     # A test hook naming the one worker whose reports node-ctl drops.
     "node-ctl:SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT": lambda v: bool(
         re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", v)
