@@ -74,6 +74,10 @@ impl SavedWarmPoolConfig {
                 .map(str::to_owned),
             enabled: true,
             encryptable: false,
+            retired: false,
+            pending_retirement: false,
+            replacement_twin_pool_id: None,
+            retired_shape: None,
         }
     }
 
