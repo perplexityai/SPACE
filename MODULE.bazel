@@ -74,7 +74,11 @@ crate.annotation(
     repositories = ["crates"],
 )
 crate.annotation(
-    build_script_env = {"PROTOC": "$(execpath @@//bazel:protoc)"},
+    build_script_data = ["//bazel:protoc_include_dir"],
+    build_script_env = {
+        "PROTOC": "$(execpath @@//bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath @@//bazel:protoc_include_dir)",
+    },
     build_script_tools = ["//bazel:protoc"],
     crate = "open-feature-flagd",
     repositories = ["crates"],

@@ -87,11 +87,13 @@ def space_rust_crate(
                 "CARGO_MANIFEST_DIR": path,
                 "CARGO_WORKSPACE_DIR": "../" * len(path.split("/")),
                 "PROTOC": "$(execpath //bazel:protoc)",
+                "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
             },
             crate_features = features,
             crate_name = data["crate_name"] + "_build_script",
             data = files + [
                 "//:build_inputs",
+                "//bazel:protoc_include_dir",
                 "//bazel:protoc_includes",
             ],
             edition = data["edition"],
