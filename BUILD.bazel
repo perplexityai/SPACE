@@ -1,3 +1,12 @@
+load("@gazelle//:def.bzl", "gazelle")
+
+# gazelle:exclude .cache
+# gazelle:exclude target
+# gazelle:exclude ui
+# gazelle:exclude docs
+
+gazelle(name = "gazelle")
+
 exports_files([
     "Cargo.lock",
     "Cargo.toml",
