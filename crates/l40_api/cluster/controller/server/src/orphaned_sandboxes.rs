@@ -2223,19 +2223,52 @@ impl OrphanActionSink for SubstrateActionSink {
         match plan.disposition {
             OrphanDisposition::MarkLost => {
                 if let ClassifyGuard::PodName {
-                    uid: Some(uid),
+                    uid,
                     gone: PodGone::Preempted,
                     ..
                 } = &guard
-                    && let Some(cleaner) = &self.pod_cleaner
-                    && cleaner.namespace() == pod_namespace
                 {
                     let from_lifecycle = plan.from_lifecycle;
                     // Confirm preempted pod deletion outside any Postgres
                     // transaction before retiring the execution as `failed`.
-                    // A transient delete failure leaves the row untouched so
+                    // A missing cleaner, namespace mismatch, missing pod UID,
+                    // or transient delete failure leaves the row untouched so
                     // the next sweep retries rather than stranding a running pod.
                     tx.rollback().await?;
+                    let Some(cleaner) = &self.pod_cleaner else {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_namespace,
+                            "deferred preempted sandbox without a Kubernetes pod cleaner to confirm pod deletion"
+                        );
+                        return Ok(ClassifyOutcome::Deferred {
+                            from_lifecycle,
+                            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+                        });
+                    };
+                    if cleaner.namespace() != pod_namespace {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_namespace,
+                            cleaner_namespace = cleaner.namespace(),
+                            "deferred preempted sandbox whose pod is outside the namespace the reconciler deletes in"
+                        );
+                        return Ok(ClassifyOutcome::Deferred {
+                            from_lifecycle,
+                            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+                        });
+                    }
+                    let Some(uid) = uid else {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_namespace,
+                            "deferred preempted sandbox whose execution recorded no pod UID"
+                        );
+                        return Ok(ClassifyOutcome::Deferred {
+                            from_lifecycle,
+                            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+                        });
+                    };
                     if !self
                         .delete_observed_pod(sandbox_id, &guard, PREEMPTED_EVENT_REASON, Some(uid))
                         .await
@@ -2377,13 +2410,14 @@ impl SubstrateActionSink {
             details = details.source_node_id(node_id.to_string());
         }
         emit_lost_and_failed(sandbox_id, details, "orphaned_sandboxes");
-        // The terminated or preempted pod was read in `pod_namespace`, and the
-        // cleaner deletes in its own namespace only: it acts when that is where
-        // the pod was read, and only on the pod with the execution's recorded
-        // UID. Otherwise the pod is left as it is.
+        // The terminated pod was read in `pod_namespace`, and the cleaner
+        // deletes in its own namespace only: it acts when that is where the
+        // pod was read, and only on the pod with the execution's recorded UID.
+        // Otherwise the pod is left as it is. (Preempted pods are confirmed
+        // deleted or deferred before `write_lost` is called.)
         if let ClassifyGuard::PodName {
             uid,
-            gone: gone @ (PodGone::Terminal | PodGone::Preempted),
+            gone: PodGone::Terminal,
             ..
         } = guard
             && let Some(cleaner) = &self.pod_cleaner
@@ -2395,11 +2429,8 @@ impl SubstrateActionSink {
                     "left a lost sandbox's terminated pod outside the namespace the reconciler deletes in"
                 );
             } else if let Some(uid) = uid {
-                // Preempted pods are already confirmed deleted before commit in `mark_lost`.
-                if matches!(gone, PodGone::Terminal) {
-                    self.delete_observed_pod(sandbox_id, guard, event_reason, Some(uid))
-                        .await;
-                }
+                self.delete_observed_pod(sandbox_id, guard, event_reason, Some(uid))
+                    .await;
             } else {
                 tracing::info!(
                     sandbox_id = %sandbox_id,

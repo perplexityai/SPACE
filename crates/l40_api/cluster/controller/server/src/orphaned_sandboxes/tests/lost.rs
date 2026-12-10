@@ -1262,3 +1262,109 @@ async fn mark_lost_preempted_defers_on_transient_delete_failure_and_commits_on_s
 
     Ok(())
 }
+
+/// Preempted sandboxes must never commit `failed` when pod deletion cannot be
+/// confirmed: a missing pod cleaner, a namespace mismatch between the pod and
+/// cleaner, or an execution without a recorded pod UID must all defer with
+/// `PodCleanupUnconfirmed` and leave the row untouched.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_lost_preempted_defers_when_cleanup_cannot_be_confirmed() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+
+    // Case 1: missing pod UID on the execution.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        clear_pod_uid(&db.pool, sandbox_id).await?;
+        let cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+        let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid: None,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink
+            .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+            .await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert!(cleaner.calls().is_empty());
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    // Case 2: pod namespace does not match cleaner namespace.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        let cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+        let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink.mark_lost(sandbox_id, guard, "other-ns").await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert!(cleaner.calls().is_empty());
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    // Case 3: sink has no pod cleaner configured.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        let sink = SubstrateActionSink::new_without_substrate(db.pool.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink
+            .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+            .await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    Ok(())
+}
