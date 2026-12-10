@@ -1198,8 +1198,9 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
             .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
             .await?
     );
-    // Once a legitimate successor claims and persists on replica_b, stale revoked
-    // delete/finalization steps cannot clobber it.
+    // Once a legitimate successor claims on replica_b (before persisting its UID),
+    // stale revoked delete/finalization steps using the old fenced_ts must be rejected
+    // by the timestamp CAS fence while pod_uid is still NULL.
     let succ_ts = replica_b
         .claim_active_execution_pod_materialization_at(
             sid,
@@ -1208,6 +1209,17 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
         )
         .await?
         .unwrap();
+    assert!(
+        !replica_b
+            .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
+            .await?
+    );
+    assert_eq!(
+        replica_b
+            .revoked_step(((sid, row.generation), (Some("revoked-uid"), fenced_ts), own))
+            .await?,
+        PodTrackingCleanup::ExecutionChanged
+    );
     assert!(
         replica_b
             .persist_materialized_pod_metadata_owned(
@@ -1249,8 +1261,8 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
         Some("successor-uid")
     );
 
-    // Memory bounding under outage churn: filling revoked_pods to 16,384 entries
-    // must evict the oldest entry on the next revoked_pre insert.
+    // Memory bounding under outage churn: reaching 16,384 entries must not evict
+    // an unexpired marker, and inserting past 16,384 must evict the oldest entry.
     let now = std::time::Instant::now();
     let oldest_sid = SandboxId::new();
     {
@@ -1260,13 +1272,13 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
             (oldest_sid, 1, "oldest-uid".to_owned()),
             (claim_ts, fenced_ts, now),
         );
-        for i in 1..16_384usize {
+        for i in 1..16_383usize {
             map.insert(
                 (SandboxId::new(), 1, format!("uid-{i}")),
                 (claim_ts, fenced_ts, now + Duration::from_millis(1)),
             );
         }
-        assert_eq!(map.len(), 16_384);
+        assert_eq!(map.len(), 16_383);
     }
     let sid2 = SandboxId::new();
     insert_unplaced_k8s_sandbox(&db.pool, sid2, "starting").await?;
@@ -1294,8 +1306,38 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
             .is_some()
     );
     assert_eq!(replica_a.revoked_pods.lock().unwrap().len(), 16_384);
+    assert!(replica_a.is_revoked_pod(oldest_sid, 1, Some("oldest-uid")));
+    assert!(replica_a.is_revoked_pod(sid2, row2.generation, Some("revoked-cap-uid")));
+
+    let sid3 = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid3, "starting").await?;
+    let row3 = replica_a.ensure_active_execution_row(sid3).await?;
+    let claim_ts3 = replica_a
+        .claim_active_execution_pod_materialization_at(
+            sid3,
+            row3.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let (tx3, _rx3) = tokio::sync::oneshot::channel();
+    assert!(
+        replica_a
+            .revoked_pre(
+                (
+                    (sid3, row3.generation),
+                    (Some("revoked-cap-uid-2"), claim_ts3),
+                    (None, row3.activation_attempt_id)
+                ),
+                tx3,
+            )
+            .await?
+            .is_some()
+    );
+    assert_eq!(replica_a.revoked_pods.lock().unwrap().len(), 16_384);
     assert!(!replica_a.is_revoked_pod(oldest_sid, 1, Some("oldest-uid")));
     assert!(replica_a.is_revoked_pod(sid2, row2.generation, Some("revoked-cap-uid")));
+    assert!(replica_a.is_revoked_pod(sid3, row3.generation, Some("revoked-cap-uid-2")));
     Ok(())
 }
 
