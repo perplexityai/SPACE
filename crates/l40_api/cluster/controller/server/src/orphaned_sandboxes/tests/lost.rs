@@ -983,3 +983,169 @@ async fn clear_pod_uid(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn classify_pod_presence_marks_preempted_pods_even_while_deleting() {
+    let from_json = |value: serde_json::Value| -> SandboxPodView {
+        serde_json::from_value::<k8s_openapi::api::core::v1::Pod>(value)
+            .expect("valid pod")
+            .into()
+    };
+
+    // Kueue sets DisruptionTarget=True (TerminationByKueue) and deletes the pod.
+    let kueue_preempted = from_json(serde_json::json!({
+        "metadata": {
+            "name": "sbx-kueue-preempted",
+            "deletionTimestamp": "2026-04-12T00:00:00Z",
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "10.0.0.2",
+            "conditions": [{
+                "type": "DisruptionTarget",
+                "status": "True",
+                "reason": "TerminationByKueue",
+            }],
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&kueue_preempted),
+        PodPresenceStatus::Preempted
+    );
+
+    // Failed/Evicted pod is also classified as Preempted even without container statuses.
+    let evicted = from_json(serde_json::json!({
+        "metadata": {"name": "sbx-evicted"},
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted",
+        },
+    }));
+    assert_eq!(classify_pod_presence(&evicted), PodPresenceStatus::Preempted);
+
+    // A normal deleting pod without a preemption signal stays Unready.
+    let normal_deleting = from_json(serde_json::json!({
+        "metadata": {
+            "name": "sbx-deleting",
+            "deletionTimestamp": "2026-04-12T00:00:00Z",
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "10.0.0.3",
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&normal_deleting),
+        PodPresenceStatus::Unready
+    );
+}
+
+#[test]
+fn preempted_pod_bypasses_only_lost_idle_in_decide_disposition() {
+    let started = SandboxLifecycle::Started;
+    let non_idle = orphan::plan::OrphanPlanRow {
+        lost_idle: false,
+        ..plan_row(started)
+    };
+
+    // Non-preempted Absent/Terminal pods still wait for lost_idle.
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Absent)),
+        OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)
+    );
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Terminal)),
+        OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)
+    );
+
+    // Preempted pod bypasses lost_idle and transitions to MarkLost immediately.
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Preempted)),
+        OrphanDisposition::MarkLost
+    );
+
+    // Every other safety guard still holds for a preempted pod.
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                creating_snapshot: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::Defer(OrphanDeferReason::InFlightSnapshot)
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                recoverable: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::RecoverSuspended
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                node_reports_copy: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::QuarantineAmbiguous
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                lost_shape: false,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::QuarantineAmbiguous
+    );
+}
+
+#[tokio::test]
+async fn preempted_pod_reconfirms_with_apiserver_and_marks_lost_on_first_sighting() {
+    let candidate = candidate_with_id(1, "preempted-1");
+    let sink = FakeSink::new(vec![candidate.clone()]);
+    sink.lose(candidate.sandbox_id);
+    sink.resolve_on_action();
+
+    let mut presence = ScriptedPresence::default();
+    presence
+        .cached
+        .insert(candidate.pod_name.clone(), PodPresenceStatus::Preempted);
+    presence.confirm.insert(
+        (candidate.pod_namespace.clone(), candidate.pod_name.clone()),
+        PodPresenceStatus::Preempted,
+    );
+
+    let mut reconciler = Reconciler::new(lost_config(false, 5), presence, sink);
+    let report = reconciler.tick(Instant::now()).await;
+    assert_eq!(report.lost, 1);
+    assert_eq!(reconciler.sink.lost_actions(), vec![candidate.sandbox_id]);
+    assert_eq!(
+        reconciler.presence.confirms.lock().unwrap().as_slice(),
+        &[(candidate.pod_namespace.clone(), candidate.pod_name.clone())]
+    );
+
+    // If the apiserver says the pod is actually Present, do not mark lost.
+    let alive = candidate_with_id(2, "preempted-stale-cache");
+    let sink = FakeSink::new(vec![alive.clone()]);
+    sink.lose(alive.sandbox_id);
+    let mut presence = ScriptedPresence::default();
+    presence
+        .cached
+        .insert(alive.pod_name.clone(), PodPresenceStatus::Preempted);
+    presence.confirm.insert(
+        (alive.pod_namespace.clone(), alive.pod_name.clone()),
+        PodPresenceStatus::Present,
+    );
+    let mut reconciler = Reconciler::new(lost_config(false, 5), presence, sink);
+    let report = reconciler.tick(Instant::now()).await;
+    assert_eq!(report.lost, 0);
+    assert!(reconciler.sink.lost_actions().is_empty());
+}

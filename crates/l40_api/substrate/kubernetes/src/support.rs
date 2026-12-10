@@ -672,12 +672,15 @@ pub(super) fn terminal_pod_phase(pod: &SandboxPodView) -> Option<TerminalPodPhas
 }
 
 /// `PodScheduled=False/Unschedulable` condition message only when the pod is
-/// still unbound (`spec.nodeName` unset). Once `spec.nodeName` is populated,
-/// binding is immutable even if kube-scheduler's stale `Unschedulable`
-/// condition has not been cleared yet.
+/// still unbound (`spec.nodeName` unset) and has no active scheduling gates.
+/// Once `spec.nodeName` is populated, binding is immutable even if
+/// kube-scheduler's stale `Unschedulable` condition has not been cleared yet.
+/// While `spec.schedulingGates` is non-empty (for example a Kueue admission
+/// gate), the pod is intentionally withheld as `SchedulingGated` rather than
+/// unschedulable, so any `Unschedulable` condition must not reject readiness
+/// waits.
 pub(super) fn unbound_unschedulable_message(pod: &SandboxPodView) -> Option<&str> {
-    assigned_pod_node_name(pod)
-        .is_none()
+    (assigned_pod_node_name(pod).is_none() && !pod.has_scheduling_gates())
         .then(|| pod.unschedulable_message())
         .flatten()
 }

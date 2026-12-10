@@ -87,6 +87,7 @@ impl fmt::Display for Mode {
 pub enum PodEvidence {
     TerminalSucceeded,
     TerminalFailed,
+    Preempted,
     Unready,
     Missing,
     NotApplicable,
@@ -97,6 +98,7 @@ impl PodEvidence {
         match self {
             Self::TerminalSucceeded => "terminal_succeeded",
             Self::TerminalFailed => "terminal_failed",
+            Self::Preempted => "preempted",
             Self::Unready => "unready",
             Self::Missing => "missing",
             Self::NotApplicable => "not_applicable",

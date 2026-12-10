@@ -194,6 +194,8 @@ const POD_READ_CONCURRENCY: usize = 4;
 const POD_READ_CHUNK: usize = 32;
 /// The event reason of a row given up as lost.
 const LOST_EVENT_REASON: &str = "orphaned_missing_pod_idle";
+/// The event reason of a row marked failed immediately on pod preemption/eviction.
+const PREEMPTED_EVENT_REASON: &str = "orphaned_preempted_pod";
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_mins(1);
 
@@ -421,6 +423,7 @@ pub enum PodPresenceStatus {
     Present,
     TerminalSucceeded,
     TerminalFailed,
+    Preempted,
     Unready,
     Missing,
     Unknown,
@@ -654,6 +657,11 @@ pub enum PodGone {
     /// The pod has terminated; the lost path re-reads it from the apiserver
     /// before acting and deletes it after.
     Terminal,
+    /// Kubernetes or Kueue marked the pod as preempted/evicted; the lost path
+    /// re-reads it from the apiserver before acting, bypasses the idle wait so
+    /// Postgres transitions to `failed` immediately, and deletes any lingering
+    /// pod after.
+    Preempted,
 }
 
 impl ClassifyGuard {
@@ -681,7 +689,18 @@ impl ClassifyGuard {
         matches!(
             self,
             Self::PodName {
-                gone: PodGone::Absent | PodGone::Terminal,
+                gone: PodGone::Absent | PodGone::Terminal | PodGone::Preempted,
+                ..
+            }
+        )
+    }
+
+    /// Whether the pod evidence explicitly reports preemption/eviction.
+    fn is_preempted(&self) -> bool {
+        matches!(
+            self,
+            Self::PodName {
+                gone: PodGone::Preempted,
                 ..
             }
         )
@@ -1185,6 +1204,10 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                     report.pod_unready += 1;
                     (PodEvidence::TerminalFailed, PodGone::Terminal)
                 }
+                PodPresenceStatus::Preempted => {
+                    report.pod_unready += 1;
+                    (PodEvidence::Preempted, PodGone::Preempted)
+                }
                 PodPresenceStatus::Unready => {
                     report.pod_unready += 1;
                     (PodEvidence::Unready, PodGone::Unconfirmed)
@@ -1407,7 +1430,7 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
         if matches!(
             guard,
             ClassifyGuard::PodName {
-                gone: PodGone::Terminal,
+                gone: PodGone::Terminal | PodGone::Preempted,
                 ..
             }
         ) {
@@ -1418,7 +1441,8 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
             {
                 PodPresenceStatus::Missing
                 | PodPresenceStatus::TerminalSucceeded
-                | PodPresenceStatus::TerminalFailed => {}
+                | PodPresenceStatus::TerminalFailed
+                | PodPresenceStatus::Preempted => {}
                 PodPresenceStatus::Unknown => {
                     report.pod_unknown += 1;
                     reconciler_metrics::rows_skipped("pod_presence_unknown", 1);
@@ -1559,8 +1583,9 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                     sandbox_id = %candidate.sandbox_id,
                     pod_name = %candidate.pod_name,
                     reason = %reason,
+                    pod_evidence = %pod_evidence,
                     from_lifecycle = %from_lifecycle,
-                    "reconciler gave up idle orphaned sandbox as lost"
+                    "reconciler gave up orphaned sandbox as lost"
                 );
                 reconciler_metrics::rows_classified(
                     reason,
@@ -1791,6 +1816,12 @@ fn no_recorded_namespace(pod_namespace: &str, pod_name: &str) -> bool {
 }
 
 pub(crate) fn classify_pod_presence(pod: &SandboxPodView) -> PodPresenceStatus {
+    // Check preemption before deletion: Kueue sets `DisruptionTarget=True`
+    // (`TerminationByKueue`) and deletes the pod simultaneously, so a
+    // preempted pod is commonly observed with `deletionTimestamp` already set.
+    if pod.is_preempted() {
+        return PodPresenceStatus::Preempted;
+    }
     if pod.is_deleting() {
         return PodPresenceStatus::Unready;
     }
@@ -2229,14 +2260,25 @@ impl SubstrateActionSink {
         guard: &ClassifyGuard,
         pod_namespace: &str,
     ) -> Result<ClassifyOutcome, OrphanClassifyError> {
-        let Some(row) = orphan::mark_orphan_lost(
-            &mut tx,
-            sandbox_id,
-            ORPHAN_RECONCILER_STOP_LIFECYCLES,
-            &guard.store_guard(self.lost_idle_secs),
-        )
-        .await?
-        else {
+        let store_guard = guard.store_guard(self.lost_idle_secs);
+        let maybe_row = if guard.is_preempted() {
+            orphan::mark_orphan_preempted(
+                &mut tx,
+                sandbox_id,
+                ORPHAN_RECONCILER_STOP_LIFECYCLES,
+                &store_guard,
+            )
+            .await?
+        } else {
+            orphan::mark_orphan_lost(
+                &mut tx,
+                sandbox_id,
+                ORPHAN_RECONCILER_STOP_LIFECYCLES,
+                &store_guard,
+            )
+            .await?
+        };
+        let Some(row) = maybe_row else {
             tx.rollback().await?;
             return Ok(ClassifyOutcome::Deferred {
                 from_lifecycle: planned_from,
@@ -2254,22 +2296,27 @@ impl SubstrateActionSink {
         WarmPoolStore::delete_claimed_slots_for_retired_executions(&mut tx, &[sandbox_id]).await?;
         tx.commit().await?;
 
+        let event_reason = if guard.is_preempted() {
+            PREEMPTED_EVENT_REASON
+        } else {
+            LOST_EVENT_REASON
+        };
         let mut details = details_for_guard(guard)
             .with_from_state(row.from_lifecycle.as_str())
             .with_to_state("failed")
-            .reason(LOST_EVENT_REASON)
+            .reason(event_reason)
             .trigger(SandboxEventTrigger::System);
         if let Some(node_id) = row.active_node_id {
             details = details.source_node_id(node_id.to_string());
         }
         emit_lost_and_failed(sandbox_id, details, "orphaned_sandboxes");
-        // The terminated pod was read in `pod_namespace`, and the cleaner
-        // deletes in its own namespace only: it acts when that is where the
-        // pod was read, and only on the pod with the execution's recorded
+        // The terminated or preempted pod was read in `pod_namespace`, and the
+        // cleaner deletes in its own namespace only: it acts when that is where
+        // the pod was read, and only on the pod with the execution's recorded
         // UID. Otherwise the pod is left as it is.
         if let ClassifyGuard::PodName {
             uid,
-            gone: PodGone::Terminal,
+            gone: PodGone::Terminal | PodGone::Preempted,
             ..
         } = guard
             && let Some(cleaner) = &self.pod_cleaner
@@ -2281,7 +2328,7 @@ impl SubstrateActionSink {
                     "left a lost sandbox's terminated pod outside the namespace the reconciler deletes in"
                 );
             } else if let Some(uid) = uid {
-                self.delete_observed_pod(sandbox_id, guard, LOST_EVENT_REASON, Some(uid))
+                self.delete_observed_pod(sandbox_id, guard, event_reason, Some(uid))
                     .await;
             } else {
                 tracing::info!(
@@ -2480,9 +2527,10 @@ fn decide_disposition(
     } else if guard.lost_admitted() && row.lost_shape && !row.node_reports_copy {
         // Ahead of quarantine: a row nothing can restart, with no node or
         // local artifact holding it, is given up once it has been idle long
-        // enough, and until then it waits rather than taking a quarantine
-        // slot.
-        if row.lost_idle {
+        // enough (or immediately when Kubernetes/Kueue explicitly marked the
+        // pod preempted/evicted), and until then it waits rather than taking a
+        // quarantine slot.
+        if row.lost_idle || guard.is_preempted() {
             OrphanDisposition::MarkLost
         } else {
             OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)

@@ -451,3 +451,78 @@ async fn mark_orphan_lost_without_an_active_node_needs_no_report_from_any_node()
     }
     Ok(())
 }
+
+/// The preempted-pod SQL preserves every safety guard of `mark_orphan_lost`
+/// and drops only the `lost_idle` predicate.
+#[test]
+fn mark_orphan_preempted_sql_skips_only_lost_idle_guard() {
+    let uid = PodUid::parse(UID).expect("a pod UID");
+    let guard = guard("sbx-preempted", &uid);
+    let lost_sql = mark_orphan_lost_sql(&guard, false);
+    let preempted_sql = mark_orphan_lost_sql(&guard, true);
+
+    assert!(lost_sql.contains(&lost_idle_sql()));
+    assert!(!preempted_sql.contains(&lost_idle_sql()));
+
+    let lost_without_idle = lost_sql.replace(&format!("\n                AND {}", lost_idle_sql()), "");
+    assert_eq!(
+        preempted_sql, lost_without_idle,
+        "preempted SQL must differ from mark_orphan_lost only by omitting lost_idle"
+    );
+    assert!(preempted_sql.contains(&classify_guard_sql(&guard)));
+    assert!(preempted_sql.contains(&lost_shape_sql()));
+    assert!(preempted_sql.contains("creating_snapshot.state = 'creating'"));
+    assert!(preempted_sql.contains(&format!("FOR UPDATE OF {}", classify_guard_lock_sql(&guard))));
+}
+
+/// A recently active (non-idle) row is refused by `mark_orphan_lost` but
+/// marked `failed` immediately by `mark_orphan_preempted`, while all other
+/// safety guards (e.g. an in-flight `creating` snapshot) still block it.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_orphan_preempted_bypasses_only_idle_gate() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let uid = PodUid::parse(UID).expect("a pod UID");
+
+    // Non-idle candidate: `mark_orphan_lost` refuses, `mark_orphan_preempted` succeeds.
+    let candidate = insert_lost_candidate(pool).await?;
+    exec(
+        pool,
+        "UPDATE sandboxes SET last_command_at = NOW() WHERE id = $1 AND $2::uuid IS NOT NULL",
+        &candidate,
+    )
+    .await?;
+    let g = guard(&candidate.execution.pod_name, &uid);
+    let mut tx = pool.begin().await?;
+    assert!(
+        mark_orphan_lost(&mut *tx, candidate.sandbox_id, STOP, &g)
+            .await?
+            .is_none(),
+        "non-idle row must still wait under mark_orphan_lost"
+    );
+    let resolution = mark_orphan_preempted(&mut *tx, candidate.sandbox_id, STOP, &g)
+        .await?
+        .expect("preempted row transitions to failed immediately");
+    assert_eq!(resolution.from_lifecycle, SandboxLifecycle::Started);
+    tx.commit().await?;
+    assert_eq!(
+        row_state(pool, candidate.sandbox_id).await?.lifecycle,
+        "failed"
+    );
+
+    // An in-flight snapshot still blocks `mark_orphan_preempted`.
+    let snapshotting = insert_lost_candidate(pool).await?;
+    insert_snapshot(pool, snapshotting.sandbox_id, "creating").await?;
+    let g = guard(&snapshotting.execution.pod_name, &uid);
+    let mut tx = pool.begin().await?;
+    assert!(
+        mark_orphan_preempted(&mut *tx, snapshotting.sandbox_id, STOP, &g)
+            .await?
+            .is_none(),
+        "creating snapshot must still block mark_orphan_preempted"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
