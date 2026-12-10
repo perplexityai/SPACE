@@ -423,7 +423,7 @@ pub enum PodPresenceStatus {
     Present,
     TerminalSucceeded,
     TerminalFailed,
-    Preempted,
+    Preempted { terminal_failed: bool },
     Unready,
     Missing,
     Unknown,
@@ -1204,7 +1204,7 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                     report.pod_unready += 1;
                     (PodEvidence::TerminalFailed, PodGone::Terminal)
                 }
-                PodPresenceStatus::Preempted => {
+                PodPresenceStatus::Preempted { .. } => {
                     report.pod_unready += 1;
                     (PodEvidence::Preempted, PodGone::Preempted)
                 }
@@ -1442,7 +1442,7 @@ impl<P: PodPresence, S: OrphanActionSink> Reconciler<P, S> {
                 PodPresenceStatus::Missing
                 | PodPresenceStatus::TerminalSucceeded
                 | PodPresenceStatus::TerminalFailed
-                | PodPresenceStatus::Preempted => {}
+                | PodPresenceStatus::Preempted { .. } => {}
                 PodPresenceStatus::Unknown => {
                     report.pod_unknown += 1;
                     reconciler_metrics::rows_skipped("pod_presence_unknown", 1);
@@ -1820,7 +1820,9 @@ pub(crate) fn classify_pod_presence(pod: &SandboxPodView) -> PodPresenceStatus {
     // (`TerminationByKueue`) and deletes the pod simultaneously, so a
     // preempted pod is commonly observed with `deletionTimestamp` already set.
     if pod.is_preempted() {
-        return PodPresenceStatus::Preempted;
+        return PodPresenceStatus::Preempted {
+            terminal_failed: pod.phase() == Some("Failed") && pod_all_containers_terminated(pod),
+        };
     }
     if pod.is_deleting() {
         return PodPresenceStatus::Unready;
@@ -2220,6 +2222,71 @@ impl OrphanActionSink for SubstrateActionSink {
         };
         match plan.disposition {
             OrphanDisposition::MarkLost => {
+                if let ClassifyGuard::PodName {
+                    uid: Some(uid),
+                    gone: PodGone::Preempted,
+                    ..
+                } = &guard
+                    && let Some(cleaner) = &self.pod_cleaner
+                    && cleaner.namespace() == pod_namespace
+                {
+                    let from_lifecycle = plan.from_lifecycle;
+                    // Confirm preempted pod deletion outside any Postgres
+                    // transaction before retiring the execution as `failed`.
+                    // A transient delete failure leaves the row untouched so
+                    // the next sweep retries rather than stranding a running pod.
+                    tx.rollback().await?;
+                    if !self
+                        .delete_observed_pod(sandbox_id, &guard, PREEMPTED_EVENT_REASON, Some(uid))
+                        .await
+                    {
+                        return Ok(ClassifyOutcome::Deferred {
+                            from_lifecycle,
+                            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+                        });
+                    }
+
+                    // Re-plan in a fresh transaction after pod cleanup so a
+                    // concurrent lifecycle/execution change is still fenced.
+                    let mut finalize_tx = self.pool.begin().await?;
+                    let Some(final_plan) = plan_orphan_in_tx(
+                        &mut finalize_tx,
+                        sandbox_id,
+                        &guard,
+                        self.lost_idle_secs,
+                    )
+                    .await?
+                    else {
+                        finalize_tx.rollback().await?;
+                        return Ok(ClassifyOutcome::SkippedTerminal);
+                    };
+                    return match final_plan.disposition {
+                        OrphanDisposition::MarkLost => {
+                            self.write_lost(
+                                finalize_tx,
+                                sandbox_id,
+                                final_plan.from_lifecycle,
+                                &guard,
+                                pod_namespace,
+                            )
+                            .await
+                        }
+                        OrphanDisposition::Defer(reason) => {
+                            finalize_tx.rollback().await?;
+                            Ok(ClassifyOutcome::Deferred {
+                                from_lifecycle: final_plan.from_lifecycle,
+                                reason,
+                            })
+                        }
+                        _ => {
+                            finalize_tx.rollback().await?;
+                            Ok(ClassifyOutcome::Deferred {
+                                from_lifecycle: final_plan.from_lifecycle,
+                                reason: OrphanDeferReason::LostPlanChanged,
+                            })
+                        }
+                    };
+                }
                 self.write_lost(tx, sandbox_id, plan.from_lifecycle, &guard, pod_namespace)
                     .await
             }
@@ -2316,7 +2383,7 @@ impl SubstrateActionSink {
         // UID. Otherwise the pod is left as it is.
         if let ClassifyGuard::PodName {
             uid,
-            gone: PodGone::Terminal | PodGone::Preempted,
+            gone: gone @ (PodGone::Terminal | PodGone::Preempted),
             ..
         } = guard
             && let Some(cleaner) = &self.pod_cleaner
@@ -2328,8 +2395,11 @@ impl SubstrateActionSink {
                     "left a lost sandbox's terminated pod outside the namespace the reconciler deletes in"
                 );
             } else if let Some(uid) = uid {
-                self.delete_observed_pod(sandbox_id, guard, event_reason, Some(uid))
-                    .await;
+                // Preempted pods are already confirmed deleted before commit in `mark_lost`.
+                if matches!(gone, PodGone::Terminal) {
+                    self.delete_observed_pod(sandbox_id, guard, event_reason, Some(uid))
+                        .await;
+                }
             } else {
                 tracing::info!(
                     sandbox_id = %sandbox_id,

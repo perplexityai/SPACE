@@ -337,10 +337,15 @@ pub(crate) async fn pods_proven_absent<P: PodAbsenceProber>(
         match status {
             PodPresenceStatus::Missing
             | PodPresenceStatus::TerminalSucceeded
-            | PodPresenceStatus::TerminalFailed => {}
+            | PodPresenceStatus::TerminalFailed
+            | PodPresenceStatus::Preempted {
+                terminal_failed: true,
+            } => {}
             PodPresenceStatus::Present
             | PodPresenceStatus::Unready
-            | PodPresenceStatus::Preempted => {
+            | PodPresenceStatus::Preempted {
+                terminal_failed: false,
+            } => {
                 return Err(PodLessHold::PodPresent);
             }
             PodPresenceStatus::Unknown => return Err(PodLessHold::PodUnreadable),

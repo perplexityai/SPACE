@@ -1010,10 +1010,12 @@ fn classify_pod_presence_marks_preempted_pods_even_while_deleting() {
     }));
     assert_eq!(
         classify_pod_presence(&kueue_preempted),
-        PodPresenceStatus::Preempted
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        }
     );
 
-    // Failed/Evicted pod is also classified as Preempted even without container statuses.
+    // Failed/Evicted pod without container statuses is Preempted but not confirmed terminal_failed.
     let evicted = from_json(serde_json::json!({
         "metadata": {"name": "sbx-evicted"},
         "status": {
@@ -1023,7 +1025,36 @@ fn classify_pod_presence_marks_preempted_pods_even_while_deleting() {
     }));
     assert_eq!(
         classify_pod_presence(&evicted),
-        PodPresenceStatus::Preempted
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        }
+    );
+
+    // Failed/Evicted pod with all containers terminated is confirmed terminal_failed.
+    let evicted_terminal = from_json(serde_json::json!({
+        "metadata": {"name": "sbx-evicted-terminal"},
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted",
+            "containerStatuses": [{
+                "name": "sandbox",
+                "ready": false,
+                "restartCount": 0,
+                "image": "sandbox:test",
+                "imageID": "docker-pullable://sandbox@sha256:0000",
+                "state": {
+                    "terminated": {
+                        "exitCode": 137,
+                    }
+                }
+            }],
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&evicted_terminal),
+        PodPresenceStatus::Preempted {
+            terminal_failed: true,
+        }
     );
 
     // A normal deleting pod without a preemption signal stays Unready.
@@ -1118,12 +1149,17 @@ async fn preempted_pod_reconfirms_with_apiserver_and_marks_lost_on_first_sightin
     sink.resolve_on_action();
 
     let mut presence = ScriptedPresence::default();
-    presence
-        .cached
-        .insert(candidate.pod_name.clone(), PodPresenceStatus::Preempted);
+    presence.cached.insert(
+        candidate.pod_name.clone(),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
+    );
     presence.confirm.insert(
         (candidate.pod_namespace.clone(), candidate.pod_name.clone()),
-        PodPresenceStatus::Preempted,
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
     );
 
     let mut reconciler = Reconciler::new(lost_config(false, 5), presence, sink);
@@ -1140,9 +1176,12 @@ async fn preempted_pod_reconfirms_with_apiserver_and_marks_lost_on_first_sightin
     let sink = FakeSink::new(vec![alive.clone()]);
     sink.lose(alive.sandbox_id);
     let mut presence = ScriptedPresence::default();
-    presence
-        .cached
-        .insert(alive.pod_name.clone(), PodPresenceStatus::Preempted);
+    presence.cached.insert(
+        alive.pod_name.clone(),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
+    );
     presence.confirm.insert(
         (alive.pod_namespace.clone(), alive.pod_name.clone()),
         PodPresenceStatus::Present,
@@ -1151,4 +1190,75 @@ async fn preempted_pod_reconfirms_with_apiserver_and_marks_lost_on_first_sightin
     let report = reconciler.tick(Instant::now()).await;
     assert_eq!(report.lost, 0);
     assert!(reconciler.sink.lost_actions().is_empty());
+}
+
+/// A transient pod-delete failure on a preempted pod must NOT commit the
+/// sandbox as `failed`: it returns a retryable `Deferred` outcome so the next
+/// sweep retries, and once pod deletion succeeds it commits `failed`.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_lost_preempted_defers_on_transient_delete_failure_and_commits_on_success()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+    let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+        return Err("a missing-pod guard names its pod".into());
+    };
+    let guard = ClassifyGuard::PodName {
+        name: name.clone(),
+        uid: uid.clone(),
+        gone: PodGone::Preempted,
+    };
+
+    // First attempt: transient pod-delete failure defers without committing `failed`.
+    let failing_cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::TimedOut));
+    let failing_sink =
+        SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), failing_cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+    let deferred = failing_sink
+        .mark_lost(sandbox_id, guard.clone(), KUBERNETES_NAMESPACE)
+        .await?;
+    assert_eq!(
+        deferred,
+        ClassifyOutcome::Deferred {
+            from_lifecycle: SandboxLifecycle::Started,
+            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+        }
+    );
+    assert_eq!(failing_cleaner.calls(), vec![name.clone()]);
+    assert_eq!(failing_cleaner.expected_uids(), vec![uid.clone()]);
+    let lifecycle_after_failure: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(lifecycle_after_failure, "started");
+
+    // Second attempt: pod deletion succeeds and transitions the row to `failed`.
+    let ok_cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+    let ok_sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), ok_cleaner.clone())
+        .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+    let outcome = ok_sink
+        .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+        .await?;
+    assert!(
+        matches!(
+            outcome,
+            ClassifyOutcome::Lost {
+                from_lifecycle: SandboxLifecycle::Started
+            }
+        ),
+        "expected Lost after delete succeeded, got {outcome:?}"
+    );
+    assert_eq!(ok_cleaner.calls(), vec![name]);
+    assert_eq!(ok_cleaner.expected_uids(), vec![uid]);
+    let lifecycle_after_success: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(lifecycle_after_success, "failed");
+
+    Ok(())
 }

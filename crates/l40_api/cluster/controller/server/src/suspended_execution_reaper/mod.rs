@@ -632,7 +632,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                         }
                     }
                 }
-                PodPresenceStatus::TerminalFailed | PodPresenceStatus::Preempted => {
+                PodPresenceStatus::TerminalFailed | PodPresenceStatus::Preempted { .. } => {
                     report.pod_terminal_failed += 1;
                     OutcomeEvent::suspended_execution_reap(ReapOutcome::Skipped, mode)
                         .reason("pod_terminal_failed")
