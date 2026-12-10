@@ -537,20 +537,22 @@ impl KubernetesSubstrate {
         let mut select_outcome = select_outcome;
         if select_outcome.is_ok() {
             let fail = |message: String| SubstrateError::Failed { message };
-            let ok_uid = |p: &std::sync::Arc<SandboxPodView>| {
+            let ctx = "failed to query created sandbox pod placement";
+            let ok_live = |p: &std::sync::Arc<SandboxPodView>| {
                 !p.is_deleting() && !p.is_terminal() && p.uid() == pod_uid.as_deref()
             };
-            let post = match self.lookup_sandbox_pod(&pod_name) {
-                Some(p) if assigned_pod_node_name(&p).is_some() && ok_uid(&p) => Ok(Some(p)),
-                _ => fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
+            let post = match self
+                .read_sandbox_pod_settled_bounded(&pod_name, pod_uid.as_deref(), ctx)
+                .await
+            {
+                Ok(Some(p)) if assigned_pod_node_name(&p).is_some() => Ok(Some(p)),
+                Ok(Some(_)) => self
+                    .read_sandbox_pod_uncached_bounded(&pod_name)
                     .await
-                    .map(|p| p.filter(ok_uid))
-                    .map_err(|e| {
-                        fail(format!(
-                            "failed to query created sandbox pod placement: {e}"
-                        ))
-                    }),
-            };
+                    .map_err(|e| fail(format!("{ctx}: {e}"))),
+                other => other,
+            }
+            .map(|p| p.filter(ok_live));
             let g = execution.generation;
             let ex = pod_uid
                 .as_deref()
@@ -717,8 +719,23 @@ impl KubernetesSubstrate {
                 .await
                 {
                     Ok(()) => true,
-                    Err(delete_err) if classify_fenced_pod_delete_error(&delete_err).is_some() => {
+                    Err(delete_err)
+                        if classify_fenced_pod_delete_error(&delete_err)
+                            == Some(crate::FencedPodDeleteOutcome::NotFound) =>
+                    {
                         true
+                    }
+                    Err(delete_err)
+                        if classify_fenced_pod_delete_error(&delete_err)
+                            == Some(crate::FencedPodDeleteOutcome::PreconditionFailed) =>
+                    {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            error = %delete_err,
+                            "created pod UID precondition failed during creation cleanup — successor pod already occupies name"
+                        );
+                        false
                     }
                     Err(delete_err) => {
                         tracing::error!(

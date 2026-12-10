@@ -326,6 +326,7 @@ enum PodAfterFailure {
 enum CleanupDelete {
     Accepted,
     SupersededUid,
+    SupersededUidBeforeDb,
     Rejected,
     ContendedOwnership,
 }
@@ -455,11 +456,17 @@ impl ApiserverState {
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::LockContention)
 )]
-#[case::contention_with_superseded_uid_cleanup_stays_retryable(
+#[case::contention_with_superseded_uid_cleanup_is_demoted_and_keeps_successor(
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::SupersededUid,
-    ExpectedEnd::TornDown(ExpectedError::LockContention)
+    ExpectedEnd::TornDown(ExpectedError::Failed)
+)]
+#[case::contention_with_apiserver_first_superseded_uid_cleanup_is_demoted(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::SupersededUidBeforeDb,
+    ExpectedEnd::TornDown(ExpectedError::Failed)
 )]
 #[case::contention_with_rejected_cleanup_is_demoted(
     ReadinessFailure::LockContention,
@@ -590,7 +597,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     state.release_table_lock().await;
                     match cleanup_delete {
                         CleanupDelete::Accepted => kube_status(StatusCode::OK, "Success"),
-                        CleanupDelete::SupersededUid => {
+                        CleanupDelete::SupersededUid | CleanupDelete::SupersededUidBeforeDb => {
                             kube_status(StatusCode::CONFLICT, "Conflict")
                         }
                         CleanupDelete::Rejected | CleanupDelete::ContendedOwnership => {
@@ -798,6 +805,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostCreatePod {
     SupersededUid,
+    StaleSameUidDegradedWatch,
     TerminatingSameUid,
     TakenOverBySuspend,
     PreScheduledSupersededUid,
@@ -806,6 +814,7 @@ enum PostCreatePod {
 
 #[rstest::rstest]
 #[case::mismatched_uid(PostCreatePod::SupersededUid)]
+#[case::stale_same_uid_degraded_watch(PostCreatePod::StaleSameUidDegradedWatch)]
 #[case::terminating_same_uid(PostCreatePod::TerminatingSameUid)]
 #[case::taken_over_by_suspend(PostCreatePod::TakenOverBySuspend)]
 #[case::pre_scheduled_superseded_uid(PostCreatePod::PreScheduledSupersededUid)]
@@ -824,9 +833,20 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
         PostCreatePod::PreScheduledUnregisteredNode => Some("unregistered-worker"),
         _ => None,
     };
+    let pn0 = super::super::store::K8sStore::execution_pod_name(sid, 1);
+    let (pod_store, pod_indexes, _) =
+        super::super::sandbox_pod_view::seeded_sandbox_pod_cache(pre_node.is_none().then(|| {
+            let mut stale = running_pod(&pn0, sid, Some("worker-other"));
+            if post_pod != PostCreatePod::StaleSameUidDegradedWatch {
+                stale.metadata.uid = Some("stale-cache-uid".into());
+            }
+            stale
+        }));
+    let idx_for_ready = pod_indexes.client_pods.clone();
     let obs_pool = db.pool.clone();
     let on_ready: CallObserver = Arc::new(move || {
         let obs_pool = obs_pool.clone();
+        let idx_for_ready = idx_for_ready.clone();
         async move {
             if post_pod == PostCreatePod::TakenOverBySuspend {
                 sqlx::query(sql!(
@@ -836,6 +856,9 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
                 .execute(&obs_pool)
                 .await
                 .unwrap();
+            }
+            if post_pod == PostCreatePod::StaleSameUidDegradedWatch {
+                idx_for_ready.mark_watch_error();
             }
         }
         .boxed()
@@ -868,7 +891,10 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
                 }
                 Method::GET if p.as_deref().map(pod_path).as_ref() == Some(&req.path) => {
                     let pn = p.unwrap();
-                    let pod = if st2.gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let prev_gets = st2.gets.fetch_add(1, Ordering::SeqCst);
+                    let pod = if prev_gets == 0
+                        && post_pod != PostCreatePod::StaleSameUidDegradedWatch
+                    {
                         running_pod(&pn, sid, pre_node.or(Some(WORKER_NODE)))
                     } else {
                         st2.sup_gets.fetch_add(1, Ordering::SeqCst);
@@ -880,7 +906,8 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
                             .unwrap();
                         }
                         match post_pod {
-                            PostCreatePod::SupersededUid => {
+                            PostCreatePod::SupersededUid
+                            | PostCreatePod::StaleSameUidDegradedWatch => {
                                 let mut sp = running_pod(&pn, sid, Some("worker-other"));
                                 sp.metadata.uid = Some("superseded-uid".into());
                                 sp
@@ -915,7 +942,6 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     let mut other_node = worker_node();
     other_node.metadata.name = Some("worker-other".into());
     other_node.metadata.uid = Some("worker-other-uid".into());
-    let pn0 = super::super::store::K8sStore::execution_pod_name(sid, 1);
     let mut sub = substrate_with_inventory_caches_and_pool(
         Vec::new(),
         vec![worker_node(), other_node],
@@ -926,21 +952,27 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     sub.k8s.sandbox_proxy_port = worker.port;
     sub.budgets = test_create_budgets(sub.budgets);
     if pre_node.is_none() {
-        let mut stale = running_pod(&pn0, sid, Some("worker-other"));
-        stale.metadata.uid = Some("stale-cache-uid".into());
-        sub.pod_store = super::super::sandbox_pod_view::seeded_sandbox_pod_cache([stale]).0;
+        let expected_cached_uid = if post_pod == PostCreatePod::StaleSameUidDegradedWatch {
+            format!("{pn0}-uid")
+        } else {
+            "stale-cache-uid".to_owned()
+        };
+        sub.pod_store = pod_store;
+        sub.pod_client_index = pod_indexes.client_pods;
         sub.pod_reflector_ready.mark_ready();
         assert_eq!(
             sub.lookup_sandbox_pod(&pn0)
-                .and_then(|p| p.uid().map(str::to_owned))
-                .as_deref(),
-            Some("stale-cache-uid")
+                .and_then(|p| p.uid().map(str::to_owned)),
+            Some(expected_cached_uid)
         );
     }
 
     let tref = inputs.template_ref();
     let mut req = inputs.create_request(sid, &tref);
-    req.wait_until_ready = post_pod == PostCreatePod::TakenOverBySuspend;
+    req.wait_until_ready = matches!(
+        post_pod,
+        PostCreatePod::TakenOverBySuspend | PostCreatePod::StaleSameUidDegradedWatch
+    );
     let res = sub.create_execution(req).await;
     let db_node = pplx_space_sandbox_store::get(&db.pool, sid)
         .await?
@@ -952,6 +984,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     assert_eq!(sub.cancel_tracker.current_count(), 0);
     let expected = match post_pod {
         PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
+        PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 1, 1),
         PostCreatePod::PreScheduledSupersededUid => {
             assert_eq!(
                 cur.and_then(|r| r.pod_uid.map(|u| u.to_string()))
