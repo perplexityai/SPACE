@@ -7,7 +7,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -101,6 +101,26 @@ pub enum NetworkPolicyValidationError {
     InvalidForwardTargetPathPrefix,
     #[error("forward rule is missing its target")]
     MissingForwardTarget,
+    #[error("forward rules require tls_interception=on")]
+    ForwardRulesRequireTlsInterception,
+    #[error("forward-rule destination path_prefix is not supported")]
+    ForwardRuleDestinationPathPrefixUnsupported,
+    #[error("forward-rule destination '{0}' is not allowed by the policy")]
+    ForwardRuleDestinationNotAllowed(String),
+    #[error("forward-rule rule_id must not be empty")]
+    InvalidForwardRuleId,
+    #[error("forward-rule rule_id '{0}' is not unique")]
+    DuplicateForwardRuleId(String),
+    #[error("more than one forward rule names destination '{0}'")]
+    DuplicateForwardRuleDestination(String),
+    #[error("forward-rule target '{0}' is also a forwarded destination")]
+    ForwardRuleTargetIsDestination(String),
+    #[error("forward-rule destination '{0}' also has a network-credential rule")]
+    ForwardRuleDestinationHasCredentialRule(String),
+    #[error("forward-rule destination '{0}' is exempt from TLS interception")]
+    ForwardRuleDestinationExempt(String),
+    #[error("forward rules cannot be combined with address or CIDR TLS interception exemptions")]
+    ForwardRulesWithAddressExemption,
 }
 
 impl From<IpCidrParseError> for NetworkPolicyValidationError {
@@ -382,13 +402,15 @@ impl<'de> Deserialize<'de> for NetworkPolicyV1 {
             &mut value.network_credential_rules,
         )
         .map_err(de::Error::custom)?;
-        Ok(Self {
+        let mut policy = Self {
             version: value.version,
             egress: value.egress,
             tls_interception: value.tls_interception,
             network_credential_rules: value.network_credential_rules,
             tls_interception_exemptions: value.tls_interception_exemptions,
-        })
+        };
+        validate_egress_forward_rules(&mut policy).map_err(de::Error::custom)?;
+        Ok(policy)
     }
 }
 
@@ -869,30 +891,128 @@ fn validate_network_credential_policy(
         if rule.credential_header_bindings.is_empty() {
             return Err(NetworkPolicyValidationError::InvalidNetworkCredentialHeaderCount);
         }
-        for binding in &mut rule.credential_header_bindings {
-            let name = http::HeaderName::from_bytes(binding.header_name.as_bytes())
-                .map_err(|_| NetworkPolicyValidationError::InvalidNetworkCredentialHeaderName)?;
-            let name = name.as_str().to_owned();
-            if is_reserved_network_credential_header(&name) {
-                return Err(
-                    NetworkPolicyValidationError::ReservedNetworkCredentialHeaderName(name),
-                );
-            }
-            binding.header_name = name;
-        }
-        rule.credential_header_bindings.sort_unstable();
-        if rule
-            .credential_header_bindings
-            .windows(2)
-            .any(|bindings| match bindings {
-                [first, second] => first.header_name == second.header_name,
-                _ => false,
-            })
-        {
-            return Err(NetworkPolicyValidationError::InvalidNetworkCredentialHeaderName);
-        }
+        normalize_credential_header_bindings(&mut rule.credential_header_bindings)?;
     }
     Ok(())
+}
+
+/// Lowercases and sorts header names, refusing reserved and repeated names.
+fn normalize_credential_header_bindings(
+    bindings: &mut [CredentialHeaderBindingV1],
+) -> Result<(), NetworkPolicyValidationError> {
+    for binding in bindings.iter_mut() {
+        let name = http::HeaderName::from_bytes(binding.header_name.as_bytes())
+            .map_err(|_| NetworkPolicyValidationError::InvalidNetworkCredentialHeaderName)?;
+        let name = name.as_str().to_owned();
+        if is_reserved_network_credential_header(&name) {
+            return Err(NetworkPolicyValidationError::ReservedNetworkCredentialHeaderName(name));
+        }
+        binding.header_name = name;
+    }
+    bindings.sort_unstable();
+    if bindings.windows(2).any(|pair| match pair {
+        [first, second] => first.header_name == second.header_name,
+        _ => false,
+    }) {
+        return Err(NetworkPolicyValidationError::InvalidNetworkCredentialHeaderName);
+    }
+    Ok(())
+}
+
+/// Checks forward rules against the rest of the policy. A policy without
+/// rules returns at once, so existing policies decode exactly as before.
+fn validate_egress_forward_rules(
+    policy: &mut NetworkPolicyV1,
+) -> Result<(), NetworkPolicyValidationError> {
+    if policy.egress.forward_rules.is_empty() {
+        return Ok(());
+    }
+    if policy.tls_interception != TlsInterception::On {
+        return Err(NetworkPolicyValidationError::ForwardRulesRequireTlsInterception);
+    }
+    // Address exemptions select the relay path at TCP admission, before the
+    // gateway could see which host a request names.
+    if policy.tls_interception_exemptions.iter().any(|exemption| {
+        matches!(
+            exemption,
+            EgressDestinationV1::Ip(_) | EgressDestinationV1::Cidr(_)
+        )
+    }) {
+        return Err(NetworkPolicyValidationError::ForwardRulesWithAddressExemption);
+    }
+    let mut rule_ids = BTreeSet::new();
+    let mut destinations = BTreeSet::new();
+    for rule in &policy.egress.forward_rules {
+        if rule.rule_id.is_empty() {
+            return Err(NetworkPolicyValidationError::InvalidForwardRuleId);
+        }
+        if !rule_ids.insert(rule.rule_id.as_str()) {
+            return Err(NetworkPolicyValidationError::DuplicateForwardRuleId(
+                rule.rule_id.clone(),
+            ));
+        }
+        let host = &rule.destination.exact_host;
+        if rule.destination.path_prefix.is_some() {
+            return Err(NetworkPolicyValidationError::ForwardRuleDestinationPathPrefixUnsupported);
+        }
+        if !policy_resolves_domain(policy, host) {
+            return Err(
+                NetworkPolicyValidationError::ForwardRuleDestinationNotAllowed(host.to_string()),
+            );
+        }
+        if !destinations.insert((host.as_str(), rule.destination.port)) {
+            return Err(
+                NetworkPolicyValidationError::DuplicateForwardRuleDestination(format!(
+                    "{host}:{}",
+                    rule.destination.port
+                )),
+            );
+        }
+        if policy
+            .network_credential_rules
+            .iter()
+            .any(|credential| credential.destination.exact_host == *host)
+        {
+            return Err(
+                NetworkPolicyValidationError::ForwardRuleDestinationHasCredentialRule(
+                    host.to_string(),
+                ),
+            );
+        }
+        if policy
+            .tls_interception_exemptions
+            .iter()
+            .any(|exemption| exemption.matches_domain_name(host))
+        {
+            return Err(NetworkPolicyValidationError::ForwardRuleDestinationExempt(
+                host.to_string(),
+            ));
+        }
+    }
+    if let Some(rule) = policy.egress.forward_rules.iter().find(|rule| {
+        destinations
+            .iter()
+            .any(|(host, _)| *host == rule.target.host.as_str())
+    }) {
+        return Err(
+            NetworkPolicyValidationError::ForwardRuleTargetIsDestination(
+                rule.target.host.to_string(),
+            ),
+        );
+    }
+    for rule in &mut policy.egress.forward_rules {
+        normalize_credential_header_bindings(&mut rule.credential_header_bindings)?;
+    }
+    Ok(())
+}
+
+/// Whether reserved DNS would answer for `domain`: any name not denied under
+/// default allow, and only an explicitly allowed one under default deny.
+fn policy_resolves_domain(policy: &NetworkPolicyV1, domain: &DomainName) -> bool {
+    match policy.default_action() {
+        EgressDefaultAction::Allow => !policy.denies_domain(domain),
+        EgressDefaultAction::Deny => policy.explicitly_allows_domain_name(domain),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1219,7 +1339,7 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        EgressPolicyV1::new(default_action, allow, deny)
+        let mut policy = EgressPolicyV1::new(default_action, allow, deny)
             .map(|mut egress| {
                 egress.forward_rules = forward_rules;
                 Self {
@@ -1230,7 +1350,14 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                     tls_interception_exemptions,
                 }
             })
-            .map_err(NetworkPolicyProtoError::from_validation_error)
+            .map_err(NetworkPolicyProtoError::from_validation_error)?;
+        validate_egress_forward_rules(&mut policy).map_err(|error| {
+            NetworkPolicyProtoError::InvalidEgressForwardRule {
+                index: 0,
+                message: error.to_string(),
+            }
+        })?;
+        Ok(policy)
     }
 }
 
@@ -1262,12 +1389,7 @@ impl From<&NetworkPolicyV1> for proto::NetworkPolicyV1 {
                 .iter()
                 .map(Into::into)
                 .collect(),
-            egress_forward_rules: policy
-                .egress
-                .forward_rules
-                .iter()
-                .map(Into::into)
-                .collect(),
+            egress_forward_rules: policy.egress.forward_rules.iter().map(Into::into).collect(),
         }
     }
 }
