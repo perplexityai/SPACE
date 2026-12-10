@@ -669,7 +669,7 @@ impl KubernetesSubstrate {
                 };
                 let g = execution.generation;
                 use crate::store::PodTrackingCleanup as C;
-                match self
+                let execution_changed = match self
                     .store
                     .forget_created_pod_tracking(
                         sandbox_uuid,
@@ -680,7 +680,9 @@ impl KubernetesSubstrate {
                     )
                     .await
                 {
-                    Ok(C::Retired | C::ExecutionChanged) => {}
+                    Ok(cleanup @ (C::Retired | C::ExecutionChanged)) => {
+                        matches!(cleanup, C::ExecutionChanged)
+                    }
                     Ok(C::Deferred(_)) => return bail(cancel_guard, err),
                     Ok(C::Unmatched) => {
                         let r = self
@@ -690,12 +692,13 @@ impl KubernetesSubstrate {
                         if !r.unwrap_or(false) {
                             return bail(cancel_guard, err);
                         }
+                        false
                     }
                     Err(e) => {
                         tracing::warn!(%sandbox_id, generation = g, error = %e, "failed to retire pod tracking before creation cleanup");
                         return bail(cancel_guard, err);
                     }
-                }
+                };
                 // Cleanup runs after the budget already expired, but it is NOT
                 // response-margin-critical: the binding upstream cut is the
                 // node-RPC channel timeout (which doesn't bound this kube
@@ -751,11 +754,14 @@ impl KubernetesSubstrate {
                 // even accepted, nothing is removing this pod, so `err` must
                 // not tell the caller to retry: `create` mints a fresh
                 // `SandboxId`, so the retry buys a second sandbox and leaves
-                // this one orphaned with no cleanup pending. An accepted
-                // delete puts the pod on a path to removal and the row is
-                // deleted below, so a contention abort stays retryable there —
-                // which is the common case and the one the bound needs.
-                if pod_cleanup_accepted {
+                // this one orphaned with no cleanup pending. Likewise, when
+                // `forget_created_pod_tracking` observed `ExecutionChanged`, a
+                // successor already owns the active execution row so the
+                // caller won't delete the sandbox row. An accepted delete after
+                // retiring this attempt's execution puts the pod on a path to
+                // removal and lets the caller delete the unclaimed sandbox row,
+                // keeping a contention abort retryable in the common case.
+                if pod_cleanup_accepted && !execution_changed {
                     return Err(err);
                 }
                 return Err(err.demoted_after_side_effect());

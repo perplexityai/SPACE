@@ -326,9 +326,20 @@ enum PodAfterFailure {
 enum CleanupDelete {
     Accepted,
     SupersededUid,
+    SupersededUidAccepted,
+    SupersededUidNotFound,
     SupersededUidBeforeDb,
     Rejected,
     ContendedOwnership,
+}
+
+impl CleanupDelete {
+    fn records_successor_uid(self) -> bool {
+        matches!(
+            self,
+            Self::SupersededUid | Self::SupersededUidAccepted | Self::SupersededUidNotFound
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -460,6 +471,18 @@ impl ApiserverState {
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::SupersededUid,
+    ExpectedEnd::TornDown(ExpectedError::Failed)
+)]
+#[case::contention_with_superseded_uid_and_accepted_delete_is_demoted(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::SupersededUidAccepted,
+    ExpectedEnd::TornDown(ExpectedError::Failed)
+)]
+#[case::contention_with_superseded_uid_and_not_found_delete_is_demoted(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::SupersededUidNotFound,
     ExpectedEnd::TornDown(ExpectedError::Failed)
 )]
 #[case::contention_with_apiserver_first_superseded_uid_cleanup_is_demoted(
@@ -596,7 +619,12 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 Method::DELETE if Some(&request.path) == at_pod.as_ref() => {
                     state.release_table_lock().await;
                     match cleanup_delete {
-                        CleanupDelete::Accepted => kube_status(StatusCode::OK, "Success"),
+                        CleanupDelete::Accepted | CleanupDelete::SupersededUidAccepted => {
+                            kube_status(StatusCode::OK, "Success")
+                        }
+                        CleanupDelete::SupersededUidNotFound => {
+                            kube_status(StatusCode::NOT_FOUND, "NotFound")
+                        }
                         CleanupDelete::SupersededUid | CleanupDelete::SupersededUidBeforeDb => {
                             kube_status(StatusCode::CONFLICT, "Conflict")
                         }
@@ -629,7 +657,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                                 && !matches!(cleanup_delete, CleanupDelete::ContendedOwnership)
                             {
                                 acq_state.release_table_lock().await;
-                                if matches!(cleanup_delete, CleanupDelete::SupersededUid) {
+                                if cleanup_delete.records_successor_uid() {
                                     pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
                                         &acq_pool,
                                         sandbox_id,
@@ -778,7 +806,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     .and_then(|b| b["preconditions"]["uid"].as_str()),
                 Some(format!("{pod_name}-uid").as_str())
             );
-            if matches!(cleanup_delete, CleanupDelete::SupersededUid) {
+            if cleanup_delete.records_successor_uid() {
                 assert_eq!(
                     (
                         active,
