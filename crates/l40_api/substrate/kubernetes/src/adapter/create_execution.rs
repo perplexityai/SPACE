@@ -550,7 +550,7 @@ impl KubernetesSubstrate {
                     .read_sandbox_pod_uncached_bounded(&pod_name)
                     .await
                     .map_err(|e| fail(format!("{ctx}: {e}"))),
-                other => other,
+                other => other.map_err(|e| fail(e.to_string())),
             }
             .map(|p| p.filter(ok_live));
             let g = execution.generation;

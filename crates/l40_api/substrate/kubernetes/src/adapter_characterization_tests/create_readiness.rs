@@ -806,6 +806,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
 enum PostCreatePod {
     SupersededUid,
     StaleSameUidDegradedWatch,
+    PostGetUnavailableDeleteConflict,
     TerminatingSameUid,
     TakenOverBySuspend,
     PreScheduledSupersededUid,
@@ -815,6 +816,7 @@ enum PostCreatePod {
 #[rstest::rstest]
 #[case::mismatched_uid(PostCreatePod::SupersededUid)]
 #[case::stale_same_uid_degraded_watch(PostCreatePod::StaleSameUidDegradedWatch)]
+#[case::post_get_unavailable_delete_conflict(PostCreatePod::PostGetUnavailableDeleteConflict)]
 #[case::terminating_same_uid(PostCreatePod::TerminatingSameUid)]
 #[case::taken_over_by_suspend(PostCreatePod::TakenOverBySuspend)]
 #[case::pre_scheduled_superseded_uid(PostCreatePod::PreScheduledSupersededUid)]
@@ -898,6 +900,12 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
                         running_pod(&pn, sid, pre_node.or(Some(WORKER_NODE)))
                     } else {
                         st2.sup_gets.fetch_add(1, Ordering::SeqCst);
+                        if post_pod == PostCreatePod::PostGetUnavailableDeleteConflict {
+                            return kube_status(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "ServiceUnavailable",
+                            );
+                        }
                         if post_pod == PostCreatePod::PreScheduledSupersededUid {
                             pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
                                 &pool2, sid, 1, Some("successor-uid"), Some("10.0.0.55"),
