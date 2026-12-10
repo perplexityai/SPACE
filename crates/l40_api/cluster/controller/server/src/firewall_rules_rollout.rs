@@ -55,20 +55,23 @@
 //! writes the rollout's phase only to complete it: every rolling tick, once
 //! every saved target is done or pending on a removed node, or, with
 //! [`Config::offline_skip_after`], unissued on a node offline past it within
-//! the store's budget and outage floor, [`complete_rollout`] finishes it and
+//! the store's budget and outage floor, or on one already gone when the
+//! rollout started whose Node has left the live Node list the tick read,
+//! outside them, [`complete_rollout`] finishes it and
 //! adopts its revision, moving the other live workers not on it yet to it and
 //! queuing their wakeups with [`RevivingWakeup`]. An abort moves each target
 //! still on the rollout's revision to the adopted one, if there is one, and
 //! queues the workers' wakeups itself, reviving held ones, since no check
 //! follows to ask them.
 //!
-//! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
-//! allows: no production pacing, lease or check policy is approved. Before
-//! anything enables it, every reader and rollback target of the queue must
+//! It runs only where [`settings::ENABLED_ENV`] turns it on, which only test
+//! and experimental clusters do: no production pacing, lease or check policy
+//! is approved. Before anything enables it, every reader and rollback target of the queue must
 //! decode the reason ([`ReconcileReason::FirewallRulesChanged`]), which the
 //! API's abort queues as well, for nodes this loop issued to, and the control
 //! plane must be disposable.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -239,7 +242,15 @@ const fn ending(step: &Step) -> Ending {
 /// Lease what the unfinished rollout has due, handle it and end every lease
 /// taken, as the module docs say; a rolling tick then tries to complete it.
 /// Empty when nothing was leased.
-pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>, DbError> {
+///
+/// A rolling tick reads `live_nodes`, the cluster's live Kubernetes Node
+/// names, `None` when unknown, just before it tries, and completion judges
+/// dormant targets by them.
+pub(crate) async fn tick(
+    pool: &PgPool,
+    config: &Config,
+    live_nodes: impl FnOnce() -> Option<HashSet<String>>,
+) -> Result<Vec<Handled>, DbError> {
     let mut conn = pool.acquire().await.map_err(DbError::from)?;
     let Some((rollout, phase)) = unfinished_rollout(&mut *conn).await? else {
         return Ok(Vec::new());
@@ -334,7 +345,14 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
         });
     }
     if !canary {
-        complete(&mut conn, rollout, config.offline_skip_after).await;
+        let live_nodes: Option<Vec<String>> = live_nodes().map(Vec::from_iter);
+        complete(
+            &mut conn,
+            rollout,
+            config.offline_skip_after,
+            live_nodes.as_deref(),
+        )
+        .await;
     }
     Ok(handled)
 }
@@ -348,30 +366,50 @@ async fn complete(
     conn: &mut PgConnection,
     rollout: RolloutId,
     offline_skip_after: Option<Duration>,
+    live_nodes: Option<&[String]>,
 ) {
-    let completion = match all_targets_done(&mut *conn, rollout, offline_skip_after).await {
-        Ok(true) => complete_rollout(conn, rollout, offline_skip_after, &mut RevivingWakeup).await,
-        Ok(false) => return,
-        Err(error) => Err(error.into()),
-    };
+    let completion =
+        match all_targets_done(&mut *conn, rollout, offline_skip_after, live_nodes).await {
+            Ok(true) => {
+                complete_rollout(
+                    conn,
+                    rollout,
+                    offline_skip_after,
+                    live_nodes,
+                    &mut RevivingWakeup,
+                )
+                .await
+            }
+            Ok(false) => return,
+            Err(error) => Err(error.into()),
+        };
     match completion {
         Ok(Completion::Completed {
             revision,
             previous,
             skipped_offline: 0,
+            skipped_dormant,
         }) => {
-            tracing::info!(%rollout, %revision, %previous, "firewall rules rollout completed");
+            tracing::info!(
+                %rollout,
+                %revision,
+                %previous,
+                skipped_dormant,
+                "firewall rules rollout completed"
+            );
         }
         Ok(Completion::Completed {
             revision,
             previous,
             skipped_offline,
+            skipped_dormant,
         }) => {
             tracing::warn!(
                 %rollout,
                 %revision,
                 %previous,
                 skipped_offline,
+                skipped_dormant,
                 "firewall rules rollout completed, skipping unissued targets whose nodes were offline past the cutoff; they proved nothing"
             );
         }
@@ -520,22 +558,27 @@ pub(crate) async fn report(pool: &PgPool) {
 /// Tick under `config` until `shutdown`. With no config, wait for shutdown
 /// without touching the database. Leader-only: `run_reconcilers` starts it
 /// once elected (or on the single replica election skips) and stops it with
-/// the lease.
-pub(crate) async fn run(config: Option<Config>, pool: PgPool, shutdown: CancellationToken) {
+/// the lease. Each rolling tick reads `live_nodes` ([`tick`]).
+pub(crate) async fn run(
+    config: Option<Config>,
+    pool: PgPool,
+    live_nodes: impl Fn() -> Option<HashSet<String>>,
+    shutdown: CancellationToken,
+) {
     let Some(config) = config else {
         tracing::info!("the firewall rules rollout controller is off; waiting for shutdown");
         shutdown.cancelled().await;
         return;
     };
     let period = config.tick.max(MIN_TICK);
-    let (pool, config) = (&pool, &config);
+    let (pool, config, live_nodes) = (&pool, &config, &live_nodes);
     // Apart, so a slow read can't hold a tick back, nor a slow tick a report.
     tokio::join!(
         every(period, &shutdown, || report(pool)),
         // A dropped tick's transaction rolls back, and its remaining leases
         // lapse.
         every(period, &shutdown, move || async move {
-            if let Err(error) = tick(pool, config).await {
+            if let Err(error) = tick(pool, config, live_nodes).await {
                 tracing::warn!(%error, "a firewall rules rollout tick failed; retrying next tick");
             }
         }),

@@ -39,6 +39,35 @@
 //! A `nodes` row in the `deleted` state that hasn't been deleted yet is
 //! registered here, as [`crate::removed`] judges it, so its target can be
 //! skipped as offline and counts against the budget.
+//!
+//! A dormant target ([`dormant`]) is one whose node was already gone when the
+//! rollout started and has left Kubernetes since: unissued, on a
+//! Kubernetes-managed node that's unfenced, offline now, offline past the
+//! cutoff at the rollout's `created_at`, and whose Node is missing from the
+//! controller's live Node list, the inventory trigger fanout dead-letters
+//! wakes by. Kubernetes deletes a Node when its instance is terminated, or
+//! an operator deletes it; a partition, an API server or status outage, a
+//! kubelet stall or a revision that cuts nodes off leaves the Node in place,
+//! Ready or not, so none of them makes a target dormant, unless something
+//! later replaces those nodes and deletes their Nodes, at which point they
+//! are gone. Registrations of replaced workers pile up as dormant targets,
+//! more of them than the budget or the floor allows on a cluster that has
+//! replaced many workers, so completion skips them outside both guards,
+//! which judge only the other targets.
+//!
+//! The list is judged fail-closed: unknown (the Node cache hasn't listed
+//! yet) or empty (a real cluster always has Nodes, so an empty list can't be
+//! right), it makes no target dormant. A cache that stops seeing events while
+//! non-empty isn't detected; a worker whose Node it misses is still dormant
+//! only until its node-ctl publishes a status, and one skipped before then is
+//! in the position of one that returns just after completion: its target is
+//! moved to the adopted revision and woken, and node-ctl's refetch applies
+//! it. Being offline past the cutoff before the start keeps a worker that
+//! went dark during the rollout under the guards, even if its Node leaves
+//! meanwhile. A dormant node that comes back and publishes a status while the
+//! rollout runs is online, so it's leased, issued and checked as any other.
+
+use pplx_space_node_model::NODE_MANAGED_BY_K8S;
 
 use crate::removed::unfenced;
 
@@ -74,9 +103,45 @@ pub(crate) fn offline_past_cutoff(item: &str, cutoff_secs: &str, clock: &str) ->
     )
 }
 
+/// The common table expression [`dormant`] reads the live Node names from:
+/// `names`, an SQL expression for them as `text[]`, NULL or empty for
+/// unknown. One row per name, so a lookup is a hashed anti-join rather than a
+/// scan of the array per target.
+pub(crate) fn live_nodes_cte(names: &str) -> String {
+    format!("live_nodes AS (SELECT unnest({names}::text[]) AS name)")
+}
+
+/// SQL predicate over the rollout item aliased `item`: it's dormant, by the
+/// module docs' rule, with `cutoff_secs` (an SQL expression for a whole
+/// number of seconds, NULL for never) and `clock`, for a statement that
+/// opens with [`live_nodes_cte`]. Phase isn't judged.
+pub(crate) fn dormant(item: &str, cutoff_secs: &str, clock: &str) -> String {
+    let unfenced = unfenced("dn_n");
+    format!(
+        "({item}.issued_at IS NULL
+          AND EXISTS (SELECT 1 FROM live_nodes)
+          AND EXISTS (
+             SELECT 1
+             FROM nodes dn_n
+             JOIN firewall_rules_rollouts dn_r ON dn_r.id = {item}.rollout_id
+             JOIN node_k8s dn_k ON dn_k.node_id = dn_n.id
+             LEFT JOIN node_status_snapshots dn_s ON dn_s.node_id = dn_n.id
+             WHERE dn_n.id = {item}.node_id
+               AND dn_n.managed_by = '{NODE_MANAGED_BY_K8S}'
+               AND {unfenced}
+               AND NOT EXISTS (SELECT 1 FROM live_nodes dn_l WHERE dn_l.name = dn_k.k8s_node_name)
+               AND NOT coalesce(dn_s.reachable AND dn_s.stale_after > {clock}, false)
+               AND coalesce(dn_s.stale_after, dn_n.created_at)
+                       + make_interval(secs => {cutoff_secs}::bigint)
+                   <= dn_r.created_at))"
+    )
+}
+
 /// SQL predicate: rollout `rollout`'s guards let completion skip its pending
 /// (`pending`, an SQL expression for that phase) targets offline past
-/// `cutoff_secs` at `clock`. See the module docs.
+/// `cutoff_secs` at `clock`. Its dormant pending targets ([`dormant`],
+/// for a statement that opens with [`live_nodes_cte`]) are left out of both
+/// guards. See the module docs.
 pub(crate) fn offline_skip_allowed(
     rollout: &str,
     pending: &str,
@@ -84,6 +149,7 @@ pub(crate) fn offline_skip_allowed(
     clock: &str,
 ) -> String {
     let offline = offline_past_cutoff("g", cutoff_secs, clock);
+    let dormant = dormant("g", cutoff_secs, clock);
     let (online_unfenced, registered_unfenced) = (unfenced("og_n"), unfenced("og_r"));
     format!(
         "(SELECT count(*) FILTER (WHERE g.phase = {pending} AND {offline})
@@ -102,6 +168,7 @@ pub(crate) fn offline_skip_allowed(
                          WHERE og_r.id = g.node_id
                            AND {registered_unfenced}))
          FROM firewall_rules_rollout_items g
-         WHERE g.rollout_id = {rollout})"
+         WHERE g.rollout_id = {rollout}
+           AND NOT (g.phase = {pending} AND {dormant}))"
     )
 }

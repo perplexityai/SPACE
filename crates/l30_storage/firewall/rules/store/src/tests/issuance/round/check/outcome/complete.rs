@@ -75,7 +75,7 @@ async fn completion_with(
     wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     let mut conn = pool.acquire().await.map_err(DbError::from)?;
-    complete_rollout(&mut conn, rollout, None, wakeup).await
+    complete_rollout(&mut conn, rollout, None, None, wakeup).await
 }
 
 fn spawn_completion(
@@ -208,7 +208,7 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
     for _ in 0..2 {
         let (rollout, _) = rollout_with(&db.pool, "rolling", &[Fate::Done]).await?;
         let revision = RevisionId(revision_of(&db.pool, rollout).await?);
-        assert!(all_targets_done(&db.pool, rollout, None).await?);
+        assert!(all_targets_done(&db.pool, rollout, None, None).await?);
         updated_by_operator(&db.pool, rollout).await?;
         let (_, delivery) = snapshot(&db.pool).await?;
         let (.., generation, _) = header(&db.pool, rollout).await?;
@@ -218,7 +218,8 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
             Completion::Completed {
                 revision,
                 previous,
-                skipped_offline: 0
+                skipped_offline: 0,
+                skipped_dormant: 0,
             }
         );
         assert_eq!(
@@ -390,7 +391,7 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
         assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fate:?} {node:?}");
 
         assert!(
-            all_targets_done(&db.pool, rollout, None).await?,
+            all_targets_done(&db.pool, rollout, None, None).await?,
             "{fate:?} {node:?}"
         );
         assert_eq!(
@@ -398,7 +399,8 @@ async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
             Completion::Completed {
                 revision,
                 previous: AdoptedRevision::Revision(previous),
-                skipped_offline: 0
+                skipped_offline: 0,
+                skipped_dormant: 0,
             },
             "{fate:?} {node:?}"
         );
@@ -456,14 +458,14 @@ async fn an_unfenced_terminating_target_is_skipped_once_fenced() -> TestResult {
     let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, Fate::Issued]).await?;
     let node = leased[1].node_id;
     Node::Unfenced.apply(&db.pool, node).await?;
-    assert!(!all_targets_done(&db.pool, rollout, None).await?);
+    assert!(!all_targets_done(&db.pool, rollout, None, None).await?);
     assert_eq!(
         completion(&db.pool, rollout).await?,
         Completion::NotComplete
     );
 
     Node::Fenced.apply(&db.pool, node).await?;
-    assert!(all_targets_done(&db.pool, rollout, None).await?);
+    assert!(all_targets_done(&db.pool, rollout, None, None).await?);
     assert!(matches!(
         completion(&db.pool, rollout).await?,
         Completion::Completed { .. }
@@ -524,7 +526,7 @@ async fn an_unproven_rollout_completes_nothing() -> TestResult {
             node.apply(&db.pool, last.node_id).await?;
         }
         assert_eq!(
-            all_targets_done(&db.pool, rollout, None).await?,
+            all_targets_done(&db.pool, rollout, None, None).await?,
             done,
             "{phase} {fates:?} {node:?}"
         );
@@ -615,7 +617,8 @@ async fn completion_after_the_last_check_sees_it_done() -> TestResult {
         Completion::Completed {
             revision,
             previous: AdoptedRevision::NoRevision,
-            skipped_offline: 0
+            skipped_offline: 0,
+            skipped_dormant: 0,
         }
     );
     Ok(())
@@ -674,7 +677,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         Completion::Completed {
             revision: RevisionId(r1),
             previous: AdoptedRevision::NoRevision,
-            skipped_offline: 0
+            skipped_offline: 0,
+            skipped_dormant: 0,
         }
     );
     assert!(matches!(moved(pool, joined).await?, (Some((1, r)), Some(_)) if r == r1));
@@ -702,7 +706,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         Completion::Completed {
             revision: RevisionId(r2),
             previous: AdoptedRevision::Revision(RevisionId(r1)),
-            skipped_offline: 0
+            skipped_offline: 0,
+            skipped_dormant: 0,
         }
     );
     for (node, (assignment, trigger)) in before {
@@ -788,17 +793,9 @@ async fn completes_with(
     rollout: RolloutId,
     cutoff: Option<Duration>,
 ) -> TestResult<Option<u64>> {
-    let ready = all_targets_done(pool, rollout, cutoff).await?;
-    let mut conn = pool.acquire().await.map_err(DbError::from)?;
-    let completion = complete_rollout(&mut conn, rollout, cutoff, &mut Queue::Wake).await?;
-    let skipped_offline = match completion {
-        Completion::Completed {
-            skipped_offline, ..
-        } => Some(skipped_offline),
-        Completion::NotComplete => None,
-    };
-    assert_eq!(ready, skipped_offline.is_some(), "{completion:?}");
-    Ok(skipped_offline)
+    Ok(completes_seeing(pool, rollout, cutoff, None)
+        .await?
+        .map(|(offline, _)| offline))
 }
 
 /// Make `node` unreachable, its status stale for `secs` seconds.
@@ -934,8 +931,9 @@ async fn a_fence_cleared_mid_completion_is_never_an_offline_skip() -> TestResult
         let node = leased[1].node_id;
         offline_for(&db.pool, node, 700.0).await?;
         Node::Fenced.apply(&db.pool, node).await?;
-        // Completion writes its header after its last read of the targets
-        // and before it labels them: let the fence go then.
+        // Let the fence go once completion writes its header, after it has
+        // judged and labelled the targets: judging them again would find the
+        // node unfenced.
         for statement in [
             sql!(
                 "CREATE FUNCTION let_fences_go() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1047,5 +1045,293 @@ async fn an_apparent_outage_holds_every_offline_skip() -> TestResult {
         completes_with(&db.pool, rollout, Some(CUTOFF)).await?,
         Some(1)
     );
+    Ok(())
+}
+
+/// The live Node names of every node but `gone`, and one that's no target,
+/// as the controller's Node cache lists them.
+async fn live_but(pool: &PgPool, gone: &[NodeId]) -> TestResult<Vec<String>> {
+    let mut names = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT k8s_node_name FROM node_k8s WHERE NOT node_id = ANY($1)"
+    ))
+    .bind(gone)
+    .fetch_all(pool)
+    .await?;
+    names.push("ip-not-a-target".to_owned());
+    Ok(names)
+}
+
+/// Backdate `rollout`'s start by `secs` seconds.
+async fn started_ago(pool: &PgPool, rollout: RolloutId, secs: f64) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollouts
+         SET created_at = now() - make_interval(secs => $2)
+         WHERE id = $1"
+    ))
+    .bind(rollout)
+    .bind(secs)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What completion did with `live` and `cutoff`: its offline and dormant
+/// skips, `None` if it didn't complete. Its unlocked read agrees.
+async fn completes_seeing(
+    pool: &PgPool,
+    rollout: RolloutId,
+    cutoff: Option<Duration>,
+    live: Option<&[String]>,
+) -> TestResult<Option<(u64, u64)>> {
+    let ready = all_targets_done(pool, rollout, cutoff, live).await?;
+    let mut conn = pool.acquire().await.map_err(DbError::from)?;
+    let completion = complete_rollout(&mut conn, rollout, cutoff, live, &mut Queue::Wake).await?;
+    let skips = match completion {
+        Completion::Completed {
+            skipped_offline,
+            skipped_dormant,
+            ..
+        } => Some((skipped_offline, skipped_dormant)),
+        Completion::NotComplete => None,
+    };
+    assert_eq!(ready, skips.is_some(), "{completion:?}");
+    Ok(skips)
+}
+
+/// A month, far past the cutoff.
+const LONG_GONE: f64 = 30.0 * 86_400.0;
+
+/// Catches the regression where registrations of workers gone before the
+/// rollout started, their Nodes deleted since, hold completion once they
+/// outnumber the offline budget and the outage floor, as a cluster's replaced
+/// workers' do; a dormant skip without its reason, count, move or wake; and
+/// one with skipping off or the Node list unknown or empty.
+#[tokio::test(flavor = "current_thread")]
+async fn targets_gone_before_the_start_do_not_hold_completion() -> TestResult {
+    use crate::complete::SKIPPED_DORMANT;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    adopt(pool, 1, "[]").await?;
+    let mut fates = [Fate::Done; 10];
+    fates[4..].fill(Fate::Unissued);
+    let (rollout, leased) = rollout_with(pool, "rolling", &fates).await?;
+    let gone: Vec<NodeId> = leased[4..].iter().map(|target| target.node_id).collect();
+    for &node in &gone[1..] {
+        offline_for(pool, node, LONG_GONE).await?;
+    }
+    // One that never published, registered long ago.
+    Offline::NeverPublished(LONG_GONE)
+        .apply(pool, gone[0])
+        .await?;
+    let live = live_but(pool, &gone).await?;
+    for (cutoff, live) in [
+        (None, Some(&live[..])),
+        (Some(CUTOFF), None),
+        (Some(CUTOFF), Some(&[][..])),
+    ] {
+        assert_eq!(
+            completes_seeing(pool, rollout, cutoff, live).await?,
+            None,
+            "{cutoff:?} {live:?}"
+        );
+    }
+    let revision = revision_of(pool, rollout).await?;
+    assert_eq!(
+        completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
+        Some((0, 6))
+    );
+    assert_eq!(skipped(pool, rollout).await?, 6);
+    for &node in &gone {
+        assert_eq!(
+            item(pool, rollout, node).await?,
+            (
+                "pending".to_owned(),
+                Some(SKIPPED_DORMANT.to_owned()),
+                false
+            )
+        );
+        assert!(matches!(
+            moved(pool, node).await?,
+            (Some((_, r)), Some(_)) if r == revision
+        ));
+    }
+    Ok(())
+}
+
+/// How a long-offline target's node escapes dormancy.
+#[derive(Clone, Copy, Debug)]
+enum NotDormant {
+    /// Its Node is still listed, as under a partition or a status outage, or
+    /// as a new instance reusing the name.
+    Listed,
+    /// It went offline after the rollout started.
+    WentDarkAfterTheStart,
+    /// Offline short of the cutoff before the start.
+    ShortOfTheCutoff,
+    /// Issued: it went dark after it was issued the revision.
+    Issued,
+    /// Registered through the admin API, never in the Node list.
+    Direct,
+    /// Kubernetes-managed with no `node_k8s` row, so absence from the list
+    /// can't be judged.
+    NoNodeName,
+}
+
+/// Catches a dormant skip that a real outage can trigger: a long-gone target
+/// whose Node is still listed, or one that went offline after the start,
+/// short of the cutoff, issued, not Kubernetes-managed or without a
+/// `node_k8s` row, each with six of ten targets offline, past the budget and
+/// under the floor, so each holds completion.
+#[tokio::test(flavor = "current_thread")]
+async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() -> TestResult {
+    for case in [
+        NotDormant::Listed,
+        NotDormant::WentDarkAfterTheStart,
+        NotDormant::ShortOfTheCutoff,
+        NotDormant::Issued,
+        NotDormant::Direct,
+        NotDormant::NoNodeName,
+    ] {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let pool = &db.pool;
+        adopt(pool, 1, "[]").await?;
+        let mut fates = [Fate::Done; 10];
+        let fate = match case {
+            NotDormant::Issued => Fate::Issued,
+            _ => Fate::Unissued,
+        };
+        fates[4..].fill(fate);
+        let (rollout, leased) = rollout_with(pool, "rolling", &fates).await?;
+        let gone: Vec<NodeId> = leased[4..].iter().map(|target| target.node_id).collect();
+        let offline = match case {
+            NotDormant::WentDarkAfterTheStart => {
+                started_ago(pool, rollout, 86_400.0).await?;
+                700.0
+            }
+            NotDormant::ShortOfTheCutoff => 500.0,
+            _ => LONG_GONE,
+        };
+        for &node in &gone {
+            offline_for(pool, node, offline).await?;
+            if let NotDormant::Direct = case {
+                sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
+                    .bind(node)
+                    .bind(SubstrateKind::Space)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        let live = match case {
+            NotDormant::Listed => live_but(pool, &[]).await?,
+            _ => live_but(pool, &gone).await?,
+        };
+        if let NotDormant::NoNodeName = case {
+            sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = ANY($1)"))
+                .bind(&gone)
+                .execute(pool)
+                .await?;
+        }
+        assert_eq!(
+            completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
+            None,
+            "{case:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Catches guards that count dormant targets, or skip them as anything but
+/// dormant: with four dormant, and a fenced one long gone labelled removed,
+/// the budget and the floor judge the other five, one offline past the
+/// cutoff since the start.
+#[tokio::test(flavor = "current_thread")]
+async fn the_guards_judge_only_targets_that_arent_dormant() -> TestResult {
+    use crate::complete::{SKIPPED_DORMANT, SKIPPED_OFFLINE, SKIPPED_REMOVED};
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    adopt(pool, 1, "[]").await?;
+    let mut fates = [Fate::Done; 10];
+    fates[4..].fill(Fate::Unissued);
+    let (rollout, leased) = rollout_with(pool, "rolling", &fates).await?;
+    started_ago(pool, rollout, 86_400.0).await?;
+    let nodes: Vec<NodeId> = leased.iter().map(|target| target.node_id).collect();
+    for &node in &nodes[4..9] {
+        offline_for(pool, node, LONG_GONE).await?;
+    }
+    Node::Fenced.apply(pool, nodes[8]).await?;
+    offline_for(pool, nodes[9], 700.0).await?;
+    let live = live_but(pool, &nodes[4..9]).await?;
+    // Two of the four done ones dark short of the cutoff: two of five
+    // online, under the floor, until one returns.
+    for &node in &nodes[..2] {
+        offline_for(pool, node, 10.0).await?;
+    }
+    assert_eq!(
+        completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
+        None
+    );
+    set_status(pool, nodes[1], true, 60.0).await?;
+    assert_eq!(
+        completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
+        Some((1, 4))
+    );
+    for (node, reason) in [
+        (nodes[4], SKIPPED_DORMANT),
+        (nodes[8], SKIPPED_REMOVED),
+        (nodes[9], SKIPPED_OFFLINE),
+    ] {
+        assert_eq!(item(pool, rollout, node).await?.1.as_deref(), Some(reason));
+    }
+    Ok(())
+}
+
+/// Catches a completion that trusts an earlier read of its targets: the
+/// statement that labels them judges them itself, so a dormant target whose
+/// node is back online by then holds completion, with nothing labelled, and
+/// one still offline is labelled; and drain's recheck, which holds it first
+/// in a full completion.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dormant_target_back_online_holds_completion() -> TestResult {
+    use crate::complete::label_skipped_alone;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    adopt(pool, 1, "[]").await?;
+    let (rollout, leased) = rollout_with(pool, "rolling", &[Fate::Done, Fate::Unissued]).await?;
+    let node = leased[1].node_id;
+    offline_for(pool, node, LONG_GONE).await?;
+    let live = live_but(pool, &[node]).await?;
+    let mut conn = pool.acquire().await.map_err(DbError::from)?;
+    assert_eq!(
+        label_skipped_alone(&mut conn, rollout, Some(CUTOFF), Some(&live)).await?,
+        Some((0, 1))
+    );
+    assert!(all_targets_done(pool, rollout, Some(CUTOFF), Some(&live)).await?);
+    set_status(pool, node, true, 60.0).await?;
+    assert_eq!(
+        label_skipped_alone(&mut conn, rollout, Some(CUTOFF), Some(&live)).await?,
+        None
+    );
+    let before = snapshot(pool).await?;
+    assert_eq!(
+        complete_rollout(
+            &mut conn,
+            rollout,
+            Some(CUTOFF),
+            Some(&live),
+            &mut Queue::Wake
+        )
+        .await?,
+        Completion::NotComplete
+    );
+    assert_eq!(snapshot(pool).await?, before);
+    assert_eq!(item(pool, rollout, node).await?.1, None);
     Ok(())
 }
