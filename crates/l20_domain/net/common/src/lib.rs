@@ -820,13 +820,18 @@ impl EgressForwardTargetV1 {
     }
 }
 
-/// No top-level domain is all digits, so a numeric last label means the name
-/// spells an address, as `192.0.2.7` and `127.1` do.
+/// No top-level domain is a number, so a last label in decimal, octal or
+/// `0x` hexadecimal form means the name spells an IPv4 address, as
+/// `192.0.2.7`, `127.1` and `127.0x1` do for address parsers that accept
+/// those legacy forms.
 fn names_an_address(host: &DomainName) -> bool {
-    host.as_str()
-        .rsplit('.')
-        .next()
-        .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    host.as_str().rsplit('.').next().is_some_and(|label| {
+        label.bytes().all(|byte| byte.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .or_else(|| label.strip_prefix("0X"))
+                .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
 }
 
 #[cfg(feature = "serde")]

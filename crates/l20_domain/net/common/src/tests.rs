@@ -1547,7 +1547,14 @@ fn forward_rule_bindings_are_normalized() {
 #[cfg(feature = "serde")]
 #[test]
 fn forward_target_host_rejects_address_literals() {
-    for host in ["192.0.2.7", "127.1", "10.0.0.1."] {
+    for host in [
+        "192.0.2.7",
+        "127.1",
+        "10.0.0.1.",
+        "127.0x1",
+        "0x7f.0x1",
+        "a.0XFF",
+    ] {
         assert!(
             matches!(
                 EgressForwardTargetV1::new(host.parse().unwrap(), None, None),
