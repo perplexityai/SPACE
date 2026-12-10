@@ -244,6 +244,8 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Rebuild `seed` and `code-runtime` onto `--environment`, warm pools, and tag `:latest`.
+    RebuildTemplates(crate::runtime::upgrade::rebuild::RebuildTemplatesArgs),
 }
 
 #[derive(Subcommand)]

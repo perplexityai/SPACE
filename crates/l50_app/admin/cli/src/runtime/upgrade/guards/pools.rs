@@ -308,9 +308,26 @@ pub(super) async fn fence_releases(
             ctx.store.path().display()
         )));
     }
-    let drill_ids: BTreeSet<Uuid> = initial_state
+    let st_ref = initial_state.as_ref();
+    let drill_ids: BTreeSet<Uuid> = st_ref
         .into_iter()
-        .flat_map(|s| s.drill_release_ids)
+        .flat_map(|s| s.drill_release_ids.iter().copied())
+        .collect();
+    let saved_manuals: BTreeSet<(Uuid, u32, u32)> = st_ref
+        .into_iter()
+        .flat_map(|s| &s.saved_warm_pools)
+        .map(|p| (p.template_release_id, p.vcpu, p.memory_mib))
+        .collect();
+    let pending_fences: BTreeMap<_, _> = initial_state
+        .into_iter()
+        .flat_map(|s| s.fenced_pool_shapes)
+        .filter(|x| x.pool_id.is_none())
+        .map(|x| {
+            (
+                (x.template_release_id, x.vcpu, x.memory_mib),
+                (x.disk_mib, x.namespace),
+            )
+        })
         .collect();
     let releases = ctx.client.fetch_template_releases().await?;
     let policies = ctx.client.fetch_saved_policies().await?;
@@ -328,6 +345,17 @@ pub(super) async fn fence_releases(
         let mut candidate_shapes: BTreeMap<(u32, u32), (Option<u32>, Option<String>)> =
             BTreeMap::new();
         for pool in &release.warm_pools {
+            let k = (release.id, pool.vcpu, pool.memory_mib);
+            if pool.managed_by == WarmPoolConfigOwner::Manual
+                && !pool.encryptable
+                && pending_fences.contains_key(&k)
+                && !saved_manuals.contains(&k)
+            {
+                return Err(CliError::Unsupported(format!(
+                    "manual pool {} on release {} {}x{} matches incomplete fence; reconcile explicitly",
+                    pool.id, release.id, pool.vcpu, pool.memory_mib
+                )));
+            }
             if pool.enabled || pool.target_ready_slots > 0 {
                 if !ctx.dry_run
                     && let Some(conflict) = ctx.client.retire_pool_idempotent(pool.id).await?
@@ -363,6 +391,13 @@ pub(super) async fn fence_releases(
                     .or_insert((policy.disk_mib, None));
             }
         }
+        for (&(rid, vcpu, memory_mib), (disk_mib, ns)) in &pending_fences {
+            if rid == release.id {
+                candidate_shapes
+                    .entry((vcpu, memory_mib))
+                    .or_insert((*disk_mib, ns.clone()));
+            }
+        }
         let warm_pools_url = ctx.client.admin_url("/warm-pools");
         for ((vcpu, memory_mib), (disk_mib, namespace)) in candidate_shapes {
             if manual_shapes.contains(&(vcpu, memory_mib)) {
@@ -376,16 +411,27 @@ pub(super) async fn fence_releases(
                     memory_mib,
                     disk_mib,
                     namespace,
+                    pool_id: None,
                 };
                 let body = build_pool_fence_body(release, &shape);
-                ctx.update_state(|state| {
-                    if !state.fenced_pool_shapes.contains(&shape) {
-                        state.fenced_pool_shapes.push(shape);
+                let key = (release.id, vcpu, memory_mib);
+                let same =
+                    |x: &FencedPoolShape| (x.template_release_id, x.vcpu, x.memory_mib) == key;
+                ctx.update_state(|st| {
+                    if !st.fenced_pool_shapes.iter().any(same) {
+                        st.fenced_pool_shapes.push(shape);
                     }
                 })?;
-                ctx.client
-                    .send(ctx.client.http.put(&warm_pools_url).json(&body))
-                    .await?;
+                let req = ctx.client.http.put(&warm_pools_url).json(&body);
+                let raw = ctx.client.send(req).await?;
+                let pid_f = |v: Value| v.get("id")?.as_str()?.parse().ok();
+                if let Some(pid) = serde_json::from_str(&raw).ok().and_then(pid_f) {
+                    ctx.update_state(|st| {
+                        for x in st.fenced_pool_shapes.iter_mut().filter(|x| same(x)) {
+                            x.pool_id = Some(pid);
+                        }
+                    })?;
+                }
             }
             if !fenced_release_ids.contains(&release.id) {
                 fenced_release_ids.push(release.id);

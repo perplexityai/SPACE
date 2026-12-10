@@ -19,6 +19,7 @@ use crate::{
 
 pub(crate) mod build_runner;
 pub(crate) mod guards;
+pub(crate) mod rebuild;
 mod records;
 mod state;
 pub(crate) use state::StateFileError;
@@ -438,6 +439,9 @@ impl AdminClient {
             } => {
                 self.upgrade_preflight_command(from, to, report_only, json)
                     .await
+            }
+            RuntimeUpgradeCommands::RebuildTemplates(args) => {
+                self.upgrade_rebuild_templates(args).await
             }
             RuntimeUpgradeCommands::Build(args) => self.upgrade_build_command(args).await,
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::admin_client::{CliError, WarmPoolConfigResponse};
 
-pub(super) fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let signed: SignedDuration = raw
         .parse()
         .map_err(|err| format!("invalid '{raw}': {err}"))?;
@@ -234,6 +234,9 @@ pub(super) struct FencedPoolShape {
     pub(super) disk_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) namespace: Option<String>,
+    /// Recorded by `fence-release`; run `guards restore-pools` + `state --reset` before CLI downgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pool_id: Option<Uuid>,
 }
 
 /// Persisted system-template build reservation and recovery state.

@@ -246,7 +246,7 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, body: Bytes) -> Resp
                 return err_r(StatusCode::BAD_REQUEST, "encryptable fence");
             }
             m.pool_puts.push(v);
-            ok(json!({"ok": true}))
+            ok(json!({"id": Uuid::now_v7()}))
         }
         ("DELETE", ["warm-pools", id_s]) => {
             panic!("unexpected cascading DELETE /warm-pools/{id_s}; expected POST :retire");
@@ -400,6 +400,31 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     assert_eq!(both["fenced_release_ids"], json!([R_SEED]));
     let pput0 = mock.lock().unwrap().pool_puts[0].clone();
     assert!(pput0["vcpu"] == 4 && pput0["enabled"] == false && pput0.get("content_hash").is_none());
+    upd(&store, |s| s.fenced_pool_shapes[0].pool_id = None);
+    let mut fm = wp_row(0, false, (4, 1024), false, "manual");
+    (fm["enabled"], fm["target_ready_slots"]) = (false.into(), 0.into());
+    mock.lock().unwrap().releases[0]["warm_pools"]
+        .as_array_mut()
+        .unwrap()
+        .push(fm);
+    mock.lock().unwrap().pool_puts.clear();
+    let ambig = err_s(c, g(&format!("fence-release {R_TWIN} {R_SEED}"))).await;
+    assert!(ambig.contains("reconcile explicitly") && mock.lock().unwrap().pool_puts.is_empty());
+    assert!(
+        store.load().unwrap().unwrap().fenced_pool_shapes[0]
+            .pool_id
+            .is_none()
+    );
+    mock.lock().unwrap().releases[0]["warm_pools"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let _ = rj(c, g(&format!("fence-release {R_TWIN} {R_SEED}"))).await;
+    assert!(
+        store.load().unwrap().unwrap().fenced_pool_shapes[0]
+            .pool_id
+            .is_some()
+    );
     mock.lock().unwrap().pool_puts.clear();
     let rest = rj(c, g("restore-pools")).await;
     assert!(rest["restored_policies"] == 1 && rest["restored_manual_pools"] == 3);
