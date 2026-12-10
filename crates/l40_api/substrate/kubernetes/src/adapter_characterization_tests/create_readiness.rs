@@ -613,24 +613,15 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         // Bound lock waits, as an application login's role-level
         // `lock_timeout` does, so the held table lock aborts the read.
         ReadinessFailure::LockContention | ReadinessFailure::LockContentionAfterMetadata => {
-            let acq_state = Arc::clone(&state);
-            let acq_pool = db.pool.clone();
             let release_after =
                 usize::from(matches!(failure, ReadinessFailure::LockContention)) + 1;
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(4)
-                .after_connect(|conn, _| {
-                    Box::pin(async move {
-                        sqlx::query("SET lock_timeout = '100ms'")
-                            .execute(conn)
-                            .await?;
-                        Ok(())
-                    })
-                })
-                .before_acquire(move |_, _| {
+            let on_checkout = {
+                let acq_state = Arc::clone(&state);
+                let acq_pool = db.pool.clone();
+                Arc::new(move || {
                     let acq_state = Arc::clone(&acq_state);
                     let acq_pool = acq_pool.clone();
-                    Box::pin(async move {
+                    async move {
                         let held = acq_state.table_lock.lock().await.is_some();
                         if held {
                             let n = acq_state.contended_acquires.fetch_add(1, Ordering::SeqCst) + 1;
@@ -651,6 +642,26 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                                 }
                             }
                         }
+                    }
+                })
+            };
+            let on_connect = Arc::clone(&on_checkout);
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .after_connect(move |conn, _| {
+                    let on_connect = Arc::clone(&on_connect);
+                    Box::pin(async move {
+                        sqlx::query("SET lock_timeout = '100ms'")
+                            .execute(conn)
+                            .await?;
+                        on_connect().await;
+                        Ok(())
+                    })
+                })
+                .before_acquire(move |_, _| {
+                    let on_checkout = Arc::clone(&on_checkout);
+                    Box::pin(async move {
+                        on_checkout().await;
                         Ok(true)
                     })
                 })

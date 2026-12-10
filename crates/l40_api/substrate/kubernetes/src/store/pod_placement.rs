@@ -222,7 +222,7 @@ impl K8sStore {
         .db_context("failed to record the confirmed pod IP")
     }
 
-    /// [`Self::persist_pod_metadata`]'s path when changing sandbox attribution or
+    /// [`Self::persist_fenced_pod_metadata`]'s path when changing sandbox attribution or
     /// worker placement (locks `nodes`, `sandboxes`, then the execution row).
     async fn persist_attributed_pod_metadata(
         &self,
