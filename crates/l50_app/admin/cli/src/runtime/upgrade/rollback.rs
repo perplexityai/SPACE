@@ -36,8 +36,8 @@ use plan::{
     plan_warm_pool_policies, validate_reason, validate_state_tags,
 };
 use pools::{
-    active_autoscale_digests, clear_retired_inferred_candidates, plan_warm_pools,
-    record_inferred_candidates, verify_no_twin_reenable_hazard,
+    TwinReenablePolicy, active_autoscale_digests, clear_retired_inferred_candidates,
+    plan_warm_pools, record_inferred_candidates, verify_no_twin_reenable_hazard,
 };
 use report::{
     PolicyRollbackReport, PolicyStepReport, RetentionTagTouchEntry,
@@ -241,9 +241,11 @@ impl AdminClient {
         if let Some(pools) = &live_pools {
             verify_no_twin_reenable_hazard(
                 &state,
-                target_environment,
-                live_policy.as_ref(),
-                policy_plan.as_ref(),
+                TwinReenablePolicy {
+                    target_environment,
+                    live_policy: live_policy.as_ref(),
+                    policy_plan: policy_plan.as_ref(),
+                },
                 &scope,
                 &releases,
                 pools,
@@ -640,9 +642,11 @@ impl AdminClient {
             if need_pool_rescan {
                 verify_no_twin_reenable_hazard(
                     state,
-                    report.target_environment,
-                    live_policy.as_ref(),
-                    policy_plan,
+                    TwinReenablePolicy {
+                        target_environment: report.target_environment,
+                        live_policy: live_policy.as_ref(),
+                        policy_plan,
+                    },
                     &scope,
                     &releases,
                     &live_pools,

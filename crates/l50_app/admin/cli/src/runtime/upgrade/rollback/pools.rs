@@ -152,18 +152,27 @@ pub(super) fn plan_warm_pools(
     (disabled, restored)
 }
 
+/// Policy context used to decide whether an original warm-pool upsert could mirror onto a twin.
+pub(super) struct TwinReenablePolicy<'a> {
+    pub(super) target_environment: Option<EnvironmentReference>,
+    pub(super) live_policy: Option<&'a UpgradePolicy>,
+    pub(super) policy_plan: Option<&'a PolicyPlan>,
+}
+
 /// Refuse original warm-pool upserts that would mirror onto an executable candidate or unsaved twin.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_no_twin_reenable_hazard(
     state: &UpgradeState,
-    target_environment: Option<EnvironmentReference>,
-    live_policy: Option<&UpgradePolicy>,
-    policy_plan: Option<&PolicyPlan>,
+    policy: TwinReenablePolicy<'_>,
     scope: &CandidatePoolScope,
     releases: &[WireTemplateRelease],
     live_pools: &[WarmPoolConfigResponse],
     warm_pools: &[WarmPoolRollbackEntry],
 ) -> Result<(), CliError> {
+    let TwinReenablePolicy {
+        target_environment,
+        live_policy,
+        policy_plan,
+    } = policy;
     let target_blocked = target_environment.is_none_or(|t| match policy_plan {
         Some(p) => p.restored_states.get(&t) == Some(&PolicyEnvironmentState::Blocked),
         None => live_policy.is_some_and(|p| {

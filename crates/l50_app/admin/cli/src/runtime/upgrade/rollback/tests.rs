@@ -697,9 +697,11 @@ fn rollback_pools_guards_and_policy_only_warning() {
     let check = |s: &_| {
         verify_no_twin_reenable_hazard(
             s,
-            Some(env_ref(E1)),
-            Some(&pol_e0),
-            None,
+            TwinReenablePolicy {
+                target_environment: Some(env_ref(E1)),
+                live_policy: Some(&pol_e0),
+                policy_plan: None,
+            },
             &sc,
             &rels,
             &live,
