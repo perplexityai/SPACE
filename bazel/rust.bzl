@@ -46,6 +46,7 @@ def _dep_keys(data, kinds):
 def _filter_aliases(aliases, dep_keys):
     return {k: v for k, v in aliases.items() if k in dep_keys}
 
+# buildifier: disable=unnamed-macro
 def space_rust_crate(
         package,
         version,
@@ -66,8 +67,31 @@ def space_rust_crate(
         unit_test_args = [],
         unit_test_tags = [],
         unit_test_timeout = None):
-    """Declares Bazel targets for a SPACE Cargo workspace crate."""
-    _ = package  # Kept for readability in generated BUILD.bazel files.
+    """Declares Bazel targets for a SPACE Cargo workspace crate.
+
+    Args:
+      package: Cargo package name.
+      version: Cargo package version string.
+      env: Additional rustc environment variables.
+      library: Library root path (for example "src/lib.rs"), or None.
+      binaries: List of (name, root) tuples for crate binaries.
+      integrations: List of (name, root) tuples for integration tests.
+      examples: List of (name, root) tuples for crate examples.
+      library_name: Rust crate identifier for the library target.
+      proc_macro: Whether the library target is a proc-macro crate.
+      build_script: Whether the crate has a build.rs script.
+      extra_compile_data: Additional compile_data labels for the crate.
+      extra_test_data: Additional data labels for test targets.
+      relative_manifest_dir: Whether to pass a relative CARGO_MANIFEST_DIR.
+      manual_unit_tests: Whether to tag unit_test as manual.
+      manual_bin_tests: Binary names whose *_test targets are tagged manual.
+      manual_integration_tests: Whether to tag integration tests as manual.
+      unit_test_args: Extra CLI args passed to unit_test.
+      unit_test_tags: Extra tags added to unit_test.
+      unit_test_timeout: Optional Bazel timeout override for unit_test.
+    """
+    if not package:
+        fail("space_rust_crate requires a non-empty package name")
     path = native.package_name()
     data = DEP_DATA[path]
     sources = native.glob(["**/*.rs"], allow_empty = True)
