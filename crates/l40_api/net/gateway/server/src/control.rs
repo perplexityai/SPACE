@@ -369,7 +369,9 @@ impl NetGatewayControl for NetGatewayControlService {
         self.peer_authorizer
             .authorize_request(&request, "GetNetworkPolicy", ALLOW_NET_OBSERVER)?;
         let snapshot = self.network_state.snapshot().await;
-        let Some(policy) = snapshot.policy else {
+        // The pulled policy, not the enforced one: reconcile compares this with
+        // the stored policy and repairs on any difference.
+        let Some(policy) = snapshot.pulled_policy else {
             return Err(GatewayControlError::NetworkPolicyNotReady {
                 state: snapshot.mode.as_str(),
                 error_kind: snapshot.last_error_kind.as_str(),

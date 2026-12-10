@@ -5,8 +5,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pplx_space_net_common::{
-    EffectiveNetworkPolicyRef, NetworkPolicyV1, TlsInterception,
-    effective_network_policy_ref_authority_label,
+    DomainName, EffectiveNetworkPolicyRef, EgressDefaultAction, EgressDestinationV1,
+    NetworkPolicyV1, TlsInterception, effective_network_policy_ref_authority_label,
 };
 use tokio::sync::{Mutex, watch};
 // Pending-hold deadlines share tokio's clock with the timers that enforce
@@ -52,7 +52,12 @@ pub struct NetworkStateSnapshot {
     /// [`Self::interception_readiness`]), so a missing CA never demotes a
     /// Ready gateway to `PendingPolicy` for its control-plane peers.
     pub mode: NetworkState,
+    /// The policy traffic is evaluated against: `pulled_policy` plus the
+    /// platform allow domains when it denies by default.
     pub policy: Option<Arc<NetworkPolicyV1>>,
+    /// The policy exactly as sandbox-manager served it. Reported back to
+    /// sandbox-manager, whose reconcile compares it with the stored policy.
+    pub pulled_policy: Option<Arc<NetworkPolicyV1>>,
     pub installed_policy_ref: String,
     pub last_error: String,
     pub last_error_kind: NetworkPolicyErrorKind,
@@ -161,12 +166,14 @@ pub struct GatewayNetworkState {
     traffic_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     readiness_observer: Option<Arc<StartupTiming>>,
     owner_contacted: Arc<watch::Sender<bool>>,
+    platform_allow_domains: Arc<[DomainName]>,
 }
 
 #[derive(Clone, Debug)]
 struct NetworkStateInner {
     mode: NetworkState,
     policy: Option<Arc<NetworkPolicyV1>>,
+    pulled_policy: Option<Arc<NetworkPolicyV1>>,
     network_credentials: Option<Arc<NetworkCredentialSnapshot>>,
     installed_policy_ref: String,
     last_error: String,
@@ -262,6 +269,7 @@ impl GatewayNetworkState {
         Self::new(NetworkStateInner {
             mode: NetworkState::PendingPolicy,
             policy: None,
+            pulled_policy: None,
             network_credentials: None,
             installed_policy_ref: String::new(),
             last_error: String::new(),
@@ -277,6 +285,7 @@ impl GatewayNetworkState {
         Self::new(NetworkStateInner {
             mode: NetworkState::NoIdentity,
             policy: None,
+            pulled_policy: None,
             network_credentials: None,
             installed_policy_ref: EffectiveNetworkPolicyRef::no_identity().to_string(),
             last_error: String::new(),
@@ -302,7 +311,18 @@ impl GatewayNetworkState {
             tcp_connections: DnsAttributedTcpTracker::default(),
             reserved_dns_cancellation: ReservedDnsCancellation::default(),
             owner_contacted: Arc::new(watch::channel(false).0),
+            platform_allow_domains: Arc::from([]),
         }
+    }
+
+    /// Domains every default-deny policy allows, for platform services a
+    /// sandbox needs whatever policy it was created with. Stored policies are
+    /// left untouched, so a sandbox restored with an older policy gets them
+    /// too. Explicit denies still win.
+    #[must_use]
+    pub fn with_platform_allow_domains(mut self, domains: Vec<DomainName>) -> Self {
+        self.platform_allow_domains = domains.into();
+        self
     }
 
     /// Record that the owning sandbox-manager has called this gateway's control
@@ -627,6 +647,7 @@ impl GatewayNetworkState {
                     NetworkStateReason::SelfRetry,
                 );
                 inner.policy = None;
+                inner.pulled_policy = None;
                 inner.network_credentials = None;
                 inner.last_error =
                     format!("policy hydration exhausted retry budget after {attempts} attempts");
@@ -656,6 +677,7 @@ impl GatewayNetworkState {
                 }
                 set_mode(inner, NetworkState::NoIdentity, reason);
                 inner.policy = None;
+                inner.pulled_policy = None;
                 inner.network_credentials = None;
                 inner.installed_policy_ref = EffectiveNetworkPolicyRef::no_identity().to_string();
                 inner.last_error.clear();
@@ -723,12 +745,17 @@ impl GatewayNetworkState {
                     Ok(Ok(pulled))
                         if pulled_ref_matches(&pulled.policy_ref, expected_policy_ref.as_ref()) =>
                     {
-                        let policy = Arc::new(pulled.policy);
+                        let pulled_policy = Arc::new(pulled.policy);
+                        let (policy, platform_allow_domains) = with_platform_allow_domains(
+                            &pulled_policy,
+                            &self.platform_allow_domains,
+                        );
                         let network_credentials = Arc::new(pulled.network_credentials);
                         let (action, allow_counts, deny_counts) = policy_log_summary(&policy);
                         self.reconcile_policy(&policy);
                         set_mode(inner, NetworkState::Ready, reason);
                         inner.policy = Some(Arc::clone(&policy));
+                        inner.pulled_policy = Some(pulled_policy);
                         inner.network_credentials = Some(network_credentials);
                         inner.installed_policy_ref = pulled.policy_ref.to_string();
                         inner.last_error.clear();
@@ -755,6 +782,7 @@ impl GatewayNetworkState {
                             deny_wildcard_domains = deny_counts.wildcard_domains,
                             deny_ips = deny_counts.ips,
                             deny_cidrs = deny_counts.cidrs,
+                            platform_allow_domains,
                             reason = reason.as_str(),
                             // Effective mode for this install. Every
                             // install (refresh, self-hydration, restore)
@@ -773,6 +801,7 @@ impl GatewayNetworkState {
                     Ok(Ok(pulled)) => {
                         set_mode(inner, NetworkState::PolicyError, reason);
                         inner.policy = None;
+                        inner.pulled_policy = None;
                         inner.network_credentials = None;
                         inner.last_error = format!(
                             "policy ref mismatch: expected {}, got {}",
@@ -796,6 +825,7 @@ impl GatewayNetworkState {
                     Ok(Err(error @ HydrateNetworkStateError::InvalidReference { .. })) => {
                         set_mode(inner, NetworkState::PolicyError, reason);
                         inner.policy = None;
+                        inner.pulled_policy = None;
                         inner.network_credentials = None;
                         inner.last_error = error.to_string();
                         inner.last_error_kind = NetworkPolicyErrorKind::LoaderError;
@@ -813,6 +843,7 @@ impl GatewayNetworkState {
                     Ok(Err(error)) => {
                         set_mode(inner, NetworkState::PolicyError, reason);
                         inner.policy = None;
+                        inner.pulled_policy = None;
                         inner.network_credentials = None;
                         inner.last_error = error.to_string();
                         inner.last_error_kind = NetworkPolicyErrorKind::LoaderError;
@@ -830,6 +861,7 @@ impl GatewayNetworkState {
                     Err(_) => {
                         set_mode(inner, NetworkState::PolicyError, reason);
                         inner.policy = None;
+                        inner.pulled_policy = None;
                         inner.network_credentials = None;
                         inner.last_error = format!(
                             "policy hydration timed out after {} ms",
@@ -1005,6 +1037,7 @@ impl GatewayNetworkState {
             }
             set_mode(inner, NetworkState::Stopped, reason);
             inner.policy = None;
+            inner.pulled_policy = None;
             inner.network_credentials = None;
             inner.last_error.clear();
             inner.last_error_kind = NetworkPolicyErrorKind::None;
@@ -1025,6 +1058,7 @@ impl GatewayNetworkState {
         let mut snapshot = NetworkStateSnapshot {
             mode: inner.mode,
             policy: inner.policy.clone(),
+            pulled_policy: inner.pulled_policy.clone(),
             installed_policy_ref: inner.installed_policy_ref.clone(),
             last_error: inner.last_error.clone(),
             last_error_kind: inner.last_error_kind,
@@ -1080,6 +1114,29 @@ fn refresh_result_must_not_mutate(mode: NetworkState) -> bool {
         mode,
         NetworkState::NoIdentity | NetworkState::Draining | NetworkState::Stopped
     )
+}
+
+/// Append each platform domain a default-deny `pulled` policy does not
+/// already allow, returning the policy to enforce and how many were added.
+fn with_platform_allow_domains(
+    pulled: &Arc<NetworkPolicyV1>,
+    domains: &[DomainName],
+) -> (Arc<NetworkPolicyV1>, usize) {
+    if pulled.default_action() != EgressDefaultAction::Deny {
+        return (Arc::clone(pulled), 0);
+    }
+    let missing: Vec<_> = domains
+        .iter()
+        .map(|domain| EgressDestinationV1::Domain(domain.clone()))
+        .filter(|destination| !pulled.egress.allow.contains(destination))
+        .collect();
+    if missing.is_empty() {
+        return (Arc::clone(pulled), 0);
+    }
+    let added = missing.len();
+    let mut policy = NetworkPolicyV1::clone(pulled);
+    policy.egress.allow.extend(missing);
+    (Arc::new(policy), added)
 }
 
 /// The bounded, non-sensitive shape of a policy for the hydration log: the

@@ -954,3 +954,58 @@ async fn terminal_non_error_states_report_empty_last_error() {
         NetworkPolicyErrorKind::None
     );
 }
+
+fn fixed_policy_loader(policy: NetworkPolicyV1) -> PolicyLoader {
+    Arc::new(move || {
+        let policy = policy.clone();
+        Box::pin(async move {
+            Ok(PulledNetworkPolicy {
+                policy,
+                policy_ref: test_policy_ref(),
+                network_credentials: Default::default(),
+            })
+        })
+    })
+}
+
+async fn installed_with_platform_domain(
+    pulled: NetworkPolicyV1,
+    platform: &DomainName,
+) -> NetworkStateSnapshot {
+    let state =
+        GatewayNetworkState::pending_policy().with_platform_allow_domains(vec![platform.clone()]);
+    let snapshot = state
+        .refresh(
+            fixed_policy_loader(pulled),
+            None,
+            NetworkStateReason::Startup,
+        )
+        .await;
+    assert_eq!(snapshot.mode, NetworkState::Ready);
+    snapshot
+}
+
+/// A sandbox restored with a default-deny policy stored before a platform
+/// domain existed still resolves it, while sandbox-manager keeps reading back
+/// the stored policy, so reconcile does not repair on every pass.
+#[tokio::test]
+async fn platform_domains_extend_default_deny_and_yield_to_denies() {
+    let platform: DomainName = "releases.example.test".parse().unwrap();
+    let platform_rule = EgressDestinationV1::Domain(platform.clone());
+
+    let pulled = NetworkPolicyV1::deny_all();
+    let snapshot = installed_with_platform_domain(pulled.clone(), &platform).await;
+    assert!(crate::egress::allows_dns_query(
+        snapshot.policy.as_deref().unwrap(),
+        &platform
+    ));
+    assert_eq!(snapshot.pulled_policy.as_deref(), Some(&pulled));
+
+    let mut denied = NetworkPolicyV1::deny_all();
+    denied.egress.deny.push(platform_rule);
+    let snapshot = installed_with_platform_domain(denied, &platform).await;
+    assert!(!crate::egress::allows_dns_query(
+        snapshot.policy.as_deref().unwrap(),
+        &platform
+    ));
+}
