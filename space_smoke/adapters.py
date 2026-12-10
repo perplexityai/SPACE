@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
@@ -14672,10 +14673,19 @@ def _kill_with_sdk(
 class EcwControlPlaneHttpError(RuntimeError):
     """A public ECW route answered with a status the caller did not expect."""
 
-    def __init__(self, method: str, path: str, status: int, detail: str = "") -> None:
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        detail: str = "",
+        *,
+        retry_after: str | None = None,
+    ) -> None:
         suffix = f": {detail}" if detail else ""
         super().__init__(f"ECW {method} {path} returned HTTP {status}{suffix}")
         self.status = status
+        self.retry_after = retry_after
 
 
 class EcwControlPlaneTransportError(RuntimeError):
@@ -14719,7 +14729,14 @@ def _ecw_control_plane_json(
             raw = response.read() if status != 204 else b""
     except HTTPError as error:
         detail = error.read(4_000).decode(errors="replace").strip()
-        raise EcwControlPlaneHttpError(method, path, error.code, detail) from error
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        raise EcwControlPlaneHttpError(
+            method,
+            path,
+            error.code,
+            detail,
+            retry_after=retry_after,
+        ) from error
     except (URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         raise EcwControlPlaneTransportError(f"ECW {method} {path} failed: {reason}") from error
@@ -14751,6 +14768,76 @@ def _sdk_http_status(error: Exception) -> int | None:
         return int(prefix)
     except ValueError:
         return None
+
+
+def ecw_error_http_status(error: Exception) -> int | None:
+    """Return the HTTP status carried by an ECW SDK or control-plane error, if any."""
+
+    if isinstance(error, EcwControlPlaneHttpError):
+        return error.status
+    if isinstance(error, HTTPError):
+        return error.code
+    for attr in ("status", "status_code"):
+        value = getattr(error, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    response = getattr(error, "response", None)
+    response_status = getattr(response, "status_code", None)
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        return response_status
+    e2b = sys.modules.get("e2b")
+    if e2b is not None:
+        if isinstance(error, getattr(e2b, "RateLimitException", ())):
+            return 429
+        if isinstance(error, getattr(e2b, "AuthenticationException", ())):
+            return 401
+        if isinstance(error, getattr(e2b, "NotFoundException", ())):
+            return 404
+        if isinstance(error, getattr(e2b, "InvalidArgumentException", ())):
+            return 400
+        if isinstance(error, getattr(e2b, "TimeoutException", ())):
+            return None
+        if isinstance(error, getattr(e2b, "SandboxException", ())):
+            return _sdk_http_status(error)
+    return None
+
+
+def parse_retry_after_seconds(value: object) -> float | None:
+    """Parse an HTTP Retry-After value (delta-seconds or HTTP-date) into non-negative seconds."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def ecw_error_retry_after(error: Exception) -> float | None:
+    """Return Retry-After delay in seconds from an ECW error, if present and valid."""
+
+    raw: object = getattr(error, "retry_after", None)
+    if raw is None:
+        headers = getattr(error, "headers", None)
+        if headers is None:
+            response = getattr(error, "response", None)
+            headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw = headers.get("Retry-After")
+    return parse_retry_after_seconds(raw)
 
 
 def _sdk_data_plane_call(operation: Callable[[], Any]) -> Any:

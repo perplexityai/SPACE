@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import random
 import secrets
 import shutil
 import time
@@ -21,6 +22,8 @@ from space_smoke.adapters import (
     KindHarness,
     REMOTE_API,
     UNPINNED_CLUSTER,
+    ecw_error_http_status,
+    ecw_error_retry_after,
     run_api_key_name,
     validate_loopback_environment,
 )
@@ -55,8 +58,6 @@ from space_smoke.config import SandboxConfig
 from space_smoke.direct_node import DirectNodeConfig, DirectNodeRecoveryFixture
 from space_smoke.encrypted_resuspend import ByokIdentity, prepare_byok_identity
 from space_smoke.fixtures import (
-    SANDBOX_CLEANUP_ATTEMPTS,
-    SANDBOX_CLEANUP_RETRY_SECONDS,
     CommandSandboxFixture,
     Ecw,
     KindAdmin,
@@ -103,6 +104,13 @@ class ScenarioDefinition(Protocol):
 
 Fixture = TypeVar("Fixture")
 SANDBOX_CREATE_ATTEMPTS = 3
+# Bounded retry policy for transient HTTP 429 rejections on create() and fork().
+# Honors a server Retry-After header when present, capped to keep smoke scenarios
+# within their execution budget.
+SANDBOX_RATE_LIMIT_MAX_RETRIES = 4
+SANDBOX_RATE_LIMIT_BASE_SECONDS = 1.0
+SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS = 15.0
+SANDBOX_RATE_LIMIT_JITTER_RATIO = 0.25
 # What a run-owned Native create's delete keeps of cleanup's time for its
 # own label lookup once it stops waiting for the create call to return: a
 # list request or two within Native's 15 s request timeout.
@@ -1032,6 +1040,29 @@ class _NativeScenarioSandboxes:
         return 1
 
 
+def _is_definitive_client_rejection(status: int | None) -> bool:
+    """HTTP 4xx rejections (except 408 Request Timeout) guarantee no sandbox was created."""
+
+    return status is not None and 400 <= status < 500 and status != 408
+
+
+def _rate_limit_backoff_seconds(retry_index: int, retry_after: float | None) -> float:
+    """Compute a bounded jittered delay for a 429 retry."""
+
+    if retry_after is not None:
+        base = min(max(0.0, retry_after), SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS)
+    else:
+        base = min(
+            SANDBOX_RATE_LIMIT_BASE_SECONDS * (2**retry_index),
+            SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS,
+        )
+    jitter_cap = max(base, SANDBOX_RATE_LIMIT_BASE_SECONDS) * SANDBOX_RATE_LIMIT_JITTER_RATIO
+    return min(
+        base + random.uniform(0.0, jitter_cap),
+        SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS,
+    )
+
+
 class _ScenarioSandboxes:
     """Run-scoped sandbox collection with cleanup armed before every create."""
 
@@ -1079,19 +1110,18 @@ class _ScenarioSandboxes:
         network: NetworkConfig | None = None,
         allow_internet_access: bool | None = None,
         template: str | None = None,
+        retry_rate_limit: bool = True,
     ) -> EcwSandbox:
         if self._before_create is not None:
             self._before_create()
         create_metadata = self._create_metadata(metadata)
         created: list[EcwSandbox] = []
-        create_not_delivered = False
+        cleanup = self._arm_cleanup(create_metadata, created)
+        dns_retries = 0
+        rate_limit_retries = 0
+        attempt = 0
 
-        self._arm_cleanup(
-            create_metadata,
-            created,
-            reconcile_uncreated=lambda: not create_not_delivered,
-        )
-        for attempt in range(SANDBOX_CREATE_ATTEMPTS):
+        while True:
             try:
                 if attempt and self._before_create is not None:
                     self._before_create()
@@ -1100,16 +1130,40 @@ class _ScenarioSandboxes:
                     timeout=self._timeout,
                     metadata=create_metadata,
                     lifecycle=self._lifecycle,
-                    allow_internet_access=(self._allow_internet_access if allow_internet_access is None else allow_internet_access),
+                    allow_internet_access=(
+                        self._allow_internet_access
+                        if allow_internet_access is None
+                        else allow_internet_access
+                    ),
                     network=self._network if network is None else network,
                     **({"envs": self._envs} if self._envs is not None else {}),
                 )
                 break
             except EcwCreateNotDelivered:
-                if attempt + 1 == SANDBOX_CREATE_ATTEMPTS:
-                    create_not_delivered = True
+                if dns_retries + 1 >= SANDBOX_CREATE_ATTEMPTS:
+                    cleanup.disarm()
                     raise
+                dns_retries += 1
+                attempt += 1
                 time.sleep(SANDBOX_CREATE_RETRY_SECONDS)
+            except Exception as error:
+                status = ecw_error_http_status(error)
+                if (
+                    status == 429
+                    and retry_rate_limit
+                    and rate_limit_retries < SANDBOX_RATE_LIMIT_MAX_RETRIES
+                ):
+                    delay = _rate_limit_backoff_seconds(
+                        rate_limit_retries,
+                        ecw_error_retry_after(error),
+                    )
+                    rate_limit_retries += 1
+                    attempt += 1
+                    time.sleep(delay)
+                    continue
+                if _is_definitive_client_rejection(status):
+                    cleanup.disarm()
+                raise
         created.append(sandbox)
         self._record_created_sandbox(sandbox)
         return sandbox
@@ -1163,6 +1217,7 @@ class _ScenarioSandboxes:
         *,
         idempotency_key: str | None = None,
         timeout: int | None = None,
+        retry_rate_limit: bool = True,
     ) -> EcwForkResult:
         """Track a fork before attaching its data plane, including replayed children."""
 
@@ -1208,7 +1263,28 @@ class _ScenarioSandboxes:
         compensation = self._context.scope.defer(
             "delete fork child", cleanup, critical=True
         )
-        response = forkable.fork_response(timeout=lifetime, idempotency_key=key)
+        rate_limit_retries = 0
+        while True:
+            try:
+                response = forkable.fork_response(timeout=lifetime, idempotency_key=key)
+                break
+            except Exception as error:
+                status = ecw_error_http_status(error)
+                if (
+                    status == 429
+                    and retry_rate_limit
+                    and rate_limit_retries < SANDBOX_RATE_LIMIT_MAX_RETRIES
+                ):
+                    delay = _rate_limit_backoff_seconds(
+                        rate_limit_retries,
+                        ecw_error_retry_after(error),
+                    )
+                    rate_limit_retries += 1
+                    time.sleep(delay)
+                    continue
+                if _is_definitive_client_rejection(status):
+                    compensation.disarm()
+                raise
         record_child(response)
         child = self._ecw.attach_fork(response)
         self._created.append(child)
@@ -1239,13 +1315,12 @@ class _ScenarioSandboxes:
         create_metadata: Mapping[str, str],
         created: list[EcwSandbox],
         *,
-        reconcile_uncreated: Callable[[], bool] | None = None,
         observed_ids: list[str] | None = None,
     ) -> Compensation:
         def delete() -> None:
             if created:
                 created[0].kill()
-            elif reconcile_uncreated is None or reconcile_uncreated():
+            else:
                 self._ecw.kill_matching(create_metadata)
 
         def cleanup() -> None:
@@ -1275,18 +1350,16 @@ class _ScenarioSandboxes:
 
     def delete(self, sandbox: CommandSandbox) -> int:
         target = cast(EcwSandbox, sandbox)
-        for attempt in range(1, SANDBOX_CLEANUP_ATTEMPTS + 1):
-            self._context.record("delete_attempts", attempt)
-            try:
-                target.kill()
-                return attempt
-            except EcwSandboxDeleteRetryable as error:
-                self._context.record("delete_error_type", type(error).__name__)
-                self._context.record("delete_error", str(error))
-                if attempt == SANDBOX_CLEANUP_ATTEMPTS:
-                    raise
-                time.sleep(SANDBOX_CLEANUP_RETRY_SECONDS)
-        raise AssertionError("unreachable sandbox deletion retry state")
+
+        def record_error(error: EcwSandboxDeleteRetryable) -> None:
+            self._context.record("delete_error_type", type(error).__name__)
+            self._context.record("delete_error", str(error))
+
+        return retry_sandbox_delete(
+            target.kill,
+            on_attempt=lambda attempt: self._context.record("delete_attempts", attempt),
+            on_retryable_error=record_error,
+        )
 
     def list_pages(self, *, limit: int, max_pages: int) -> EcwSandboxPages:
         return self._ecw.list_pages(
