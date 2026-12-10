@@ -10599,6 +10599,10 @@ mod kubernetes_tests {
         /// activation-rollback receipt) while the create waits for its pod,
         /// and the caller then drops the create.
         CancelledAfterExecutionRetiredElsewhere,
+        /// A successor pod supersedes the created pod UID on the same
+        /// `(generation, activation_attempt_id)` before the caller drops the
+        /// create.
+        CancelledAfterPodSupersededSameAttempt,
     }
 
     /// What an ended create must leave behind.
@@ -10611,6 +10615,10 @@ mod kubernetes_tests {
         Retained,
         /// The pod exists: it is deleted by UID and the claim retired.
         RetiredWithItsPod,
+        /// A successor pod superseded the created pod on the active row: the
+        /// active execution keeps the successor's UID while the cancelled
+        /// create's pod is deleted by its own UID.
+        SupersededPodKept,
     }
 
     impl CreateEnd {
@@ -10624,6 +10632,7 @@ mod kubernetes_tests {
                 Self::CancelledDuringPodCreate => ClaimAfterEnd::Retained,
                 Self::CancelledDuringReadinessWait
                 | Self::CancelledAfterExecutionRetiredElsewhere => ClaimAfterEnd::RetiredWithItsPod,
+                Self::CancelledAfterPodSupersededSameAttempt => ClaimAfterEnd::SupersededPodKept,
             }
         }
     }
@@ -10695,6 +10704,9 @@ mod kubernetes_tests {
     #[case::cancelled_during_readiness_wait(CreateEnd::CancelledDuringReadinessWait)]
     #[case::cancelled_after_execution_retired_elsewhere(
         CreateEnd::CancelledAfterExecutionRetiredElsewhere
+    )]
+    #[case::cancelled_after_pod_superseded_same_attempt(
+        CreateEnd::CancelledAfterPodSupersededSameAttempt
     )]
     #[tokio::test(flavor = "current_thread")]
     async fn create_ending_early_gives_back_exactly_what_it_claimed(
@@ -11050,7 +11062,8 @@ mod kubernetes_tests {
                 drop(create);
             }
             CreateEnd::CancelledDuringReadinessWait
-            | CreateEnd::CancelledAfterExecutionRetiredElsewhere => {
+            | CreateEnd::CancelledAfterExecutionRetiredElsewhere
+            | CreateEnd::CancelledAfterPodSupersededSameAttempt => {
                 let mut create = Box::pin(
                     unreachable_substrate.create_execution(request(sandbox_id, Some(end))),
                 );
@@ -11077,6 +11090,16 @@ mod kubernetes_tests {
                 {
                     return Err(format!("{end:?}: no execution to retire").into());
                 }
+                if matches!(end, CreateEnd::CancelledAfterPodSupersededSameAttempt) {
+                    pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                        &pool,
+                        sandbox_id,
+                        1,
+                        Some("successor-uid"),
+                        Some("10.0.0.55"),
+                    )
+                    .await?;
+                }
                 drop(create);
                 assert_eq!(
                     unreachable_substrate.cancel_tracker.current_count(),
@@ -11091,7 +11114,13 @@ mod kubernetes_tests {
         let expected = end.claim_after_end();
         assert_eq!(
             executions(sandbox_id).await?,
-            vec![(1, expected == ClaimAfterEnd::Retained)],
+            vec![(
+                1,
+                matches!(
+                    expected,
+                    ClaimAfterEnd::Retained | ClaimAfterEnd::SupersededPodKept
+                )
+            )],
             "{end:?}: the claim must be {expected:?}"
         );
         let new_pod_deletes = pod_deletes().split_off(pod_deletes_before);
@@ -11121,12 +11150,19 @@ mod kubernetes_tests {
                     "{end:?}: no pod may be deleted"
                 );
             }
-            ClaimAfterEnd::RetiredWithItsPod => {
-                let pod_name = execution_rows(&pool, sandbox_id)
+            ClaimAfterEnd::RetiredWithItsPod | ClaimAfterEnd::SupersededPodKept => {
+                let row = execution_rows(&pool, sandbox_id)
                     .await?
-                    .first()
-                    .map(|e| e.pod_name.clone())
-                    .ok_or("the retired execution must keep its row")?;
+                    .into_iter()
+                    .next()
+                    .ok_or("the execution must keep its row")?;
+                if expected == ClaimAfterEnd::SupersededPodKept {
+                    assert_eq!(
+                        row.pod_uid.as_ref().map(PodUid::as_str),
+                        Some("successor-uid")
+                    );
+                }
+                let pod_name = row.pod_name;
                 let [(path, body)] = new_pod_deletes.as_slice() else {
                     panic!("{end:?}: expected one pod delete, got {new_pod_deletes:?}");
                 };

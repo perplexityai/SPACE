@@ -303,6 +303,9 @@ enum ReadinessFailure {
     /// The first execution read loses a lock race: a table lock is held from
     /// the pod create until the cleanup delete arrives.
     LockContention,
+    /// Initial pod metadata persists, advancing `updated_at`, and readiness
+    /// placement then loses a lock race until the cleanup delete arrives.
+    LockContentionAfterMetadata,
 }
 
 /// What the apiserver reports for the pod once readiness has failed.
@@ -322,7 +325,9 @@ enum PodAfterFailure {
 #[derive(Debug, Clone, Copy)]
 enum CleanupDelete {
     Accepted,
+    SupersededUid,
     Rejected,
+    ContendedOwnership,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,6 +340,10 @@ enum ExpectedEnd {
     /// Nothing is deleted or retired: cleanup is left to reconciliation, and
     /// the error returned.
     Deferred(ExpectedError),
+    /// Ownership verification contended during cleanup: nothing is deleted or
+    /// retired, cancel-storm backpressure stays untouched, and the error is
+    /// demoted.
+    ContendedCleanup(ExpectedError),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -374,7 +383,8 @@ impl ExpectedError {
 struct ApiserverState {
     pod_name: Mutex<Option<String>>,
     readiness_failed: AtomicBool,
-    /// Held from the pod create to the cleanup delete in the contention case.
+    contended_acquires: std::sync::atomic::AtomicUsize,
+    /// Held from the pod create to the cleanup ownership check in the contention case.
     table_lock: tokio::sync::Mutex<Option<Transaction<'static, Postgres>>>,
 }
 
@@ -439,11 +449,29 @@ impl ApiserverState {
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::LockContention)
 )]
+#[case::contention_after_metadata_with_accepted_cleanup_stays_retryable(
+    ReadinessFailure::LockContentionAfterMetadata,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::Accepted,
+    ExpectedEnd::TornDown(ExpectedError::LockContention)
+)]
+#[case::contention_with_superseded_uid_cleanup_stays_retryable(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::SupersededUid,
+    ExpectedEnd::TornDown(ExpectedError::LockContention)
+)]
 #[case::contention_with_rejected_cleanup_is_demoted(
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::Rejected,
     ExpectedEnd::TornDown(ExpectedError::Failed)
+)]
+#[case::contention_during_cleanup_ownership_skips_delete_and_demotes(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::ContendedOwnership,
+    ExpectedEnd::ContendedCleanup(ExpectedError::Failed)
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
@@ -467,6 +495,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         // Readiness fails before any probe, or no probe answers.
         ReadinessFailure::OuterBudget
         | ReadinessFailure::LockContention
+        | ReadinessFailure::LockContentionAfterMetadata
         | ReadinessFailure::GuestPastItsRequestedWait => ScriptedReply::Hang,
     };
     let observed = Arc::clone(&state);
@@ -522,6 +551,17 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                                 Some(UNCACHED_NODE),
                             ));
                         }
+                        ReadinessFailure::LockContentionAfterMetadata if first_read => {
+                            state.readiness_failed.store(true, Ordering::SeqCst);
+                            let mut lock = lock_pool.begin().await.expect("begin the table lock");
+                            sqlx::query(sql!(
+                                "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
+                            ))
+                            .execute(&mut *lock)
+                            .await
+                            .expect("lock the execution table");
+                            *state.table_lock.lock().await = Some(lock);
+                        }
                         _ => {}
                     }
                     let after_failure = state.readiness_failed.load(Ordering::SeqCst);
@@ -550,7 +590,10 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     state.release_table_lock().await;
                     match cleanup_delete {
                         CleanupDelete::Accepted => kube_status(StatusCode::OK, "Success"),
-                        CleanupDelete::Rejected => {
+                        CleanupDelete::SupersededUid => {
+                            kube_status(StatusCode::CONFLICT, "Conflict")
+                        }
+                        CleanupDelete::Rejected | CleanupDelete::ContendedOwnership => {
                             kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
                         }
                     }
@@ -562,7 +605,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     let pool = match failure {
         // Bound lock waits, as an application login's role-level
         // `lock_timeout` does, so the held table lock aborts the read.
-        ReadinessFailure::LockContention => {
+        ReadinessFailure::LockContention | ReadinessFailure::LockContentionAfterMetadata => {
+            let acq_state = Arc::clone(&state);
+            let acq_pool = db.pool.clone();
+            let release_after =
+                usize::from(matches!(failure, ReadinessFailure::LockContention)) + 1;
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(4)
                 .after_connect(|conn, _| {
@@ -571,6 +618,33 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                             .execute(conn)
                             .await?;
                         Ok(())
+                    })
+                })
+                .before_acquire(move |_, _| {
+                    let acq_state = Arc::clone(&acq_state);
+                    let acq_pool = acq_pool.clone();
+                    Box::pin(async move {
+                        let held = acq_state.table_lock.lock().await.is_some();
+                        if held {
+                            let n = acq_state.contended_acquires.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n > release_after
+                                && !matches!(cleanup_delete, CleanupDelete::ContendedOwnership)
+                            {
+                                acq_state.release_table_lock().await;
+                                if matches!(cleanup_delete, CleanupDelete::SupersededUid) {
+                                    pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                                        &acq_pool,
+                                        sandbox_id,
+                                        1,
+                                        Some("successor-uid"),
+                                        Some("10.0.0.55"),
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        Ok(true)
                     })
                 })
                 .connect(&db.database_url)
@@ -592,7 +666,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             substrate.budgets = phase_ending_budgets(substrate.budgets);
             substrate.k8s.create_command_ready_timeout = Duration::from_millis(500);
         }
-        ReadinessFailure::LockContention => {
+        ReadinessFailure::LockContention | ReadinessFailure::LockContentionAfterMetadata => {
             substrate.budgets = phase_ending_budgets(substrate.budgets);
         }
         // Only the create's own, shorter wait can end it inside the test's
@@ -679,14 +753,31 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 panic!("expected one pod delete, got {deletes:?}");
             };
             assert_eq!(delete.path, pod_path(&pod_name));
-            assert_eq!(active, 0, "the execution must be retired");
+            assert_eq!(
+                delete
+                    .body
+                    .as_ref()
+                    .and_then(|b| b["preconditions"]["uid"].as_str()),
+                Some(format!("{pod_name}-uid").as_str())
+            );
+            if matches!(cleanup_delete, CleanupDelete::SupersededUid) {
+                assert_eq!(
+                    (
+                        active,
+                        execution_row(&db.pool, sandbox_id, 1).await?.2.as_deref()
+                    ),
+                    (1, Some("successor-uid"))
+                );
+            } else {
+                assert_eq!(active, 0, "the execution must be retired");
+            }
             assert_eq!(
                 substrate.cancel_tracker.current_count(),
                 0,
                 "a synchronous cleanup is not a cancellation"
             );
         }
-        ExpectedEnd::Deferred(error) => {
+        ExpectedEnd::Deferred(error) | ExpectedEnd::ContendedCleanup(error) => {
             let outcome = outcome.err().ok_or("expected the create to fail")?;
             assert!(
                 error.matches(&outcome),
@@ -695,15 +786,191 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             assert!(deletes.is_empty(), "nothing may be deleted: {deletes:?}");
             assert_eq!(
                 active, 1,
-                "the claim is left for the orphaned-sandbox reconciler"
+                "the claim is left for reconciliation when cleanup does not run"
             );
-            assert_eq!(
-                substrate.cancel_tracker.current_count(),
-                1,
-                "the deferred cleanup still counts toward cancel-storm backpressure"
-            );
+            let want_cancels = u64::from(matches!(expected, ExpectedEnd::Deferred(_)));
+            assert_eq!(substrate.cancel_tracker.current_count(), want_cancels);
         }
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostCreatePod {
+    SupersededUid,
+    TerminatingSameUid,
+    TakenOverBySuspend,
+    PreScheduledSupersededUid,
+    PreScheduledUnregisteredNode,
+}
+
+#[rstest::rstest]
+#[case::mismatched_uid(PostCreatePod::SupersededUid)]
+#[case::terminating_same_uid(PostCreatePod::TerminatingSameUid)]
+#[case::taken_over_by_suspend(PostCreatePod::TakenOverBySuspend)]
+#[case::pre_scheduled_superseded_uid(PostCreatePod::PreScheduledSupersededUid)]
+#[case::pre_scheduled_unregistered_node(PostCreatePod::PreScheduledUnregisteredNode)]
+#[tokio::test(flavor = "current_thread")]
+async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup(
+    #[case] post_pod: PostCreatePod,
+) -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sid = SandboxId::new();
+    let pre_node = match post_pod {
+        PostCreatePod::PreScheduledSupersededUid => Some(WORKER_NODE),
+        PostCreatePod::PreScheduledUnregisteredNode => Some("unregistered-worker"),
+        _ => None,
+    };
+    let obs_pool = db.pool.clone();
+    let on_ready: CallObserver = Arc::new(move || {
+        let obs_pool = obs_pool.clone();
+        async move {
+            if post_pod == PostCreatePod::TakenOverBySuspend {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
+                ))
+                .bind(sid)
+                .execute(&obs_pool)
+                .await
+                .unwrap();
+            }
+        }
+        .boxed()
+    });
+    let worker = start_scripted_worker(ScriptedWorkerConfig {
+        observers: [(SPACED_WAIT_READY, on_ready)].into(),
+        ..ScriptedWorkerConfig::new([])
+    })
+    .await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "creating").await?;
+
+    #[derive(Default)]
+    struct State {
+        seen: Mutex<Option<String>>,
+        gets: AtomicUsize,
+        sup_gets: AtomicUsize,
+        dels: AtomicUsize,
+    }
+    let st = Arc::new(State::default());
+    let (st2, pool2) = (Arc::clone(&st), db.pool.clone());
+    let (client, _) = scripted_kube_client_async(move |req| {
+        let (st2, pool2) = (Arc::clone(&st2), pool2.clone());
+        async move {
+            let p = st2.seen.lock().unwrap().clone();
+            match req.method {
+                Method::POST if req.path == PODS_PATH => {
+                    let n = requested_pod_name(&req);
+                    *st2.seen.lock().unwrap() = Some(n.clone());
+                    pod_reply(&running_pod(&n, sid, pre_node))
+                }
+                Method::GET if p.as_deref().map(pod_path).as_ref() == Some(&req.path) => {
+                    let pn = p.unwrap();
+                    let pod = if st2.gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                        running_pod(&pn, sid, pre_node.or(Some(WORKER_NODE)))
+                    } else {
+                        st2.sup_gets.fetch_add(1, Ordering::SeqCst);
+                        if post_pod == PostCreatePod::PreScheduledSupersededUid {
+                            pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                                &pool2, sid, 1, Some("successor-uid"), Some("10.0.0.55"),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        match post_pod {
+                            PostCreatePod::SupersededUid => {
+                                let mut sp = running_pod(&pn, sid, Some("worker-other"));
+                                sp.metadata.uid = Some("superseded-uid".into());
+                                sp
+                            }
+                            PostCreatePod::TerminatingSameUid => {
+                                let mut sp = running_pod(&pn, sid, Some(WORKER_NODE));
+                                sp.metadata.deletion_timestamp =
+                                    Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                                        jiff::Timestamp::now(),
+                                    ));
+                                sp
+                            }
+                            _ => running_pod(&pn, sid, pre_node.or(Some(WORKER_NODE))),
+                        }
+                    };
+                    pod_reply(&pod)
+                }
+                Method::DELETE => {
+                    st2.dels.fetch_add(1, Ordering::SeqCst);
+                    let code = if post_pod == PostCreatePod::PreScheduledUnregisteredNode {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                    kube_status(code, "DeleteStatus")
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        }
+    });
+
+    let mut other_node = worker_node();
+    other_node.metadata.name = Some("worker-other".into());
+    other_node.metadata.uid = Some("worker-other-uid".into());
+    let pn0 = super::super::store::K8sStore::execution_pod_name(sid, 1);
+    let mut sub = substrate_with_inventory_caches_and_pool(
+        Vec::new(),
+        vec![worker_node(), other_node],
+        db.pool.clone(),
+    );
+    let inputs = CreateInputs::new();
+    sub.k8s.client = client;
+    sub.k8s.sandbox_proxy_port = worker.port;
+    sub.budgets = test_create_budgets(sub.budgets);
+    if pre_node.is_none() {
+        let mut stale = running_pod(&pn0, sid, Some("worker-other"));
+        stale.metadata.uid = Some("stale-cache-uid".into());
+        sub.pod_store = super::super::sandbox_pod_view::seeded_sandbox_pod_cache([stale]).0;
+        sub.pod_reflector_ready.mark_ready();
+        assert_eq!(
+            sub.lookup_sandbox_pod(&pn0)
+                .and_then(|p| p.uid().map(str::to_owned))
+                .as_deref(),
+            Some("stale-cache-uid")
+        );
+    }
+
+    let tref = inputs.template_ref();
+    let mut req = inputs.create_request(sid, &tref);
+    req.wait_until_ready = post_pod == PostCreatePod::TakenOverBySuspend;
+    let res = sub.create_execution(req).await;
+    let db_node = pplx_space_sandbox_store::get(&db.pool, sid)
+        .await?
+        .unwrap()
+        .active_node_id;
+    let cur = sub.store.active_execution_status(sid).await?;
+    let active = usize::from(cur.is_some());
+    assert!(matches!(res, Err(SubstrateError::Failed { .. })));
+    assert_eq!(sub.cancel_tracker.current_count(), 0);
+    let expected = match post_pod {
+        PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
+        PostCreatePod::PreScheduledSupersededUid => {
+            assert_eq!(
+                cur.and_then(|r| r.pod_uid.map(|u| u.to_string()))
+                    .as_deref(),
+                Some("successor-uid")
+            );
+            ((true, 1, 1), 2, 1)
+        }
+        PostCreatePod::PreScheduledUnregisteredNode => ((false, 0, 1), 0, 0),
+        _ => ((false, 0, 1), 2, 1),
+    };
+    assert_eq!(
+        (
+            (db_node.is_some(), active, st.dels.load(Ordering::SeqCst)),
+            st.gets.load(Ordering::SeqCst),
+            st.sup_gets.load(Ordering::SeqCst),
+        ),
+        expected
+    );
     Ok(())
 }
 

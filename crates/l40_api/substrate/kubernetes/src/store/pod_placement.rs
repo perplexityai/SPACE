@@ -99,6 +99,7 @@ impl K8sStore {
     /// When the write moves the row to a different pod, or the record lags a
     /// labeled pod's label, the sandbox's record is set to it in the same
     /// transaction (see `runtime_attribution`).
+    #[cfg(test)]
     pub(crate) async fn persist_pod_metadata(
         &self,
         sandbox_id: SandboxId,

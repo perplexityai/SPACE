@@ -37,6 +37,7 @@ const REVOKED_POD_MAX_ENTRIES: usize = 16_384;
 enum GenerationCleanupGuard<'a> {
     Unchecked,
     PreserveRoutedOrTerminalState,
+    CreatedPod((&'a PodUid, Ts)),
     MissingPod(&'a ActiveExecutionStatusRow, Option<&'a str>),
     Revoked((Option<&'a str>, Ts), Option<Uuid>),
 }
@@ -969,6 +970,27 @@ impl K8sStore {
         Ok(allow)
     }
 
+    pub(crate) async fn forget_created_pod_tracking(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        expected_pod_uid: &PodUid,
+        claim_updated_at: Ts,
+    ) -> CleanRes {
+        self.finish_execution_and_clear_pod_tracking_if_generation(
+            sandbox_id,
+            generation,
+            Some(activation_attempt_id),
+            GenerationCleanupGuard::CreatedPod((expected_pod_uid, claim_updated_at)),
+            "forgotten",
+            StartedSuspendRecoveryOperation::TerminalPodCleanup,
+            PodTrackingCleanupCause::ExplicitTeardown,
+            PlacementClock::Bump,
+        )
+        .await
+    }
+
     pub(in super::super) async fn revoked_step(&self, a: PrepRev<'_>) -> CleanRes {
         let ((id, g), (uid, ts), (tok, att)) = a;
         let guard = GenerationCleanupGuard::Revoked((normalize_pod_uid(uid), ts), tok);
@@ -1120,6 +1142,39 @@ impl K8sStore {
         }
 
         let mut activation_attempt_id = activation_attempt_id;
+        if let GenerationCleanupGuard::CreatedPod((expected_uid, claim_ts)) = cleanup_guard {
+            let Some(locked_pod) = self
+                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?
+            else {
+                let _ = tx.rollback().await;
+                return Ok(PodTrackingCleanup::Unmatched);
+            };
+            let non_term = is_non_terminal_lc(&lifecycle);
+            if non_term {
+                let exec_state =
+                    Self::lock_active_execution_state_in(&mut tx, sandbox_id, generation).await?;
+                if !super::pod_placement::sandbox_allows_fenced_node_placement(&lifecycle)
+                    || exec_state.is_some_and(|s| keeps_revoked_execution_state(&lifecycle, s))
+                {
+                    let _ = tx.rollback().await;
+                    return Ok(PodTrackingCleanup::Unmatched);
+                }
+            }
+            match normalize_pod_uid(locked_pod.pod_uid.as_deref()) {
+                Some(cur_uid) if cur_uid != expected_uid.as_str() => {
+                    let _ = tx.rollback().await;
+                    return Ok(PodTrackingCleanup::ExecutionChanged);
+                }
+                None if !(locked_pod.pod_ip.is_none()
+                    && (!non_term || locked_pod.updated_at == claim_ts)) =>
+                {
+                    let _ = tx.rollback().await;
+                    return Ok(PodTrackingCleanup::Unmatched);
+                }
+                _ => {}
+            }
+        }
         if let GenerationCleanupGuard::Revoked(rev, tok) = cleanup_guard {
             let kl = ((sandbox_id, generation), Some(lifecycle.as_str()));
             match self
