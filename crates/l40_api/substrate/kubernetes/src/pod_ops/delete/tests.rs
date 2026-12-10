@@ -1258,12 +1258,12 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
         map.clear();
         map.insert(
             (oldest_sid, 1, "oldest-uid".to_owned()),
-            (claim_ts, fenced_ts, now - Duration::from_secs(100)),
+            (claim_ts, fenced_ts, now),
         );
         for i in 1..16_384usize {
             map.insert(
                 (SandboxId::new(), 1, format!("uid-{i}")),
-                (claim_ts, fenced_ts, now),
+                (claim_ts, fenced_ts, now + Duration::from_millis(1)),
             );
         }
         assert_eq!(map.len(), 16_384);
@@ -1312,7 +1312,7 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
         "space".into(),
         ActivationClientAttribution::Enabled,
     );
-    st.revoked_cleanup_max_delay = Some(Duration::from_millis(50));
+    st.revoked_cleanup_max_delay = Some(Duration::from_millis(1));
     let delete_entered = Arc::new(Notify::new());
     let bg_delete_entered = Arc::new(Notify::new());
     let delete_calls = Arc::new(AtomicUsize::new(0));
@@ -1328,18 +1328,19 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
             match req.method {
                 Method::DELETE => {
                     let idx = dc.fetch_add(1, Ordering::SeqCst);
-                    if idx == 0 {
-                        de.notify_one();
-                        std::future::pending::<()>().await;
+                    match idx {
+                        0 => {
+                            de.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        1 => {
+                            bg_de.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        other => panic!("unexpected DELETE attempt {other}"),
                     }
-                    if idx == 1 {
-                        bg_de.notify_one();
-                        std::future::pending::<()>().await;
-                    }
-                    rev_sd::kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
-                }
-                Method::GET => {
-                    rev_sd::kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
                 }
                 ref other => panic!("unexpected method {other}"),
             }
@@ -1347,6 +1348,7 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
     });
     let mut substrate =
         substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client, 9090, None);
+    substrate.k8s.k8s_blocking_delete_timeout = Duration::from_secs(30);
     substrate.store = st.clone();
 
     let sid = SandboxId::new();
@@ -1377,5 +1379,7 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
     substrate.task_tracker.close();
     tokio::time::timeout(Duration::from_secs(2), substrate.task_tracker.wait()).await?;
     assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+    assert!(st.is_revoked_pod(sid, row.generation, Some("revoked-shutdown-uid")));
+    assert!(st.active_execution_status(sid).await?.is_some());
     Ok(())
 }
