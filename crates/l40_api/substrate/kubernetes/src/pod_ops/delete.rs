@@ -1019,6 +1019,15 @@ async fn finalize_cleanup<F: std::future::Future>(
 ) -> Option<F::Output> {
     use tokio::time::{Instant, sleep_until, timeout_at};
     const DRAIN_BUDGET: Duration = Duration::from_secs(2);
+    let warn_cutoff = |closed: bool, cap_set: bool| {
+        if cap_set || closed {
+            tracing::warn!(
+                in_flight_tasks = sub.task_tracker.len(),
+                step,
+                "revoked-pod cleanup finalization cut off by shutdown drain"
+            );
+        }
+    };
     let wake_at = Instant::now() + delay;
     loop {
         if cap.is_none() && sub.shutdown_token.is_cancelled() {
@@ -1027,6 +1036,7 @@ async fn finalize_cleanup<F: std::future::Future>(
         let (now, dl) = (Instant::now(), cap.map_or(deadline, |c| deadline.min(c)));
         let closed = step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed();
         if now >= dl || wake_at >= dl || closed {
+            warn_cutoff(closed, cap.is_some());
             return None;
         }
         if wake_at > now {
@@ -1043,7 +1053,7 @@ async fn finalize_cleanup<F: std::future::Future>(
     }
     tokio::pin!(fut);
     let dl = cap.map_or(deadline, |c| deadline.min(c));
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         () = sub.shutdown_token.cancelled(), if cap.is_none() => {
             let c = *cap.insert(Instant::now() + DRAIN_BUDGET);
@@ -1051,7 +1061,11 @@ async fn finalize_cleanup<F: std::future::Future>(
         }
         () = sleep_until(dl) => None,
         out = &mut fut => Some(out),
+    };
+    if out.is_none() {
+        warn_cutoff(false, cap.is_some());
     }
+    out
 }
 
 async fn run_revoked_cleanup(inner: GuardInner, (fenced_ft, absent0): (Option<Ts>, bool)) {
