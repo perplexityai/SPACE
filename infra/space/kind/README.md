@@ -796,7 +796,9 @@ runs the four firewall rules scenarios nightly on `main`, on demand
 the firewall rules crates and modules (any path under `crates/` named for the
 firewall), their migrations, the scenarios and their helpers, and the lane's
 own wiring. The nightly run covers every other change, as
-[Direct lane in CI](#direct-lane-in-ci) does. The four scenarios:
+[Direct lane in CI](#direct-lane-in-ci) does. As with the required Kind smoke,
+a draft pull request skips the lane unless it has the `kind-smoke` label, and
+marking it ready runs it on the same head. The four scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`

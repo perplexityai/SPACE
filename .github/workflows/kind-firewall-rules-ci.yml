@@ -17,6 +17,10 @@ on:
     - cron: '41 5 * * *'
   workflow_dispatch:
   pull_request:
+    # The defaults, plus ready_for_review: as in pull-ci.yml, a draft defers
+    # the lane unless it has the kind-smoke label, and marking it ready runs
+    # it on the same head.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       # The firewall rules code wherever it lives: the model, protocol and
       # store crates; the Internal API, cluster controller, node-ctl,
@@ -40,7 +44,10 @@ permissions:
 
 jobs:
   kind_firewall_rules_smoke:
-    if: github.repository == 'perplexityai/SPACE'
+    if: >-
+      github.repository == 'perplexityai/SPACE' &&
+      (github.event.pull_request.draft != true ||
+      contains(github.event.pull_request.labels.*.name, 'kind-smoke'))
     uses: ./.github/workflows/kind-ci.yml
     with:
       scenarios: >-
