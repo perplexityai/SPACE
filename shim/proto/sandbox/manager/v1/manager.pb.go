@@ -1673,7 +1673,7 @@ const (
 	DrainWait_DRAIN_WAIT_UNSPECIFIED DrainWait = 0 // unknown to this build: still pending
 	DrainWait_DRAIN_WAIT_HOLD        DrainWait = 1 // kept running until the drain evacuates
 	DrainWait_DRAIN_WAIT_MOVING      DrainWait = 2 // the drain is making it durable (suspend, publication, upload,
-	//   or waiting for a window slot or disk room for one)
+	// or waiting for a window slot or disk room for one)
 	DrainWait_DRAIN_WAIT_EXTERNAL DrainWait = 3 // waits on work the drain doesn't drive (an activation or a
 )
 
@@ -7135,29 +7135,29 @@ type UpgradeRuntimeRequest struct {
 	// is refused with INVALID_ARGUMENT, by `GetRuntimeUpgrade` too. An empty id
 	// is never read as omitted.
 	//
-	// - Omitted: a fresh attempt. The node generates its id, records it and
-	//   returns it in `UpgradeRuntimeResponse.attempt_id`. A refusal is an error
-	//   with no response, so it doesn't carry the generated id, and a retry that
-	//   omits the id again is another fresh attempt; a caller that may retry
-	//   supplies one.
-	// - The same id: continues that attempt, or answers with its final outcome
-	//   without running it again. Reusing it with a different `sandbox_id`,
-	//   `target_environment`, `target_state` or authorization than the attempt's
-	//   first request is refused with INVALID_ARGUMENT; that check runs before
-	//   the attempt's recorded outcome is read, so such a request gets
-	//   INVALID_ARGUMENT even when the attempt's rollback or refusal is final;
-	//   `start`'s per-launch fields aren't compared.
-	// - A new id: tries the operation again, subject to the usual lifecycle and
-	//   concurrency checks. That reaches a new boot or activation only while the
-	//   operation hasn't started the sandbox. Once its boot was verified
-	//   (UPGRADED) or an activation claimed the sandbox (see
-	//   `GetRuntimeUpgradeResponse.activation_claimed`; a boot that rolled back
-	//   doesn't count), any later call, under any attempt id or none, gets that
-	//   execution only as `target_state` describes (its `start`'s route identity
-	//   names the execution's, or names none), and is otherwise refused with
-	//   FAILED_PRECONDITION. The api derives operation ids from the sandbox,
-	//   the move and what it boots, so its next decision for a sandbox that
-	//   moved names a new `operation_id`.
+	//   - Omitted: a fresh attempt. The node generates its id, records it and
+	//     returns it in `UpgradeRuntimeResponse.attempt_id`. A refusal is an error
+	//     with no response, so it doesn't carry the generated id, and a retry that
+	//     omits the id again is another fresh attempt; a caller that may retry
+	//     supplies one.
+	//   - The same id: continues that attempt, or answers with its final outcome
+	//     without running it again. Reusing it with a different `sandbox_id`,
+	//     `target_environment`, `target_state` or authorization than the attempt's
+	//     first request is refused with INVALID_ARGUMENT; that check runs before
+	//     the attempt's recorded outcome is read, so such a request gets
+	//     INVALID_ARGUMENT even when the attempt's rollback or refusal is final;
+	//     `start`'s per-launch fields aren't compared.
+	//   - A new id: tries the operation again, subject to the usual lifecycle and
+	//     concurrency checks. That reaches a new boot or activation only while the
+	//     operation hasn't started the sandbox. Once its boot was verified
+	//     (UPGRADED) or an activation claimed the sandbox (see
+	//     `GetRuntimeUpgradeResponse.activation_claimed`; a boot that rolled back
+	//     doesn't count), any later call, under any attempt id or none, gets that
+	//     execution only as `target_state` describes (its `start`'s route identity
+	//     names the execution's, or names none), and is otherwise refused with
+	//     FAILED_PRECONDITION. The api derives operation ids from the sandbox,
+	//     the move and what it boots, so its next decision for a sandbox that
+	//     moved names a new `operation_id`.
 	//
 	// Abandonment stays scoped to the whole operation; see
 	// `AbandonRuntimeUpgrade`. A node that predates the field ignores it. A
