@@ -1021,7 +1021,10 @@ fn classify_pod_presence_marks_preempted_pods_even_while_deleting() {
             "reason": "Evicted",
         },
     }));
-    assert_eq!(classify_pod_presence(&evicted), PodPresenceStatus::Preempted);
+    assert_eq!(
+        classify_pod_presence(&evicted),
+        PodPresenceStatus::Preempted
+    );
 
     // A normal deleting pod without a preemption signal stays Unready.
     let normal_deleting = from_json(serde_json::json!({

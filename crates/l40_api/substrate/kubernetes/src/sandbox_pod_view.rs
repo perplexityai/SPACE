@@ -539,7 +539,7 @@ fn preemption_reason_from_status<'a>(
 ) -> Option<&'a str> {
     if let Some(reason) = conditions.iter().find_map(|condition| {
         (condition.type_ == "DisruptionTarget" && condition.status == "True")
-            .then(|| condition.reason.as_deref())
+            .then_some(condition.reason.as_deref())
             .flatten()
             .filter(|reason| {
                 matches!(

@@ -464,7 +464,8 @@ fn mark_orphan_preempted_sql_skips_only_lost_idle_guard() {
     assert!(lost_sql.contains(&lost_idle_sql()));
     assert!(!preempted_sql.contains(&lost_idle_sql()));
 
-    let lost_without_idle = lost_sql.replace(&format!("\n                AND {}", lost_idle_sql()), "");
+    let lost_without_idle =
+        lost_sql.replace(&format!("\n                AND {}", lost_idle_sql()), "");
     assert_eq!(
         preempted_sql, lost_without_idle,
         "preempted SQL must differ from mark_orphan_lost only by omitting lost_idle"
@@ -472,7 +473,10 @@ fn mark_orphan_preempted_sql_skips_only_lost_idle_guard() {
     assert!(preempted_sql.contains(&classify_guard_sql(&guard)));
     assert!(preempted_sql.contains(&lost_shape_sql()));
     assert!(preempted_sql.contains("creating_snapshot.state = 'creating'"));
-    assert!(preempted_sql.contains(&format!("FOR UPDATE OF {}", classify_guard_lock_sql(&guard))));
+    assert!(preempted_sql.contains(&format!(
+        "FOR UPDATE OF {}",
+        classify_guard_lock_sql(&guard)
+    )));
 }
 
 /// A recently active (non-idle) row is refused by `mark_orphan_lost` but

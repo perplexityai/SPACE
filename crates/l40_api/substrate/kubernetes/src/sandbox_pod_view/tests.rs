@@ -552,7 +552,10 @@ fn preemption_reason_detects_disruption_target_and_failed_eviction_signals() {
                 "reason": reason,
             },
         }));
-        assert!(view.is_preempted(), "expected preempted for Failed/{reason}");
+        assert!(
+            view.is_preempted(),
+            "expected preempted for Failed/{reason}"
+        );
         assert_eq!(view.preemption_reason(), Some(reason));
     }
 
