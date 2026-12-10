@@ -39,15 +39,18 @@ rust_library(
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],
-    deps = [
-        "@crates//:socket2-0.6.5",
-        "@crates//:tokio-1.53.3",
-        "@crates//:tokio-stream-0.1.19",
-        "@crates//:tokio-util-0.7.19",
-        "@crates//:tonic-0.14.6",
-        "@crates//:tracing-0.1.44",
-        "@crates//:windows-sys-0.61.2",
-    ],
+    deps = select({
+        "@platforms//os:windows": [
+            "@crates//:socket2-0.6.5",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-stream-0.1.19",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+            "@crates//:windows-sys-0.61.2",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -87,13 +90,16 @@ rust_test(
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],
-    deps = [
-        "@crates//:socket2-0.6.5",
-        "@crates//:tokio-1.53.3",
-        "@crates//:tokio-stream-0.1.19",
-        "@crates//:tokio-util-0.7.19",
-        "@crates//:tonic-0.14.6",
-        "@crates//:tracing-0.1.44",
-        "@crates//:windows-sys-0.61.2",
-    ],
+    deps = select({
+        "@platforms//os:windows": [
+            "@crates//:socket2-0.6.5",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-stream-0.1.19",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+            "@crates//:windows-sys-0.61.2",
+        ],
+        "//conditions:default": [],
+    }),
 )

@@ -46,15 +46,28 @@ rust_binary(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/common/cli:lib",
-        "//crates/l10_foundation/durations:lib",
-        "//crates/l40_api/spaced/guest/client:lib",
-        "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:jiff-0.2.37",
-        "@crates//:tokio-1.53.3",
-        "@crates//:windows-service-0.8.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:windows": [
+            "@crates//:anyhow-1.0.104",
+            "@crates//:windows-service-0.8.1",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -101,13 +114,26 @@ rust_test(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/common/cli:lib",
-        "//crates/l10_foundation/durations:lib",
-        "//crates/l40_api/spaced/guest/client:lib",
-        "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:jiff-0.2.37",
-        "@crates//:tokio-1.53.3",
-        "@crates//:windows-service-0.8.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:windows": [
+            "@crates//:anyhow-1.0.104",
+            "@crates//:windows-service-0.8.1",
+        ],
+        "//conditions:default": [],
+    }),
 )

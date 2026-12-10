@@ -43,9 +43,11 @@ rust_library(
     deps = [
         "//crates/l10_foundation/sparse/file:lib",
         "@crates//:libc-0.2.189",
-        "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -91,7 +93,9 @@ rust_test(
     deps = [
         "//crates/l10_foundation/sparse/file:lib",
         "@crates//:libc-0.2.189",
-        "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "//conditions:default": [],
+    }),
 )

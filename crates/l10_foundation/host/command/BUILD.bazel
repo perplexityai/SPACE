@@ -45,11 +45,15 @@ rust_library(
     deps = [
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
-        "@crates//:rustix-1.1.6",
-        "@crates//:thiserror-2.0.20",
         "@crates//:tokio-util-0.7.19",
         "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:rustix-1.1.6",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -97,11 +101,15 @@ rust_test(
     deps = [
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
-        "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
-        "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-util-0.7.19",
         "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:rustix-1.1.6",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
 )

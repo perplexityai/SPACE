@@ -58,7 +58,6 @@ rust_binary(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/common/cli:lib",
         "//crates/l10_foundation/content/digest:lib",
         "//crates/l20_domain/admin/protocol:lib",
@@ -68,14 +67,23 @@ rust_binary(
         "@crates//:clap-4.6.7",
         "@crates//:comfy-table-8.0.0",
         "@crates//:jiff-0.2.37",
-        "@crates//:nix-0.31.3",
         "@crates//:reqwest-0.13.5",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -143,7 +151,6 @@ rust_test(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/common/cli:lib",
         "//crates/l10_foundation/content/digest:lib",
         "//crates/l20_domain/accounts:lib",
@@ -156,7 +163,6 @@ rust_test(
         "@crates//:comfy-table-8.0.0",
         "@crates//:insta-1.48.0",
         "@crates//:jiff-0.2.37",
-        "@crates//:nix-0.31.3",
         "@crates//:reqwest-0.13.5",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
@@ -164,7 +170,17 @@ rust_test(
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -214,8 +230,17 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:axum-0.8.9",
-        "@crates//:nix-0.31.3",
         "@crates//:serde_json-1.0.157",
         "@crates//:tokio-1.53.3",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/atomic/file:lib",
+            "@crates//:nix-0.31.3",
+        ],
+        "//conditions:default": [],
+    }),
 )

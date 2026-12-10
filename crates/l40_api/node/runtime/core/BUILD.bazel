@@ -163,8 +163,6 @@ rust_library(
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/metrics/emit:lib",
         "//crates/l10_foundation/pidfd/process:lib",
-        "//crates/l10_foundation/reflink:lib",
-        "//crates/l10_foundation/transparent/proxy/socket:lib",
         "//crates/l20_domain/artifact/model:lib",
         "//crates/l20_domain/execution/common:lib",
         "//crates/l20_domain/execution/spec:lib",
@@ -193,7 +191,13 @@ rust_library(
         "@crates//:tonic-prost-0.14.6",  # keep
         "@crates//:tracing-0.1.44",
         "@crates//:zeroize-1.9.0",  # keep
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/reflink:lib",
+            "//crates/l10_foundation/transparent/proxy/socket:lib",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -334,8 +338,6 @@ rust_test(
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/metrics/emit:lib",
         "//crates/l10_foundation/pidfd/process:lib",
-        "//crates/l10_foundation/reflink:lib",
-        "//crates/l10_foundation/transparent/proxy/socket:lib",
         "//crates/l20_domain/artifact/model:lib",
         "//crates/l20_domain/execution/common:lib",
         "//crates/l20_domain/execution/spec:lib",
@@ -367,5 +369,11 @@ rust_test(
         "@crates//:tonic-prost-0.14.6",  # keep
         "@crates//:tracing-0.1.44",
         "@crates//:zeroize-1.9.0",  # keep
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/reflink:lib",
+            "//crates/l10_foundation/transparent/proxy/socket:lib",
+        ],
+        "//conditions:default": [],
+    }),
 )

@@ -48,11 +48,16 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l40_api/spaced/guest/server:lib",
-        "//crates/l40_api/spaced/guest/update:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:tracing-subscriber-0.3.23",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["//crates/l40_api/spaced/guest/update:lib"],
+        "@platforms//os:windows": [
+            "//crates/l40_api/spaced/guest/update:lib",
+            "@crates//:tracing-subscriber-0.3.23",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -100,9 +105,14 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l40_api/spaced/guest/server:lib",
-        "//crates/l40_api/spaced/guest/update:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:tracing-subscriber-0.3.23",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["//crates/l40_api/spaced/guest/update:lib"],
+        "@platforms//os:windows": [
+            "//crates/l40_api/spaced/guest/update:lib",
+            "@crates//:tracing-subscriber-0.3.23",
+        ],
+        "//conditions:default": [],
+    }),
 )

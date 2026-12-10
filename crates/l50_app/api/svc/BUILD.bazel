@@ -55,9 +55,11 @@ rust_binary(
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:tikv-jemallocator-0.7.0",
         "@crates//:tokio-1.53.3",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -112,7 +114,9 @@ rust_test(
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:clap-4.6.7",
-        "@crates//:tikv-jemallocator-0.7.0",
         "@crates//:tokio-1.53.3",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
 )

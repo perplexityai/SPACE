@@ -47,15 +47,19 @@ rust_library(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/host/linux:lib",
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/uds/peer/auth:lib",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
-        "@crates//:rustix-1.1.6",
-        "@crates//:socket2-0.6.5",
         "@crates//:thiserror-2.0.20",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/linux:lib",
+            "@crates//:rustix-1.1.6",
+            "@crates//:socket2-0.6.5",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -105,14 +109,18 @@ rust_test(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/host/linux:lib",
         "//crates/l10_foundation/linux/ids:lib",
         "//crates/l10_foundation/uds/peer/auth:lib",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
-        "@crates//:rustix-1.1.6",
-        "@crates//:socket2-0.6.5",
         "@crates//:thiserror-2.0.20",
-        "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/linux:lib",
+            "@crates//:rustix-1.1.6",
+            "@crates//:socket2-0.6.5",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
 )

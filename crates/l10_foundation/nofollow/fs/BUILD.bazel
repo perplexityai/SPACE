@@ -97,9 +97,11 @@ rust_test(
         "//crates/l10_foundation/reflink:lib",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
-        "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "//conditions:default": [],
+    }),
 )

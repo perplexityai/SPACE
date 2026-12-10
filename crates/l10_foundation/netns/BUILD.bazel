@@ -44,14 +44,18 @@ rust_library(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/host/command:lib",
-        "@crates//:futures-util-0.3.34",
         "@crates//:libc-0.2.189",
-        "@crates//:nix-0.31.3",
-        "@crates//:rtnetlink-0.23.0",
         "@crates//:thiserror-2.0.20",
-        "@crates//:tokio-1.53.3",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/command:lib",
+            "@crates//:futures-util-0.3.34",
+            "@crates//:nix-0.31.3",
+            "@crates//:rtnetlink-0.23.0",
+            "@crates//:tokio-1.53.3",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -98,14 +102,18 @@ rust_test(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/host/command:lib",
-        "//crates/test_support/test/env:lib",
-        "@crates//:futures-util-0.3.34",
         "@crates//:libc-0.2.189",
-        "@crates//:nix-0.31.3",
-        "@crates//:rtnetlink-0.23.0",
-        "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
-        "@crates//:tokio-1.53.3",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/command:lib",
+            "//crates/test_support/test/env:lib",
+            "@crates//:futures-util-0.3.34",
+            "@crates//:nix-0.31.3",
+            "@crates//:rtnetlink-0.23.0",
+            "@crates//:tempfile-3.27.0",
+            "@crates//:tokio-1.53.3",
+        ],
+        "//conditions:default": [],
+    }),
 )

@@ -52,8 +52,10 @@ rust_library(
         "//crates/l10_foundation/stopwatch:lib",
         "@crates//:libc-0.2.189",
         "@crates//:rustix-1.1.6",
-        "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["@crates//:tracing-0.1.44"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -108,6 +110,8 @@ rust_test(
         "@crates//:libc-0.2.189",
         "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
-        "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["@crates//:tracing-0.1.44"],
+        "//conditions:default": [],
+    }),
 )

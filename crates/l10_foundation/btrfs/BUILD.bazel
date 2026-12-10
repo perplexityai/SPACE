@@ -44,12 +44,16 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:crc-3.4.0",
-        "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
-        "@crates//:tracing-0.1.44",
         "@crates//:uuid-1.26.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -97,12 +101,16 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:crc-3.4.0",
-        "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:rstest-0.27.0",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
-        "@crates//:tracing-0.1.44",
         "@crates//:uuid-1.26.1",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
 )
