@@ -56,12 +56,16 @@
 //! which judge only the other targets.
 //!
 //! The list is judged fail-closed: unknown (the Node cache hasn't listed
-//! yet) or empty (a real cluster always has Nodes, so an empty list means the
-//! cache froze), it makes no target dormant. Being offline past the cutoff
-//! before the start keeps a worker that went dark during the rollout under
-//! the guards, even if its Node leaves meanwhile. A dormant node that comes
-//! back registers its Node again and comes online, so it's leased, issued and
-//! checked as any other.
+//! yet) or empty (a real cluster always has Nodes, so an empty list can't be
+//! right), it makes no target dormant. A cache that stops seeing events while
+//! non-empty isn't detected; a worker whose Node it misses is still dormant
+//! only until its node-ctl publishes a status, and one skipped before then is
+//! in the position of one that returns just after completion: its target is
+//! moved to the adopted revision and woken, and node-ctl's refetch applies
+//! it. Being offline past the cutoff before the start keeps a worker that
+//! went dark during the rollout under the guards, even if its Node leaves
+//! meanwhile. A dormant node that comes back and publishes a status while the
+//! rollout runs is online, so it's leased, issued and checked as any other.
 
 use pplx_space_node_model::NODE_MANAGED_BY_K8S;
 

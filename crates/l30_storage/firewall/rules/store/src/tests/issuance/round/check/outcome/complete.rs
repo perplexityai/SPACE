@@ -1174,16 +1174,16 @@ enum NotDormant {
     Issued,
     /// Registered through the admin API, never in the Node list.
     Direct,
-    /// Kubernetes-managed with no recorded Node name, so absence from the
-    /// list can't be judged.
+    /// Kubernetes-managed with no `node_k8s` row, so absence from the list
+    /// can't be judged.
     NoNodeName,
 }
 
 /// Catches a dormant skip that a real outage can trigger: a long-gone target
 /// whose Node is still listed, or one that went offline after the start,
-/// short of the cutoff, issued, not Kubernetes-managed or without a recorded
-/// Node name, each with six of ten targets offline, past the budget and under
-/// the floor, so each holds completion.
+/// short of the cutoff, issued, not Kubernetes-managed or without a
+/// `node_k8s` row, each with six of ten targets offline, past the budget and
+/// under the floor, so each holds completion.
 #[tokio::test(flavor = "current_thread")]
 async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() -> TestResult {
     for case in [
