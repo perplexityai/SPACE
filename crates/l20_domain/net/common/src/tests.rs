@@ -1334,7 +1334,6 @@ fn decodes(policy: &NetworkPolicyV1) -> NetworkPolicyV1 {
     decoded
 }
 
-#[cfg(feature = "serde")]
 fn forward_rule(rule_id: &str, host: &str, port: Option<u32>, target: &str) -> EgressForwardRuleV1 {
     EgressForwardRuleV1 {
         rule_id: rule_id.into(),
@@ -1645,8 +1644,57 @@ fn proto_forward_rules_are_validated() {
     assert!(
         matches!(
             error,
-            NetworkPolicyProtoError::InvalidEgressForwardRule { .. }
+            NetworkPolicyProtoError::InvalidEgressForwardRules { .. }
         ),
         "{error}"
     );
+}
+
+/// A rule's own failure names that rule; a failure of the whole list names
+/// no rule.
+#[test]
+fn proto_forward_rule_errors_name_the_rule() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules.push(forward_rule(
+        "r2",
+        "api.example.test",
+        None,
+        "other.example.net",
+    ));
+    let error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NetworkPolicyProtoError::InvalidEgressForwardRule { index: 1, .. }
+        ),
+        "{error}"
+    );
+    policy.egress.forward_rules[1].destination.port = 8443;
+    policy.egress.forward_rules[1].target = policy.egress.forward_rules[0].target.clone();
+    policy.egress.forward_rules[1].credential_header_bindings = vec![CredentialHeaderBindingV1 {
+        header_name: "x-space-forbidden".into(),
+        credential_reference_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+    }];
+    let error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NetworkPolicyProtoError::InvalidEgressForwardRule { index: 1, .. }
+        ),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_id_is_visible_ascii_within_the_limit() {
+    let too_long = "a".repeat(MAX_FORWARD_RULE_ID_BYTES + 1);
+    for rule_id in ["a b", "a\0b", "caf\u{e9}", too_long.as_str()] {
+        let mut policy = forward_rule_policy();
+        policy.egress.forward_rules[0].rule_id = rule_id.into();
+        assert_rejected(&policy, NetworkPolicyValidationError::InvalidForwardRuleId);
+    }
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].rule_id = "a".repeat(MAX_FORWARD_RULE_ID_BYTES);
+    decodes(&policy);
 }
