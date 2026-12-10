@@ -186,7 +186,7 @@ pub(super) enum RedriveGuardPod {
 }
 
 pub(super) struct RedriveClaimGuard {
-    handles: Option<(K8sStore, KubernetesState, TaskTracker)>,
+    sub: Option<KubernetesSubstrate>,
     span: tracing::Span,
     sandbox_id: SandboxId,
     pod_name: String,
@@ -206,16 +206,14 @@ impl RedriveClaimGuard {
     /// on the retry-recovery path. Arming off that stale state would leave a
     /// cancellation after the successor POST unable to clean the orphan up.
     pub(super) fn armed(
-        store: &K8sStore,
-        k8s: &KubernetesState,
-        task_tracker: &TaskTracker,
+        sub: &KubernetesSubstrate,
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
         claim_updated_at: time::OffsetDateTime,
         (restore_lease_token, activation_attempt_id): super::delete::RevOwn,
     ) -> Self {
         Self {
-            handles: Some((store.clone(), k8s.clone(), task_tracker.clone())),
+            sub: Some(sub.clone()),
             span: tracing::Span::current(),
             sandbox_id,
             pod_name: claim.row.pod_name.clone(),
@@ -238,13 +236,13 @@ impl RedriveClaimGuard {
     }
 
     fn disarm(&mut self) {
-        self.handles = None;
+        self.sub = None;
     }
 }
 
 impl Drop for RedriveClaimGuard {
     fn drop(&mut self) {
-        let Some((store, k8s, task_tracker)) = self.handles.take() else {
+        let Some(sub) = self.sub.take() else {
             return;
         };
         let sandbox_id = self.sandbox_id;
@@ -265,13 +263,16 @@ impl Drop for RedriveClaimGuard {
             return;
         }
         let span = tracing::info_span!(parent: &self.span, "substrate.wake.redrive_cleanup", sandbox_id = %sandbox_id, generation);
+        let task_tracker = sub.task_tracker.clone();
         task_tracker.spawn(
             async move {
+                use super::delete::RevokedFinalizer::AbandonClaim;
+                use K8sBlockingDeleteOutcome as D;
                 #[cfg(test)]
                 let _cleanup_done = cleanup_done;
                 let get_live = || {
                     retry_kube_throttling("redrive_cancel_cleanup", || {
-                        fetch_sandbox_pod_uncached(&k8s, &pod_name)
+                        fetch_sandbox_pod_uncached(&sub.k8s, &pod_name)
                     })
                 };
                 let del_uid = match guard_pod {
@@ -294,36 +295,61 @@ impl Drop for RedriveClaimGuard {
                     },
                 };
                 let own = (restore_lease_token, activation_attempt_id);
-                let ab = ((sandbox_id, generation), own, Some(claim_updated_at));
-                let retired = match store.abandon_claim_at(ab).await {
-                    Ok(retired) => retired,
-                    Err(err) => {
+                let Some(uid) = del_uid else {
+                    let ab = ((sandbox_id, generation), own, Some(claim_updated_at));
+                    if let Err(err) = sub.store.abandon_claim_at(ab).await {
                         tracing::warn!(
                             sandbox_id = %sandbox_id,
                             generation,
                             error = %err,
                             "failed to retire creating claim after cancelled re-drive"
                         );
-                        return;
                     }
-                };
-                if !retired {
                     return;
-                }
-                if let Some(uid) = del_uid
-                    && let Err(err) = retry_kube_throttling("redrive_cancel_cleanup", || {
-                        delete_sandbox_pod_if_uid(&k8s, &pod_name, &uid)
-                    })
+                };
+                let key = ((sandbox_id, generation, claim_updated_at), own);
+                let op = (pod_name.as_str(), "redrive_cancel_cleanup", "");
+                match sub
+                    .fence_del_created_uid(key, op, uid, AbandonClaim)
                     .await
-                    && classify_fenced_pod_delete_error(&err).is_none()
                 {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        generation,
-                        error = %err,
-                        "failed to delete orphaned successor after cancelled re-drive"
-                    );
+                    Ok(Some((uid, ft, Ok(D::Deleted | D::NotFound), mut guard))) => {
+                        let ab = ((sandbox_id, generation), own, Some(ft));
+                        match sub.store.abandon_claim_at(ab).await {
+                            Ok(_) => {
+                                guard.disarm();
+                                sub.store
+                                    .clear_revoked_pod(sandbox_id, generation, uid.as_str());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    generation,
+                                    error = %err,
+                                    "failed to retire creating claim after cancelled re-drive delete"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None | Some((_, _, Ok(D::PreconditionFailed), _))) => {}
+                    Ok(Some((_, _, outcome, _))) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            generation,
+                            ?outcome,
+                            "cancelled re-drive pod delete unconfirmed; deferring claim retirement to background cleanup"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            generation,
+                            error = %err,
+                            "failed to fence-delete orphaned successor after cancelled re-drive"
+                        );
+                    }
                 }
             }
             .instrument(span),
@@ -536,11 +562,12 @@ impl KubernetesSubstrate {
                 );
                 return Err(inf(m));
             }
-            set_abandon(
-                &mut may_abandon,
-                now.as_deref().is_none_or(SandboxPodView::is_terminal),
-            );
+            let may_ab = now.as_deref().is_none_or(SandboxPodView::is_terminal);
+            set_abandon(&mut may_abandon, may_ab);
             let m = format!("deferring restore: pod {pod_name} ({id}); retry");
+            if !may_ab {
+                return Err(inf(m));
+            }
             return Err(SubstrateError::Unavailable { message: m });
         };
         use RedriveOutcome::{OwnershipLost as Lost, PodRetained};
@@ -883,8 +910,8 @@ impl KubernetesSubstrate {
                                 return Err(SubstrateError::Unavailable {
                                     message: format!(
                                         "deferring restore: unschedulable source-pinned pod \
-                                         {pod_name} for sandbox {} exposed no identity to \
-                                         precondition on; retry",
+                                         {pod_name} for sandbox {} is indeterminate or exposed no \
+                                         identity to precondition on; retry",
                                         sandbox.id
                                     ),
                                 });
@@ -965,9 +992,7 @@ impl KubernetesSubstrate {
         // so the retirement CAS matches even when `claim.row.state` is a stale
         // `Created` from the retry-recovery path.
         let mut claim_guard = RedriveClaimGuard::armed(
-            &self.store,
-            &self.k8s,
-            &self.task_tracker,
+            self,
             sandbox.id,
             claim,
             claim_updated_at,

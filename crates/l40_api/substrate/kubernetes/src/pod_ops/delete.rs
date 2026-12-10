@@ -782,6 +782,20 @@ impl KubernetesSubstrate {
         (((id, g, ts), own), ((n, op, pfx), pod)): FenceDelArg<'_>,
         fin: RevokedFinalizer,
     ) -> SubRes<Option<FenceDel>> {
+        let inf = SubstrateError::restore_in_flight;
+        let raw = pod.uid().ok_or_else(|| inf(format!("{pfx}{n} no UID")))?;
+        let uid = PodUid::parse(raw).map_err(|e| inf(format!("{pfx}pod {n} UID: {e}")))?;
+        self.fence_del_created_uid(((id, g, ts), own), (n, op, pfx), uid, fin)
+            .await
+    }
+
+    pub(super) async fn fence_del_created_uid(
+        &self,
+        ((id, g, ts), own): ((SandboxId, i64, Ts), RevOwn),
+        (n, op, pfx): (&str, &'static str, &str),
+        uid: PodUid,
+        fin: RevokedFinalizer,
+    ) -> SubRes<Option<FenceDel>> {
         use K8sBlockingDeleteOutcome as D;
         let inf = SubstrateError::restore_in_flight;
         let map_e = |e| {
@@ -791,8 +805,6 @@ impl KubernetesSubstrate {
                 inf(format!("{pfx}{e}"))
             }
         };
-        let raw = pod.uid().ok_or_else(|| inf(format!("{pfx}{n} no UID")))?;
-        let uid = PodUid::parse(raw).map_err(|e| inf(format!("{pfx}pod {n} UID: {e}")))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let hd = (((id, g, ts), own), (n.to_owned(), op, uid.clone()), fin);
         let (mut guard, st) = (

@@ -247,7 +247,15 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
             affinity: required_pin(),
             ..Default::default()
         }),
-        status: None,
+        status: Some(PodStatus {
+            conditions: Some(vec![PodCondition {
+                type_: "PodScheduled".to_string(),
+                status: "False".to_string(),
+                reason: Some("Unschedulable".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
     };
     assert_eq!(
         classify_precondition_reread(

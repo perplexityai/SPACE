@@ -1305,13 +1305,23 @@ impl KubernetesSubstrate {
                                     Some(u),
                                 )
                             });
-                            self.remember_fenced_pod_node_placement(
-                                sandbox.id,
-                                &pod,
-                                exp,
-                                PlacementRetryDisposition::RetryConverges,
-                            )
-                            .await?;
+                            let placed = self
+                                .remember_fenced_pod_node_placement(
+                                    sandbox.id,
+                                    &pod,
+                                    exp,
+                                    PlacementRetryDisposition::RetryConverges,
+                                )
+                                .await?;
+                            if pod.node_name().is_some_and(|n| !n.trim().is_empty())
+                                && placed.is_none()
+                            {
+                                return materialization_ownership_lost(
+                                    (sandbox.id, &claim.row.pod_name),
+                                    runtime_upgrade.as_ref(),
+                                    restore_lease_token,
+                                );
+                            }
                             return Ok(());
                         }
                     }

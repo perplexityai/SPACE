@@ -1221,7 +1221,10 @@ impl K8sStore {
                 .await?
             {
                 Some(pod) => match super::normalize_pod_uid(pod.pod_uid.as_deref()) {
-                    Some(cur) => expected_uid.is_none_or(|exp| cur == exp),
+                    Some(cur) => match expected_uid {
+                        Some(exp) => cur == exp,
+                        None => claim_updated_at.is_none_or(|ts| pod.updated_at == ts),
+                    },
                     None => claim_updated_at.is_none_or(|ts| pod.updated_at == ts),
                 },
                 None => false,

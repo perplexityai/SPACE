@@ -282,6 +282,70 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     let tv2 = vf(&tr.pod_name, "terminal-uid-2");
     assert!(!del_m!(sbx_r, &tr, Some(&tv2), false).await?);
     assert_eq!((del_cnt(), has_r(sbx_r).await?), (2, false));
+    // Verify DELETE 404 retires both a plain stopped execution and a restoring
+    // execution whose row is Suspended.
+    for (lc, set_suspended) in [("stopped", false), ("restoring", true)] {
+        let sbx_d = seed_sbx().await?;
+        let g_d = store.ensure_active_execution_row(sbx_d).await?.generation;
+        set_m(sbx_d, g_d, Some("del404-uid"), "10.244.0.9").await?;
+        if set_suspended {
+            pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
+                &db.pool,
+                sbx_d,
+                g_d,
+                "suspended",
+                "running",
+            )
+            .await?;
+        }
+        stored_lifecycle(&db.pool, sbx_d, lc).await?;
+        let dr = store.active_execution_status(sbx_d).await?.unwrap();
+        let dv = vf(&dr.pod_name, "del404-uid");
+        assert!(!del_m!(sbx_d, &dr, Some(&dv), false).await?);
+        assert!(!has_r(sbx_d).await?, "expected {lc} row retired on 404");
+    }
+    // Adopting the candidate UID after revoked_pre and before the delete
+    // authorization check must suppress DELETE and keep the adopted row active.
+    let sbx_ad = seed_sbx().await?;
+    let r_ad = store.ensure_active_execution_row(sbx_ad).await?;
+    let ts_ad = store
+        .claim_active_execution_pod_materialization_at(
+            sbx_ad,
+            r_ad.generation,
+            SandboxLifecycle::Started,
+        )
+        .await?
+        .unwrap();
+    let (pre_tx, _) = tokio::sync::oneshot::channel();
+    let ft_ad = sub
+        .store
+        .revoked_pre(
+            (
+                (sbx_ad, r_ad.generation),
+                (Some("mid-adopt-uid"), ts_ad),
+                (None, r_ad.activation_attempt_id),
+            ),
+            pre_tx,
+        )
+        .await?
+        .unwrap();
+    store
+        .persist_pod_metadata(sbx_ad, r_ad.generation, Some("mid-adopt-uid"), None, None)
+        .await?;
+    let before_ad = del_cnt();
+    assert!(
+        sub.try_delete_fenced_revoked_pod(
+            (
+                (sbx_ad, r_ad.generation, ft_ad),
+                (None, r_ad.activation_attempt_id)
+            ),
+            (&r_ad.pod_name, "op", "mid-adopt-uid"),
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!((del_cnt(), has_r(sbx_ad).await?), (before_ad, true));
+    dels.store(2, Ordering::SeqCst);
     let sbx_rep = seed_sbx().await?;
     let g_rep = store.ensure_active_execution_row(sbx_rep).await?.generation;
     set_m(sbx_rep, g_rep, Some("uid-old"), "10.244.0.5").await?;
@@ -738,15 +802,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
     let gsub = make_sub(gc_client);
     let arm_guard = |ts, pod| {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut g = RedriveClaimGuard::armed(
-            &gsub.store,
-            &gsub.k8s,
-            &gsub.task_tracker,
-            sid,
-            &cl,
-            ts,
-            (None, att),
-        );
+        let mut g = RedriveClaimGuard::armed(&gsub, sid, &cl, ts, (None, att));
         g.pod = pod;
         g.cleanup_done = Some(tx);
         (g, rx)
@@ -771,6 +827,8 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
     );
     drop(guard_cur);
     let _ = tokio::time::timeout(Duration::from_secs(5), rx2).await?;
+    gsub.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(5), gsub.task_tracker.wait()).await?;
     let gc_dels = rev_sd::requests_matching(&gc_log, &Method::DELETE);
     let last_uid = gc_dels
         .last()
