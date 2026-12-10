@@ -2,6 +2,7 @@
 //! fenced against cross-cluster port-forward reuse).
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fmt, io,
     path::{Component, Path, PathBuf},
@@ -11,6 +12,10 @@ use pplx_space_execution_spec::EnvironmentReference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+use super::records::{
+    FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig, SavedWarmPoolPolicy,
+};
 
 pub(super) const STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -101,6 +106,34 @@ pub(super) struct UpgradeState {
     pub(super) target_environment: Option<EnvironmentReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) baseline_policy: Option<SavedPolicySnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) campaign_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) saved_warm_pools: Vec<SavedWarmPoolConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) created_warm_pool_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) saved_warm_pool_policies: Vec<SavedWarmPoolPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) saved_template_tags: Vec<SavedTemplateTag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) temporary_template_tags: Vec<SavedTemplateTag>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) warm_pool_snapshot_captured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) saved_autoscaler_warm_pools: Vec<SavedWarmPoolConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) fenced_pool_shapes: Vec<FencedPoolShape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) clamped_warm_pool_policies: Vec<SavedWarmPoolPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) rebuilt_release_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) drill_release_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) release_environments: BTreeMap<Uuid, EnvironmentReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pending_builds: Vec<PendingBuildJob>,
 }
 
 impl UpgradeState {
@@ -111,6 +144,20 @@ impl UpgradeState {
             cluster_name: cluster.name.clone(),
             target_environment: None,
             baseline_policy: None,
+            campaign_ids: Vec::new(),
+            saved_warm_pools: Vec::new(),
+            created_warm_pool_ids: Vec::new(),
+            saved_warm_pool_policies: Vec::new(),
+            saved_template_tags: Vec::new(),
+            temporary_template_tags: Vec::new(),
+            warm_pool_snapshot_captured: false,
+            saved_autoscaler_warm_pools: Vec::new(),
+            fenced_pool_shapes: Vec::new(),
+            clamped_warm_pool_policies: Vec::new(),
+            rebuilt_release_ids: Vec::new(),
+            drill_release_ids: Vec::new(),
+            release_environments: BTreeMap::new(),
+            pending_builds: Vec::new(),
         }
     }
 
@@ -375,6 +422,10 @@ impl UpgradeStateStore {
         &self.path
     }
 
+    pub(super) fn cluster(&self) -> &ClusterIdentity {
+        &self.cluster
+    }
+
     pub(super) fn is_custom_path(&self) -> bool {
         self.custom_path
     }
@@ -388,6 +439,15 @@ impl UpgradeStateStore {
             return Ok(None);
         }
         acquire_state_lock(&self.path, file_name).map(Some)
+    }
+
+    pub(super) fn update(&self, f: impl FnOnce(&mut UpgradeState)) -> Result<(), StateFileError> {
+        let lock = self.lock_for_capture()?;
+        let mut st = self
+            .load_with_lock(lock.as_ref())?
+            .unwrap_or_else(|| UpgradeState::new(&self.cluster));
+        f(&mut st);
+        self.save(&st, lock.as_ref())
     }
 
     /// Load the rollback state file if it exists, enforcing regular-file,
