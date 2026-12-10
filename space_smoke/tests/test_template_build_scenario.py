@@ -601,7 +601,15 @@ class SdkBuild(unittest.TestCase):
         # F1 (bench round 1): the Host is the API URL's own authority, not the
         # DNS-less kind name, so the SDK's upload client can resolve the
         # absolute upload URL the API derives from it.
-        self.assertEqual(seen["opts"], {"api_key": "key", "domain": "local.e2b.test", "api_url": "http://127.0.0.1:8080", "headers": {"Host": "127.0.0.1:8080"}})
+        self.assertEqual(
+            seen["opts"],
+            {
+                "api_key": "key",
+                "domain": "local.e2b.test",
+                "api_url": "http://127.0.0.1:8080",
+                "headers": {"Host": "127.0.0.1:8080", "X-Client-ID": "space-smoke"},
+            },
+        )
         self.assertIn("FROM docker.io/library/python:3.12-slim-bookworm", written["Dockerfile"])
         self.assertEqual(written["copy-marker.txt"], "hello from ecw template build smoke\n")
         steps = cast(list, seen["final_steps"])
