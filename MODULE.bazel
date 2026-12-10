@@ -4,11 +4,84 @@ module(
     bazel_compatibility = [">=9.2.0"],
 )
 
-bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_go", version = "0.63.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "gazelle", version = "0.53.0")
+bazel_dep(name = "llvm", version = "0.8.26")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "rules_go", version = "0.63.0")
+bazel_dep(name = "rules_rs", version = "0.1.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
 
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
+bazel_dep(name = "gazelle_rs", version = "1.2.1", dev_dependency = True)
+
+single_version_override(
+    module_name = "rules_rs",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-rs-cfg-and-optional-deps.patch"],
+)
+
+rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+rust.toolchain(
+    edition = "2024",
+    version = "1.100.0",
+)
+use_repo(rust, "default_rust_toolchains")
+
+register_toolchains(
+    "@default_rust_toolchains//...",
+    "@llvm//toolchain:all",
+)
+
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+rules_rust_prost = use_extension("@rules_rs//rs:rules_rust_prost.bzl", "rules_rust_prost")
+use_repo(rules_rust_prost, "rules_rust_prost")
+
+register_toolchains("@rules_rust_prost//:default_prost_toolchain")
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "protoc_linux_x86_64",
+    build_file_content = """
+exports_files(["bin/protoc"])
+filegroup(
+    name = "includes",
+    srcs = glob(["include/**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-x86_64.zip"],
+)
+
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    platform_triples = ["x86_64-unknown-linux-gnu"],
+)
+
+# Avoid embedding a sandbox-specific CARGO_MANIFEST_DIR path in the compiled build script.
+crate.annotation(
+    crate = "libsqlite3-sys",
+    patch_args = ["-p1"],
+    patches = ["//bazel/patches:sqlite-build-script.patch"],
+    repositories = ["crates"],
+)
+crate.annotation(
+    build_script_env = {"PROTOC": "$(execpath @@//bazel:protoc)"},
+    build_script_tools = ["//bazel:protoc"],
+    crate = "open-feature-flagd",
+    repositories = ["crates"],
+)
+use_repo(crate, "crates")
+
+include("//bazel:crates.MODULE.bazel")
 
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.download(version = "1.26.0")

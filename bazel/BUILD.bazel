@@ -1,0 +1,11 @@
+alias(
+    name = "protoc",
+    actual = "@protoc_linux_x86_64//:bin/protoc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_includes",
+    actual = "@protoc_linux_x86_64//:includes",
+    visibility = ["//visibility:public"],
+)

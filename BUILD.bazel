@@ -1,17 +1,45 @@
-load("@gazelle//:def.bzl", "gazelle")
+load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 
 # gazelle:exclude .cache
 # gazelle:exclude target
 # gazelle:exclude ui
 # gazelle:exclude docs
+# gazelle:rust_edition 2024
+# gazelle:rust_cargo_lock @crates Cargo.toml Cargo.lock
+
+gazelle_binary(
+    name = "gazelle_bin",
+    languages = [
+        "@gazelle//language/go",
+        "@gazelle_rs//rs",
+    ],
+)
 
 gazelle(
     name = "gazelle",
     args = ["shim"],
+    gazelle = ":gazelle_bin",
 )
 
 exports_files([
     "Cargo.lock",
     "Cargo.toml",
     "rust-toolchain.toml",
+    "scripts/build/agent-bundle.py",
 ])
+
+filegroup(
+    name = "build_inputs",
+    srcs = glob([
+        "db/**",
+        "docker/space/nftables/**",
+        "proto/**",
+        "templates/firecracker/recipes/**",
+    ]) + [
+        "Cargo.toml",
+        "infra/space/identity/node-identities.sh",
+        "scripts/build-runtime-supervisor.sh",
+        "templates/firecracker/seed/rootfs-builder.sh",
+    ],
+    visibility = ["//visibility:public"],
+)

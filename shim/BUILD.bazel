@@ -9,6 +9,12 @@ exports_files([
     "go.sum",
 ])
 
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/**"]),
+    visibility = ["//visibility:public"],
+)
+
 go_library(
     name = "shim_lib",
     srcs = [

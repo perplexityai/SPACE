@@ -1,0 +1,4 @@
+exports_files([
+    "rules-rs-cfg-and-optional-deps.patch",
+    "sqlite-build-script.patch",
+])
