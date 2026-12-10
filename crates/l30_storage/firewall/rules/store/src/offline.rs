@@ -120,7 +120,7 @@ pub(crate) fn dormant(item: &str, cutoff_secs: &str, clock: &str) -> String {
              SELECT 1
              FROM nodes dn_n
              JOIN firewall_rules_rollouts dn_r ON dn_r.id = {item}.rollout_id
-             LEFT JOIN node_k8s dn_k ON dn_k.node_id = dn_n.id
+             JOIN node_k8s dn_k ON dn_k.node_id = dn_n.id
              LEFT JOIN node_status_snapshots dn_s ON dn_s.node_id = dn_n.id
              WHERE dn_n.id = {item}.node_id
                AND dn_n.managed_by = '{NODE_MANAGED_BY_K8S}'

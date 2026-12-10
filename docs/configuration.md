@@ -609,7 +609,9 @@ calls.
 ### Turning firewall enrollment off
 
 Turn `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` off in these steps, in order.
-The limits after them say what the checks don't prove.
+The limits after them say what the checks don't prove. The `firewall`
+commands are `space-admin-cli` subcommands: run `space-admin-cli firewall
+...`.
 
 1. **Complete a rollout of the revision every worker should keep.** Push it,
    or roll back to a `REVISION` a completed rollout adopted; `ADOPTED` is the

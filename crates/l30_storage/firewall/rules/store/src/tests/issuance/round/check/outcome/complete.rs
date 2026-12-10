@@ -1174,13 +1174,16 @@ enum NotDormant {
     Issued,
     /// Registered through the admin API, never in the Node list.
     Direct,
+    /// Kubernetes-managed with no recorded Node name, so absence from the
+    /// list can't be judged.
+    NoNodeName,
 }
 
 /// Catches a dormant skip that a real outage can trigger: a long-gone target
 /// whose Node is still listed, or one that went offline after the start,
-/// short of the cutoff, issued or not Kubernetes-managed, each with six of
-/// ten targets offline, past the budget and under the floor, so each holds
-/// completion.
+/// short of the cutoff, issued, not Kubernetes-managed or without a recorded
+/// Node name, each with six of ten targets offline, past the budget and under
+/// the floor, so each holds completion.
 #[tokio::test(flavor = "current_thread")]
 async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() -> TestResult {
     for case in [
@@ -1189,6 +1192,7 @@ async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() 
         NotDormant::ShortOfTheCutoff,
         NotDormant::Issued,
         NotDormant::Direct,
+        NotDormant::NoNodeName,
     ] {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
@@ -1225,6 +1229,12 @@ async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() 
             NotDormant::Listed => live_but(pool, &[]).await?,
             _ => live_but(pool, &gone).await?,
         };
+        if let NotDormant::NoNodeName = case {
+            sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = ANY($1)"))
+                .bind(&gone)
+                .execute(pool)
+                .await?;
+        }
         assert_eq!(
             completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
             None,
