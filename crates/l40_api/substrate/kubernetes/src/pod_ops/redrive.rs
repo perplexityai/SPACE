@@ -85,7 +85,7 @@ pub(super) enum PreconditionReread {
     /// terminal phase (`Failed` / `Succeeded`). Defer so neither a dying pod is
     /// retained nor a blind successor POST races its removal.
     NonLive,
-    /// The same required-pinned pod is still unschedulable/undecided; only a
+    /// The same required-pinned pod is still unschedulable; only a
     /// status write bumped the RV. No concurrent winner is driving a successor,
     /// so retry the preconditioned delete with this fresh identity.
     RetryDelete {
@@ -96,9 +96,9 @@ pub(super) enum PreconditionReread {
     /// that has not yet bound) replaced the preconditioned predecessor. Defer
     /// rather than deleting or overwriting the successor's UID.
     ForeignPinned,
-    /// Still required-pinned but the apiserver exposed no UID/RV to precondition
-    /// on (not expected from a live GET). Defer rather than POST past a pod that
-    /// may still exist.
+    /// Still required-pinned with an undecided verdict, or the apiserver
+    /// exposed no UID/RV to precondition on. Defer rather than POST past a pod
+    /// that may still exist.
     Indeterminate,
 }
 
@@ -261,6 +261,9 @@ impl Drop for RedriveClaimGuard {
             generation,
             "re-drive dropped mid-flight; retiring creating claim in background"
         );
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         let span = tracing::info_span!(parent: &self.span, "substrate.wake.redrive_cleanup", sandbox_id = %sandbox_id, generation);
         task_tracker.spawn(
             async move {
@@ -712,6 +715,11 @@ impl KubernetesSubstrate {
         let Some(r) = st.filter(|r| {
             r.generation == claim.row.generation
                 && r.activation_attempt_id == claim.row.activation_attempt_id
+                && matches!(
+                    r.state,
+                    ActiveExecutionState::Creating | ActiveExecutionState::Created
+                )
+                && normalize_lifecycle(&r.lifecycle) == claim_lifecycle.as_str()
                 && r.pod_ip.is_none()
                 && r.pod_uid.as_ref().is_none_or(matches_known_uid)
         }) else {
@@ -914,7 +922,7 @@ impl KubernetesSubstrate {
         // reset:
         //   * `Err`: the row is still `created`; POSTing a successor now would
         //     reopen the orphan gap, so fail retryably before creating one.
-        //   * `Ok(false)`: a concurrent winner already materialized the row, or
+        //   * `Ok(None)`: a concurrent winner already materialized the row, or
         //     this attempt lost the restore-lease fence — step aside.
         // The live pod UID confirmed deleted wins over the expected predecessor UID when the pod was already absent.
         let reset_pred_uid = deleted_uid.as_deref().or(expected_pred_uid);

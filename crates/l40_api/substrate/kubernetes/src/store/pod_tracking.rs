@@ -919,6 +919,7 @@ impl K8sStore {
                         .as_ref()
                         .is_some_and(|r| keeps_revoked_execution_state(&lc, r.state))
                 {
+                    adopted = true;
                     false
                 } else {
                     let ok_er = er.filter(|r| !matches!(r.state, S::Suspended | S::RecoveryFailed));

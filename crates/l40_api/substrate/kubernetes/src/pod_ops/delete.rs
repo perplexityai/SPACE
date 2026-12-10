@@ -1005,25 +1005,26 @@ async fn finalize_cleanup<F: std::future::Future>(
     cap: &mut Option<tokio::time::Instant>,
     fut: F,
 ) -> Option<F::Output> {
-    use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+    use tokio::time::{Instant, sleep_until, timeout_at};
     const DRAIN_BUDGET: Duration = Duration::from_secs(2);
+    let wake_at = Instant::now() + delay;
     loop {
         if cap.is_none() && sub.shutdown_token.is_cancelled() {
             *cap = Some(Instant::now() + DRAIN_BUDGET);
         }
         let (now, dl) = (Instant::now(), cap.map_or(deadline, |c| deadline.min(c)));
         let closed = step >= CLEANUP_FAST_ATTEMPTS && sub.task_tracker.is_closed();
-        if now >= dl || delay >= dl.saturating_duration_since(now) || closed {
+        if now >= dl || wake_at >= dl || closed {
             return None;
         }
-        if !delay.is_zero() {
+        if wake_at > now {
             tokio::select! {
                 biased;
                 () = sub.shutdown_token.cancelled(), if cap.is_none() => {
                     *cap = Some(Instant::now() + DRAIN_BUDGET);
                     continue;
                 }
-                () = sleep(delay) => {}
+                () = sleep_until(wake_at) => {}
             }
         }
         break;
