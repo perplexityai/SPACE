@@ -170,6 +170,7 @@ impl SandboxManagerService {
                 },
                 execution_generation: None,
                 capture_vouched: false,
+                push_priority: 0,
             },
         )
         .await
@@ -263,7 +264,7 @@ impl SandboxManagerService {
         // restart or scheduling delay cannot invalidate completed ownership.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs((15 * 60 - age).clamp(1, 30).cast_unsigned()),
-            self.enqueue_node_local_suspend_backup(&row, artifact, &path, None),
+            self.enqueue_node_local_suspend_backup(&row, artifact, &path, None, 0),
         )
         .await
         .unwrap_or_else(|_| {
@@ -428,6 +429,7 @@ impl SandboxManagerService {
             handoff,
             execution_generation,
             capture_vouched,
+            push_priority,
         } = submission;
         let config: &crate::snapshot_upload::SnapshotUploadConfig = match request_override {
             Some(c) => c,
@@ -516,6 +518,7 @@ impl SandboxManagerService {
                 .flatten()
                     == Some(generation)
         });
+        jobs.push_priority = push_priority;
         let mut storage_uri = jobs.storage_uri.clone();
         let dedup_key = crate::snapshot_upload_jobs::artifact_backup_dedup_key(local_artifact_id);
         let local_artifact_id = local_artifact_id.to_string();
@@ -525,11 +528,12 @@ impl SandboxManagerService {
             &self.auto_lifecycle.backup_admission_barrier,
         )
         .await;
-        let job_id = match self.snapshot_upload_worker.submit_json(
+        let job_id = match self.snapshot_upload_worker.submit_json_with_priority(
             crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
             &jobs,
             Some(&sandbox.id),
             Some(&dedup_key),
+            crate::db::jobs::JobPriority::new(push_priority),
         ) {
             Ok(id) => id,
             Err(e) => {
@@ -783,6 +787,7 @@ impl SandboxManagerService {
         local_artifact_id: LocalArtifactId,
         snapshot_dir: &str,
         format: Option<pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat>,
+        push_priority: i32,
     ) -> Result<SubmitSuspendSnapshotOutcome, ArtifactBackupSubmissionError> {
         if let Some(job) = self
             .snapshot_upload_worker
@@ -821,10 +826,12 @@ impl SandboxManagerService {
             node_local_registration_generation(sandbox),
             // The current execution just took this capture.
             true,
+            push_priority,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn enqueue_suspend_artifact_backup(
         &self,
         sandbox: &crate::db::SandboxRow,
@@ -833,6 +840,7 @@ impl SandboxManagerService {
         format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
         registration_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         capture_vouched: bool,
+        push_priority: i32,
     ) -> Result<SubmitSuspendSnapshotOutcome, ArtifactBackupSubmissionError> {
         let request_override = match self.resolve_org_snapshot_upload_config(&sandbox.id).await {
             OrgSnapshotConfigResolution::Resolved(config) => Some(config),
@@ -861,6 +869,7 @@ impl SandboxManagerService {
                 handoff: ArtifactBackupHandoff::TeardownFence,
                 execution_generation: registration_generation,
                 capture_vouched,
+                push_priority,
             },
         )
         .await

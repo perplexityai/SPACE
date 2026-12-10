@@ -409,6 +409,37 @@ fn only_auto_lifecycle_suspend_uses_extended_guest_preparation_budget() {
 }
 
 #[test]
+fn suspend_request_context_prioritizes_foreground_and_teardown_pushes_over_idle_auto_suspend() {
+    let context =
+        |trigger| SuspendRequestContext::new("sandbox".to_string(), true, 0, true, trigger);
+
+    assert_eq!(
+        context(Some(SandboxEventTrigger::AutoLifecycle)).push_priority(),
+        0
+    );
+    assert_eq!(
+        context(Some(SandboxEventTrigger::System)).push_priority(),
+        0
+    );
+    assert_eq!(
+        context(Some(SandboxEventTrigger::User)).push_priority(),
+        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+    );
+    assert_eq!(
+        context(None).push_priority(),
+        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+    );
+    assert_eq!(
+        SuspendRequestContext::for_teardown(
+            "sandbox".to_string(),
+            pplx_space_sandbox_model::ExecutionGeneration::new(1).unwrap(),
+        )
+        .push_priority(),
+        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+    );
+}
+
+#[test]
 fn active_artifact_backup_jobs_reuse_the_persisted_attempt() {
     use pplx_space_common_jobs::JobStatus;
     let payload = serde_json::json!({"snapshot_id": "attempt-1"}).to_string();

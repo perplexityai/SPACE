@@ -1377,6 +1377,7 @@ impl SandboxManagerService {
                         backup.format,
                         backup.registration_generation(),
                         earlier_upload_vouches,
+                        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
                     )
                     .await
                     .map_err(|error| {

@@ -827,6 +827,7 @@ fn new_payload_round_trips_metadata_job_flag() {
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
         superseded: false,
+        push_priority: 0,
     };
     let round: SnapshotUploadJobs =
         serde_json::from_str(&serde_json::to_string(&jobs).unwrap()).unwrap();
@@ -853,6 +854,7 @@ fn payload_round_trips_execution_generation() {
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
         superseded: false,
+        push_priority: 0,
     };
     let encoded = serde_json::to_value(&jobs).unwrap();
     let round: SnapshotUploadJobs = serde_json::from_value(encoded.clone()).unwrap();
@@ -865,6 +867,22 @@ fn payload_round_trips_execution_generation() {
         .remove("execution_generation");
     let legacy: SnapshotUploadJobs = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.execution_generation, None);
+    assert_eq!(legacy.push_priority, 0);
+
+    let mut foreground = jobs;
+    foreground.push_priority = pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY;
+    let encoded_fg = serde_json::to_value(&foreground).unwrap();
+    assert_eq!(
+        encoded_fg.get("push_priority").and_then(|v| v.as_i64()),
+        Some(i64::from(
+            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+        ))
+    );
+    let round_fg: SnapshotUploadJobs = serde_json::from_value(encoded_fg).unwrap();
+    assert_eq!(
+        round_fg.push_priority,
+        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+    );
 }
 
 #[test]
@@ -890,6 +908,7 @@ fn cleanup_metadata_staging_dir_removes_only_owned_staging_dir() {
         execution_generation_names_capture: false,
         failure_scope: Default::default(),
         superseded: false,
+        push_priority: 0,
     };
 
     cleanup_metadata_staging_dir(&jobs);

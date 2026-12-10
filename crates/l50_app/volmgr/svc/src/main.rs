@@ -15,8 +15,9 @@ use pplx_space_volmgr::{
     DEFAULT_CODEC_CONCURRENCY, DEFAULT_CODEC_PRIORITY_RESERVE, DEFAULT_PULL_CONCURRENCY,
     DEFAULT_PUSH_CONCURRENCY, DEFAULT_SERVER_DRAIN_TIMEOUT_SECS,
     DEFAULT_SERVICE_MUTEX_TIMEOUT_SECS, DEFAULT_TRANSFER_DRAIN_TIMEOUT_SECS,
-    DEFAULT_TRANSFER_MAX_ATTEMPTS, DEFAULT_TRANSFER_TIMEOUT_SECS, PullPriorityBand, SERVICE_NAME,
-    SnapshotUploadMode, VolmgrRunConfig,
+    DEFAULT_TRANSFER_MAX_ATTEMPTS, DEFAULT_TRANSFER_TIMEOUT_SECS, PullPriorityBand,
+    PushPriorityBand, SERVICE_NAME, SnapshotUploadMode, VolmgrRunConfig,
+    default_push_priority_bands,
 };
 
 #[derive(Parser)]
@@ -95,6 +96,14 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_STREAM_WRITEBACK_BUDGET_BYTES)]
     stream_writeback_budget_bytes: u64,
 
+    /// Protected push capacity as MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS. Repeat for more bands.
+    /// When omitted, defaults to a foreground band reserving upload slots ahead of priority 0.
+    #[arg(
+        long = "push-priority-band",
+        value_name = "MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS"
+    )]
+    push_priority_bands: Vec<PushPriorityBand>,
+
     /// Protected pull capacity as MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS. Repeat for more bands.
     #[arg(
         long = "pull-priority-band",
@@ -159,6 +168,11 @@ impl TryFrom<Cli> for VolmgrRunConfig {
             codec_concurrency: cli.codec_concurrency,
             codec_priority_reserve: cli.codec_priority_reserve,
             stream_writeback_budget_bytes: cli.stream_writeback_budget_bytes,
+            push_priority_bands: if cli.push_priority_bands.is_empty() {
+                default_push_priority_bands()
+            } else {
+                cli.push_priority_bands
+            },
             pull_priority_bands: cli.pull_priority_bands,
             transfer_timeout: Duration::from_secs(cli.transfer_timeout_secs),
             transfer_max_attempts: cli.transfer_max_attempts,

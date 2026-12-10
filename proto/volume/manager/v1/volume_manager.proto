@@ -211,6 +211,9 @@ message PushFileRequest {
     // "s3://my-bucket/artifacts/abc/file?region=us-east-1"
     // Supported query params: region (required), endpoint, path_style.
     string s3_uri = 3;
+    // Higher values run before lower values when transfers compete for the
+    // same worker capacity. Zero is the default priority.
+    int32 priority = 4;
 }
 
 message PushFileResponse {
@@ -484,4 +487,7 @@ message PushBtrfsSendRequest {
     string artifact_dir = 2;
     string source_id = 3;
     string s3_uri = 4;
+    // Higher values run before lower values when transfers compete for the
+    // same worker capacity. Zero is the default priority.
+    int32 priority = 5;
 }

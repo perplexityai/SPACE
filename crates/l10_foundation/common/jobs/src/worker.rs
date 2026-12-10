@@ -448,13 +448,6 @@ impl<E: JobExecutor> BackgroundWorker<E> {
                 schedulers.contains_key(kind),
                 "priority bands require explicit concurrency for {kind}"
             );
-            assert!(
-                config
-                    .kind_active_job_limits
-                    .iter()
-                    .any(|(configured_kind, _)| configured_kind == kind),
-                "priority bands require an active-job limit for {kind}"
-            );
         }
         let active_job_limits = config.kind_active_job_limits.into_iter().collect();
         Self {
@@ -838,6 +831,39 @@ impl<E: JobExecutor> BackgroundWorker<E> {
                 duplicate_policy,
             },
         )
+    }
+
+    pub fn submit_with_priority_and_duplicate_policy(
+        &self,
+        kind: &str,
+        payload: &str,
+        subject_id: Option<&str>,
+        dedup_key: Option<&str>,
+        priority: JobPriority,
+        duplicate_policy: DuplicatePolicy,
+    ) -> Result<JobId, Status> {
+        self.submit_with_options(
+            kind,
+            payload,
+            subject_id,
+            dedup_key,
+            SubmitOptions {
+                priority,
+                duplicate_policy,
+            },
+        )
+    }
+
+    /// Raise a pending job's priority in SQLite and the in-memory scheduler.
+    /// No-op if the job is no longer pending or already at or above `priority`.
+    pub fn promote_pending_job(
+        &self,
+        kind: &str,
+        job_id: &JobId,
+        priority: JobPriority,
+    ) -> Result<(), Status> {
+        let conn = self.lock_db_for_status()?;
+        self.promote_deduplicated(&conn, kind, job_id, priority)
     }
 
     fn submit_with_options(

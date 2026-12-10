@@ -15,8 +15,8 @@ use pplx_space_volmgr_store::jobs::{
 use tonic::Status;
 
 use crate::executor::{
-    FileMode, PullExistingPolicy, TransferDedupOptions, TransferExecutor, TransferPayload,
-    dedup_key, parse_subject_id_with_legacy_fallback, snapshot_artifact_from_entry_role,
+    FileMode, PullExistingPolicy, TransferDedupOptions, TransferPayload, dedup_key,
+    parse_subject_id_with_legacy_fallback, snapshot_artifact_from_entry_role,
     snapshot_artifact_from_local_path,
 };
 use crate::materialization::MaterializationMode;
@@ -252,8 +252,8 @@ pub(super) async fn wait_for_transfer_job<E: JobExecutor>(
     })
 }
 
-pub(super) async fn submit_push(
-    worker: &JobWorker<TransferExecutor>,
+pub(super) async fn submit_push<E: JobExecutor>(
+    worker: &JobWorker<E>,
     staging: &StagingDir,
     req: &PushFileRequest,
 ) -> Result<JobId, Status> {
@@ -303,8 +303,8 @@ pub(super) async fn unstage_push_source(path: &Path) {
 /// computation, worker submit, post-submit orphan cleanup — taking the
 /// pre-staged path explicitly so batched callers can hand in paths from
 /// [`stage_push_source`].
-async fn register_push_job(
-    worker: &JobWorker<TransferExecutor>,
+async fn register_push_job<E: JobExecutor>(
+    worker: &JobWorker<E>,
     req: &PushFileRequest,
     staged: PathBuf,
 ) -> Result<JobId, Status> {
@@ -346,11 +346,12 @@ async fn register_push_job(
     // flapping submitter could fill the staging dir in the meantime.
     // Best-effort unlink on the spot, then propagate the original error.
     let duplicate_policy = push_duplicate_policy(req);
-    let job_id = match worker.submit_with_duplicate_policy(
+    let job_id = match worker.submit_with_priority_and_duplicate_policy(
         PUSH_KIND,
         &payload,
         Some(&req.subject_id),
         Some(&dk),
+        JobPriority::new(req.priority),
         duplicate_policy,
     ) {
         Ok(id) => id,

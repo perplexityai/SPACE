@@ -690,6 +690,7 @@ async fn push_object(
             subject_id: format!("sandbox:{sandbox_id}"),
             local_path: local_path.to_string_lossy().into_owned(),
             s3_uri: artifact_uri(config, artifact),
+            priority: pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
         }),
         FORK_COPY_TRANSFER_DEADLINE,
         "push",

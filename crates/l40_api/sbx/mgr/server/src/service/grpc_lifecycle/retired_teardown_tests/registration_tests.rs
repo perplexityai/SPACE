@@ -117,6 +117,7 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
                 local_artifact_id,
                 snapshot_dir.to_str().unwrap(),
                 SuspendSnapshotFormat::Full,
+                0,
             )
             .await
             .expect_err("the cluster refuses a superseded execution's capture");
@@ -380,6 +381,7 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                                 artifact,
                                 path.to_str().unwrap(),
                                 Some(SuspendSnapshotFormat::Full),
+                                0,
                             )
                             .await
                             .expect_err("the foreground attempt observes the outage");

@@ -571,6 +571,7 @@ impl SandboxManagerService {
             started_at: create_started_at,
             publish_node_state,
             durability,
+            push_priority,
         } = publication;
         let mut cleanup_fence = Some(cleanup_fence);
         // Backstop: if this publication is abandoned before its intentional
@@ -1236,6 +1237,7 @@ impl SandboxManagerService {
                     local_artifact_id,
                     &snapshot_dir_string,
                     published_format,
+                    push_priority,
                 )
                 .await?;
             }
@@ -1323,12 +1325,19 @@ impl SandboxManagerService {
         artifact: LocalArtifactId,
         path: &str,
         format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
+        push_priority: i32,
     ) -> Result<(), Status> {
         if !sandbox.volume_encryption
             && (self.sandbox_runtime_live)(&sandbox.id)
             && let Err(error) = tokio::time::timeout(
                 Duration::from_secs(30),
-                self.enqueue_node_local_suspend_backup(sandbox, artifact, path, Some(format)),
+                self.enqueue_node_local_suspend_backup(
+                    sandbox,
+                    artifact,
+                    path,
+                    Some(format),
+                    push_priority,
+                ),
             )
             .await
             .unwrap_or_else(|_| {

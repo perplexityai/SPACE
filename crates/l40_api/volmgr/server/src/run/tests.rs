@@ -14,10 +14,10 @@ use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 
 use super::{
-    JobPriority, PriorityBand, PullPriorityBand, UNEXPECTED_SERVER_EXIT_CODE,
-    acquire_service_mutex, build_static_credentials, static_credentials_from,
-    stop_production_server_or_hard_exit, validate_pull_priority_bands,
-    wait_for_shutdown_or_hard_exit,
+    DEFAULT_FOREGROUND_PUSH_CONCURRENCY, JobPriority, PriorityBand, PullPriorityBand,
+    PushPriorityBand, UNEXPECTED_SERVER_EXIT_CODE, acquire_service_mutex, build_static_credentials,
+    default_push_priority_bands, static_credentials_from, stop_production_server_or_hard_exit,
+    validate_pull_priority_bands, validate_push_priority_bands, wait_for_shutdown_or_hard_exit,
 };
 
 const TEST_SERVICE_NAME: &str = "volume-manager-handoff-test";
@@ -737,6 +737,41 @@ fn rejects_duplicate_pull_priority_band_minimums() {
     assert_eq!(
         error.to_string(),
         "duplicate pull priority band minimum 100"
+    );
+}
+
+#[test]
+fn accepts_and_validates_push_priority_bands_and_default() {
+    let default_bands = default_push_priority_bands();
+    assert_eq!(
+        validate_push_priority_bands(&default_bands).expect("default push bands"),
+        vec![PriorityBand::new(
+            JobPriority::new(pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY),
+            DEFAULT_FOREGROUND_PUSH_CONCURRENCY,
+            DEFAULT_FOREGROUND_PUSH_CONCURRENCY,
+        )]
+    );
+
+    let bands = ["100:4:4", "1000:2:2"]
+        .into_iter()
+        .map(|value| value.parse::<PushPriorityBand>().expect("parse push band"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate_push_priority_bands(&bands).expect("distinct push minimums"),
+        vec![
+            PriorityBand::new(JobPriority::new(100), 4, 4),
+            PriorityBand::new(JobPriority::new(1_000), 2, 2),
+        ]
+    );
+
+    let dup = ["100:4:4", "100:2:2"]
+        .into_iter()
+        .map(|value| value.parse::<PushPriorityBand>().expect("parse push band"))
+        .collect::<Vec<_>>();
+    let error = validate_push_priority_bands(&dup).expect_err("duplicate push minimum");
+    assert_eq!(
+        error.to_string(),
+        "duplicate push priority band minimum 100"
     );
 }
 

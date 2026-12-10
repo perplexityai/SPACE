@@ -1062,6 +1062,10 @@ impl SandboxManagerService {
                         previous_job.as_ref(),
                         execution_generation,
                     ),
+                    push_priority: match caller {
+                        BackupCaller::Rpc => pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        BackupCaller::NodeDrain => 0,
+                    },
                 },
             )
             .await
@@ -1301,6 +1305,7 @@ impl SandboxManagerService {
                         previous_job.as_ref(),
                         execution_generation,
                     ),
+                    push_priority: 0,
                 },
             )
             .await
