@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -24,28 +14,10 @@ rust_library(
         "//crates/l30_storage/node/registration/store:lib": "pplx_space_node_registration_store",
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = ["default"],
     crate_name = "pplx_space_node_test_fixtures",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-node-test-fixtures",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/accounts:lib",
@@ -70,36 +42,10 @@ rust_test(
         "//crates/l30_storage/node/registration/store:lib": "pplx_space_node_registration_store",
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = ["default"],
     crate_name = "pplx_space_node_test_fixtures",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l30_storage/node/test/fixtures",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-node-test-fixtures",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/accounts:lib",

@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -24,29 +14,13 @@ rust_library(
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
         "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = ["default"],
     crate_name = "pplx_space_spaced_update",
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/update",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-update",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -76,37 +50,17 @@ rust_test(
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
         "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = ["default"],
     crate_name = "pplx_space_spaced_update",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:scripts/build/agent-bundle.py"],
+    data = ["//:scripts/build/agent-bundle.py"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/update",
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/update",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-update",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",

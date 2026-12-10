@@ -1,27 +1,12 @@
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_binary(
     name = "spaced-filesystem-worker",
     srcs = ["src/main.rs"],
     aliases = {
         "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "default",
@@ -30,19 +15,6 @@ rust_binary(
     crate_name = "spaced_filesystem_worker",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-guest-worker",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = ["//crates/l40_api/spaced/guest/execution:lib"],
 )
@@ -56,11 +28,6 @@ rust_test(
         "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "default",
@@ -68,28 +35,7 @@ rust_test(
     ],
     crate_name = "spaced_filesystem_worker",
     crate_root = "src/main.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/spaced/guest/worker",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-guest-worker",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = ["//crates/l40_api/spaced/guest/execution:lib"],
 )
@@ -112,11 +58,7 @@ rust_test(
         "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":spaced-filesystem-worker"],
+    compile_data = [":spaced-filesystem-worker"],
     crate_features = [
         "datadog",
         "default",
@@ -124,31 +66,13 @@ rust_test(
     ],
     crate_name = "embedding",
     crate_root = "tests/embedding.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":spaced-filesystem-worker"],
+    data = [":spaced-filesystem-worker"],
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/spaced/guest/worker",
-    },
     rustc_env = {
         "CARGO_BIN_EXE_spaced-filesystem-worker": "$(rootpath :spaced-filesystem-worker)",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-guest-worker",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = ["privileged"],
     use_libtest_harness = False,
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/guest/process:lib",

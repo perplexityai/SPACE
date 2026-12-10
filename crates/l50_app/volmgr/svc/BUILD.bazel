@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_binary(
     name = "space-volmgr-svc",
     srcs = [
@@ -25,11 +15,6 @@ rust_binary(
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
         "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -39,19 +24,6 @@ rust_binary(
     crate_name = "space_volmgr_svc",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-volmgr-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
@@ -83,11 +55,6 @@ rust_test(
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
         "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -96,28 +63,7 @@ rust_test(
     ],
     crate_name = "space_volmgr_svc",
     crate_root = "src/main.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/volmgr/svc",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-volmgr-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
@@ -147,11 +93,7 @@ rust_test(
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
         "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-volmgr-svc"],
+    compile_data = [":space-volmgr-svc"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -160,29 +102,11 @@ rust_test(
     ],
     crate_name = "startup_config",
     crate_root = "tests/startup_config.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-volmgr-svc"],
+    data = [":space-volmgr-svc"],
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/volmgr/svc",
-    },
     rustc_env = {
         "CARGO_BIN_EXE_space-volmgr-svc": "$(rootpath :space-volmgr-svc)",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-volmgr-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = ["external"],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
 )

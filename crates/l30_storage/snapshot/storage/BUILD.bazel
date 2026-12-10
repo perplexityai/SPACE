@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -21,11 +11,7 @@ rust_library(
         "//crates/l10_foundation/s3/http/client:lib": "pplx_space_s3_http_client",
         "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
+    compile_data = ["README.md"],
     crate_features = [
         "default",
         "s3",
@@ -33,19 +19,6 @@ rust_library(
     crate_name = "pplx_space_snapshot_storage",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-snapshot-storage",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/s3/http/client:lib",
@@ -68,39 +41,14 @@ rust_test(
         "//crates/l10_foundation/s3/http/client:lib": "pplx_space_s3_http_client",
         "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
+    compile_data = ["README.md"],
     crate_features = [
         "default",
         "s3",
     ],
     crate_name = "pplx_space_snapshot_storage",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l30_storage/snapshot/storage",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-snapshot-storage",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/s3/http/client:lib",

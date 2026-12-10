@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_binary(
     name = "spaced-loopback-test",
     srcs = ["src/main.rs"],
@@ -18,27 +8,9 @@ rust_binary(
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_name = "spaced_loopback_test",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-loopback-test",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/spaced/guest/protocol:lib",
@@ -59,35 +31,9 @@ rust_test(
         "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
         "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_name = "spaced_loopback_test",
     crate_root = "src/main.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/tools/spaced/loopback/test",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-spaced-loopback-test",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/spaced/guest/protocol:lib",

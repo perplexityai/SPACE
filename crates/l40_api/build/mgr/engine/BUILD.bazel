@@ -2,16 +2,6 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -69,14 +59,19 @@ rust_library(
         "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
         "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    compile_data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
         "aws-ecr",
@@ -90,16 +85,7 @@ rust_library(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-build-mgr",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],
@@ -246,14 +232,19 @@ rust_test(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    compile_data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
         "aws-ecr",
@@ -264,16 +255,22 @@ rust_test(
     ],
     crate_name = "pplx_space_build_mgr",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
+    ] + [
         "//:Cargo.toml",
         "//:bundled_recipes",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     edition = "2024",
     env = {
@@ -281,16 +278,7 @@ rust_test(
     },
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-build-mgr",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
         "privileged",
@@ -417,14 +405,19 @@ rust_test(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    compile_data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
         "aws-ecr",
@@ -435,16 +428,22 @@ rust_test(
     ],
     crate_name = "oci_public_api",
     crate_root = "tests/oci_public_api.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
+    ] + [
         "//:Cargo.toml",
         "//:bundled_recipes",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     edition = "2024",
     env = {
@@ -452,16 +451,7 @@ rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-build-mgr",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
         "privileged",
@@ -524,14 +514,19 @@ rust_binary(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    compile_data = [
+        "examples/runtime_systemd/capture.py",
+        "examples/runtime_systemd/check-observer.py",
+        "examples/runtime_systemd/probe.py",
+        "examples/runtime_systemd/test.sh",
+        "scripts/build-seed.sh",
+        "src/runtime/check.sh",
+        "src/runtime/clear.sh",
+        "src/runtime/install.sh",
+        "src/runtime/read.sh",
         "//:proto_inputs",
         "//:templates/firecracker/seed/rootfs-builder.sh",
-        "//crates/l40_api/sbx/mgr/server:sources",
+        "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
         "aws-ecr",
@@ -545,16 +540,7 @@ rust_binary(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-build-mgr",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],

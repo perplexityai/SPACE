@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -46,11 +36,6 @@ rust_library(
         "//crates/l10_foundation/guest/status:lib": "pplx_space_guest_status",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "default",
         "internal-tls",
@@ -59,19 +44,6 @@ rust_library(
     crate_name = "pplx_space_common_grpc",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-common-grpc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/durations:lib",
@@ -146,11 +118,6 @@ rust_test(
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "default",
         "internal-tls",
@@ -158,28 +125,7 @@ rust_test(
     ],
     crate_name = "pplx_space_common_grpc",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l10_foundation/common/grpc/transport",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-common-grpc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/durations:lib",
@@ -224,11 +170,6 @@ rust_test(
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "default",
         "internal-tls",
@@ -236,29 +177,8 @@ rust_test(
     ],
     crate_name = "client_transport_failure",
     crate_root = "tests/client_transport_failure.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l10_foundation/common/grpc/transport",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-common-grpc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
     tags = ["external"],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
@@ -283,11 +203,6 @@ rust_test(
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "default",
         "internal-tls",
@@ -295,29 +210,8 @@ rust_test(
     ],
     crate_name = "retry",
     crate_root = "tests/retry.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l10_foundation/common/grpc/transport",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-common-grpc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
     tags = ["external"],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

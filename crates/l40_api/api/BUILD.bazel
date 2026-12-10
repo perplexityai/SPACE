@@ -2,16 +2,6 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "lib",
     srcs = [
@@ -266,11 +256,15 @@ rust_library(
         "//crates/l40_api/template/builds:lib": "pplx_space_template_builds",
         "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:firecracker_recipes"],
+    compile_data = [
+        "src/public_sandbox_operations/fixtures/create-sandbox.json",
+        "src/public_sandbox_operations/fixtures/sandbox-lifecycle.json",
+        "src/public_sandbox_operations/fixtures/update-sandbox.json",
+        "src/public_template_operations/fixtures/delete-template.json",
+        "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
+        "src/routes/public_docs/openapi-3.1-schema.json",
+        "//:firecracker_recipes",
+    ],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -285,16 +279,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-api",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],
@@ -856,11 +841,15 @@ rust_test(
         "//crates/test_support/node/api/sim:lib": "pplx_space_node_api_sim",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:firecracker_recipes"],
+    compile_data = [
+        "src/public_sandbox_operations/fixtures/create-sandbox.json",
+        "src/public_sandbox_operations/fixtures/sandbox-lifecycle.json",
+        "src/public_sandbox_operations/fixtures/update-sandbox.json",
+        "src/public_template_operations/fixtures/delete-template.json",
+        "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
+        "src/routes/public_docs/openapi-3.1-schema.json",
+        "//:firecracker_recipes",
+    ],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -873,24 +862,19 @@ rust_test(
     ],
     crate_name = "pplx_space_api",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:firecracker_recipes"],
+    data = glob(["src/**/*.snap"]) + [
+        "src/public_sandbox_operations/fixtures/create-sandbox.json",
+        "src/public_sandbox_operations/fixtures/sandbox-lifecycle.json",
+        "src/public_sandbox_operations/fixtures/update-sandbox.json",
+        "src/public_template_operations/fixtures/delete-template.json",
+        "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
+        "src/routes/public_docs/openapi-3.1-schema.json",
+    ] + ["//:firecracker_recipes"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/api",
     },
     rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-api",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
@@ -1182,11 +1166,15 @@ rust_binary(
         "//crates/test_support/node/api/sim:lib": "pplx_space_node_api_sim",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:firecracker_recipes"],
+    compile_data = [
+        "src/public_sandbox_operations/fixtures/create-sandbox.json",
+        "src/public_sandbox_operations/fixtures/sandbox-lifecycle.json",
+        "src/public_sandbox_operations/fixtures/update-sandbox.json",
+        "src/public_template_operations/fixtures/delete-template.json",
+        "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
+        "src/routes/public_docs/openapi-3.1-schema.json",
+        "//:firecracker_recipes",
+    ],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -1199,16 +1187,7 @@ rust_binary(
     crate_root = "examples/m1_openapi.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-api",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
         "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     version = "0.8.2",
     visibility = ["//visibility:public"],

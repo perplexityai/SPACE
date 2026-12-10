@@ -16,44 +16,19 @@ cargo_build_script(
         "serde",
     ],
     crate_name = "pplx_space_execution_common_build_script",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    data = [
+        "Cargo.toml",
         "//:proto_inputs",
         "//bazel:protoc_include_dir",
         "//bazel:protoc_includes",
     ],
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-execution-common",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-    },
     tools = ["//bazel:protoc"],
-    version = "0.8.2",
     deps = [
         "//crates/l10_foundation/common/proto/build:lib",
         "@crates//:anyhow-1.0.104",
         "@crates//:tonic-prost-build-0.14.6",
     ],
-)
-
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
 )
 
 rust_library(
@@ -73,11 +48,7 @@ rust_library(
         "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:proto_inputs"],
+    compile_data = ["//:proto_inputs"],
     crate_features = [
         "default",
         "serde",
@@ -85,19 +56,6 @@ rust_library(
     crate_name = "pplx_space_execution_common",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-execution-common",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep
@@ -138,39 +96,18 @@ rust_test(
         "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:proto_inputs"],
+    compile_data = ["//:proto_inputs"],
     crate_features = [
         "default",
         "serde",
     ],
     crate_name = "pplx_space_execution_common",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:proto_inputs"],
+    data = ["//:proto_inputs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/execution/common",
     },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-execution-common",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep

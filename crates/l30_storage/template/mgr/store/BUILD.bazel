@@ -13,39 +13,15 @@ cargo_build_script(
     },
     crate_features = ["default"],
     crate_name = "pplx_space_template_mgr_store_build_script",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [
+    data = [
+        "Cargo.toml",
         "//:db_inputs",
         "//bazel:protoc_include_dir",
         "//bazel:protoc_includes",
     ],
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-template-mgr-store",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-    },
     tools = ["//bazel:protoc"],
     version = "0.8.2",
-)
-
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
 )
 
 rust_library(
@@ -75,11 +51,7 @@ rust_library(
         "//crates/l20_domain/policy/authority:lib": "pplx_space_policy_authority",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:db_inputs"],
+    compile_data = ["//:db_inputs"],
     crate_features = [
         "default",
         "test-support",
@@ -87,19 +59,6 @@ rust_library(
     crate_name = "pplx_space_template_mgr_store",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-template-mgr-store",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep
@@ -151,39 +110,18 @@ rust_test(
         "//crates/l20_domain/policy/authority:lib": "pplx_space_policy_authority",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:db_inputs"],
+    compile_data = ["//:db_inputs"],
     crate_features = [
         "default",
         "test-support",
     ],
     crate_name = "pplx_space_template_mgr_store",
     crate_root = "src/lib.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + ["//:db_inputs"],
+    data = ["//:db_inputs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/mgr/store",
     },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-template-mgr-store",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep

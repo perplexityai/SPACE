@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_binary(
     name = "space-nodectl-svc",
     srcs = ["src/main.rs"],
@@ -21,11 +11,6 @@ rust_binary(
         "//crates/l40_api/node/ctl/server:lib": "pplx_space_node_ctl_server",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -36,19 +21,6 @@ rust_binary(
     crate_name = "space_nodectl_svc",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-node-ctl-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
@@ -71,11 +43,6 @@ rust_test(
         "//crates/l40_api/node/ctl/server:lib": "pplx_space_node_ctl_server",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -85,28 +52,7 @@ rust_test(
     ],
     crate_name = "space_nodectl_svc",
     crate_root = "src/main.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/node/ctl/svc",
-    },
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-node-ctl-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
@@ -129,11 +75,7 @@ rust_test(
         "//crates/l40_api/node/ctl/server:lib_test_hooks": "pplx_space_node_ctl_server",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-nodectl-svc"],
+    compile_data = [":space-nodectl-svc"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -144,30 +86,12 @@ rust_test(
     ],
     crate_name = "handoff",
     crate_root = "tests/handoff.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-nodectl-svc"],
+    data = [":space-nodectl-svc"],
     edition = "2024",
-    env = {
-        "CARGO_MANIFEST_DIR": "crates/l50_app/node/ctl/svc",
-    },
     rustc_env = {
         "CARGO_BIN_EXE_space-nodectl-svc": "$(rootpath :space-nodectl-svc)",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-node-ctl-svc",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = ["external"],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/host/layout:lib",  # keep

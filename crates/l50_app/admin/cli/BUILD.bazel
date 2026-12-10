@@ -1,16 +1,6 @@
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-filegroup(
-    name = "sources",
-    srcs = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 rust_binary(
     name = "space-admin-cli",
     srcs = [
@@ -22,6 +12,9 @@ rust_binary(
         "src/runtime.rs",
         "src/runtime/campaign.rs",
         "src/runtime/upgrade.rs",
+        "src/runtime/upgrade/guards.rs",
+        "src/runtime/upgrade/guards/pools.rs",
+        "src/runtime/upgrade/records.rs",
         "src/runtime/upgrade/state.rs",
         "src/sandboxes.rs",
         "src/templates.rs",
@@ -35,27 +28,9 @@ rust_binary(
         "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_name = "space_admin_cli",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-admin-cli",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
-        "INSTA_WORKSPACE_ROOT": ".",
-    },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
@@ -103,6 +78,10 @@ rust_test(
         "src/runtime/campaign/tests.rs",
         "src/runtime/tests.rs",
         "src/runtime/upgrade.rs",
+        "src/runtime/upgrade/guards.rs",
+        "src/runtime/upgrade/guards/pools.rs",
+        "src/runtime/upgrade/guards_tests.rs",
+        "src/runtime/upgrade/records.rs",
         "src/runtime/upgrade/state.rs",
         "src/runtime/upgrade/tests.rs",
         "src/sandboxes.rs",
@@ -120,35 +99,16 @@ rust_test(
         "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
     crate_name = "space_admin_cli",
     crate_root = "src/main.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ),
+    data = glob(["src/**/*.snap"]),
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l50_app/admin/cli",
     },
     rustc_env = {
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-admin-cli",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
@@ -196,37 +156,19 @@ rust_test(
         "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
     },
-    compile_data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-admin-cli"],
+    compile_data = [":space-admin-cli"],
     crate_name = "login",
     crate_root = "tests/login.rs",
-    data = glob(
-        ["**"],
-        allow_empty = True,
-        exclude = ["BUILD.bazel"],
-    ) + [":space-admin-cli"],
+    data = glob(["src/**/*.snap"]) + [":space-admin-cli"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l50_app/admin/cli",
     },
     rustc_env = {
         "CARGO_BIN_EXE_space-admin-cli": "$(rootpath :space-admin-cli)",
-        "CARGO_PKG_AUTHORS": "Perplexity AI",
-        "CARGO_PKG_DESCRIPTION": "",
-        "CARGO_PKG_HOMEPAGE": "",
-        "CARGO_PKG_LICENSE": "Apache-2.0",
-        "CARGO_PKG_LICENSE_FILE": "",
-        "CARGO_PKG_NAME": "pplx-space-admin-cli",
-        "CARGO_PKG_REPOSITORY": "",
-        "CARGO_PKG_RUST_VERSION": "1.100.0",
-        "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = ["external"],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:axum-0.8.9",
