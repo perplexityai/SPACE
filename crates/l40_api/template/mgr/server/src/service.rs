@@ -1176,8 +1176,17 @@ fn common_policy_to_proto(policy: &AutoLifecyclePolicy) -> sbx_proto::AutoLifecy
     sbx_proto::AutoLifecyclePolicy::from(policy)
 }
 
+/// Template registration and settings updates decode here. Forward rules are
+/// refused until the gateway can enforce them.
 fn proto_network_policy_to_common(policy: &NetworkPolicyProto) -> Result<NetworkPolicyV1, Status> {
-    NetworkPolicyV1::try_from(policy).map_err(|err| Status::invalid_argument(err.to_string()))
+    let policy = NetworkPolicyV1::try_from(policy)
+        .map_err(|err| Status::invalid_argument(err.to_string()))?;
+    if policy.has_egress_forward_rules() {
+        return Err(Status::invalid_argument(
+            pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
+        ));
+    }
+    Ok(policy)
 }
 
 pub(crate) fn common_network_policy_to_proto(policy: &NetworkPolicyV1) -> NetworkPolicyProto {

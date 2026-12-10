@@ -29,8 +29,7 @@ pub(crate) use pplx_space_substrate::pool_store_error;
 
 /// The forwarding path does not exist yet, so every writer refuses a policy
 /// that names a forward rule. The forward-rule write gate replaces this check.
-pub(crate) const EGRESS_FORWARD_RULES_NOT_SUPPORTED: &str =
-    "egress.forward_rules is not supported yet";
+pub(crate) use pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED;
 
 /// Refuses a policy carrying forward rules. Each caller passes the
 /// constructor for its own bad-request error.

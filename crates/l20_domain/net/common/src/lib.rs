@@ -417,6 +417,10 @@ impl<'de> Deserialize<'de> for NetworkPolicyV1 {
 /// The only network-policy document supported by SPACE.
 pub type NetworkPolicy = NetworkPolicyV1;
 
+/// Returned by every policy writer until the forwarding path exists: a
+/// stored forward rule would otherwise be ignored by the gateway.
+pub const EGRESS_FORWARD_RULES_NOT_SUPPORTED: &str = "egress.forward_rules is not supported yet";
+
 /// Canonical identity digest shared by policy producers and credential
 /// authority. Deserialization normalizes the closed policy value before this
 /// serialization, so formatting differences in stored JSON do not change its
