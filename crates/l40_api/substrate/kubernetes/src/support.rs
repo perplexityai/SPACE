@@ -1063,6 +1063,7 @@ pub(super) struct CancelGuard {
     generation: i64,
     activation_attempt_id: SandboxActivationAttemptId,
     pod_uid: Option<PodUid>,
+    claim_updated_at: Option<time::OffsetDateTime>,
     k8s: Option<KubernetesState>,
     store: Option<K8sStore>,
     /// Set once the pod create is sent and cleared once its pod arms the
@@ -1090,6 +1091,7 @@ impl CancelGuard {
             generation,
             activation_attempt_id,
             pod_uid: None,
+            claim_updated_at: None,
             k8s: None,
             store: None,
             pod_create_in_flight: false,
@@ -1115,10 +1117,17 @@ impl CancelGuard {
 
     /// Widen the guard to the pod. Called after the pod is created, so that
     /// cancellation from here on also deletes the pod this call created.
-    pub(super) fn arm(&mut self, k8s: KubernetesState, store: K8sStore, pod_uid: Option<PodUid>) {
+    pub(super) fn arm(
+        &mut self,
+        k8s: KubernetesState,
+        store: K8sStore,
+        pod_uid: Option<PodUid>,
+        claim_updated_at: time::OffsetDateTime,
+    ) {
         self.k8s = Some(k8s);
         self.store = Some(store);
         self.pod_uid = pod_uid;
+        self.claim_updated_at = Some(claim_updated_at);
         self.pod_create_in_flight = false;
     }
 
@@ -1222,6 +1231,7 @@ impl Drop for CancelGuard {
         let generation = self.generation;
         let activation_attempt_id = self.activation_attempt_id;
         let pod_uid = self.pod_uid.take();
+        let claim_updated_at = self.claim_updated_at.take();
 
         // Always record the cancel — both branches contribute to the
         // backpressure signal that gates new creates upstream.
@@ -1254,7 +1264,7 @@ impl Drop for CancelGuard {
 
         self.task_tracker.spawn(
             async move {
-                let Some(store) = store else {
+                let (Some(store), Some(claim_updated_at)) = (store, claim_updated_at) else {
                     return;
                 };
                 let Some(pod_uid) = pod_uid else {
@@ -1265,15 +1275,17 @@ impl Drop for CancelGuard {
                     );
                     return;
                 };
-                let retired = match store
-                    .forget_pod_tracking_if_generation_and_attempt(
+                let cleanup = match store
+                    .forget_created_pod_tracking(
                         sandbox_id,
                         generation,
                         activation_attempt_id,
+                        &pod_uid,
+                        claim_updated_at,
                     )
                     .await
                 {
-                    Ok(retired) => retired,
+                    Ok(cleanup) => cleanup,
                     Err(err) => {
                         tracing::error!(
                             sandbox_id = %sandbox_id,
@@ -1285,6 +1297,14 @@ impl Drop for CancelGuard {
                         return;
                     }
                 };
+                if matches!(cleanup, crate::store::PodTrackingCleanup::Deferred(_)) {
+                    return;
+                }
+                let retired = matches!(
+                    cleanup,
+                    crate::store::PodTrackingCleanup::Retired
+                        | crate::store::PodTrackingCleanup::ExecutionChanged
+                );
                 // The fenced retire matches nothing when another writer has
                 // already retired this execution — for example the control
                 // plane applying a node's activation-rollback receipt, which
@@ -1335,6 +1355,14 @@ impl Drop for CancelGuard {
                             sandbox_id = %sandbox_id,
                             pod_name = %pod_name,
                             "cancel cleanup: sandbox pod delete issued successfully"
+                        );
+                    }
+                    Err(err) if classify_fenced_pod_delete_error(&err).is_some() => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            error = %err,
+                            "cancel cleanup: created pod already absent or superseded"
                         );
                     }
                     Err(err) => {
