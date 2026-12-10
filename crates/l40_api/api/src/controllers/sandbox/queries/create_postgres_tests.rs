@@ -4383,6 +4383,10 @@ async fn create_rejects_egress_forward_rules_before_persisting() -> TestResult {
         .unwrap_err();
 
     assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
     let created = admin_listed(
         &db.pool,
         AdminListFilter {

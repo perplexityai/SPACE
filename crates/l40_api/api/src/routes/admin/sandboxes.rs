@@ -233,6 +233,11 @@ async fn admin_create_precheck(
     pplx_space_public_api::limits::validate_create_request(&request.sandbox).map_err(|error| {
         AdminSandboxActionError::new(StatusCode::BAD_REQUEST, error.to_string())
     })?;
+    if let Some(policy) = &request.sandbox.network_policy {
+        crate::controllers::ensure_no_egress_forward_rules(policy, |message| {
+            AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
+        })?;
+    }
     let org_id = request.org_id;
     // Placement is off by default; a pin issued while the gate is off is
     // rejected outright (no persisted intent, no deferred replay).
@@ -602,6 +607,13 @@ pub async fn update_sandbox(
                 StatusCode::BAD_REQUEST,
                 "disk_mib is not mutable in place; recreate or restore the sandbox with the new disk size",
             ));
+        }
+        if let Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }) =
+            &request.network_policy
+        {
+            crate::controllers::ensure_no_egress_forward_rules(policy, |message| {
+                AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
+            })?;
         }
         let idempotency_key = idempotency_key(&headers)?;
         enqueue_admin_update_operation(
