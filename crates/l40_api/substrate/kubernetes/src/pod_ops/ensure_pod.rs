@@ -849,8 +849,16 @@ impl KubernetesSubstrate {
         // upgrade may still owe is enqueued first. The claim checks again
         // under the sandbox's lock and refuses retryably if the upgrade still
         // owes it, with none enqueued here.
-        let _ = (&stopped_upgrade_record, materialization_lifecycle);
-        let owed_backup_enqueued: Option<uuid::Uuid> = None;
+        let owed_backup_enqueued = if stopped_upgrade_record.is_none()
+            && matches!(
+                materialization_lifecycle,
+                SandboxLifecycle::Stopped | SandboxLifecycle::Restoring
+            ) {
+            self.enqueue_backup_owed_by_stopped_upgrade(sandbox_id)
+                .await?
+        } else {
+            None
+        };
         let mut claim = self
             .store
             .ensure_active_execution_claim_for_lifecycle(

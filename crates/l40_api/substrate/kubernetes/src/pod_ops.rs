@@ -65,6 +65,7 @@ pub(super) use restore::ExecutionHydrationOutcome;
 pub(super) use restore::pod_matches_execution_generation;
 #[cfg(test)]
 use restore::restored_pod_routability;
+pub(super) use started_recovery::LocalSourceNodeRefusal;
 use started_recovery::started_recovery_replacement_event_details;
 pub(super) use wake::{ActivationWakeFailure, WakeDispatchStatus};
 
@@ -304,10 +305,6 @@ impl ActivationAttemptAssignment {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(super) fn retrying_generation(mut self, generation: Option<i64>) -> Self {
         self.retrying_generation = generation;
         self
