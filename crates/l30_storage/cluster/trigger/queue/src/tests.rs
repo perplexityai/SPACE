@@ -810,10 +810,11 @@ async fn a_claim_skips_reasons_this_build_does_not_know() -> TestResult {
 }
 
 /// The firewall rules reason binds through the real enqueue cast and claims
-/// back typed: beside an existing reason and a duplicate of itself, it is kept
-/// once, newest first and so ahead of the older `NodeUpdated` that
-/// [`ReconcileReason::ALL`] lists before it, and a node that received only it
-/// claims only it.
+/// back typed. Newer than `NodeUpdated`, it comes first, against
+/// [`ReconcileReason::ALL`]'s order, and stays first when `NodeUpdated` is
+/// enqueued again behind it: a reason already stored anywhere in the array is
+/// stored once, not only deduplicated by the claim. A node that received only
+/// it claims only it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
     use ReconcileReason::{FirewallRulesChanged as Firewall, NodeUpdated as Updated};
@@ -833,7 +834,20 @@ async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
     }
     enqueue_triggers(&db.pool, [mixed], Updated).await?;
     enqueue_triggers(&db.pool, [mixed, firewall_only], Firewall).await?;
-    enqueue_triggers(&db.pool, [mixed], Firewall).await?;
+    enqueue_triggers(&db.pool, [mixed], Updated).await?;
+
+    let stored = test_support::all_node_triggers(&db.pool)
+        .await?
+        .into_iter()
+        .find(|trigger| trigger.node_id == mixed)
+        .map(|trigger| trigger.reasons);
+    assert_eq!(
+        stored,
+        Some(vec![
+            "firewall_rules_changed".to_owned(),
+            "node_updated".to_owned()
+        ])
+    );
 
     let claimed = claim_triggers(&db.pool, 10)
         .await?
@@ -853,7 +867,7 @@ async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
                 mixed,
                 (
                     vec![Firewall, Updated],
-                    "firewall_rules_changed,firewall_rules_changed,node_updated".to_owned(),
+                    "node_updated,firewall_rules_changed,node_updated".to_owned(),
                 ),
             ),
             (
