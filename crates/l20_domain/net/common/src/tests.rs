@@ -1334,6 +1334,7 @@ fn decodes(policy: &NetworkPolicyV1) -> NetworkPolicyV1 {
     decoded
 }
 
+#[cfg(feature = "serde")]
 fn forward_rule(rule_id: &str, host: &str, port: Option<u32>, target: &str) -> EgressForwardRuleV1 {
     EgressForwardRuleV1 {
         rule_id: rule_id.into(),
@@ -1571,6 +1572,69 @@ fn forward_target_host_rejects_address_literals() {
         policy.egress.forward_rules[0].target.host.as_str(),
         "api.example.com"
     );
+}
+
+#[test]
+fn forward_target_path_prefix_rejects_unsafe_forms() {
+    let target = |path: &str| {
+        EgressForwardTargetV1::new(
+            "proxy.example.net".parse().unwrap(),
+            None,
+            Some(path.into()),
+        )
+    };
+    let too_long = format!("/{}", "a".repeat(MAX_NETWORK_CREDENTIAL_PATH_PREFIX_BYTES));
+    for path in [
+        "in",
+        "/in?x",
+        "/in#x",
+        "/in\r\nx-forwarded-host: other",
+        "/a b",
+        "/a\0b",
+        "/a/../b",
+        "/./a",
+        "//a",
+        "/a\\b",
+        "/%2e%2e",
+        "/caf\u{e9}",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                target(path),
+                Err(NetworkPolicyValidationError::InvalidForwardTargetPathPrefix)
+            ),
+            "accepted {path:?}"
+        );
+    }
+    for path in ["/", "/in", "/in/", "/v1/a-b_c.d~e"] {
+        assert!(target(path).is_ok(), "rejected {path:?}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_are_capped() {
+    let mut policy = forward_rule_policy();
+    policy.egress.default_action = EgressDefaultAction::Allow;
+    policy.egress.forward_rules = (0..MAX_EGRESS_FORWARD_RULES)
+        .map(|index| {
+            forward_rule(
+                &format!("r{index}"),
+                &format!("h{index}.example.test"),
+                None,
+                "proxy.example.net",
+            )
+        })
+        .collect();
+    decodes(&policy);
+    policy.egress.forward_rules.push(forward_rule(
+        "over",
+        "over.example.test",
+        None,
+        "proxy.example.net",
+    ));
+    assert_rejected(&policy, NetworkPolicyValidationError::TooManyForwardRules);
 }
 
 #[test]

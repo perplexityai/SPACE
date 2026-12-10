@@ -19,6 +19,8 @@ use pplx_space_ip_cidr::{ipv4_cidr_contains, normalize_ip};
 
 const DEFAULT_NETWORK_CREDENTIAL_PORT: u16 = 443;
 const MAX_NETWORK_CREDENTIAL_PATH_PREFIX_BYTES: usize = 2048;
+/// Bounds the per-rule checks against the policy's other lists.
+pub const MAX_EGRESS_FORWARD_RULES: usize = 64;
 
 pub mod condition;
 pub use condition::NetworkPolicyCondition;
@@ -121,6 +123,8 @@ pub enum NetworkPolicyValidationError {
     ForwardRuleDestinationExempt(String),
     #[error("forward rules cannot be combined with address or CIDR TLS interception exemptions")]
     ForwardRulesWithAddressExemption,
+    #[error("a policy can carry at most {MAX_EGRESS_FORWARD_RULES} forward rules")]
+    TooManyForwardRules,
 }
 
 impl From<IpCidrParseError> for NetworkPolicyValidationError {
@@ -806,10 +810,11 @@ impl EgressForwardTargetV1 {
             port => u16::try_from(port)
                 .map_err(|_| NetworkPolicyValidationError::InvalidForwardTargetPort)?,
         };
-        if path_prefix
-            .as_deref()
-            .is_some_and(|path| !path.starts_with('/') || path.contains(['?', '#']))
-        {
+        // The gateway will prepend the prefix to the request target, so it
+        // holds only visible ASCII.
+        if path_prefix.as_deref().is_some_and(|path| {
+            !safe_network_credential_path(path) || !path.bytes().all(|byte| byte.is_ascii_graphic())
+        }) {
             return Err(NetworkPolicyValidationError::InvalidForwardTargetPathPrefix);
         }
         Ok(Self {
@@ -935,6 +940,9 @@ fn validate_egress_forward_rules(
 ) -> Result<(), NetworkPolicyValidationError> {
     if policy.egress.forward_rules.is_empty() {
         return Ok(());
+    }
+    if policy.egress.forward_rules.len() > MAX_EGRESS_FORWARD_RULES {
+        return Err(NetworkPolicyValidationError::TooManyForwardRules);
     }
     if policy.tls_interception != TlsInterception::On {
         return Err(NetworkPolicyValidationError::ForwardRulesRequireTlsInterception);
