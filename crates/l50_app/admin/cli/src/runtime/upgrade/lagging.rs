@@ -247,7 +247,10 @@ fn classify_fence_status(
         _ => LaggingNodeFenceStatus::UnfencedDrainSupported,
     }
 }
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure evaluation helper combining separate policy, node-page, inventory-snapshot, and clock inputs across block and watch-population"
+)]
 pub(super) fn evaluate_block_nodes(
     confirmed_blocked: &[EnvironmentReference],
     unconfirmed_blocked: &[EnvironmentReference],
