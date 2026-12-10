@@ -1314,17 +1314,26 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
     );
     st.revoked_cleanup_max_delay = Some(Duration::from_millis(50));
     let delete_entered = Arc::new(Notify::new());
+    let bg_delete_entered = Arc::new(Notify::new());
     let delete_calls = Arc::new(AtomicUsize::new(0));
-    let shared = Arc::new((Arc::clone(&delete_entered), Arc::clone(&delete_calls)));
+    let shared = Arc::new((
+        Arc::clone(&delete_entered),
+        Arc::clone(&bg_delete_entered),
+        Arc::clone(&delete_calls),
+    ));
     let (client, _) = rev_sd::scripted_kube_client_async(move |req| {
         let shared = Arc::clone(&shared);
         async move {
-            let (de, dc) = shared.as_ref();
+            let (de, bg_de, dc) = shared.as_ref();
             match req.method {
                 Method::DELETE => {
                     let idx = dc.fetch_add(1, Ordering::SeqCst);
                     if idx == 0 {
                         de.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if idx == 1 {
+                        bg_de.notify_one();
                         std::future::pending::<()>().await;
                     }
                     rev_sd::kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
@@ -1363,9 +1372,10 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
         }
     }
     assert!(!substrate.task_tracker.is_empty());
+    tokio::time::timeout(Duration::from_secs(2), bg_delete_entered.notified()).await?;
     substrate.shutdown_token.cancel();
     substrate.task_tracker.close();
     tokio::time::timeout(Duration::from_secs(2), substrate.task_tracker.wait()).await?;
-    assert!(delete_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
