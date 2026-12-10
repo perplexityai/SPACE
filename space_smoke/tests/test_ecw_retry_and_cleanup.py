@@ -23,7 +23,7 @@ from space_smoke.adapters import (
     parse_retry_after_seconds,
 )
 from space_smoke.capabilities import EcwCreateAttempt, EcwSandbox, EcwSandboxes, EcwSandboxPages
-from space_smoke.runtime import ResourceScope, ScenarioContext
+from space_smoke.runtime import ResourceScope, ScenarioContext, ScenarioTimedOut
 from space_smoke.services import (
     SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS,
     SANDBOX_RATE_LIMIT_MAX_RETRIES,
@@ -347,6 +347,30 @@ class EcwForkRetryAndCleanupTests(unittest.TestCase):
                     self.assertIn("delete_forked:recovered-child", trace)
                 else:
                     self.assertNotIn("delete_forked:recovered-child", trace)
+
+    def test_timeout_during_429_retry_sleep_disarms_cleanup_for_create_and_fork(self) -> None:
+        trace: list[str] = []
+        sandboxes, context = _make_sandboxes(trace, [e2b.RateLimitException("429: limited")])
+        with (
+            mock.patch("space_smoke.services.time.sleep", side_effect=ScenarioTimedOut("deadline")),
+            self.assertRaises(ScenarioTimedOut),
+        ):
+            sandboxes.create()
+        self.assertEqual(context.scope.close(), ())
+        self.assertFalse(any(item.startswith("ecw.kill_matching:") for item in trace))
+
+        fork_trace: list[str] = []
+        fork_sandboxes, fork_context, source = self._create_source(
+            fork_trace,
+            [EcwControlPlaneHttpError("POST", "/sandboxes/src-1/fork", 429, "limit")],
+        )
+        with (
+            mock.patch("space_smoke.services.time.sleep", side_effect=ScenarioTimedOut("deadline")),
+            self.assertRaises(ScenarioTimedOut),
+        ):
+            fork_sandboxes.fork(source, idempotency_key="fork-sleep-timeout")
+        self.assertEqual(fork_context.scope.close(), ())
+        self.assertEqual(fork_trace.count("fork:fork-sleep-timeout"), 1)
 
 
 if __name__ == "__main__":

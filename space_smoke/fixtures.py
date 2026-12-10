@@ -180,9 +180,10 @@ if TYPE_CHECKING:
 SANDBOX_CLEANUP_ATTEMPTS = 10
 SANDBOX_CLEANUP_RETRY_SECONDS = 1.0
 # 409 EcwSandboxBusy (for example an in-flight suspend-snapshot upload) can
-# legitimately outlast the 10 x 1.0 s transient window during object-store push
-# bursts. Back off exponentially up to 5.0 s for up to 20 busy attempts (87 s
-# total sleep across 19 waits) while keeping genuinely stuck deletes bounded.
+# legitimately outlast the 9 x 1.0 s (10 attempts) transient window during
+# object-store push bursts. Back off exponentially up to 5.0 s for up to 20
+# busy attempts (87 s total sleep across 19 waits) while keeping genuinely
+# stuck deletes bounded.
 SANDBOX_CLEANUP_BUSY_ATTEMPTS = 20
 SANDBOX_CLEANUP_BUSY_BASE_RETRY_SECONDS = 1.0
 SANDBOX_CLEANUP_BUSY_MAX_RETRY_SECONDS = 5.0
@@ -272,10 +273,8 @@ def retry_sandbox_delete(
             delay = SANDBOX_CLEANUP_RETRY_SECONDS
             last_error = error
         remaining = cleanup_seconds_left()
-        if remaining is not None:
-            if remaining <= 0:
-                raise last_error
-            delay = min(delay, remaining)
+        if remaining is not None and remaining <= delay:
+            raise last_error
         time.sleep(delay)
 
 

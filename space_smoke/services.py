@@ -1122,9 +1122,13 @@ class _ScenarioSandboxes:
         attempt = 0
 
         while True:
-            try:
-                if attempt and self._before_create is not None:
+            if attempt and self._before_create is not None:
+                try:
                     self._before_create()
+                except BaseException:
+                    cleanup.disarm()
+                    raise
+            try:
                 sandbox = self._ecw.create(
                     template=self._template if template is None else template,
                     timeout=self._timeout,
@@ -1145,7 +1149,11 @@ class _ScenarioSandboxes:
                     raise
                 dns_retries += 1
                 attempt += 1
-                time.sleep(SANDBOX_CREATE_RETRY_SECONDS)
+                try:
+                    time.sleep(SANDBOX_CREATE_RETRY_SECONDS)
+                except BaseException:
+                    cleanup.disarm()
+                    raise
             except Exception as error:
                 status = ecw_error_http_status(error)
                 if (
@@ -1159,7 +1167,11 @@ class _ScenarioSandboxes:
                     )
                     rate_limit_retries += 1
                     attempt += 1
-                    time.sleep(delay)
+                    try:
+                        time.sleep(delay)
+                    except BaseException:
+                        cleanup.disarm()
+                        raise
                     continue
                 if _is_definitive_client_rejection(status):
                     cleanup.disarm()
@@ -1280,7 +1292,11 @@ class _ScenarioSandboxes:
                         ecw_error_retry_after(error),
                     )
                     rate_limit_retries += 1
-                    time.sleep(delay)
+                    try:
+                        time.sleep(delay)
+                    except BaseException:
+                        compensation.disarm()
+                        raise
                     continue
                 if _is_definitive_client_rejection(status):
                     compensation.disarm()

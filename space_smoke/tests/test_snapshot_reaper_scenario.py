@@ -230,14 +230,16 @@ class SharedCleanupRetryPolicy(unittest.TestCase):
         total_sleep = sum(call.args[0] for call in sleep.call_args_list)
         self.assertGreaterEqual(total_sleep, 60.0)
 
-    def test_busy_delete_stops_when_cleanup_deadline_is_exhausted(self) -> None:
-        with (
-            mock.patch("space_smoke.fixtures.cleanup_seconds_left", return_value=0.0),
-            mock.patch("space_smoke.fixtures.time.sleep") as sleep,
-            self.assertRaisesRegex(EcwSandboxBusy, "upload in flight"),
-        ):
-            retry_sandbox_delete(mock.Mock(side_effect=EcwSandboxBusy("upload in flight")))
-        sleep.assert_not_called()
+    def test_busy_delete_stops_when_cleanup_deadline_cannot_fit_backoff(self) -> None:
+        for remaining in (0.0, 0.5):
+            with self.subTest(remaining=remaining):
+                with (
+                    mock.patch("space_smoke.fixtures.cleanup_seconds_left", return_value=remaining),
+                    mock.patch("space_smoke.fixtures.time.sleep") as sleep,
+                    self.assertRaisesRegex(EcwSandboxBusy, "upload in flight"),
+                ):
+                    retry_sandbox_delete(mock.Mock(side_effect=EcwSandboxBusy("upload in flight")))
+                sleep.assert_not_called()
 
 
 class SnapshotReapResidue(unittest.TestCase):

@@ -14837,6 +14837,8 @@ def ecw_error_retry_after(error: Exception) -> float | None:
             headers = getattr(response, "headers", None)
         if headers is not None and hasattr(headers, "get"):
             raw = headers.get("Retry-After")
+            if raw is None:
+                raw = headers.get("retry-after")
     return parse_retry_after_seconds(raw)
 
 
