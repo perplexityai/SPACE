@@ -849,8 +849,19 @@ impl KubernetesSubstrate {
                  {reason}; retry"
             ),
         };
-        let node_name =
-            node_name.ok_or_else(|| unavailable("its execution names no node".to_string()))?;
+        let pinned_node;
+        let node_name = match node_name {
+            Some(node_name) => node_name,
+            None => {
+                pinned_node = self.store.disk_pin_node_name(sandbox_id).await?;
+                pinned_node.as_deref().ok_or_else(|| {
+                    unavailable(
+                        "its execution names no node, and its placement pins no registered node"
+                            .to_string(),
+                    )
+                })?
+            }
+        };
         self.enqueue_disk_backup_on_node(sandbox_id, node_name, deadline)
             .await
             .map_err(|failure| match failure {
@@ -932,15 +943,22 @@ impl KubernetesSubstrate {
     }
 
     /// The UID of the pod at `pod_name` when it carries `operation_id`, from
-    /// the reflector or, when it hasn't seen one there, an uncached read. A
-    /// pod there without the operation isn't the boot's.
+    /// the reflector or, when the cache misses or holds a stale pod without
+    /// `operation_id`, an uncached read. A pod there without the operation
+    /// isn't the boot's.
     async fn upgrade_pod_uid(
         &self,
         pod_name: &PodName,
         operation_id: uuid::Uuid,
     ) -> Result<Option<PodUid>, SubstrateError> {
+        if let Some(pod) = self
+            .lookup_sandbox_pod(pod_name.as_str())
+            .filter(|pod| pod.carries_runtime_upgrade(operation_id))
+        {
+            return Ok(pod.pod_uid());
+        }
         let pod = self
-            .lookup_or_fetch_sandbox_pod(pod_name.as_str())
+            .read_sandbox_pod_uncached_bounded(pod_name.as_str())
             .await
             .map_err(|error| SubstrateError::Unavailable {
                 message: format!(
