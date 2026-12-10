@@ -144,3 +144,19 @@ fn a_restart_handoff_refusal_stays_marked_for_a_resend() {
     let unmarked = ControllerError::from(tonic::Status::unavailable("connection reset"));
     assert!(!unmarked.is_refused_for_successor());
 }
+
+#[test]
+fn gpu_capacity_unavailable_maps_to_503_with_capacity_retry_after() {
+    let err = ControllerError::from(crate::SubstrateError::GpuCapacityUnavailable {
+        message: "GPU capacity unavailable".to_string(),
+    });
+    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        err.retry_after_header().is_some(),
+        "GPU capacity refusal must carry a Retry-After header"
+    );
+    assert!(
+        err.retry_after().is_none(),
+        "GPU capacity refusal is header-only, not a converging-operation timeout"
+    );
+}

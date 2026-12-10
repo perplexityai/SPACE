@@ -156,6 +156,7 @@ fn reconnect_error_outcome(
         | SubstrateError::KubeApiUnavailable { .. }
         | SubstrateError::SandboxNoPod { .. }
         | SubstrateError::Unschedulable { .. }
+        | SubstrateError::GpuCapacityUnavailable { .. }
         | SubstrateError::NodeDeleteNotAdmitted { .. } => (
             ReconnectOutcome::WakeFailed,
             initial_lifecycle_terminal_phase(initial_lifecycle),

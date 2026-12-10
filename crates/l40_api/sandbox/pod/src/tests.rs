@@ -516,6 +516,7 @@ fn test_runtime<'a>(
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
+        gpu: None,
     }
 }
 
@@ -2722,6 +2723,7 @@ fn placement_test_runtime<'a>(
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
+        gpu: None,
     }
 }
 
@@ -4170,5 +4172,206 @@ fn an_environment_write_round_trips_and_stays_outside_the_template_write_prefix(
             &format!("{} seed:latest", bound_environment())
         ),
         None
+    );
+}
+
+#[test]
+fn gpu_pod_spec_renders_gvisor_resources_node_selector_kueue_labels_and_active_deadline() {
+    let config = test_pod_config();
+    let env = BTreeMap::new();
+    let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
+    let auto_lifecycle_json = "{}".to_string();
+    let network_policy_json = "{}".to_string();
+    let gpu = SandboxGpuPodSpec::new(2)
+        .with_kueue_queue_name("gpu-local-queue")
+        .with_kueue_priority_class("gpu-interactive")
+        .with_active_deadline_seconds(3600);
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gpu-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                gpu: Some(&gpu),
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gpu pod spec");
+    assert_eq!(
+        spec.runtime_class_name.as_deref(),
+        Some(DEFAULT_GPU_SANDBOX_RUNTIME_CLASS)
+    );
+    assert_eq!(spec.active_deadline_seconds, Some(3600));
+
+    let node_selector = spec.node_selector.as_ref().expect("gpu pod node selector");
+    assert_eq!(
+        node_selector
+            .get(GPU_GVISOR_READY_NODE_SELECTOR_KEY)
+            .map(String::as_str),
+        Some(GPU_GVISOR_READY_NODE_SELECTOR_VALUE)
+    );
+    assert_eq!(
+        node_selector
+            .get(config.sandbox_node_selector_key)
+            .map(String::as_str),
+        Some(config.sandbox_node_selector_value)
+    );
+
+    let labels = pod.metadata.labels.as_ref().expect("gpu pod labels");
+    assert_eq!(
+        labels.get(KUEUE_QUEUE_NAME_LABEL).map(String::as_str),
+        Some("gpu-local-queue")
+    );
+    assert_eq!(
+        labels.get(KUEUE_PRIORITY_CLASS_LABEL).map(String::as_str),
+        Some("gpu-interactive")
+    );
+
+    let resources = spec.containers[0]
+        .resources
+        .as_ref()
+        .expect("gpu container resources");
+    let requests = resources.requests.as_ref().expect("requests");
+    let limits = resources.limits.as_ref().expect("limits");
+    assert_eq!(
+        requests.get(NVIDIA_GPU_RESOURCE),
+        Some(&Quantity("2".into()))
+    );
+    assert_eq!(limits.get(NVIDIA_GPU_RESOURCE), Some(&Quantity("2".into())));
+    assert_eq!(
+        requests.get(SANDBOX_NETWORK_SLOTS_RESOURCE),
+        Some(&Quantity("1".into()))
+    );
+    assert_eq!(
+        limits.get(SANDBOX_NETWORK_SLOTS_RESOURCE),
+        Some(&Quantity("1".into()))
+    );
+}
+
+#[test]
+fn gpu_pod_spec_zero_gpus_matches_cpu_only_pod_exactly() {
+    let config = test_pod_config();
+    let env = BTreeMap::new();
+    let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
+    let auto_lifecycle_json = "{}".to_string();
+    let network_policy_json = "{}".to_string();
+    let zero_gpu = SandboxGpuPodSpec::new(0)
+        .with_kueue_queue_name("gpu-local-queue")
+        .with_kueue_priority_class("gpu-interactive")
+        .with_active_deadline_seconds(1800);
+
+    let cpu_only = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-cpu-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json),
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+    let zero_gpu_pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-cpu-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                gpu: Some(&zero_gpu),
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    assert_eq!(zero_gpu_pod, cpu_only);
+    let spec = cpu_only.spec.as_ref().expect("cpu pod spec");
+    assert_eq!(
+        spec.runtime_class_name.as_deref(),
+        Some(config.runtime_class_name)
+    );
+    assert_eq!(spec.active_deadline_seconds, None);
+    assert!(
+        !spec
+            .node_selector
+            .as_ref()
+            .expect("node selector")
+            .contains_key(GPU_GVISOR_READY_NODE_SELECTOR_KEY)
+    );
+    let labels = cpu_only.metadata.labels.as_ref().expect("labels");
+    assert!(!labels.contains_key(KUEUE_QUEUE_NAME_LABEL));
+    assert!(!labels.contains_key(KUEUE_PRIORITY_CLASS_LABEL));
+    let resources = spec.containers[0].resources.as_ref().expect("resources");
+    assert!(
+        !resources
+            .requests
+            .as_ref()
+            .unwrap()
+            .contains_key(NVIDIA_GPU_RESOURCE)
+    );
+    assert!(
+        !resources
+            .limits
+            .as_ref()
+            .unwrap()
+            .contains_key(NVIDIA_GPU_RESOURCE)
+    );
+}
+
+#[test]
+fn gpu_pod_spec_supports_custom_runtime_class_and_omits_unset_optional_fields() {
+    let config = test_pod_config();
+    let env = BTreeMap::new();
+    let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
+    let auto_lifecycle_json = "{}".to_string();
+    let network_policy_json = "{}".to_string();
+    let gpu = SandboxGpuPodSpec::new(1)
+        .with_runtime_class_name("gvisor-nvproxy-v2")
+        .with_gvisor_ready_node_selector("custom.pplx.ai/gpu-ready", "enabled")
+        .with_active_deadline_seconds(0);
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gpu-custom-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                gpu: Some(&gpu),
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gpu pod spec");
+    assert_eq!(
+        spec.runtime_class_name.as_deref(),
+        Some("gvisor-nvproxy-v2")
+    );
+    assert_eq!(spec.active_deadline_seconds, None);
+    let node_selector = spec.node_selector.as_ref().expect("node selector");
+    assert_eq!(
+        node_selector
+            .get("custom.pplx.ai/gpu-ready")
+            .map(String::as_str),
+        Some("enabled")
+    );
+    let labels = pod.metadata.labels.as_ref().expect("labels");
+    assert!(!labels.contains_key(KUEUE_QUEUE_NAME_LABEL));
+    assert!(!labels.contains_key(KUEUE_PRIORITY_CLASS_LABEL));
+    let resources = spec.containers[0].resources.as_ref().expect("resources");
+    assert_eq!(
+        resources
+            .requests
+            .as_ref()
+            .unwrap()
+            .get(NVIDIA_GPU_RESOURCE),
+        Some(&Quantity("1".into()))
+    );
+    assert_eq!(
+        resources.limits.as_ref().unwrap().get(NVIDIA_GPU_RESOURCE),
+        Some(&Quantity("1".into()))
     );
 }

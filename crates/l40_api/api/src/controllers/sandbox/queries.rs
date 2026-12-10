@@ -503,6 +503,7 @@ fn on_demand_create_terminal_error(
         | SubstrateError::KubeApiUnavailable { message }
         | SubstrateError::SandboxNoPod { message }
         | SubstrateError::Unschedulable { message }
+        | SubstrateError::GpuCapacityUnavailable { message }
         | SubstrateError::NodeSealed { message, .. }
         | SubstrateError::Timeout { message, .. }
         | SubstrateError::RestoreUploadSettling { message }
