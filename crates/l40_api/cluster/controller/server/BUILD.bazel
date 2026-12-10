@@ -604,7 +604,7 @@ rust_test(
     ],
     crate_name = "pplx_space_cluster_controller_server",
     crate_root = "src/lib.rs",
-    data = ["//:docs/configuration.md"],
+    data = ["//docs:configuration.md"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/cluster/controller/server",

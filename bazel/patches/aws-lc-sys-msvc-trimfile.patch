@@ -1,0 +1,49 @@
+--- a/builder/cc_builder.rs
++++ b/builder/cc_builder.rs
+@@ -279,6 +279,27 @@
+             }
+         }
+ 
++        if is_cl_like {
++            let mut trim_dirs = vec![self.manifest_dir.clone(), self.out_dir.clone()];
++            if let Ok(cwd) = std::env::current_dir() {
++                if !trim_dirs.contains(&cwd) {
++                    trim_dirs.push(cwd);
++                }
++            }
++            for dir in trim_dirs {
++                let raw = dir.display().to_string();
++                let probe = format!("/d1trimfile:{raw}");
++                if cc_build.is_flag_supported(&probe).unwrap_or(false) {
++                    let flag = if do_quote_paths && raw.contains(' ') {
++                        format!("/d1trimfile:\"{raw}\"")
++                    } else {
++                        probe
++                    };
++                    build_options.push(BuildOption::flag(&flag));
++                }
++            }
++        }
++
+         if target_os() == "macos" {
+             // This compiler error has only been seen on MacOS x86_64:
+             // ```
+@@ -512,6 +533,18 @@
+     ) -> Vec<BuildOption> {
+         let mut opts: Vec<BuildOption> = Vec::new();
+         if is_cl_like {
++            let mut trim_dirs = vec![self.manifest_dir.clone(), self.out_dir.clone()];
++            if let Ok(cwd) = std::env::current_dir() {
++                if !trim_dirs.contains(&cwd) {
++                    trim_dirs.push(cwd);
++                }
++            }
++            for dir in trim_dirs {
++                let trim_flag = format!("/d1trimfile:{}", dir.display());
++                if cc_build.is_flag_supported(&trim_flag).unwrap_or(false) {
++                    opts.push(BuildOption::flag(&trim_flag));
++                }
++            }
+             return opts;
+         }
+ 

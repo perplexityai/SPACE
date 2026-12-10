@@ -1,4 +1,5 @@
 exports_files([
+    "aws-lc-sys-msvc-trimfile.patch",
     "rules-rs-cfg-and-optional-deps.patch",
     "sqlite-build-script.patch",
 ])
