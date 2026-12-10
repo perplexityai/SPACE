@@ -31,12 +31,16 @@ fn published_fork_artifact_origin_maps_to_the_core_vocabulary() {
 }
 
 async fn register_inventory_template(pool: &PgPool) -> TestResult {
+    register_template_named(pool, "code-runtime").await
+}
+
+async fn register_template_named(pool: &PgPool, name: &str) -> TestResult {
     ClusterApiService::new(pool.clone())
         .register_template(crate::tests::publisher_request(
             crate::RegisterTemplateRequest {
                 system_publication_grant_id: None,
                 tenant_publication_grant_id: None,
-                name: "code-runtime".to_string(),
+                name: name.to_string(),
                 description: None,
                 org_id: None,
             },
@@ -458,7 +462,8 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
 /// A template report whose policy carries a forward rule still publishes the
 /// template, but leaves the template's observed policy and apply failure as
 /// they were. A later rule-free report records its policy and clears the
-/// failure, which shows both writes would otherwise run.
+/// failure, which shows both writes would otherwise run. A malformed rule is
+/// dropped the same way, without failing a sibling template in its report.
 #[tokio::test(flavor = "current_thread")]
 async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -482,23 +487,33 @@ async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> T
                 }]
             }
         }))?;
-    let publish = |policy: &pplx_space_net_common::NetworkPolicyV1, generation: u64| {
-        let state = PublishedTemplateState {
-            execution: Some((&test_execution()).into()),
-            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(policy)),
-            network_policy_generation: generation,
-            ..template_state()
-        };
+    let report = |template: &str,
+                  policy: pplx_space_net_common::proto::NetworkPolicyV1,
+                  generation: u64| PublishedTemplateState {
+        template: template.to_string(),
+        execution: Some((&test_execution()).into()),
+        network_policy: Some(policy),
+        network_policy_generation: generation,
+        ..template_state()
+    };
+    let publish_states = |states: Vec<PublishedTemplateState>| {
         let pool = db.pool.clone();
         async move {
             let mut tx = Db::from(pool).begin().await?;
             let accepted =
-                publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+                publish_template_states(&mut tx, node_id, NodeRole::Builder, &states).await?;
             tx.commit().await?;
             TestResult::<u64>::Ok(accepted)
         }
     };
-    let observed = || {
+    let publish = |policy: &pplx_space_net_common::NetworkPolicyV1, generation: u64| {
+        publish_states(vec![report(
+            "code-runtime",
+            pplx_space_net_common::proto::NetworkPolicyV1::from(policy),
+            generation,
+        )])
+    };
+    let observed_at = |element: &'static str| {
         let pool = db.pool.clone();
         async move {
             let status = pplx_space_sandbox_teardown::test_support::facet_status(
@@ -512,6 +527,7 @@ async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> T
             TestResult::<_>::Ok((status.observed_generation, status.observed_payload))
         }
     };
+    let observed = || observed_at(element);
     let apply_failed = || {
         let pool = db.pool.clone();
         async move {
@@ -553,6 +569,24 @@ async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> T
     assert_eq!(publish(&rule_free, 3).await?, 1);
     assert_eq!(observed().await?.0, Some(3));
     assert!(!apply_failed().await?);
+
+    register_template_named(&db.pool, "sibling-runtime").await?;
+    let mut malformed = pplx_space_net_common::proto::NetworkPolicyV1::from(&forwarding);
+    for rule in &mut malformed.egress_forward_rules {
+        rule.target = None;
+    }
+    let accepted = publish_states(vec![
+        report("code-runtime", malformed, 4),
+        report(
+            "sibling-runtime",
+            pplx_space_net_common::proto::NetworkPolicyV1::from(&rule_free),
+            1,
+        ),
+    ])
+    .await?;
+    assert_eq!(accepted, 2);
+    assert_eq!(observed().await?.0, Some(3));
+    assert_eq!(observed_at("template:sibling-runtime").await?.0, Some(1));
     Ok(())
 }
 
