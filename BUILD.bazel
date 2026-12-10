@@ -86,6 +86,7 @@ exports_files(
         "infra/space/kind/scripts/image-provenance.py",
         "infra/space/kind/scripts/install-fc-vendor.sh",
         "infra/space/kind/scripts/install-observability.sh",
+        "infra/space/kind/scripts/install-prereqs.sh",
         "infra/space/kind/scripts/kind-load-image.py",
         "infra/space/kind/scripts/kind-node-image.sh",
         "infra/space/kind/scripts/lib/kind-host-paths.sh",
