@@ -3,6 +3,7 @@
 //! catalog's certified edges.
 
 use super::*;
+use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecution};
 
@@ -110,6 +111,28 @@ impl K8sStore {
         Ok(row.map(|row| RecordedExecutionRow::from(row).into()))
     }
 
+    /// Whether the node last published `sandbox_id` stopped and bound to
+    /// `environment`: a stopped sandbox's runtime upgrade to it has finished
+    /// and its result is recorded. A boot publishes the sandbox started, and
+    /// a rollback keeps the environment it left.
+    #[allow(
+        dead_code,
+        reason = "wired by the stay-stopped runtime upgrade adapter"
+    )]
+    pub(crate) async fn published_stopped_under(
+        &self,
+        sandbox_id: SandboxId,
+        environment: EnvironmentReference,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_teardown::observed_states::published_stopped_under(
+            &self.pool,
+            sandbox_id,
+            &environment.to_string(),
+        )
+        .await
+        .db_context("failed to read the sandbox's published environment")
+    }
+
     /// Every environment in the catalog that isn't retired, with its edges.
     pub(crate) async fn unretired_runtime_environments(
         &self,
@@ -117,31 +140,108 @@ impl K8sStore {
         let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(&self.pool)
             .await
             .db_context("failed to read the runtime environment catalog")?;
-        rows.into_iter()
-            .map(|row| {
-                CatalogEnvironment::from_row(row).map_err(|error| SubstrateError::Failed {
-                    message: error.to_string(),
-                })
-            })
-            .collect()
+        parse_catalog_rows(rows)
+    }
+
+    /// The cluster's runtime environment policy, with its row revision.
+    pub(crate) async fn runtime_environment_policy_record(
+        &self,
+    ) -> Result<
+        pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord,
+        SubstrateError,
+    > {
+        pplx_space_runtime_environment_policy_store::get_record(&self.pool)
+            .await
+            .map_err(map_policy_err)
+    }
+
+    /// Read the cluster's runtime environment policy under `FOR KEY SHARE` so a
+    /// restore-time check serializes behind any in-flight policy mutation.
+    pub(crate) async fn runtime_environment_policy_serialized(
+        &self,
+    ) -> Result<
+        pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord,
+        SubstrateError,
+    > {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to begin serialized runtime environment policy read")?;
+        let record = pplx_space_runtime_environment_policy_store::get_key_share_locked(&mut tx)
+            .await
+            .map_err(map_policy_err)?;
+        tx.commit()
+            .await
+            .db_context("failed to commit serialized runtime environment policy read")?;
+        Ok(record)
+    }
+
+    /// Read both the cluster's runtime environment policy and its certified
+    /// catalog edges in one serialized transaction (`FOR KEY SHARE` on
+    /// `runtime_environment_policy` plus shared catalog edge lock).
+    pub(crate) async fn runtime_environment_policy_and_catalog_serialized(
+        &self,
+    ) -> Result<
+        (
+            pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord,
+            Vec<CatalogEnvironment>,
+        ),
+        SubstrateError,
+    > {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to begin serialized runtime environment policy read")?;
+        let record = pplx_space_runtime_environment_policy_store::get_key_share_locked(&mut tx)
+            .await
+            .map_err(map_policy_err)?;
+        pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(&mut tx)
+            .await
+            .db_context("failed to lock certified runtime environment edges")?;
+        let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(&mut tx)
+            .await
+            .db_context("failed to read the runtime environment catalog")?;
+        tx.commit()
+            .await
+            .db_context("failed to commit serialized runtime environment policy read")?;
+        Ok((record, parse_catalog_rows(rows)?))
     }
 
     /// The cluster's runtime environment policy.
+    #[cfg(test)]
     pub(crate) async fn runtime_environment_policy(
         &self,
     ) -> Result<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicy, SubstrateError>
     {
-        use pplx_space_runtime_environment_policy_store::GetPolicyError;
-        pplx_space_runtime_environment_policy_store::get(&self.pool)
-            .await
-            .map_err(|error| match error {
-                GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
-                    "failed to read the runtime environment policy",
-                    &error,
-                ),
-                error => SubstrateError::Failed {
-                    message: format!("failed to read the runtime environment policy: {error}"),
-                },
+        Ok(self.runtime_environment_policy_record().await?.policy)
+    }
+}
+
+fn parse_catalog_rows(
+    rows: Vec<pplx_space_runtime_environment_catalog_store::CatalogEnvironmentRow>,
+) -> Result<Vec<CatalogEnvironment>, SubstrateError> {
+    rows.into_iter()
+        .map(|row| {
+            CatalogEnvironment::from_row(row).map_err(|error| SubstrateError::Failed {
+                message: error.to_string(),
             })
+        })
+        .collect()
+}
+
+fn map_policy_err(
+    error: pplx_space_runtime_environment_policy_store::GetPolicyError,
+) -> SubstrateError {
+    use pplx_space_runtime_environment_policy_store::GetPolicyError;
+    match error {
+        GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
+            "failed to read the runtime environment policy",
+            &error,
+        ),
+        error => SubstrateError::Failed {
+            message: format!("failed to read the runtime environment policy: {error}"),
+        },
     }
 }

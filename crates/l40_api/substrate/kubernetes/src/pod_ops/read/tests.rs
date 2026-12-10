@@ -707,3 +707,309 @@ async fn missing_pod_cleanup_refusal_surfaces_retryable_contention_instead_of_ab
     );
     Ok(())
 }
+type SeededExec = (
+    pplx_space_db_test_fixtures::TestDb,
+    SandboxId,
+    (i64, String),
+);
+async fn seeded_exec(uid: &str, ip: Option<&str>) -> TestResult<(SeededExec, K8sStore)> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sbx = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    let attr = pplx_space_substrate::ActivationClientAttribution::Disabled;
+    let store = K8sStore::new(db.pool.clone(), TEST_SANDBOX_NAMESPACE.to_string(), attr);
+    let ex = store.ensure_active_execution_row(sbx).await?;
+    store
+        .persist_pod_metadata(sbx, ex.generation, Some(uid), ip, None)
+        .await?;
+    Ok(((db, sbx, (ex.generation, ex.pod_name)), store))
+}
+#[tokio::test]
+async fn teardown_settled_keeps_only_tracked_deleting_pod_while_ip_resolution_drops_it()
+-> TestResult {
+    use pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle as set_lc;
+    let ((db, sbx, (_, pod_name)), store) = seeded_exec("tracked-uid", Some("10.244.0.77")).await?;
+    let live_pod = |u, ip| sandbox_pod(&pod_name, u, "Running", Some(ip), Some("worker-t"), None);
+    let mut deleting = live_pod("tracked-uid", "10.244.0.77");
+    let now_ts = k8s_openapi::jiff::Timestamp::now();
+    deleting.metadata.deletion_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(now_ts));
+    let mut foreign_deleting = deleting.clone();
+    foreign_deleting.metadata.uid = Some("other-uid".to_string());
+    let api_pod = Arc::new(std::sync::Mutex::new(foreign_deleting.clone()));
+    let api_c = Arc::clone(&api_pod);
+    let (client, _) = scripted_kube_client(move |_| pod_reply(&api_c.lock().unwrap()));
+    let (mut sub, mut feed) =
+        substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, vec![deleting.clone()], true);
+    sub.budgets.reflector_wait = Duration::from_millis(5);
+    let settled_ip = || sub.resolve_pod_ip_settled(sbx);
+    let inst_ip = || async {
+        Ok::<_, SubstrateError>(sub.resolve_pod_instance_settled(sbx).await?.map(|p| p.ip))
+    };
+    let ip77 = Some(PodIp::parse("10.244.0.77")?);
+    assert_eq!((inst_ip().await?, settled_ip().await?), (ip77, None));
+    let r0 = store.active_execution_status(sbx).await?.unwrap();
+    assert!(!r0.pod_node_placed && r0.k8s_node_name.is_none());
+    feed.apply(foreign_deleting);
+    assert!(inst_ip().await?.is_none());
+    set_lc(&db.pool, sbx, "deleting").await?;
+    let set_live = |f: &mut crate::test_substrate::PodCacheFeed, p: Pod| {
+        *api_pod.lock().unwrap() = p.clone();
+        f.apply(p);
+    };
+    set_live(&mut feed, live_pod("tracked-uid", "10.244.0.77"));
+    assert_eq!(settled_ip().await?, ip77);
+    set_live(&mut feed, live_pod("replacement-live-uid", "10.244.0.88"));
+    let rep = sub.resolve_pod_instance_settled(sbx).await?.unwrap();
+    let ip88 = PodIp::parse("10.244.0.88")?;
+    assert_eq!((rep.ip, rep.node_name.as_deref()), (ip88, Some("worker-t")));
+    let r1 = store.active_execution_status(sbx).await?.unwrap();
+    assert!(!r1.pod_node_placed && r1.k8s_node_name.is_none());
+    use pplx_space_sql_locator::sql;
+    let cq = sql!("UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1");
+    sqlx::query(cq).bind(sbx).execute(&db.pool).await?;
+    set_live(&mut feed, deleting);
+    assert_eq!(inst_ip().await?, ip77);
+    let ((db2, sbx2, (g2, pn2)), st2) = seeded_exec("tracked-uid", Some("10.244.0.77")).await?;
+    let st2_c = st2.clone();
+    let pn2_c = pn2.clone();
+    let (client2, _) = scripted_kube_client_async(move |_| {
+        let (sc, pn) = (st2_c.clone(), pn2_c.clone());
+        async move {
+            sc.persist_pod_metadata(sbx2, g2, Some("tracked-uid"), Some("10.244.0.99"), None)
+                .await
+                .unwrap();
+            let pod = sandbox_pod(
+                &pn,
+                "tracked-uid",
+                "Running",
+                Some("10.244.0.77"),
+                None,
+                None,
+            );
+            pod_reply(&pod)
+        }
+    });
+    let (mut sub2, _) =
+        substrate_with_pod_cache_feed(db2.pool.clone(), client2, 9090, vec![], true);
+    sub2.budgets.reflector_wait = Duration::from_millis(5);
+    let race = sub2.resolve_pod_instance_settled(sbx2).await;
+    assert!(matches!(race, Err(SubstrateError::LockContention { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> TestResult {
+    use crate::store::PlacementRetryDisposition as Disp;
+    use crate::store::PodTrackingCleanupCause::ExplicitTeardown;
+    use pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle as set_lc;
+    use pplx_space_sql_locator::sql;
+    let ((db, sbx, (g, pod_name)), store) = seeded_exec("uid-old", Some("10.244.0.10")).await?;
+    let unplaced = |n: &str, u, ip| sandbox_pod(n, u, "Running", Some(ip), None, None);
+    let store_c = store.clone();
+    let (client, _) = scripted_kube_client_async(move |_| {
+        let (sc, pn) = (store_c.clone(), pod_name.clone());
+        async move {
+            let f = sc.forget_pod_tracking_if_generation(sbx, g, ExplicitTeardown);
+            let _ = f.await;
+            pod_reply(&unplaced(&pn, "uid-new", "10.244.0.88"))
+        }
+    });
+    let (mut sub, _) = substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, vec![], true);
+    sub.budgets.reflector_wait = Duration::from_millis(5);
+    let ip0 = sub.resolve_pod_ip_settled(sbx).await?;
+    let gone = store.active_execution_status(sbx).await?.is_none();
+    assert_eq!((ip0, gone), (None, true));
+    let ((db2, sbx2, (g2, name2)), st2) = seeded_exec("uid-same", None).await?;
+    let fp = sandbox_pod(&name2, "uid-f", "Pending", None, None, Some("nf"));
+    let mut up = sandbox_pod(&name2, "uid-same", "Pending", None, None, None);
+    let upg_k = SandboxPodKey::RuntimeUpgradeOperationId.as_str().to_owned();
+    let ann = up.metadata.annotations.get_or_insert_default();
+    ann.insert(upg_k, "op-1".into());
+    let p99 = unplaced(&name2, "uid-same", "10.244.0.99");
+    let ph = Arc::new(AtomicUsize::new(0));
+    let c_a = (db2.pool.clone(), pod_path(&name2), st2);
+    let mut bp = p99.clone();
+    bp.spec.get_or_insert_with(Default::default).node_name = Some("worker-miss".into());
+    let bv = SandboxPodView::from(bp.clone());
+    let c_b = (Arc::clone(&ph), fp, up, (p99, bp));
+    let (client2, _) = scripted_kube_client_async(move |req| {
+        let ((p2, path2, sc), (ph, fp, up, (mut p99, bp))) = (c_a.clone(), c_b.clone());
+        async move {
+            let cur_ph = ph.load(Ordering::SeqCst);
+            if req.path != path2 {
+                if cur_ph == 7 {
+                    let nj = serde_json::json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"worker-miss","uid":"u"}});
+                    return KubeReply::Json(StatusCode::OK, nj);
+                }
+                return kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+            }
+            if cur_ph == 0 {
+                return pod_reply(&fp);
+            }
+            if cur_ph < 3 {
+                let ip = ["10.244.0.55", "10.244.0.56"][cur_ph - 1];
+                let mf = sc.persist_pod_metadata(sbx2, g2, Some("uid-same"), Some(ip), None);
+                mf.await.unwrap();
+                set_lc(&p2, sbx2, "stopped").await.unwrap();
+                return pod_reply(&up);
+            }
+            if cur_ph == 5 {
+                ph.store(6, Ordering::SeqCst);
+                let cq = sql!(
+                    "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+                );
+                sqlx::query(cq).bind(sbx2).execute(&p2).await.unwrap();
+                return pod_reply(&p99);
+            }
+            if cur_ph == 6 {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
+            if cur_ph == 4 {
+                p99 = bp;
+            }
+            let q = sql!(
+                "UPDATE sandbox_k8s_executions SET updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+            );
+            sqlx::query(q).bind(sbx2).execute(&p2).await.unwrap();
+            pod_reply(&p99)
+        }
+    });
+    let p2c = db2.pool.clone();
+    let (mut sub2, _) = substrate_with_pod_cache_feed(p2c, client2, 9090, vec![], true);
+    sub2.budgets.reflector_wait = Duration::from_millis(5);
+    assert_eq!(sub2.resolve_pod_ip_settled(sbx2).await?, None);
+    let rq = sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_ip = NULL WHERE sandbox_id = $1"
+    );
+    for (p, exp_ip) in [(1, "10.244.0.55"), (2, "10.244.0.56")] {
+        sqlx::query(rq).bind(sbx2).execute(&db2.pool).await?;
+        set_lc(&db2.pool, sbx2, "started").await?;
+        ph.store(p, Ordering::SeqCst);
+        let a = sub2.resolve_pod_instance_settled(sbx2);
+        let b = sub2.resolve_pod_instance(sbx2);
+        let inst = (if p == 1 { a.await? } else { b.await? }).unwrap();
+        let exp = (PodIp::parse(exp_ip)?, true);
+        assert_eq!((inst.ip, inst.unsettled_stopped_upgrade), exp);
+    }
+    ph.store(3, Ordering::SeqCst);
+    set_lc(&db2.pool, sbx2, "started").await?;
+    let ip99 = Some(PodIp::parse("10.244.0.99")?);
+    assert_eq!(sub2.resolve_pod_ip_settled(sbx2).await?, ip99);
+    ph.store(4, Ordering::SeqCst);
+    let e0 = sub2.resolve_pod_ip_settled(sbx2).await;
+    assert!(matches!(e0, Err(SubstrateError::Timeout { .. })));
+    let rem = |d| sub2.remember_pod_node_placement(sbx2, &bv, d);
+    let e1 = rem(Disp::RetryConverges).await;
+    assert!(matches!(e1, Err(SubstrateError::Timeout { .. })));
+    let e2 = rem(Disp::RetryDuplicatesExecution).await;
+    assert!(matches!(e2, Err(SubstrateError::Failed { .. })));
+    ph.store(7, Ordering::SeqCst);
+    assert!(matches!(
+        rem(Disp::RetryConverges).await,
+        Err(SubstrateError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        rem(Disp::RetryDuplicatesExecution).await,
+        Err(SubstrateError::Failed { .. })
+    ));
+    let ci = sql!("UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1");
+    sqlx::query(ci).bind(sbx2).execute(&db2.pool).await?;
+    ph.store(5, Ordering::SeqCst);
+    assert_eq!(sub2.resolve_pod_ip_settled(sbx2).await?, None);
+    assert!(
+        sub2.store
+            .active_execution_status(sbx2)
+            .await?
+            .unwrap()
+            .pod_uid
+            .is_none()
+    );
+    let ((db3, sbx3, (g3, name3)), st3) = seeded_exec("uid-conf", Some("10.244.0.10")).await?;
+    let (step3, path3) = (Arc::new(AtomicUsize::new(0)), pod_path(&name3));
+    let (st3c, s3c, n3c, p3c) = (st3.clone(), Arc::clone(&step3), name3.clone(), path3);
+    let (client3, _) = scripted_kube_client_async(move |req| {
+        let (sc, stp, nm, pt) = (st3c.clone(), Arc::clone(&s3c), n3c.clone(), p3c.clone());
+        async move {
+            if req.path != pt {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
+            match stp.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => {
+                    let f = sc.persist_pod_metadata(
+                        sbx3,
+                        g3,
+                        Some("uid-conf"),
+                        Some("10.244.0.20"),
+                        None,
+                    );
+                    f.await.unwrap();
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.11"))
+                }
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20"))
+                }
+                3 => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+                4 | 6 => {
+                    let f = sc.persist_pod_metadata(
+                        sbx3,
+                        g3,
+                        Some("uid-conf"),
+                        Some("10.244.0.30"),
+                        None,
+                    );
+                    f.await.unwrap();
+                    pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20"))
+                }
+                5 => pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.20")),
+                _ => pod_reply(&unplaced(&nm, "uid-conf", "10.244.0.30")),
+            }
+        }
+    });
+    let (mut sub3, _) =
+        substrate_with_pod_cache_feed(db3.pool.clone(), client3, 9090, vec![], true);
+    sub3.budgets.reflector_wait = Duration::from_millis(5);
+    set_lc(&db3.pool, sbx3, "stopping").await?;
+    let tgt3 = PodProxyWaitTarget {
+        pod_name: &name3,
+        pod_uid: Some("uid-conf"),
+        generation: g3,
+    };
+    let (obs_tx3, _) = tokio::sync::watch::channel(None);
+    let pmt_dl = Instant::now() + Duration::from_secs(1);
+    let pmt3 = sub3
+        .readiness_fallback_gate
+        .acquire_until(pmt_dl)
+        .await
+        .unwrap();
+    for (ms, exp_to) in [(120, true), (1000, false)] {
+        if !exp_to {
+            st3.persist_pod_metadata(sbx3, g3, Some("uid-conf"), Some("10.244.0.10"), None)
+                .await?;
+        }
+        let (mut fs3, mut ud3, dl) = (None, false, Instant::now() + Duration::from_millis(ms));
+        let args = (dl, true, true, None);
+        let (fb, _) = sub3
+            .fallback_resolve_pod_ip_for_readiness(
+                sbx3,
+                &tgt3,
+                args,
+                &pmt3,
+                &obs_tx3,
+                (&mut fs3, &mut ud3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches!(fb, ReadinessFallback::TimedOut { .. }), exp_to);
+        assert_eq!(matches!(fb, ReadinessFallback::TerminalOrAbsent), !exp_to);
+    }
+    assert_eq!(step3.load(Ordering::SeqCst), 4);
+    set_lc(&db3.pool, sbx3, "started").await?;
+    assert_eq!(sub3.resolve_pod_ip_settled(sbx3).await?, None);
+    st3.persist_pod_metadata(sbx3, g3, Some("uid-conf"), Some("10.244.0.20"), None)
+        .await?;
+    let got_ip = sub3.resolve_pod_ip_settled(sbx3).await?;
+    assert_eq!(got_ip, Some(PodIp::parse("10.244.0.30")?));
+    Ok(())
+}

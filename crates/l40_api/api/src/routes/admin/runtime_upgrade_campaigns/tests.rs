@@ -1116,20 +1116,23 @@ async fn kubernetes_campaigns_ignore_confirmed_gone_workers_and_fail_closed() ->
     // Reflector-absent node that still exists holds.
     assert_eq!(check_held().await.as_deref(), Some("nodes_dont_read_twins"));
 
-    // Confirmed 404 NotFound on node-gone leaves both endpoints unheld and
-    // probes only the reflector-absent name.
+    // Confirmed 404 NotFound on node-gone leaves both endpoints unheld, probes
+    // only the reflector-absent name, and reuses the cached ConfirmedGone
+    // verdict on the second endpoint.
     requested_nodes.lock().expect("calls").clear();
     absent_exists.store(false, Ordering::Relaxed);
     assert_eq!(check_held().await, None);
     assert_eq!(
         *requested_nodes.lock().expect("calls"),
-        vec!["node-gone".to_owned(), "node-gone".to_owned()]
+        vec!["node-gone".to_owned()]
     );
 
     // If only confirmed-gone workers remain (0 live workers), the campaign still holds.
-    if !delete_if_orphan(&h.db.pool, live_worker, Some("uid-live")).await? {
+    let mut tx = h.db.pool.begin().await?;
+    if !delete_if_orphan(&mut *tx, live_worker, Some("uid-live")).await? {
         return Err("live_worker was not deleted".into());
     }
+    tx.commit().await?;
     assert_eq!(check_held().await.as_deref(), Some("nodes_dont_read_twins"));
     Ok(())
 }

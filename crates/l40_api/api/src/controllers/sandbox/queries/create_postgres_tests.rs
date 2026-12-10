@@ -1167,6 +1167,10 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         panic!("unused")
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
     async fn create_execution(
         &self,
         _request: CreateExecutionRequest<'_>,
@@ -1182,6 +1186,15 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         &self,
         _request: crate::controllers::substrate::RetireExecutionRequest,
     ) -> Result<crate::controllers::substrate::RetireExecutionOutcome, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::controllers::substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError>
+    {
         panic!("unused")
     }
 
@@ -1512,6 +1525,10 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         panic!("unused")
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
     async fn create_execution(
         &self,
         _request: CreateExecutionRequest<'_>,
@@ -1527,6 +1544,15 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         &self,
         _request: crate::controllers::substrate::RetireExecutionRequest,
     ) -> Result<crate::controllers::substrate::RetireExecutionOutcome, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::controllers::substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError>
+    {
         panic!("unused")
     }
 

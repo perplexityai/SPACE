@@ -556,6 +556,10 @@ where
 pub struct RestoreOwnershipSnapshot {
     pub lifecycle: String,
     pub evacuation_restore_target: Option<String>,
+    /// True when `suspended` with a `disk`-only pin.
+    pub memory_dropped: bool,
+    /// True while `suspended` with `restore_lease_expires_at > clock_timestamp()`.
+    pub memory_drop_sealed: bool,
     pub lease_remaining_secs: f64,
     pub execution_remaining_secs: f64,
 }
@@ -572,11 +576,13 @@ pub async fn restore_ownership_snapshot(
     sandbox_id: SandboxId,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreOwnershipSnapshot>, DbError> {
-    let row: Option<(String, Option<String>, f64, f64)> = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                    evacuation_restore_target,
+    let row: Option<(String, Option<String>, bool, bool, f64, f64)> = sqlx::query_as(sql!(
+        "SELECT s.lifecycle,
+                    s.evacuation_restore_target,
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.restore_lease_expires_at > clock_timestamp(), FALSE),
                     GREATEST(
-                        EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW())),
+                        EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())),
                         0.0
                     )::float8,
                     GREATEST(
@@ -599,13 +605,20 @@ pub async fn restore_ownership_snapshot(
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(row.map(
-        |(lifecycle, evacuation_restore_target, lease_remaining_secs, execution_remaining_secs)| {
-            RestoreOwnershipSnapshot {
-                lifecycle,
-                evacuation_restore_target,
-                lease_remaining_secs,
-                execution_remaining_secs,
-            }
+        |(
+            lifecycle,
+            evacuation_restore_target,
+            memory_dropped,
+            memory_drop_sealed,
+            lease_remaining_secs,
+            execution_remaining_secs,
+        )| RestoreOwnershipSnapshot {
+            lifecycle,
+            evacuation_restore_target,
+            memory_dropped,
+            memory_drop_sealed,
+            lease_remaining_secs,
+            execution_remaining_secs,
         },
     ))
 }
@@ -619,6 +632,7 @@ pub struct UserRestoreObservationRow {
     pub sandbox_id: SandboxId,
     pub lifecycle: String,
     pub evacuation_restore_target: Option<String>,
+    pub memory_dropped: bool,
     pub lease_remaining_secs: f64,
     pub execution_remaining_secs: f64,
     pub generation: Option<i64>,
@@ -642,6 +656,7 @@ pub async fn observe_user_restores(
         Uuid,
         String,
         Option<String>,
+        bool,
         f64,
         f64,
         Option<i64>,
@@ -653,6 +668,7 @@ pub async fn observe_user_restores(
         "SELECT s.id,
                     s.lifecycle,
                     s.evacuation_restore_target,
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
                     GREATEST(EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())), 0.0)::float8,
                     GREATEST(
                         CASE
@@ -689,6 +705,7 @@ pub async fn observe_user_restores(
                 sandbox_id,
                 lifecycle,
                 evacuation_restore_target,
+                memory_dropped,
                 lease_remaining_secs,
                 execution_remaining_secs,
                 generation,
@@ -699,6 +716,7 @@ pub async fn observe_user_restores(
                 sandbox_id: SandboxId::from_uuid(sandbox_id),
                 lifecycle,
                 evacuation_restore_target,
+                memory_dropped,
                 lease_remaining_secs,
                 execution_remaining_secs,
                 generation,

@@ -111,8 +111,10 @@
 //! | Per-client live cap | `DirectSubstrate::live_sandboxes_for_client` answers `Unknown(Unsupported)`: Direct keeps no per-client inventory, so the cap admits every activation (reason `unsupported` while attribution is on). Direct also has no point that reserves for a `ReserveAtClaim` charge or checks a `Check` one, so a restore of a suspended sandbox, and a start or restore that reserved nothing at entry, go uncapped either way | the-gigi-pplx | A per-client count of Direct's live executions from its node records, plus reserving for `ReserveAtClaim` at Direct's restore entry and checking `Check` where Direct launches an execution, with `RecoveryCharge`'s live-cap methods built without the `kubernetes` feature |
 //! | Kubernetes-only state loops (drain, orphan, failed-row repair, node sync and others, listed in the cluster controller's `reconcilers.rs` module doc) | Not started on Direct (below) | ac-pplx | Those loops running for both substrates through the adapter |
 //! | Booting a create's required environment | [`SubstrateCapabilities::boots_required_environment`] is false: a Direct create names no environment, so its worker boots the legacy partition's build, so creates, placement and pools keep the release a tag or digest names rather than a twin | the-gigi-pplx | A Direct create that carries the required environment (`CreateRequest.required_environment`), with direct pools preferring the resolved release's partition |
+//! | Runtime-environment memory retirement (`memory_retired` / activation runtime upgrade) | [`SubstrateError::Unsupported`] from `DirectSubstrate::check_environment_memory_retirement`: `DirectSubstrate` doesn't run activation runtime-upgrade planning or restore-time memory drop, so `PUT /runtime-environments/{environment_ref}/memory` (`action: "retire"`) answers 501; `unretire` still clears an existing flag | the-gigi-pplx | Activation runtime-upgrade planning and restore-time memory drop in the core for both substrates |
 //! | Network-slot headroom (`Substrate::network_slot_headroom`) | Reads `Unknown(Unsupported)`, so the activation limiter's slot check (`SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED`) admits every Direct cold create | ac-pplx | Slot capacity of registered nodes, read by an admission check that runs for both substrates |
 //! | Unscheduled-pod backlog (`Substrate::unscheduled_pod_backlog`) | Reads `Unknown(Unsupported)`: Direct launches VMs directly on registered nodes with no pod or `kube-scheduler` queue, so `SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS` admits every Direct cold create (`backlog:unsupported`) | the-gigi-pplx | Core placement backlog accounting if Direct gains queued placement, or retiring the pod-queue check once pod-less hosting replaces per-sandbox pods |
+//! | Runtime upgrade of a stopped sandbox without starting it (`upgrade_stopped_runtime`) | `Unsupported`. Direct decides no runtime upgrades at all: its starts and restores run as recorded | the-gigi-pplx | The runtime-upgrade decision running for Direct, and a boot of the upgrade on the node holding the disk |
 //!
 //! # Kubernetes-only reconcilers
 //!
@@ -3889,6 +3891,10 @@ impl SubstrateAdapter for DirectSubstrate {
         refuse_node_pool_placement(node_pool)
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        refuse_environment_memory_retirement()
+    }
+
     fn pool_eligible_for_request(
         &self,
         boot_mode: CreateBootMode,
@@ -4635,6 +4641,18 @@ impl SubstrateAdapter for DirectSubstrate {
         Ok(RetireExecutionOutcome::Retired)
     }
 
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        Err(SubstrateError::Unsupported {
+            message: "upgrading a stopped sandbox's runtime without starting it isn't supported \
+                      on the Direct substrate"
+                .to_string(),
+        })
+    }
+
     async fn start_execution(
         &self,
         _metric_identity: pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -5097,6 +5115,16 @@ impl SubstrateAdapter for DirectSubstrate {
 fn refuse_node_pool_placement(node_pool: &NodePoolName) -> Result<(), SubstrateError> {
     Err(SubstrateError::Unsupported {
         message: format!("node-pool placement {node_pool} requires the Kubernetes substrate"),
+    })
+}
+
+/// Direct's answer to `PUT /runtime-environments/{environment_ref}/memory`
+/// (`action: "retire"`); see the module doc's gap table.
+fn refuse_environment_memory_retirement() -> Result<(), SubstrateError> {
+    Err(SubstrateError::Unsupported {
+        message:
+            "runtime-environment memory retirement is only available on the Kubernetes substrate"
+                .to_string(),
     })
 }
 

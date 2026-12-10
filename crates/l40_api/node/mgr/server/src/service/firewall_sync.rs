@@ -23,10 +23,10 @@ pub(super) use fixture::FirewallSync;
 /// Off when unset or unrecognized; read once at startup.
 pub(crate) const SYNC_ENABLED_ENV: &str = "SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED";
 
-/// How long a launch waits for an acceptance and the node-wide pass together,
-/// before its own slot's apply (`fixture`'s module doc gives the full bound),
-/// and a round's census for the pass, which with its 60 s sweep stays under
-/// node-ctl's 100 s question budget.
+/// How long a launch waits for an acceptance and the node-wide pass's apply of
+/// its slot together, before its own slot's apply (`fixture`'s module doc gives
+/// the full bound), and a round's census for the pass, which with its 60 s
+/// sweep stays under node-ctl's 100 s question budget.
 #[cfg(target_os = "linux")]
 const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 

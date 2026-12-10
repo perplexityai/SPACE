@@ -106,13 +106,32 @@ async fn claim_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Uuid>
 }
 
 async fn set_memory_retired(pool: &PgPool, env: EnvironmentReference, retired: bool) -> TestResult {
+    let default_env = test_env('0');
     let change = PolicyChange {
         actor: Some(UserId::from_uuid(SEED_USER_ID)),
         reason: PolicyChangeReason::new("test").expect("reason"),
     };
     let mut tx = pool.begin().await?;
     if retired {
-        set_default(&mut *tx, test_env('0'), &change).await?;
+        let (env_ref, def_ref) = (env.to_string(), default_env.to_string());
+        for (r, v, f, edges) in [
+            (env_ref.as_str(), "1.15.1", "9.0.0", vec![def_ref.as_str()]),
+            (def_ref.as_str(), "1.17.0", "12.0.0", vec![]),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO runtime_environments (environment_ref, runtime, runtime_version,
+                     kernel_version, state_format_name, state_format_version, upgrade_edges, memory_edges)
+                 VALUES ($1, 'firecracker', $2, '6.1.155', 'firecracker-snapshot', $3, $4, '{}'::text[])
+                 ON CONFLICT (environment_ref) DO UPDATE SET upgrade_edges = EXCLUDED.upgrade_edges"
+            ))
+            .bind(r)
+            .bind(v)
+            .bind(f)
+            .bind(edges)
+            .execute(&mut *tx)
+            .await?;
+        }
+        set_default(&mut *tx, default_env, &change).await?;
         set_environment_state(&mut *tx, env, RuntimeEnvironmentState::Deprecated, &change).await?;
     }
     set_environment_memory_retired(&mut *tx, env, retired, &change).await?;
@@ -367,7 +386,7 @@ async fn drop_for_restore_unretire_fence_keeps_stage_reusable_and_preserves_reus
     .await?;
     let t2 = claim_restore(&db.pool, reuse_fixture.sandbox_id).await?;
     set_memory_retired(&db.pool, env, false).await?;
-    let err = MemoryDrop::new(reuse_objects)
+    let err = MemoryDrop::new(reuse_objects.clone())
         .drop_for_restore(&db_ref, reuse_fixture.sandbox_id, t2, Some(env))
         .await
         .unwrap_err();
@@ -380,6 +399,44 @@ async fn drop_for_restore_unretire_fence_keeps_stage_reusable_and_preserves_reus
             .get(&disk_uri)
             .copied(),
         Some(Some(dropped.disk_snapshot_id))
+    );
+    // Re-retire `env`, then move `default_environment` to an uncertified target:
+    // commit must refuse with 412 without committing the disk pin.
+    set_memory_retired(&db.pool, env, true).await?;
+    let change = PolicyChange {
+        actor: Some(UserId::from_uuid(SEED_USER_ID)),
+        reason: PolicyChangeReason::new("uncertified-default").expect("reason"),
+    };
+    let mut tx = db.pool.begin().await?;
+    set_default(&mut *tx, test_env('9'), &change).await?;
+    let reuse_cand =
+        memory_drop::restore::lock_candidate_for_restore(&mut tx, reuse_fixture.sandbox_id, t2)
+            .await?
+            .unwrap();
+    tx.commit().await?;
+    let reuse_plan = CopyPlan::new(reuse_fixture.sandbox_id, &reuse_cand).unwrap();
+    assert_eq!(
+        MemoryDrop::new(reuse_objects.clone())
+            .commit_restore_drop(
+                &db_ref,
+                reuse_fixture.sandbox_id,
+                t1,
+                Some(env),
+                &reuse_cand,
+                &reuse_plan,
+                super::CommitDisk::Reused,
+            )
+            .await?,
+        super::restore::RestoreCommitOutcome::Inner(super::CommitOutcome::Lost)
+    );
+    let err = MemoryDrop::new(reuse_objects)
+        .drop_for_restore(&db_ref, reuse_fixture.sandbox_id, t2, Some(env))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        reuse_fixture.lifecycle(&db.pool).await?.1,
+        reuse_fixture.artifact_id
     );
     Ok(())
 }
@@ -500,5 +557,108 @@ async fn drop_for_restore_lease_loss_aborts_and_joins_copy_before_retiring_stage
         Some(None)
     );
     assert_eq!(SEED_ORG_ID, cand.org_id.as_uuid());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_memory_drop_trait_maps_outcomes_and_retryability() -> TestResult {
+    use pplx_space_substrate::SubstrateError;
+    use pplx_space_substrate::runtime_upgrade::{RestoreMemoryDrop, RestoreMemoryDropOutcome};
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let objects = Arc::new(MapObjects::default());
+    let f1 = Fixture::insert(&db.pool, &objects).await?;
+    let f2 = Fixture::insert(&db.pool, &objects).await?;
+    let db_ref = Db::from(db.pool.clone());
+    let drop = MemoryDrop::new(objects.clone())
+        .with_endpoint_policy(MemoryDropEndpointPolicy::DefaultEndpoints);
+
+    let tok1 = claim_restore(&db.pool, f1.sandbox_id).await?;
+    assert!(matches!(
+        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, Uuid::now_v7(), None)
+            .await,
+        Err(SubstrateError::Timeout { .. })
+    ));
+    assert_eq!(
+        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, tok1, None).await?,
+        RestoreMemoryDropOutcome::Dropped
+    );
+    assert_eq!(
+        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, tok1, None).await?,
+        RestoreMemoryDropOutcome::AlreadyDropped
+    );
+    let disk_tok = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
+    ))
+    .bind(f1.snapshot_id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'restoring',
+                restore_lease_token = $2,
+                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE id = $1"
+    ))
+    .bind(f1.sandbox_id)
+    .bind(disk_tok)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET orphaned_at = NOW()
+          WHERE snapshot_id IN (
+              SELECT id FROM snapshots WHERE sandbox_id = $1 AND type = 'disk'
+          )"
+    ))
+    .bind(f1.sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        !memory_drop::restore::park_unplaced_restore_as_suspended(&mut tx, f1.sandbox_id, disk_tok)
+            .await?
+    );
+    tx.rollback().await?;
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET orphaned_at = NULL
+          WHERE snapshot_id IN (
+              SELECT id FROM snapshots WHERE sandbox_id = $1 AND type = 'disk'
+          )"
+    ))
+    .bind(f1.sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        memory_drop::restore::park_unplaced_restore_as_suspended(&mut tx, f1.sandbox_id, disk_tok)
+            .await?
+    );
+    tx.commit().await?;
+    assert_eq!(f1.lifecycle(&db.pool).await?.0, "suspended");
+
+    let http_uri = format!(
+        "s3://{BUCKET}/{PARENT}/{}/{}?region=us-east-1&endpoint=http://minio:9000",
+        f2.sandbox_id, f2.snapshot_id
+    );
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations SET storage_connection_string = $2 WHERE snapshot_id = $1"
+    ))
+    .bind(f2.snapshot_id.as_uuid())
+    .bind(&http_uri)
+    .execute(&db.pool)
+    .await?;
+    let tok2 = claim_restore(&db.pool, f2.sandbox_id).await?;
+    assert_eq!(
+        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f2.sandbox_id, tok2, None).await?,
+        RestoreMemoryDropOutcome::NotEligible {
+            reason: "plaintext_endpoint".into(),
+            retryable: false,
+        }
+    );
     Ok(())
 }

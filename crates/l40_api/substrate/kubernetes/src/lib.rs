@@ -8,6 +8,7 @@
 //! |---|---|---|---|
 //! | Memory-edge restore (`RuntimePlan::RestoreOnDefault`) with the environment placement gate evaluating (`SPACE_ENVIRONMENT_PLACEMENT_GATE` `shadow` or `on`) and activation-time runtime upgrades on (`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED`) | Restoring a suspended sandbox whose recorded environment certifies a memory edge to the cluster default answers 501 (`SubstrateError::Unsupported`) before creating a pod (`activation_runtime_upgrade` via `plan_runtime_upgrade` in `runtime_upgrade.rs`). `RestoreOnDefault` loads the checkpoint under the default while `resolve_pod_environment` (`pod_ops/create_request.rs`) still derives a non-upgrade restore pod's environment from the checkpoint's producer, which would count and place the pod under an environment it doesn't boot. No compiled environment certifies a memory edge today (`CompiledEnvironment::memory_targets()` is empty) | the-gigi-pplx | `resolve_pod_environment` recording (and under `on` requiring) the default environment on a `RestoreOnDefault` pod when the first memory edge is certified |
 //! | Admin node template pull and delete (`POST /admin/api/v1/nodes/{node_id}/template-pulls`, `DELETE /admin/api/v1/nodes/{node_id}/templates/{template_name}`) | Operators cannot pull or evict a template build on one Kubernetes node by hand: after the admin check, both answer 501 before reading the node, because `require_admin_node_registry` admits them only where `registers_nodes_via_admin_api` holds. They dial the `node_api_endpoint` stored in a node's registry row (a pull also copies from the source node's stored endpoint), and Kubernetes nodes are discovered without one | ac-pplx | Both routes resolving nodes through `resolve_node_api_endpoint` without `require_admin_node_registry`, a liveness check that sees Kubernetes node tombstones (`ensure_template_capable_node` reads only `node_direct.deleted_at`), and a pull source address the target's registered-source check accepts |
+//! | Runtime upgrade of a stopped sandbox without starting it (`upgrade_stopped_runtime`) | `Unsupported`: the store, activation fence, stopped-evacuation helpers, and pod-ops layer are in place, while `KubernetesSubstrate::upgrade_stopped_runtime` still returns `Unsupported` until the adapter orchestration lands | the-gigi-pplx | Wiring `adapter/stopped_runtime_upgrade.rs` and `enqueue_backup_owed_by_stopped_upgrade` in the next PR of the stay-stopped runtime upgrade stack |
 
 use std::{
     fmt,
@@ -414,6 +415,7 @@ struct ResolvedPodInstance {
     ip: PodIp,
     source: support::PodIpSource,
     pod_uid: Option<PodUid>,
+    node_name: Option<String>,
     generation: i64,
     /// The sandbox row read with the execution was `restoring`. A path that
     /// serves a user request must not dial such a pod (see
@@ -985,6 +987,8 @@ pub struct KubernetesSubstrate {
     /// The runtime environment policy the resume- and start-time upgrade
     /// decision reads, shared by clones.
     runtime_policy: pplx_space_substrate::runtime_upgrade::RuntimePolicyCache,
+    /// Optional restore-time checkpoint memory drop executor.
+    memory_drop: Option<Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>>,
     /// Readiness, preserve-decision, suspend and connect budgets. Production
     /// takes the default, which is the constants each one names.
     budgets: SubstrateBudgets,
@@ -1074,6 +1078,7 @@ impl KubernetesSubstrate {
                     recovery_join_backoff: execution::RecoveryJoinBackoffPolicy::default(),
                     runtime_policy:
                         pplx_space_substrate::runtime_upgrade::RuntimePolicyCache::default(),
+                    memory_drop: None,
                     budgets: SubstrateBudgets::default(),
                     shutdown_token,
                     task_tracker,
@@ -1084,6 +1089,29 @@ impl KubernetesSubstrate {
                 message: format!("substrate initialization failed: {err}"),
             }),
         }
+    }
+
+    /// Rebind background task tracking and cooperative cancellation to a
+    /// caller-owned lifecycle scope while keeping reflector caches warm.
+    pub fn with_lifecycle(
+        mut self,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+    ) -> Self {
+        self.restore_waiters = RestoreWaiters::new(
+            self.store.clone(),
+            shutdown_token.clone(),
+            task_tracker.clone(),
+        );
+        self.wake_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.pod_get_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.shutdown_token = shutdown_token;
+        self.task_tracker = task_tracker;
+        self
     }
 
     /// Reconcile kube Nodes carrying the sandbox selector into the SPACE
@@ -1530,6 +1558,7 @@ mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;
+mod stopped_evacuation;
 mod support;
 // Public behind `test-support` so tests outside this module can build the
 // adapter with them, from this crate or another.
@@ -1551,6 +1580,10 @@ pub use node_sync::SyncNodeInventoryError;
 use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
+pub use stopped_evacuation::{
+    LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
+    open_stopped_evacuation,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{
     TEST_SANDBOX_NAMESPACE, release_stopped_evacuation_placement,

@@ -247,6 +247,59 @@ impl Substrate {
         self.capabilities().boots_required_environment && self.environment_placement().refuses()
     }
 
+    /// Attach the restore-time memory-drop executor when running on Kubernetes.
+    pub fn with_memory_drop(
+        self,
+        memory_drop: Option<
+            std::sync::Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>,
+        >,
+    ) -> Self {
+        match self.inner {
+            Inner::Direct(substrate) => {
+                drop(memory_drop);
+                Self {
+                    inner: Inner::Direct(substrate),
+                }
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => Self {
+                inner: Inner::Kubernetes(Box::new((*substrate).with_memory_drop(memory_drop))),
+            },
+        }
+    }
+
+    /// Rebind background substrate tasks and cooperative cancellation to
+    /// `shutdown_token` and `task_tracker`.
+    pub fn with_lifecycle(
+        self,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+    ) -> Self {
+        match self.inner {
+            Inner::Direct(substrate) => {
+                drop((shutdown_token, task_tracker));
+                Self {
+                    inner: Inner::Direct(substrate),
+                }
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => Self {
+                inner: Inner::Kubernetes(Box::new(
+                    (*substrate).with_lifecycle(shutdown_token, task_tracker),
+                )),
+            },
+        }
+    }
+
+    /// Clear any cached runtime environment policy after a local admin write.
+    pub fn invalidate_runtime_policy_cache(&self) {
+        match &self.inner {
+            Inner::Direct(_) => {}
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.invalidate_runtime_policy_cache(),
+        }
+    }
+
     /// Run on the Direct substrate.
     pub fn from_direct(substrate: direct::DirectSubstrate) -> Self {
         Self {
@@ -952,6 +1005,14 @@ impl SubstrateAdapter for Substrate {
         }
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => substrate.check_environment_memory_retirement(),
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.check_environment_memory_retirement(),
+        }
+    }
+
     async fn create_execution(
         &self,
         request: CreateExecutionRequest<'_>,
@@ -1066,6 +1127,22 @@ impl SubstrateAdapter for Substrate {
             Inner::Kubernetes(substrate) => {
                 Box::pin(substrate.start_execution(metric_identity, sandbox_id, options, charge))
                     .await
+            }
+        }
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                substrate.upgrade_stopped_runtime(sandbox_id, timeout).await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                substrate.upgrade_stopped_runtime(sandbox_id, timeout).await
             }
         }
     }

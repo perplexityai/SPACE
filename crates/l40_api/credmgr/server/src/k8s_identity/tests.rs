@@ -760,11 +760,15 @@ async fn cached_identity_tracks_postgres_registration() {
                     .then_some(())
                     .expect("the node's registration loses its UID");
             }
-            (None, _) => delete_if_orphan(&db.pool, node_id, stored_uid)
-                .await
-                .unwrap()
-                .then_some(())
-                .expect("the orphaned-nodes sweep deletes the node"),
+            (None, _) => {
+                let mut tx = db.pool.begin().await.unwrap();
+                delete_if_orphan(&mut *tx, node_id, stored_uid)
+                    .await
+                    .unwrap()
+                    .then_some(())
+                    .expect("the orphaned-nodes sweep deletes the node");
+                tx.commit().await.unwrap();
+            }
         }
         stored_uid = uid;
         let result = reviewer

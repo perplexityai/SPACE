@@ -19,6 +19,10 @@ impl SubstrateAdapter for KubernetesSubstrate {
         Ok(())
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        Ok(())
+    }
+
     async fn create_execution<'a>(
         &'a self,
         request: CreateExecutionRequest<'a>,
@@ -298,7 +302,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         // backstop sits one phase margin above the caller's requested wait
         // (capped at `CREATE_READY_BUDGET`), so the caller's effective
         // readiness wait is never shortened by the margin.
-        let (wait_budget, phase_deadline) = ready_wait_bounds(options.ready_timeout);
+        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let activation_assignment = ActivationAttemptAssignment::new(
             requested_attempt_id,
@@ -563,6 +567,18 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 }
             });
             activation
+        })
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        Err(SubstrateError::Unsupported {
+            message: "stay-stopped runtime upgrade adapter wiring is not enabled yet on \
+                      KubernetesSubstrate"
+                .to_string(),
         })
     }
 

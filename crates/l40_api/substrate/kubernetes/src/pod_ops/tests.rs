@@ -345,12 +345,15 @@ fn routable_pod(sandbox_id: SandboxId, generation: i64) -> Pod {
             uid: Some("pod-uid-1".to_string()),
             ..Default::default()
         },
+        spec: Some(k8s_openapi::api::core::v1::PodSpec {
+            node_name: Some("worker-1".to_string()),
+            ..Default::default()
+        }),
         status: Some(PodStatus {
             phase: Some("Running".to_string()),
             pod_ip: Some("10.90.0.9".to_string()),
             ..Default::default()
         }),
-        ..Default::default()
     }
 }
 
@@ -366,7 +369,8 @@ fn restored_pod_routability_accepts_matching_running_pod() {
     )
     .expect("matching Running pod with IP is routable");
     assert_eq!(identity.pod_ip, "10.90.0.9");
-    assert_eq!(identity.pod_uid.as_deref(), Some("pod-uid-1"));
+    assert_eq!(identity.pod_uid, "pod-uid-1");
+    assert_eq!(identity.node_name, "worker-1");
 }
 
 /// Every single-field violation must reject: the hydration write is
@@ -416,6 +420,15 @@ fn restored_pod_routability_rejects_every_mismatch() {
     assert!(
         restored_pod_routability(&SandboxPodView::from(no_ip.clone()), sandbox_id, 2).is_none()
     );
+
+    // Missing node name or UID.
+    let mut no_node = routable_pod(sandbox_id, 2);
+    no_node.spec.as_mut().unwrap().node_name = None;
+    let mut no_uid = routable_pod(sandbox_id, 2);
+    no_uid.metadata.uid = None;
+    for bad in [no_node, no_uid] {
+        assert!(restored_pod_routability(&SandboxPodView::from(bad), sandbox_id, 2).is_none());
+    }
 
     // No annotations at all.
     let mut bare = routable_pod(sandbox_id, 2);

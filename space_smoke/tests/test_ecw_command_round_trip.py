@@ -442,11 +442,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
         self.assertEqual(result.evidence["timeout_seconds"], REFRESH_TIMEOUT_SECONDS)
         self.assertEqual(
             result.evidence["original_deadline_exceeded_by_seconds"],
-            7,
+            8,
         )
         self.assertEqual(
             result.evidence["renewed_deadline_remaining_seconds"],
-            13,
+            12,
         )
         self.assertEqual(
             [call.args[0] for call in sleep.call_args_list],

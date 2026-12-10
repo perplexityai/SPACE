@@ -2026,7 +2026,7 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
     use crate::controllers::sandbox::SandboxController;
     use crate::controllers::sandbox::lifecycle::SandboxAction;
     use crate::controllers::substrate::kubernetes::test_fixtures::{
-        mock_kubernetes_client, substrate_with_store_and_client,
+        mock_kubernetes_client, set_ready_wait_budget, substrate_with_store_and_client,
     };
     use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 
@@ -2037,22 +2037,34 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
     let fixture = Fixture::insert(&db.pool, &objects).await?;
     let token = Uuid::now_v7();
     let mut tx = db.pool.begin().await?;
+    // A 300 s seal exceeds `DEFAULT_BLOCKING_WAIT_TIMEOUT`, so even a default
+    // blocking wake or restore sees a live seal rather than one that expires
+    // mid-wait once the substrate bounds its wait on active seals.
     memory_drop::seal(
         &mut *tx,
         fixture.sandbox_id,
         token,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
     )
     .await?
     .expect("eligible");
     tx.commit().await?;
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
-    let substrate = substrate_with_store_and_client(
+    let mut substrate = substrate_with_store_and_client(
         db.pool.clone(),
         mock_kubernetes_client(pod_creates.clone()),
     );
+    // Shorten the substrate readiness ceiling so default `None`-request
+    // `Restore` and `Wake` controller actions (`Wake` always forwards
+    // `DEFAULT_BLOCKING_WAIT_TIMEOUT`) stay fast while exercising the full
+    // `SandboxController::action` path.
+    set_ready_wait_budget(
+        &mut substrate,
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(25),
+    );
     let controller = SandboxController::new(
-        crate::controllers::substrate::Substrate::from_kubernetes(substrate),
+        crate::controllers::substrate::Substrate::from_kubernetes(substrate.clone()),
     );
 
     for action in [SandboxAction::Restore, SandboxAction::Wake] {
@@ -2078,6 +2090,49 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
         );
         assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
     }
+
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, fixture.sandbox_id)
+        .await?
+        .expect("sandbox row exists");
+    let restore_req = crate::models::SandboxActivationRequest {
+        blocking: Some(true),
+        ready_timeout_secs: Some(1),
+    };
+    let error = controller
+        .action(
+            &Db::from(db.pool.clone()),
+            fixture.sandbox_id,
+            Some(&sandbox),
+            SandboxApiMetricIdentity::native("restore"),
+            SandboxAction::Restore,
+            Some(restore_req),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .expect_err("a sealed row can't restore while the seal outlives ready_timeout");
+    assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
+
+    // Also exercise `SubstrateAdapter::wake_execution` directly with an
+    // explicit caller-supplied 50 ms timeout independent of the controller's
+    // fixed `DEFAULT_BLOCKING_WAIT_TIMEOUT`.
+    let wake_err = crate::controllers::ControllerError::from(
+        pplx_space_substrate::SubstrateAdapter::wake_execution(
+            &substrate,
+            SandboxApiMetricIdentity::native("wake"),
+            &sandbox,
+            std::time::Duration::from_millis(50),
+            None,
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        )
+        .await
+        .expect_err("wake bounds its wait on an active seal"),
+    );
+    assert_eq!(
+        wake_err.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
     assert!(pod_creates.lock().expect("pod creates").is_empty());
     assert!(memory_drop::sealed(&db.pool, fixture.sandbox_id).await?);
     Ok(())

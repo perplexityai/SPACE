@@ -952,7 +952,7 @@ run_bench() {
   BENCH_RESULT=typed_failed
   local rc=0
   phase "bench$i" typed bx env \
-      SMOKE_SHARD="$i/$BENCHES" \
+      SMOKE_SHARD="$i/$BENCHES" SMOKE_SCENARIO= \
       SPACE_M1_GENERATOR_MIRROR="${SPACE_M1_GENERATOR_MIRROR:-}" \
       SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="$dir/admin-token" \
       SPACE_SMOKE_KIND_COLD_RECEIPTS="$dir/cold-receipts" \

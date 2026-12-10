@@ -28,3 +28,10 @@ ingressActivation:
   allowedServiceAccounts:
     - space-internal-api
     - space-data-plane
+
+# Static object-store credentials + signing region for Kind's versitygw gateway:
+# Kind has no workload-identity provider to reproduce the API's S3 credential
+# chain (matching space-cluster-controller-local; values.yaml leaves both empty
+# outside Kind, and MemoryDrop stays inert while SPACE_MEMORY_DROP_ENABLED is off).
+snapshotRegion: us-east-1
+snapshotCredentialsSecretName: space-object-store

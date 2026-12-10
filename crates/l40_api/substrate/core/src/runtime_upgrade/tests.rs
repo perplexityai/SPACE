@@ -75,11 +75,25 @@ fn unbound(
 ) -> RecordedExecution {
     RecordedExecution {
         environment: None,
+        malformed: false,
         runtime: runtime_version.map(|_| "firecracker".into()),
         runtime_version: runtime_version.map(Into::into),
         kernel_version: kernel_version.map(Into::into),
         state_format_name: state_format_version.map(|_| "firecracker-snapshot".into()),
         state_format_version: state_format_version.map(Into::into),
+    }
+}
+
+fn policy_record(
+    policy: RuntimeEnvironmentPolicy,
+    memory_retired: &[EnvironmentReference],
+) -> RuntimeEnvironmentPolicyRecord {
+    RuntimeEnvironmentPolicyRecord {
+        policy,
+        memory_retired_environments: memory_retired.iter().copied().collect(),
+        last_change: None,
+        environment_changes: BTreeMap::new(),
+        environment_memory_changes: BTreeMap::new(),
     }
 }
 
@@ -178,9 +192,16 @@ fn plans(
     from: EnvironmentReference,
     from_catalog: Option<&CatalogEnvironment>,
 ) -> (RuntimePlan, RuntimePlan) {
+    let none = BTreeSet::new();
     (
-        decide(policy, UpgradeActivation::Start, from, from_catalog),
-        decide(policy, UpgradeActivation::Restore, from, from_catalog),
+        decide(policy, &none, UpgradeActivation::Start, from, from_catalog),
+        decide(
+            policy,
+            &none,
+            UpgradeActivation::Restore,
+            from,
+            from_catalog,
+        ),
     )
 }
 
@@ -327,9 +348,16 @@ fn discarding_memory_needs_an_operator_block_naming_the_environment() {
     // with its memory discarded, which nothing undoes.
     use RuntimeEnvironmentState::{Allowed, Blocked};
     let upgrade = with_edges(catalog().remove(0), &[e1()], &[]);
+    let none = BTreeSet::new();
     let unlisted = policy(Some(e1()), &[(e1(), Allowed)]);
     assert_eq!(
-        decide(&unlisted, UpgradeActivation::Restore, e0(), Some(&upgrade)),
+        decide(
+            &unlisted,
+            &none,
+            UpgradeActivation::Restore,
+            e0(),
+            Some(&upgrade)
+        ),
         RuntimePlan::Stranded(EnvironmentMove {
             from: e0(),
             to: e1(),
@@ -339,9 +367,13 @@ fn discarding_memory_needs_an_operator_block_naming_the_environment() {
     // An explicit block is the operator's consent, under an authorization
     // that names the blocked environment.
     let blocked = policy(Some(e1()), &[(e0(), Blocked), (e1(), Allowed)]);
-    let RuntimePlan::ColdBootUpgrade(to_default) =
-        decide(&blocked, UpgradeActivation::Restore, e0(), Some(&upgrade))
-    else {
+    let RuntimePlan::ColdBootUpgrade(to_default) = decide(
+        &blocked,
+        &none,
+        UpgradeActivation::Restore,
+        e0(),
+        Some(&upgrade),
+    ) else {
         panic!("a blocked environment's resume moves along its upgrade edge");
     };
     let authorization = to_default.authorization(UpgradeActivation::Restore);
@@ -353,7 +385,7 @@ fn discarding_memory_needs_an_operator_block_naming_the_environment() {
 }
 
 #[test]
-fn only_a_suspended_sandbox_moved_off_a_blocked_environment_loses_memory() {
+fn only_a_suspended_sandbox_moved_off_a_blocked_or_memory_retired_environment_loses_memory() {
     let to = |cause| EnvironmentMove {
         from: e0(),
         to: e1(),
@@ -361,9 +393,15 @@ fn only_a_suspended_sandbox_moved_off_a_blocked_environment_loses_memory() {
     };
     for (cause, activation, memory_loss) in [
         (UpgradeCause::Blocked, UpgradeActivation::Restore, true),
+        (
+            UpgradeCause::MemoryRetired,
+            UpgradeActivation::Restore,
+            true,
+        ),
         // Never decided, but never consent either: no operator wrote it.
         (UpgradeCause::Unlisted, UpgradeActivation::Restore, false),
         (UpgradeCause::Blocked, UpgradeActivation::Start, false),
+        (UpgradeCause::MemoryRetired, UpgradeActivation::Start, false),
         (UpgradeCause::Unlisted, UpgradeActivation::Start, false),
         (UpgradeCause::Deprecated, UpgradeActivation::Start, false),
         // Never decided, but never consent either.
@@ -461,23 +499,168 @@ async fn the_policy_is_reused_until_it_ages_and_a_failed_read_is_not_cached() {
         async move {
             let mut read = policy(None, &[]);
             read.generation = generation;
-            Ok::<_, ()>(read)
+            Ok::<_, ()>(policy_record(read, &[]))
         }
     };
-    assert_eq!(cache.get(|| read(1)).await.unwrap().generation, 1);
+    assert_eq!(cache.get(|| read(1)).await.unwrap().policy.generation, 1);
     tokio::time::advance(POLICY_CACHE_TTL - Duration::from_millis(1)).await;
-    assert_eq!(cache.get(|| read(2)).await.unwrap().generation, 1);
+    assert_eq!(cache.get(|| read(2)).await.unwrap().policy.generation, 1);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(cache.get(|| read(3)).await.unwrap().generation, 3);
+    assert_eq!(cache.get(|| read(3)).await.unwrap().policy.generation, 3);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 
     let cache = RuntimePolicyCache::default();
     cache
-        .get(|| async { Err::<RuntimeEnvironmentPolicy, _>("down") })
+        .get(|| async { Err::<RuntimeEnvironmentPolicyRecord, _>("down") })
         .await
         .unwrap_err();
-    assert_eq!(cache.get(|| read(4)).await.unwrap().generation, 4);
+    assert_eq!(cache.get(|| read(4)).await.unwrap().policy.generation, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_cache_invalidate_blocks_stale_in_flight_get_and_refresh_respects_generation() {
+    let cache = RuntimePolicyCache::default();
+    let make = |generation: u64, retired: &[EnvironmentReference]| {
+        let mut p = policy(Some(e1()), &[(e1(), RuntimeEnvironmentState::Allowed)]);
+        p.generation = generation;
+        policy_record(p, retired)
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let c2 = cache.clone();
+    let inflight = tokio::spawn(async move {
+        c2.get(|| async move {
+            let _ = started_tx.send(());
+            let _ = resume_rx.await;
+            Ok::<_, ()>(make(2, &[]))
+        })
+        .await
+        .unwrap()
+    });
+    started_rx.await.unwrap();
+    cache.invalidate();
+    let _ = resume_tx.send(());
+    assert_eq!(inflight.await.unwrap().policy.generation, 2);
+    let fresh = cache
+        .get(|| async { Ok::<_, ()>(make(3, &[e0()])) })
+        .await
+        .unwrap();
+    assert_eq!(fresh.policy.generation, 3);
+    assert!(has_memory_retired_environment(&fresh));
+    cache
+        .refresh(|| async { Ok::<_, ()>(make(2, &[])) })
+        .await
+        .unwrap();
+    let cached = cache
+        .get(|| async { Ok::<_, ()>(make(99, &[])) })
+        .await
+        .unwrap();
+    assert_eq!(cached.policy.generation, 3);
+    assert!(has_memory_retired_environment(&cached));
+}
+
+#[test]
+fn memory_retired_decision_and_malformed_metadata_fail_closed() {
+    use RuntimeEnvironmentState::{Allowed, Blocked, Deprecated};
+    use UpgradeActivation::Restore;
+    let retired = BTreeSet::from([e0()]);
+    let both = with_edges(catalog().remove(0), &[e1()], &[e1()]);
+    let mem_only = with_edges(catalog().remove(0), &[], &[e1()]);
+    let expected_drop = RuntimePlan::DropMemoryAndColdBoot(EnvironmentMove {
+        from: e0(),
+        to: e1(),
+        cause: UpgradeCause::MemoryRetired,
+    });
+    for state in [Deprecated, Blocked] {
+        let pol = policy(Some(e1()), &[(e0(), state), (e1(), Allowed)]);
+        assert_eq!(
+            decide(&pol, &retired, Restore, e0(), Some(&both)),
+            expected_drop
+        );
+        let RuntimePlan::Stranded(mv) = decide(&pol, &retired, Restore, e0(), Some(&mem_only))
+        else {
+            panic!("expected Stranded");
+        };
+        assert_eq!(mv.cause, UpgradeCause::MemoryRetired);
+        let super::super::SubstrateError::FailedPrecondition { message } =
+            stranded_error(SandboxId::new(), mv)
+        else {
+            panic!("expected FailedPrecondition");
+        };
+        assert!(message.contains("memory retired") && message.contains("unretire"));
+    }
+    let upgrade_only = with_edges(catalog().remove(0), &[e1()], &[]);
+    let unlisted = policy(Some(e1()), &[(e1(), Allowed)]);
+    assert_eq!(
+        decide(&unlisted, &retired, Restore, e0(), Some(&upgrade_only)),
+        RuntimePlan::Stranded(EnvironmentMove {
+            from: e0(),
+            to: e1(),
+            cause: UpgradeCause::Unlisted,
+        })
+    );
+
+    let unversioned_kernel = serde_json::json!({
+        "environment": e0().to_string(),
+        "components": [{"kind": "kernel", "role": "boot", "format": "vmlinux"}],
+    });
+    let rec = RecordedExecution::from_record(
+        Some(&unversioned_kernel),
+        Some("firecracker".into()),
+        Some("1.15.1".into()),
+        Some("firecracker-snapshot".into()),
+        Some("9.0.0".into()),
+    );
+    assert!(!rec.malformed && attribute(&rec, &catalog(), LEGACY_DISABLED) == Some(e0()));
+
+    let bound_with_bad_components = serde_json::json!({
+        "environment": e0().to_string(),
+        "components": [42],
+    });
+    let rec = RecordedExecution::from_record(
+        Some(&bound_with_bad_components),
+        Some("firecracker".into()),
+        Some("1.15.1".into()),
+        Some("firecracker-snapshot".into()),
+        Some("9.0.0".into()),
+    );
+    assert!(rec.malformed && attribute(&rec, &catalog(), LEGACY_DISABLED) == Some(e0()));
+
+    for bad in [
+        serde_json::json!("not-an-object"),
+        serde_json::json!({"environment": 123}),
+        serde_json::json!({"components": "not-an-array"}),
+        serde_json::json!({"components": [42]}),
+        serde_json::json!({"components": [{"version": "6.1.155"}]}),
+        serde_json::json!({"components": [{"kind": "kernel", "version": 6}]}),
+        serde_json::json!({"components": [{"kind": "kernel", "version": ""}]}),
+        serde_json::json!({"components": [{"kind": "kernel", "version": "6.1.155"}, 42]}),
+        serde_json::json!({"components": [{"kind": "kernel"}, {"kind": "kernel"}]}),
+        serde_json::json!({"components": [
+            {"kind": "kernel", "version": "6.1.155"},
+            {"kind": "kernel", "version": "6.1.158"}
+        ]}),
+    ] {
+        let rec = RecordedExecution::from_record(
+            Some(&bad),
+            Some("firecracker".into()),
+            Some("1.15.1".into()),
+            Some("firecracker-snapshot".into()),
+            Some("9.0.0".into()),
+        );
+        assert!(rec.malformed && attribute(&rec, &catalog(), LEGACY_DISABLED).is_none());
+    }
+    let rec = policy_record(
+        policy(Some(e1()), &[(e0(), Blocked), (e1(), Allowed)]),
+        &[e0()],
+    );
+    let super::super::SubstrateError::FailedPrecondition { message } =
+        unattributed_memory_retired_error(SandboxId::new(), &rec)
+    else {
+        panic!("expected FailedPrecondition");
+    };
+    assert!(message.contains(&e0().to_string()) && message.contains("unretire"));
 }
 
 fn row(

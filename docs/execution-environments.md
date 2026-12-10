@@ -1290,7 +1290,7 @@ write raises. The store keeps the default `allowed`, replaces it but never clear
 and refuses a block while the cluster has no default.
 
 Operators change the policy through the admin API under
-`/admin/api/v1/runtime-environments`, or `space-admin-cli runtime env`: `PUT .../default` sets the default, `PUT .../{environment}/state` sets a state, and `PUT .../{environment}/memory` (`space-admin-cli runtime env memory <env> retire|unretire [--strand]`) retires or unretires a `deprecated` environment's checkpoint memory, each with a required reason recorded with the caller. All three write through the store, so store refusals (such as blocking the default or promoting a memory-retired environment back to `allowed` or default before unretiring its memory) return 409 naming the rule. Retiring checkpoint memory requires Kubernetes (501 on Direct; `unretire` still clears an existing flag), `SPACE_MEMORY_DROP_ENABLED` (503 when off, or on any memory write pre-migration), `DISK_PINNED_RESTORE_SUPPORTED` (`false` in this build so `retire` answers 409 until restore-time memory-drop enforcement and disk-pinned suspended cold boot land), a cluster default with a certified `upgrade_edges` entry from the retiring environment (`PUT .../default` likewise refuses targets missing a certified edge from any `deprecated`/`blocked` memory-retired environment unless `strand: true` waives it), `deprecated` state, zero bound in-use template releases (`template_releases_in_use`), and full restore-time memory-drop coverage over attributed runnable sandboxes plus zero unattributed runnable sandboxes or unattributed in-use template releases unless `strand: true` (`--strand`) waives unattributed work (`uncovered` reports `not_kubernetes`, `encrypted`, `node_held`, `unpinned_or_not_ready` and `unattributed`). Memory history (`memory_retired`, `memory_last_change`) stays separate from state-change columns. The API also checks a write that stops
+`/admin/api/v1/runtime-environments`, or `space-admin-cli runtime env`: `PUT .../default` sets the default, `PUT .../{environment}/state` sets a state, and `PUT .../{environment}/memory` (`space-admin-cli runtime env memory <env> retire|unretire [--strand]`) retires or unretires a `deprecated` environment's checkpoint memory, each with a required reason recorded with the caller. All three write through the store, so store refusals (such as blocking the default or promoting a memory-retired environment back to `allowed` or default before unretiring its memory) return 409 naming the rule. Retiring checkpoint memory requires Kubernetes (501 on Direct; `unretire` still clears an existing flag), `SPACE_MEMORY_DROP_ENABLED` (503 when off, or on any memory write pre-migration), `DISK_PINNED_RESTORE_SUPPORTED` (`false` in this build so `retire` answers 409 until disk-pinned suspended cold boot lands), a cluster default with a certified `upgrade_edges` entry from the retiring environment (`PUT .../default` likewise refuses targets missing a certified edge from any `deprecated`/`blocked` memory-retired environment unless `strand: true` waives it), `deprecated` state, zero bound in-use template releases (`template_releases_in_use`), and full restore-time memory-drop coverage over attributed runnable sandboxes plus zero unattributed runnable sandboxes or unattributed in-use template releases unless `strand: true` (`--strand`) waives unattributed work (`uncovered` reports `not_kubernetes`, `encrypted`, `node_held`, `unpinned_or_not_ready` and `unattributed`). Each policy write invalidates the receiving API replica's runtime policy cache immediately, every Kubernetes restore refreshes that cache from Postgres after claiming its restore lease (unlocked on unconfigured or bound-`allowed` paths and under `FOR KEY SHARE` on `runtime_environment_policy` when a `deprecated` or `memory_retired` environment can apply, so concurrent `retire` calls serialize cleanly without blocking ordinary `allowed` restores), and memory history (`memory_retired`, `memory_last_change`) stays separate from state-change columns. The API also checks a write that stops
 an environment executing: blocking stops the blocked environment, and the first
 default stops every environment with no state, along with any whose state
 doesn't execute (a block only direct SQL can leave without a default). Such a
@@ -2646,9 +2646,11 @@ is stranded.
    plan's storage URI, or, for a restore from the node's local copy, the
    snapshot of the sandbox's current local artifact. A start reads the
    execution the sandbox last published, from `sandbox_observed_states`; a
-   publish that carried no execution is no evidence, and so is a checkpoint
-   without a local artifact identity, since the node couldn't tell its copy
-   is that checkpoint. A record that names its environment is that
+   publish that carried no execution is no evidence, and so is a same-node
+   local restore with no `current_local_artifact_id` (a remote-storage restore
+   still attributes from its `snapshots` row; node-side `UpgradeRuntime` still
+   requires `local_artifact_id`, whereas control-plane restore-time memory drop
+   requires a durable `current_local_artifact_id` pin). A record that names its environment is that
    environment. An unbound one is attributed as narrowly as the control
    plane can approach node-manager, which applies an environment's
    eligibility to unbound work only when the work matches that environment's
@@ -2666,11 +2668,34 @@ is stranded.
    metadata counts as E0 (Firecracker 1.15.1 with format 9.0.0, the
    `INITIAL_FIRECRACKER_*` identity) only when the cluster disables legacy
    unbound work, and a kernel it names must match. A bound record on an
-   `allowed` environment needs no catalog. Anything else activates as
-   recorded, and the node's execution policy decides whether it may run.
-2. **Decision.** With no cluster default, or on the default or an `allowed`
-   environment, nothing moves. A suspended sandbox on a `deprecated`
-   environment restores where it is, memory included. Otherwise the target is
+   `allowed` environment needs no catalog. When any environment has
+   `memory_retired = true`, an unattributed restore is refused with 412 before
+   pod creation; that refusal persists until the checkpoint can be attributed or
+   no environment has retired memory (`PUT /admin/api/v1/runtime-environments/{env}/memory`
+   `unretire` clears `memory_retired` while `deprecated`). Otherwise unattributed work
+   activates as recorded, and the node's execution policy decides.
+2. **Decision.** Every Kubernetes restore refreshes the runtime policy cache
+   from Postgres after claiming its restore lease, reading unlocked first so
+   unconfigured or bound-`allowed` checkpoints stay off the singleton policy
+   lock and re-reading under `FOR KEY SHARE` on `runtime_environment_policy`
+   when a `deprecated` or `memory_retired` environment can apply. With no cluster default, or on the default or an `allowed`
+   environment, nothing moves. A suspended sandbox on a `deprecated` environment
+   whose memory isn't retired restores where it is. When `memory_retired = true`
+   (`deprecated` or `blocked`), `Restore` always evaluates the plan (even with
+   `SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` off), picking
+   `DropMemoryAndColdBoot` (`drop_memory_and_cold_boot`, `cause = "memory_retired"`)
+   with a certified upgrade edge or stranding with 412: on a restore holding a
+   user restore lease, after waiting for any active offline campaign seal to
+   clear before claiming the lease and before pod creation, the API or cluster
+   controller projects a disk artifact in a detached 600 s task, re-checks
+   `memory_retired` and the certified upgrade edge to the live default at
+   commit, and re-pins under the restore lease, parking `suspended` with 503
+   until disk-only cold boot lands (or 412 if structurally ineligible).
+   Tokenless Kubernetes drain evacuation doesn't join the seal wait: a campaign
+   seal requires a null evacuation marker, so a drain claim on such a row
+   returns `EvacuationClaimLost` (409, treated as a deferral) both while sealed
+   and after unsealing; a marked evacuation defers with 503 if a seal is active
+   and refuses with 412 before disk copy starts once unsealed. Otherwise the target is
    the default, along the edges `runtime_environments` records for the
    sandbox's environment:
    - a resume with a memory edge restores as usual, and the node's

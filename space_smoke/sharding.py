@@ -114,7 +114,6 @@ _DURATION_SECONDS = {
         "local.warm_pool_worker_readiness_and_sigterm_handover": 145,
         "network_policy.v1_cidr_allow": 6,
         "network_policy.v1_cidr_deny": 6,
-        "network_policy.v1_deny_precedes_allow": 7,
         "network_policy.v1_domain_binding": 5,
         "network_policy.v1_exact_ip_allow": 7,
         "network_policy.v1_exact_ip_deny": 6,

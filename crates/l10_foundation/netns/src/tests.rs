@@ -242,3 +242,163 @@ fn a_sysctl_key_stays_under_proc_sys() {
         "Linux\n"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parse_tap_ownership_decodes_tun_owner_and_group() {
+    use rtnetlink::packet_core::DefaultNla;
+    use rtnetlink::packet_route::link::{InfoData, InfoTun, LinkAttribute, LinkInfo};
+
+    let tun_attr = |nlas: Vec<InfoTun>| {
+        vec![LinkAttribute::LinkInfo(vec![LinkInfo::Data(
+            InfoData::Tun(nlas),
+        )])]
+    };
+
+    let owned = tun_attr(vec![
+        InfoTun::Other(DefaultNla::new(1, 10_042u32.to_ne_bytes().to_vec())),
+        InfoTun::Other(DefaultNla::new(2, 10_099u32.to_ne_bytes().to_vec())),
+    ]);
+    assert_eq!(
+        super::linux::parse_tap_ownership(&owned),
+        crate::TapOwnership {
+            owner: Some(10_042),
+            group: Some(10_099),
+        }
+    );
+
+    let ownerless = tun_attr(vec![]);
+    assert_eq!(
+        super::linux::parse_tap_ownership(&ownerless),
+        crate::TapOwnership {
+            owner: None,
+            group: None,
+        }
+    );
+
+    let malformed = tun_attr(vec![
+        InfoTun::Other(DefaultNla::new(1, vec![1, 2])),
+        InfoTun::Other(DefaultNla::new(2, 10_005u32.to_ne_bytes().to_vec())),
+    ]);
+    assert_eq!(
+        super::linux::parse_tap_ownership(&malformed),
+        crate::TapOwnership {
+            owner: None,
+            group: Some(10_005),
+        }
+    );
+
+    let non_tun = vec![LinkAttribute::IfName("eth0".to_string())];
+    assert_eq!(
+        super::linux::parse_tap_ownership(&non_tun),
+        crate::TapOwnership {
+            owner: None,
+            group: None,
+        }
+    );
+}
+
+/// Creating a persistent TAP sets its owner/group before persisting, updates an
+/// existing ownerless persistent TAP in-place, and avoids leaking a persistent
+/// link if `TUNSETOWNER` fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn persistent_tap_ownership_lifecycle() {
+    if !pplx_space_test_env::root_or_skip("create a network namespace and persistent tap") {
+        return;
+    }
+
+    use std::os::fd::AsRawFd;
+
+    struct NetnsGuard(String);
+    impl Drop for NetnsGuard {
+        fn drop(&mut self) {
+            let _ = super::delete_netns(&self.0);
+        }
+    }
+
+    let ns = format!("space-tap-owner-test-{}", std::process::id());
+    let _ = super::delete_netns(&ns);
+    super::add_netns(&ns).unwrap();
+    let _guard = NetnsGuard(ns.clone());
+
+    assert_eq!(super::try_tap_ownership("tap0", Some(&ns)).unwrap(), None);
+
+    // 1. Fresh creation sets owner and group.
+    super::run_in_netns(&ns, || super::create_persistent_tap("tap0", 10_042, 10_042)).unwrap();
+    assert_eq!(
+        super::try_tap_ownership("tap0", Some(&ns)).unwrap(),
+        Some(crate::TapOwnership {
+            owner: Some(10_042),
+            group: Some(10_042),
+        })
+    );
+
+    // 2. Idempotent re-open updates owner and group in-place.
+    super::run_in_netns(&ns, || super::create_persistent_tap("tap0", 10_099, 10_099)).unwrap();
+    assert_eq!(
+        super::try_tap_ownership("tap0", Some(&ns)).unwrap(),
+        Some(crate::TapOwnership {
+            owner: Some(10_099),
+            group: Some(10_099),
+        })
+    );
+
+    // 3. Existing ownerless persistent TAP is upgraded to owned in-place.
+    super::run_in_netns(&ns, || -> Result<(), String> {
+        let tun = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+            .map_err(|e| e.to_string())?;
+        let mut req = libc::ifreq {
+            ifr_name: [0; libc::IFNAMSIZ],
+            ifr_ifru: libc::__c_anonymous_ifr_ifru {
+                ifru_flags: (libc::IFF_TAP | libc::IFF_NO_PI) as libc::c_short,
+            },
+        };
+        for (idx, byte) in b"tap1".iter().enumerate() {
+            if let Some(slot) = req.ifr_name.get_mut(idx) {
+                *slot = *byte as libc::c_char;
+            }
+        }
+        // SAFETY: `tun` is an open /dev/net/tun fd and `req` is a valid ifreq buffer.
+        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF, &mut req) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let persist: libc::c_int = 1;
+        // SAFETY: `tun` is attached via TUNSETIFF above; TUNSETPERSIST takes an int flag.
+        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETPERSIST, persist) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        super::try_tap_ownership("tap1", Some(&ns)).unwrap(),
+        Some(crate::TapOwnership {
+            owner: None,
+            group: None,
+        })
+    );
+    super::run_in_netns(&ns, || super::create_persistent_tap("tap1", 10_007, 10_007)).unwrap();
+    assert_eq!(
+        super::try_tap_ownership("tap1", Some(&ns)).unwrap(),
+        Some(crate::TapOwnership {
+            owner: Some(10_007),
+            group: Some(10_007),
+        })
+    );
+
+    // 4. Failed TUNSETOWNER (u32::MAX -> EINVAL) before TUNSETPERSIST does not
+    // leak a persistent TAP device.
+    let err = super::run_in_netns(&ns, || {
+        super::create_persistent_tap("tapbad", u32::MAX, 10_042)
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("failed to set owner"),
+        "unexpected error: {err}"
+    );
+    assert!(!super::try_link_exists("tapbad", Some(&ns)).unwrap());
+}

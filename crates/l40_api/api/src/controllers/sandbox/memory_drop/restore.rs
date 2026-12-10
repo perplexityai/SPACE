@@ -36,9 +36,11 @@ impl MemoryDrop {
     /// lease and parking the row back in `suspended`.
     ///
     /// When `retiring_environment` is supplied, the commit transaction locks
-    /// that environment's `runtime_environment_states` row `FOR SHARE` and
-    /// aborts the re-pin if an operator `unretire`d it while the disk copy was
-    /// running.
+    /// the policy row `FOR KEY SHARE`, that environment's
+    /// `runtime_environment_states` row `FOR SHARE`, and the certified upgrade
+    /// edges under a shared advisory lock, aborting the re-pin if the
+    /// environment was unretired or allowed (`503`) or if the cluster default
+    /// lost its certified upgrade edge from `retiring_environment` (`412`).
     pub async fn drop_for_restore(
         &self,
         db: &Db,
@@ -113,9 +115,20 @@ impl MemoryDrop {
             RestoreCommitOutcome::PolicyUnretired => Err(ControllerError::service_unavailable(
                 "the environment's checkpoint memory was unretired while its disk was being written; retry",
             )),
+            RestoreCommitOutcome::UncertifiedDefault { from, to } => {
+                Err(ControllerError::precondition_failed(format!(
+                    "cannot restore sandbox {sandbox_id} from environment {from}: checkpoint \
+                     memory is retired and no upgrade to the cluster default {to} is certified; \
+                     unretire with PUT /admin/api/v1/runtime-environments/{from}/memory \
+                     (action: \"unretire\", moving the environment to deprecated first if blocked) \
+                     or drop/delete the sandbox"
+                )))
+            }
             RestoreCommitOutcome::Inner(CommitOutcome::Lost) => {
-                self.release_lost_prefix(db, sandbox_id, &candidate, &plan, copied_stage)
-                    .await?;
+                if copied_stage.is_some() {
+                    self.release_lost_prefix(db, sandbox_id, &candidate, &plan, copied_stage)
+                        .await?;
+                }
                 Err(ControllerError::service_unavailable(
                     "the sandbox changed while its disk was being written; retry",
                 ))
@@ -263,7 +276,7 @@ impl MemoryDrop {
         clippy::too_many_arguments,
         reason = "commit coordinates db, sandbox, lease token, retiring environment fence, candidate, plan, and disk state"
     )]
-    async fn commit_restore_drop(
+    pub(super) async fn commit_restore_drop(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
@@ -278,23 +291,18 @@ impl MemoryDrop {
             .await
             .map_err(|error| db_error("begin the restore-time memory drop commit", &error))?;
         if let Some(environment) = retiring_environment
-            && !pplx_space_runtime_environment_policy_store::environment_is_memory_retired_for_share(
-                &mut tx,
-                environment,
-            )
-            .await
-            .map_err(|error| db_error("verify the retiring environment's memory policy", &error))?
+            && let Some(abort) = verify_retiring_environment_commit(&mut tx, environment).await?
         {
-            let still_owns_lease = if matches!(disk, CommitDisk::Copied { .. }) {
-                // Keep the staged row un-orphaned while this attempt still holds
-                // the restore lease on the same full pin: orphaning `plan.dest`
-                // while `pin_held` is true would wedge retries (and org override
-                // buckets outside `SPACE_SNAPSHOT_BUCKET`) on `EarlierDisk::Retiring`.
-                // If the lease or pin moved mid-copy, return `Lost` so
-                // `release_lost_prefix` retires the stage when `!pin_held`.
-                lock_fork_source_lifecycle(&mut tx, sandbox_id)
-                    .await
-                    .map_err(|error| db_error("lock the fork source lifecycle", &error))?;
+            // Keep any staged row un-orphaned while this attempt still holds
+            // the restore lease on the same full pin: orphaning `plan.dest`
+            // while `pin_held` is true would wedge retries (and org override
+            // buckets outside `SPACE_SNAPSHOT_BUCKET`) on `EarlierDisk::Retiring`.
+            // Always verify lease/pin ownership (including for `CommitDisk::Reused`)
+            // so a stale attempt that lost its lease never surfaces a terminal 412.
+            lock_fork_source_lifecycle(&mut tx, sandbox_id)
+                .await
+                .map_err(|error| db_error("lock the fork source lifecycle", &error))?;
+            let still_owns_lease =
                 lock_candidate_for_restore(&mut tx, sandbox_id, restore_lease_token)
                     .await
                     .map_err(|error| {
@@ -302,15 +310,12 @@ impl MemoryDrop {
                     })?
                     .is_some_and(|current| {
                         current.pinned_artifact_id == candidate.pinned_artifact_id
-                    })
-            } else {
-                true
-            };
+                    });
             tx.rollback()
                 .await
-                .map_err(|error| db_error("roll back the unretired restore drop", &error))?;
+                .map_err(|error| db_error("roll back the aborted restore drop", &error))?;
             return Ok(if still_owns_lease {
-                RestoreCommitOutcome::PolicyUnretired
+                abort
             } else {
                 RestoreCommitOutcome::Inner(CommitOutcome::Lost)
             });
@@ -344,12 +349,116 @@ impl MemoryDrop {
     }
 }
 
+async fn verify_retiring_environment_commit(
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
+    environment: EnvironmentReference,
+) -> Result<Option<RestoreCommitOutcome>, ControllerError> {
+    use pplx_space_runtime_environment_policy_store::{
+        GetPolicyError, RuntimeEnvironmentState, environment_is_memory_retired_for_share,
+        get_key_share_locked,
+    };
+    let policy = match get_key_share_locked(&mut *tx).await {
+        Ok(policy) => policy,
+        Err(GetPolicyError::Database(error)) => {
+            return Err(db_error("verify the runtime environment policy", &error));
+        }
+        Err(error) => {
+            return Err(ControllerError::internal(format!(
+                "the runtime environment policy could not be read: {error}"
+            )));
+        }
+    };
+    let retired = environment_is_memory_retired_for_share(&mut *tx, environment)
+        .await
+        .map_err(|error| db_error("verify the retiring environment's memory policy", &error))?;
+    let still_retired = retired
+        && policy.is_memory_retired(environment)
+        && policy.policy.environments.get(&environment) != Some(&RuntimeEnvironmentState::Allowed);
+    let Some(default_env) = policy.policy.default_environment.filter(|_| still_retired) else {
+        return Ok(Some(RestoreCommitOutcome::PolicyUnretired));
+    };
+    pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(&mut *tx)
+        .await
+        .map_err(|error| db_error("lock certified runtime environment edges", &error))?;
+    let certified = pplx_space_runtime_environment_catalog_store::upgrade_edges_certified(
+        &mut *tx,
+        &[(environment, default_env)],
+    )
+    .await
+    .map_err(|error| db_error("verify certified upgrade edge for restore drop", &error))?;
+    if certified.first().copied() != Some(true) {
+        return Ok(Some(RestoreCommitOutcome::UncertifiedDefault {
+            from: environment,
+            to: default_env,
+        }));
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RestoreCommitOutcome {
+pub(super) enum RestoreCommitOutcome {
     /// Policy unretired the source environment before commit while the row
     /// stayed on the same full pin under our restore lease; any newly staged
     /// prefix remains un-orphaned so a later drop on the same pin can reuse it
     /// and `expire_abandoned_staged_locations` reaps it if the pin later moves.
     PolicyUnretired,
+    /// Policy kept `from` memory-retired while `default_environment` moved to
+    /// an uncertified target or the `from -> to` edge was withdrawn mid-copy.
+    UncertifiedDefault {
+        from: EnvironmentReference,
+        to: EnvironmentReference,
+    },
     Inner(CommitOutcome),
+}
+
+#[tonic::async_trait]
+impl pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop for MemoryDrop {
+    async fn drop_for_restore(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        restore_lease_token: Uuid,
+        retiring_environment: Option<EnvironmentReference>,
+    ) -> Result<
+        pplx_space_substrate::runtime_upgrade::RestoreMemoryDropOutcome,
+        pplx_space_substrate::SubstrateError,
+    > {
+        use axum::http::StatusCode;
+        use pplx_space_substrate::SubstrateError;
+        use pplx_space_substrate::runtime_upgrade::RestoreMemoryDropOutcome;
+        match self
+            .drop_for_restore(db, sandbox_id, restore_lease_token, retiring_environment)
+            .await
+        {
+            Ok(MemoryDropOutcome::Dropped(_)) => Ok(RestoreMemoryDropOutcome::Dropped),
+            Ok(MemoryDropOutcome::AlreadyDropped) => Ok(RestoreMemoryDropOutcome::AlreadyDropped),
+            Ok(MemoryDropOutcome::NotEligible(ineligible)) => {
+                Ok(RestoreMemoryDropOutcome::NotEligible {
+                    reason: ineligible.reason(),
+                    retryable: ineligible.is_retryable_for_restore(),
+                })
+            }
+            Err(error) if error.is_lock_contention() => Err(SubstrateError::LockContention {
+                message: error.to_string(),
+            }),
+            Err(error) => Err(match error.status() {
+                StatusCode::SERVICE_UNAVAILABLE => SubstrateError::Timeout {
+                    message: error.to_string(),
+                    phase: None,
+                },
+                StatusCode::PRECONDITION_FAILED => SubstrateError::FailedPrecondition {
+                    message: error.to_string(),
+                },
+                StatusCode::CONFLICT => SubstrateError::Conflict {
+                    message: error.to_string(),
+                },
+                StatusCode::NOT_FOUND => SubstrateError::NotFound {
+                    message: error.to_string(),
+                },
+                _ => SubstrateError::Failed {
+                    message: error.to_string(),
+                },
+            }),
+        }
+    }
 }

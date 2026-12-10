@@ -464,8 +464,15 @@ async fn a_reopened_record_runs_its_own_pass() {
             node_id: node.to_string(),
             ..delivery(generation)
         };
-        sync(&bound.service, request).await.unwrap();
+        // Its acceptance lists the pool for an idle slot to prove it on.
+        let service = bound.service.clone();
+        let accepting = tokio::spawn(async move { sync(&service, request).await });
+        // Re-armed by the reread before the held run can list.
+        bounded(wanted.wait_for(|wanted| wanted.as_ref().is_none_or(|w| !w.claimed)))
+            .await
+            .unwrap();
         drop(release);
+        bounded(accepting).await.unwrap().unwrap();
         let matched = Some(Outcome::Matched);
         let swept = passed(&bound.service, generation).await.unwrap();
         assert_eq!(
@@ -721,14 +728,18 @@ async fn a_redelivery_reapplies_every_slot_without_a_conclusive_match() {
     let [first, held, ready] = bound.namespaces[..] else {
         unreachable!()
     };
-    // Slot 0 then lists what nft can't be read as, so its readback is inconclusive.
+    // Slot 0 then lists what nft can't be read as, so its readback is
+    // inconclusive; armed at the pass's lookup, after the proof on slot 2.
     let (fake, (enter, entered)) = (bound.host.clone(), oneshot::channel());
     let (release, released) = std::sync::mpsc::channel::<()>();
-    hook(&bound.host.installed, move || {
-        let unreadable = vec![serde_json::json!({"table": {}, "chain": {}})];
-        fake.tables.lock().unwrap().insert(first, unreadable);
-        let _ = enter.send(());
-        let _ = released.recv_timeout(BOUND);
+    hook(&bound.host.looked_up, move || {
+        let next = fake.clone();
+        hook(&next.installed, move || {
+            let unreadable = vec![serde_json::json!({"table": {}, "chain": {}})];
+            fake.tables.lock().unwrap().insert(first, unreadable);
+            let _ = enter.send(());
+            let _ = released.recv_timeout(BOUND);
+        });
     });
     let busy = busy(&bound.service.pool, 1);
     let committed = FirewallAssignmentAcceptance::Committed;
@@ -743,7 +754,7 @@ async fn a_redelivery_reapplies_every_slot_without_a_conclusive_match() {
         (2, Some(Outcome::Matched)),
     ];
     assert_eq!(passed(&bound.service, 12).await.unwrap(), first_pass);
-    assert_eq!(bound.host.installs(), [first, ready]);
+    assert_eq!(bound.host.installs(), [ready, first]);
 
     // Held on slot 0's lookup: the round waits for the pass it armed.
     drop(busy);
@@ -782,7 +793,7 @@ async fn a_redelivery_reapplies_every_slot_without_a_conclusive_match() {
         .map(|slot| slot.outcome())
         .collect();
     assert_eq!(outcomes, [FirewallRulesSlotOutcome::Verified; 3]);
-    assert_eq!(bound.host.installs(), [first, ready, first, held]);
+    assert_eq!(bound.host.installs(), [ready, first, first, held]);
 }
 
 // Catches a pass that writes an occupant it didn't list, a redelivery that
@@ -807,30 +818,34 @@ async fn a_redelivery_lists_again_and_repairs_changed_slots() {
     sync_all(&bound.service, 12).await;
     let outcomes = [(0, matched), (2, Some(Outcome::NotRun)), (3, matched)];
     assert_eq!(passed(&bound.service, 12).await.unwrap(), outcomes);
-    assert_eq!(bound.host.installs(), [first, ready]);
+    // Acceptance proves each generation on idle slot 3 first.
+    assert_eq!(bound.host.installs(), [ready, first]);
     let replacement = replacement.await.unwrap();
     sync_all(&bound.service, 12).await;
     let outcomes = [(0, matched), (2, matched), (3, matched)];
     assert_eq!(passed(&bound.service, 12).await.unwrap(), outcomes);
-    let mut installs = vec![first, ready, replacement];
+    let mut installs = vec![ready, first, replacement];
     assert_eq!(bound.host.installs(), installs);
 
     // In 13, slot 0's sandbox is deleted while its nft runs, then slot 2's
     // namespace is replaced while its own runs.
     let (pool, fake) = (bound.service.pool.clone(), bound.host.clone());
     let (named, moved) = oneshot::channel();
-    hook(&bound.host.installed, move || {
-        set_slot(&pool, 0, Dirty, 1);
-        let next = fake.clone();
-        hook(&fake.installed, move || {
-            let _ = named.send(next.name(2, "pid"));
+    hook(&bound.host.looked_up, move || {
+        let host = fake.clone();
+        hook(&host.installed, move || {
+            set_slot(&pool, 0, Dirty, 1);
+            let next = fake.clone();
+            hook(&fake.installed, move || {
+                let _ = named.send(next.name(2, "pid"));
+            });
         });
     });
     sync_all(&bound.service, 13).await;
     let stale = Some(Outcome::Stale);
     let outcomes = [(0, stale), (2, stale), (3, matched)];
     assert_eq!(passed(&bound.service, 13).await.unwrap(), outcomes);
-    installs.extend([first, replacement, ready]);
+    installs.extend([ready, first, replacement]);
     let moved = moved.await.unwrap();
     sync_all(&bound.service, 13).await;
     let outcomes = [(2, matched), (3, matched)];
@@ -840,8 +855,10 @@ async fn a_redelivery_lists_again_and_repairs_changed_slots() {
 
     // 14's store fails while slot 2's nft runs, so nothing confirms it, and
     // slot 3 can't be read; once the store reads again, so does the binding.
-    let pool = bound.service.pool.clone();
-    hook(&bound.host.installed, move || poison(&pool));
+    let (pool, fake) = (bound.service.pool.clone(), bound.host.clone());
+    hook(&bound.host.looked_up, move || {
+        hook(&fake.installed, move || poison(&pool));
+    });
     sync_all(&bound.service, 14).await;
     let outcomes = [(2, stale), (3, Some(Outcome::NotRun))];
     assert_eq!(passed(&bound.service, 14).await.unwrap(), outcomes);
@@ -849,7 +866,7 @@ async fn a_redelivery_lists_again_and_repairs_changed_slots() {
     sync_all(&bound.service, 14).await;
     let outcomes = [(2, matched), (3, matched)];
     assert_eq!(passed(&bound.service, 14).await.unwrap(), outcomes);
-    installs.extend([moved, ready]);
+    installs.extend([ready, moved]);
     assert_eq!(bound.host.installs(), installs);
 }
 
@@ -872,11 +889,13 @@ async fn a_newer_generation_refuses_an_older_pass_and_lists_again() {
     let matched = Some(Outcome::Matched);
     let outcomes = [(0, matched), (1, matched), (2, matched)];
     assert_eq!(passed(&bound.service, 13).await.unwrap(), outcomes);
-    let [first, second, _] = bound.namespaces[..] else {
+    let [first, second, ready] = bound.namespaces[..] else {
         unreachable!()
     };
     let expected = [first, second, leased].map(|namespace| (namespace, installed(13)));
-    assert_eq!(bound.host.submissions(), expected);
+    // Each acceptance first proves its generation on slot 2 while idle.
+    let proofs = [(ready, installed(12)), (ready, installed(13))];
+    assert_eq!(bound.host.submissions(), [&proofs[..], &expected].concat());
     let tables = bound.host.tables.lock().unwrap();
     assert!(
         expected

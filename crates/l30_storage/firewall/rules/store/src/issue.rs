@@ -11,6 +11,7 @@
 //! isn't locked. The release in [`issue_canary_and_release`] and
 //! [`issue_and_release`] writes the item row it already holds.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -22,6 +23,7 @@ use time::OffsetDateTime;
 
 use crate::lease::item_timestamp;
 use crate::leased_item::{HeaderLock, lock_leased_item};
+use crate::removed::{NEW_CANARY_NODE, removed};
 use crate::{LeasedTarget, Requeue, Work, requeue, roll_back};
 
 /// The wakeup issuance or a round's opening queues for its node, on its
@@ -91,9 +93,11 @@ pub enum Refusal {
     LeaseLost,
     /// In canary, another target was issued first.
     CanaryChosen,
-    /// The node is deregistered, unreachable or stale.
+    /// The node is deregistered, unreachable, stale or fenced for
+    /// termination, or in canary has any drain phase.
     NodeUnavailable,
-    /// The lease lapsed or the node went offline while issuance waited.
+    /// The lease lapsed, or the node went offline or became unavailable as
+    /// [`Refusal::NodeUnavailable`] says, while issuance waited.
     Lapsed,
 }
 
@@ -105,7 +109,9 @@ pub enum Refusal {
 ///
 /// Authorized under the locks, on the database clock: the rollout in canary
 /// or rolling, the item in flight under `target`'s live token and not issued,
-/// in canary no other item issued, and the node registered and online. The
+/// in canary no other item issued, and the node registered, online and not
+/// removed, nor with any drain phase in canary
+/// ([`Refusal::NodeUnavailable`]). The
 /// stamp rechecks the lease and the node after the assignment and wakeup,
 /// either of which can wait on a lock.
 pub async fn issue_first_assignment(
@@ -247,18 +253,26 @@ async fn issue(
         return Ok(Issuance::Refused(Refusal::CanaryChosen));
     }
     // Key share: the node can't be deleted before this commits, and other
-    // writers of the row don't wait. Online as the lease verbs judge it.
-    // A node deleted later orphans its assignment and other firewall state.
-    let online = sqlx::query_scalar::<_, Option<bool>>(sql!(
-        "SELECT nss.reachable AND nss.stale_after > clock_timestamp()
-         FROM nodes n
-         LEFT JOIN node_status_snapshots nss ON nss.node_id = n.id
-         WHERE n.id = $1
-         FOR KEY SHARE OF n"
-    ))
-    .bind(target.node_id)
-    .fetch_optional(&mut **tx)
-    .await?;
+    // writers of the row don't wait. Online and not removed as the lease
+    // verbs judge it. A node deleted later orphans its assignment and other
+    // firewall state; a drain that starts after the read only skips it later.
+    static ONLINE: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("n.id");
+        sql!(format!(
+            "SELECT nss.reachable AND nss.stale_after > clock_timestamp()
+                    AND NOT {removed}
+                    AND (NOT $2 OR {NEW_CANARY_NODE})
+             FROM nodes n
+             LEFT JOIN node_status_snapshots nss ON nss.node_id = n.id
+             WHERE n.id = $1
+             FOR KEY SHARE OF n"
+        ))
+    });
+    let online = sqlx::query_scalar::<_, Option<bool>>(ONLINE.as_str())
+        .bind(target.node_id)
+        .bind(item.canary)
+        .fetch_optional(&mut **tx)
+        .await?;
     if online.flatten() != Some(true) {
         return Ok(Issuance::Refused(Refusal::NodeUnavailable));
     }
@@ -277,10 +291,14 @@ async fn issue(
     .await?;
     wake_one(tx, wakeup, target.node_id).await?;
     // After the waits above, on one clock reading: the lease may have lapsed
-    // or the node gone offline while they waited. The item lock, held since
-    // the item was read, keeps its phase, token and stamp as checked.
-    let stamped = sqlx::query_as::<_, (OffsetDateTime, OffsetDateTime)>(sql!(
-        "WITH clock AS (SELECT clock_timestamp() AS reading)
+    // or the node gone offline, been fenced, or in canary entered a drain
+    // phase while they waited. The item
+    // lock, held since the item was read, keeps its phase, token and stamp as
+    // checked.
+    static STAMP: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("n.id");
+        sql!(format!(
+            "WITH clock AS (SELECT clock_timestamp() AS reading)
          UPDATE firewall_rules_rollout_items i
          SET issued_assignment_generation = $3,
              issued_at = clock.reading,
@@ -292,17 +310,23 @@ async fn issue(
            AND EXISTS (
                SELECT 1
                FROM node_status_snapshots nss
+               JOIN nodes n ON n.id = nss.node_id
                WHERE nss.node_id = $2
                  AND nss.reachable
-                 AND nss.stale_after > clock.reading)
+                 AND nss.stale_after > clock.reading
+                 AND NOT {removed}
+                 AND (NOT $5 OR {NEW_CANARY_NODE}))
          RETURNING i.issued_at, i.next_check_at"
-    ))
-    .bind(target.rollout_id)
-    .bind(target.node_id)
-    .bind(generation)
-    .bind(first_check_in.as_secs_f64())
-    .fetch_optional(&mut **tx)
-    .await?;
+        ))
+    });
+    let stamped = sqlx::query_as::<_, (OffsetDateTime, OffsetDateTime)>(STAMP.as_str())
+        .bind(target.rollout_id)
+        .bind(target.node_id)
+        .bind(generation)
+        .bind(first_check_in.as_secs_f64())
+        .bind(item.canary)
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some((issued_at, next_check_at)) = stamped else {
         return Ok(Issuance::Refused(Refusal::Lapsed));
     };

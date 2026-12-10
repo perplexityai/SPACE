@@ -401,3 +401,82 @@ fn launcher_keeps_an_inherited_socket_instead_of_binding_its_address() {
         "the sidecar keeps the socket across exec"
     );
 }
+
+#[test]
+fn firecracker_chroot_log_path_resolves_inside_jail_root() {
+    let jails = "/space/cache/firecracker/jails";
+    assert_eq!(
+        super::firecracker_chroot_log_path(jails, "sandbox-a", "/fc.log"),
+        Some(std::path::PathBuf::from(
+            "/space/cache/firecracker/jails/firecracker/sandbox-a/root/fc.log"
+        ))
+    );
+    assert_eq!(
+        super::firecracker_chroot_log_path(jails, "sandbox-a", ""),
+        None
+    );
+    assert_eq!(
+        super::firecracker_chroot_log_path(jails, "sandbox-a", "/"),
+        None
+    );
+    assert_eq!(
+        super::firecracker_chroot_log_path(jails, "sandbox-a", "/foo/../bar"),
+        None,
+        "a traversal must not escape the jail root"
+    );
+}
+
+#[test]
+fn read_bounded_file_tail_handles_missing_small_and_large_files() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let missing = dir.path().join("missing.log");
+    assert_eq!(
+        super::read_bounded_file_tail(&missing, super::FIRECRACKER_DIAG_TAIL_BYTES),
+        None
+    );
+
+    let empty = dir.path().join("empty.log");
+    std::fs::write(&empty, "   \n\t  ").unwrap();
+    assert_eq!(
+        super::read_bounded_file_tail(&empty, super::FIRECRACKER_DIAG_TAIL_BYTES),
+        None
+    );
+
+    let small = dir.path().join("small.log");
+    std::fs::write(&small, "  ERROR: kvm init failed\n").unwrap();
+    assert_eq!(
+        super::read_bounded_file_tail(&small, super::FIRECRACKER_DIAG_TAIL_BYTES).as_deref(),
+        Some("ERROR: kvm init failed")
+    );
+
+    let symlink = dir.path().join("symlink.log");
+    std::os::unix::fs::symlink(&small, &symlink).unwrap();
+    assert_eq!(
+        super::read_bounded_file_tail(&symlink, super::FIRECRACKER_DIAG_TAIL_BYTES),
+        None
+    );
+
+    let fifo = dir.path().join("fifo.log");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    assert_eq!(
+        super::read_bounded_file_tail(&fifo, super::FIRECRACKER_DIAG_TAIL_BYTES),
+        None
+    );
+
+    let large = dir.path().join("large.log");
+    let prefix = "A".repeat(super::FIRECRACKER_DIAG_TAIL_BYTES + 512);
+    let suffix = "TAIL-MARKER-END";
+    std::fs::write(&large, format!("{prefix}{suffix}\n")).unwrap();
+    let tail = super::read_bounded_file_tail(&large, super::FIRECRACKER_DIAG_TAIL_BYTES).unwrap();
+    assert!(tail.ends_with(suffix));
+    assert_eq!(
+        tail.len(),
+        super::FIRECRACKER_DIAG_TAIL_BYTES - 1,
+        "trailing newline is trimmed from the 4096-byte tail"
+    );
+}

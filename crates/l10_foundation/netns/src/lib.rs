@@ -27,6 +27,12 @@ pub enum NetworkProbeError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapOwnership {
+    pub owner: Option<u32>,
+    pub group: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkErrorPersistence {
     Transient,
     Permanent,
@@ -202,7 +208,7 @@ pub use linux::{
     command_status_in_ns, create_persistent_tap, default_iface, delete_default_route_for_link,
     delete_link, delete_netns, external_ipv4, flush_neighbours, link_exists, netns_path, ns_exists,
     read_sysctl, replace_tproxy_route, run_in_netns, try_link_exists, try_link_host_route_exists,
-    try_root_default_route_uses_link, with_netlink, write_sysctl,
+    try_root_default_route_uses_link, try_tap_ownership, with_netlink, write_sysctl,
 };
 
 #[cfg(test)]
