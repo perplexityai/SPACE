@@ -628,6 +628,7 @@ pub(super) enum StalePodReason {
     SandboxStopped,
     LocalOnlyRestoreNowPortable,
     PodDeleting,
+    PodRevoked,
     TerminalPhase(TerminalPodPhase),
     /// A stopped sandbox's runtime upgrade left the pod, a placeholder that
     /// runs no microVM, and this materialization isn't that upgrade's retry.
@@ -651,6 +652,7 @@ impl fmt::Display for StalePodReason {
                 formatter.write_str("local-only restore now has remote fallback")
             }
             Self::PodDeleting => formatter.write_str("pod deleting"),
+            Self::PodRevoked => formatter.write_str("pod revoked"),
             Self::TerminalPhase(phase) => phase.fmt(formatter),
             Self::StoppedRuntimeUpgradePlaceholder => {
                 formatter.write_str("stopped runtime upgrade placeholder")

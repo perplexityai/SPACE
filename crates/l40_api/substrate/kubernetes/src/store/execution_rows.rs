@@ -4,6 +4,12 @@
 use super::*;
 use pplx_space_node_model::NodeDrain;
 
+type SubRes<T> = Result<T, SubstrateError>;
+type RedriveOwner = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type AdoptHead = (SandboxId, i64, SandboxLifecycle);
+type AdoptIn<'a> = (AdoptHead, RedriveOwner, Option<&'a str>);
+type AdoptOut = Option<(time::OffsetDateTime, Option<Option<String>>)>;
+
 impl K8sStore {
     pub(crate) fn execution_pod_name(sandbox_id: SandboxId, generation: i64) -> String {
         format!(
@@ -772,10 +778,18 @@ impl K8sStore {
             )
             .await?;
         }
+        if (activation_attempt.is_some() || stopped_upgrade.is_some())
+            && let Some(tracked) = self
+                .lock_tracked_pod_in(tx, sandbox_id, claim.row.generation)
+                .await?
+        {
+            claim.row.updated_at = tracked.updated_at;
+        }
 
         Ok(claim)
     }
 
+    #[cfg(test)]
     pub(crate) async fn replace_active_execution_claim_if_generation(
         &self,
         sandbox_id: SandboxId,
@@ -783,6 +797,26 @@ impl K8sStore {
         state: &str,
         activation_attempt: Option<(SandboxActivationAttemptId, SandboxTransitionTargetState)>,
         stopped_upgrade: Option<&StoppedUpgradeRecord>,
+    ) -> SubRes<Option<SandboxExecutionClaim>> {
+        self.replace_claim_fenced(
+            sandbox_id,
+            generation,
+            state,
+            activation_attempt,
+            stopped_upgrade,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn replace_claim_fenced(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        state: &str,
+        activation_attempt: Option<(SandboxActivationAttemptId, SandboxTransitionTargetState)>,
+        stopped_upgrade: Option<&StoppedUpgradeRecord>,
+        rev: Option<((Option<&str>, time::OffsetDateTime), RedriveOwner)>,
     ) -> Result<Option<SandboxExecutionClaim>, SubstrateError> {
         let sandbox_uuid = sandbox_id;
         let mut tx = self
@@ -826,6 +860,25 @@ impl K8sStore {
                 .db_context("failed to commit Kubernetes execution transaction")?;
             return Ok(None);
         }
+        let clear_revoked = |rv: Option<((Option<&str>, _), _)>| {
+            if let Some(((Some(uid), _), _)) = rv {
+                self.clear_revoked_pod(sandbox_id, generation, uid);
+            }
+        };
+        let mut effective_attempt = None;
+        if let Some(rv) = rev {
+            let checked = self
+                .check_rev_in(&mut tx, ((sandbox_uuid, generation), None), rv)
+                .await?;
+            let Ok(attempt) = checked else {
+                tx.commit()
+                    .await
+                    .db_context("failed to commit Kubernetes execution transaction")?;
+                clear_revoked(rev);
+                return Ok(None);
+            };
+            effective_attempt = attempt;
+        }
 
         let recovery_in_flight = pplx_space_sandbox_store::k8s_executions::active_in_state(
             &mut tx,
@@ -837,13 +890,27 @@ impl K8sStore {
         .db_context("failed to inspect replaced Kubernetes execution state")?
         .unwrap_or(false);
 
-        let replaced = self
-            .finish_active_execution_generation_in(&mut tx, sandbox_uuid, generation, state)
-            .await?;
+        let replaced = match effective_attempt {
+            Some(attempt) => {
+                self.finish_active_execution_generation_attempt_in(
+                    &mut tx,
+                    sandbox_uuid,
+                    generation,
+                    attempt,
+                    state,
+                )
+                .await?
+            }
+            None => {
+                self.finish_active_execution_generation_in(&mut tx, sandbox_uuid, generation, state)
+                    .await?
+            }
+        };
         if !replaced {
             tx.commit()
                 .await
                 .db_context("failed to commit Kubernetes execution transaction")?;
+            clear_revoked(rev);
             return Ok(None);
         }
 
@@ -863,7 +930,7 @@ impl K8sStore {
             )
             .await?;
         if recovery_in_flight {
-            let marked =
+            let updated_at =
                 pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
                     &mut tx,
                     sandbox_uuid,
@@ -872,17 +939,17 @@ impl K8sStore {
                     ActiveExecutionState::Creating.as_str(),
                 )
                 .await
-                .db_context("failed to preserve recovery on replacement execution")?;
-            if marked.is_none() {
-                return Err(SubstrateError::Failed {
+                .db_context("failed to preserve recovery on replacement execution")?
+                .ok_or_else(|| SubstrateError::Failed {
                     message: "failed to preserve recovery on replacement execution".to_string(),
-                });
-            }
+                })?;
             claim.row.state = ActiveExecutionState::Recovering;
+            claim.row.updated_at = updated_at;
         }
         tx.commit()
             .await
             .db_context("failed to commit Kubernetes execution transaction")?;
+        clear_revoked(rev);
 
         record_route_identity_decision(&claim, true);
 
@@ -1041,7 +1108,7 @@ impl K8sStore {
     /// lock order: a lapsed leader either wins the lock and cleans its own
     /// generation, or blocks until the follower commits and then reads the
     /// follower's token and no-ops.
-    async fn locked_lease_owner_matches(
+    pub(super) async fn locked_lease_owner_matches(
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Option<Uuid>,
@@ -1107,6 +1174,61 @@ impl K8sStore {
         Ok(reset)
     }
 
+    pub(in super::super) async fn redrive_adopt(&self, args: AdoptIn<'_>) -> SubRes<AdoptOut> {
+        use SandboxLifecycle as L;
+        use {super::runtime_attribution::TrackedPod, ActiveExecutionState as S};
+        let ((sandbox_id, generation, expected_lc), (lease_token, attempt_id), pod_uid) = args;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start redrive adoption transaction")?;
+        let cur_lc = Self::lock_sandbox_execution_lifecycle_in(&mut tx, sandbox_id).await?;
+        let owns_lc = cur_lc == Some(expected_lc)
+            && Self::locked_lease_owner_matches(&mut tx, sandbox_id, lease_token).await?;
+        let allowed_lc = owns_lc
+            || (cur_lc == Some(L::Started) && matches!(expected_lc, L::Starting | L::Restoring));
+        let mut locked_pair = None;
+        if allowed_lc
+            && let Some(tracked) = self
+                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+                .await?
+        {
+            let exec_row = self.active_execution_row(&mut tx, sandbox_id).await?;
+            locked_pair = exec_row.map(|row| (row, tracked));
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit redrive adoption transaction")?;
+        let uid = super::normalize_pod_uid(pod_uid);
+        let live_state = |state: &S| !matches!(state, S::Suspended | S::RecoveryFailed);
+        let same_uid =
+            |t: &TrackedPod| uid.is_some() && super::normalize_pod_uid(t.pod_uid.as_deref()) == uid;
+        let routable_ip = |state: S, ip| (!matches!(state, S::Creating | S::Created)).then_some(ip);
+        let attempt_matches = |row: &SandboxExecutionRow| {
+            attempt_id.is_none_or(|att| row.activation_attempt_id == Some(att))
+        };
+        let unmaterialized = |row: &SandboxExecutionRow, tracked: &TrackedPod| {
+            owns_lc
+                && attempt_matches(row)
+                && super::normalize_pod_uid(tracked.pod_uid.as_deref()).is_none()
+                && row.state == S::Creating
+        };
+        let not_revoked = !self.is_revoked_pod(sandbox_id, generation, uid);
+        let locked_pair = locked_pair.filter(|(row, _)| {
+            not_revoked && row.generation == generation && live_state(&row.state)
+        });
+        Ok(match locked_pair {
+            Some((row, tracked)) if attempt_matches(&row) && same_uid(&tracked) => {
+                Some((tracked.updated_at, routable_ip(row.state, tracked.pod_ip)))
+            }
+            Some((row, tracked)) if unmaterialized(&row, &tracked) => {
+                Some((tracked.updated_at, None))
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) async fn active_execution_is_generation(
         &self,
         sandbox_id: SandboxId,
@@ -1141,6 +1263,30 @@ impl K8sStore {
         sandbox_id: SandboxId,
     ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
         Self::active_status_in(&self.pool, sandbox_id).await
+    }
+
+    pub(crate) async fn active_execution_status_if_lease_owned(
+        &self,
+        sandbox_id: SandboxId,
+        restore_lease_token: Option<Uuid>,
+    ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
+        let Some(token) = restore_lease_token else {
+            return Self::active_status_in(&self.pool, sandbox_id).await;
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start lease-owned execution status transaction")?;
+        let status = if Self::locked_lease_owner_matches(&mut tx, sandbox_id, Some(token)).await? {
+            Self::active_status_in(&mut tx, sandbox_id).await?
+        } else {
+            None
+        };
+        tx.commit()
+            .await
+            .db_context("failed to commit lease-owned execution status transaction")?;
+        Ok(status)
     }
 
     /// Lock and classify the active Kubernetes execution row in `tx` for `fence`.

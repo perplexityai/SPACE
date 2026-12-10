@@ -371,3 +371,316 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     }
     Ok(())
 }
+
+fn pod_ip(name: &str, uid: &str, phase: &str, ip: &str) -> Pod {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": name, "namespace": "space", "uid": uid, "resourceVersion": "1" },
+        "status": { "phase": phase, "podIP": ip }
+    }))
+    .expect("valid pod with ip")
+}
+
+#[tokio::test]
+async fn revoked_pod_cleanup_recovers_after_cancellation_and_extended_retries() -> TestResult {
+    use crate::store::K8sStore;
+    use crate::test_fixtures as rev_sd;
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+    use pplx_space_substrate::ActivationClientAttribution;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let mut st = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+    st.revoked_cleanup_max_delay = Some(Duration::from_millis(1));
+    let delete_entered = Arc::new(Notify::new());
+    let (seen_uids, delete_calls) = (
+        Arc::new(Mutex::new(Vec::<Option<String>>::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let tgt_pod = pod_with_uid("placeholder", "revoked-cancel-uid");
+    let shared = Arc::new((
+        Arc::clone(&delete_entered),
+        Arc::clone(&seen_uids),
+        Arc::clone(&delete_calls),
+        tgt_pod,
+    ));
+    let (client, _) = rev_sd::scripted_kube_client_async(move |req| {
+        let shared = Arc::clone(&shared);
+        async move {
+            let (de, su, dc, tgt) = shared.as_ref();
+            match req.method {
+                Method::DELETE => {
+                    let idx = dc.fetch_add(1, Ordering::SeqCst);
+                    su.lock().unwrap().push(
+                        req.body
+                            .as_ref()
+                            .and_then(|b| b.pointer("/preconditions/uid"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                    );
+                    if idx == 0 {
+                        de.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if (1..=6).contains(&idx) {
+                        return rev_sd::kube_status(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "ServiceUnavailable",
+                        );
+                    }
+                    rev_sd::pod_reply(tgt)
+                }
+                Method::GET => rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+                ref other => panic!("unexpected method {other}"),
+            }
+        }
+    });
+    let mut substrate =
+        substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client, 9090, None);
+    substrate.store = st.clone();
+
+    let sid = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "starting").await?;
+    let row = st.ensure_active_execution_row(sid).await?;
+    let claim_ts = st
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            row.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let revoked_view = SandboxPodView::from(pod_with_uid(&row.pod_name, "revoked-cancel-uid"));
+    let cleanup_done = st.revoked_cleanup_notify.notified();
+    tokio::pin!(cleanup_done);
+    cleanup_done.as_mut().enable();
+    {
+        let own = (None, row.activation_attempt_id);
+        let hd = ((sid, row.pod_name.as_str(), row.generation), None);
+        let del_fut = substrate.del_revoked_pod((hd, &revoked_view, claim_ts, own));
+        tokio::pin!(del_fut);
+        tokio::select! {
+            res = &mut del_fut => panic!("expected delete to stay blocked, got {res:?}"),
+            () = delete_entered.notified() => {}
+        }
+    }
+    let uc = Some("revoked-cancel-uid");
+    assert!(!substrate.task_tracker.is_empty() && st.is_revoked_pod(sid, row.generation, uc));
+    tokio::time::timeout(Duration::from_secs(5), cleanup_done).await?;
+    substrate.task_tracker.close();
+    substrate.task_tracker.wait().await;
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 8);
+    {
+        let uids = seen_uids.lock().unwrap();
+        assert_eq!(uids.len(), 8);
+        assert!(uids.iter().all(|u| u.as_deref() == uc));
+    }
+    assert!(
+        st.active_execution_status(sid).await?.is_none()
+            && !st.is_revoked_pod(sid, row.generation, uc)
+    );
+
+    let ago = std::time::Instant::now() - Duration::from_secs(3601);
+    st.revoked_pods.lock().unwrap().insert(
+        (sid, row.generation, "expired-u".into()),
+        (claim_ts, claim_ts, ago),
+    );
+    assert!(!st.is_revoked_pod(sid, row.generation, Some("expired-u")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> TestResult {
+    use crate::store::K8sStore;
+    use crate::test_fixtures as rev_sd;
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+    use pplx_space_sql_locator::sql;
+    use pplx_space_substrate::ActivationClientAttribution;
+    use uuid::Uuid;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let st = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+    let sid = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "starting").await?;
+    let row = st.ensure_active_execution_row(sid).await?;
+    let ts1 = st
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            row.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    st.persist_pod_metadata(
+        sid,
+        row.generation,
+        Some("successor-uid"),
+        Some("10.244.0.9"),
+        None,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
+    ))
+    .bind(sid)
+    .execute(&db.pool)
+    .await?;
+    let del_cnt = Arc::new(AtomicUsize::new(0));
+    let dc = Arc::clone(&del_cnt);
+    let pn = row.pod_name.clone();
+    let (client, _) = rev_sd::scripted_kube_client(move |req| match req.method {
+        Method::GET => rev_sd::pod_reply(&pod_ip(&pn, "successor-uid", "Running", "10.244.0.9")),
+        Method::DELETE => {
+            dc.fetch_add(1, Ordering::SeqCst);
+            rev_sd::kube_status(StatusCode::OK, "Success")
+        }
+        _ => rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+    });
+    let mut sub =
+        substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client, 9090, None);
+    sub.store = st.clone();
+    let adopted = SandboxPodView::from(pod_ip(
+        &row.pod_name,
+        "successor-uid",
+        "Running",
+        "10.244.0.9",
+    ));
+    let hd = (
+        (sid, row.pod_name.as_str(), row.generation),
+        Some(SandboxLifecycle::Starting),
+    );
+    sub.del_revoked_pod((hd, &adopted, ts1, (None, None)))
+        .await?;
+    st.revoked_pods.lock().unwrap().insert(
+        (sid, row.generation, "successor-uid".into()),
+        (ts1, ts1, std::time::Instant::now()),
+    );
+    let mut r_mid = row.clone();
+    r_mid.updated_at = ts1;
+    let mid_ok = sub
+        .del_revoked_if_match((sid, &r_mid, "op"), (None, None), &adopted, false)
+        .await?;
+    assert_eq!((del_cnt.load(Ordering::SeqCst), mid_ok), (0, Some(false)));
+    assert!(!st.is_revoked_pod(sid, row.generation, Some("successor-uid")));
+
+    let sid_l = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid_l, "suspended").await?;
+    let old_lease = rev_sd::claim_test_user_restore(&db.pool, sid_l, 60).await?;
+    let row_l = st.ensure_active_execution_row(sid_l).await?;
+    let old_own = (Some(old_lease), row_l.activation_attempt_id);
+    let claim_l = st
+        .claim_active_execution_pod_materialization_owned(
+            sid_l,
+            row_l.generation,
+            SandboxLifecycle::Restoring,
+            old_own,
+        )
+        .await?
+        .unwrap();
+    let (pool_svc, new_lease) = (db.pool.clone(), Uuid::now_v7());
+    let g_l = row_l.generation;
+    let (client_l, _) = rev_sd::scripted_kube_client_async(move |req| {
+        let pool_svc = pool_svc.clone();
+        async move {
+            if req.method == Method::DELETE {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
+                ))
+                .bind(sid_l)
+                .bind(new_lease)
+                .execute(&pool_svc)
+                .await
+                .unwrap();
+            }
+            rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound")
+        }
+    });
+    let mut sub_l =
+        substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client_l, 9090, None);
+    sub_l.store = st.clone();
+    sub_l.k8s.k8s_blocking_delete_timeout = Duration::from_secs(30);
+    let view_l = SandboxPodView::from(pod_with_uid(&row_l.pod_name, "revoked-lease-uid"));
+    sub_l
+        .del_revoked_pod((
+            ((sid_l, row_l.pod_name.as_str(), g_l), None),
+            &view_l,
+            claim_l,
+            old_own,
+        ))
+        .await?;
+    let cur_l = st.active_execution_status(sid_l).await?.unwrap();
+    assert!(cur_l.pod_uid.is_none());
+    assert_eq!(
+        st.revoked_step((
+            (sid_l, g_l),
+            (Some("revoked-lease-uid"), cur_l.updated_at),
+            old_own,
+        ))
+        .await?,
+        crate::store::PodTrackingCleanup::ExecutionChanged
+    );
+    assert!(
+        st.replace_claim_fenced(
+            sid_l,
+            g_l,
+            "replaced",
+            None,
+            None,
+            Some(((Some("revoked-lease-uid"), cur_l.updated_at), old_own)),
+        )
+        .await?
+        .is_none()
+    );
+    st.persist_pod_metadata(sid_l, g_l, Some("revoked-lease-uid"), None, None)
+        .await?;
+    assert_eq!(
+        st.revoked_step((
+            (sid_l, g_l),
+            (Some("revoked-lease-uid"), cur_l.updated_at),
+            (Some(new_lease), None),
+        ))
+        .await?,
+        crate::store::PodTrackingCleanup::ExecutionChanged
+    );
+    assert_eq!(
+        st.active_execution_status(sid_l)
+            .await?
+            .unwrap()
+            .pod_uid
+            .as_ref()
+            .map(|u| u.as_str()),
+        Some("revoked-lease-uid")
+    );
+    pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
+        &db.pool,
+        sid,
+        row.generation,
+        "suspended",
+        "running",
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
+    ))
+    .bind(sid)
+    .execute(&db.pool)
+    .await?;
+    assert!(
+        sub.try_delete_fenced_revoked_pod(
+            ((sid, row.generation, ts1), (None, None)),
+            (&row.pod_name, "op", "successor-uid"),
+        )
+        .await?
+        .is_none()
+    );
+    assert_eq!(del_cnt.load(Ordering::SeqCst), 0);
+    Ok(())
+}
