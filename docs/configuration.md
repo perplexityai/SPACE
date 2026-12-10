@@ -639,7 +639,8 @@ The limits after them say what the checks don't prove.
 
    If no live worker remains (the push refuses with `there is no live
    Kubernetes worker to target`), or `firewall rollout list` prints `No
-   rollouts.`, go straight to step 2.
+   rollouts.`, note the IDs that list shows, if any, and go straight to step
+   2.
 2. **Turn the public API's off.** Wait until `space-api` and, with
    `admin.enabled`, `space-admin-api` finish rolling out with no old replicas.
    If step 1 completed a rollout, check that `firewall rollout list
@@ -650,8 +651,8 @@ The limits after them say what the checks don't prove.
    release that counts skipped issued targets; an older one counts only
    unissued ones. If you went straight here, check instead that `firewall
    rollout list`, not `--unfinished`, which leaves out aborted rollouts, shows
-   no rollout started since step 1. If a check fails, turn the public API's
-   back on and start over.
+   no ID you didn't note. If a check fails, turn the public API's back on and
+   start over.
 3. **Check the machines.** `completed` and `Skipped: 0` cover only the
    rollout's targets. They miss a worker deleted before the start, which can
    register again under the same node ID with nothing making its node-ctl
@@ -664,11 +665,15 @@ The limits after them say what the checks don't prove.
    --cluster-name CLUSTER`, which `aws eks describe-nodegroup` lists under
    `nodegroup.resources.autoScalingGroups`. Take every node group, not just
    those whose Nodes are selected now: the selector can be set on a single
-   Node, and a group with no Node left can still hold instances. Attach no
+   Node, and a group with no Node left can still hold instances. Note any
+   group whose `Launch` is already suspended (its `SuspendedProcesses` in
+   `aws autoscaling describe-auto-scaling-groups`), so you leave it that way
+   afterwards. Attach no
    instance to a group, and wait until the second command prints `[]` for
    each, since a launch already under way can still add an instance. Machines
    launched before then still have to pass. If you start over, you can resume
-   `Launch` meanwhile, then suspend and wait again.
+   `Launch` on the groups you suspended meanwhile, then suspend and wait
+   again.
 
    ```sh
    aws autoscaling suspend-processes --auto-scaling-group-name GROUP --scaling-processes Launch
@@ -738,7 +743,7 @@ The limits after them say what the checks don't prove.
    it's gone, or once a new rollout targets it: start over.
 4. **Turn the Internal API's off.** Do this only once steps 2 and 3 pass. Once
    its Deployment has rolled out with no old replicas, resume `Launch` on each
-   group you suspended. A machine that joins after that can't fetch, so its
+   group you suspended, except those you noted as already suspended. A machine that joins after that can't fetch, so its
    node-manager accepts no assignment and its launches go unchecked, as before
    the setting existed.
 
