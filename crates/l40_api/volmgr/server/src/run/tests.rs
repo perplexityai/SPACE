@@ -752,7 +752,7 @@ fn accepts_and_validates_push_priority_bands_and_default() {
         )]
     );
 
-    let bands = ["100:4:4", "1000:2:2"]
+    let bands = ["100:4", "1000:2"]
         .into_iter()
         .map(|value| value.parse::<PushPriorityBand>().expect("parse push band"))
         .collect::<Vec<_>>();
@@ -763,8 +763,11 @@ fn accepts_and_validates_push_priority_bands_and_default() {
             PriorityBand::new(JobPriority::new(1_000), 2, 2),
         ]
     );
+    "100:0".parse::<PushPriorityBand>().unwrap_err();
+    "100:4:4".parse::<PushPriorityBand>().unwrap_err();
+    "100".parse::<PushPriorityBand>().unwrap_err();
 
-    let dup = ["100:4:4", "100:2:2"]
+    let dup = ["100:4", "100:2"]
         .into_iter()
         .map(|value| value.parse::<PushPriorityBand>().expect("parse push band"))
         .collect::<Vec<_>>();

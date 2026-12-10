@@ -96,12 +96,9 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_STREAM_WRITEBACK_BUDGET_BYTES)]
     stream_writeback_budget_bytes: u64,
 
-    /// Protected push capacity as MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS. Repeat for more bands.
+    /// Protected push execution concurrency as MIN_PRIORITY:CONCURRENCY. Repeat for more bands.
     /// When omitted, defaults to a foreground band reserving upload slots ahead of priority 0.
-    #[arg(
-        long = "push-priority-band",
-        value_name = "MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS"
-    )]
+    #[arg(long = "push-priority-band", value_name = "MIN_PRIORITY:CONCURRENCY")]
     push_priority_bands: Vec<PushPriorityBand>,
 
     /// Protected pull capacity as MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS. Repeat for more bands.

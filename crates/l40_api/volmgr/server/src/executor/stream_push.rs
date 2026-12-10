@@ -161,13 +161,13 @@ impl TransferExecutor {
         let producer = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(JobError::Retriable("stream upload cancelled during admission".into())),
-            permit = config.producers.acquire(self.codec_priority(job.priority)) => permit
+            permit = config.producers.acquire(self.push_codec_priority(job.priority)) => permit
                 .map_err(|_| JobError::Retriable("stream producer admission closed".into()))?,
         };
         let codec = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(JobError::Retriable("stream upload cancelled during admission".into())),
-            slot = self.acquire_codec_slot(job.priority) => slot?,
+            slot = self.acquire_push_codec_slot(job.priority) => slot?,
         };
         emit_transfer_phase_duration(
             &job.kind,

@@ -189,6 +189,12 @@ impl WorkerConfig {
         self
     }
 
+    /// Configure per-kind priority bands.
+    ///
+    /// Each band reserves `concurrency` executor slots that lower-priority work
+    /// cannot consume. `PriorityBand::active_jobs` is enforced at admission
+    /// only when the kind also configures [`Self::with_kind_active_job_limit`];
+    /// otherwise excess jobs buffer in SQLite and drain in priority order.
     pub fn with_kind_priority_bands(
         mut self,
         kind: impl Into<String>,

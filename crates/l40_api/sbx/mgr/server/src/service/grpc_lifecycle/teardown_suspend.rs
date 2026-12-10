@@ -1388,12 +1388,14 @@ impl SandboxManagerService {
                 None => match self
                     .enqueue_suspend_artifact_backup(
                         sandbox,
-                        backup.artifact.local_artifact_id,
-                        &backup.artifact.local_path,
-                        backup.format,
-                        backup.registration_generation(),
-                        earlier_upload_vouches,
-                        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        super::backup_submission::SuspendArtifactBackup {
+                            local_artifact_id: backup.artifact.local_artifact_id,
+                            snapshot_dir: &backup.artifact.local_path,
+                            format: backup.format,
+                            registration_generation: backup.registration_generation(),
+                            capture_vouched: earlier_upload_vouches,
+                            push_priority: pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        },
                     )
                     .await
                     .map_err(|error| {

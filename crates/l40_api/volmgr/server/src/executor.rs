@@ -1045,6 +1045,9 @@ pub struct TransferExecutor {
     /// Priority at or above which a job may draw on the codec reserve;
     /// `None` disables priority-aware admission.
     codec_priority_threshold: Option<JobPriority>,
+    /// Priority at or above which a push job may draw on the codec reserve;
+    /// `None` disables push priority-aware admission.
+    push_codec_priority_threshold: Option<JobPriority>,
     stream_writeback: Arc<StreamWritebackCoordinator>,
     stream_push: Option<StreamPushConfig>,
     shadow_staging_dir: PathBuf,
@@ -1079,9 +1082,14 @@ pub struct TransferExecutorConfig {
     /// added to it. Keep it small; `0` disables priority-aware admission.
     pub codec_priority_reserve: usize,
     /// Jobs at or above this priority may draw on the reserved codec
-    /// permits. `None` disables priority-aware admission (all jobs share
-    /// one pool). Derived from the lowest configured pull priority band.
+    /// permits for pulls and stream writeback. `None` disables pull
+    /// priority-aware admission. Derived from the lowest configured pull
+    /// priority band.
     pub codec_priority_threshold: Option<JobPriority>,
+    /// Push jobs at or above this priority may draw on the reserved codec and
+    /// stream-push producer permits. `None` disables push priority-aware
+    /// admission. Derived from the lowest configured push priority band.
+    pub push_codec_priority_threshold: Option<JobPriority>,
     /// Process-wide high watermark for streamed output bytes awaiting
     /// writeback and cache eviction. `0` uses
     /// [`DEFAULT_STREAM_WRITEBACK_BUDGET_BYTES`].
@@ -1113,12 +1121,15 @@ impl TransferExecutor {
         let codec_priority_threshold = config
             .codec_priority_threshold
             .filter(|_| codec.has_reserve());
+        let push_codec_priority_threshold = config
+            .push_codec_priority_threshold
+            .filter(|_| codec.has_reserve());
         let stream_writeback_budget_bytes = if config.stream_writeback_budget_bytes == 0 {
             DEFAULT_STREAM_WRITEBACK_BUDGET_BYTES
         } else {
             config.stream_writeback_budget_bytes
         };
-        let stream_push_priority_reserve = if codec_priority_threshold.is_some() {
+        let stream_push_priority_reserve = if push_codec_priority_threshold.is_some() {
             config.codec_priority_reserve
         } else {
             0
@@ -1136,6 +1147,7 @@ impl TransferExecutor {
             destination_pull_locks: Arc::new(KeyedLock::new()),
             codec,
             codec_priority_threshold,
+            push_codec_priority_threshold,
             stream_writeback: StreamWritebackCoordinator::new(
                 stream_writeback_budget_bytes,
                 stream_writeback_priority_threshold,
@@ -1189,7 +1201,11 @@ impl TransferExecutor {
         if input_bytes < CODEC_ADMISSION_MIN_INPUT_BYTES {
             return Ok(None);
         }
-        self.acquire_codec_permit(priority).await.map(Some)
+        self.codec
+            .acquire(self.push_codec_priority(priority))
+            .await
+            .map(Some)
+            .map_err(codec_admission_closed)
     }
 
     /// Admit one CPU-bound decode pass. Decode work scales with the
@@ -1228,6 +1244,17 @@ impl TransferExecutor {
         }
     }
 
+    fn push_codec_priority(&self, priority: JobPriority) -> CodecPriority {
+        if self
+            .push_codec_priority_threshold
+            .is_some_and(|threshold| priority >= threshold)
+        {
+            CodecPriority::High
+        } else {
+            CodecPriority::Normal
+        }
+    }
+
     /// Acquire one codec permit, respecting the priority reservation.
     async fn acquire_codec_permit(&self, priority: JobPriority) -> Result<CodecPermit, JobError> {
         self.codec
@@ -1236,11 +1263,11 @@ impl TransferExecutor {
             .map_err(codec_admission_closed)
     }
 
-    /// [`Self::acquire_codec_permit`] for a pass that lends its permit while
-    /// it cannot run (see [`CodecSlot`]).
-    async fn acquire_codec_slot(&self, priority: JobPriority) -> Result<CodecSlot, JobError> {
+    /// Acquire one codec slot for a push pass that lends its permit while it
+    /// cannot run (see [`CodecSlot`]).
+    async fn acquire_push_codec_slot(&self, priority: JobPriority) -> Result<CodecSlot, JobError> {
         self.codec
-            .acquire_slot(self.codec_priority(priority))
+            .acquire_slot(self.push_codec_priority(priority))
             .await
             .map_err(codec_admission_closed)
     }

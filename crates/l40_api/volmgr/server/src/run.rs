@@ -65,7 +65,10 @@ const VOLMGR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 #[derive(Clone, Copy, Debug)]
 pub struct PullPriorityBand(pub PriorityBand);
 
-/// A `MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS` push capacity band.
+/// A `MIN_PRIORITY:CONCURRENCY` push capacity band.
+///
+/// Push kinds buffer background work in SQLite without an active-job rejection
+/// cap, so push bands configure protected execution concurrency only.
 #[derive(Clone, Copy, Debug)]
 pub struct PushPriorityBand(pub PriorityBand);
 
@@ -78,6 +81,18 @@ pub fn default_push_priority_bands() -> Vec<PushPriorityBand> {
         DEFAULT_FOREGROUND_PUSH_CONCURRENCY,
         DEFAULT_FOREGROUND_PUSH_CONCURRENCY,
     ))]
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParsePushPriorityBandError {
+    #[error("expected MIN_PRIORITY:CONCURRENCY")]
+    InvalidFormat,
+    #[error("invalid minimum priority")]
+    MinPriority(#[source] std::num::ParseIntError),
+    #[error("invalid concurrency")]
+    Concurrency(#[source] std::num::ParseIntError),
+    #[error("concurrency must be greater than zero")]
+    ZeroConcurrency,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -146,10 +161,29 @@ impl FromStr for PullPriorityBand {
 }
 
 impl FromStr for PushPriorityBand {
-    type Err = ParsePullPriorityBandError;
+    type Err = ParsePushPriorityBandError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        parse_priority_band(value).map(Self)
+        let mut parts = value.split(':');
+        let (Some(min_priority), Some(concurrency), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ParsePushPriorityBandError::InvalidFormat);
+        };
+        let min_priority = min_priority
+            .parse()
+            .map_err(ParsePushPriorityBandError::MinPriority)?;
+        let concurrency = concurrency
+            .parse()
+            .map_err(ParsePushPriorityBandError::Concurrency)?;
+        if concurrency == 0 {
+            return Err(ParsePushPriorityBandError::ZeroConcurrency);
+        }
+        Ok(Self(PriorityBand::new(
+            JobPriority::new(min_priority),
+            concurrency,
+            concurrency,
+        )))
     }
 }
 
@@ -457,13 +491,10 @@ pub async fn run(
 ) -> Result<(), RunVolmgrError> {
     let push_priority_bands = validate_push_priority_bands(&config.push_priority_bands)?;
     let pull_priority_bands = validate_pull_priority_bands(&config.pull_priority_bands)?;
-    // Jobs at or above the lowest configured band are "protected"; they may
-    // draw on the reserved codec permits. No bands => no protection.
-    let codec_priority_threshold = pull_priority_bands
-        .iter()
-        .chain(push_priority_bands.iter())
-        .map(|band| band.min_priority)
-        .min();
+    // Keep pull and push codec priority thresholds independent so push bands
+    // never alter pull codec or stream-writeback reserve eligibility.
+    let codec_priority_threshold = pull_priority_bands.first().map(|band| band.min_priority);
+    let push_codec_priority_threshold = push_priority_bands.first().map(|band| band.min_priority);
 
     if let Some(parent) = std::path::Path::new(SERVICE_MUTEX_PATH).parent() {
         std::fs::create_dir_all(parent).map_err(|source| {
@@ -549,6 +580,7 @@ pub async fn run(
                 codec_concurrency: config.codec_concurrency,
                 codec_priority_reserve: config.codec_priority_reserve,
                 codec_priority_threshold,
+                push_codec_priority_threshold,
                 stream_writeback_budget_bytes: config.stream_writeback_budget_bytes,
                 static_credentials,
             },

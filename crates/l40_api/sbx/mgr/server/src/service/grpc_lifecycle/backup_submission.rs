@@ -4,6 +4,15 @@
 
 use super::*;
 
+pub(super) struct SuspendArtifactBackup<'a> {
+    pub(super) local_artifact_id: LocalArtifactId,
+    pub(super) snapshot_dir: &'a str,
+    pub(super) format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
+    pub(super) registration_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    pub(super) capture_vouched: bool,
+    pub(super) push_priority: i32,
+}
+
 /// Sidecar metadata of the suspend capture `local_artifact_id`, which this
 /// host takes, so it records this host's CPU as the capture CPU.
 pub(super) fn suspend_artifact_metadata(
@@ -835,28 +844,32 @@ impl SandboxManagerService {
         };
         self.enqueue_suspend_artifact_backup(
             sandbox,
-            local_artifact_id,
-            snapshot_dir,
-            format,
-            node_local_registration_generation(sandbox),
-            // The current execution just took this capture.
-            true,
-            push_priority,
+            SuspendArtifactBackup {
+                local_artifact_id,
+                snapshot_dir,
+                format,
+                registration_generation: node_local_registration_generation(sandbox),
+                // The current execution just took this capture.
+                capture_vouched: true,
+                push_priority,
+            },
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn enqueue_suspend_artifact_backup(
         &self,
         sandbox: &crate::db::SandboxRow,
-        local_artifact_id: LocalArtifactId,
-        snapshot_dir: &str,
-        format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
-        registration_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
-        capture_vouched: bool,
-        push_priority: i32,
+        request: SuspendArtifactBackup<'_>,
     ) -> Result<SubmitSuspendSnapshotOutcome, ArtifactBackupSubmissionError> {
+        let SuspendArtifactBackup {
+            local_artifact_id,
+            snapshot_dir,
+            format,
+            registration_generation,
+            capture_vouched,
+            push_priority,
+        } = request;
         let request_override = match self.resolve_org_snapshot_upload_config(&sandbox.id).await {
             OrgSnapshotConfigResolution::Resolved(config) => Some(config),
             OrgSnapshotConfigResolution::Absent
