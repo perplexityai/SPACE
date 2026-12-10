@@ -24,7 +24,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -13440,6 +13440,26 @@ def _kube_node_name(value: str) -> str:
         raise ValueError(f"refusing kube node name {value!r}")
     return value
 
+
+DEFAULT_ECW_CLIENT_ID = "space-smoke"
+ECW_CLIENT_ID_ENV = "SPACE_SMOKE_CLIENT_ID"
+
+
+class _UnsetClientId:
+    pass
+
+
+_UNSET_CLIENT_ID = _UnsetClientId()
+
+
+def _default_ecw_client_id() -> str | None:
+    raw = os.environ.get(ECW_CLIENT_ID_ENV)
+    if raw is None:
+        return DEFAULT_ECW_CLIENT_ID
+    stripped = raw.strip()
+    return stripped or None
+
+
 @dataclass(frozen=True)
 class EcwConfig:
     api_key: str
@@ -13448,23 +13468,43 @@ class EcwConfig:
     api_host: str | None = None
     data_plane_url: str | None = None
     data_plane_domain: str | None = None
+    client_id: str | None = field(default_factory=_default_ecw_client_id)
 
-    def sdk_options(self) -> dict[str, Any]:
+    def _resolved_client_id(
+        self, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> str | None:
+        raw = self.client_id if isinstance(client_id, _UnsetClientId) else client_id
+        if raw is None:
+            return None
+        stripped = raw.strip()
+        return stripped or None
+
+    def sdk_options(
+        self, *, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> dict[str, Any]:
         options: dict[str, Any] = {
             "api_key": self.api_key,
             "domain": self.domain,
         }
         if self.api_url is not None:
             options["api_url"] = self.api_url.rstrip("/")
+        headers: dict[str, str] = {}
         if self.api_host is not None:
-            options["headers"] = {"Host": self.api_host}
+            headers["Host"] = self.api_host
+        resolved_client_id = self._resolved_client_id(client_id)
+        if resolved_client_id is not None:
+            headers["X-Client-ID"] = resolved_client_id
+        if headers:
+            options["headers"] = headers
         return options
 
     def api_endpoint(self, path: str) -> str:
         base_url = self.api_url or f"https://api.{self.domain}"
         return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
-    def api_headers(self) -> dict[str, str]:
+    def api_headers(
+        self, *, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "space-smoke/0.1",
@@ -13472,6 +13512,9 @@ class EcwConfig:
         }
         if self.api_host is not None:
             headers["Host"] = self.api_host
+        resolved_client_id = self._resolved_client_id(client_id)
+        if resolved_client_id is not None:
+            headers["X-Client-ID"] = resolved_client_id
         return headers
 
 
@@ -14325,15 +14368,14 @@ class EcwSdk:
         path: str,
         body: Mapping[str, object] | None,
         *,
-        client_id: str,
+        client_id: str | None,
         timeout: float,
         gate: Callable[[], None] | None = None,
         api_url: str | None = None,
     ) -> LimiterProbeOutcome:
         """One raw request for `client_id`, classified with its Retry-After and body."""
 
-        headers = dict(self.config.api_headers())
-        headers["x-client-id"] = client_id
+        headers = self.config.api_headers(client_id=client_id)
         data = None
         if body is None:
             headers.pop("Content-Type", None)
