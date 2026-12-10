@@ -893,6 +893,7 @@ async fn requeues_and_redrives_are_fenced_and_write_no_delivery_state() -> TestR
     .await?;
 
     let expired = lease(&db.pool, rollout, 1).await?.remove(0);
+    assert!(start_handling(&mut *db.pool.acquire().await?, &expired).await?);
     assert_eq!(
         redrive_expired(&db.pool, rollout, 3).await?,
         RedriveReport::default()
@@ -914,6 +915,7 @@ async fn requeues_and_redrives_are_fenced_and_write_no_delivery_state() -> TestR
     let reclaimed = lease(&db.pool, rollout, 1).await?.remove(0);
     assert_eq!(reclaimed.attempts, 3);
     assert!(!requeue(&db.pool, &expired, &RELEASE).await?);
+    assert!(start_handling(&mut *db.pool.acquire().await?, &reclaimed).await?);
 
     lapse(&db.pool, rollout, node).await?;
     assert_eq!(
@@ -924,6 +926,198 @@ async fn requeues_and_redrives_are_fenced_and_write_no_delivery_state() -> TestR
         }
     );
     assert_eq!(delivery().await?, before);
+    Ok(())
+}
+
+/// Catches a handling stamp written under a token that no longer holds the
+/// item, or under a lapsed lease, which would charge a lapse its claimant
+/// never started on; a redrive that charges an issued lease whose handling
+/// never started, which fails a healthy target after `max_attempts` stopped
+/// ticks; a stamp from an earlier lease that still counts; and a redrive that
+/// takes a started lease back uncharged, which would retry forever a target
+/// whose handling crashes its controller.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lapse_is_charged_only_once_its_handling_started() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let rollout = rollout(&db.pool, "rolling").await?;
+    let nodes = online_nodes(&db.pool, 1).await?;
+    let node = nodes[0];
+    save_targets(&db.pool, rollout, &nodes).await?;
+    issue(&db.pool, rollout, node, 1, Some(-1.0)).await?;
+    let max_attempts = 2;
+    let requeued = RedriveReport {
+        requeued: 1,
+        failed: 0,
+    };
+
+    // Never started: taken back uncharged, past `max_attempts`.
+    for _ in 0..=max_attempts {
+        lease(&db.pool, rollout, 1).await?.remove(0);
+        lapse(&db.pool, rollout, node).await?;
+        assert_eq!(
+            redrive_expired(&db.pool, rollout, max_attempts).await?,
+            requeued
+        );
+        assert_eq!(
+            item(&db.pool, rollout, node).await?,
+            (0, Some(LEASE_EXPIRED.to_owned()))
+        );
+    }
+
+    // Fenced by the token and by the live lease.
+    let leased = lease(&db.pool, rollout, 1).await?.remove(0);
+    let forged = LeasedTarget {
+        lease_token: Uuid::now_v7(),
+        ..leased.clone()
+    };
+    let held = row(&db.pool, rollout, node).await?;
+    assert!(!start_handling(&mut *db.pool.acquire().await?, &forged).await?);
+    assert_eq!(row(&db.pool, rollout, node).await?, held);
+    lapse(&db.pool, rollout, node).await?;
+    let held = row(&db.pool, rollout, node).await?;
+    assert!(!start_handling(&mut *db.pool.acquire().await?, &leased).await?);
+    assert_eq!(row(&db.pool, rollout, node).await?, held);
+    assert_eq!(
+        redrive_expired(&db.pool, rollout, max_attempts).await?,
+        requeued
+    );
+    assert_eq!(item(&db.pool, rollout, node).await?.0, 0);
+
+    // A stamp from an earlier lease doesn't count for the next.
+    let started = lease(&db.pool, rollout, 1).await?.remove(0);
+    assert!(start_handling(&mut *db.pool.acquire().await?, &started).await?);
+    assert!(requeue(&db.pool, &started, &RELEASE).await?);
+    lease(&db.pool, rollout, 1).await?.remove(0);
+    lapse(&db.pool, rollout, node).await?;
+    assert_eq!(
+        redrive_expired(&db.pool, rollout, max_attempts).await?,
+        requeued
+    );
+    assert_eq!(item(&db.pool, rollout, node).await?.0, 0);
+
+    // Started: each lapse keeps its attempt, and the last fails the target.
+    for (attempts, report) in [
+        (1, requeued),
+        (
+            2,
+            RedriveReport {
+                requeued: 0,
+                failed: 1,
+            },
+        ),
+    ] {
+        let started = lease(&db.pool, rollout, 1).await?.remove(0);
+        assert!(start_handling(&mut *db.pool.acquire().await?, &started).await?);
+        assert_eq!(
+            redrive_expired(&db.pool, rollout, max_attempts).await?,
+            RedriveReport::default(),
+            "a live lease"
+        );
+        lapse(&db.pool, rollout, node).await?;
+        assert_eq!(
+            redrive_expired(&db.pool, rollout, max_attempts).await?,
+            report
+        );
+        assert_eq!(
+            item(&db.pool, rollout, node).await?,
+            (attempts, Some(LEASE_EXPIRED.to_owned()))
+        );
+    }
+    let phase = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT phase FROM firewall_rules_rollout_items
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(phase, "failed");
+    Ok(())
+}
+
+/// Catches a handling stamp that judges its lease on a clock read before it
+/// waits for the item row: a holder that only locks the row, as a reader
+/// `FOR SHARE` does, makes Postgres skip the recheck, so a lease that lapsed
+/// during the wait would be stamped, and its lapse charged.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lease_that_lapses_while_its_stamp_waits_is_not_stamped() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let rollout = rollout(&db.pool, "rolling").await?;
+    let nodes = online_nodes(&db.pool, 1).await?;
+    let node = nodes[0];
+    save_targets(&db.pool, rollout, &nodes).await?;
+    issue(&db.pool, rollout, node, 1, Some(-1.0)).await?;
+    let leased = lease(&db.pool, rollout, 1).await?.remove(0);
+    // Every connection is open before the lease's clock starts: the locker,
+    // the stamper, and, idle in the pool, the one that watches for waiters.
+    let mut locker = db.pool.acquire().await?;
+    let mut stamper = db.pool.acquire().await?;
+    drop(db.pool.acquire().await?);
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET lease_expires_at = clock_timestamp() + interval '1500 milliseconds'
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .execute(&mut *locker)
+    .await?;
+    // Only a lock: the row isn't changed under it.
+    let mut locker = sqlx::Connection::begin(&mut *locker).await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM firewall_rules_rollout_items
+         WHERE rollout_id = $1 AND node_id = $2
+         FOR SHARE"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .execute(&mut *locker)
+    .await?;
+    let stamping = tokio::spawn({
+        let leased = leased.clone();
+        async move { start_handling(&mut stamper, &leased).await }
+    });
+    wait_for_lock_waiters(&db.pool, 1).await?;
+    // Live once the stamp waits, so only a clock read after the wait refuses
+    // it.
+    assert!(
+        sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT lease_expires_at > clock_timestamp()
+             FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
+        ))
+        .bind(rollout)
+        .bind(node)
+        .fetch_one(&mut *locker)
+        .await?,
+        "the lease lapsed before the stamp was seen waiting"
+    );
+    // Past the expiry on the database's clock, still holding the lock.
+    sqlx::query(sql!(
+        "SELECT pg_sleep_until(lease_expires_at + interval '50 milliseconds')
+         FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .execute(&mut *locker)
+    .await?;
+    locker.commit().await?;
+    assert!(
+        !stamping.await??,
+        "the stamp marked a lease that lapsed while it waited"
+    );
+    let stamp = sqlx::query_scalar::<_, Option<Uuid>>(sql!(
+        "SELECT handling_token FROM firewall_rules_rollout_items
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stamp, None);
     Ok(())
 }
 
@@ -946,9 +1140,11 @@ async fn a_removed_nodes_last_lapse_leaves_its_target_pending() -> TestResult {
     for &node in &nodes {
         issue(&db.pool, rollout, node, 1, Some(-1.0)).await?;
     }
-    assert_eq!(nodes_of(&lease(&db.pool, rollout, 5).await?), nodes);
-    for &node in &nodes {
-        lapse(&db.pool, rollout, node).await?;
+    let leased = lease(&db.pool, rollout, 5).await?;
+    assert_eq!(nodes_of(&leased), nodes);
+    for target in &leased {
+        assert!(start_handling(&mut *db.pool.acquire().await?, target).await?);
+        lapse(&db.pool, rollout, target.node_id).await?;
     }
     sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
         .bind(deleted)
@@ -1006,6 +1202,8 @@ async fn only_a_live_lease_fails_its_target() -> TestResult {
     let held = row(&db.pool, rollout, node).await?;
     assert!(!fail_target(&db.pool, &forged, "superseded").await?);
     assert_eq!(row(&db.pool, rollout, node).await?, held);
+    // Started, so the lapse keeps its attempt.
+    assert!(start_handling(&mut *db.pool.acquire().await?, &lapsed).await?);
     lapse(&db.pool, rollout, node).await?;
     let held = row(&db.pool, rollout, node).await?;
     assert!(!fail_target(&db.pool, &lapsed, "superseded").await?);

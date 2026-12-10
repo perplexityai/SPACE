@@ -125,8 +125,9 @@ pub(crate) async fn lock_leased_item(
     ))
 }
 
-/// Take the lease handoff lock shared, as every writer under a lease does; a
-/// claim takes it exclusively.
+/// Take the lease handoff lock shared, as issuance, a check and renewal do
+/// under a lease; a claim takes it exclusively. Bookkeeping that writes only
+/// the item, a handling stamp, requeue or failure, doesn't take it.
 pub(crate) async fn share_handoff(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query(sql!(
         "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"

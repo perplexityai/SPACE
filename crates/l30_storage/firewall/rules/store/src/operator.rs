@@ -241,8 +241,8 @@ async fn check_canary(
     rollout_id: RolloutId,
     header: &Header,
 ) -> Result<Result<(), PhaseRefusal>, DbError> {
-    // Shared: a requeue, failure or redrive waits, and nothing else writes an item
-    // without the rollout row.
+    // Shared: a requeue, failure, redrive or handling stamp waits, and nothing
+    // else writes an item without the rollout row.
     let issued = sqlx::query_as::<_, (NodeId, bool, Option<i64>)>(sql!(
         "SELECT node_id, phase = $2, issued_assignment_generation
          FROM firewall_rules_rollout_items

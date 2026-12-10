@@ -785,8 +785,9 @@ async fn a_trigger_held_while_a_check_asks_is_waited_on() -> TestResult {
 /// Catches a paused rollout that's redriven or leased; a lapsed claim of a
 /// controller that died before issuing that's never taken back, or charged,
 /// which at `max_attempts` fails a target never issued and holds the rest;
-/// a target issued twice after one died after issuing; and a lapsed check
-/// not failed at the config's `max_attempts`.
+/// a target issued twice after one died after issuing; a lapsed check whose
+/// handling started not failed at the config's `max_attempts`; and one it
+/// never reached charged.
 #[tokio::test(flavor = "current_thread")]
 async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -839,7 +840,8 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
     assert!(after.items.iter().all(|item| item.lease_token.is_none()));
     assert_eq!(after.items[0].attempts, 0, "{unissued} kept a charge");
 
-    // The dead controller's checks, lapsed on their first attempt.
+    // The dead controller's checks, lapsed on their first attempt: it died
+    // handling the first, in lease order, before it reached the second.
     make_checks_due(&db.pool, rollout).await?;
     let leased = lease_targets(
         &mut *db.pool.acquire().await?,
@@ -849,17 +851,25 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
         LEASE_SCAN,
     )
     .await?;
-    assert_eq!(leased.len(), 2, "{leased:?}");
+    let order: Vec<_> = leased.iter().map(|target| target.node_id).collect();
+    assert_eq!(order, [unissued, issued]);
+    assert!(start_handling(&mut *db.pool.acquire().await?, &leased[0]).await?);
     for node in [unissued, issued] {
         lapse(&db.pool, rollout, node).await?;
     }
-    assert_eq!(tick_with(&db.pool, &config).await?, []);
-    for node in [unissued, issued] {
-        assert_eq!(
-            schedule(&db.pool, node).await?,
-            ("failed".to_owned(), 1, false, true)
-        );
+    // The unreached one is taken back uncharged, and checked again.
+    match steps(&tick_with(&db.pool, &config).await?).as_slice() {
+        [(node, Step::Check(Check::Asked(_)))] if *node == issued => {}
+        other => panic!("the unreached check wasn't checked again: {other:?}"),
     }
+    assert_eq!(
+        schedule(&db.pool, unissued).await?,
+        ("failed".to_owned(), 1, false, true)
+    );
+    assert_eq!(
+        schedule(&db.pool, issued).await?,
+        ("pending".to_owned(), 0, true, false)
+    );
     Ok(())
 }
 
@@ -984,5 +994,143 @@ async fn a_failed_item_holds_new_first_assignments() -> TestResult {
         ("pending".to_owned(), 0, false, false)
     );
     assert_eq!(tick_with(&db.pool, &config).await?, []);
+    Ok(())
+}
+
+/// The round a check asked or waits on, from either step.
+fn pending_round(step: &Step) -> PendingRound {
+    match step {
+        Step::Check(Check::Asked(round) | Check::Waiting(Wait::Answer(round))) => *round,
+        other => panic!("no round pending: {other:?}"),
+    }
+}
+
+/// Catches a lapse that charges a check its tick never reached: a tick that
+/// claims several checks and stops after handling the first leaves the rest
+/// to lapse, and `max_attempts` such stops would fail a healthy target with
+/// `LEASE_EXPIRED`, holding the failure gate and completion.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_a_stopped_tick_never_reached_is_taken_back_uncharged() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (rollout, nodes) = targets(&db.pool, "rolling", 2).await?;
+    let (reached, unreached) = (nodes[0], nodes[1]);
+    assert_eq!(tick_once(&db.pool).await?.len(), 2, "issued");
+    for stop in 0..CONFIG.policy.max_attempts {
+        make_checks_due(&db.pool, rollout).await?;
+        {
+            // The stopped tick: it claimed both, handled the first as a tick
+            // does, and stopped before the second.
+            let mut conn = db.pool.acquire().await?;
+            let leased = lease_targets(&mut conn, rollout, 2, CONFIG.lease, LEASE_SCAN).await?;
+            assert_eq!(
+                leased.iter().map(|t| t.node_id).collect::<Vec<_>>(),
+                [reached, unreached],
+                "stop {stop}"
+            );
+            let checked = check_target(
+                &mut conn,
+                &leased[0],
+                CONFIG.manager_epoch,
+                &CONFIG.policy,
+                &mut FirewallWakeup,
+            )
+            .await?;
+            end(&mut conn, &leased[0], &Step::Check(checked), &CONFIG).await?;
+        }
+        lapse(&db.pool, rollout, unreached).await?;
+        // The next tick redrives it and checks it; it waits on its node.
+        let handled = steps(&tick_once(&db.pool).await?);
+        assert_eq!(handled.len(), 1, "stop {stop}: {handled:?}");
+        assert_eq!(handled[0].0, unreached, "stop {stop}");
+        pending_round(&handled[0].1);
+        let (phase, attempts, _, _) = schedule(&db.pool, unreached).await?;
+        assert_eq!(
+            (phase.as_str(), attempts),
+            ("pending", 0),
+            "stop {stop} charged the unreached check"
+        );
+    }
+    // Both still prove, and the rollout completes.
+    make_checks_due(&db.pool, rollout).await?;
+    for (node, step) in steps(&tick_once(&db.pool).await?) {
+        answer(&db.pool, node, pending_round(&step), SlotOutcome::Verified).await?;
+    }
+    make_checks_due(&db.pool, rollout).await?;
+    let proved = steps(&tick_once(&db.pool).await?);
+    assert!(
+        proved
+            .iter()
+            .all(|(_, step)| matches!(step, Step::Check(Check::Done { .. }))),
+        "{proved:?}"
+    );
+    assert_eq!(proved.len(), 2, "{proved:?}");
+    assert_eq!(snapshot(&db.pool).await?.rollouts[0].0, "completed");
+    Ok(())
+}
+
+/// Catches a check whose handling keeps stopping the controller, crash or
+/// shutdown, taken back uncharged every time, which would retry it forever:
+/// stamped, its lapses are charged, and it fails at `max_attempts` with
+/// `LEASE_EXPIRED`, in canary as in rolling.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_whose_handling_keeps_stopping_the_tick_fails() -> TestResult {
+    for phase in ["canary", "rolling"] {
+        // The tick's, the lock holder's and the waiter count's.
+        let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+            return Ok(());
+        };
+        let (rollout, nodes) = targets(&db.pool, phase, 1).await?;
+        let node = nodes[0];
+        match steps(&tick_once(&db.pool).await?).as_slice() {
+            [(issued, Step::Issue(Issuance::Issued(_)))] if *issued == node => {}
+            other => panic!("{phase}: not issued: {other:?}"),
+        }
+        for stop in 0..CONFIG.policy.max_attempts {
+            make_checks_due(&db.pool, rollout).await?;
+            // Stops the check after its stamp: it waits on the assignment
+            // row, and the tick is dropped there, as on shutdown.
+            let mut holder = db.pool.begin().await?;
+            sqlx::query(sql!(
+                "SELECT 1 FROM firewall_rules_node_assignments WHERE node_id = $1 FOR UPDATE"
+            ))
+            .bind(node)
+            .execute(&mut *holder)
+            .await?;
+            let ticking = tokio::spawn({
+                let pool = db.pool.clone();
+                async move { tick(&pool, &CONFIG, || None).await }
+            });
+            wait_for_lock_waiters(&db.pool, 1).await?;
+            ticking.abort();
+            assert!(ticking.await.is_err_and(|error| error.is_cancelled()));
+            holder.rollback().await?;
+            lapse(&db.pool, rollout, node).await?;
+            let (item_phase, attempts, _, _) = schedule(&db.pool, node).await?;
+            assert_eq!(
+                (item_phase.as_str(), attempts),
+                ("in_flight", i64::try_from(stop + 1)?),
+                "{phase}: stop {stop}"
+            );
+        }
+        assert_eq!(tick_once(&db.pool).await?, [], "{phase}");
+        let failed: (String, i64, Option<String>) = sqlx::query_as(sql!(
+            "SELECT phase, attempts, last_error FROM firewall_rules_rollout_items
+             WHERE node_id = $1"
+        ))
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            failed,
+            (
+                "failed".to_owned(),
+                i64::try_from(CONFIG.policy.max_attempts)?,
+                Some(pplx_space_firewall_rules_store::LEASE_EXPIRED.to_owned())
+            ),
+            "{phase}"
+        );
+    }
     Ok(())
 }

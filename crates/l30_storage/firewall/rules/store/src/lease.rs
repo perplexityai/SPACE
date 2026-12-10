@@ -33,10 +33,14 @@
 //! claim, under the header lock, takes a slot; rolling issuance shares that
 //! lock, so no claim sees a lease lapse that a committing stamp found live.
 //!
-//! A check lease spends an attempt, so repeated lapses can redrive an issued
-//! canary to failed, unless its node is removed, as [`fail_target`] can fail
-//! it. The pin then holds the rollout in canary, and with no failure budget it
-//! never pauses on its own.
+//! A claim spends an attempt. A lapse keeps it only for a check whose
+//! handling started ([`start_handling`]): a target whose handling crashes the
+//! controller every time still fails at `max_attempts`, while one a stopped
+//! tick claimed but never reached gets its attempt back, as an unissued one
+//! does. So repeated lapses of handled checks can redrive an issued canary to
+//! failed, unless its node is removed, as [`fail_target`] can fail it. The pin
+//! then holds the rollout in canary, and with no failure budget it never
+//! pauses on its own.
 //!
 //! Rolling has no failure budget. The rolling driver's gate is a failure hold:
 //! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
@@ -685,6 +689,57 @@ impl RenewStore for Renewing<'_, '_> {
     }
 }
 
+/// Record that the caller is starting to handle `target`, so a lapse of this
+/// lease is charged ([`redrive_expired`]). The committed stamp is the
+/// boundary: it commits before this returns, so it lands before the handling
+/// it marks begins, and a lapse after it is charged even if the caller
+/// stopped before its handling ran, which no mark made ahead of the handling
+/// can avoid. `conn` must not be in a transaction. Fenced by the live lease,
+/// judged on the database clock once the item's lock is held: `false` when
+/// the token no longer holds the item or its lease has lapsed, and then
+/// nothing changes. That alone doesn't make a lapse uncharged: an earlier
+/// stamp under the same token, one that committed or whose outcome the
+/// caller never learned, still charges it; only an unstamped lapse gets its
+/// attempt back. It locks only the item row and writes only its stamp, which
+/// bumps the item's `updated_at` through its trigger, and which a later lease
+/// of the item leaves stale without clearing it.
+pub async fn start_handling(
+    conn: &mut PgConnection,
+    target: &LeasedTarget,
+) -> Result<bool, DbError> {
+    let mut tx = conn
+        .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
+        .await?;
+    let started = stamp(&mut tx, target).await;
+    end_transaction(tx, started.map_err(DbError::from)).await
+}
+
+async fn stamp(tx: &mut PgConnection, target: &LeasedTarget) -> Result<bool, sqlx::Error> {
+    // Locked before the lease is judged, as renewal does: an update that
+    // waited on a row another transaction only locked, as a `FOR SHARE`
+    // reader does, isn't rechecked, so it would stamp on a clock read before
+    // the wait. A redrive that commits first leaves no lease to stamp; one
+    // that waits on this row finds the stamp and charges the lease.
+    leased_item::lock_item(tx, target.rollout_id, target.node_id).await?;
+    let started = sqlx::query(sql!(
+        "UPDATE firewall_rules_rollout_items
+         SET handling_token = lease_token
+         WHERE rollout_id = $1
+           AND node_id = $2
+           AND phase = $4
+           AND lease_token = $3
+           AND lease_expires_at > clock_timestamp()"
+    ))
+    .bind(target.rollout_id)
+    .bind(target.node_id)
+    .bind(target.lease_token)
+    .bind(ItemPhase::InFlight.as_str())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    Ok(started == 1)
+}
+
 /// How a lease ends without finishing its target. `error` becomes the item's
 /// `last_error`, `None` clearing it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -814,14 +869,17 @@ pub async fn fail_target(
 }
 
 /// Return `rollout_id`'s items whose leases lapsed on the database clock to
-/// pending, or fail issued ones leased `max_attempts` times, unless their
-/// node is removed: failed, it would hold completion for a node that will
-/// never answer, while pending on a removed node it's skipped. One whose node
-/// returns is leased again with its attempts spent. An unissued one
-/// gets its attempt back, as a release does: its claimant may never have
-/// started, as when a tick stops partway through its claim, and no node was
-/// assigned. Their old tokens no longer hold them. Issuance and scheduling
-/// are left as they are.
+/// pending, or fail issued ones leased `max_attempts` times whose lapsed
+/// lease started handling ([`start_handling`]), unless their node is
+/// removed: failed, it would hold completion for a node that will never
+/// answer, while pending on a removed node it's skipped. One whose node
+/// returns is leased again with its attempts spent. A lapsed lease whose
+/// handling started keeps its attempt: its claimant may have crashed on it.
+/// Any other gets its attempt back, as a release does: an unissued one, or an
+/// issued one whose stamp is missing or from an earlier lease, as when a tick
+/// stops before it reaches every target it claimed, or a controller that
+/// doesn't stamp held it. Their old tokens no longer hold them. Issuance and
+/// scheduling are left as they are.
 pub async fn redrive_expired(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
@@ -843,13 +901,18 @@ async fn redrive(
             "UPDATE firewall_rules_rollout_items
          SET phase = CASE
                  WHEN issued_at IS NOT NULL
+                      AND handling_token = lease_token
                       AND attempts >= $2
                       AND NOT {removed}
                      THEN $3
                  ELSE $4
              END,
-             attempts = CASE WHEN issued_at IS NULL THEN GREATEST(attempts - 1, 0)
-                             ELSE attempts END,
+             attempts = CASE
+                 WHEN issued_at IS NOT NULL
+                      AND handling_token = lease_token
+                     THEN attempts
+                 ELSE GREATEST(attempts - 1, 0)
+             END,
              last_error = $5,
              lease_token = NULL,
              lease_expires_at = NULL
