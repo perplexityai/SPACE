@@ -47,10 +47,10 @@ jobs:
           if [[ -n "$(bazel query 'kind(".*_test", //...)')" ]]; then
             bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/test.profile.gz --test_output=errors //...
           fi
-          # Pass files explicitly; buildifier 8.2.1's -r skips *.BUILD.bazel.
-          find "$PWD" -path "$PWD/bazel-*" -prune -o -path "$PWD/.git" -prune -o -type f \( -name '*.bazel' -o -name '*.bzl' -o -name BUILD -o -name WORKSPACE \) -print0 |
-            xargs -0 bazel run @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix
-          git diff --exit-code -- '*.bazel' '*.bzl'
+          bazel build @buildifier_prebuilt//:buildifier
+          BUILDIFIER=$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n1)
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
