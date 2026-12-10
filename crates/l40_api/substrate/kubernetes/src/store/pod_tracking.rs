@@ -36,7 +36,6 @@ const REVOKED_POD_MAX_ENTRIES: usize = 16_384;
 #[derive(Clone, Copy)]
 enum GenerationCleanupGuard<'a> {
     Unchecked,
-    PreserveRoutedOrTerminalState,
     CreatedPod((&'a PodUid, Ts)),
     MissingPod(&'a ActiveExecutionStatusRow, Option<&'a str>),
     Revoked((Option<&'a str>, Ts), Option<Uuid>),
@@ -656,32 +655,6 @@ impl K8sStore {
         .map(PodTrackingCleanup::retired)
     }
 
-    pub(crate) async fn forget_pod_tracking_after_revoked_materialization(
-        &self,
-        sandbox_id: SandboxId,
-        generation: i64,
-        cause: PodTrackingCleanupCause,
-    ) -> Result<bool, SubstrateError> {
-        let guard = match cause {
-            PodTrackingCleanupCause::ExplicitTeardown => {
-                GenerationCleanupGuard::PreserveRoutedOrTerminalState
-            }
-            PodTrackingCleanupCause::MissingPodObservation => GenerationCleanupGuard::Unchecked,
-        };
-        self.finish_execution_and_clear_pod_tracking_if_generation(
-            sandbox_id,
-            generation,
-            None,
-            guard,
-            "forgotten",
-            StartedSuspendRecoveryOperation::TerminalPodCleanup,
-            cause,
-            PlacementClock::Bump,
-        )
-        .await
-        .map(PodTrackingCleanup::retired)
-    }
-
     pub(crate) async fn backfill_missing_pod_uid_at(
         &self,
         sandbox_id: SandboxId,
@@ -937,9 +910,14 @@ impl K8sStore {
                     .active_execution_row(&mut tx, id)
                     .await?
                     .filter(|r| r.generation == g);
-                if er
+                let u_eq = p
                     .as_ref()
-                    .is_some_and(|r| keeps_revoked_execution_state(&lc, r.state))
+                    .and_then(|p| normalize_pod_uid(p.pod_uid.as_deref()))
+                    == Some(u0);
+                if u_eq
+                    && er
+                        .as_ref()
+                        .is_some_and(|r| keeps_revoked_execution_state(&lc, r.state))
                 {
                     false
                 } else {
@@ -1112,34 +1090,6 @@ impl K8sStore {
             Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
             Option<String>,
         )> = None;
-
-        use SandboxLifecycle::{Deleting, Failed, Quarantined, Stopped, Stopping, Suspended};
-        use pplx_space_sandbox_store::StoredSandboxLifecycle as StoredLc;
-        let parsed_lc = lifecycle.parse::<StoredLc>();
-        if matches!(
-            cleanup_guard,
-            GenerationCleanupGuard::PreserveRoutedOrTerminalState
-        ) && !matches!(
-            parsed_lc,
-            Ok(StoredLc::Deleted | StoredLc::Live(Deleting | Quarantined | Failed))
-        ) {
-            let locked_pod = self
-                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
-                .await?;
-            let exec_state =
-                Self::lock_active_execution_state_in(&mut tx, sandbox_id, generation).await?;
-            let is_susp = exec_state == Some(ActiveExecutionState::Suspended);
-            let keep_susp = is_susp && matches!(lifecycle.as_str(), "suspending" | "suspended");
-            let routed = !matches!(
-                parsed_lc,
-                Ok(StoredLc::Live(Stopping | Stopped | Suspended))
-            ) && !is_susp
-                && locked_pod.is_some_and(|pod| pod.pod_uid.is_some() || pod.pod_ip.is_some());
-            if exec_state == Some(ActiveExecutionState::RecoveryFailed) || keep_susp || routed {
-                let _ = tx.rollback().await;
-                return Ok(PodTrackingCleanup::Unmatched);
-            }
-        }
 
         let mut activation_attempt_id = activation_attempt_id;
         if let GenerationCleanupGuard::CreatedPod((expected_uid, claim_ts)) = cleanup_guard {

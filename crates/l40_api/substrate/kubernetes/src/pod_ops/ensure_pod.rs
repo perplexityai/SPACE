@@ -477,6 +477,13 @@ impl KubernetesSubstrate {
             {
                 self.store.clear_revoked_pod(k.0, k.1, u);
             }
+            if !ok {
+                let m = format!(
+                    "sandbox {}'s revoked pod {} was not removed; retry",
+                    k.0, r.pod_name
+                );
+                return Err(SubstrateError::restore_in_flight(m));
+            }
             return Ok(true);
         } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
             &self.k8s,
@@ -1155,9 +1162,10 @@ impl KubernetesSubstrate {
                 }
             }
             let pin_state = existing_pod.as_ref().and_then(|existing| {
-                existing
-                    .has_required_source_pin()
-                    .then(|| scheduling_outcome_of(existing))
+                (!existing.is_deleting()
+                    && !existing.is_terminal()
+                    && existing.has_required_source_pin())
+                .then(|| scheduling_outcome_of(existing))
             });
             if let Some(cached_outcome) = pin_state {
                 // Trust a settled cached decision; otherwise re-observe with the
@@ -1178,6 +1186,12 @@ impl KubernetesSubstrate {
                 // A kept pod's upgrade is never re-driven: the successor would
                 // render it on a new pod under a decision that refused.
                 if outcome == Some(SchedulingOutcome::Unschedulable) && !runtime_upgrade_kept {
+                    if existing_pod
+                        .as_deref()
+                        .is_some_and(|p| p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
+                    {
+                        witness.state = UpgradePod::MayRun;
+                    }
                     // The re-drive replaces a pod an earlier activation
                     // created, so it's this activation's pod creation: the
                     // live cap checks it first, unless the pod has bound.
@@ -1192,19 +1206,24 @@ impl KubernetesSubstrate {
                     // itself re-verifies the pod with an authoritative GET
                     // before any teardown. Its successor renders the upgrade.
                     witness.unsent_fresh_pod = None;
-                    let redriven =
-                        Box::pin(self.redrive_unschedulable_restore_cross_node_recorded(
+                    let u = existing_pod.as_deref().and_then(SandboxPodView::uid);
+                    let src = (suspend_restore_source_node, u, suspend_restore_storage_uri);
+                    let who = (
+                        restore_lease_token,
+                        pod_client.as_ref(),
+                        runtime_upgrade.as_ref(),
+                    );
+                    let redriven = Box::pin(
+                        self.redrive_unschedulable_restore_cross_node_with_predecessor(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
                             &sandbox,
                             &claim,
                             claim_lifecycle,
-                            suspend_restore_source_node,
-                            suspend_restore_storage_uri,
-                            restore_lease_token,
-                            pod_client.as_ref(),
-                            runtime_upgrade.as_ref(),
-                        ))
-                        .await;
+                            src,
+                            who,
+                        ),
+                    )
+                    .await;
                     // A failed re-drive may have left its successor pod
                     // behind (an unconfirmed create, or a failed cleanup),
                     // so any re-drive error keeps the count rather than
@@ -1220,6 +1239,11 @@ impl KubernetesSubstrate {
                     match redriven {
                         RedriveOutcome::Redriven(cross_node_pod) => {
                             keep_live(live);
+                            if cross_node_pod
+                                .has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+                            {
+                                witness.state = UpgradePod::MayRun;
+                            }
                             let g = claim.row.generation;
                             let exp = cross_node_pod.uid().map(|u| {
                                 super::super::store::ExpectedExecutionPod(
@@ -1264,10 +1288,32 @@ impl KubernetesSubstrate {
                             );
                         }
                         // The pin bound after all (our verdict was stale) or a
-                        // concurrent re-drive already replaced it — fall through
-                        // to the normal existing-pod handling. No metric here:
-                        // whichever request created the live pod emits for it.
-                        RedriveOutcome::PodRetained { .. } => {}
+                        // concurrent re-drive already replaced it — its pod
+                        // metadata is persisted, so record node placement and
+                        // return. No metric here: whichever request created the
+                        // live pod emits for it.
+                        RedriveOutcome::PodRetained { pod, .. } => {
+                            keep_live(live);
+                            if pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                                witness.state = UpgradePod::MayRun;
+                            }
+                            let g = claim.row.generation;
+                            let exp = pod.uid().map(|u| {
+                                super::super::store::ExpectedExecutionPod(
+                                    g,
+                                    super::super::store::ExpectedPodFence(Some(u), None),
+                                    Some(u),
+                                )
+                            });
+                            self.remember_fenced_pod_node_placement(
+                                sandbox.id,
+                                &pod,
+                                exp,
+                                PlacementRetryDisposition::RetryConverges,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
                     }
                 }
                 // Scheduled: the pin landed after all — fall through to the
@@ -2375,17 +2421,26 @@ impl KubernetesSubstrate {
                 // with an authoritative GET before any teardown.
                 Some(SchedulingOutcome::Unschedulable) => {
                     witness.unsent_fresh_pod = None;
-                    match Box::pin(self.redrive_unschedulable_restore_cross_node_recorded(
-                        crate::metrics::sandbox::restore::RedrivePath::FreshCreate,
-                        &sandbox,
-                        &claim,
-                        claim_lifecycle,
+                    let src = (
                         suspend_restore_source_node,
+                        placement_pod.uid(),
                         suspend_restore_storage_uri,
+                    );
+                    let who = (
                         restore_lease_token,
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
-                    ))
+                    );
+                    match Box::pin(
+                        self.redrive_unschedulable_restore_cross_node_with_predecessor(
+                            crate::metrics::sandbox::restore::RedrivePath::FreshCreate,
+                            &sandbox,
+                            &claim,
+                            claim_lifecycle,
+                            src,
+                            who,
+                        ),
+                    )
                     .await?
                     {
                         RedriveOutcome::Redriven(cross_node_pod) => {
@@ -2406,11 +2461,12 @@ impl KubernetesSubstrate {
                         // pinned pod, so it is the one that emits below. A
                         // retained bound-on-source pod keeps the same-node
                         // sample.
-                        RedriveOutcome::PodRetained { cross_node } => {
+                        RedriveOutcome::PodRetained { pod, cross_node } => {
                             if cross_node && let Some(sample) = placement_sample.as_mut() {
                                 sample.placement = RestorePlacement::CrossNode;
                                 sample.pin = SourcePin::None;
                             }
+                            placement_pod = pod;
                         }
                         // Materialization ownership was lost mid-flight; the
                         // winner drives.

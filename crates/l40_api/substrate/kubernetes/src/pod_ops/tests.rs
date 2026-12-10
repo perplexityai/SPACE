@@ -162,14 +162,15 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
 
     // Absent -> fall through to the successor POST.
     assert_eq!(
-        classify_precondition_reread(None, Some("source-node")),
+        classify_precondition_reread(None, Some("source-node"), "uid-2"),
         PreconditionReread::Absent
     );
     // Bound on the source -> retain, same-node.
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(Some("source-node"), true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: false }
     );
@@ -177,7 +178,8 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(Some("other-node"), true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: true }
     );
@@ -185,32 +187,51 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, false, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: true }
     );
-    // Still required-pinned + Unschedulable -> retry with fresh identity,
-    // never retained (regression guard for the status-only RV bump).
+    // Still required-pinned + Unschedulable on the SAME UID -> retry with fresh
+    // identity, never retained (regression guard for the status-only RV bump).
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, true, true))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::RetryDelete {
             uid: "uid-2".to_string(),
             resource_version: "rv-2".to_string(),
         }
     );
-    // Still required-pinned but undecided -> also retry, never retained.
+    // Still required-pinned with an undecided verdict on the SAME UID -> defer
+    // without deleting in the state the initial check refuses.
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
-        PreconditionReread::RetryDelete {
-            uid: "uid-2".to_string(),
-            resource_version: "rv-2".to_string(),
-        }
+        PreconditionReread::Indeterminate
+    );
+    // Different UID while still required-pinned + unbound -> foreign successor,
+    // never retried against the foreign UID.
+    assert_eq!(
+        classify_precondition_reread(
+            Some(&SandboxPodView::from(pod(None, true, true))),
+            Some("source-node"),
+            "uid-1",
+        ),
+        PreconditionReread::ForeignPinned
+    );
+    assert_eq!(
+        classify_precondition_reread(
+            Some(&SandboxPodView::from(pod(None, true, false))),
+            Some("source-node"),
+            "uid-1",
+        ),
+        PreconditionReread::ForeignPinned
     );
     // Still required-pinned but the apiserver exposed no UID/RV to
     // precondition on -> Indeterminate, never Absent: deferring is
@@ -234,7 +255,8 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
                 Some("uid-2"),
                 None
             ))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Indeterminate,
         "a pinned, unbound pod missing its resourceVersion must defer, not POST a successor"
@@ -245,11 +267,37 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
                 None,
                 Some("rv-2")
             ))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Indeterminate,
         "a pinned, unbound pod missing its UID must defer, not POST a successor"
     );
+    let mut deleting = pod(Some("other-node"), false, false);
+    deleting.metadata.deletion_timestamp =
+        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+            k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+        ));
+    let mut failed = pod(None, false, false);
+    failed.status = Some(PodStatus {
+        phase: Some("Failed".to_string()),
+        ..Default::default()
+    });
+    let mut failed_pinned = pod(None, true, true);
+    failed_pinned.status = Some(PodStatus {
+        phase: Some("Failed".to_string()),
+        ..Default::default()
+    });
+    for non_live in [deleting, failed, failed_pinned] {
+        assert_eq!(
+            classify_precondition_reread(
+                Some(&SandboxPodView::from(non_live)),
+                Some("source-node"),
+                "uid-2",
+            ),
+            PreconditionReread::NonLive
+        );
+    }
 }
 
 #[test]

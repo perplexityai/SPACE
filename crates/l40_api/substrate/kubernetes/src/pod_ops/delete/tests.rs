@@ -200,9 +200,7 @@ async fn blocking_delete_if_uid_disambiguates_stale_predecessor_cached_before_de
 #[tokio::test]
 async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_executions() -> TestResult
 {
-    use crate::store::{
-        ExpectedExecutionPod, PlacementRetryDisposition, PodNodePlacement, PodTrackingCleanupCause,
-    };
+    use crate::store::{ExpectedExecutionPod, PlacementRetryDisposition, PodNodePlacement};
     use pplx_space_sandbox_test_fixtures::{insert_unplaced_k8s_sandbox, matrix::stored_lifecycle};
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let attr = pplx_space_substrate::ActivationClientAttribution::Disabled;
@@ -234,44 +232,14 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     let cu = cur_c.pod_uid.as_ref().map(|u| u.as_str());
     assert_eq!((did_p, cu), (true, Some("adopted-creating-uid")));
     let (dels, del_st) = (AtomicUsize::new(0).into(), AtomicUsize::new(409).into());
-    let get_p = Arc::new(std::sync::Mutex::new(None::<Pod>));
-    let adopt_on_get = Arc::new(std::sync::Mutex::new(None::<(SandboxId, i64, String)>));
-    let (d_seen, s_seen, g_seen, a_seen): (Arc<_>, Arc<_>, Arc<_>, Arc<_>) = (
-        Arc::clone(&dels),
-        Arc::clone(&del_st),
-        Arc::clone(&get_p),
-        Arc::clone(&adopt_on_get),
-    );
-    let st_get = store.clone();
-    let svc = service_fn(move |req: Request<Body>| {
-        let gp = (*req.method() == Method::GET)
-            .then(|| g_seen.lock().unwrap().take())
-            .flatten();
-        let ad = gp
-            .is_some()
-            .then(|| a_seen.lock().unwrap().take())
-            .flatten();
-        if *req.method() == Method::DELETE {
+    let (d_seen, s_seen): (Arc<_>, Arc<_>) = (Arc::clone(&dels), Arc::clone(&del_st));
+    let (k8s_c, _) = crate::test_fixtures::scripted_kube_client(move |req| {
+        if req.method == Method::DELETE {
             d_seen.fetch_add(1, Ordering::SeqCst);
         }
         let code = StatusCode::from_u16(s_seen.load(Ordering::SeqCst) as u16).unwrap();
-        let st_get = st_get.clone();
-        async move {
-            if let Some(p) = gp {
-                if let Some((s, g, u)) = ad {
-                    st_get
-                        .persist_pod_metadata(s, g, Some(&u), Some("10.244.0.8"), None)
-                        .await
-                        .unwrap();
-                }
-                let v = serde_json::to_value(p).unwrap();
-                return Ok::<_, std::convert::Infallible>(json_response(StatusCode::OK, v));
-            }
-            let body = serde_json::json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": code.as_u16()});
-            Ok(json_response(code, body))
-        }
+        crate::test_fixtures::kube_status(code, "Failure")
     });
-    let k8s_c = Client::new(svc, "space");
     let sub = substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), k8s_c, 8080, None);
     let vf = |name: &str, uid: &str| SandboxPodView::from(pod_with_uid(name, uid));
     let has_r =
@@ -301,30 +269,7 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     let tv1 = vf(&tr.pod_name, "terminal-uid-1");
     assert!(del_m!(sbx_r, &tr, Some(&tv1), false).await?);
     assert!(is_cont(del_m!(sbx_r, &tr, Some(&tv1), true).await));
-    let cause = PodTrackingCleanupCause::ExplicitTeardown;
-    macro_rules! del_f {
-        ($s:expr, $n:expr, $g:expr) => {
-            sub.delete_pod_and_forget_tracking($s, $n, $g, cause)
-        };
-    }
-    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "terminal-uid-1"));
-    del_f!(sbx_r, &tr.pod_name, g_r).await?;
-    let rf = store
-        .forget_pod_tracking_after_revoked_materialization(sbx_r, g_r, cause)
-        .await?;
-    assert_eq!((rf, del_cnt(), has_r(sbx_r).await?), (false, 2, true));
     del_st.store(404, Ordering::SeqCst);
-    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "revoked-new-uid"));
-    del_f!(sbx_r, &tr.pod_name, g_r).await?;
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
-    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "adopted-mid-get"));
-    *adopt_on_get.lock().unwrap() = Some((sbx_r, g_r, "adopted-mid-get".into()));
-    del_f!(sbx_r, &tr.pod_name, g_r).await?;
-    stored_lifecycle(&db.pool, sbx_r, "suspending").await?;
-    *get_p.lock().unwrap() = Some(pod_with_uid(&tr.pod_name, "adopted-mid-get"));
-    del_f!(sbx_r, &tr.pod_name, g_r).await?;
-    set_m(sbx_r, g_r, Some("terminal-uid-1"), "10.244.0.5").await?;
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
     let mut upg_p = pod_with_uid(&tr.pod_name, "terminal-uid-1");
     let upg_k = SandboxPodKey::RuntimeUpgradeOperationId.as_str().to_owned();
     let ann = upg_p.metadata.annotations.get_or_insert_default();
@@ -332,24 +277,11 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     stored_lifecycle(&db.pool, sbx_r, "stopped").await?;
     let upg_v = SandboxPodView::from(upg_p);
     assert!(!del_m!(sbx_r, &tr, Some(&upg_v), false).await?);
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, true));
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (2, true));
     stored_lifecycle(&db.pool, sbx_r, "started").await?;
     let tv2 = vf(&tr.pod_name, "terminal-uid-2");
     assert!(!del_m!(sbx_r, &tr, Some(&tv2), false).await?);
-    assert_eq!((del_cnt(), has_r(sbx_r).await?), (3, false));
-    let cs = [("stopped", false, 4, false), ("suspending", true, 5, true)];
-    for (lc, susp, exp_d, exp_r) in cs.into_iter().chain([("restoring", true, 6, false)]) {
-        let g = store.ensure_active_execution_row(sbx_r).await?.generation;
-        let pn = K8sStore::execution_pod_name(sbx_r, g);
-        set_m(sbx_r, g, Some("reused-uid"), "10.244.0.7").await?;
-        if susp {
-            use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state as cas;
-            cas(&db.pool, sbx_r, g, "suspended", "running").await?;
-        }
-        stored_lifecycle(&db.pool, sbx_r, lc).await?;
-        del_f!(sbx_r, &pn, g).await?;
-        assert_eq!((del_cnt(), has_r(sbx_r).await?), (exp_d, exp_r));
-    }
+    assert_eq!((del_cnt(), has_r(sbx_r).await?), (2, false));
     let sbx_rep = seed_sbx().await?;
     let g_rep = store.ensure_active_execution_row(sbx_rep).await?.generation;
     set_m(sbx_rep, g_rep, Some("uid-old"), "10.244.0.5").await?;
@@ -357,17 +289,20 @@ async fn terminal_pod_cleanup_fences_uid_and_preserves_replaced_or_updated_execu
     set_m(sbx_rep, g_rep, Some("uid-new"), "10.244.0.6").await?;
     let rep_v = vf(&old_r.pod_name, "uid-new");
     assert!(is_cont(del_m!(sbx_rep, &old_r, Some(&rep_v), false).await));
-    assert_eq!((del_cnt(), has_r(sbx_rep).await?), (6, true));
+    assert_eq!((del_cnt(), has_r(sbx_rep).await?), (2, true));
     for (bf, ret) in [("uid-bf", true), ("live-other", false)] {
         let sbx = seed_sbx().await?;
         let ex = store.ensure_active_execution_row(sbx).await?;
         set_m(sbx, ex.generation, None, "10.244.0.9").await?;
-        del_f!(sbx, &ex.pod_name, ex.generation).await?;
         let pre = store.active_execution_status(sbx).await?.unwrap();
         set_m(sbx, ex.generation, Some(bf), "10.244.0.9").await?;
         let v_bf = vf(&pre.pod_name, "uid-bf");
         let ok = del_m!(sbx, &pre, Some(&v_bf), false).await.is_ok();
-        assert_eq!((ok, !has_r(sbx).await?, del_cnt()), (ret, ret, 7));
+        assert_eq!(
+            (ok, !has_r(sbx).await?, del_cnt()),
+            (ret, ret, 2 + usize::from(ret))
+        );
+        dels.store(2, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -490,6 +425,35 @@ async fn revoked_pod_cleanup_recovers_after_cancellation_and_extended_retries() 
         (claim_ts, claim_ts, ago),
     );
     assert!(!st.is_revoked_pod(sid, row.generation, Some("expired-u")));
+
+    let r2 = st.ensure_active_execution_row(sid).await?;
+    let ts2 = st
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            r2.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let v2 = SandboxPodView::from(pod_with_uid(&r2.pod_name, "drain-fin-uid"));
+    let (u2, _, _, g2) = substrate
+        .fence_del_created(
+            (
+                ((sid, r2.generation, ts2), (None, r2.activation_attempt_id)),
+                ((&r2.pod_name, "op", ""), &v2),
+            ),
+            super::RevokedFinalizer::AbandonClaim,
+        )
+        .await?
+        .unwrap();
+    substrate.shutdown_token.cancel();
+    substrate.task_tracker.close();
+    drop(g2);
+    substrate.task_tracker.wait().await;
+    assert!(
+        st.active_execution_status(sid).await?.is_none()
+            && !st.is_revoked_pod(sid, r2.generation, Some(u2.as_str()))
+    );
     Ok(())
 }
 
@@ -618,6 +582,7 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         .await?;
     let cur_l = st.active_execution_status(sid_l).await?.unwrap();
     assert!(cur_l.pod_uid.is_none());
+    assert!(cur_l.pod_ip.is_none());
     assert_eq!(
         st.revoked_step((
             (sid_l, g_l),
@@ -639,8 +604,23 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         .await?
         .is_none()
     );
+    let cur_own = (Some(new_lease), row_l.activation_attempt_id);
+    let g_l = st
+        .replace_claim_fenced(
+            sid_l,
+            g_l,
+            "replaced",
+            None,
+            None,
+            Some(((Some("revoked-lease-uid"), cur_l.updated_at), cur_own)),
+        )
+        .await?
+        .expect("current restore lease replaces the same unmaterialized row")
+        .row
+        .generation;
     st.persist_pod_metadata(sid_l, g_l, Some("revoked-lease-uid"), None, None)
         .await?;
+    let cur_l = st.active_execution_status(sid_l).await?.unwrap();
     assert_eq!(
         st.revoked_step((
             (sid_l, g_l),
@@ -682,5 +662,400 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         .is_none()
     );
     assert_eq!(del_cnt.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_metadata() -> TestResult
+{
+    use crate::metrics::sandbox::restore::RedrivePath::Retry;
+    use crate::pod_ops::redrive::{RedriveClaimGuard, RedriveGuardPod, RedriveOutcome};
+    use crate::store::K8sStore;
+    use crate::test_fixtures as rev_sd;
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+    use pplx_space_sql_locator::sql;
+    use pplx_space_substrate::ActivationClientAttribution;
+    use uuid::Uuid;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let st = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+    let sid = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "restoring").await?;
+    let mut sbx = rev_sd::test_sandbox_with_lifecycle("restoring");
+    sbx.id = sid;
+    let cl = st.ensure_active_execution_claim(sid).await?;
+    let (g, att) = (cl.row.generation, cl.row.activation_attempt_id);
+    st.persist_pod_metadata(sid, g, Some("pred-old"), None, None)
+        .await?;
+    let ts_guard = st
+        .reset_active_execution_to_creating_at(sid, g, None, att, Some("pred-old"), None)
+        .await?
+        .unwrap();
+    let old_ts = Some(cl.row.updated_at);
+    let stale_reset = st
+        .reset_active_execution_to_creating_at(sid, g, None, att, Some("pred-old"), old_ts)
+        .await?;
+    assert!(stale_reset.is_none());
+    fn with_upg_ann(mut p: Pod, op: uuid::Uuid) -> Pod {
+        let k = SandboxPodKey::RuntimeUpgradeOperationId.as_str().into();
+        p.metadata
+            .annotations
+            .get_or_insert_default()
+            .insert(k, op.to_string());
+        p
+    }
+    let (g_del, g_upg_live) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let (gd, gul, pn_guard) = (
+        Arc::clone(&g_del),
+        Arc::clone(&g_upg_live),
+        cl.row.pod_name.clone(),
+    );
+    let (gc_client, gc_log) = rev_sd::scripted_kube_client(move |req| {
+        if req.method == Method::DELETE {
+            if gd.fetch_add(1, Ordering::SeqCst) == 0 {
+                return rev_sd::kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests");
+            }
+            return rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound");
+        }
+        if gul.load(Ordering::SeqCst) {
+            let p = with_upg_ann(pod_with_uid(&pn_guard, "upg-carrier-uid"), Uuid::now_v7());
+            return rev_sd::pod_reply(&p);
+        }
+        rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound")
+    });
+    let make_sub = |c| {
+        let mut s = substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), c, 9090, None);
+        s.store = st.clone();
+        s
+    };
+    let gsub = make_sub(gc_client);
+    let arm_guard = |ts, pod| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut g = RedriveClaimGuard::armed(
+            &gsub.store,
+            &gsub.k8s,
+            &gsub.task_tracker,
+            sid,
+            &cl,
+            ts,
+            (None, att),
+        );
+        g.pod = pod;
+        g.cleanup_done = Some(tx);
+        (g, rx)
+    };
+    let (guard_stale, rx1) = arm_guard(ts_guard, RedriveGuardPod::NotSent);
+    let ts_newer = st
+        .reset_active_execution_to_creating_at(sid, g, None, att, None, None)
+        .await?
+        .unwrap();
+    drop(guard_stale);
+    let _ = tokio::time::timeout(Duration::from_secs(5), rx1).await?;
+    assert_eq!(g_del.load(Ordering::SeqCst), 0);
+    g_upg_live.store(true, Ordering::SeqCst);
+    let (guard_upg, rxu) = arm_guard(ts_newer, RedriveGuardPod::InFlight);
+    drop(guard_upg);
+    let _ = tokio::time::timeout(Duration::from_secs(5), rxu).await?;
+    assert!(g_del.load(Ordering::SeqCst) == 0 && st.active_execution_status(sid).await?.is_some());
+    g_upg_live.store(false, Ordering::SeqCst);
+    let (guard_cur, rx2) = arm_guard(
+        ts_newer,
+        RedriveGuardPod::Created(Some("succ-created-uid".parse()?)),
+    );
+    drop(guard_cur);
+    let _ = tokio::time::timeout(Duration::from_secs(5), rx2).await?;
+    let gc_dels = rev_sd::requests_matching(&gc_log, &Method::DELETE);
+    let last_uid = gc_dels
+        .last()
+        .and_then(|d| d.body.as_ref()?.pointer("/preconditions/uid")?.as_str());
+    let cleared = st.active_execution_status(sid).await?.is_none();
+    assert_eq!(
+        (gc_dels.len(), last_uid, cleared),
+        (2, Some("succ-created-uid"), true)
+    );
+
+    let mut cl_lag = st.ensure_active_execution_claim(sid).await?;
+    st.persist_pod_metadata(sid, cl_lag.row.generation, Some("succ-live"), None, None)
+        .await?;
+    cl_lag.row.pod_uid = None;
+    let pn_lag = cl_lag.row.pod_name.clone();
+    let (lag_dels, lag_gets) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let lag_unsched = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (ld, lg, lu) = (
+        Arc::clone(&lag_dels),
+        Arc::clone(&lag_gets),
+        Arc::clone(&lag_unsched),
+    );
+    let (c_lag, _) = rev_sd::scripted_kube_client(move |req| match req.method {
+        Method::DELETE => {
+            ld.fetch_add(1, Ordering::SeqCst);
+            rev_sd::kube_status(StatusCode::OK, "Success")
+        }
+        Method::POST => rev_sd::pod_reply(&pod_with_uid(&pn_lag, "redriven-uid")),
+        _ => match lg.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let conds = if lu.load(Ordering::SeqCst) {
+                    serde_json::json!([{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }])
+                } else {
+                    serde_json::json!([])
+                };
+                let p: Pod = serde_json::from_value(serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": pn_lag, "namespace": "space", "uid": "succ-live", "resourceVersion": "1" },
+                    "spec": { "affinity": { "nodeAffinity": { "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{ "matchFields": [{ "key": "metadata.name", "operator": "In", "values": ["src"] }] }]
+                    } } } },
+                    "status": { "phase": "Pending", "conditions": conds }
+                }))
+                .expect("pinned unschedulable pod");
+                rev_sd::pod_reply(&p)
+            }
+            1 => rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            _ => {
+                let mut p =
+                    (*rev_sd::sandbox_pod_on_node(&pn_lag, "dest-node", 1, "Running")).clone();
+                p.metadata.uid = Some("redriven-uid".into());
+                p.status.get_or_insert_default().pod_ip = Some("10.244.0.88".into());
+                rev_sd::pod_reply(&p)
+            }
+        },
+    });
+    let sub_lag = make_sub(c_lag);
+    async fn redrive_rec(
+        s: &KubernetesSubstrate,
+        sb: &Sandbox,
+        c: &SandboxExecutionClaim,
+        u: Option<&crate::pod_runtime_upgrade::PodUpgrade>,
+    ) -> Result<crate::pod_ops::redrive::RedriveOutcome, SubstrateError> {
+        s.redrive_unschedulable_restore_cross_node_recorded(
+            crate::metrics::sandbox::restore::RedrivePath::Retry,
+            sb,
+            c,
+            SandboxLifecycle::Restoring,
+            Some("src"),
+            Some("s3://b/s"),
+            None,
+            None,
+            u,
+        )
+        .await
+    }
+    for (uid, unsched, want_ok, want_dels) in [
+        (None, true, Some(false), 0),
+        (Some("succ-live"), false, None, 0),
+        (Some("succ-live"), true, Some(true), 1),
+    ] {
+        cl_lag.row.pod_uid = uid.map(|u| u.parse()).transpose()?;
+        lag_unsched.store(unsched, Ordering::SeqCst);
+        lag_gets.store(0, Ordering::SeqCst);
+        let out = sub_lag
+            .redrive_unschedulable_restore_cross_node_with_predecessor(
+                Retry,
+                &sbx,
+                &cl_lag,
+                SandboxLifecycle::Restoring,
+                (Some("src"), Some("pred-old"), Some("s3://b/s")),
+                (None, None, None),
+            )
+            .await;
+        match want_ok {
+            Some(false) => assert!(matches!(out?, RedriveOutcome::OwnershipLost)),
+            Some(true) => assert!(matches!(out?, RedriveOutcome::Redriven(_))),
+            None => assert!(matches!(out, Err(SubstrateError::Unavailable { .. }))),
+        }
+        assert_eq!(lag_dels.load(Ordering::SeqCst), want_dels);
+    }
+    let unplaced = SandboxPodView::from(pod_with_uid(&cl_lag.row.pod_name, "redriven-uid"));
+    let rarg = (
+        (
+            sid,
+            cl_lag.row.generation,
+            cl_lag.row.updated_at,
+            SandboxLifecycle::Restoring,
+        ),
+        (None, cl_lag.row.activation_attempt_id),
+    );
+    let refreshed = sub_lag
+        .persist_redrive_pod((true, rarg, (&cl_lag.row.pod_name, &unplaced)))
+        .await?
+        .expect("refreshed redrive pod");
+    assert_eq!(assigned_pod_node_name(&refreshed), Some("dest-node"));
+    use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state as cas_st;
+    cas_st(&db.pool, sid, cl_lag.row.generation, "running", "created")
+        .await
+        .unwrap();
+    lag_gets.store(1, Ordering::SeqCst);
+    assert!(
+        sub_lag
+            .persist_redrive_pod((true, rarg, (&cl_lag.row.pod_name, &refreshed)))
+            .await?
+            .is_none()
+    );
+
+    let reset_creating = || async {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_ip = NULL, state = 'creating' WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(sid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        st.ensure_active_execution_claim(sid).await
+    };
+    let cl_ref = reset_creating().await?;
+    let ref_st = Arc::new((
+        cl_ref.row.generation,
+        cl_ref.row.pod_name.clone(),
+        db.pool.clone(),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ));
+    let rs = Arc::clone(&ref_st);
+    let (c_ref, _) = rev_sd::scripted_kube_client_async(move |req| {
+        let rs = Arc::clone(&rs);
+        async move {
+            match req.method {
+                Method::POST => {
+                    pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
+                        &rs.2, sid, rs.0, "recovery_failed", "creating",
+                    )
+                    .await
+                    .unwrap();
+                    rev_sd::pod_reply(&pod_ip(&rs.1, "refused-uid", "Running", "10.244.0.99"))
+                }
+                Method::DELETE => {
+                    rs.3.fetch_add(1, Ordering::SeqCst);
+                    rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound")
+                }
+                _ if req.method == Method::GET && rs.4.fetch_add(1, Ordering::SeqCst) > 0 => {
+                    rev_sd::pod_reply(&pod_ip(&rs.1, "refused-uid", "Running", "10.244.0.99"))
+                }
+                _ => rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            }
+        }
+    });
+    let out_ref = redrive_rec(&make_sub(c_ref), &sbx, &cl_ref, None).await?;
+    assert!(
+        matches!(out_ref, RedriveOutcome::OwnershipLost) && ref_st.3.load(Ordering::SeqCst) == 1
+    );
+
+    let cl_upg = reset_creating().await?;
+    let pn_upg = cl_upg.row.pod_name.clone();
+    let (op_a, op_b) = (Uuid::now_v7(), Uuid::now_v7());
+    let upg_a = crate::pod_runtime_upgrade::PodUpgrade {
+        operation_id: op_a,
+        target: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()?,
+        authorization_id: "auth-a".into(),
+        authorization_reason: "test".into(),
+        memory_loss: true,
+        target_state: pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState::Started,
+        checkpoint_local_artifact_id: None,
+    };
+    let ug = AtomicUsize::new(0);
+    let (c_upg, _) = rev_sd::scripted_kube_client(move |req| match req.method {
+        Method::POST => rev_sd::kube_status(StatusCode::CONFLICT, "AlreadyExists"),
+        _ => match ug.fetch_add(1, Ordering::SeqCst) {
+            0 => rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            n => {
+                let mut p = if n == 1 {
+                    (*rev_sd::sandbox_pod_on_node(&pn_upg, "other-node", 1, "Failed")).clone()
+                } else {
+                    pod_with_uid(&pn_upg, "retained-succ-uid")
+                };
+                if n == 1 {
+                    p.metadata.uid = Some("other-op-uid".into());
+                }
+                rev_sd::pod_reply(&with_upg_ann(p, op_b))
+            }
+        },
+    });
+    let sub_upg = make_sub(c_upg);
+    for expected_uid in [None, Some("retained-succ-uid")] {
+        let out = redrive_rec(&sub_upg, &sbx, &cl_upg, Some(&upg_a)).await;
+        if expected_uid.is_none() {
+            assert!(matches!(out, Err(SubstrateError::RestoreInFlight { .. })));
+        } else {
+            assert!(matches!(
+                out?,
+                RedriveOutcome::PodRetained {
+                    cross_node: true,
+                    ..
+                }
+            ));
+        }
+        let cur_u = st.active_execution_status(sid).await?;
+        assert_eq!(
+            cur_u
+                .as_ref()
+                .and_then(|r| r.pod_uid.as_ref())
+                .map(|u| u.as_str()),
+            expected_uid
+        );
+    }
+
+    let cl_a0 = reset_creating().await?;
+    for committed in [false, true] {
+        let cl_a = st.ensure_active_execution_claim(sid).await?;
+        assert_eq!(cl_a.row.generation, cl_a0.row.generation);
+        let (pn_a, agc) = (cl_a.row.pod_name.clone(), AtomicUsize::new(0));
+        let (c_amb, _) = rev_sd::scripted_kube_client(move |req| match req.method {
+            Method::POST => rev_sd::kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            _ if agc.fetch_add(1, Ordering::SeqCst) == 0 || !committed => {
+                rev_sd::kube_status(StatusCode::NOT_FOUND, "NotFound")
+            }
+            _ => rev_sd::pod_reply(&pod_with_uid(&pn_a, "committed-succ-uid")),
+        });
+        let out_a = redrive_rec(&make_sub(c_amb), &sbx, &cl_a, None).await;
+        let cur_a = st.active_execution_status(sid).await?;
+        let got_uid = cur_a.as_ref().and_then(|r| r.pod_uid.as_ref());
+        if committed {
+            let retained = matches!(
+                out_a?,
+                RedriveOutcome::PodRetained {
+                    cross_node: true,
+                    ..
+                }
+            );
+            assert!(retained && got_uid.map(|u| u.as_str()) == Some("committed-succ-uid"));
+        } else {
+            assert!(matches!(out_a, Err(SubstrateError::RestoreInFlight { .. })));
+            assert_eq!(
+                cur_a.map(|r| (r.generation, r.pod_uid)),
+                Some((cl_a.row.generation, None))
+            );
+        }
+    }
+
+    let sid_e = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid_e, "started").await?;
+    let (sbx_e, pn_e, f_ts) = (
+        st.require_sandbox(sid_e).await?,
+        K8sStore::execution_pod_name(sid_e, 1),
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    );
+    st.revoked_pods.lock().unwrap().insert(
+        (sid_e, 1, "rev-e".into()),
+        (f_ts, f_ts, std::time::Instant::now()),
+    );
+    let (c_e, _) = rev_sd::scripted_kube_client(move |req| match req.method {
+        Method::POST | Method::DELETE => rev_sd::kube_status(StatusCode::CONFLICT, "Conflict"),
+        _ => rev_sd::pod_reply(&pod_with_uid(&pn_e, "rev-e")),
+    });
+    let err_e = make_sub(c_e)
+        .ensure_pod_exists(&sbx_e, None, None, None, Default::default())
+        .await;
+    assert!(matches!(
+        err_e.map_err(|e| e.into_error()),
+        Err(SubstrateError::RestoreInFlight { .. })
+    ));
     Ok(())
 }

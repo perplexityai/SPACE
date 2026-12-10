@@ -377,7 +377,7 @@ async fn materialization_and_uid_fill_attribute_the_new_pod() -> TestResult {
         .store
         .persist_materialized_pod_metadata(
             legacy_materialized,
-            legacy_claim.row.generation,
+            (legacy_claim.row.generation, legacy_claim.row.updated_at),
             SandboxLifecycle::Started,
             Some("legacy-materialized-pod"),
             None,

@@ -9,8 +9,8 @@ use super::*;
 use crate::store::{
     ActiveExecutionState, ActiveExecutionStatusRow, FailedRecoveryPodAbsenceOutcome,
     PlacementRetryDisposition, PodNodePlacement, PodTeardownOwner, PodTrackingCleanup,
-    PodTrackingCleanupCause, SandboxExecutionClaim, StartedRecoveryReplacement,
-    StartedRecoveryRestoreContext, StartedRecoveryRestoreSource, stopped_evacuation_pending,
+    SandboxExecutionClaim, StartedRecoveryReplacement, StartedRecoveryRestoreContext,
+    StartedRecoveryRestoreSource, stopped_evacuation_pending,
 };
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_events::{
