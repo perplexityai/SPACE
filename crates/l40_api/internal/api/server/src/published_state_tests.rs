@@ -455,6 +455,68 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
     Ok(())
 }
 
+/// A template report whose policy carries a forward rule still publishes the
+/// template, but records no observed policy for it. A rule-free policy on
+/// another node is the control.
+#[tokio::test(flavor = "current_thread")]
+async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    register_inventory_template(&db.pool).await?;
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+
+    let mut observed = Vec::new();
+    for policy in [
+        pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        forwarding,
+    ] {
+        let node_id = NodeId::new();
+        insert_ready_worker_node(&db.pool, node_id).await?;
+        let state = PublishedTemplateState {
+            execution: Some((&test_execution()).into()),
+            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(&policy)),
+            network_policy_generation: 1,
+            ..template_state()
+        };
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        let accepted =
+            publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+        tx.commit().await?;
+        assert_eq!(accepted, 1);
+        inventory_row_version(&db.pool, node_id).await?;
+        observed.push(
+            pplx_space_sandbox_teardown::test_support::facet_status(
+                &db.pool,
+                node_id,
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+                "template:code-runtime",
+            )
+            .await?
+            .and_then(|status| status.observed_payload),
+        );
+    }
+    let [rule_free, forwarding] = observed.as_slice() else {
+        unreachable!("two publishes")
+    };
+    assert!(rule_free.is_some());
+    assert_eq!(forwarding, &None);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn template_publish_does_not_reactivate_deleted_template() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {

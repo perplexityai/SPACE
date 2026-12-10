@@ -613,6 +613,24 @@ fn template_state_row(
         .as_ref()
         .map(proto_network_policy_to_common)
         .transpose()?;
+    let mut network_policy_generation =
+        non_zero_u64_to_i64(state.network_policy_generation, "network_policy_generation")?;
+    // No node can enforce a forward rule yet. Without a generation the row
+    // records no observed policy and clears no apply failure; the rest of the
+    // template still publishes.
+    let policy = if policy
+        .as_ref()
+        .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_egress_forward_rules)
+    {
+        tracing::warn!(
+            template = %state.template,
+            "ignoring a published template network policy that carries forward rules"
+        );
+        network_policy_generation = None;
+        None
+    } else {
+        policy
+    };
     let default_auto_lifecycle = if include_template_metadata {
         state
             .default_auto_lifecycle
@@ -665,10 +683,7 @@ fn template_state_row(
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
         "network_policy_json": policy,
-        "network_policy_generation": non_zero_u64_to_i64(
-            state.network_policy_generation,
-            "network_policy_generation",
-        )?,
+        "network_policy_generation": network_policy_generation,
         "network_policy_authority": PolicyAuthority::from_optional_proto(state.network_policy_authority)
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
