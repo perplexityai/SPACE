@@ -665,15 +665,14 @@ The limits after them say what the checks don't prove.
    --cluster-name CLUSTER`, which `aws eks describe-nodegroup` lists under
    `nodegroup.resources.autoScalingGroups`. Take every node group, not just
    those whose Nodes are selected now: the selector can be set on a single
-   Node, and a group with no Node left can still hold instances. Note any
-   group whose `Launch` is already suspended (its `SuspendedProcesses` in
-   `aws autoscaling describe-auto-scaling-groups`), so you leave it that way
-   afterwards. Attach no
-   instance to a group, and wait until the second command prints `[]` for
-   each, since a launch already under way can still add an instance. Machines
-   launched before then still have to pass. If you start over, you can resume
-   `Launch` on the groups you suspended meanwhile, then suspend and wait
-   again.
+   Node, and a group with no Node left can still hold instances. On the first
+   pass, note any group whose `Launch` is already suspended (its
+   `SuspendedProcesses` in `aws autoscaling describe-auto-scaling-groups`), so
+   you leave it that way afterwards. Attach no instance to a group, and wait
+   until the second command prints `[]` for each, since a launch already
+   under way can still add an instance. Machines launched before then still
+   have to pass. If you start over, you can resume `Launch` on the groups you
+   suspended meanwhile, then suspend and wait again.
 
    ```sh
    aws autoscaling suspend-processes --auto-scaling-group-name GROUP --scaling-processes Launch
