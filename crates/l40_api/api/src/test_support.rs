@@ -743,3 +743,26 @@ where
     }
     Ok(())
 }
+
+/// A valid policy with one forward rule. Writers refuse it until forwarding
+/// ships.
+pub(crate) fn policy_with_egress_forward_rule() -> pplx_space_net_common::NetworkPolicyV1 {
+    serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "tls_interception": "on",
+        "egress": {
+            "default_action": "deny",
+            "allow": [{"domain": "api.example.test"}],
+            "forward_rules": [{
+                "rule_id": "r1",
+                "destination": {"exact_host": "api.example.test"},
+                "target": {"host": "proxy.example.net", "port": 8443, "path_prefix": "/in"},
+                "credential_header_bindings": [{
+                    "header_name": "authorization",
+                    "credential_reference_id": "00000000-0000-4000-8000-000000000001"
+                }]
+            }]
+        }
+    }))
+    .expect("a valid forward-rule policy")
+}

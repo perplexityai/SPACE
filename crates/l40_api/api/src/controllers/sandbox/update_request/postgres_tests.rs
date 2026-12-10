@@ -295,3 +295,34 @@ async fn update_metadata_replaces_the_whole_document() -> TestResult {
     assert!(cleared.metadata.is_empty());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn set_network_policy_rejects_egress_forward_rules_without_writing() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+
+    let error = controller
+        .set_network_policy(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            SandboxNetworkPolicyPatch::Set {
+                policy: crate::test_support::policy_with_egress_forward_rule(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    let stored = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("seeded sandbox must be readable");
+    assert_eq!(stored.network_policy, sandbox.network_policy);
+    assert_eq!(
+        stored.network_policy_generation,
+        sandbox.network_policy_generation
+    );
+    Ok(())
+}

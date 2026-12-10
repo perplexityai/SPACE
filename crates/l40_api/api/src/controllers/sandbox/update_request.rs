@@ -166,6 +166,12 @@ impl SandboxController {
             policy_override,
             sandbox.template_network_policy.as_ref(),
         );
+        if let Some(policy) = policy_override.as_ref() {
+            crate::controllers::ensure_no_egress_forward_rules(
+                policy,
+                ControllerError::bad_request,
+            )?;
+        }
         let base_details = || {
             let mut details = SandboxEventDetails::default()
                 .operation(operation)
