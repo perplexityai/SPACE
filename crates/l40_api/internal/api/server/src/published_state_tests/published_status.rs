@@ -542,3 +542,68 @@ async fn activation_completion_clears_disk_artifact_pin_on_started_or_paused_and
     }
     Ok(())
 }
+
+/// A node-reported observed policy that carries a forward rule is not stored;
+/// the sandbox's lifecycle still publishes. A rule-free policy is the control.
+#[tokio::test(flavor = "current_thread")]
+async fn an_observed_policy_with_forward_rules_is_not_stored() -> TestResult {
+    let db = pg_test_db().await?;
+    let node_id = ready_node(&db.pool).await?;
+    let stored_policy = |sandbox_id: SandboxId| {
+        let pool = db.pool.clone();
+        async move {
+            pplx_space_sandbox_teardown::test_support::facet_status(
+                &pool,
+                node_id,
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+                &format!("sandbox:{}", sandbox_id.as_uuid()),
+            )
+            .await
+            .map(|status| status.and_then(|status| status.observed_payload))
+        }
+    };
+    let observed = |sandbox_id: SandboxId, policy: &pplx_space_net_common::NetworkPolicyV1| {
+        PublishedSandboxState {
+            observed_network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+                policy,
+            )),
+            observed_network_policy_generation: 1,
+            ..published_sandbox_state(sandbox_id, "running")
+        }
+    };
+
+    let rule_free = insert_running(&db.pool, node_id, "running").await?;
+    publish(
+        &db.pool,
+        node_id,
+        observed(
+            rule_free,
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        ),
+    )
+    .await?;
+    assert!(stored_policy(rule_free).await?.is_some());
+
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+    let sandbox_id = insert_running(&db.pool, node_id, "running").await?;
+    publish(&db.pool, node_id, observed(sandbox_id, &forwarding)).await?;
+    assert_eq!(stored_policy(sandbox_id).await?, None);
+    assert_eq!(
+        observed_status(&db.pool, sandbox_id).await?.as_deref(),
+        Some("running")
+    );
+    Ok(())
+}

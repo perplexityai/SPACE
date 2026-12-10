@@ -1249,6 +1249,16 @@ pub(super) async fn publish_sandbox_states_with_census(
                 .as_ref()
                 .map(proto_network_policy_to_common)
                 .transpose()?;
+            // No node can enforce a forward rule yet, so a report of one is
+            // malformed: it degrades this sandbox instead of being stored.
+            if observed_network_policy
+                .as_ref()
+                .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_egress_forward_rules)
+            {
+                return Err(Status::invalid_argument(
+                    pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
+                ));
+            }
             let observed_network_policy_generation = non_zero_u64_to_i64(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
