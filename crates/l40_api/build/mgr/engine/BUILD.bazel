@@ -25,7 +25,7 @@ space_rust_crate(
     ],
     extra_test_data = [
         "//:Cargo.toml",
-        "//:firecracker_recipes",
+        "//:bundled_recipes",
     ],
     integrations = {
         "oci_public_api": {

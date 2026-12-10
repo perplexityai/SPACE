@@ -85,17 +85,13 @@ EXTRA_TEST_DATA = {
     "crates/l30_storage/template/release/original": ["//:scripts/bootstrap-templates.sh"],
     "crates/l40_api/build/mgr/engine": [
         "//:Cargo.toml",
-        "//:firecracker_recipes",
+        "//:bundled_recipes",
     ],
     "crates/l40_api/cluster/controller/server": ["//:docs/configuration.md"],
 }
 
 # Additional runtime env vars for test targets.
-EXTRA_TEST_ENV = {
-    "crates/tools/archcheck": {
-        "CARGO": "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-    },
-}
+EXTRA_TEST_ENV: dict[str, dict[str, str]] = {}
 
 # Crates that retain env!("CARGO_MANIFEST_DIR") at runtime (for example in unit
 # tests) rather than only in compile-time include_str!/include_bytes! calls.
@@ -265,7 +261,7 @@ def _escape_starlark_string(value: str) -> str:
         elif ch == "\t":
             out.append("\\t")
         elif ord(ch) < 0x20:
-            out.append(f"\\x{ord(ch):02x}")
+            out.append(f"\\{ord(ch):03o}")
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'
@@ -324,9 +320,6 @@ def main() -> None:
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     crates = discover_workspace_crates(workspace)
     dev_requested_features = _collect_dev_requested_features(workspace, crates)
-    all_crate_source_labels = [
-        f"//{d.relative_to(ROOT).as_posix()}:sources" for d in crates
-    ]
 
     annotations = []
     for directory, manifest in crates.items():
@@ -350,14 +343,16 @@ def main() -> None:
                 ):
                     all_features.add(name)
 
-        # Keep test-only features (such as test-hooks) out of normal library and
-        # binary annotations unless another workspace crate's dev-dependencies
-        # require that feature on this crate's :lib target.
+        # Keep test-hooks out of normal :lib and binary annotations for all
+        # workspace crates; test targets get pplx-space-test-hooks:lib_test_hooks
+        # via bazel/rust.bzl. Other test-* features (such as test-support) are
+        # kept on :lib only when another workspace crate's dev-dependencies
+        # require them.
         crate_dev_reqs = dev_requested_features.get(values["name"], set())
         normal_features = {
             f
             for f in all_features
-            if not f.startswith("test-") or f in crate_dev_reqs
+            if f != "test-hooks" and (not f.startswith("test-") or f in crate_dev_reqs)
         }
         # Only forward test-only features to test targets when all dependencies
         # they activate are already available on the resolved dependency graph.
@@ -369,6 +364,7 @@ def main() -> None:
                 continue
             if any(
                 "/" in d
+                and d.split("/", 1)[0].rstrip("?") != "pplx-space-test-hooks"
                 and d.split("/", 1)[1] not in dev_requested_features.get(
                     d.split("/", 1)[0].rstrip("?"), set()
                 )
@@ -418,6 +414,10 @@ def main() -> None:
                     {"harness": True, "path": t.relative_to(directory).as_posix()},
                 )
         integrations = dict(sorted(integrations.items()))
+        if path == "crates/tools/archcheck":
+            # tests/repository.rs requires a dereferenced workspace and CARGO;
+            # it is covered by a dedicated wrapper target in a follow-up PR.
+            integrations.pop("repository", None)
 
         examples = {
             e["name"]: e.get("path", "examples/" + e["name"] + ".rs")
@@ -463,17 +463,6 @@ def main() -> None:
         if path in EXTRA_COMPILE_DATA:
             args["extra_compile_data"] = EXTRA_COMPILE_DATA[path]
         extra_test_data = list(EXTRA_TEST_DATA.get(path, []))
-        if path == "crates/tools/archcheck":
-            extra_test_data.extend(
-                [
-                    "//:ARCHITECTURE.toml",
-                    "//:Cargo.toml",
-                    "//:architecture-baseline.toml",
-                    "//:db_inputs",
-                    "@rules_rust//rust/toolchain:current_cargo_files",
-                    *all_crate_source_labels,
-                ]
-            )
         if extra_test_data:
             args["extra_test_data"] = extra_test_data
         if path in EXTRA_TEST_ENV:

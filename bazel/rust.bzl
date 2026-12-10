@@ -7,14 +7,20 @@ load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 
-def _workspace_label(label):
+_TEST_HOOKS_PKG = "//crates/l10_foundation/test/hooks"
+_TEST_HOOKS_TEST_LIB = _TEST_HOOKS_PKG + ":lib_test_hooks"
+
+def _workspace_label(label, for_test = False):
     if label.startswith("//crates/"):
-        return label.split(":")[0] + ":lib"
+        pkg = label.split(":")[0]
+        if for_test and pkg == _TEST_HOOKS_PKG:
+            return _TEST_HOOKS_TEST_LIB
+        return pkg + ":lib"
     return label
 
-def _resolve_deps(data, kinds):
+def _resolve_deps(data, kinds, for_test = False):
     kinds = [kinds] if type(kinds) == "string" else kinds
-    shared = {_workspace_label(v): True for kind in kinds for v in data[kind]}
+    shared = {_workspace_label(v, for_test): True for kind in kinds for v in data[kind]}
     platforms = {
         p: True
         for kind in kinds
@@ -25,22 +31,22 @@ def _resolve_deps(data, kinds):
         branches = {}
         for platform in platforms:
             branches[platform] = list({
-                _workspace_label(v): True
+                _workspace_label(v, for_test): True
                 for kind in kinds
                 for v in data.get(kind + "_by_platform", {}).get(platform, [])
-                if _workspace_label(v) not in shared
+                if _workspace_label(v, for_test) not in shared
             })
         branches["//conditions:default"] = []
         result += select(branches)
     return result
 
-def _dep_keys(data, kinds):
+def _dep_keys(data, kinds, for_test = False):
     kinds = [kinds] if type(kinds) == "string" else kinds
-    keys = {_workspace_label(v): True for kind in kinds for v in data[kind]}
+    keys = {_workspace_label(v, for_test): True for kind in kinds for v in data[kind]}
     for kind in kinds:
         for values in data.get(kind + "_by_platform", {}).values():
             for v in values:
-                keys[_workspace_label(v)] = True
+                keys[_workspace_label(v, for_test)] = True
     return keys
 
 def _filter_aliases(aliases, dep_keys):
@@ -66,6 +72,9 @@ def space_rust_crate(
         relative_manifest_dir = False,
         manual_unit_tests = False,
         manual_bin_tests = [],
+        # Integration tests default to manual because many require external
+        # services (Postgres, Redis) or host privileges and are wired into
+        # dedicated test targets in follow-up parity PRs.
         manual_integration_tests = True,
         unit_test_args = [],
         unit_test_tags = [],
@@ -91,7 +100,9 @@ def space_rust_crate(
       relative_manifest_dir: Whether to pass a relative CARGO_MANIFEST_DIR.
       manual_unit_tests: Whether to tag unit_test as manual.
       manual_bin_tests: Binary names whose *_test targets are tagged manual.
-      manual_integration_tests: Whether to tag integration tests as manual.
+      manual_integration_tests: Whether to tag integration tests as manual
+        (default True; many require external services such as Postgres/Redis or
+        host privileges and are wired in follow-up parity PRs).
       unit_test_args: Extra CLI args passed to unit_test.
       unit_test_tags: Extra tags added to unit_test.
       unit_test_timeout: Optional Bazel timeout override for unit_test.
@@ -106,10 +117,11 @@ def space_rust_crate(
     bin_features = [f for f in features if f not in ("test-hooks", "test-support")]
     test_features = list({f: True for f in features + test_crate_features})
     all_aliases = {_workspace_label(k): v for k, v in data["aliases"].items()}
+    all_test_aliases = {_workspace_label(k, for_test = True): v for k, v in data["aliases"].items()}
     deps = _resolve_deps(data, "deps")
-    test_deps = _resolve_deps(data, ["deps", "dev_deps"])
+    test_deps = _resolve_deps(data, ["deps", "dev_deps"], for_test = True)
     lib_aliases = _filter_aliases(all_aliases, _dep_keys(data, "deps"))
-    test_aliases = _filter_aliases(all_aliases, _dep_keys(data, ["deps", "dev_deps"]))
+    test_aliases = _filter_aliases(all_test_aliases, _dep_keys(data, ["deps", "dev_deps"], for_test = True))
 
     if build_script:
         cargo_build_script(
@@ -176,6 +188,17 @@ def space_rust_crate(
             deps = deps,
             **common
         )
+        if package == "pplx-space-test-hooks":
+            # Provide a test-hooks-enabled library variant for test targets so
+            # normal :lib and binary targets never compile with test-hooks.
+            rule(
+                name = "lib_test_hooks",
+                aliases = lib_aliases,
+                crate_name = library_name,
+                crate_root = library,
+                deps = deps,
+                **(common | {"crate_features": list({f: True for f in features + ["test-hooks"]})})
+            )
         rust_test(
             name = "unit_test",
             aliases = test_aliases,

@@ -21,5 +21,8 @@ space_rust_crate(
     library_name = "pplx_space_test_hooks",
     package = "pplx-space-test-hooks",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

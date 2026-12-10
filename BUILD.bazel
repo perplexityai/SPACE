@@ -35,6 +35,12 @@ exports_files([
 ])
 
 filegroup(
+    name = "bundled_recipes",
+    srcs = glob(["templates/*/recipes/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
     name = "db_inputs",
     srcs = glob(["db/**"]),
     visibility = ["//visibility:public"],

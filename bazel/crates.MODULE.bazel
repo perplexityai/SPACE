@@ -492,10 +492,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "pplx-space-test-hooks",
-    crate_features = [
-        "default",
-        "test-hooks",
-    ],
+    crate_features = ["default"],
     repositories = ["crates"],
 )
 crate.annotation(
@@ -1189,7 +1186,6 @@ crate.annotation(
         "federated-identity",
         "kubernetes",
         "otel",
-        "test-hooks",
         "test-support",
     ],
     repositories = ["crates"],
@@ -1265,7 +1261,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1470,10 +1465,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "pplx-space-public-operation-engine",
-    crate_features = [
-        "test-hooks",
-        "test-support",
-    ],
+    crate_features = ["test-support"],
     repositories = ["crates"],
 )
 crate.annotation(
@@ -1481,7 +1473,6 @@ crate.annotation(
     crate_features = [
         "default",
         "k8s",
-        "test-hooks",
         "test-support",
     ],
     repositories = ["crates"],
