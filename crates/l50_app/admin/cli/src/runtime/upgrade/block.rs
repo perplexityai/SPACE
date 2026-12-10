@@ -440,7 +440,10 @@ impl AdminClient {
             Err(err) => Err(err),
         }
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper borrowing independent mutable/immutable orchestration state from upgrade_block_command without an extra one-off wrapper struct"
+    )]
     async fn apply_environment_blocks(
         &self,
         plans: &mut [BlockEnvironmentPlan],
@@ -532,7 +535,10 @@ impl AdminClient {
         }
         Ok((latest_gen, failures, any_committed, unconfirmed))
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal stale-generation retry helper taking borrowed cluster/state handles from apply_environment_blocks"
+    )]
     async fn attempt_block_at_latest(
         &self,
         environment: EnvironmentReference,
@@ -642,7 +648,10 @@ impl AdminClient {
             "policy generation changed repeatedly while blocking {environment}"
         )))
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal convergence-polling helper taking borrowed block-command parameters and policy/warning accumulators"
+    )]
     async fn poll_block_convergence(
         &self,
         confirmed_blocked: &[EnvironmentReference],
