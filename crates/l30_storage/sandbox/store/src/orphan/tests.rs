@@ -245,38 +245,51 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     };
     let pool = &db.pool;
 
-    let single_statement_cases: &[(&str, &'static str)] = &[
+    // Each row carries `(case, mutation_sql, refused_by_preempted)`.
+    // `mark_orphan_preempted` bypasses only `lost_idle`, so the five idle-clock
+    // cases and `started -> paused` (which is refused by `mark_orphan_lost`
+    // solely via the `lifecycle_changed_at = NOW()` trigger) are not refused by
+    // `mark_orphan_preempted`; every other guard must refuse both.
+    let single_statement_cases: &[(&str, &'static str, bool)] = &[
         (
             "not idle: last command",
             "UPDATE sandboxes SET last_command_at = NOW() - INTERVAL '6 days' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "not idle: last access",
             "UPDATE sandboxes SET last_access_at = NOW() - INTERVAL '6 days' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "not idle: last use",
             "UPDATE sandboxes SET last_used_at = NOW() - INTERVAL '6 days' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "not idle: lifecycle change",
             "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '6 days' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "not idle: execution update",
             "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '6 days' WHERE sandbox_id = $1 AND active AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "node reports it",
             "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status) VALUES ($1, $2, 'failed')",
+            true,
         ),
         (
             "lifecycle changed to another live lifecycle",
             "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            false,
         ),
         (
             "lifecycle changed underneath",
             "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1 AND $2::uuid IS NOT NULL",
+            true,
         ),
         (
             "local-artifact marker",
@@ -285,11 +298,13 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
                     current_local_artifact_kind = 'disk',
                     current_local_artifact_origin = 'stop'
               WHERE id = $1 AND $2::uuid IS NOT NULL",
+            true,
         ),
         (
             "backup pending on its node",
             "INSERT INTO node_local_backup_pending (node_id, sandbox_id, artifact_id, artifact_kind)
              VALUES ($2, $1, gen_random_uuid(), 'disk')",
+            true,
         ),
         (
             // Only the `creating` clause refuses it: the restore-source check
@@ -297,6 +312,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
             "snapshot still being created on its active node",
             "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, source_node_id)
              VALUES (gen_random_uuid(), $1, 'full', 'creating', NOW() - INTERVAL '8 days', $2)",
+            true,
         ),
         (
             "execution swapped",
@@ -312,9 +328,10 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
              SELECT sandbox_id, 2, 'sbx-swapped-' || gen_random_uuid(), 'space-sandboxes',
                     'uid-swapped', 'running', TRUE, NOW() - INTERVAL '8 days'
                FROM retired",
+            true,
         ),
     ];
-    for (case, statement) in single_statement_cases {
+    for (case, statement, refused_by_preempted) in single_statement_cases {
         let candidate = insert_lost_candidate(pool).await?;
         exec(pool, statement, &candidate).await?;
         let expected_lifecycle = row_state(pool, candidate.sandbox_id).await?.lifecycle;
@@ -323,6 +340,12 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
             (false, false),
             "{case}"
         );
+        if *refused_by_preempted {
+            assert!(
+                !mark_preempted(pool, &candidate).await?,
+                "mark_orphan_preempted must refuse: {case}"
+            );
+        }
         let after = row_state(pool, candidate.sandbox_id).await?;
         assert_eq!(after.lifecycle, expected_lifecycle, "{case}");
         assert_eq!(after.active_node_id, Some(candidate.node_id), "{case}");
@@ -332,6 +355,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     let candidate = insert_lost_candidate(pool).await?;
     insert_snapshot(pool, candidate.sandbox_id, "ready").await?;
     assert_eq!(plan_and_mark(pool, &candidate).await?, (false, false));
+    assert!(!mark_preempted(pool, &candidate).await?);
     assert_eq!(
         row_state(pool, candidate.sandbox_id).await?.lifecycle,
         "started"
@@ -360,6 +384,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     .expect("the row matches the guard");
     assert!(!plan.recoverable && plan.lost_idle && !plan.lost_shape);
     assert_eq!(plan_and_mark(pool, &candidate).await?, (false, false));
+    assert!(!mark_preempted(pool, &candidate).await?);
     assert_eq!(
         row_state(pool, candidate.sandbox_id).await?.lifecycle,
         "started"
@@ -380,6 +405,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
         exec(pool, statement, &candidate).await?;
     }
     assert_eq!(plan_and_mark(pool, &candidate).await?, (false, false));
+    assert!(!mark_preempted(pool, &candidate).await?);
     assert_eq!(
         row_state(pool, candidate.sandbox_id).await?.lifecycle,
         "creating"
@@ -389,6 +415,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     let candidate = insert_lost_candidate(pool).await?;
     insert_snapshot(pool, candidate.sandbox_id, "creating").await?;
     assert_eq!(plan_and_mark(pool, &candidate).await?, (false, false));
+    assert!(!mark_preempted(pool, &candidate).await?);
     assert_eq!(
         row_state(pool, candidate.sandbox_id).await?.lifecycle,
         "started"
@@ -405,6 +432,11 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
     ] {
         assert!(
             mark_orphan_lost(&mut *tx, candidate.sandbox_id, STOP, &other)
+                .await?
+                .is_none()
+        );
+        assert!(
+            mark_orphan_preempted(&mut *tx, candidate.sandbox_id, STOP, &other)
                 .await?
                 .is_none()
         );
@@ -449,5 +481,68 @@ async fn mark_orphan_lost_without_an_active_node_needs_no_report_from_any_node()
         tx.commit().await?;
         assert_eq!((planned, marked), expected, "observed: {observed}");
     }
+    Ok(())
+}
+
+async fn mark_preempted(pool: &PgPool, candidate: &LostCandidate) -> TestResult<bool> {
+    let uid = PodUid::parse(UID).expect("a pod UID");
+    let guard = guard(&candidate.execution.pod_name, &uid);
+    let mut tx = pool.begin().await?;
+    let marked = mark_orphan_preempted(&mut *tx, candidate.sandbox_id, STOP, &guard)
+        .await?
+        .is_some();
+    tx.commit().await?;
+    Ok(marked)
+}
+
+/// A recently active (non-idle) row is refused by `mark_orphan_lost` but
+/// marked `failed` immediately by `mark_orphan_preempted`, while all other
+/// safety guards (e.g. an in-flight `creating` snapshot) still block it.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_orphan_preempted_bypasses_only_idle_gate() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let uid = PodUid::parse(UID).expect("a pod UID");
+
+    // Non-idle candidate: `mark_orphan_lost` refuses, `mark_orphan_preempted` succeeds.
+    let candidate = insert_lost_candidate(pool).await?;
+    exec(
+        pool,
+        "UPDATE sandboxes SET last_command_at = NOW() WHERE id = $1 AND $2::uuid IS NOT NULL",
+        &candidate,
+    )
+    .await?;
+    let g = guard(&candidate.execution.pod_name, &uid);
+    let mut tx = pool.begin().await?;
+    assert!(
+        mark_orphan_lost(&mut *tx, candidate.sandbox_id, STOP, &g)
+            .await?
+            .is_none(),
+        "non-idle row must still wait under mark_orphan_lost"
+    );
+    let resolution = mark_orphan_preempted(&mut *tx, candidate.sandbox_id, STOP, &g)
+        .await?
+        .expect("preempted row transitions to failed immediately");
+    assert_eq!(resolution.from_lifecycle, SandboxLifecycle::Started);
+    tx.commit().await?;
+    assert_eq!(
+        row_state(pool, candidate.sandbox_id).await?.lifecycle,
+        "failed"
+    );
+
+    // An in-flight snapshot still blocks `mark_orphan_preempted`.
+    let snapshotting = insert_lost_candidate(pool).await?;
+    insert_snapshot(pool, snapshotting.sandbox_id, "creating").await?;
+    let g = guard(&snapshotting.execution.pod_name, &uid);
+    let mut tx = pool.begin().await?;
+    assert!(
+        mark_orphan_preempted(&mut *tx, snapshotting.sandbox_id, STOP, &g)
+            .await?
+            .is_none(),
+        "creating snapshot must still block mark_orphan_preempted"
+    );
+    tx.rollback().await?;
     Ok(())
 }

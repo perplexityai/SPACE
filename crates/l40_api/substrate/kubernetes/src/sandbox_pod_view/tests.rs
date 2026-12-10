@@ -511,3 +511,126 @@ fn quantity_as_u64_parses_exact_whole_number_kubernetes_quantities() {
         assert_eq!(q(raw), None, "{raw:?}");
     }
 }
+
+#[test]
+fn preemption_reason_detects_disruption_target_and_failed_eviction_signals() {
+    let from_json = |value: serde_json::Value| -> SandboxPodView {
+        serde_json::from_value::<Pod>(value)
+            .expect("valid pod")
+            .into()
+    };
+
+    for reason in [
+        "TerminationByKueue",
+        "PreemptionByScheduler",
+        "EvictionByEvictionAPI",
+    ] {
+        let view = from_json(serde_json::json!({
+            "metadata": {
+                "name": "sbx-preempted",
+                "deletionTimestamp": "2026-04-12T00:00:00Z",
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{
+                    "type": "DisruptionTarget",
+                    "status": "True",
+                    "reason": reason,
+                }],
+            },
+        }));
+        assert!(view.is_preempted(), "expected preempted for {reason}");
+        assert_eq!(view.preemption_reason(), Some(reason));
+        assert!(view.is_deleting());
+    }
+
+    for reason in ["Preempted", "Evicted"] {
+        let view = from_json(serde_json::json!({
+            "metadata": {"name": "sbx-failed"},
+            "status": {
+                "phase": "Failed",
+                "reason": reason,
+            },
+        }));
+        assert!(
+            view.is_preempted(),
+            "expected preempted for Failed/{reason}"
+        );
+        assert_eq!(view.preemption_reason(), Some(reason));
+    }
+
+    // Normal Running and Pending pods, DisruptionTarget=False, unrelated
+    // DisruptionTarget reasons, and non-preemption Failed reasons are not preempted.
+    for (case, value) in [
+        (
+            "normal running",
+            serde_json::json!({
+                "metadata": {"name": "sbx-running"},
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.0.0.1",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                },
+            }),
+        ),
+        (
+            "normal pending",
+            serde_json::json!({
+                "metadata": {"name": "sbx-pending"},
+                "status": {"phase": "Pending"},
+            }),
+        ),
+        (
+            "disruption target false",
+            serde_json::json!({
+                "metadata": {"name": "sbx-not-disrupted"},
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{
+                        "type": "DisruptionTarget",
+                        "status": "False",
+                        "reason": "TerminationByKueue",
+                    }],
+                },
+            }),
+        ),
+        (
+            "unrelated disruption target reason",
+            serde_json::json!({
+                "metadata": {"name": "sbx-pod-gc"},
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{
+                        "type": "DisruptionTarget",
+                        "status": "True",
+                        "reason": "DeletionByPodGC",
+                    }],
+                },
+            }),
+        ),
+        (
+            "failed oom",
+            serde_json::json!({
+                "metadata": {"name": "sbx-oom"},
+                "status": {
+                    "phase": "Failed",
+                    "reason": "OOMKilled",
+                },
+            }),
+        ),
+        (
+            "running with evicted reason",
+            serde_json::json!({
+                "metadata": {"name": "sbx-running-evicted"},
+                "status": {
+                    "phase": "Running",
+                    "reason": "Evicted",
+                },
+            }),
+        ),
+    ] {
+        let view = from_json(value);
+        assert!(!view.is_preempted(), "{case} should not be preempted");
+        assert_eq!(view.preemption_reason(), None, "{case}");
+    }
+}

@@ -186,6 +186,7 @@ pub struct SandboxPodView {
     pod_ip: Option<Box<str>>,
     ready: bool,
     unschedulable_message: Option<Box<str>>,
+    preemption_reason: Option<Box<str>>,
     container_statuses: SandboxContainerStatuses,
 }
 
@@ -323,6 +324,19 @@ impl SandboxPodView {
     /// the condition's message, or its reason when the message is absent.
     pub fn unschedulable_message(&self) -> Option<&str> {
         self.unschedulable_message.as_deref()
+    }
+
+    /// Preemption or eviction reason from `DisruptionTarget=True`
+    /// (`TerminationByKueue`, `PreemptionByScheduler`, `EvictionByEvictionAPI`)
+    /// or `status.phase == "Failed"` with `status.reason` in
+    /// `["Preempted", "Evicted"]`.
+    pub fn preemption_reason(&self) -> Option<&str> {
+        self.preemption_reason.as_deref()
+    }
+
+    /// Whether Kubernetes or Kueue marked the pod as preempted or evicted.
+    pub fn is_preempted(&self) -> bool {
+        self.preemption_reason.is_some()
     }
 
     pub fn container_statuses(&self) -> &SandboxContainerStatuses {
@@ -469,6 +483,12 @@ impl From<Pod> for SandboxPodView {
             .fold(0, u64::saturating_add);
         let status = status.unwrap_or_default();
         let conditions = status.conditions.unwrap_or_default();
+        let preemption_reason = preemption_reason_from_status(
+            status.phase.as_deref(),
+            status.reason.as_deref(),
+            &conditions,
+        )
+        .map(Into::into);
         Self {
             name: metadata.name.unwrap_or_default().into(),
             namespace: metadata.namespace.map(Into::into),
@@ -496,6 +516,7 @@ impl From<Pod> for SandboxPodView {
                 .find(is_unschedulable)
                 .and_then(|condition| condition.message.or(condition.reason))
                 .map(Into::into),
+            preemption_reason,
             container_statuses: SandboxContainerStatuses {
                 containers: slim_container_states(status.container_statuses),
                 init_containers: slim_container_states(status.init_container_statuses),
@@ -509,6 +530,33 @@ fn is_unschedulable(condition: &PodCondition) -> bool {
     condition.type_ == "PodScheduled"
         && condition.status == "False"
         && condition.reason.as_deref() == Some("Unschedulable")
+}
+
+fn preemption_reason_from_status<'a>(
+    phase: Option<&str>,
+    status_reason: Option<&'a str>,
+    conditions: &'a [PodCondition],
+) -> Option<&'a str> {
+    if let Some(reason) = conditions.iter().find_map(|condition| {
+        (condition.type_ == "DisruptionTarget" && condition.status == "True")
+            .then_some(condition.reason.as_deref())
+            .flatten()
+            .filter(|reason| {
+                matches!(
+                    *reason,
+                    "TerminationByKueue" | "PreemptionByScheduler" | "EvictionByEvictionAPI"
+                )
+            })
+    }) {
+        return Some(reason);
+    }
+    if phase == Some("Failed")
+        && let Some(reason) =
+            status_reason.filter(|reason| matches!(*reason, "Preempted" | "Evicted"))
+    {
+        return Some(reason);
+    }
+    None
 }
 
 fn retain_keys(map: Option<BTreeMap<String, String>>) -> RetainedKeys {

@@ -391,18 +391,60 @@ pub async fn mark_orphan_lost<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    mark_orphan_lost_inner(tx, sandbox_id, stop_lifecycles, guard, false).await
+}
+
+/// Like [`mark_orphan_lost`], for a pod the apiserver explicitly confirmed
+/// preempted or evicted (`DisruptionTarget=True` or `Failed` with `Preempted`
+/// / `Evicted`). Preserves every safety guard (`guard_sql`, `NOT eligible` for
+/// recovery, no `creating` snapshot, `NOT node_observes`, `lost_shape`, and
+/// `FOR UPDATE`) while bypassing only the `lost_idle` wait so Postgres
+/// transitions the row to `failed` immediately.
+///
+/// The caller must pass its open transaction.
+pub async fn mark_orphan_preempted<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    stop_lifecycles: &[&str],
+    guard: &OrphanGuard<'_>,
+) -> Result<Option<OrphanResolution>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    mark_orphan_lost_inner(tx, sandbox_id, stop_lifecycles, guard, true).await
+}
+
+async fn mark_orphan_lost_inner<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    stop_lifecycles: &[&str],
+    guard: &OrphanGuard<'_>,
+    bypass_idle_gate: bool,
+) -> Result<Option<OrphanResolution>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     if !matches!(guard, OrphanGuard::PodName { .. }) {
         return Ok(None);
     }
     lock_orphan_observation(tx, sandbox_id).await?;
+    let query = mark_orphan_lost_sql(guard, bypass_idle_gate);
+    fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
+}
+
+fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> String {
     let eligible = orphan_recovery_revert_eligibility("s").eligible;
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     let lost_shape = lost_shape_sql();
-    let lost_idle = lost_idle_sql();
+    let idle_clause = if bypass_idle_gate {
+        String::new()
+    } else {
+        format!("\n                AND {}", lost_idle_sql())
+    };
     let guard_sql = classify_guard_sql(guard);
     let guard_from_sql = classify_guard_from_sql(guard);
     let guard_lock_sql = classify_guard_lock_sql(guard);
-    let query = format!(
+    format!(
         "WITH pre AS (
              SELECT s.id,
                     s.lifecycle AS from_lifecycle,
@@ -419,8 +461,7 @@ where
                        AND creating_snapshot.state = 'creating'
                 )
                 AND NOT {node_observes}
-                AND {lost_shape}
-                AND {lost_idle}
+                AND {lost_shape}{idle_clause}
               FOR UPDATE OF {guard_lock_sql}
          ),
          updated_sandbox AS (
@@ -466,8 +507,7 @@ where
          )
          SELECT from_lifecycle, active_node_id, clear_marker
            FROM updated_sandbox"
-    );
-    fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
+    )
 }
 
 /// The binds of [`list_candidates_after`], in bind order: `$1` =
