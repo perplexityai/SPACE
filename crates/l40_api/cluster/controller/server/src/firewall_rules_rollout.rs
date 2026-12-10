@@ -47,9 +47,15 @@
 //! counts it even if the hold never clears.
 //!
 //! Every lease a tick takes ends before the tick returns ([`ending`]),
-//! unless the store can't be reached to end it or the tick is dropped on
-//! shutdown; that lease lapses within `lease`, and a later redrive charges
-//! it if it was issued and takes it back uncharged if not.
+//! unless the store can't be reached to end it or the tick stops early: it
+//! crashes, returns an error, or is dropped on shutdown. Such a lease lapses
+//! within `lease`. A tick stamps each check just before it starts on it
+//! ([`start_handling`]), and a later redrive charges a lapsed check only if
+//! that lease was stamped, so a target whose check keeps crashing the
+//! controller still fails at `max_attempts`. The committed stamp is the
+//! boundary: a tick that stops after it, even before the check runs, is
+//! charged. Anything unstamped it takes back uncharged: a first assignment,
+//! and a check the tick claimed but never reached.
 //!
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
@@ -84,7 +90,7 @@ use pplx_space_firewall_rules_store::{
     RecheckWakeup, Refusal, Requeue, RolloutId, Unproven, Wait, Wakeup, Work, all_targets_done,
     check_target, complete_rollout, fail_target, issue_and_release, issue_canary_and_release,
     lease_checks, lease_first_canary, lease_targets, list_rollouts, redrive_expired, requeue,
-    rollout_has_failed, rollout_phase, unfinished_rollout,
+    rollout_has_failed, rollout_phase, start_handling, unfinished_rollout,
 };
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_state_reconciliation::ReconcileReason;
@@ -157,7 +163,8 @@ pub(crate) struct Config {
     pub(crate) tick: Duration,
     /// How long a claim holds its targets. One claim's leases share an
     /// expiry and are handled one after another, so it must cover
-    /// `active_limit` of them.
+    /// `active_limit` of them: a check that lapses once its handling started
+    /// is charged.
     pub(crate) lease: Duration,
     /// The targets a rolling rollout may have leased, or issued and not yet
     /// proved.
@@ -202,7 +209,8 @@ enum Ending {
     /// Charged and next due `revisit_in` from now, or failed once its
     /// attempts reach `max_attempts`.
     Charge(OpenRefusal),
-    /// Not ours any more, or lapsed: a redrive charges it.
+    /// Not ours any more, or lapsed: a redrive ends a lapse, charging it if
+    /// its handling started.
     Leave,
 }
 
@@ -305,15 +313,24 @@ pub(crate) async fn tick(
     let mut handled = Vec::with_capacity(leased.len());
     for target in leased {
         let step = match target.work {
-            Work::Check { .. } => check_target(
-                &mut conn,
-                &target,
-                config.manager_epoch,
-                &config.policy,
-                &mut FirewallWakeup,
-            )
-            .await
-            .map(Step::Check),
+            // Stamped first, so a lapse from here on is charged; see the
+            // module docs. A store error waits, as the check's own does.
+            Work::Check { .. } => match start_handling(&mut conn, &target).await {
+                Ok(true) => check_target(
+                    &mut conn,
+                    &target,
+                    config.manager_epoch,
+                    &config.policy,
+                    &mut FirewallWakeup,
+                )
+                .await
+                .map(Step::Check),
+                // Not ours any more, or lapsed: nothing was written, and
+                // this tick stamped it nowhere else, so a redrive of the
+                // lapse takes it back uncharged.
+                Ok(false) => Ok(Step::Check(Check::Refused(OpenRefusal::LeaseLost))),
+                Err(error) => Err(error),
+            },
             Work::FirstAssignment if held => Ok(Step::Skipped),
             Work::FirstAssignment => issue_and_release(
                 &mut conn,

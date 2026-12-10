@@ -23,8 +23,9 @@
 //! [`lease_targets`] leases its saved targets to the controller under the
 //! shared queue's rules ([`pplx_space_rollout_queue`]), each holding a slot
 //! until its check passes; [`lease_checks`] leases only their due checks,
-//! while [`rollout_has_failed`]. [`renew_lease`], [`requeue`], [`fail_target`]
-//! and [`redrive_expired`] keep or end the lease.
+//! while [`rollout_has_failed`]. [`start_handling`] records that the
+//! controller started on a lease, so a lapse charges it. [`renew_lease`],
+//! [`requeue`], [`fail_target`] and [`redrive_expired`] keep or end the lease.
 //! [`issue_first_assignment`] issues a leased target's first assignment with
 //! its node's wakeup. [`lease_first_canary`] and [`issue_canary_and_release`]
 //! do both for a canary's one target, leaving it pending once issued;
@@ -82,13 +83,15 @@ pub use issue::{
 };
 pub use lease::{
     LeasedTarget, Requeue, Work, fail_target, lease_checks, lease_first_canary, lease_targets,
-    redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
+    redrive_expired, renew_lease, requeue, rollout_has_failed, start_handling, unfinished_rollout,
 };
 pub use operator::{
     ChangePhaseError, MoveWakeup, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout,
     pause_rollout, promote_rollout, resume_rollout,
 };
-pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};
+pub use pplx_space_rollout_queue::{
+    HeaderPhase, LEASE_EXPIRED, MAX_LEASE, RedriveReport, clamp_lease,
+};
 pub use read::{StoredStateError, read_adopted, read_revision_by_id};
 pub use report::{
     Acceptance, Census, CensusGap, Failure, InvalidReport, REPORT_MAX_AGE, Report, ReportRefusal,
