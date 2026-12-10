@@ -18,6 +18,9 @@ space_rust_crate(
     examples = {
         "firewall-reply-fixture": "examples/firewall-reply-fixture.rs",
     },
+    extra_compile_data = [
+        "//:nftables_inputs",
+    ],
     integrations = {},
     library = "src/lib.rs",
     library_name = "pplx_space_node_mgr",

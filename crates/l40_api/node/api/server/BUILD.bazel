@@ -21,5 +21,8 @@ space_rust_crate(
     library_name = "pplx_space_node_api_server",
     package = "pplx-space-node-api-server",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

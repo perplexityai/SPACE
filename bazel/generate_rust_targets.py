@@ -7,15 +7,94 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Cross-crate compile_data inputs needed by include_str!/include_bytes! or subpackage fixtures.
+# Additional build.rs data inputs outside the crate directory.
+EXTRA_BUILD_SCRIPT_DATA = {
+    "crates/l10_foundation/common/jobs": ["//:db_inputs"],
+    "crates/l20_domain/credential/injection": ["//:proto_inputs"],
+    "crates/l20_domain/credential/provider/proto": ["//:proto_inputs"],
+    "crates/l20_domain/execution/common": ["//:proto_inputs"],
+    "crates/l20_domain/host/layout": [
+        "//:Cargo.toml",
+        "//:infra/space/identity/node-identities.sh",
+    ],
+    "crates/l20_domain/net/common": ["//:proto_inputs"],
+    "crates/l20_domain/net/gateway/protocol": ["//:proto_inputs"],
+    "crates/l20_domain/node/mgr/protocol": ["//:proto_inputs"],
+    "crates/l20_domain/sbx/mgr/protocol": ["//:proto_inputs"],
+    "crates/l20_domain/spaced/guest/protocol": ["//:proto_inputs"],
+    "crates/l20_domain/spaced/protocol": ["//:proto_inputs"],
+    "crates/l30_storage/build/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/db/migrate": ["//:db_inputs"],
+    "crates/l30_storage/node/ctl/store": ["//:db_inputs"],
+    "crates/l30_storage/node/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/node/runtime/manager/store": ["//:db_inputs"],
+    "crates/l30_storage/sbx/mgr/migrations": ["//:db_inputs"],
+    "crates/l30_storage/template/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/volmgr/store": ["//:db_inputs"],
+    "crates/l40_api/build/mgr/client": ["//:proto_inputs"],
+    "crates/l40_api/credmgr/client": ["//:proto_inputs"],
+    "crates/l40_api/node/api/client": ["//:proto_inputs"],
+    "crates/l40_api/node/ctl/client": ["//:proto_inputs"],
+    "crates/l40_api/node/runtime/core": ["//:proto_inputs"],
+    "crates/l40_api/node/runtime/manager/client": ["//:proto_inputs"],
+    "crates/l40_api/template/mgr/client": ["//:proto_inputs"],
+    "crates/l40_api/volmgr/client": ["//:proto_inputs"],
+    "crates/test_support/db/test/fixtures": ["//:db_inputs"],
+}
+
+# Cross-crate compile_data inputs needed by include_str!/include_bytes!,
+# sqlx::migrate!, or subpackage fixtures.
 EXTRA_COMPILE_DATA = {
-    "crates/l40_api/build/mgr/engine": ["//crates/l40_api/sbx/mgr/server:sources"],
-    "crates/l40_api/sandbox/pod": ["//crates/l40_api/sandbox/pod/fixtures:all_snapshots"],
+    "crates/l10_foundation/common/jobs": ["//:db_inputs"],
+    "crates/l10_foundation/migration/checksums": ["//:db_inputs"],
+    "crates/l20_domain/execution/common": ["//:proto_inputs"],
+    "crates/l20_domain/net/common": ["//shim:testdata"],
+    "crates/l30_storage/build/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/db/migrate": ["//:db_inputs"],
+    "crates/l30_storage/node/ctl/store": ["//:db_inputs"],
+    "crates/l30_storage/node/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/node/runtime/manager/store": ["//:db_inputs"],
+    "crates/l30_storage/sbx/mgr/migrations": ["//:db_inputs"],
+    "crates/l30_storage/sbx/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/template/mgr/store": ["//:db_inputs"],
+    "crates/l30_storage/volmgr/store": ["//:db_inputs"],
+    "crates/l40_api/api": ["//:firecracker_recipes"],
+    "crates/l40_api/build/mgr/engine": [
+        "//:proto_inputs",
+        "//:templates/firecracker/seed/rootfs-builder.sh",
+        "//crates/l40_api/sbx/mgr/server:sources",
+    ],
+    "crates/l40_api/build/mgr/server": ["//:db_inputs"],
+    "crates/l40_api/internal/api/server": ["//:proto_inputs"],
+    "crates/l40_api/node/ctl/kubernetes": ["//:proto_inputs"],
+    "crates/l40_api/node/mgr/client": ["//:proto_inputs"],
+    "crates/l40_api/node/mgr/server": ["//:nftables_inputs"],
+    "crates/l40_api/node/runtime/manager/server": ["//:db_inputs"],
+    "crates/l40_api/sandbox/pod": [
+        "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
+        "//shim:testdata",
+    ],
+    "crates/l40_api/sbx/mgr/server": ["//:proto_inputs"],
+    "crates/test_support/db/test/fixtures": ["//:db_inputs"],
 }
 
 # Additional runtime test data inputs outside the crate directory.
 EXTRA_TEST_DATA = {
+    "crates/l10_foundation/sqlite": ["//:db_inputs"],
     "crates/l20_domain/spaced/update": ["//:scripts/build/agent-bundle.py"],
+    "crates/l30_storage/template/release/original": ["//:scripts/bootstrap-templates.sh"],
+    "crates/l40_api/build/mgr/engine": [
+        "//:Cargo.toml",
+        "//:firecracker_recipes",
+    ],
+    "crates/l40_api/cluster/controller/server": ["//:docs/configuration.md"],
+}
+
+# Additional runtime env vars for test targets.
+EXTRA_TEST_ENV = {
+    "crates/tools/archcheck": {
+        "CARGO": "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+    },
 }
 
 # Crates that retain env!("CARGO_MANIFEST_DIR") at runtime (for example in unit
@@ -28,7 +107,9 @@ RELATIVE_MANIFEST_DIR_CRATES: set[str] = {
     "crates/l20_domain/spaced/update",
     "crates/l30_storage/sbx/mgr/store",
     "crates/l30_storage/template/release/original",
+    "crates/l40_api/build/mgr/engine",
     "crates/l40_api/cluster/controller/server",
+    "crates/tools/archcheck",
 }
 
 # Crates whose unit tests share process-global state or timing-sensitive deadlines
@@ -59,6 +140,7 @@ EXCLUSIVE_UNIT_TEST_CRATES: set[str] = {
 NO_REMOTE_EXEC_UNIT_TEST_CRATES: set[str] = {
     "crates/l10_foundation/netns",
     "crates/l40_api/net/gateway/client",
+    "crates/l40_api/sbx/mgr/server",
 }
 
 # Crates whose unit tests require external services or host privileges unavailable
@@ -169,13 +251,33 @@ def discover_workspace_crates(workspace: dict) -> dict[Path, dict]:
     return {d: manifests[d] for d in sorted(selected)}
 
 
+def _escape_starlark_string(value: str) -> str:
+    out = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def format_starlark_value(value, indent: int = 4) -> str:
     if isinstance(value, bool):
         return "True" if value else "False"
     if value is None:
         return "None"
     if isinstance(value, str):
-        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return _escape_starlark_string(value)
     if isinstance(value, list):
         if not value:
             return "[]"
@@ -197,9 +299,34 @@ def format_starlark_value(value, indent: int = 4) -> str:
     return repr(value)
 
 
+def _collect_dev_requested_features(
+    workspace: dict, crates: dict[Path, dict]
+) -> dict[str, set[str]]:
+    requested: dict[str, set[str]] = {}
+    for manifest in crates.values():
+        for table in [manifest, *manifest.get("target", {}).values()]:
+            for name, dep in table.get("dev-dependencies", {}).items():
+                if not isinstance(dep, dict):
+                    continue
+                feats = list(dep.get("features", []))
+                pkg = dep.get("package", name)
+                if dep.get("workspace"):
+                    ws_dep = workspace["dependencies"].get(name, {})
+                    if isinstance(ws_dep, dict):
+                        pkg = ws_dep.get("package", pkg)
+                        feats.extend(ws_dep.get("features", []))
+                if feats:
+                    requested.setdefault(pkg, set()).update(feats)
+    return requested
+
+
 def main() -> None:
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     crates = discover_workspace_crates(workspace)
+    dev_requested_features = _collect_dev_requested_features(workspace, crates)
+    all_crate_source_labels = [
+        f"//{d.relative_to(ROOT).as_posix()}:sources" for d in crates
+    ]
 
     annotations = []
     for directory, manifest in crates.items():
@@ -210,7 +337,7 @@ def main() -> None:
             for k, v in package.items()
         }
 
-        features = set(manifest.get("features", {}))
+        all_features = set(manifest.get("features", {}))
         for table in [manifest, *manifest.get("target", {}).values()]:
             for name, dep in table.get("dependencies", {}).items():
                 if (
@@ -221,9 +348,38 @@ def main() -> None:
                         for f in manifest.get("features", {}).values()
                     )
                 ):
-                    features.add(name)
+                    all_features.add(name)
 
-        feat_list = ", ".join(format_starlark_value(f) for f in sorted(features))
+        # Keep test-only features (such as test-hooks) out of normal library and
+        # binary annotations unless another workspace crate's dev-dependencies
+        # require that feature on this crate's :lib target.
+        crate_dev_reqs = dev_requested_features.get(values["name"], set())
+        normal_features = {
+            f
+            for f in all_features
+            if not f.startswith("test-") or f in crate_dev_reqs
+        }
+        # Only forward test-only features to test targets when all dependencies
+        # they activate are already available on the resolved dependency graph.
+        manifest_features = manifest.get("features", {})
+        test_only_features = []
+        for f in sorted(all_features - normal_features):
+            deps_activated = manifest_features.get(f, [])
+            if any(d.startswith("dep:") for d in deps_activated):
+                continue
+            if any(
+                "/" in d
+                and d.split("/", 1)[1] not in dev_requested_features.get(
+                    d.split("/", 1)[0].rstrip("?"), set()
+                )
+                for d in deps_activated
+            ):
+                continue
+            test_only_features.append(f)
+
+        feat_list = ", ".join(
+            format_starlark_value(f) for f in sorted(normal_features)
+        )
         annotations.append(
             f'crate.annotation(\n'
             f'    crate = {format_starlark_value(values["name"])},\n'
@@ -302,10 +458,28 @@ def main() -> None:
             "proc_macro": manifest.get("lib", {}).get("proc-macro", False),
             "version": values["version"],
         }
+        if path in EXTRA_BUILD_SCRIPT_DATA:
+            args["extra_build_script_data"] = EXTRA_BUILD_SCRIPT_DATA[path]
         if path in EXTRA_COMPILE_DATA:
             args["extra_compile_data"] = EXTRA_COMPILE_DATA[path]
-        if path in EXTRA_TEST_DATA:
-            args["extra_test_data"] = EXTRA_TEST_DATA[path]
+        extra_test_data = list(EXTRA_TEST_DATA.get(path, []))
+        if path == "crates/tools/archcheck":
+            extra_test_data.extend(
+                [
+                    "//:ARCHITECTURE.toml",
+                    "//:Cargo.toml",
+                    "//:architecture-baseline.toml",
+                    "//:db_inputs",
+                    "@rules_rust//rust/toolchain:current_cargo_files",
+                    *all_crate_source_labels,
+                ]
+            )
+        if extra_test_data:
+            args["extra_test_data"] = extra_test_data
+        if path in EXTRA_TEST_ENV:
+            args["extra_test_env"] = EXTRA_TEST_ENV[path]
+        if test_only_features:
+            args["test_crate_features"] = test_only_features
         if path in RELATIVE_MANIFEST_DIR_CRATES:
             args["relative_manifest_dir"] = True
         if path in MANUAL_UNIT_TEST_CRATES:

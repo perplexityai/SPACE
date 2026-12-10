@@ -16,6 +16,9 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_build_script_data = [
+        "//:proto_inputs",
+    ],
     integrations = {
         "retry": {
             "harness": True,

@@ -22,24 +22,38 @@ gazelle(
 )
 
 exports_files([
+    "ARCHITECTURE.toml",
     "Cargo.lock",
     "Cargo.toml",
+    "architecture-baseline.toml",
+    "docs/configuration.md",
+    "infra/space/identity/node-identities.sh",
     "rust-toolchain.toml",
+    "scripts/bootstrap-templates.sh",
     "scripts/build/agent-bundle.py",
+    "templates/firecracker/seed/rootfs-builder.sh",
 ])
 
 filegroup(
-    name = "build_inputs",
-    srcs = glob([
-        "db/**",
-        "docker/space/nftables/**",
-        "proto/**",
-        "templates/firecracker/recipes/**",
-    ]) + [
-        "Cargo.toml",
-        "infra/space/identity/node-identities.sh",
-        "scripts/build-runtime-supervisor.sh",
-        "templates/firecracker/seed/rootfs-builder.sh",
-    ],
+    name = "db_inputs",
+    srcs = glob(["db/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "firecracker_recipes",
+    srcs = glob(["templates/firecracker/recipes/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "nftables_inputs",
+    srcs = glob(["docker/space/nftables/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "proto_inputs",
+    srcs = glob(["proto/**"]),
     visibility = ["//visibility:public"],
 )

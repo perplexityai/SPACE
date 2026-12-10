@@ -22,5 +22,8 @@ space_rust_crate(
     manual_unit_tests = True,
     package = "pplx-space-sandbox-admission",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

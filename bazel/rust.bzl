@@ -58,8 +58,11 @@ def space_rust_crate(
         library_name,
         proc_macro = False,
         build_script = False,
+        extra_build_script_data = [],
         extra_compile_data = [],
         extra_test_data = [],
+        extra_test_env = {},
+        test_crate_features = [],
         relative_manifest_dir = False,
         manual_unit_tests = False,
         manual_bin_tests = [],
@@ -80,8 +83,11 @@ def space_rust_crate(
       library_name: Rust crate identifier for the library target.
       proc_macro: Whether the library target is a proc-macro crate.
       build_script: Whether the crate has a build.rs script.
+      extra_build_script_data: Additional data labels for build.rs.
       extra_compile_data: Additional compile_data labels for the crate.
       extra_test_data: Additional data labels for test targets.
+      extra_test_env: Additional runtime env vars for test targets.
+      test_crate_features: Extra crate features enabled only on test targets.
       relative_manifest_dir: Whether to pass a relative CARGO_MANIFEST_DIR.
       manual_unit_tests: Whether to tag unit_test as manual.
       manual_bin_tests: Binary names whose *_test targets are tagged manual.
@@ -97,6 +103,8 @@ def space_rust_crate(
     sources = native.glob(["**/*.rs"], allow_empty = True)
     files = native.glob(["**"], exclude = ["BUILD.bazel"], allow_empty = True)
     features = data["crate_features"]
+    bin_features = [f for f in features if f not in ("test-hooks", "test-support")]
+    test_features = list({f: True for f in features + test_crate_features})
     all_aliases = {_workspace_label(k): v for k, v in data["aliases"].items()}
     deps = _resolve_deps(data, "deps")
     test_deps = _resolve_deps(data, ["deps", "dev_deps"])
@@ -113,30 +121,26 @@ def space_rust_crate(
                 "PROTOC": "$(execpath //bazel:protoc)",
                 "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
             },
-            crate_features = features,
+            crate_features = bin_features,
             crate_name = data["crate_name"] + "_build_script",
             data = files + [
-                "//:build_inputs",
                 "//bazel:protoc_include_dir",
                 "//bazel:protoc_includes",
-            ],
+            ] + extra_build_script_data,
             edition = data["edition"],
             rustc_env = env,
             tools = ["//bazel:protoc"],
             version = version,
             deps = _resolve_deps(data, "build_deps"),
         )
-        deps.append(":build_script")
-        test_deps.append(":build_script")
+        deps = deps + [":build_script"]
+        test_deps = test_deps + [":build_script"]
 
     rustc_env = dict(env, INSTA_WORKSPACE_ROOT = ".")
     if relative_manifest_dir:
         rustc_env["CARGO_MANIFEST_DIR"] = path
     common = dict(
-        compile_data = files + [
-            "//:build_inputs",
-            "//shim:testdata",
-        ] + extra_compile_data,
+        compile_data = files + extra_compile_data,
         crate_features = features,
         edition = data["edition"],
         rustc_env = rustc_env,
@@ -144,6 +148,8 @@ def space_rust_crate(
         version = version,
         visibility = ["//visibility:public"],
     )
+    bin_common = dict(common, crate_features = bin_features)
+    test_common = dict(common, crate_features = test_features)
 
     native.filegroup(
         name = "sources",
@@ -151,10 +157,8 @@ def space_rust_crate(
         visibility = ["//visibility:public"],
     )
 
-    test_data = files + [
-        "//:build_inputs",
-        "//shim:testdata",
-    ] + extra_compile_data + extra_test_data
+    test_data = files + extra_compile_data + extra_test_data
+    test_env = dict({"CARGO_MANIFEST_DIR": path}, **extra_test_env)
 
     unit_test_extra = {}
     if unit_test_args:
@@ -178,10 +182,10 @@ def space_rust_crate(
             crate_name = library_name,
             crate_root = library,
             data = test_data,
-            env = {"CARGO_MANIFEST_DIR": path},
+            env = test_env,
             tags = (["manual"] if manual_unit_tests else []) + unit_test_tags,
             deps = test_deps,
-            **(common | unit_test_extra)
+            **(test_common | unit_test_extra)
         )
 
     for name, entry in binaries.items():
@@ -193,7 +197,7 @@ def space_rust_crate(
             crate_name = name.replace("-", "_"),
             crate_root = entry,
             deps = deps + extra,
-            **common
+            **bin_common
         )
         rust_test(
             name = bin_target + "_test",
@@ -201,17 +205,17 @@ def space_rust_crate(
             crate_name = name.replace("-", "_"),
             crate_root = entry,
             data = test_data,
-            env = {"CARGO_MANIFEST_DIR": path},
+            env = test_env,
             tags = (["manual"] if (manual_unit_tests or name in manual_bin_tests) else []) + unit_test_tags,
             deps = test_deps + extra,
-            **(common | unit_test_extra)
+            **(test_common | unit_test_extra)
         )
 
     for name, spec in integrations.items():
-        integration = dict(common)
+        integration = dict(test_common)
         bin_targets = [b if b != "lib" else b + "_bin" for b in binaries]
         binary_labels = [":" + b for b in bin_targets]
-        integration["compile_data"] = common["compile_data"] + binary_labels
+        integration["compile_data"] = test_common["compile_data"] + binary_labels
         integration["rustc_env"] = dict(
             rustc_env,
             **{
@@ -225,7 +229,7 @@ def space_rust_crate(
             crate_name = name.replace("-", "_"),
             crate_root = spec["path"],
             data = test_data + binary_labels,
-            env = {"CARGO_MANIFEST_DIR": path},
+            env = test_env,
             tags = ["manual"] if manual_integration_tests else [],
             use_libtest_harness = spec.get("harness", True),
             deps = test_deps + ([":lib"] if library else []),
@@ -239,5 +243,5 @@ def space_rust_crate(
             crate_name = name.replace("-", "_"),
             crate_root = entry,
             deps = test_deps + ([":lib"] if library else []),
-            **common
+            **bin_common
         )

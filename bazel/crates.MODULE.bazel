@@ -376,7 +376,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "pplx-space-redis-limiter",
-    crate_features = ["test-support"],
+    crate_features = [],
     repositories = ["crates"],
 )
 crate.annotation(
@@ -1219,7 +1219,6 @@ crate.annotation(
         "default",
         "k8s",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1231,7 +1230,6 @@ crate.annotation(
         "default",
         "kubernetes",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1318,7 +1316,6 @@ crate.annotation(
         "default",
         "kubernetes",
         "otel",
-        "test-hooks",
         "test-support",
     ],
     repositories = ["crates"],
@@ -1370,7 +1367,6 @@ crate.annotation(
         "default",
         "k8s",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1392,17 +1388,13 @@ crate.annotation(
         "default",
         "kubernetes",
         "otel",
-        "test-hooks",
         "test-support",
     ],
     repositories = ["crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-disk-admission",
-    crate_features = [
-        "default",
-        "test-hooks",
-    ],
+    crate_features = ["default"],
     repositories = ["crates"],
 )
 crate.annotation(
@@ -1422,7 +1414,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1497,10 +1488,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "pplx-space-sandbox-admission",
-    crate_features = [
-        "test-hooks",
-        "test-support",
-    ],
+    crate_features = ["test-support"],
     repositories = ["crates"],
 )
 crate.annotation(
@@ -1550,7 +1538,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1621,7 +1608,6 @@ crate.annotation(
         "loopback-diagnostic",
         "otel",
         "service-entrypoint",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1706,7 +1692,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1846,7 +1831,6 @@ crate.annotation(
         "default",
         "kubernetes",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1862,7 +1846,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1903,7 +1886,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1919,7 +1901,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )
@@ -1964,7 +1945,6 @@ crate.annotation(
         "datadog-otel",
         "default",
         "otel",
-        "test-hooks",
     ],
     repositories = ["crates"],
 )

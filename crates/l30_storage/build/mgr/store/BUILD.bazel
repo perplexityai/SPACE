@@ -16,6 +16,12 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_build_script_data = [
+        "//:db_inputs",
+    ],
+    extra_compile_data = [
+        "//:db_inputs",
+    ],
     integrations = {},
     library = "src/lib.rs",
     library_name = "pplx_space_build_mgr_store",

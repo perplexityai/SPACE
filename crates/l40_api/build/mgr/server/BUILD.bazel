@@ -16,10 +16,16 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_compile_data = [
+        "//:db_inputs",
+    ],
     integrations = {},
     library = "src/lib.rs",
     library_name = "pplx_space_build_mgr_server",
     package = "pplx-space-build-mgr-server",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

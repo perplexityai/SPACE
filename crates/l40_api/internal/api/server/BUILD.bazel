@@ -16,6 +16,9 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_compile_data = [
+        "//:proto_inputs",
+    ],
     integrations = {
         "published_state": {
             "harness": True,
@@ -27,5 +30,8 @@ space_rust_crate(
     manual_unit_tests = True,
     package = "pplx-space-internal-api-server",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

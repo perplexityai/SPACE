@@ -18,6 +18,12 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_build_script_data = [
+        "//:db_inputs",
+    ],
+    extra_compile_data = [
+        "//:db_inputs",
+    ],
     integrations = {
         "nextest_postgres": {
             "harness": True,

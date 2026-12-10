@@ -19,7 +19,13 @@ space_rust_crate(
         "runtime_systemd": "examples/runtime_systemd.rs",
     },
     extra_compile_data = [
+        "//:proto_inputs",
+        "//:templates/firecracker/seed/rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:sources",
+    ],
+    extra_test_data = [
+        "//:Cargo.toml",
+        "//:firecracker_recipes",
     ],
     integrations = {
         "oci_public_api": {
@@ -32,5 +38,6 @@ space_rust_crate(
     manual_unit_tests = True,
     package = "pplx-space-build-mgr",
     proc_macro = False,
+    relative_manifest_dir = True,
     version = "0.8.2",
 )

@@ -16,6 +16,10 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_build_script_data = [
+        "//:Cargo.toml",
+        "//:infra/space/identity/node-identities.sh",
+    ],
     integrations = {},
     library = "src/lib.rs",
     library_name = "pplx_space_host_layout",

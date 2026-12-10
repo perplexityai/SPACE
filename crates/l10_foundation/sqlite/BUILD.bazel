@@ -16,6 +16,9 @@ space_rust_crate(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     examples = {},
+    extra_test_data = [
+        "//:db_inputs",
+    ],
     integrations = {},
     library = "src/lib.rs",
     library_name = "pplx_space_sqlite",

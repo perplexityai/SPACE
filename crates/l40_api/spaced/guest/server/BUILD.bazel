@@ -34,5 +34,8 @@ space_rust_crate(
     library_name = "pplx_space_spaced_guest_server",
     package = "pplx-space-spaced-guest-server",
     proc_macro = False,
+    test_crate_features = [
+        "test-hooks",
+    ],
     version = "0.8.2",
 )

@@ -18,6 +18,7 @@ space_rust_crate(
     examples = {},
     extra_compile_data = [
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
+        "//shim:testdata",
     ],
     integrations = {},
     library = "src/lib.rs",
