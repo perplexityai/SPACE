@@ -479,7 +479,8 @@ type EgressForwardRuleV1 struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Caller-chosen key, unique within this policy.
 	RuleId string `protobuf:"bytes,1,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"`
-	// path_prefix must be empty in version one.
+	// destination.path_prefix must be omitted in version one. A present value,
+	// even an empty string, is rejected.
 	Destination *NetworkCredentialDestinationV1 `protobuf:"bytes,2,opt,name=destination,proto3" json:"destination,omitempty"`
 	Target      *EgressForwardTargetV1          `protobuf:"bytes,3,opt,name=target,proto3" json:"target,omitempty"`
 	// Headers injected toward the target only. Same reference-only semantics
@@ -553,7 +554,9 @@ type EgressForwardTargetV1 struct {
 	Host string `protobuf:"bytes,1,opt,name=host,proto3" json:"host,omitempty"`
 	// Zero means 443.
 	Port uint32 `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
-	// Absolute path prepended to the original path. No query or fragment.
+	// Empty, or an absolute path prepended to the original path: at most 2048
+	// bytes of visible ASCII, with no backslash, query, fragment, percent sign,
+	// "//", or "." or ".." segment.
 	PathPrefix    string `protobuf:"bytes,3,opt,name=path_prefix,json=pathPrefix,proto3" json:"path_prefix,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

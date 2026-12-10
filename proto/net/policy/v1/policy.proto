@@ -59,7 +59,8 @@ message NetworkPolicyV1 {
 message EgressForwardRuleV1 {
   // Caller-chosen key, unique within this policy.
   string rule_id = 1;
-  // path_prefix must be empty in version one.
+  // destination.path_prefix must be omitted in version one. A present value,
+  // even an empty string, is rejected.
   NetworkCredentialDestinationV1 destination = 2;
   EgressForwardTargetV1 target = 3;
   // Headers injected toward the target only. Same reference-only semantics
@@ -72,7 +73,9 @@ message EgressForwardTargetV1 {
   string host = 1;
   // Zero means 443.
   uint32 port = 2;
-  // Absolute path prepended to the original path. No query or fragment.
+  // Empty, or an absolute path prepended to the original path: at most 2048
+  // bytes of visible ASCII, with no backslash, query, fragment, percent sign,
+  // "//", or "." or ".." segment.
   string path_prefix = 3;
 }
 

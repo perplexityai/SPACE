@@ -102,7 +102,9 @@ pub enum NetworkPolicyValidationError {
     InvalidForwardTargetHost(String),
     #[error("forward-rule target port is invalid")]
     InvalidForwardTargetPort,
-    #[error("forward-rule target path_prefix must be absolute, without a query or fragment")]
+    #[error(
+        "forward-rule target path_prefix must be an absolute path of at most 2048 visible ASCII bytes, without a backslash, query, fragment, percent sign, `//`, or dot segment"
+    )]
     InvalidForwardTargetPathPrefix,
     #[error("forward rule is missing its target")]
     MissingForwardTarget,
