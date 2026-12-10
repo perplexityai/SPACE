@@ -811,7 +811,9 @@ async fn a_claim_skips_reasons_this_build_does_not_know() -> TestResult {
 
 /// The firewall rules reason binds through the real enqueue cast and claims
 /// back typed: beside an existing reason and a duplicate of itself, it is kept
-/// once, and a node that received only it claims only it.
+/// once, newest first and so ahead of the older `NodeUpdated` that
+/// [`ReconcileReason::ALL`] lists before it, and a node that received only it
+/// claims only it.
 #[tokio::test(flavor = "current_thread")]
 async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
     use ReconcileReason::{FirewallRulesChanged as Firewall, NodeUpdated as Updated};
@@ -829,8 +831,8 @@ async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
         )
         .await?;
     }
-    enqueue_triggers(&db.pool, [mixed, firewall_only], Firewall).await?;
     enqueue_triggers(&db.pool, [mixed], Updated).await?;
+    enqueue_triggers(&db.pool, [mixed, firewall_only], Firewall).await?;
     enqueue_triggers(&db.pool, [mixed], Firewall).await?;
 
     let claimed = claim_triggers(&db.pool, 10)
@@ -850,8 +852,8 @@ async fn the_firewall_rules_reason_enqueues_and_claims() -> TestResult {
             (
                 mixed,
                 (
-                    vec![Updated, Firewall],
-                    "firewall_rules_changed,node_updated,firewall_rules_changed".to_owned(),
+                    vec![Firewall, Updated],
+                    "firewall_rules_changed,firewall_rules_changed,node_updated".to_owned(),
                 ),
             ),
             (
