@@ -295,8 +295,9 @@ impl NetworkPool {
         let target = Target {
             record: &record,
             expected: expected.as_ref(),
-            // An existing slot may already match; a created or scrubbed one
-            // has no table.
+            // An existing slot may already match. A created or scrubbed one
+            // is replaced: `lock_ready`'s turn for a newer acceptance finds
+            // the table its last turn built.
             skip_matching: validated.is_some(),
         };
         let (host, nft) = (&*rules.host, &*rules.nft);
