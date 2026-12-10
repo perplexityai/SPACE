@@ -1,0 +1,61 @@
+name: Bazel Shadow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: bazel-shadow-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+
+jobs:
+  bazel:
+    name: Bazel shadow build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Query, build, test, and lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel query //...
+          bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/build.profile.gz //...
+          if [[ -n "$(bazel query 'kind(".*_test", //...)')" ]]; then
+            bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/test.profile.gz --test_output=errors //...
+          fi
+          bazel build @buildifier_prebuilt//:buildifier
+          BUILDIFIER=$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n1)
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore

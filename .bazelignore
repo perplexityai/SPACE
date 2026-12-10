@@ -1,0 +1,6 @@
+target
+.venv
+.cache
+ui/node_modules
+ui/.next
+docs/api/node_modules
