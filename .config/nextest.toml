@@ -204,6 +204,7 @@ or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::install_creates_and_replaces_only_the_owned_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::late_kernel_refusal_leaves_the_previous_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::timeout_after_dispatch_is_unknown_and_reaps_the_child))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::cases::tests::linux::every_case_gets_its_expected_result_on_real_nft))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::live_tables_match_only_their_revision))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::guardless_rule_installed_by_the_installer_is_a_mismatch))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::verified_table_drops_denied_and_established_traffic_only))
