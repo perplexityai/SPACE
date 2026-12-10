@@ -5,7 +5,10 @@ load("@gazelle//:def.bzl", "gazelle")
 # gazelle:exclude ui
 # gazelle:exclude docs
 
-gazelle(name = "gazelle")
+gazelle(
+    name = "gazelle",
+    args = ["shim"],
+)
 
 exports_files([
     "Cargo.lock",
