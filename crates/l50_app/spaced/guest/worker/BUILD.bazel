@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
 
-rust_binary(
+space_rust_binary(
     name = "spaced-filesystem-worker",
     srcs = ["src/main.rs"],
     aliases = {
@@ -19,7 +18,7 @@ rust_binary(
     deps = ["//crates/l40_api/spaced/guest/execution:lib"],
 )
 
-rust_test(
+space_rust_test(
     name = "spaced-filesystem-worker_test",
     srcs = ["src/main.rs"],
     aliases = {
@@ -40,7 +39,7 @@ rust_test(
     deps = ["//crates/l40_api/spaced/guest/execution:lib"],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_embedding",
     srcs = [
         "tests/embedding.rs",

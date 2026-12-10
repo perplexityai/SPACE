@@ -1,7 +1,5 @@
 load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
 cargo_build_script(
     name = "build_script",
@@ -25,7 +23,7 @@ cargo_build_script(
     version = "0.8.2",
 )
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/lib.rs",
@@ -63,7 +61,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/lib.rs",
@@ -112,7 +110,7 @@ rust_test(
     ],
 )
 
-rust_binary(
+space_rust_binary(
     name = "space-nextest-postgres-setup",
     srcs = ["src/bin/space-nextest-postgres-setup.rs"],
     aliases = {
@@ -138,7 +136,7 @@ rust_binary(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "space-nextest-postgres-setup_test",
     srcs = ["src/bin/space-nextest-postgres-setup.rs"],
     aliases = {
@@ -171,7 +169,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_nextest_postgres",
     srcs = ["tests/nextest_postgres.rs"],
     aliases = {
@@ -214,7 +212,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_nextest_postgres_raw",
     srcs = ["tests/nextest_postgres_raw.rs"],
     aliases = {

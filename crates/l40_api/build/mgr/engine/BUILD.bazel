@@ -1,8 +1,6 @@
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/blob.rs",
@@ -141,7 +139,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/apt_mirror_tests.rs",
@@ -356,7 +354,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_oci_public_api",
     srcs = ["tests/oci_public_api.rs"],
     aliases = {
@@ -462,7 +460,7 @@ rust_test(
     deps = [":lib"],
 )
 
-rust_binary(
+space_rust_binary(
     name = "example_runtime_systemd",
     srcs = [
         "examples/runtime_systemd.rs",

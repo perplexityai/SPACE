@@ -1,4 +1,5 @@
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+load("//bazel:rust.bzl", "space_rust_binary")
 
 # gazelle:exclude .cache
 # gazelle:exclude .venv
@@ -11,6 +12,10 @@ load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 # gazelle:rust_crate_catalog bazel/crates_catalog.json
 # gazelle:rust_visibility //visibility:public
 # gazelle:resolve rs windows_sys @crates//:windows-sys-0.61.2
+# gazelle:map_kind rust_library space_rust_library //bazel:rust.bzl
+# gazelle:map_kind rust_binary space_rust_binary //bazel:rust.bzl
+# gazelle:map_kind rust_proc_macro space_rust_proc_macro //bazel:rust.bzl
+# gazelle:map_kind rust_test space_rust_test //bazel:rust.bzl
 
 gazelle_binary(
     name = "gazelle_bin",
@@ -30,12 +35,23 @@ exports_files([
     "Cargo.lock",
     "Cargo.toml",
     "architecture-baseline.toml",
+    "clippy.toml",
     "infra/space/identity/node-identities.sh",
     "rust-toolchain.toml",
     "scripts/bootstrap-templates.sh",
     "scripts/build/agent-bundle.py",
+    "scripts/generate-env-contract.rs",
     "templates/firecracker/seed/rootfs-builder.sh",
 ])
+
+space_rust_binary(
+    name = "env_contract_generator",
+    srcs = ["scripts/generate-env-contract.rs"],
+    compile_data = ["//crates/l10_foundation/env/map:src/contract.rs"],
+    crate_root = "scripts/generate-env-contract.rs",
+    edition = "2024",
+    visibility = ["//shim:__pkg__"],
+)
 
 filegroup(
     name = "bundled_recipes",

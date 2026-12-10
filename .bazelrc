@@ -9,5 +9,13 @@ common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 # every target visible to `bazel build //...` without `manual` tags.
 test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis
 
+# Run Clippy automatically on every Rust target built or tested.
+# rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
+# MIR to clippy::box_default on blake3::Hasher::new(); allow it to match Cargo.
+common --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+common --output_groups=+clippy_checks
+common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_default
+
 import %workspace%/tools/buildbuddy.bazelrc
 try-import %workspace%/.bazelrc.user

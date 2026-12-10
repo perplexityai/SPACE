@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
 
-rust_binary(
+space_rust_binary(
     name = "netgtw-bench",
     srcs = [
         "src/client_hello.rs",
@@ -49,7 +48,7 @@ rust_binary(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "netgtw-bench_test",
     srcs = [
         "src/client_hello.rs",
@@ -102,7 +101,7 @@ rust_test(
     ],
 )
 
-rust_binary(
+space_rust_binary(
     name = "netgtw-traffic-control",
     srcs = ["src/traffic_control.rs"],
     aliases = {
@@ -151,7 +150,7 @@ rust_binary(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "netgtw-traffic-control_test",
     srcs = ["src/traffic_control.rs"],
     aliases = {
