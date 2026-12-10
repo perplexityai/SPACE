@@ -202,6 +202,7 @@ or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::install_creates_and_replaces_only_the_owned_table))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::create_builds_only_an_absent_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::late_kernel_refusal_leaves_the_previous_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::timeout_after_dispatch_is_unknown_and_reaps_the_child))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::cases::tests::linux::every_case_gets_its_expected_result_on_real_nft))
