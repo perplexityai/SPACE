@@ -495,7 +495,7 @@ impl KubernetesSubstrate {
                     namespace = %self.k8s.sandbox_namespace,
                 ))
                 .await?;
-            if wait_until_ready {
+            let binding = if wait_until_ready {
                 // Command-ready keeps its own (shorter) bound inside the
                 // outer ALB budget — intentionally distinct from it. The
                 // pod proxy is already reachable here, so the guest agent
@@ -520,22 +520,15 @@ impl KubernetesSubstrate {
                     CommandReadyPod::PreResolved(pod_ip),
                     Some(request.template_ref.template.as_str()),
                 )
-                .await
+                .await?
             } else {
-                Ok(binding)
-            }
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
-        };
-        // Verify and persist the created pod's UID-matched node placement before
-        // deciding between readiness success and cleanup: if the pod vanished or
-        // its UID was superseded, enter cleanup instead of returning an unplaced
-        // or foreign pod as ready.
-        let mut select_outcome = select_outcome;
-        if select_outcome.is_ok() {
+                binding
+            };
+            // Verify and persist the created pod's UID-matched node placement inside
+            // `create_budget` before deciding between readiness success and cleanup:
+            // if the pod vanished, its UID was superseded, or the read/write stalls
+            // past the create deadline, enter the timeout/cleanup arm instead of
+            // overrunning the budget or returning an unplaced/foreign pod as ready.
             let fail = |message: String| SubstrateError::Failed { message };
             let ctx = "failed to query created sandbox pod placement";
             let ok_live = |p: &std::sync::Arc<SandboxPodView>| {
@@ -552,39 +545,45 @@ impl KubernetesSubstrate {
                     .map_err(|e| fail(format!("{ctx}: {e}"))),
                 other => other.map_err(|e| fail(e.to_string())),
             }
-            .map(|p| p.filter(ok_live));
+            .map(|p| p.filter(ok_live))?;
+            let Some(p) = post else {
+                return Err(fail(format!("pod {pod_name} vanished/changed")));
+            };
             let g = execution.generation;
             let ex = pod_uid
                 .as_deref()
                 .map(|u| crate::store::ExpectedExecutionPod(g, execution.pod_fence(), Some(u)));
             let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
-            match post {
-                Ok(Some(p)) => match self
-                    .remember_fenced_pod_node_placement(sandbox_uuid, &p, ex, disp)
-                    .await
-                {
-                    Ok(Some(nid)) => active_node_id = Some(nid),
-                    Ok(None) if assigned_pod_node_name(&p).is_none() => match self
+            let nid = match self
+                .remember_fenced_pod_node_placement(sandbox_uuid, &p, ex, disp)
+                .await?
+            {
+                Some(nid) => Some(nid),
+                None if assigned_pod_node_name(&p).is_none() => {
+                    if !self
                         .live_pod_tracked(sandbox_uuid, pod_uid.as_deref())
-                        .await
+                        .await?
                     {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            select_outcome = Err(fail(format!("pod {pod_name} vanished/changed")));
-                        }
-                        Err(e) => select_outcome = Err(e),
-                    },
-                    Ok(None) => {
-                        select_outcome = Err(fail(format!("unconfirmed node for {pod_name}")))
+                        return Err(fail(format!("pod {pod_name} vanished/changed")));
                     }
-                    Err(e) => select_outcome = Err(e),
-                },
-                Ok(None) => select_outcome = Err(fail(format!("pod {pod_name} vanished/changed"))),
-                Err(e) => select_outcome = Err(e),
-            }
-        }
+                    None
+                }
+                None => return Err(fail(format!("unconfirmed node for {pod_name}"))),
+            };
+            Ok((binding, nid))
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
+        };
         let binding = match select_outcome {
-            Ok(binding) => binding,
+            Ok((binding, placed_nid)) => {
+                if let Some(nid) = placed_nid {
+                    active_node_id = Some(nid);
+                }
+                binding
+            }
             Err(err) => {
                 // Slow-but-healthy create: the pod is still coming up. Only
                 // preservable if it's far enough along that a client retry can
