@@ -656,6 +656,9 @@ fn prepare_native_create_request(
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     pplx_space_public_api::limits::validate_create_request(&request)
         .map_err(PublicApiError::request_limit)?;
+    if let Some(policy) = &request.network_policy {
+        crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
+    }
     // Hash the parsed client request before applying server defaults. This keeps
     // idempotent retries stable across rolling deploys where older API replicas
     // still hash the omitted policy as null.
@@ -1293,6 +1296,11 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
         return Err(PublicApiError::bad_request(
             "disk_mib is not mutable in place; recreate or restore the sandbox with the new disk size",
         ));
+    }
+    if let Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set { policy }) =
+        &request.network_policy
+    {
+        crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
     pplx_space_public_api::limits::validate_update_request(request)
         .map_err(PublicApiError::request_limit)

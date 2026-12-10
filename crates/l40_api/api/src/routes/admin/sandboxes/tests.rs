@@ -1866,6 +1866,57 @@ mod cross_org_routes {
 
         Ok(())
     }
+
+    /// Admin create and update refuse a forward rule before queueing an
+    /// operation.
+    #[tokio::test]
+    async fn admin_sandbox_writes_reject_egress_forward_rules() -> TestResult {
+        let Some(harness) = admin_router_harness().await? else {
+            return Ok(());
+        };
+        let sandbox = tenant_sandbox(&harness).await?;
+        let policy = serde_json::to_value(crate::test_support::policy_with_egress_forward_rule())?;
+
+        let (status, error) = harness
+            .as_operator(
+                Method::PATCH,
+                &format!("/sandboxes/{sandbox}"),
+                &[("idempotency-key", "update-forward-rule")],
+                Some(json!({
+                    "metadata": {"changed": "yes"},
+                    "network_policy": {"mode": "set", "policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(
+            error["error"],
+            crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+        );
+
+        let (status, error) = harness
+            .as_operator(
+                Method::POST,
+                "/sandboxes",
+                &[("idempotency-key", "create-forward-rule")],
+                Some(json!({
+                    "org_id": harness.tenant_org,
+                    "user_id": null,
+                    "sandbox": {"name": null, "template": "seed", "runtime": "fc", "env": {}, "metadata": {}, "resources": null, "network_policy": policy},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(
+            error["error"],
+            crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+        );
+
+        let queued =
+            admin_operations(&harness.db.pool, Some(harness.tenant_org), None, None).await?;
+        assert!(queued.is_empty(), "{queued:?}");
+        Ok(())
+    }
 }
 
 /// An admin create is admitted once, for the ID it records.

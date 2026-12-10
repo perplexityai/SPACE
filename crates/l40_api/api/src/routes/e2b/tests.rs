@@ -2853,6 +2853,23 @@ fn e2b_full_network_policy_translation() {
     }
 }
 
+/// ECW refuses a forward rule while translating, before the create looks up
+/// the template or materializes its owner.
+#[test]
+fn e2b_network_policy_with_forward_rules_is_refused_at_translation() {
+    let mut request = base_create_request();
+    request.metadata.insert(
+        "network.policy".into(),
+        serde_json::to_string(&crate::test_support::policy_with_egress_forward_rule()).unwrap(),
+    );
+    let error = translate_create_request(request).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> TestResult {
     use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};

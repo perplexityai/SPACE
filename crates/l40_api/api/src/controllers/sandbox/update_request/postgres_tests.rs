@@ -295,3 +295,50 @@ async fn update_metadata_replaces_the_whole_document() -> TestResult {
     assert!(cleared.metadata.is_empty());
     Ok(())
 }
+
+/// A forward rule is refused before any field of the update is written.
+#[tokio::test(flavor = "current_thread")]
+async fn update_rejects_egress_forward_rules_before_any_write() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+    let metadata: SandboxMetadata = [(
+        "team".to_string(),
+        SandboxMetadataValue::String("core".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    let error = controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            UpdateSandboxRequest {
+                network_policy: Some(SandboxNetworkPolicyPatch::Set {
+                    policy: crate::test_support::policy_with_egress_forward_rule(),
+                }),
+                ..metadata_request(Some(metadata))
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+    let stored = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("seeded sandbox must be readable");
+    assert_eq!(stored.metadata, sandbox.metadata);
+    assert_eq!(stored.network_policy, sandbox.network_policy);
+    assert_eq!(
+        stored.network_policy_generation,
+        sandbox.network_policy_generation
+    );
+    Ok(())
+}

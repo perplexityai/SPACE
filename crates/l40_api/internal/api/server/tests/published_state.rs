@@ -5173,6 +5173,36 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
     publish(vec![build("sha256:h3", generation)]).await?;
     assert_eq!(policy_generation().await?, Some(Some(template_generation)));
 
+    // A rebuild whose policy carries a forward rule records no observation,
+    // so it must not keep the old one either.
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+    publish(vec![PublishedTemplateState {
+        network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+            &forwarding,
+        )),
+        ..build("sha256:h4", generation)
+    }])
+    .await?;
+    assert_eq!(builds().await?, ["sha256:h4"]);
+    assert_eq!(
+        policy_generation().await?,
+        None,
+        "a rebuild whose policy carries a forward rule must not keep the old one"
+    );
+
     publish(Vec::new()).await?;
     assert!(builds().await?.is_empty());
     assert_eq!(policy_generation().await?, None);

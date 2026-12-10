@@ -90,12 +90,16 @@ impl ClusterApiService {
                 Some((name, content_hash))
             })
             .collect::<Vec<_>>();
-        // The templates listed with a network-policy generation, which
+        // The templates listed with a network-policy generation that
         // `publish_template_states` records: the prune keeps their rows.
         let policy_template_names = request
             .templates
             .iter()
-            .filter(|template| template.present && template.network_policy_generation != 0)
+            .filter(|template| {
+                template.present
+                    && template.network_policy_generation != 0
+                    && !crate::published_state::template_policy_has_forward_rules(template)
+            })
             .filter_map(|template| optional_trimmed(Some(&template.template)))
             .collect::<Vec<_>>();
 

@@ -576,6 +576,17 @@ fn network_policy_source_str(source: i32) -> Option<&'static str> {
     }
 }
 
+/// Whether a template report's policy carries forward rules, which no node
+/// can enforce yet. Its policy and generation are then not recorded, and a
+/// complete publication's prune treats the template as reported without a
+/// generation.
+pub(crate) fn template_policy_has_forward_rules(state: &PublishedTemplateState) -> bool {
+    state
+        .network_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+}
+
 fn template_state_row(
     state: &PublishedTemplateState,
     include_template_metadata: bool,
@@ -608,11 +619,26 @@ fn template_state_row(
             }
         }
     }
-    let policy = state
-        .network_policy
-        .as_ref()
-        .map(proto_network_policy_to_common)
-        .transpose()?;
+    // No node can enforce a forward rule yet, so a policy that carries any is
+    // dropped before it is decoded: a malformed rule must not fail the rest of
+    // the report. Without a generation the row records no observed policy and
+    // clears no apply failure; the rest of the template still publishes.
+    let (policy, network_policy_generation) = if template_policy_has_forward_rules(state) {
+        tracing::warn!(
+            template = %state.template,
+            "ignoring a published template network policy that carries forward rules"
+        );
+        (None, None)
+    } else {
+        (
+            state
+                .network_policy
+                .as_ref()
+                .map(proto_network_policy_to_common)
+                .transpose()?,
+            non_zero_u64_to_i64(state.network_policy_generation, "network_policy_generation")?,
+        )
+    };
     let default_auto_lifecycle = if include_template_metadata {
         state
             .default_auto_lifecycle
@@ -665,10 +691,7 @@ fn template_state_row(
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
         "network_policy_json": policy,
-        "network_policy_generation": non_zero_u64_to_i64(
-            state.network_policy_generation,
-            "network_policy_generation",
-        )?,
+        "network_policy_generation": network_policy_generation,
         "network_policy_authority": PolicyAuthority::from_optional_proto(state.network_policy_authority)
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
@@ -1249,6 +1272,16 @@ pub(super) async fn publish_sandbox_states_with_census(
                 .as_ref()
                 .map(proto_network_policy_to_common)
                 .transpose()?;
+            // No node can enforce a forward rule yet, so a report of one is
+            // malformed: it degrades this sandbox instead of being stored.
+            if observed_network_policy
+                .as_ref()
+                .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_egress_forward_rules)
+            {
+                return Err(Status::invalid_argument(
+                    pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
+                ));
+            }
             let observed_network_policy_generation = non_zero_u64_to_i64(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
