@@ -590,11 +590,9 @@ fn network_policy_json_ignores_unknown_top_level_fields() {
     .unwrap_err();
 }
 
-/// The containerd shim decodes the policy annotation strictly; its Go test
-/// decodes this same fixture.
+/// The policy rendered into `shim/testdata/network-policy-v1.json`.
 #[cfg(feature = "serde")]
-#[test]
-fn network_policy_json_matches_shim_fixture() {
+fn shim_fixture_policy() -> NetworkPolicyV1 {
     let destinations = |prefix: &str| {
         vec![
             EgressDestinationV1::Ip(format!("192.0.2.{prefix}").parse().unwrap()),
@@ -611,7 +609,7 @@ fn network_policy_json_matches_shim_fixture() {
         header_name: header_name.to_string(),
         credential_reference_id: reference.parse().unwrap(),
     };
-    let policy = NetworkPolicyV1 {
+    NetworkPolicyV1 {
         version: NetworkPolicyVersion::V1,
         egress: EgressPolicyV1::new(
             EgressDefaultAction::Deny,
@@ -655,7 +653,15 @@ fn network_policy_json_matches_shim_fixture() {
             },
         ],
         tls_interception_exemptions: destinations("30"),
-    };
+    }
+}
+
+/// The containerd shim decodes the policy annotation strictly; its Go test
+/// decodes this same fixture.
+#[cfg(feature = "serde")]
+#[test]
+fn network_policy_json_matches_shim_fixture() {
+    let policy = shim_fixture_policy();
     let fixture = include_str!("../../../../../shim/testdata/network-policy-v1.json");
     let rendered = serde_json::to_string_pretty(&policy).unwrap() + "\n";
 
@@ -1126,4 +1132,173 @@ fn network_policy_condition_json_names_its_type_and_keeps_absent_fields() {
         serde_json::from_str::<NetworkPolicyCondition>(json).unwrap(),
         condition
     );
+}
+
+/// Stored policy shapes whose bytes must not change when the schema grows.
+#[cfg(feature = "serde")]
+fn compatibility_policies() -> Vec<(&'static str, NetworkPolicyV1)> {
+    let mut exemptions_and_credentials = NetworkPolicyV1::allow_all();
+    exemptions_and_credentials.tls_interception = TlsInterception::On;
+    exemptions_and_credentials.tls_interception_exemptions = vec![
+        EgressDestinationV1::Cidr("198.51.100.0/24".parse().unwrap()),
+        EgressDestinationV1::Domain("cdn.example.test".parse().unwrap()),
+    ];
+    exemptions_and_credentials.network_credential_rules = vec![NetworkCredentialRuleV1 {
+        rule_id: "api".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.com".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        credential_header_bindings: vec![CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "018f1e9d-7b7a-7d3a-8000-000000000001".parse().unwrap(),
+        }],
+        supported_http_methods: vec![NetworkCredentialHttpMethodV1::Get],
+    }];
+    vec![
+        ("deny_all", NetworkPolicyV1::deny_all()),
+        ("allow_all", NetworkPolicyV1::allow_all()),
+        ("shim_fixture", shim_fixture_policy()),
+        ("exemptions_and_credentials", exemptions_and_credentials),
+    ]
+}
+
+/// Each entry is the policy hash and the SHA-256 of its protobuf encoding,
+/// recorded before `egress.forward_rules` existed.
+#[cfg(feature = "serde")]
+#[test]
+fn existing_policy_shapes_keep_their_bytes() {
+    use prost::Message;
+    use sha2::Digest;
+
+    let actual = compatibility_policies()
+        .into_iter()
+        .map(|(name, policy)| {
+            let proto = proto::NetworkPolicyV1::from(&policy).encode_to_vec();
+            (
+                name,
+                network_policy_hash(&policy),
+                hex::encode(sha2::Sha256::digest(proto)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        (
+            "deny_all",
+            "dd5502196868b187f6af7595127426118377be9933dc8a666d2d2cc4debe5843",
+            "f92048cfb1a10368bd183d3af4f21515a5c26aa8f3b6c46eab178dc28d47d152",
+        ),
+        (
+            "allow_all",
+            "7e9bf786ae525d1c2143aa2b372fb0a79ac0157000aae2722e29c8c934342d1b",
+            "8fe546efcd4214f28b1f61e7af7c4556c71fb30268334100adffe877796bf150",
+        ),
+        (
+            "shim_fixture",
+            "04a5df15a25a832b46fbe18e5d831d9e372d2ee1096883b2f9cc083559226092",
+            "abc0d59276695ec3dbbee4b059a355ba9d30c5fa777dce9f3340d61cda899b6c",
+        ),
+        (
+            "exemptions_and_credentials",
+            "099fa61e5c799e74402e7356ddcc48c23f8aad5d4998a263d84734bacc23d44e",
+            "d0b445a5123f558f72d54e7741a4a09188c7b96cd1d255f55a71808f29d3c58c",
+        ),
+    ];
+    assert_eq!(actual.len(), expected.len());
+    for ((name, hash, proto), (expected_name, expected_hash, expected_proto)) in actual.iter().zip(expected) {
+        assert_eq!(*name, expected_name);
+        assert_eq!(hash, expected_hash, "{name}: network_policy_hash changed");
+        assert_eq!(proto, expected_proto, "{name}: protobuf bytes changed");
+    }
+}
+
+/// One valid forward rule: interception on, the destination allowed by a
+/// domain rule, and a target that is neither a destination nor exempt.
+fn forward_rule_policy() -> NetworkPolicyV1 {
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new(
+            "proxy.example.net".parse().unwrap(),
+            Some(8443),
+            Some("/in".into()),
+        )
+        .unwrap(),
+        credential_header_bindings: vec![CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        }],
+    }];
+    policy
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn explicit_empty_forward_rules_are_omitted() {
+    let decoded: NetworkPolicyV1 = serde_json::from_str(
+        r#"{"version":"v1","egress":{"default_action":"deny","forward_rules":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(decoded, NetworkPolicyV1::deny_all());
+    let rendered = serde_json::to_string(&decoded).unwrap();
+    assert!(!rendered.contains("forward_rules"), "{rendered}");
+    assert_eq!(
+        rendered,
+        serde_json::to_string(&NetworkPolicyV1::deny_all()).unwrap()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_round_trip_json() {
+    let policy = forward_rule_policy();
+    let json = serde_json::to_string(&policy).unwrap();
+    assert!(json.contains(r#""egress":{"#), "{json}");
+    assert!(json.contains(r#""forward_rules":[{"#), "{json}");
+    assert!(json.contains(r#""port":8443"#), "{json}");
+    assert_eq!(
+        serde_json::from_str::<NetworkPolicyV1>(&json).unwrap(),
+        policy
+    );
+}
+
+#[test]
+fn forward_rules_round_trip_proto() {
+    let policy = forward_rule_policy();
+    let proto = proto::NetworkPolicyV1::from(&policy);
+    assert_eq!(proto.egress_forward_rules.len(), 1);
+    assert_eq!(NetworkPolicyV1::try_from(&proto).unwrap(), policy);
+    assert!(policy.has_egress_forward_rules());
+    assert!(!NetworkPolicyV1::deny_all().has_egress_forward_rules());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_rejects_unknown_fields() {
+    let value = serde_json::to_value(forward_rule_policy()).unwrap();
+    for mutate in [
+        (|v: &mut serde_json::Value| v["egress"]["forward_rules"][0]["extra"] = 1.into())
+            as fn(&mut serde_json::Value),
+        |v| v["egress"]["forward_rules"][0]["target"]["extra"] = 1.into(),
+        |v| v["egress"]["forward_rulez"] = serde_json::json!([]),
+    ] {
+        let mut candidate = value.clone();
+        mutate(&mut candidate);
+        assert!(
+            serde_json::from_value::<NetworkPolicyV1>(candidate.clone()).is_err(),
+            "accepted {candidate}"
+        );
+    }
 }

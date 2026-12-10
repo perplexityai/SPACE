@@ -63,6 +63,8 @@ pub enum NetworkPolicyProtoError {
     },
     #[error("network_policy.network_credential_rules[{index}] is invalid: {message}")]
     InvalidNetworkCredentialRule { index: usize, message: String },
+    #[error("network_policy.egress_forward_rules[{index}] is invalid: {message}")]
+    InvalidEgressForwardRule { index: usize, message: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +93,14 @@ pub enum NetworkPolicyValidationError {
     ReservedNetworkCredentialHeaderName(String),
     #[error("network-credential supported_http_methods must contain GET, POST or HEAD")]
     InvalidNetworkCredentialHttpMethods,
+    #[error("forward-rule target host '{0}' must be a DNS name, not an address")]
+    InvalidForwardTargetHost(String),
+    #[error("forward-rule target port is invalid")]
+    InvalidForwardTargetPort,
+    #[error("forward-rule target path_prefix must be absolute, without a query or fragment")]
+    InvalidForwardTargetPathPrefix,
+    #[error("forward rule is missing its target")]
+    MissingForwardTarget,
 }
 
 impl From<IpCidrParseError> for NetworkPolicyValidationError {
@@ -435,6 +445,11 @@ impl NetworkPolicyV1 {
         }
     }
 
+    /// Whether the policy names any forward rule.
+    pub fn has_egress_forward_rules(&self) -> bool {
+        !self.egress.forward_rules.is_empty()
+    }
+
     pub const fn default_action(&self) -> EgressDefaultAction {
         self.egress.default_action
     }
@@ -588,6 +603,41 @@ pub struct NetworkCredentialRuleV1 {
     pub supported_http_methods: Vec<NetworkCredentialHttpMethodV1>,
 }
 
+/// Sends every request for one admitted destination to one HTTPS target
+/// instead of the origin. A rule grants no network access.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressForwardRuleV1 {
+    pub rule_id: String,
+    pub destination: NetworkCredentialDestinationV1,
+    pub target: EgressForwardTargetV1,
+    /// Headers injected toward the target only, by credential reference.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub credential_header_bindings: Vec<CredentialHeaderBindingV1>,
+}
+
+#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressForwardTargetV1 {
+    pub host: DomainName,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "network_credential_port_is_default")
+    )]
+    pub port: u16,
+    /// Prepended to the original request path.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub path_prefix: Option<String>,
+}
+
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -710,6 +760,64 @@ impl<'de> Deserialize<'de> for NetworkCredentialDestinationV1 {
         }
         let value = Helper::deserialize(deserializer)?;
         Self::new(value.exact_host, value.port, value.path_prefix).map_err(de::Error::custom)
+    }
+}
+
+impl EgressForwardTargetV1 {
+    /// `None` or `Some(0)` selects HTTPS port 443.
+    pub fn new(
+        host: DomainName,
+        port: Option<u32>,
+        path_prefix: Option<String>,
+    ) -> Result<Self, NetworkPolicyValidationError> {
+        if names_an_address(&host) {
+            return Err(NetworkPolicyValidationError::InvalidForwardTargetHost(
+                host.to_string(),
+            ));
+        }
+        let port = match port.unwrap_or(0) {
+            0 => DEFAULT_NETWORK_CREDENTIAL_PORT,
+            port => u16::try_from(port)
+                .map_err(|_| NetworkPolicyValidationError::InvalidForwardTargetPort)?,
+        };
+        if path_prefix
+            .as_deref()
+            .is_some_and(|path| !path.starts_with('/') || path.contains(['?', '#']))
+        {
+            return Err(NetworkPolicyValidationError::InvalidForwardTargetPathPrefix);
+        }
+        Ok(Self {
+            host,
+            port,
+            path_prefix,
+        })
+    }
+}
+
+/// No top-level domain is all digits, so a numeric last label means the name
+/// spells an address, as `192.0.2.7` and `127.1` do.
+fn names_an_address(host: &DomainName) -> bool {
+    host.as_str()
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for EgressForwardTargetV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Helper {
+            host: DomainName,
+            port: Option<u32>,
+            path_prefix: Option<String>,
+        }
+        let value = Helper::deserialize(deserializer)?;
+        Self::new(value.host, value.port, value.path_prefix).map_err(de::Error::custom)
     }
 }
 
@@ -1098,13 +1206,29 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                     message: error.to_string(),
                 },
             )?;
+        let forward_rules = policy
+            .egress_forward_rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                EgressForwardRuleV1::try_from(rule).map_err(|error| {
+                    NetworkPolicyProtoError::InvalidEgressForwardRule {
+                        index,
+                        message: error.to_string(),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         EgressPolicyV1::new(default_action, allow, deny)
-            .map(|egress| Self {
-                version: NetworkPolicyVersion::V1,
-                egress,
-                tls_interception,
-                network_credential_rules,
-                tls_interception_exemptions,
+            .map(|mut egress| {
+                egress.forward_rules = forward_rules;
+                Self {
+                    version: NetworkPolicyVersion::V1,
+                    egress,
+                    tls_interception,
+                    network_credential_rules,
+                    tls_interception_exemptions,
+                }
             })
             .map_err(NetworkPolicyProtoError::from_validation_error)
     }
@@ -1138,6 +1262,12 @@ impl From<&NetworkPolicyV1> for proto::NetworkPolicyV1 {
                 .iter()
                 .map(Into::into)
                 .collect(),
+            egress_forward_rules: policy
+                .egress
+                .forward_rules
+                .iter()
+                .map(Into::into)
+                .collect(),
         }
     }
 }
@@ -1146,27 +1276,9 @@ impl TryFrom<&proto::NetworkCredentialRuleV1> for NetworkCredentialRuleV1 {
     type Error = NetworkPolicyValidationError;
 
     fn try_from(rule: &proto::NetworkCredentialRuleV1) -> Result<Self, Self::Error> {
-        let destination = rule
-            .destination
-            .as_ref()
-            .ok_or(NetworkPolicyValidationError::InvalidNetworkCredentialPathPrefix)?;
-        let destination = NetworkCredentialDestinationV1::new(
-            destination.exact_host.parse()?,
-            destination.port,
-            destination.path_prefix.clone(),
-        )?;
-        let credential_header_bindings = rule
-            .credential_header_bindings
-            .iter()
-            .map(|binding| {
-                let reference_id = uuid::Uuid::parse_str(&binding.credential_reference_id)
-                    .map_err(|_| NetworkPolicyValidationError::InvalidCredentialReferenceId)?;
-                Ok(CredentialHeaderBindingV1 {
-                    header_name: binding.header_name.clone(),
-                    credential_reference_id: reference_id,
-                })
-            })
-            .collect::<Result<Vec<_>, NetworkPolicyValidationError>>()?;
+        let destination = credential_destination_from_proto(rule.destination.as_ref())?;
+        let credential_header_bindings =
+            credential_header_bindings_from_proto(&rule.credential_header_bindings)?;
         let supported_http_methods = rule
             .supported_http_methods
             .iter()
@@ -1200,20 +1312,10 @@ impl From<&NetworkCredentialRuleV1> for proto::NetworkCredentialRuleV1 {
     fn from(rule: &NetworkCredentialRuleV1) -> Self {
         Self {
             rule_id: rule.rule_id.clone(),
-            destination: Some(proto::NetworkCredentialDestinationV1 {
-                exact_host: rule.destination.exact_host.to_string(),
-                port: (!network_credential_port_is_default(&rule.destination.port))
-                    .then_some(u32::from(rule.destination.port)),
-                path_prefix: rule.destination.path_prefix.clone(),
-            }),
-            credential_header_bindings: rule
-                .credential_header_bindings
-                .iter()
-                .map(|binding| proto::CredentialHeaderBindingV1 {
-                    header_name: binding.header_name.clone(),
-                    credential_reference_id: binding.credential_reference_id.to_string(),
-                })
-                .collect(),
+            destination: Some(credential_destination_to_proto(&rule.destination)),
+            credential_header_bindings: credential_header_bindings_to_proto(
+                &rule.credential_header_bindings,
+            ),
             supported_http_methods: rule
                 .supported_http_methods
                 .iter()
@@ -1231,6 +1333,97 @@ impl From<&NetworkCredentialRuleV1> for proto::NetworkCredentialRuleV1 {
                     }) as i32
                 })
                 .collect(),
+        }
+    }
+}
+
+fn credential_destination_from_proto(
+    destination: Option<&proto::NetworkCredentialDestinationV1>,
+) -> Result<NetworkCredentialDestinationV1, NetworkPolicyValidationError> {
+    let destination =
+        destination.ok_or(NetworkPolicyValidationError::InvalidNetworkCredentialPathPrefix)?;
+    NetworkCredentialDestinationV1::new(
+        destination.exact_host.parse()?,
+        destination.port,
+        destination.path_prefix.clone(),
+    )
+}
+
+fn credential_destination_to_proto(
+    destination: &NetworkCredentialDestinationV1,
+) -> proto::NetworkCredentialDestinationV1 {
+    proto::NetworkCredentialDestinationV1 {
+        exact_host: destination.exact_host.to_string(),
+        port: (!network_credential_port_is_default(&destination.port))
+            .then_some(u32::from(destination.port)),
+        path_prefix: destination.path_prefix.clone(),
+    }
+}
+
+fn credential_header_bindings_from_proto(
+    bindings: &[proto::CredentialHeaderBindingV1],
+) -> Result<Vec<CredentialHeaderBindingV1>, NetworkPolicyValidationError> {
+    bindings
+        .iter()
+        .map(|binding| {
+            let reference_id = uuid::Uuid::parse_str(&binding.credential_reference_id)
+                .map_err(|_| NetworkPolicyValidationError::InvalidCredentialReferenceId)?;
+            Ok(CredentialHeaderBindingV1 {
+                header_name: binding.header_name.clone(),
+                credential_reference_id: reference_id,
+            })
+        })
+        .collect()
+}
+
+fn credential_header_bindings_to_proto(
+    bindings: &[CredentialHeaderBindingV1],
+) -> Vec<proto::CredentialHeaderBindingV1> {
+    bindings
+        .iter()
+        .map(|binding| proto::CredentialHeaderBindingV1 {
+            header_name: binding.header_name.clone(),
+            credential_reference_id: binding.credential_reference_id.to_string(),
+        })
+        .collect()
+}
+
+impl TryFrom<&proto::EgressForwardRuleV1> for EgressForwardRuleV1 {
+    type Error = NetworkPolicyValidationError;
+
+    fn try_from(rule: &proto::EgressForwardRuleV1) -> Result<Self, Self::Error> {
+        let target = rule
+            .target
+            .as_ref()
+            .ok_or(NetworkPolicyValidationError::MissingForwardTarget)?;
+        Ok(Self {
+            rule_id: rule.rule_id.clone(),
+            destination: credential_destination_from_proto(rule.destination.as_ref())?,
+            target: EgressForwardTargetV1::new(
+                target.host.parse()?,
+                Some(target.port),
+                (!target.path_prefix.is_empty()).then(|| target.path_prefix.clone()),
+            )?,
+            credential_header_bindings: credential_header_bindings_from_proto(
+                &rule.credential_header_bindings,
+            )?,
+        })
+    }
+}
+
+impl From<&EgressForwardRuleV1> for proto::EgressForwardRuleV1 {
+    fn from(rule: &EgressForwardRuleV1) -> Self {
+        Self {
+            rule_id: rule.rule_id.clone(),
+            destination: Some(credential_destination_to_proto(&rule.destination)),
+            target: Some(proto::EgressForwardTargetV1 {
+                host: rule.target.host.to_string(),
+                port: u32::from(rule.target.port),
+                path_prefix: rule.target.path_prefix.clone().unwrap_or_default(),
+            }),
+            credential_header_bindings: credential_header_bindings_to_proto(
+                &rule.credential_header_bindings,
+            ),
         }
     }
 }
@@ -1284,6 +1477,12 @@ pub struct EgressPolicyV1 {
     pub allow: Vec<EgressDestinationV1>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub deny: Vec<EgressDestinationV1>,
+    /// Omitted when empty so policies without rules keep their bytes and hash.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub forward_rules: Vec<EgressForwardRuleV1>,
 }
 
 impl EgressPolicyV1 {
@@ -1296,6 +1495,7 @@ impl EgressPolicyV1 {
             default_action,
             allow,
             deny,
+            forward_rules: Vec::new(),
         })
     }
 
@@ -1304,6 +1504,7 @@ impl EgressPolicyV1 {
             default_action: EgressDefaultAction::Allow,
             allow: Vec::new(),
             deny: Vec::new(),
+            forward_rules: Vec::new(),
         }
     }
 
@@ -1312,6 +1513,7 @@ impl EgressPolicyV1 {
             default_action: EgressDefaultAction::Deny,
             allow: Vec::new(),
             deny: Vec::new(),
+            forward_rules: Vec::new(),
         }
     }
 
@@ -1369,11 +1571,15 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
             allow: Vec<EgressDestinationV1>,
             #[serde(default)]
             deny: Vec<EgressDestinationV1>,
+            #[serde(default)]
+            forward_rules: Vec<EgressForwardRuleV1>,
         }
 
         let helper = Helper::deserialize(deserializer)?;
-        EgressPolicyV1::new(helper.default_action, helper.allow, helper.deny)
-            .map_err(de::Error::custom)
+        let mut egress = EgressPolicyV1::new(helper.default_action, helper.allow, helper.deny)
+            .map_err(de::Error::custom)?;
+        egress.forward_rules = helper.forward_rules;
+        Ok(egress)
     }
 }
 
