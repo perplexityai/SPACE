@@ -127,7 +127,7 @@ async fn schedule(pool: &PgPool, node: NodeId) -> TestResult<(String, i64, bool,
 }
 
 async fn tick_with(pool: &PgPool, config: &Config) -> TestResult<Vec<Handled>> {
-    Ok(tokio::time::timeout(WAIT, tick(pool, config)).await??)
+    Ok(tokio::time::timeout(WAIT, tick(pool, config, || None)).await??)
 }
 
 async fn tick_once(pool: &PgPool) -> TestResult<Vec<Handled>> {
@@ -414,6 +414,7 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     let off = tokio::spawn(run(
         None,
         PgPoolOptions::new().connect_lazy_with(options),
+        || None,
         shutdown.clone(),
     ));
     for _ in 0..10 {
@@ -452,7 +453,12 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     .execute(&mut *control)
     .await?;
     let shutdown = CancellationToken::new();
-    let on = tokio::spawn(run(Some(hourly), db.pool.clone(), shutdown.clone()));
+    let on = tokio::spawn(run(
+        Some(hourly),
+        db.pool.clone(),
+        || None,
+        shutdown.clone(),
+    ));
     let deadline = tokio::time::Instant::now() + WAIT;
     let issued = async || {
         sqlx::query_scalar::<_, bool>(sql!(
@@ -631,6 +637,56 @@ async fn a_proved_rollout_completes_on_the_next_tick_even_if_it_leases_nothing()
     Ok(())
 }
 
+/// Catches a tick that doesn't pass the cluster's live Node names through to
+/// completion: a proved rollout whose other targets' nodes were gone before
+/// the start completes only once the names are known and leave them out.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tick_completes_past_a_dormant_target_by_the_live_node_names() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (rollout, nodes) = targets(pool, "canary", 1).await?;
+    let node = nodes[0];
+    tick_once(pool).await?;
+    make_checks_due(pool, rollout).await?;
+    let question = asked(&tick_once(pool).await?, node);
+    answer(pool, node, question, SlotOutcome::Verified).await?;
+    make_checks_due(pool, rollout).await?;
+    tick_once(pool).await?;
+    // Two, past the offline budget and the floor, never published.
+    let gone = [NodeId::new(), NodeId::new()];
+    for node in gone {
+        insert_ready_worker_node(pool, node).await?;
+    }
+    sqlx::query(sql!(
+        "UPDATE nodes SET created_at = now() - interval '30 days' WHERE id = ANY($1)"
+    ))
+    .bind(&gone[..])
+    .execute(pool)
+    .await?;
+    save_targets(pool, rollout, &gone).await?;
+    set_phase(pool, rollout, "rolling").await?;
+    let config = Config {
+        offline_skip_after: Some(Duration::from_secs(600)),
+        ..CONFIG
+    };
+    let live = HashSet::from([format!("ip-test-{node}")]);
+    for live in [None, Some(HashSet::new()), Some(live)] {
+        let completes = live.as_ref().is_some_and(|names| !names.is_empty());
+        let handled = tokio::time::timeout(WAIT, tick(pool, &config, || live)).await??;
+        assert_eq!(handled, []);
+        let phase = sqlx::query_scalar::<_, String>(sql!(
+            "SELECT phase FROM firewall_rules_rollouts WHERE id = $1"
+        ))
+        .bind(rollout)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(phase == "completed", completes, "{phase}");
+    }
+    Ok(())
+}
+
 /// Catches more than `active_limit` issued at once, a lease kept after its
 /// issuance, and a slot freed while its target awaits proof, which spreads an
 /// unproven revision to every target.
@@ -672,7 +728,7 @@ async fn a_node_gone_offline_during_issuance_is_released_uncharged() -> TestResu
     assert!(!wakeup_held_tx(&mut *holder, node).await?);
     let racing = tokio::spawn({
         let pool = db.pool.clone();
-        async move { tick(&pool, &CONFIG).await }
+        async move { tick(&pool, &CONFIG, || None).await }
     });
     wait_for_lock_waiters(&db.pool, 1).await?;
     set_reachable(&db.pool, node, false).await?;
@@ -714,7 +770,7 @@ async fn a_trigger_held_while_a_check_asks_is_waited_on() -> TestResult {
     .await?;
     let racing = tokio::spawn({
         let pool = db.pool.clone();
-        async move { tick(&pool, &CONFIG).await }
+        async move { tick(&pool, &CONFIG, || None).await }
     });
     wait_for_lock_waiters(&db.pool, 1).await?;
     holder.commit().await?;

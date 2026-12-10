@@ -518,6 +518,10 @@ pub async fn run_reconcilers(
         tokio::spawn(crate::firewall_rules_rollout::run(
             firewall_rules,
             pool.clone(),
+            {
+                let substrate = substrate.clone();
+                move || substrate.live_node_names()
+            },
             shutdown_token.child_token(),
         )),
     ];
