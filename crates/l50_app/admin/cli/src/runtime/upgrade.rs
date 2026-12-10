@@ -19,6 +19,7 @@ use crate::{
 
 pub(crate) mod guards;
 mod records;
+mod rollback;
 mod state;
 pub(crate) use state::StateFileError;
 use state::{
@@ -1017,6 +1018,10 @@ fn render_state_report(report: &StateReport) -> String {
             describe_legacy(b.legacy_unbound_allowed),
             b.environments.len()
         )),
+    }
+    for line in state.summary_lines() {
+        out.push('\n');
+        out.push_str(&line);
     }
     out
 }
