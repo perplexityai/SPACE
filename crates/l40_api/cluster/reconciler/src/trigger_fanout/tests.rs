@@ -220,8 +220,9 @@ fn every_reason_encodes_to_its_wire_number() {
 /// A claimed trigger's request names its typed reasons in order and its
 /// diagnostic text.
 #[test]
-fn a_trigger_requests_its_reasons_and_diagnostic_text() {
-    let reason = TriggerReasonPayload {
+fn a_claimed_trigger_requests_its_reasons_and_diagnostic_text() {
+    let trigger = ClaimedStateReconciliationTrigger {
+        node_id: NodeId::new(),
         reasons: vec![
             ReconcileReason::FirewallRulesChanged,
             ReconcileReason::NodeUpdated,
@@ -229,7 +230,7 @@ fn a_trigger_requests_its_reasons_and_diagnostic_text() {
         diagnostic_reason: "firewall_rules_changed,node_updated".to_owned(),
     };
     assert_eq!(
-        trigger_request(&reason),
+        trigger_request(&TriggerReasonPayload::from(&trigger)),
         TriggerStateReconciliationRequest {
             reasons: vec![18, 2],
             diagnostic_reason: "firewall_rules_changed,node_updated".to_owned(),
