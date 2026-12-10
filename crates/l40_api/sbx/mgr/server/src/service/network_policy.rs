@@ -23,8 +23,9 @@ const TEMPLATE_NETWORK_POLICY_FETCH_TIMEOUT: Duration =
     pplx_space_template_mgr_client::GRPC_REQUEST_TIMEOUT
         .saturating_add(pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY.max_elapsed);
 
-/// Every inbound policy mutation decodes here. Forward rules are refused until
-/// the gateway can enforce them, so none is stored on this node.
+/// Every protobuf policy Sandbox Manager receives or reads decodes here.
+/// Forward rules are refused until the gateway can enforce them, so none is
+/// stored or served on this node.
 pub(crate) fn network_policy_from_proto(
     policy: &NetworkPolicyProto,
 ) -> Result<NetworkPolicyV1, Status> {
