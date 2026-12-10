@@ -340,6 +340,7 @@ struct WarmPoolMock {
     pools: Vec<Value>,
     pool_polls: Vec<Vec<Value>>,
     retired_calls: Vec<String>,
+    delete_calls: Vec<String>,
     put_pools: Vec<Value>,
     retire_status: Option<StatusCode>,
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -448,9 +449,12 @@ fn mock_app(state: SharedMock) -> Router {
         )
         .route(
             "/admin/api/v1/warm-pools/{id_action}",
-            post(retire_pool_handler).delete(|AxumPath(spec): AxumPath<String>| async move {
-                panic!("unexpected cascading DELETE /warm-pools/{spec}")
-            }),
+            post(retire_pool_handler).delete(
+                |State(s): State<SharedMock>, AxumPath(spec): AxumPath<String>| async move {
+                    s.lock().await.delete_calls.push(spec);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+            ),
         )
         .with_state(state)
 }
@@ -615,6 +619,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
     }
     let unsup = ctx.err("retire-warm-pools").await;
     assert!(matches!(unsup, CliError::Unsupported(_)));
+    assert!(mock.lock().await.delete_calls.is_empty());
     let s0 = &ctx.read_state()["saved_warm_pools"][0];
     assert_eq!(s0["target_ready_slots"], 4);
     assert!(!s0["retired"].as_bool().unwrap_or(false));

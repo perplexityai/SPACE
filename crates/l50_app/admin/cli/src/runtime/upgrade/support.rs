@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-pub(super) use super::records::SavedWarmPoolConfig;
+pub(super) use super::records::{FencedPoolShape, SavedWarmPoolConfig};
 use super::{
     Counts, UpgradePolicy, UpgradePopulation, UpgradeState, UpgradeStateStore, decode, opt_env,
     state::{ClusterIdentity, StateFileLock},
@@ -96,18 +96,29 @@ pub(super) fn pool_shape_key(row: &WarmPoolConfigResponse) -> PoolShapeKey {
 }
 
 pub(super) fn saved_pool_shape_key(saved: &SavedWarmPoolConfig) -> PoolShapeKey {
+    let (name, vcpu, mem, disk, ns) = match saved.retired_shape.as_ref() {
+        Some(s) => (
+            s.template_name.as_str(),
+            s.vcpu,
+            s.memory_mib,
+            s.disk_mib,
+            s.namespace.as_deref(),
+        ),
+        None => (
+            saved.template_name.as_str(),
+            saved.vcpu,
+            saved.memory_mib,
+            saved.disk_mib,
+            saved.namespace.as_deref(),
+        ),
+    };
     (
-        saved.template_name.as_str().to_string(),
+        name.to_string(),
         canonical_digest(&saved.content_hash),
-        saved.vcpu,
-        saved.memory_mib,
-        saved.disk_mib,
-        saved
-            .namespace
-            .as_deref()
-            .filter(|ns| !ns.is_empty())
-            .unwrap_or("default")
-            .into(),
+        vcpu,
+        mem,
+        disk,
+        ns.filter(|ns| !ns.is_empty()).unwrap_or("default").into(),
         saved.encryptable,
     )
 }
@@ -283,6 +294,19 @@ pub(super) fn record_saved_warm_pools(
                     existing.replacement_twin_pool_id = item.replacement_twin_pool_id;
                     changed = true;
                 }
+                if !existing.retired
+                    && saved_pool_shape_key(existing) != saved_pool_shape_key(&item)
+                {
+                    existing.retired_shape = Some(FencedPoolShape {
+                        template_release_id: item.template_release_id,
+                        template_name: item.template_name,
+                        vcpu: item.vcpu,
+                        memory_mib: item.memory_mib,
+                        disk_mib: item.disk_mib,
+                        namespace: item.namespace,
+                    });
+                    changed = true;
+                }
             }
         }
     }
@@ -311,11 +335,14 @@ pub(super) struct UpgradeDeadline {
 }
 
 impl UpgradeDeadline {
-    pub(super) fn new(budget: Duration) -> Self {
-        Self {
-            at: Instant::now() + budget,
-            budget,
-        }
+    pub(super) fn new(budget: Duration) -> Result<Self, CliError> {
+        let at = Instant::now().checked_add(budget).ok_or_else(|| {
+            CliError::Argument(format!(
+                "--timeout {}s exceeds representable deadline",
+                budget.as_secs()
+            ))
+        })?;
+        Ok(Self { at, budget })
     }
 
     pub(super) fn expired(self) -> bool {

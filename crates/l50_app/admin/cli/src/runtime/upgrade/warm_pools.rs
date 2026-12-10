@@ -406,7 +406,7 @@ impl AdminClient {
         &self,
         args: RuntimeUpgradeRetireWarmPoolsArgs,
     ) -> Result<String, CliError> {
-        let dl = UpgradeDeadline::new(args.timeout.as_duration());
+        let dl = UpgradeDeadline::new(args.timeout.as_duration())?;
         let (opened, source_environments, releases, pools, pop_counts, stability) = dl
             .run("checking warm-pool retirement", async {
                 let (opened, policy) = self
@@ -516,12 +516,12 @@ impl AdminClient {
             });
         }
 
-        report.retired_pools = to_retire
-            .iter()
-            .map(|(row, twin_id)| to_retired_entry(row, *twin_id))
-            .collect();
-        report.retired_pool_ids = report.retired_pools.iter().map(|e| e.id).collect();
         if args.dry_run {
+            report.retired_pools = to_retire
+                .iter()
+                .map(|(r, t)| to_retired_entry(r, *t))
+                .collect();
+            report.retired_pool_ids = report.retired_pools.iter().map(|e| e.id).collect();
             report.completed = true;
             return render_output(&report, args.json, render_retire_report);
         }
@@ -575,11 +575,27 @@ impl AdminClient {
             })?;
         }
 
-        for (idx, (row, _)) in to_retire.iter().enumerate() {
-            if idx > 0 {
-                self.confirm_target_default(args.to, dl).await?;
+        for (idx, (row, twin_id)) in to_retire.iter().enumerate() {
+            let step = async {
+                if idx > 0 {
+                    self.confirm_target_default(args.to, dl).await?;
+                }
+                self.post_retire_warm_pool(row.id, dl).await
+            };
+            if let Err(err) = step.await {
+                if matches!(err, CliError::Unsupported(_)) || report.retired_pool_ids.is_empty() {
+                    return Err(err);
+                }
+                let summary = format!("failed to retire warm pool {}: {err}", row.id);
+                report.open_retired_slots = None;
+                report.gate_failures.push(summary.clone());
+                return Err(CliError::Upgrade {
+                    output: render_output(&report, args.json, render_retire_report)?,
+                    summary,
+                });
             }
-            self.post_retire_warm_pool(row.id, dl).await?;
+            report.retired_pools.push(to_retired_entry(row, *twin_id));
+            report.retired_pool_ids.push(row.id);
             state = store.update_for_target(args.to, lock.as_ref(), |st| {
                 mark_warm_pools_retired(&mut st.saved_warm_pools, &[row.id])
             })?;

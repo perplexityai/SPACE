@@ -113,8 +113,13 @@ pub(super) async fn capture_snapshot(
                     {
                         None => state.saved_warm_pools.push(saved),
                         Some(existing) if !existing.retired && existing.pending_retirement => {
-                            saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
-                            *existing = saved;
+                            if saved.enabled {
+                                saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
+                                *existing = saved;
+                            } else if existing.enabled {
+                                existing.retired = true;
+                                existing.pending_retirement = false;
+                            }
                         }
                         Some(_) => {}
                     },
@@ -554,6 +559,7 @@ pub(super) async fn restore_warm_pools(
                 retired: false,
                 pending_retirement: false,
                 replacement_twin_pool_id: None,
+                retired_shape: None,
             });
         }
     }

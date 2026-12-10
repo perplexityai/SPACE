@@ -65,6 +65,8 @@ pub(super) struct SavedWarmPoolConfig {
     pub(super) pending_retirement: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replacement_twin_pool_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retired_shape: Option<FencedPoolShape>,
 }
 
 impl TryFrom<WarmPoolConfigResponse> for SavedWarmPoolConfig {
@@ -94,6 +96,7 @@ impl TryFrom<WarmPoolConfigResponse> for SavedWarmPoolConfig {
             retired: false,
             pending_retirement: false,
             replacement_twin_pool_id: None,
+            retired_shape: None,
         })
     }
 }
