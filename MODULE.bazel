@@ -14,7 +14,13 @@ bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
-bazel_dep(name = "gazelle_rs", version = "1.2.1", dev_dependency = True)
+bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
+archive_override(
+    module_name = "gazelle_rs",
+    integrity = "sha256-sQ/NvYOy5W2StdPkePj+F9bFwPzqZ7hVvcv9JK3f2ss=",
+    strip_prefix = "gazelle_rs-1.5.0",
+    urls = ["https://github.com/perplexityai/gazelle_rs/releases/download/v1.5.0/gazelle_rs-v1.5.0.tar.gz"],
+)
 
 single_version_override(
     module_name = "rules_rs",

@@ -1,11 +1,26 @@
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 
 # gazelle:exclude .cache
-# gazelle:exclude target
-# gazelle:exclude ui
+# gazelle:exclude .venv
+# gazelle:exclude ci
+# gazelle:exclude db
+# gazelle:exclude docker
 # gazelle:exclude docs
+# gazelle:exclude examples
+# gazelle:exclude fuzz
+# gazelle:exclude infra
+# gazelle:exclude proto
+# gazelle:exclude scripts
+# gazelle:exclude space_smoke
+# gazelle:exclude supply-chain
+# gazelle:exclude target
+# gazelle:exclude templates
+# gazelle:exclude tools
+# gazelle:exclude ui
 # gazelle:rust_edition 2024
-# gazelle:rust_cargo_lock @crates Cargo.toml Cargo.lock
+# gazelle:rust_crate_catalog bazel/crates_catalog.json
+# gazelle:rust_visibility //visibility:public
+# gazelle:resolve rs windows_sys @crates//:windows-sys-0.61.2
 
 gazelle_binary(
     name = "gazelle_bin",
@@ -17,7 +32,6 @@ gazelle_binary(
 
 gazelle(
     name = "gazelle",
-    args = ["shim"],
     gazelle = ":gazelle_bin",
 )
 
