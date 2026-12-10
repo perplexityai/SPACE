@@ -576,6 +576,17 @@ fn network_policy_source_str(source: i32) -> Option<&'static str> {
     }
 }
 
+/// Whether a template report's policy carries forward rules, which no node
+/// can enforce yet. Its policy and generation are then not recorded, and a
+/// complete publication's prune treats the template as reported without a
+/// generation.
+pub(crate) fn template_policy_has_forward_rules(state: &PublishedTemplateState) -> bool {
+    state
+        .network_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+}
+
 fn template_state_row(
     state: &PublishedTemplateState,
     include_template_metadata: bool,
@@ -612,18 +623,21 @@ fn template_state_row(
     // dropped before it is decoded: a malformed rule must not fail the rest of
     // the report. Without a generation the row records no observed policy and
     // clears no apply failure; the rest of the template still publishes.
-    let (policy, network_policy_generation) = match state.network_policy.as_ref() {
-        Some(policy) if !policy.egress_forward_rules.is_empty() => {
-            tracing::warn!(
-                template = %state.template,
-                "ignoring a published template network policy that carries forward rules"
-            );
-            (None, None)
-        }
-        policy => (
-            policy.map(proto_network_policy_to_common).transpose()?,
+    let (policy, network_policy_generation) = if template_policy_has_forward_rules(state) {
+        tracing::warn!(
+            template = %state.template,
+            "ignoring a published template network policy that carries forward rules"
+        );
+        (None, None)
+    } else {
+        (
+            state
+                .network_policy
+                .as_ref()
+                .map(proto_network_policy_to_common)
+                .transpose()?,
             non_zero_u64_to_i64(state.network_policy_generation, "network_policy_generation")?,
-        ),
+        )
     };
     let default_auto_lifecycle = if include_template_metadata {
         state
