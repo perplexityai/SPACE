@@ -407,6 +407,8 @@ pub(crate) enum Fault {
 const SCRATCH: &str = "/proc/self/ns/user";
 /// What nft says when it refuses a submission.
 pub(crate) const REFUSAL: &str = "Error: Could not process rule: Operation not supported";
+/// What nft says when a create finds the table there.
+const EXISTS: &str = "Error: Could not process rule: File exists";
 
 /// The nft commands the fake answers, as [`FakeHost::commands`] records them.
 const SUBMIT: &str = "-j -f -";
@@ -450,6 +452,8 @@ pub(crate) struct FakeHost {
     pub(crate) observed: Hook,
     /// Fired once, after an apply releases its slot.
     pub(crate) applied: Hook,
+    /// Fired once, after the next listing in any namespace.
+    pub(crate) listed: Hook,
 }
 
 impl FakeHost {
@@ -468,6 +472,7 @@ impl FakeHost {
             installed: Mutex::default(),
             observed: Mutex::default(),
             applied: Mutex::default(),
+            listed: Mutex::default(),
         })
     }
 
@@ -526,7 +531,7 @@ impl FakeHost {
             calls.push((namespace, command.clone()));
         }
         if command == SUBMIT {
-            let table = added(stdin);
+            let (create, table) = added(stdin);
             match scratch {
                 true => self.trials.lock().unwrap().push(table.clone()),
                 false => self
@@ -535,7 +540,9 @@ impl FakeHost {
                     .unwrap()
                     .push((namespace, table.clone())),
             }
-            if !matches!(fault, Some(Fault::Drops | Fault::Refuses)) {
+            // As the kernel does, refuses the whole create over a table.
+            let exists = create && self.tables.lock().unwrap().contains_key(&namespace);
+            if !exists && !matches!(fault, Some(Fault::Drops | Fault::Refuses)) {
                 self.tables.lock().unwrap().insert(namespace, table);
             }
             fire(if scratch {
@@ -544,6 +551,10 @@ impl FakeHost {
                 &self.installed
             });
             return match fault {
+                _ if exists => Some(Output {
+                    stderr: EXISTS.into(),
+                    ..output(1, Vec::new())
+                }),
                 Some(Fault::Rejects) => Some(output(1, Vec::new())),
                 Some(Fault::Refuses) => Some(Output {
                     stderr: REFUSAL.into(),
@@ -558,16 +569,23 @@ impl FakeHost {
         }
         let table = self.tables.lock().unwrap().get(&namespace).cloned();
         let objects = match (command.as_str(), table) {
-            (LIST_TABLES, table) => table.into_iter().flatten().take(1).collect(),
-            (LIST_TABLE, Some(table)) => table,
+            (LIST_TABLES, table) => Some(table.into_iter().flatten().take(1).collect()),
+            (LIST_TABLE, Some(table)) => Some(table),
             // As nft does, fails to list an absent table.
-            (LIST_TABLE, None) => return Some(output(1, Vec::new())),
+            (LIST_TABLE, None) => None,
             (other, _) => panic!("unexpected nft {other:?}"),
         };
-        let metainfo = json!({"metainfo": {"json_schema_version": 1}});
-        let objects: Vec<_> = std::iter::once(metainfo).chain(objects).collect();
-        let listing = json!({"nftables": objects}).to_string();
-        Some(output(0, listing.into_bytes()))
+        let reply = objects.map_or_else(
+            || output(1, Vec::new()),
+            |objects| {
+                let metainfo = json!({"metainfo": {"json_schema_version": 1}});
+                let objects: Vec<_> = std::iter::once(metainfo).chain(objects).collect();
+                let listing = json!({"nftables": objects}).to_string();
+                output(0, listing.into_bytes())
+            },
+        );
+        fire(&self.listed);
+        Some(reply)
     }
 }
 
@@ -580,12 +598,15 @@ pub(crate) fn fake_nft(host: &Arc<FakeHost>) -> Arc<Nft<'static>> {
     })
 }
 
-/// What a submitted batch adds after the add and delete that make the
-/// replacement valid.
-fn added(batch: &[u8]) -> Vec<Value> {
+/// Whether a submitted batch is a create, and what it adds after the create,
+/// or after the add and delete that make a replacement valid.
+fn added(batch: &[u8]) -> (bool, Vec<Value>) {
     let batch: Value = serde_json::from_slice(batch).unwrap();
-    let construction = batch["nftables"].as_array().unwrap()[2..].iter();
-    construction.map(|command| command["add"].clone()).collect()
+    let commands = batch["nftables"].as_array().unwrap();
+    let create = commands[0].get("create").is_some();
+    let construction = commands[if create { 1 } else { 2 }..].iter();
+    let added = construction.map(|command| command["add"].clone()).collect();
+    (create, added)
 }
 
 fn output(code: i32, stdout: Vec<u8>) -> Output {
@@ -853,6 +874,50 @@ async fn submit_outcome_and_readback_are_reported_separately() {
         assert_eq!(host.installs().len(), 1, "{fault:?}: submitted once");
         assert_eq!(host.commands(), commands, "{fault:?}");
     }
+}
+
+// Catches a create taken as installed or as a replace when a table appears
+// after the read that found none: the kernel refuses it whole, and the
+// readback, not the submission, decides.
+#[tokio::test]
+async fn a_table_made_after_an_absent_read_refuses_the_create() {
+    let (pool, _jobs) = pool(1);
+    let (_dir, store) = store(Some(12));
+    let host = FakeHost::new(None);
+    let namespace = host.name(0, "net");
+    set_slot(&pool, 0, SlotState::Leased, 1);
+    // The read lists the table, then the tables; the outside write follows.
+    let racing = host.clone();
+    hook(&host.listed, move || {
+        let writer = racing.clone();
+        hook(&racing.listed, move || {
+            writer
+                .tables
+                .lock()
+                .unwrap()
+                .insert(namespace, installed(11));
+        });
+    });
+    let request = SlotFirewallRequest {
+        node_id: NODE,
+        generation: 12,
+        slot_id: 0,
+        expected: None,
+        skip_matching: true,
+    };
+    let report = pool.apply_firewall_rules_with(&store, request, host.clone(), fake_nft(&host));
+    let attempt = attempted(bounded(report).await.unwrap());
+    assert!(
+        matches!(&attempt.readback, Verification::Mismatch(_)),
+        "{:?}",
+        attempt.readback
+    );
+    assert_eq!(attempt.refused().as_deref(), Some(EXISTS));
+    assert_eq!(host.tables.lock().unwrap()[&namespace], installed(11));
+    assert_eq!(
+        host.commands(),
+        [LIST_TABLE, LIST_TABLES, SUBMIT, LIST_TABLE]
+    );
 }
 
 // Catches a failed install left unremembered, a timed-out, killed or stale one

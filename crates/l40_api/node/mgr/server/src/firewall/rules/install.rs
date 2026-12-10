@@ -5,7 +5,7 @@ use std::fs::File;
 use std::process::Output;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{FAMILY, Nft, TABLE, TableConstruction, nft};
 
@@ -35,26 +35,57 @@ pub(crate) fn install_with(
     nft: &Nft<'_>,
 ) -> InstallOutcome {
     submit(
-        construction,
+        replacing(construction),
         netns,
         nft,
         crate::host_command::MUTATION_BUDGET,
     )
 }
 
-fn submit(
+/// Builds `ip space_firewall_rules` from `construction` in the namespace
+/// `netns` pins only if it holds no such table; otherwise the kernel refuses
+/// the whole transaction and nothing changes. Never retries. Without the
+/// replace's delete, the batch frees no table, so it doesn't wait for one to
+/// be released.
+pub(crate) fn create_with(
     construction: &TableConstruction,
     netns: &File,
     nft: &Nft<'_>,
-    budget: Duration,
 ) -> InstallOutcome {
-    let table = json!({"table": {"family": FAMILY, "name": TABLE}});
+    submit(
+        creating(construction),
+        netns,
+        nft,
+        crate::host_command::MUTATION_BUDGET,
+    )
+}
+
+fn replacing(construction: &TableConstruction) -> Vec<Value> {
     // The add makes the delete valid on first install. One batch, so the
     // kernel never commits the delete without the rebuild.
-    let commands: Vec<_> = [json!({"add": table}), json!({"delete": table})]
+    let table = owned_table();
+    prefixed(
+        [json!({"add": table}), json!({"delete": table})],
+        construction,
+    )
+}
+
+fn creating(construction: &TableConstruction) -> Vec<Value> {
+    prefixed([json!({"create": owned_table()})], construction)
+}
+
+fn owned_table() -> Value {
+    json!({"table": {"family": FAMILY, "name": TABLE}})
+}
+
+fn prefixed<const N: usize>(prefix: [Value; N], construction: &TableConstruction) -> Vec<Value> {
+    prefix
         .into_iter()
         .chain(construction.commands().iter().cloned())
-        .collect();
+        .collect()
+}
+
+fn submit(commands: Vec<Value>, netns: &File, nft: &Nft<'_>, budget: Duration) -> InstallOutcome {
     let transaction = json!({"nftables": commands}).to_string();
     outcome(nft(
         netns,
