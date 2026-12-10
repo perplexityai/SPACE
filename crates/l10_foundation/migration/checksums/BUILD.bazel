@@ -85,7 +85,7 @@ rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["manual"],
+    tags = ["service-postgres"],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [

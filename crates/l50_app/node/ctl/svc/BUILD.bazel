@@ -126,7 +126,7 @@ rust_test(
         "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
         "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
         "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
-        "//crates/l40_api/node/ctl/server:lib": "pplx_space_node_ctl_server",
+        "//crates/l40_api/node/ctl/server:lib_test_hooks": "pplx_space_node_ctl_server",
         "//crates/l40_api/service/host:lib": "pplx_space_service_host",
     },
     compile_data = glob(
@@ -140,6 +140,7 @@ rust_test(
         "default",
         "kubernetes",
         "otel",
+        "test-hooks",
     ],
     crate_name = "handoff",
     crate_root = "tests/handoff.rs",
@@ -165,12 +166,12 @@ rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["manual"],
+    tags = ["external"],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/host/layout:lib",  # keep
-        "//crates/l40_api/node/ctl/server:lib",
+        "//crates/l40_api/node/ctl/server:lib_test_hooks",  # keep
         "@crates//:hyper-util-0.1.20",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",

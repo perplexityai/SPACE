@@ -281,7 +281,6 @@ rust_test(
     },
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
         "CARGO_PKG_AUTHORS": "Perplexity AI",
         "CARGO_PKG_DESCRIPTION": "",
         "CARGO_PKG_HOMEPAGE": "",
@@ -293,7 +292,10 @@ rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["manual"],
+    tags = [
+        "privileged",
+        "service-postgres",
+    ],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
@@ -461,7 +463,10 @@ rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["manual"],
+    tags = [
+        "privileged",
+        "service-postgres",
+    ],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [":lib"],
