@@ -456,14 +456,18 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
 }
 
 /// A template report whose policy carries a forward rule still publishes the
-/// template, but records no observed policy for it. A rule-free policy on
-/// another node is the control.
+/// template, but leaves the template's observed policy and apply failure as
+/// they were. A later rule-free report records its policy and clears the
+/// failure, which shows both writes would otherwise run.
 #[tokio::test(flavor = "current_thread")]
 async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     register_inventory_template(&db.pool).await?;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let element = "template:code-runtime";
     let forwarding: pplx_space_net_common::NetworkPolicyV1 =
         serde_json::from_value(serde_json::json!({
             "version": "v1",
@@ -478,42 +482,77 @@ async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> T
                 }]
             }
         }))?;
-
-    let mut observed = Vec::new();
-    for policy in [
-        pplx_space_net_common::NetworkPolicyV1::deny_all(),
-        forwarding,
-    ] {
-        let node_id = NodeId::new();
-        insert_ready_worker_node(&db.pool, node_id).await?;
+    let publish = |policy: &pplx_space_net_common::NetworkPolicyV1, generation: u64| {
         let state = PublishedTemplateState {
             execution: Some((&test_execution()).into()),
-            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(&policy)),
-            network_policy_generation: 1,
+            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(policy)),
+            network_policy_generation: generation,
             ..template_state()
         };
-        let mut tx = Db::from(db.pool.clone()).begin().await?;
-        let accepted =
-            publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
-        tx.commit().await?;
-        assert_eq!(accepted, 1);
-        inventory_row_version(&db.pool, node_id).await?;
-        observed.push(
-            pplx_space_sandbox_teardown::test_support::facet_status(
-                &db.pool,
+        let pool = db.pool.clone();
+        async move {
+            let mut tx = Db::from(pool).begin().await?;
+            let accepted =
+                publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+            tx.commit().await?;
+            TestResult::<u64>::Ok(accepted)
+        }
+    };
+    let observed = || {
+        let pool = db.pool.clone();
+        async move {
+            let status = pplx_space_sandbox_teardown::test_support::facet_status(
+                &pool,
                 node_id,
                 pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
-                "template:code-runtime",
+                element,
             )
             .await?
-            .and_then(|status| status.observed_payload),
-        );
-    }
-    let [rule_free, forwarding] = observed.as_slice() else {
-        unreachable!("two publishes")
+            .ok_or("no template network-policy observation")?;
+            TestResult::<_>::Ok((status.observed_generation, status.observed_payload))
+        }
     };
-    assert!(rule_free.is_some());
-    assert_eq!(forwarding, &None);
+    let apply_failed = || {
+        let pool = db.pool.clone();
+        async move {
+            TestResult::<bool>::Ok(
+                sqlx::query_scalar(sql!(
+                    "SELECT EXISTS (
+                     SELECT 1 FROM node_facet_conditions
+                     WHERE node_id = $1 AND facet = $2 AND element = $3
+                       AND condition_type = 'ApplyFailed'
+                 )"
+                ))
+                .bind(node_id)
+                .bind(pplx_space_state_reconciliation::FACET_NETWORK_POLICY)
+                .bind(element)
+                .fetch_one(&pool)
+                .await?,
+            )
+        }
+    };
+
+    let rule_free = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    assert_eq!(publish(&rule_free, 1).await?, 1);
+    let before = observed().await?;
+    assert_eq!(before.0, Some(1));
+    assert!(before.1.is_some());
+    pplx_space_sandbox_teardown::conditions::record_apply_failed(
+        &db.pool,
+        node_id,
+        pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+        Some(element),
+        "synthetic failure",
+    )
+    .await?;
+
+    assert_eq!(publish(&forwarding, 2).await?, 1);
+    assert_eq!(observed().await?, before);
+    assert!(apply_failed().await?);
+
+    assert_eq!(publish(&rule_free, 3).await?, 1);
+    assert_eq!(observed().await?.0, Some(3));
+    assert!(!apply_failed().await?);
     Ok(())
 }
 
