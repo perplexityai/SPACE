@@ -65,23 +65,27 @@ impl SnapshotUploadMode {
 /// service must separately allow a pipe, output buffer and zstd workspace per
 /// admitted producer, plus transport overhead. No part allocation happens at
 /// construction.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct StreamPushConfig {
     budget: UploadBufferBudget,
-    producers: Arc<tokio::sync::Semaphore>,
+    producers: CodecAdmission,
     part_bytes: usize,
     min_source_bytes: u64,
     advice_window_bytes: u64,
 }
 
 impl StreamPushConfig {
-    pub(super) fn new(mode: &SnapshotUploadMode, max_producers: usize) -> Option<Self> {
+    pub(super) fn new(
+        mode: &SnapshotUploadMode,
+        max_producers: usize,
+        priority_reserve: usize,
+    ) -> Option<Self> {
         let SnapshotUploadMode::Streaming(budget) = mode else {
             return None;
         };
         Some(Self {
             budget: budget.0.clone(),
-            producers: Arc::new(tokio::sync::Semaphore::new(max_producers)),
+            producers: CodecAdmission::new(max_producers, priority_reserve),
             part_bytes: PART_BYTES,
             min_source_bytes: CODEC_ADMISSION_MIN_INPUT_BYTES,
             advice_window_bytes: ADVICE_WINDOW_BYTES,
@@ -157,7 +161,7 @@ impl TransferExecutor {
         let producer = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(JobError::Retriable("stream upload cancelled during admission".into())),
-            permit = config.producers.clone().acquire_owned() => permit
+            permit = config.producers.acquire(self.codec_priority(job.priority)) => permit
                 .map_err(|_| JobError::Retriable("stream producer admission closed".into()))?,
         };
         let codec = tokio::select! {
@@ -239,7 +243,7 @@ impl TransferExecutor {
 
 struct ProducerAdmission {
     codec: CodecSlot,
-    _producer: tokio::sync::OwnedSemaphorePermit,
+    _producer: CodecPermit,
 }
 
 fn compression_source(

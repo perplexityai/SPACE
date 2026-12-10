@@ -991,6 +991,22 @@ impl SandboxManagerService {
                     artifact.local_artifact_id
                 ))
             })? {
+                if caller == BackupCaller::Rpc
+                    && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
+                        crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                        &job.job_id,
+                        crate::db::jobs::JobPriority::new(
+                            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        ),
+                    )
+                {
+                    tracing::warn!(
+                        sandbox_id = %artifact.sandbox_id,
+                        job_id = %job.job_id,
+                        %error,
+                        "failed to promote joined RPC artifact backup job"
+                    );
+                }
                 self.establish_restore_visible_artifact_backup(&job.job_id)
                     .await
                     .map_err(|error| {

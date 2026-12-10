@@ -118,6 +118,16 @@ impl<E: JobExecutor> JobWorker<E> {
             .submit_json_with_priority(kind, payload, subject_id, dedup_key, priority)
     }
 
+    /// Raise a pending job's priority in SQLite and the in-memory scheduler.
+    pub fn promote_pending_job(
+        &self,
+        kind: &str,
+        job_id: &JobId,
+        priority: JobPriority,
+    ) -> Result<(), Status> {
+        self.0.promote_pending_job(kind, job_id, priority)
+    }
+
     /// Run `submission` and wait until the job it submitted is terminal or
     /// `timeout` elapses.
     pub fn submit_and_wait<F>(

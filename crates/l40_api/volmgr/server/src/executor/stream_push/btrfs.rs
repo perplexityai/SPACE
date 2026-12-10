@@ -92,7 +92,7 @@ impl TransferExecutor {
             Some(tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(JobError::Retriable("send admission cancelled".into())),
-                permit = config.producers.clone().acquire_owned() => permit.map_err(|_| JobError::Retriable("send admission closed".into()))?,
+                permit = config.producers.acquire(self.codec_priority(job.priority)) => permit.map_err(|_| JobError::Retriable("send admission closed".into()))?,
             })
         } else {
             None

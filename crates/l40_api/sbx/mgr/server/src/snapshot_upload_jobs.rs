@@ -156,6 +156,7 @@ impl JobExecutor for SnapshotUploadExecutor {
         }
 
         let mut payload: SnapshotUploadJobs = job.payload_as()?;
+        payload.push_priority = payload.push_priority.max(job.priority.get());
         if !payload.includes_metadata_job {
             let error = JobError::permanent("snapshot upload requires staged metadata");
             converge_failed_upload(&payload, "unstaged_metadata", error.message()).await;

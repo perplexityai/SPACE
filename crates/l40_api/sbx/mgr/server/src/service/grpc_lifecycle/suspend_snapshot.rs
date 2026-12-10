@@ -1361,6 +1361,34 @@ impl SandboxManagerService {
             }
             mark_sandbox_dirty(&self.db, &sandbox.id);
             return Err(artifact_backup_fence_status(error.to_string()));
+        } else if sandbox.volume_encryption && push_priority > 0 {
+            // Encrypted node-local suspends don't roll back to paused on
+            // backup handoff failure (cleanup retries instead), so submit
+            // best-effort here to preserve foreground priority before cleanup
+            // runs.
+            if let Err(error) = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.enqueue_node_local_suspend_backup(
+                    sandbox,
+                    artifact,
+                    path,
+                    Some(format),
+                    push_priority,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ArtifactBackupSubmissionError::Other(
+                    "backup handoff attempt timed out".to_owned(),
+                ))
+            }) {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %artifact,
+                    %error,
+                    "foreground encrypted suspend backup handoff failed; cleanup will retry"
+                );
+            }
         }
         crate::db::pin_suspended_artifact_for_cleanup(
             &*self.db_conn()?,

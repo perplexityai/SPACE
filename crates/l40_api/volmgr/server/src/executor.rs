@@ -1118,10 +1118,19 @@ impl TransferExecutor {
         } else {
             config.stream_writeback_budget_bytes
         };
+        let stream_push_priority_reserve = if codec_priority_threshold.is_some() {
+            config.codec_priority_reserve
+        } else {
+            0
+        };
         let shadow_comparisons = ShadowComparisonController::new();
         Self {
             node_manager: None,
-            stream_push: StreamPushConfig::new(&config.snapshot_upload_mode, total),
+            stream_push: StreamPushConfig::new(
+                &config.snapshot_upload_mode,
+                total,
+                stream_push_priority_reserve,
+            ),
             store,
             config,
             destination_pull_locks: Arc::new(KeyedLock::new()),

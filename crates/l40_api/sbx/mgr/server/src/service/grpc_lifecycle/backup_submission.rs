@@ -627,6 +627,7 @@ impl SandboxManagerService {
         let mut payload = persisted
             .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
             .map_err(|error| format!("decode snapshot-upload job {job_id}: {error}"))?;
+        payload.push_priority = payload.push_priority.max(persisted.priority.get());
         if persisted.is_terminal() && persisted.failure.is_some() {
             // The worker can refuse registration before this caller reads
             // the job. Its persisted error has no typed generation; recover
@@ -797,6 +798,20 @@ impl SandboxManagerService {
             )
             .map_err(|error| ArtifactBackupSubmissionError::Other(error.to_string()))?
         {
+            if push_priority > 0
+                && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
+                    crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                    &job.job_id,
+                    crate::db::jobs::JobPriority::new(push_priority),
+                )
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    job_id = %job.job_id,
+                    %error,
+                    "failed to promote joined node-local suspend upload job"
+                );
+            }
             let payload = suspend_upload_payload(sandbox, local_artifact_id, &job)?;
             // Transfer IDs are the durable handoff; do not reintroduce a remote
             // registration gate after they were persisted, including on restart.
