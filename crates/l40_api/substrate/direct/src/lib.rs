@@ -20,8 +20,11 @@
 //!   there. A running record ahead of the route identity is woken before the
 //!   row is placed, so its receipt lands before the row reads `started`.
 //!   Otherwise the wake restores through the restore lease, whose
-//!   candidates try that node first; a read that fails or does not answer in
-//!   time restores under the cluster policy. A `started` row left with no
+//!   candidates try that node first unless the row is pinned to a disk
+//!   artifact, and forward the selected full artifact's `LocalArtifactId` as
+//!   `expected_local_artifact_id` when the candidate's worker advertises the
+//!   suspend-restore artifact-pin capability; a read that fails or does not
+//!   answer in time restores under the cluster policy. A `started` row left with no
 //!   active node by that race is adopted the same way when its worker is
 //!   looked up, including by `probe_runtime_client`. A cross-node restore
 //!   deletes the source copy only when it reads a record there whose
@@ -156,7 +159,7 @@ use pplx_space_sandbox_store::direct as sandbox_direct;
 use pplx_space_sbx_mgr_client::proto::{
     BootMode, StartRequest, SuspendRequest, WakeResponse, WakeTransition,
 };
-use pplx_space_snapshot_model::ArtifactOrigin;
+use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId};
 use tonic::{Code, transport::Endpoint};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -291,6 +294,7 @@ struct DirectRestoreCandidate {
     node: DirectNode,
     storage_uri: Option<String>,
     source_node_id: Option<NodeId>,
+    expected_local_artifact_id: Option<LocalArtifactId>,
     kind: DirectRestoreCandidateKind,
 }
 
@@ -308,6 +312,7 @@ impl DirectRestoreCandidate {
             },
             storage_uri: None,
             source_node_id: row.source_node_id,
+            expected_local_artifact_id: row.expected_local_artifact_id,
             kind: DirectRestoreCandidateKind::SourceNode,
         }
     }
@@ -320,6 +325,7 @@ impl DirectRestoreCandidate {
             },
             storage_uri: row.storage_uri,
             source_node_id: row.source_node_id,
+            expected_local_artifact_id: row.expected_local_artifact_id,
             kind: DirectRestoreCandidateKind::RemoteSnapshot,
         }
     }
@@ -3008,6 +3014,33 @@ impl DirectSubstrate {
                 ));
                 continue;
             }
+            let supports_artifact_pin = if candidate.expected_local_artifact_id.is_some() {
+                let pin_probe_budget =
+                    attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match client
+                    .probe_suspend_restore_artifact_pin_support(pin_probe_budget)
+                    .await
+                {
+                    Ok(supported) => supported,
+                    Err(error) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            node_id = %candidate.node.id,
+                            candidate_kind = candidate.kind.as_str(),
+                            %error,
+                            "direct restore candidate artifact-pin capability could not be verified; trying another worker"
+                        );
+                        failures.push(format!(
+                            "{} ({}): {error}",
+                            candidate.node.id,
+                            candidate.kind.as_str()
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
             let remote_restore = candidate.storage_uri.is_some();
             self.renew_direct_restore_lease(sandbox_id, lease).await?;
             let route_identity = match self
@@ -3037,6 +3070,11 @@ impl DirectSubstrate {
                 &candidate,
                 Some(route_identity.clone()),
             );
+            if supports_artifact_pin {
+                request.expected_local_artifact_id = candidate
+                    .expected_local_artifact_id
+                    .map(|artifact_id| artifact_id.to_string());
+            }
             request.activation_auto_lifecycle =
                 match self.activation_auto_lifecycle(sandbox_id).await {
                     Ok(policy) => Some(policy),

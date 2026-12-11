@@ -62,7 +62,7 @@ async fn lock_sandbox_read_committed(
 }
 
 use super::{
-    FULL_SUSPEND_PIN, MemoryDropCandidate, MemoryDropRefusal, NODE_GONE, UNENCRYPTED, UNPLACED,
+    FULL_SUSPEND_PIN, MemoryDropCandidate, MemoryDropRefusal, UNENCRYPTED, UNPLACED,
     candidate_from_row, durable_copy, millis, newest_full_snapshot, refusal_from_tail,
 };
 
@@ -98,7 +98,6 @@ static CANDIDATE_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND {FULL_SUSPEND_PIN}
             AND {durable}
             AND {newest}
-            AND {NODE_GONE}
           ORDER BY sn.timestamp DESC, sn.id DESC, ssl.created_at DESC, ssl.id DESC
           LIMIT 1"
     ))
@@ -136,8 +135,7 @@ static REFUSAL_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                        AND ({safe_revert})
                        AND (s.lifecycle_changed_at IS NULL OR sn.timestamp < s.lifecycle_changed_at)
                        AND {newest}
-                ) AS newest,
-                COALESCE(({NODE_GONE}), FALSE) AS node_gone
+                ) AS newest
            FROM sandboxes s
           WHERE s.id = $1"
     ))
@@ -174,7 +172,6 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                    AND sn.state = 'ready'
                    AND ssl.orphaned_at IS NULL
             )
-            AND {NODE_GONE}
             AND {safe_revert}"
     ))
 });
@@ -295,14 +292,14 @@ pub async fn refusal_for_restore(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> Result<Option<RestoreDropRefusal>, DbError> {
-    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
+    type Row = (bool, bool, bool, bool, bool, bool, bool, bool);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(REFUSAL_FOR_RESTORE_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
         .bind(token)
         .fetch_optional(executor.into_sqlx())
         .await?;
-    let Some((k8s, drop, live, unp, unenc, full, dur, new, gone)) = row else {
+    let Some((k8s, drop, live, unp, unenc, full, dur, new)) = row else {
         return Ok(Some(RestoreDropRefusal::Refused(
             MemoryDropRefusal::NotFound,
         )));
@@ -318,7 +315,7 @@ pub async fn refusal_for_restore(
     if !live {
         return Ok(Some(RestoreDropRefusal::LostLease));
     }
-    Ok(refusal_from_tail((unp, unenc, full, dur, new, gone)).map(RestoreDropRefusal::Refused))
+    Ok(refusal_from_tail((unp, unenc, full, dur, new)).map(RestoreDropRefusal::Refused))
 }
 
 /// **Guarded transition.** Extend the caller's live restore lease on `restoring`
@@ -374,9 +371,9 @@ pub async fn renew_for_restore(
 /// it back in `suspended`, releasing the restore lease in the same statement.
 ///
 /// Locks `sandbox_id` `FOR UPDATE` in its own statement before running the
-/// guarded `UPDATE` so `{UNPLACED}`, `{NODE_GONE}`, the replacement disk
-/// snapshot check, revert eligibility, and `clock_timestamp()` observe a fresh
-/// post-lock command snapshot inside the caller's open `READ COMMITTED` transaction.
+/// guarded `UPDATE` so `{UNPLACED}`, the replacement disk snapshot check,
+/// revert eligibility, and `clock_timestamp()` observe a fresh post-lock
+/// command snapshot inside the caller's open `READ COMMITTED` transaction.
 pub async fn commit_for_restore(
     tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,

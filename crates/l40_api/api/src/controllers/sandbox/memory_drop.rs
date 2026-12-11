@@ -1,10 +1,9 @@
-//! Dropping the memory of a suspended Kubernetes sandbox whose node is gone,
-//! without a node.
+//! Dropping the memory of a suspended Kubernetes sandbox without a node.
 //!
-//! A suspended Kubernetes sandbox's only copy is its durable full suspend
-//! artifact. Its memory and VM state load only on the runtime that captured
-//! them; its rootfs doesn't depend on that runtime, and is already the disk a
-//! stop would publish. This seals the row, copies that rootfs object
+//! A suspended Kubernetes sandbox's authoritative copy is its durable full
+//! suspend artifact. Its memory and VM state load only on the runtime that
+//! captured them; its rootfs doesn't depend on that runtime, and is already the
+//! disk a stop would publish. This seals the row, copies that rootfs object
 //! server-side into a new disk prefix with a projected `metadata.json`, then
 //! in one transaction registers the disk snapshot row, re-pins the sandbox to
 //! it and lifts the seal. The row stays `suspended` and its lifecycle clock
@@ -256,8 +255,7 @@ impl MemoryDropIneligible {
                 | MemoryDropRefusal::Encrypted
                 | MemoryDropRefusal::NotFullSuspendPin
                 | MemoryDropRefusal::NoDurableCopy
-                | MemoryDropRefusal::NewerFullSnapshot
-                | MemoryDropRefusal::NodeNotGone,
+                | MemoryDropRefusal::NewerFullSnapshot,
             ) => false,
         }
     }

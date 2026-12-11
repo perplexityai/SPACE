@@ -152,6 +152,8 @@ pub struct SimState {
     node_id: String,
     fs: crate::fs::SandboxFs,
     last_wait_ready_route_token: Arc<Mutex<Option<String>>>,
+    last_expected_local_artifact_id: Arc<Mutex<Option<String>>>,
+    suspend_restore_artifact_pin_support: bool,
     processes: crate::processes::SimProcessTable,
     sandbox_pod: bool,
 }
@@ -200,6 +202,8 @@ impl SimState {
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
             last_wait_ready_route_token: Arc::new(Mutex::new(None)),
+            last_expected_local_artifact_id: Arc::new(Mutex::new(None)),
+            suspend_restore_artifact_pin_support: true,
             processes: crate::processes::SimProcessTable::default(),
             sandbox_pod: false,
         }
@@ -212,6 +216,15 @@ impl SimState {
     pub fn as_sandbox_pod(mut self) -> Self {
         self.sandbox_pod = true;
         self
+    }
+
+    pub(crate) fn with_suspend_restore_artifact_pin_support(mut self, supported: bool) -> Self {
+        self.suspend_restore_artifact_pin_support = supported;
+        self
+    }
+
+    pub(crate) fn supports_suspend_restore_artifact_pin(&self) -> bool {
+        self.suspend_restore_artifact_pin_support
     }
 
     pub(crate) fn node_id(&self) -> &str {
@@ -237,6 +250,14 @@ impl SimState {
 
     pub async fn last_wait_ready_route_token(&self) -> Option<String> {
         self.last_wait_ready_route_token.lock().await.clone()
+    }
+
+    pub async fn record_expected_local_artifact_id(&self, artifact_id: Option<String>) {
+        *self.last_expected_local_artifact_id.lock().await = artifact_id;
+    }
+
+    pub async fn last_expected_local_artifact_id(&self) -> Option<String> {
+        self.last_expected_local_artifact_id.lock().await.clone()
     }
 
     pub async fn insert_new(&self, record: SandboxRecord) -> Result<(), SimStateError> {
