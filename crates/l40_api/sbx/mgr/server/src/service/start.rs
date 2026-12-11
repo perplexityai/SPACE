@@ -114,6 +114,7 @@ struct StartSandboxContext {
     req_vcpu: Option<u32>,
     req_memory_mib: Option<u32>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    wire_activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     space_api_route_identity: pplx_space_sandbox_model::SpaceApiRouteIdentity,
     route_identity_provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
     open_activation_claim_eligible: bool,
@@ -315,9 +316,10 @@ impl StartSandboxContext {
             DEFAULT_BLOCKING_READY_TIMEOUT_SECS,
         )?;
 
-        let normalized_route_identity = space_api_route_identity_for_runtime_activation(
-            space_api_route_identity_from_start_request(req)?,
-        );
+        let wire_route_identity = space_api_route_identity_from_start_request(req)?;
+        let wire_activation_attempt_id = wire_route_identity.activation_attempt_id;
+        let normalized_route_identity =
+            space_api_route_identity_for_runtime_activation(wire_route_identity);
         let route_identity_provenance = normalized_route_identity.provenance;
         let open_activation_claim_eligible =
             normalized_route_identity.open_activation_claim_eligible;
@@ -428,6 +430,7 @@ impl StartSandboxContext {
             req_vcpu: req.vcpu,
             req_memory_mib: req.memory_mib,
             execution_generation: space_api_route_identity.execution_generation,
+            wire_activation_attempt_id,
             space_api_route_identity,
             route_identity_provenance,
             open_activation_claim_eligible,
@@ -769,15 +772,22 @@ where
         return Ok(None);
     }
 
-    let remote_stage_reason = match decide_suspend_restore(
-        restore_placement,
-        selected_uri.is_some(),
-        local_snapshot_missing,
-        local_artifact_id,
-        expected_local_artifact_id,
-    ) {
-        SuspendRestoreDecision::UseLocal => None,
-        SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+    let restage_incomplete = crate::snapshot_restore::in_place_restage_incomplete(
+        &canonical_suspend_snapshot_dir(&cache_dir.join(sandbox_id)),
+    );
+    let remote_stage_reason = if restage_incomplete {
+        Some(RestoreSourceSelection::IncompleteRestage)
+    } else {
+        match decide_suspend_restore(
+            restore_placement,
+            selected_uri.is_some(),
+            local_snapshot_missing,
+            local_artifact_id,
+            expected_local_artifact_id,
+        ) {
+            SuspendRestoreDecision::UseLocal => None,
+            SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+        }
     };
 
     if let Some(remote_stage_reason) = remote_stage_reason {
@@ -2253,12 +2263,12 @@ impl SandboxManagerService {
                     && start_ctx.space_api_route_identity.execution_generation
                         == sandbox.space_api_route_identity.execution_generation;
                 let attempt_matches = match (
-                    start_ctx.space_api_route_identity.activation_attempt_id,
+                    start_ctx.wire_activation_attempt_id,
                     sandbox.space_api_route_identity.activation_attempt_id,
                 ) {
                     (Some(req_id), Some(existing_id)) => req_id == existing_id,
-                    (None, None) => true,
-                    _ => false,
+                    (Some(_), None) => false,
+                    (None, _) => true,
                 };
                 if !execution_matches || !attempt_matches {
                     return Err(Status::failed_precondition(

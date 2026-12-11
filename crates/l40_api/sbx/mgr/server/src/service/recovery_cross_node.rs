@@ -250,6 +250,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RestoreSourceSelection {
     LocalFilesMissing,
+    IncompleteRestage,
     LocalArtifactMismatch,
     UriSelected,
 }
@@ -657,6 +658,7 @@ impl RestoreSourceSelection {
     const fn reason_tag(self) -> &'static str {
         match self {
             Self::LocalFilesMissing => "local_files_missing",
+            Self::IncompleteRestage => "incomplete_restage",
             Self::LocalArtifactMismatch => "local_artifact_mismatch",
             Self::UriSelected => "remote_uri_selected",
         }

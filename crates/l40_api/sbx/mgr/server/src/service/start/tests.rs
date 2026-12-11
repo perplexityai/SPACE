@@ -459,6 +459,58 @@ fn local_suspend_snapshot_materialized_rejects_incomplete_in_place_restage() {
 }
 
 #[tokio::test]
+async fn incomplete_marked_restage_retries_staging_with_existing_rootfs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let pin = LocalArtifactId::new();
+    let storage_uri = format!("s3://space-test/suspend_snapshots/{sandbox_id}?region=us-east-1");
+    let snapshot_dir = tmp.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    let instance_dir = tmp.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("rootfs.ext4"), b"staged-rootfs").unwrap();
+    std::fs::write(snapshot_dir.join(".restage-in-progress"), b"in-progress\n").unwrap();
+
+    let stage_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stage_calls_clone = std::sync::Arc::clone(&stage_calls);
+    let uri_clone = storage_uri.clone();
+    let mut restored_snapshot = RestoredSnapshotProvenance::default();
+
+    let staged = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        tmp.path(),
+        SuspendRestorePlacement::SourceNode,
+        None,
+        Some(pin),
+        Some(pin),
+        &mut restored_snapshot,
+        move |_, _| {
+            let calls = std::sync::Arc::clone(&stage_calls_clone);
+            let uri = uri_clone.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::snapshot_restore::RestorePrepared {
+                    snapshot_dir: std::path::PathBuf::from("/unused/snapshot"),
+                    storage_uri: uri,
+                    local_artifact_id: Some(pin),
+                    artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Full),
+                    artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend),
+                })
+            }
+        },
+    )
+    .await
+    .expect("incomplete marked restage must retry staging even with existing instance/rootfs.ext4");
+
+    assert_eq!(stage_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        staged.and_then(|s| s.local_artifact_id),
+        Some(pin),
+        "retried staging should report the restaged artifact pin"
+    );
+}
+
+#[tokio::test]
 async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_staged() {
     let tmp = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new().to_string();
