@@ -763,6 +763,8 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     assert_eq!(snapped2["enabled"], false);
     assert_eq!(snapped2["target_ready_slots"], 7);
     assert!(snapped2.get("retired").is_none());
+    assert!(snapped2.get("pending_retirement").is_none());
+    assert_eq!(snapped2["replacement_twin_pool_id"], P_TWIN);
     let restore2 =
         upgrade_cmd_with_state(&format!("guards restore-pools --state-file {sp2}"), None);
     ctx2.client.runtime_command(restore2).await.unwrap();
