@@ -11,7 +11,6 @@ load(
     "POSTGRES_BACKED_RUST_TESTS",
     "PRIVILEGED_RUST_TESTS",
     "REDIS_BACKED_RUST_TESTS",
-    "SERVICE_AND_PRIVILEGED_HELPER_BINS",
 )
 load(
     "//bazel:windows_guest.bzl",
@@ -24,7 +23,7 @@ exports_files([
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
-    "run_prebuilt_rust_suites.py",
+    "run_privileged_test.sh",
     "rust_suites.bzl",
     "verify_kind_artifacts.py",
     "verify_suite_parity.py",
@@ -220,15 +219,9 @@ test_suite(
     tests = PRIVILEGED_RUST_TESTS,
 )
 
-_SERVICE_AND_PRIVILEGED_RUST_TESTS = sorted({
-    label: None
-    for label in POSTGRES_BACKED_RUST_TESTS + REDIS_BACKED_RUST_TESTS + PRIVILEGED_RUST_TESTS
-})
-
-filegroup(
-    name = "service_and_privileged_rust_test_bins",
-    testonly = True,
-    srcs = _SERVICE_AND_PRIVILEGED_RUST_TESTS + SERVICE_AND_PRIVILEGED_HELPER_BINS,
+sh_binary(
+    name = "run_privileged_test",
+    srcs = ["run_privileged_test.sh"],
     visibility = ["//visibility:public"],
 )
 

@@ -24,12 +24,11 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     outputs:
+      bazel_build_succeeded: ${{ steps.build-and-test.outcome == 'success' }}
       windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
       gateway_traffic_bins_uploaded: ${{ steps.upload-gateway-traffic-bins.outcome == 'success' }}
       gateway_traffic_bins_artifact: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
-      service_privileged_rust_tests_uploaded: ${{ steps.upload-service-privileged-rust-tests.outcome == 'success' }}
-      service_privileged_rust_tests_artifact: service-privileged-rust-tests-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -100,29 +99,6 @@ jobs:
         with:
           name: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
           path: gateway-traffic-bins/
-          retention-days: 1
-      - name: Stage privileged and service-backed Rust test bundle
-        id: stage-service-privileged-rust-tests
-        if: ${{ always() && !cancelled() && steps.build-and-test.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          bazel build --remote_download_toplevel //bazel:service_and_privileged_rust_test_bins
-          bazel cquery --output=files //bazel:service_and_privileged_rust_test_bins > service-privileged-files.txt
-          python3 bazel/run_prebuilt_rust_suites.py stage \
-            --rust-suites-bzl bazel/rust_suites.bzl \
-            --nextest-toml .config/nextest.toml \
-            --files-list service-privileged-files.txt \
-            --output-dir service-privileged-rust-tests
-          tar --zstd -cf service-privileged-rust-tests.tar.zst -C service-privileged-rust-tests .
-          rm -rf service-privileged-rust-tests service-privileged-files.txt
-      - name: Upload privileged and service-backed Rust test binaries
-        id: upload-service-privileged-rust-tests
-        if: ${{ always() && !cancelled() && steps.stage-service-privileged-rust-tests.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: service-privileged-rust-tests-${{ github.run_id }}-${{ github.run_attempt }}
-          path: service-privileged-rust-tests.tar.zst
           retention-days: 1
       - name: Upload Bazel profiles
         if: always()
@@ -220,36 +196,20 @@ jobs:
   service-and-privileged-rust:
     name: Bazel shadow privileged & service-backed Rust tests
     needs: bazel
-    if: ${{ needs.bazel.outputs.service_privileged_rust_tests_uploaded == 'true' }}
+    if: ${{ needs.bazel.outputs.bazel_build_succeeded == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-blocking during the Bazel shadow CI rollout while verifying privileged
     # and service-backed Rust test parity; remove once Bazel replaces legacy CI.
     continue-on-error: true
     env:
+      BB_READ_ONLY: "1"
       SPACE_CI_TEST_SERVICES_OWNER: bazel-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download prebuilt Rust test binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ${{ needs.bazel.outputs.service_privileged_rust_tests_artifact }}
-          path: .
-      - name: Extract prebuilt Rust test binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Extract into a world-traversable directory outside /home/runner
-          # (which is 0750) so privileged tests that re-exec current_exe() after
-          # dropping to non-root UIDs (e.g. volume_socket, gateway_isolation)
-          # can execute the staged binary.
-          rm -rf /tmp/service-privileged-rust-tests
-          mkdir -p /tmp/service-privileged-rust-tests
-          tar --zstd -xf service-privileged-rust-tests.tar.zst -C /tmp/service-privileged-rust-tests
-          chmod -R a+rX /tmp/service-privileged-rust-tests
-          rm -f service-privileged-rust-tests.tar.zst
+      - uses: ./.github/actions/setup-buildbuddy
       - name: Install privileged test host dependencies
         shell: bash
         run: |
@@ -284,8 +244,9 @@ jobs:
           bare_ip="$(docker inspect --format '{{(index .NetworkSettings.Networks "space-ci-tests").IPAddress}}' "${bare_name}")"
           bare_pg_admin_url="postgres://postgres@${bare_ip}:5432/postgres?sslmode=disable"
 
-          # Initialize the migrated template database on the primary Postgres server.
-          /tmp/service-privileged-rust-tests/crates/test_support/db/test/fixtures/space-nextest-postgres-setup "${pg_admin_url}"
+          # Initialize the migrated template database on the primary Postgres server
+          # using the BuildBuddy RBE-cached setup binary.
+          bazel run //crates/test_support/db/test/fixtures:space-nextest-postgres-setup -- "${pg_admin_url}"
 
           {
             echo "pg_admin_url=${pg_admin_url}"
@@ -295,35 +256,44 @@ jobs:
       - name: Run service-backed Rust tests
         shell: bash
         env:
-          SPACE_CI_REQUIRE_TEST_DEPS: "1"
           SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
+          SPACE_TEST_BARE_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.bare_pg_admin_url }}
           SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
         run: |
           set -euo pipefail
-          python3 bazel/run_prebuilt_rust_suites.py run \
-            --artifacts-dir /tmp/service-privileged-rust-tests \
-            --suite service \
-            --jobs 2 \
-            --test-threads 2
+          bazel test \
+            --config=service-tests \
+            --test_tag_filters=-privileged \
+            --local_test_jobs=2 \
+            --test_arg=--test-threads=2 \
+            --test_output=errors \
+            //bazel:postgres_backed_rust_tests \
+            //bazel:redis_backed_rust_tests
       - name: Run privileged Rust tests
         if: ${{ always() && !cancelled() && steps.test-services.outcome == 'success' }}
         shell: bash
+        env:
+          SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
+          SPACE_TEST_BARE_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.bare_pg_admin_url }}
+          SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
         run: |
           set -euo pipefail
           mkdir -p "${PWD}/target/test-disk-tmp"
-          sudo env \
-            SPACE_CI_REQUIRE_TEST_DEPS=1 \
-            SPACE_CI_REQUIRE_TEST_PRIVILEGE=1 \
-            SPACE_TEST_POSTGRES_ADMIN_URL="${{ steps.test-services.outputs.pg_admin_url }}" \
-            SPACE_TEST_BARE_POSTGRES_ADMIN_URL="${{ steps.test-services.outputs.bare_pg_admin_url }}" \
-            SPACE_TEST_REDIS_URL="${{ steps.test-services.outputs.redis_url }}" \
+          runner_user="$(id -un)"
+          runner_path="${PATH}"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_TEST_POSTGRES_ADMIN_URL,SPACE_TEST_BARE_POSTGRES_ADMIN_URL,SPACE_TEST_REDIS_URL,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          sudo --preserve-env="${preserve_vars}" \
             SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
-            python3 bazel/run_prebuilt_rust_suites.py run \
-              --artifacts-dir /tmp/service-privileged-rust-tests \
-              --suite privileged \
-              --jobs 2 \
-              --test-threads 2
+            sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
+              env "PATH=${runner_path}" \
+              bazel test \
+                --config=privileged-rust-tests \
+                --local_test_jobs=4 \
+                --test_arg=--test-threads=1 \
+                --run_under=//bazel:run_privileged_test \
+                --test_output=errors \
+                //bazel:privileged_rust_tests
       - name: Stop test services
         if: always()
         shell: bash

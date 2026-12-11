@@ -27,6 +27,9 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # Service-backed Rust integration suites (Postgres / Redis) matching
 # `.config/nextest.toml` and `common-ci.yml`'s `test_services` runner.
 test:service-tests --strategy=TestRunner=local
+test:service-tests --test_arg=--include-ignored
+test:service-tests --test_env=SPACE_CI_REQUIRE_TEST_DEPS=1
+test:service-tests --test_env=NEXTEST=1
 test:service-tests --test_env=SPACE_TEST_POSTGRES_URL
 test:service-tests --test_env=SPACE_TEST_POSTGRES_ADMIN_URL
 test:service-tests --test_env=SPACE_TEST_BARE_POSTGRES_ADMIN_URL
@@ -38,11 +41,13 @@ test:service-tests --test_env=DOCKER_HOST
 # Privileged Rust and gateway-traffic suites that require root, netns,
 # nftables, btrfs, or private cgroup v2 namespaces on a privileged runner.
 test:privileged-tests --strategy=TestRunner=local
+test:privileged-tests --test_env=SPACE_CI_REQUIRE_TEST_DEPS=1
 test:privileged-tests --test_env=SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
 test:privileged-tests --test_env=SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS
 test:privileged-tests --test_env=SPACE_TEST_BTRFS_DIR
 test:privileged-tests --test_env=SPACE_NOCOW_TEST_BTRFS_DIR
 test:privileged-tests --test_env=SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR
+test:privileged-tests --test_env=SPACE_TEST_DISK_TMPDIR
 test:privileged-tests --test_env=SPACE_TEST_POSTGRES_URL
 test:privileged-tests --test_env=SPACE_TEST_POSTGRES_ADMIN_URL
 test:privileged-tests --test_env=SPACE_TEST_BARE_POSTGRES_ADMIN_URL
