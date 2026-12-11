@@ -383,6 +383,123 @@ restarts managers nor allocates devices, so other authorized sandboxes may stay
 running. RDP negotiation does not establish authenticated interactive access;
 that remains a separate image acceptance check.
 
+## Traffic continuity probe
+
+`ecw.guest_traffic_continuity` (manual) measures whether long-lived guest
+traffic survives a change made underneath it, such as a firewall rules push.
+From one sandbox it holds 10 TCP connections, each echoing one 16-byte
+sequence-checked record every 50 ms, and sends a numbered UDP stream at 100
+datagrams per second. It reports TCP resets and other connection errors,
+stalls (no echoed record on a connection for longer than the threshold), and
+UDP loss, duplicates and reordering, each with wall-clock times and a
+per-second timeline. It only measures; whoever runs it makes the change in
+parallel. The probe and its peer are one standard-library Python file,
+`space_smoke/guest/continuity_probe.py`.
+
+Guest TCP and UDP both end at the sandbox's net-gateway, which dials the peer
+itself, so each flow is a guest leg and an upstream leg. The two ends speak in
+sequence numbers, and the peer reports what it saw. A lost datagram is
+`to_peer` when the peer never got it and `from_peer` when it did but the echo
+never came back. A stall is `to_peer` when the peer also waited, up to the
+end of the connection if it ended first (no data reached it, or the peer
+itself stopped), and `from_peer` when it did not. Each
+TCP error names the peer's view of the same connection: `reset`, `eof`,
+`open`, or `unseen` when it never got there. Which leg failed is not visible
+from either end. Firewall rules match only packets the guest sends, so a drop
+they cause shows as `to_peer`. A connection with no progress for ten seconds
+(or five stall thresholds) is reported as an abandoned stall and replaced, so
+later changes are still measured. A direction is `unknown` where the peer's
+view cannot tell: it was unavailable, it dropped this run's view partway to
+make room for others, or the run went past the first 2,000 waits on a
+connection or missing UDP ranges the peer keeps.
+
+**Start the peer** where the guest reaches it. The guest's guardrails drop
+private destinations, so give the peer an address in `198.18.0.0/15`, on a
+dummy interface in the host network namespace of each worker a sandbox may
+land on, or use a host with a public address. Rulesets pushed during the run
+are drop rules: none may match the peer's address or ports (TCP 18090 and UDP
+18091 by default). The sandbox reaches the peer through its default internet
+access; a network policy that admits it only by domain, or TLS interception,
+breaks the probe's protocol. On a deployed cluster the dummy interface is a
+change to the worker host: make it only with the cluster administrator's
+approval, and remove it afterwards. Run, as root in the worker's host network
+namespace (for example from a privileged debug pod with host networking,
+with Python 3.8 or newer, after `kubectl cp` of the file into it):
+
+```sh
+ip link add space-smoke-cp type dummy && ip link set space-smoke-cp up
+ip addr add 198.18.72.1/32 dev space-smoke-cp
+python3 continuity_probe.py peer --address 198.18.72.1   # keep it running
+```
+
+Afterwards stop the peer and run `ip link del space-smoke-cp`. One peer serves
+up to 64 runs and 1,000 open connections at once, closes a connection that has
+not started measuring within 30 seconds, and keeps each run's view for four
+hours. A peer in
+the worker's own host namespace leaves the node's external egress out of the
+measurement; a public host includes it. The run's
+first step checks that the guest reaches the peer, so it also proves that
+this placement works on that cluster. On Kind, start it on every worker:
+
+```sh
+for worker in $(kind get nodes --name space-local | grep worker); do
+  docker exec -i "$worker" sh -c 'cat > /root/continuity_probe.py' < space_smoke/guest/continuity_probe.py
+  docker exec "$worker" sh -c 'ip link add space-smoke-cp type dummy; ip link set space-smoke-cp up;
+    ip addr replace 198.18.72.1/32 dev space-smoke-cp;
+    setsid python3 /root/continuity_probe.py peer --address 198.18.72.1 >/root/continuity-peer.log 2>&1 </dev/null &'
+done
+# afterwards
+for worker in $(kind get nodes --name space-local | grep worker); do
+  docker exec "$worker" sh -c 'pkill -f "^python3 /root/continuity_probe.py peer"; ip link del space-smoke-cp'
+done
+```
+
+**Run the probe** with the backend's usual settings
+(`SPACE_SMOKE_BACKEND=deployed` with its API URL and key, or `kind`):
+
+```sh
+SPACE_SMOKE_CONTINUITY_PEER=198.18.72.1 \
+SPACE_SMOKE_CONTINUITY_OUTPUT=baseline.json \
+uv run --frozen --python 3.11 -m space_smoke run ecw.guest_traffic_continuity
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SPACE_SMOKE_CONTINUITY_PEER` | required | `IPV4[:TCP_PORT[:UDP_PORT]]` of the peer, ports 18090 and 18091 by default |
+| `SPACE_SMOKE_CONTINUITY_DURATION_SECONDS` | 600 | How long to send, at most 3600 |
+| `SPACE_SMOKE_CONTINUITY_CONNECTIONS` | 10 | TCP connections held |
+| `SPACE_SMOKE_CONTINUITY_UDP_RATE` | 100 | UDP datagrams per second |
+| `SPACE_SMOKE_CONTINUITY_STALL_SECONDS` | 1 | Longest wait on a connection that is not a stall, at least 0.2 |
+| `SPACE_SMOKE_CONTINUITY_OUTPUT` | system temp dir, `space-smoke-continuity/<UTC time>-<id>.json` | Where the result is written |
+| `SPACE_SMOKE_CONTINUITY_BASELINE` | none | A saved result to judge UDP loss against |
+| `SPACE_SMOKE_CONTINUITY_UDP_LOSS_TOLERANCE` | 0 | Datagrams a run may lose beyond the baseline's loss ratio |
+
+The run prints progress every 10 seconds, then a summary and the result's
+path; the path and totals are also in the run's evidence. The result is JSON:
+totals, the first 200 errors, stalls and lost UDP ranges with their times and
+directions (`lost_range_count` counts every range), a
+per-second `timeline`, the most the probe's own loop ran late
+(`probe_late_max_ms`, also a timeline column: a stall it overlaps may be the
+probe's own), the probe's CPU, payload and wire traffic (`overhead`), and the
+guest clock's offset from the runner's at the start and the end
+(`runner_clock`). Times are the guest's UTC clock: subtract
+`guest_minus_runner_seconds` to put them on the runner's clock before lining
+them up with a push.
+
+A run fails on any TCP error or stall. Given a baseline, it also fails when
+UDP loses more than the baseline's loss ratio of what it sent plus the
+tolerance, or when its peer, connection count, rate or threshold differ.
+Without a baseline, UDP loss is reported and ends the run with a warning, not
+a pass. A peer the guest cannot reach, or a probe that dies, ends the run
+inconclusive. The default tolerance is the stated pass criterion, no more
+loss than the baseline; raise it for paths that lose a datagram now and then.
+To compare two saved results offline:
+`python3 space_smoke/guest/continuity_probe.py compare baseline.json run.json`,
+which, like the scenario, exits 1 when the run had TCP errors or stalls, lost
+more UDP than the baseline allows, or differs from it in peer, connection
+count, rate or threshold, and 2 when either file cannot be read as a
+continuity result.
+
 ## Known gaps
 
 These are limits of the current Kind suite.
@@ -445,6 +562,7 @@ uv run --frozen --python 3.11 -m space_smoke.inventory --check
 | [ecw.fork_idempotency](ecw_fork_idempotency.py) | routine | `ecw`; deployed, kind; kubernetes | A replay returns the existing child, including its post-fork writes. |
 | [ecw.fork_isolation](ecw_fork_isolation.py) | routine | `ecw`; deployed, kind; kubernetes | Different keys produce independent children while the source stays usable. |
 | [ecw.guest_mptcp_segments_dropped](ecw_guest_mptcp_segments_dropped.py) | routine | `ecw`; deployed, kind; direct, kubernetes | An MPTCP SYN gets no host reply while the same plain SYN does. |
+| [ecw.guest_traffic_continuity](ecw_guest_traffic_continuity.py) | manual | `ecw`; deployed, kind; direct, kubernetes | Ten sequence-checked TCP connections and a 100/s UDP stream run without resets, stalls or loss.<br>Manual: Needs a continuity peer an operator started at SPACE_SMOKE_CONTINUITY_PEER, and measures for 10 minutes by default while the operator changes the cluster. |
 | [ecw.guest_vlan_frames_dropped](ecw_guest_vlan_frames_dropped.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A SYN inside VLAN tags gets no host reply while the same untagged SYN does. |
 | [ecw.immediate_egress](ecw_immediate_egress.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A newly created ECW sandbox can immediately reach an external HTTPS endpoint through its configured egress path. |
 | [ecw.internet_access_allowed](ecw_internet_access_allowed.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A sandbox created with allow_internet_access=True can reach a public HTTPS endpoint. |
