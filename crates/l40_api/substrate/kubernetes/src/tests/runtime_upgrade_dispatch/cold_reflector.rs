@@ -257,7 +257,7 @@ async fn start_respects_live_owner_and_ready_timeout() -> TestRes {
     let lc = SandboxLifecycle::Stopped;
     let st = &owner.store;
     let claim = st
-        .ensure_active_execution_claim_for_lifecycle(sbx, lc, None, req)
+        .ensure_active_execution_claim_for_lifecycle(sbx, lc, None, req, None, None)
         .await?;
     let op_id = uuid::Uuid::now_v7();
     let pre = AttemptId::pre_create(uuid::Uuid::now_v7());

@@ -234,11 +234,7 @@ impl WorkerApiInternal for ScriptedNode {
                 return Err(tonic::Status::aborted("runtime upgrade still in progress"));
             }
         }
-        self.0
-            .accepted_abandons
-            .lock()
-            .unwrap()
-            .push(op_id.clone());
+        self.0.accepted_abandons.lock().unwrap().push(op_id.clone());
         self.0.abandoned_operations.lock().unwrap().insert(op_id);
         Ok(tonic::Response::new(AbandonRuntimeUpgradeResponse {}))
     }
@@ -282,8 +278,8 @@ impl WorkerApiInternal for ScriptedNode {
             }));
         }
         // As a real node: an abandoned operation never fences again, so one
-        // it never saw stays absent, while a rollback or refusal it recorded
-        // stays as it was.
+        // it never saw stays absent, while a final outcome it recorded stays as
+        // it was.
         let abandoned = self
             .0
             .accepted_abandons
@@ -292,7 +288,12 @@ impl WorkerApiInternal for ScriptedNode {
             .contains(&request.get_ref().operation_id);
         let scripted = *self.0.report.lock().unwrap();
         let report = match scripted {
-            Report::RolledBack
+            Report::Upgraded { .. }
+            | Report::AlreadyOnTarget
+            | Report::PodRefused { .. }
+            | Report::EarlierPodRefused
+            | Report::KeptPodRefused
+            | Report::RolledBack
             | Report::Refused
             | Report::EarlierRollback
             | Report::UnnamedRollback

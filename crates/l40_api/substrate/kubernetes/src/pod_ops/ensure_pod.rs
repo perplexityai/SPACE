@@ -2016,11 +2016,20 @@ impl KubernetesSubstrate {
                 .await?
         };
 
+        // Stay-stopped upgrades (`Stopped`) record their operation, pin to
+        // `source_node`, and handle recovery/owed backups on `sandbox_executions`
+        // (`adapter/stopped_runtime_upgrade.rs`), not the activation dispatch ledger.
         let pinned_worker = match (&pod_create_context, runtime_upgrade.as_mut()) {
-            (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u)) => {
+            (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u))
+                if u.target_state == PodRuntimeUpgradeTargetState::Started =>
+            {
                 let srcs = (suspend_restore_source_node, suspend_restore_storage_uri);
                 let cons = (node_group_placement.placement(), environment.as_ref());
                 Some(self.pin_worker(sandbox.id, &claim, (u, srcs, cons)).await?)
+            }
+            (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u)) => {
+                u.pinned_worker_node_name = suspend_restore_source_node.map(str::to_owned);
+                None
             }
             _ => None,
         };

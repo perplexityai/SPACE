@@ -1567,8 +1567,8 @@ mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;
-mod stopped_evacuation;
 mod runtime_upgrade_dispatch;
+mod stopped_evacuation;
 mod support;
 // Public behind `test-support` so tests outside this module can build the
 // adapter with them, from this crate or another.

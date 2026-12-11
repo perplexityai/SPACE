@@ -52,7 +52,10 @@ fn upgrade_again(recorded: RecordedRuntimeUpgrade) -> PodUpgrade {
         authorization_id: recorded.authorization_id,
         memory_loss: false,
         target_state: PodRuntimeUpgradeTargetState::Stopped,
+        checkpoint_id: None,
         checkpoint_local_artifact_id: None,
+        fence_epoch: 0,
+        pinned_worker_node_name: None,
     }
 }
 
@@ -287,7 +290,10 @@ impl KubernetesSubstrate {
         // nothing takes the execution mid-upgrade, and a retry once the lease
         // ends re-drives it.
         let settled = match booted {
-            Err(PodUpgradeFailure::MayStillRun(error)) => return Err(error),
+            Err(
+                PodUpgradeFailure::MayStillRun(error)
+                | PodUpgradeFailure::LedgerSettlementFailed(error),
+            ) => return Err(error),
             Err(PodUpgradeFailure::Settled(failure) | PodUpgradeFailure::LeftOnTarget(failure)) => {
                 Err(failure)
             }
@@ -552,7 +558,9 @@ impl KubernetesSubstrate {
         Ok(self
             .decide_runtime_upgrade(sandbox_id, UpgradeActivation::Start, None)
             .await?
-            .map(|decided| decided.pod_upgrade(sandbox_id, PodRuntimeUpgradeTargetState::Stopped)))
+            .map(|decided| {
+                decided.pod_upgrade(sandbox_id, PodRuntimeUpgradeTargetState::Stopped, 0)
+            }))
     }
 
     /// Claim the sandbox's execution under `assignment`, record `upgrade` on
