@@ -23,7 +23,12 @@ case "$command" in
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
-    if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
+    # Read-only shadow jobs (such as guest-kernel) set BB_READ_ONLY=1 to use
+    # BB_RO_KEY without expanding `environment: ci` / `secrets.BB_RW_KEY`
+    # credential scope; the primary `bazel` job omits BB_READ_ONLY so main CI
+    # continues to strictly require BB_RW_KEY.
+    if [[ "${BB_READ_ONLY:-0}" != 1 &&
+          "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&
           "$(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD)" == "${GITHUB_SHA:-}" ]]; then
       : "${BB_RW_KEY:?Main CI requires the BuildBuddy writer key BB_RW_KEY}"
