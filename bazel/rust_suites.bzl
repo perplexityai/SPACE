@@ -101,3 +101,18 @@ PRIVILEGED_RUST_TESTS = [
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
     "//crates/l50_app/spaced/guest/worker:spaced-filesystem-worker_test",
 ]
+
+# Test targets built with `use_libtest_harness = False` (custom harness) that
+# do not accept standard Rust libtest flags like `--include-ignored`.
+CUSTOM_HARNESS_RUST_TESTS = [
+    "//crates/l40_api/spaced/guest/server:integration_worker_subprocess",
+    "//crates/l40_api/spaced/guest/server:integration_worker_telemetry",
+    "//crates/l50_app/spaced/guest/worker:integration_embedding",
+]
+
+# Helper binaries invoked at runtime via `CARGO_BIN_EXE_*` by targets in the
+# service-backed and privileged suites.
+SERVICE_AND_PRIVILEGED_HELPER_BINS = [
+    "//crates/l50_app/spaced/guest/worker:spaced-filesystem-worker",
+    "//crates/test_support/db/test/fixtures:space-nextest-postgres-setup",
+]

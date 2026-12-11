@@ -26,6 +26,10 @@ jobs:
     outputs:
       windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
+      gateway_traffic_bins_uploaded: ${{ steps.upload-gateway-traffic-bins.outcome == 'success' }}
+      gateway_traffic_bins_artifact: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
+      service_privileged_rust_tests_uploaded: ${{ steps.upload-service-privileged-rust-tests.outcome == 'success' }}
+      service_privileged_rust_tests_artifact: service-privileged-rust-tests-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -70,12 +74,39 @@ jobs:
           while IFS= read -r exe; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
           done < <(bazel cquery --output=files //bazel:windows_guest_tests)
+          bazel build --remote_download_toplevel //bazel:gateway_traffic_bins
+          mkdir -p gateway-traffic-bins
+          while IFS= read -r exe; do
+            cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
+          done < <(bazel cquery --output=files //bazel:gateway_traffic_bins)
+          bazel build --remote_download_toplevel //bazel:service_and_privileged_rust_test_bins
+          bazel cquery --output=files //bazel:service_and_privileged_rust_test_bins > service-privileged-files.txt
+          python3 bazel/run_prebuilt_rust_suites.py stage \
+            --rust-suites-bzl bazel/rust_suites.bzl \
+            --files-list service-privileged-files.txt \
+            --output-dir service-privileged-rust-tests
+          tar --zstd -cf service-privileged-rust-tests.tar.zst -C service-privileged-rust-tests .
+          rm -rf service-privileged-rust-tests service-privileged-files.txt
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
+          retention-days: 1
+      - name: Upload Gateway traffic binaries
+        id: upload-gateway-traffic-bins
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gateway-traffic-bins/
+          retention-days: 1
+      - name: Upload privileged and service-backed Rust test binaries
+        id: upload-service-privileged-rust-tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: service-privileged-rust-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: service-privileged-rust-tests.tar.zst
           retention-days: 1
       - name: Upload Bazel profiles
         if: always()
@@ -115,3 +146,165 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  gateway-traffic:
+    name: Bazel shadow Gateway traffic
+    needs: bazel
+    if: ${{ needs.bazel.outputs.gateway_traffic_bins_uploaded == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
+    # traffic parity; remove once Bazel replaces the legacy CI job.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Bazel-built Gateway traffic binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.bazel.outputs.gateway_traffic_bins_artifact }}
+          path: gateway-traffic-bins
+      - name: Install Gateway traffic host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          fi
+          sudo mkdir -p /space
+      - name: Run Gateway traffic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
+          export NETGTW_TRAFFIC_SKIP_BUILD=1
+          export NETGTW_TRAFFIC_GATEWAY="${PWD}/gateway-traffic-bins/space-netgtw-svc"
+          export NETGTW_TRAFFIC_CONTROL="${PWD}/gateway-traffic-bins/netgtw-traffic-control"
+          bash scripts/netgtw/traffic/run.sh
+          python3 scripts/netgtw/traffic/tls-authority/run.py
+      - name: Prepare Gateway traffic logs for upload
+        if: failure()
+        shell: bash
+        run: |
+          [[ -d target/gateway-traffic ]] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
+      - name: Upload Gateway traffic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gateway-traffic/run.*/
+            !target/gateway-traffic/run.*/runtime/**
+          retention-days: 7
+          if-no-files-found: ignore
+
+  service-and-privileged-rust:
+    name: Bazel shadow privileged & service-backed Rust tests
+    needs: bazel
+    if: ${{ needs.bazel.outputs.service_privileged_rust_tests_uploaded == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Non-blocking during the Bazel shadow CI rollout while verifying privileged
+    # and service-backed Rust test parity; remove once Bazel replaces legacy CI.
+    continue-on-error: true
+    env:
+      SPACE_CI_TEST_SERVICES_OWNER: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download prebuilt Rust test binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.bazel.outputs.service_privileged_rust_tests_artifact }}
+          path: .
+      - name: Extract prebuilt Rust test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p service-privileged-rust-tests
+          tar --zstd -xf service-privileged-rust-tests.tar.zst -C service-privileged-rust-tests
+          rm -f service-privileged-rust-tests.tar.zst
+      - name: Install privileged test host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+      - name: Start Postgres and Redis test services
+        id: test-services
+        shell: bash
+        run: |
+          set -euo pipefail
+          services="$(bash ci/scripts/ci-test-services.sh start space-ci-tests "${SPACE_CI_TEST_SERVICES_OWNER}")"
+          while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            export "${line?}"
+          done <<< "${services}"
+
+          pg_admin_url="postgres://postgres@${SPACE_NEXTEST_POSTGRES_ADDRESS}/postgres?sslmode=disable"
+          redis_url="redis://${SPACE_NEXTEST_REDIS_ADDRESS}"
+
+          # Start a dedicated bare Postgres instance on the same network for
+          # db/migrate execution-record view tests, labeled with the same owner
+          # so ci-test-services.sh logs/stop cleans it up automatically.
+          source ci/scripts/lib/test-deps.sh
+          bare_name="space-ci-test-postgres-bare"
+          space_start_test_postgres \
+            --name "${bare_name}" \
+            --label "space.ci.test-services=${SPACE_CI_TEST_SERVICES_OWNER}" \
+            --network space-ci-tests >/dev/null
+          space_wait_for_test_postgres "${bare_name}"
+          bare_ip="$(docker inspect --format '{{(index .NetworkSettings.Networks "space-ci-tests").IPAddress}}' "${bare_name}")"
+          bare_pg_admin_url="postgres://postgres@${bare_ip}:5432/postgres?sslmode=disable"
+
+          # Initialize the migrated template database on the primary Postgres server.
+          ./service-privileged-rust-tests/crates/test_support/db/test/fixtures/space-nextest-postgres-setup "${pg_admin_url}"
+
+          {
+            echo "pg_admin_url=${pg_admin_url}"
+            echo "bare_pg_admin_url=${bare_pg_admin_url}"
+            echo "redis_url=${redis_url}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Run service-backed Rust tests
+        shell: bash
+        env:
+          SPACE_CI_REQUIRE_TEST_DEPS: "1"
+          SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
+          SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
+        run: |
+          set -euo pipefail
+          python3 bazel/run_prebuilt_rust_suites.py run \
+            --artifacts-dir service-privileged-rust-tests \
+            --suite service \
+            --jobs 4
+      - name: Run privileged Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${PWD}/target/test-disk-tmp"
+          sudo env \
+            SPACE_CI_REQUIRE_TEST_DEPS=1 \
+            SPACE_CI_REQUIRE_TEST_PRIVILEGE=1 \
+            SPACE_TEST_POSTGRES_ADMIN_URL="${{ steps.test-services.outputs.pg_admin_url }}" \
+            SPACE_TEST_BARE_POSTGRES_ADMIN_URL="${{ steps.test-services.outputs.bare_pg_admin_url }}" \
+            SPACE_TEST_REDIS_URL="${{ steps.test-services.outputs.redis_url }}" \
+            SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
+            bash ci/scripts/with-nocow-test-filesystem.sh \
+            python3 bazel/run_prebuilt_rust_suites.py run \
+              --artifacts-dir service-privileged-rust-tests \
+              --suite privileged \
+              --jobs 4
+      - name: Stop test services
+        if: always()
+        shell: bash
+        run: |
+          echo "::group::Test service logs"
+          bash ci/scripts/ci-test-services.sh logs "${SPACE_CI_TEST_SERVICES_OWNER}"
+          echo "::endgroup::"
+          bash ci/scripts/ci-test-services.sh stop "${SPACE_CI_TEST_SERVICES_OWNER}"
