@@ -81,3 +81,117 @@ async fn probe_gives_up_on_a_hung_binary() {
     assert_eq!(probe_capabilities(&program).await, None);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+fn counting_probe(
+    calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    answer: Option<BTreeSet<String>>,
+) -> impl FnOnce(std::path::PathBuf) -> std::future::Ready<Option<BTreeSet<String>>> {
+    let calls = calls.clone();
+    move |_| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(answer)
+    }
+}
+
+#[tokio::test]
+async fn cache_probes_once_per_binary_identity() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::fs::write(&program, "build one").unwrap();
+    let cache = GatewayCapabilityCache::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let supported = Some(names(&[
+        pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
+    ]));
+
+    assert!(
+        cache
+            .refresh(&program, counting_probe(&calls, supported.clone()))
+            .await
+    );
+    assert!(
+        cache
+            .refresh(&program, counting_probe(&calls, supported.clone()))
+            .await
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(cache.installed_supports_forward_rules());
+
+    std::fs::write(&program, "build two, longer").unwrap();
+    assert!(
+        !cache
+            .refresh(&program, counting_probe(&calls, Some(names(&[]))))
+            .await
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!cache.installed_supports_forward_rules());
+}
+
+#[tokio::test]
+async fn cache_reads_failure_and_a_missing_binary_as_unsupported() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    let cache = GatewayCapabilityCache::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a missing binary is not probed"
+    );
+
+    std::fs::write(&program, "build").unwrap();
+    assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!cache.installed_supports_forward_rules());
+}
+
+async fn forward_rules_health(service: &tonic_health::server::HealthService) -> i32 {
+    use tonic_health::pb::health_server::Health;
+    let request = tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+        service: pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE.to_owned(),
+    });
+    service.check(request).await.unwrap().into_inner().status
+}
+
+#[tokio::test]
+async fn health_service_follows_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::fs::write(&program, "build").unwrap();
+    let cache = GatewayCapabilityCache::default();
+    let (reporter, _) = tonic_health::server::health_reporter();
+    let service = tonic_health::server::HealthService::from_health_reporter(reporter.clone());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    advertise(
+        &cache,
+        &program,
+        counting_probe(&calls, Some(names(&[]))),
+        &reporter,
+    )
+    .await;
+    assert_eq!(
+        forward_rules_health(&service).await,
+        tonic_health::pb::health_check_response::ServingStatus::NotServing as i32
+    );
+
+    std::fs::write(&program, "a build that forwards").unwrap();
+    let supported = Some(names(&[
+        pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
+    ]));
+    advertise(
+        &cache,
+        &program,
+        counting_probe(&calls, supported),
+        &reporter,
+    )
+    .await;
+    assert_eq!(
+        forward_rules_health(&service).await,
+        tonic_health::pb::health_check_response::ServingStatus::Serving as i32
+    );
+}

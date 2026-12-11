@@ -172,6 +172,10 @@ pub const CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.create-required-environment.v1";
 pub const OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.operation-activation-receipt.v1";
+/// Serving only while the node's installed net-gateway binary reports that it
+/// enforces egress forward rules.
+pub const EGRESS_FORWARD_RULES_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.egress-forward-rules.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))
