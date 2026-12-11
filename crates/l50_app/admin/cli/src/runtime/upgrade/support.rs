@@ -354,20 +354,30 @@ pub(super) fn collect_baseline(
     let non_target_releases =
         population_stable.then(|| non_target_release_count(population, target));
     let (mut release_ids, mut pool_ids, mut build_keys) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut seen_rels, mut seen_pools, mut seen_keys) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for rel in releases {
-        extend_unique(&mut release_ids, [rel.id]);
-        extend_unique(
-            &mut build_keys,
-            build_key(rel.template_name.as_str(), &rel.content_hash),
-        );
+        if seen_rels.insert(rel.id) {
+            release_ids.push(rel.id);
+        }
+        if let Some(k) = build_key(rel.template_name.as_str(), &rel.content_hash)
+            && seen_keys.insert(k.clone())
+        {
+            build_keys.push(k);
+        }
     }
     for pool in pools {
-        extend_unique(&mut release_ids, [pool.template_release_id]);
-        extend_unique(&mut pool_ids, [pool.id]);
-        extend_unique(
-            &mut build_keys,
-            build_key(&pool.template_name, &pool.content_hash),
-        );
+        if seen_rels.insert(pool.template_release_id) {
+            release_ids.push(pool.template_release_id);
+        }
+        if seen_pools.insert(pool.id) {
+            pool_ids.push(pool.id);
+        }
+        if let Some(k) = build_key(&pool.template_name, &pool.content_hash)
+            && seen_keys.insert(k.clone())
+        {
+            build_keys.push(k);
+        }
     }
     PreCampaignBaseline {
         exclusively_on_sources,
@@ -390,17 +400,20 @@ pub(super) fn discover_twins(
     let Some(base) = state.campaign.baseline.as_ref() else {
         return (Vec::new(), Vec::new());
     };
+    let base_rels: BTreeSet<Uuid> = base.release_ids.iter().copied().collect();
+    let base_pools: BTreeSet<Uuid> = base.pool_ids.iter().copied().collect();
+    let base_keys: BTreeSet<&str> = base.build_keys.iter().map(String::as_str).collect();
     let rel_by_id: BTreeMap<Uuid, &WireTemplateRelease> =
         releases.iter().map(|r| (r.id, r)).collect();
     let (mut post_originals, mut missing_ts_keys) = (BTreeMap::new(), BTreeSet::new());
     for rel in releases {
-        if base.release_ids.contains(&rel.id) {
+        if base_rels.contains(&rel.id) {
             continue;
         }
         let Some(k) = build_key(rel.template_name.as_str(), &rel.content_hash) else {
             continue;
         };
-        if base.build_keys.contains(&k) {
+        if base_keys.contains(k.as_str()) {
             continue;
         }
         match rel.parsed_created_at() {
@@ -421,9 +434,9 @@ pub(super) fn discover_twins(
         }
     }
 
-    let mut new_twins = Vec::new();
+    let (mut new_twins, mut seen_twins) = (Vec::new(), BTreeSet::new());
     for rel in releases {
-        if base.release_ids.contains(&rel.id) || !rel.tags.is_empty() {
+        if base_rels.contains(&rel.id) || !rel.tags.is_empty() {
             continue;
         }
         let Some(k) = build_key(rel.template_name.as_str(), &rel.content_hash) else {
@@ -433,29 +446,30 @@ pub(super) fn discover_twins(
             && post_originals
                 .get(&k)
                 .is_some_and(|&(_, orig_id)| orig_id != rel.id);
-        if base.build_keys.contains(&k) || post_twin {
-            extend_unique(&mut new_twins, [rel.id]);
+        if (base_keys.contains(k.as_str()) || post_twin) && seen_twins.insert(rel.id) {
+            new_twins.push(rel.id);
         }
     }
     for pool in pools {
         let rid = pool.template_release_id;
-        if !base.release_ids.contains(&rid)
+        if !base_rels.contains(&rid)
             && !rel_by_id.contains_key(&rid)
             && build_key(&pool.template_name, &pool.content_hash)
-                .is_some_and(|k| base.build_keys.contains(&k))
+                .is_some_and(|k| base_keys.contains(k.as_str()))
+            && seen_twins.insert(rid)
         {
-            extend_unique(&mut new_twins, [rid]);
+            new_twins.push(rid);
         }
     }
 
-    let mut all_twins = state.campaign.twin_release_ids.clone();
-    extend_unique(&mut all_twins, new_twins.iter().copied());
+    let mut all_twins: BTreeSet<Uuid> = state.campaign.twin_release_ids.iter().copied().collect();
+    all_twins.extend(new_twins.iter().copied());
     let new_pools = pools
         .iter()
         .filter(|p| {
             p.managed_by == WarmPoolConfigOwner::Manual
                 && !p.encryptable
-                && !base.pool_ids.contains(&p.id)
+                && !base_pools.contains(&p.id)
                 && all_twins.contains(&p.template_release_id)
         })
         .map(|p| p.id)

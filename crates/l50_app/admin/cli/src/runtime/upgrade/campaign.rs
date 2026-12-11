@@ -2,16 +2,19 @@
 //! (`canary` -> `rolling` -> `completed`, failure budget, silent-hold detection,
 //! and local `0600` rollback state persistence).
 
-use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use pplx_space_execution_catalog::catalog::initial_environment_reference;
 use pplx_space_execution_spec::EnvironmentReference;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    Paged, UpgradePopulation, UpgradeStateStore, decode, render_output, short_ref,
+    Paged, UpgradePopulation, UpgradeStateStore, decode, render_output,
+    rollback::report::CampaignPhase,
+    short_ref,
     state::{ClusterIdentity, StateFileError, StateFileLock},
     support::{
         OpenedUpgradeTarget, PRE_WRITE_TIMEOUT, UpgradeDeadline, collect_baseline,
@@ -28,33 +31,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CampaignPhase {
-    Canary,
-    Rolling,
-    Paused,
-    Completed,
-    Aborted,
-}
-
-impl CampaignPhase {
-    const fn is_unfinished(self) -> bool {
-        matches!(self, Self::Canary | Self::Rolling | Self::Paused)
-    }
-}
-
-impl fmt::Display for CampaignPhase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Canary => "canary",
-            Self::Rolling => "rolling",
-            Self::Paused => "paused",
-            Self::Completed => "completed",
-            Self::Aborted => "aborted",
-        })
-    }
-}
+const MIN_ZERO_SCAN_WINDOW: Duration = Duration::from_secs(30);
 
 fn de_present_opt<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -196,15 +173,7 @@ impl AdminClient {
             ));
         }
         let dl = UpgradeDeadline::new(args.timeout.as_duration())?;
-        let (
-            opened,
-            policy,
-            pre_releases,
-            pre_pools,
-            population,
-            pop_stable,
-            (camps_before, camps_after),
-        ) = dl
+        let (opened, policy, (pre_releases, pre_pools), (population, pop_stable), camps) = dl
             .run("preparing template campaigns", async {
                 let (opened, policy) = self
                     .open_upgrade_target(
@@ -237,14 +206,13 @@ impl AdminClient {
                 Ok((
                     opened,
                     policy,
-                    pre_releases,
-                    pre_pools,
-                    population,
-                    pop_stable,
+                    (pre_releases, pre_pools),
+                    (population, pop_stable),
                     (before, after),
                 ))
             })
             .await?;
+        let (camps_before, camps_after) = camps;
 
         let OpenedUpgradeTarget {
             cluster,
@@ -262,7 +230,7 @@ impl AdminClient {
         if args.from.is_empty() {
             for c in &camps_after {
                 if c.from_environment_ref != args.to
-                    && c.phase.is_unfinished()
+                    && !c.phase.is_finished()
                     && c.to_environment_ref == args.to
                 {
                     extend_unique(&mut sources, [c.from_environment_ref]);
@@ -272,9 +240,11 @@ impl AdminClient {
         }
 
         let mut encrypted_releases = Vec::new();
-        for pool in pre_pools.iter().filter(|p| p.encryptable) {
-            extend_unique(&mut encrypted_releases, [pool.template_release_id]);
-        }
+        let enc_ids = pre_pools
+            .iter()
+            .filter(|p| p.encryptable)
+            .map(|p| p.template_release_id);
+        extend_unique(&mut encrypted_releases, enc_ids);
         let encryptable_pool_releases = encrypted_releases.len();
         collect_campaign_warnings(
             &population,
@@ -285,23 +255,24 @@ impl AdminClient {
 
         let mut attached_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
         let mut reconciled_ids = Vec::new();
+        let saved_srcs = &initial_state.campaign.source_environments;
         for camp in &camps_after {
-            let saved_src = initial_state
-                .campaign
-                .source_environments
-                .contains(&camp.from_environment_ref);
-            if !sources.contains(&camp.from_environment_ref) {
-                if saved_src
-                    && !camp.phase.is_unfinished()
+            if camp.phase == CampaignPhase::Aborted
+                && camp.to_environment_ref == args.to
+                && camp.items.in_flight > 0
+            {
+                return Err(CliError::Argument(format!(
+                    "aborted template campaign {} targeting {} still has {} item(s) in flight; wait for active leases to finish before re-running",
+                    camp.id, args.to, camp.items.in_flight
+                )));
+            }
+            let in_scope = sources.contains(&camp.from_environment_ref);
+            if camp.phase.is_finished() || !in_scope {
+                if (in_scope || saved_srcs.contains(&camp.from_environment_ref))
+                    && camp.phase.is_finished()
                     && camp.to_environment_ref == args.to
                     && camp.items.total() > 0
                 {
-                    extend_unique(&mut reconciled_ids, [camp.id]);
-                }
-                continue;
-            }
-            if !camp.phase.is_unfinished() {
-                if camp.to_environment_ref == args.to && camp.items.total() > 0 {
                     extend_unique(&mut reconciled_ids, [camp.id]);
                 }
                 continue;
@@ -321,53 +292,49 @@ impl AdminClient {
                 .or_insert_with(|| camp.clone());
         }
 
-        if !args.dry_run && !sources.is_empty() {
+        if !args.dry_run && (!sources.is_empty() || !reconciled_ids.is_empty()) {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
-            let prior_target_work = camps_before
-                .iter()
-                .chain(&camps_after)
-                .any(|c| c.to_environment_ref == args.to);
-            let concurrent_activity = camps_before.iter().any(|c| c.phase.is_unfinished())
-                || camps_after.iter().any(|c| c.phase.is_unfinished())
-                || campaign_inventory_sig(&camps_before) != campaign_inventory_sig(&camps_after);
-            let need_initial_base = initial_state.campaign.baseline.is_none();
-            let skip_baseline = need_initial_base && prior_target_work;
-            if skip_baseline {
-                warnings.push("template campaign activity targeting the destination predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
-            } else if need_initial_base && concurrent_activity {
-                return Err(CliError::Argument(format!(
-                    "unrelated template campaign activity overlapped pre-campaign baseline capture for {}; wait for unfinished campaigns to settle or abort them, then re-run",
-                    args.to
-                )));
-            } else if need_initial_base && !pop_stable {
-                return Err(CliError::Argument(
-                    "release inventory changed while capturing pre-campaign baseline; re-run once cluster state stabilizes".into(),
-                ));
-            }
-            let baseline = (need_initial_base && !skip_baseline).then(|| {
-                collect_baseline(
-                    &population,
-                    args.to,
-                    &sources,
-                    &pre_releases,
-                    &pre_pools,
-                    pop_stable,
-                )
-            });
+            let baseline = if !sources.is_empty() && initial_state.campaign.baseline.is_none() {
+                let prior_target_work = camps_before
+                    .iter()
+                    .chain(&camps_after)
+                    .any(|c| c.to_environment_ref == args.to);
+                let concurrent = camps_before.iter().any(|c| !c.phase.is_finished())
+                    || camps_after.iter().any(|c| !c.phase.is_finished())
+                    || campaign_inventory_sig(&camps_before)
+                        != campaign_inventory_sig(&camps_after);
+                if prior_target_work {
+                    warnings.push("template campaign activity targeting the destination predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
+                    None
+                } else if concurrent {
+                    return Err(CliError::Argument(format!(
+                        "unrelated template campaign activity overlapped pre-campaign baseline capture for {}; wait for unfinished campaigns to settle or abort them, then re-run",
+                        args.to
+                    )));
+                } else if !pop_stable {
+                    return Err(CliError::Argument(
+                        "release inventory changed while capturing pre-campaign baseline; re-run once cluster state stabilizes".into(),
+                    ));
+                } else {
+                    Some(collect_baseline(
+                        &population,
+                        args.to,
+                        &sources,
+                        &pre_releases,
+                        &pre_pools,
+                        pop_stable,
+                    ))
+                }
+            } else {
+                None
+            };
             let (srcs, rec_ids) = (sources.clone(), reconciled_ids.clone());
             store.update_for_target(args.to, lock.as_ref(), |st| {
-                let s_changed = st.campaign.record_sources(srcs);
-                let c_changed = extend_unique(&mut st.campaign_ids, rec_ids);
-                let b_changed = baseline.is_some_and(|b| st.campaign.record_baseline(b));
-                s_changed || c_changed || b_changed
-            })?;
-        } else if !args.dry_run && !reconciled_ids.is_empty() {
-            let confirm = self.confirm_same_cluster(&cluster, store.path());
-            dl.run("confirming cluster identity", confirm).await?;
-            let rec_ids = reconciled_ids.clone();
-            store.update_for_target(args.to, lock.as_ref(), |st| {
-                extend_unique(&mut st.campaign_ids, rec_ids)
+                let s_ch = !srcs.is_empty() && st.campaign.record_sources(srcs);
+                let c_ch = extend_unique(&mut st.campaign_ids, rec_ids);
+                let b_ch = baseline.is_some_and(|b| st.campaign.record_baseline(b));
+                s_ch || c_ch || b_ch
             })?;
         }
 
@@ -378,7 +345,8 @@ impl AdminClient {
             reconciled_ids
         };
         let mut entries = Vec::new();
-        let (mut paused_at_canary, mut failure, mut fatal_err) = (false, None, None);
+        let (mut paused_at_canary, mut ambiguous_start) = (false, false);
+        let (mut failure, mut fatal_err) = (None, None);
 
         for &src in &sources {
             let initial_obs = attached_by_source.get(&src).cloned();
@@ -414,6 +382,7 @@ impl AdminClient {
                 }
                 continue;
             }
+            let fresh_start = initial_obs.is_none();
             let tgt = (&cluster, &store);
             match self
                 .drive_source_campaign(src, initial_obs, &args, tgt, lock.as_ref(), dl)
@@ -430,12 +399,9 @@ impl AdminClient {
                         break;
                     }
                 }
-                Err(PollStop::Stopped {
-                    id,
-                    attached,
-                    latest,
-                    reason,
-                }) => {
+                Err(PollStop::Stopped(id, attached, latest, reason)) => {
+                    ambiguous_start |=
+                        fresh_start && id.is_none() && reason.contains("while starting");
                     extend_unique(&mut campaign_ids, id);
                     if let Some(campaign) = latest {
                         entries.push(CampaignSummaryEntry::Observed {
@@ -446,7 +412,11 @@ impl AdminClient {
                     failure = Some(reason);
                     break;
                 }
-                Err(PollStop::Cli { id, err }) => {
+                Err(PollStop::Cli(id, err)) => {
+                    ambiguous_start |= fresh_start
+                        && id.is_none()
+                        && (matches!(&err, CliError::Transport(d) if d != PRE_WRITE_TIMEOUT)
+                            || matches!(&err, CliError::Decode(_)));
                     extend_unique(&mut campaign_ids, id);
                     fatal_err = Some(err);
                     break;
@@ -458,9 +428,36 @@ impl AdminClient {
             fatal_err,
             Some(CliError::StateFile(StateFileError::ClusterMismatch { .. }))
         );
-        if !args.dry_run && !cluster_mismatch && (!campaign_ids.is_empty() || has_saved_campaigns) {
+        if !args.dry_run
+            && !cluster_mismatch
+            && (!campaign_ids.is_empty() || has_saved_campaigns || ambiguous_start)
+        {
             let recovering = failure.is_some() || fatal_err.is_some();
-            let sync_dl = dl.capped(Duration::from_secs(if recovering { 5 } else { 10 }));
+            let cap = dl.capped(Duration::from_secs(5));
+            let sync_dl = if recovering { cap } else { dl };
+            if ambiguous_start
+                && let Ok(found) = sync_dl
+                    .run(
+                        "reconciling campaign start",
+                        self.fetch_template_campaigns(false),
+                    )
+                    .await
+            {
+                let ids: Vec<_> = found
+                    .into_iter()
+                    .filter(|c| {
+                        c.to_environment_ref == args.to && sources.contains(&c.from_environment_ref)
+                    })
+                    .map(|c| c.id)
+                    .collect();
+                extend_unique(&mut campaign_ids, ids.iter().copied());
+                let upd = store.update_for_target(args.to, lock.as_ref(), |st| {
+                    extend_unique(&mut st.campaign_ids, ids)
+                });
+                if let Err(e) = upd {
+                    warnings.push(format!("failed to persist reconciled campaign IDs: {e}"));
+                }
+            }
             match self
                 .sync_campaign_twins(&cluster, &store, lock.as_ref(), args.to, sync_dl)
                 .await
@@ -475,7 +472,8 @@ impl AdminClient {
                     warnings.push(msg);
                 }
                 Err(CliError::Argument(msg)) => failure = Some(msg),
-                Err(err) => return Err(err),
+                Err(CliError::StateFile(err)) => return Err(CliError::StateFile(err)),
+                Err(err) => failure = Some(format!("failed to synchronize campaign twins: {err}")),
             }
         }
         drop(lock);
@@ -484,7 +482,7 @@ impl AdminClient {
         }
 
         let report = CampaignRunReport {
-            completed: failure.is_none() && !paused_at_canary,
+            completed: !args.dry_run && failure.is_none() && !paused_at_canary,
             dry_run: args.dry_run,
             paused_at_canary,
             to_environment_ref: args.to,
@@ -515,14 +513,11 @@ impl AdminClient {
         dl: UpgradeDeadline,
     ) -> Result<(Uuid, bool, WireCampaign, bool), PollStop> {
         if dl.expired() {
-            return Err(PollStop::timed_out(
-                None,
-                false,
-                format!(
-                    "timed out after {}s before completing template campaign for source {src}",
-                    dl.secs()
-                ),
-            ));
+            let msg = format!(
+                "timed out after {}s before completing template campaign for source {src}",
+                dl.secs()
+            );
+            return Err(PollStop::timed_out(None, false, msg));
         }
         let state_path = store.path();
         let (id, attached) = match &initial_obs {
@@ -532,31 +527,27 @@ impl AdminClient {
                 .await
             {
                 Ok(pair) => pair,
-                Err(CliError::Transport(detail)) if dl.expired() => {
-                    let msg = if detail == PRE_WRITE_TIMEOUT {
+                Err(CliError::Transport(d)) if dl.expired() => {
+                    let s = dl.secs();
+                    let msg = if d == PRE_WRITE_TIMEOUT {
                         format!(
-                            "timed out after {}s before starting template campaign for source {src}",
-                            dl.secs()
+                            "timed out after {s}s before starting template campaign for source {src}"
                         )
                     } else {
                         format!(
-                            "timed out after {}s while starting template campaign for source {src}: {detail}",
-                            dl.secs()
+                            "timed out after {s}s while starting template campaign for source {src}: {d}"
                         )
                     };
                     return Err(PollStop::timed_out(None, false, msg));
                 }
-                Err(err) => return Err(PollStop::Cli { id: None, err }),
+                Err(err) => return Err(PollStop::Cli(None, err)),
             },
         };
         store
             .update_for_target(args.to, lock, |st| {
                 extend_unique(&mut st.campaign_ids, [id])
             })
-            .map_err(|e| PollStop::Cli {
-                id: Some(id),
-                err: e.into(),
-            })?;
+            .map_err(|e| PollStop::Cli(Some(id), e.into()))?;
         let (camp, canary_stop) = self
             .poll_template_campaign(id, attached, initial_obs, args, (cluster, state_path), dl)
             .await?;
@@ -565,28 +556,24 @@ impl AdminClient {
 
     async fn fetch_template_campaigns(
         &self,
-        unfinished_only: bool,
+        unfinished: bool,
     ) -> Result<Vec<WireCampaign>, CliError> {
+        let url_for = |after: Option<Uuid>| {
+            let uf = unfinished.then(|| "true".into());
+            let q = [
+                ("unfinished", uf),
+                ("after", after.map(|id| id.to_string())),
+            ];
+            with_query(campaigns_url(&self.base_url, ""), &q)
+        };
         let pages = self
-            .fetch_pages::<WireCampaignPage>(
-                |after| {
-                    with_query(
-                        campaigns_url(&self.base_url, ""),
-                        &[
-                            ("unfinished", unfinished_only.then(|| "true".into())),
-                            ("after", after.map(|id| id.to_string())),
-                        ],
-                    )
-                },
-                None,
-                true,
-                "template campaigns",
-            )
+            .fetch_pages::<WireCampaignPage>(url_for, None, true, "template campaigns")
             .await?;
+        let tmpl = RuntimeCampaignKindArg::Templates.as_str();
         Ok(pages
             .into_iter()
             .flat_map(|(_, p)| p.campaigns)
-            .filter(|c| c.kind == RuntimeCampaignKindArg::Templates.as_str())
+            .filter(|c| c.kind == tmpl)
             .collect())
     }
 
@@ -612,21 +599,16 @@ impl AdminClient {
             include_running: false,
             reason: format!("{} ({})", args.reason, short_ref(&from.to_string())),
         };
-        let req = self
-            .http
-            .post(campaigns_url(&self.base_url, ""))
-            .json(&body);
+        let url = campaigns_url(&self.base_url, "");
+        let req = self.http.post(&url).json(&body);
         match self.send_write_until(req, None, CAMPAIGN_CHECK, dl).await {
             Ok(raw) => Ok((decode::<StartResponse>(&raw, "campaign start")?.id, false)),
             Err(CliError::Api { status: 409, body }) => dl
-                .run(
-                    "attaching existing template campaign",
-                    self.fetch_template_campaigns(true),
-                )
+                .run("attaching campaign", self.fetch_template_campaigns(true))
                 .await?
                 .into_iter()
                 .find(|c| {
-                    c.phase.is_unfinished()
+                    !c.phase.is_finished()
                         && c.from_environment_ref == from
                         && c.to_environment_ref == args.to
                 })
@@ -651,28 +633,28 @@ impl AdminClient {
         dl: UpgradeDeadline,
     ) -> Result<(WireCampaign, bool), PollStop> {
         let poll_interval = args.poll_interval.as_duration();
-        let (mut zero_scan_polls, mut retried_failed) = (0usize, false);
+        let (mut zero_scan_polls, mut zero_scan_started, mut retried_failed) =
+            (0usize, None, false);
         let mut seen_past_canary =
             args.pause_at_canary && last_observed.as_ref().is_some_and(passed_canary_gate);
 
         loop {
             let camp = match tokio::time::timeout_at(dl.at, self.fetch_campaign(id)).await {
                 Ok(Ok(camp)) => camp,
-                Ok(Err(err)) => return Err(PollStop::Cli { id: Some(id), err }),
+                Ok(Err(err)) => return Err(PollStop::Cli(Some(id), err)),
                 Err(_) => {
                     return Err(match last_observed {
                         Some(prev) => {
                             let msg = timeout_reason(&prev, dl.secs());
                             PollStop::failed(attached, prev, msg)
                         }
-                        None => PollStop::timed_out(
-                            Some(id),
-                            attached,
-                            format!(
+                        None => {
+                            let msg = format!(
                                 "timed out after {}s waiting for template campaign {id}",
                                 dl.secs()
-                            ),
-                        ),
+                            );
+                            PollStop::timed_out(Some(id), attached, msg)
+                        }
                     });
                 }
             };
@@ -727,15 +709,10 @@ impl AdminClient {
                         )
                         .await?;
                     } else {
-                        let c = camp.items;
+                        let (c, fb) = (camp.items, camp.failure_budget);
                         let msg = format!(
-                            "campaign {id} stopped in phase=paused (failed={}/{}, pending={}, in_flight={}, done={}, skipped={}); inspect cluster-controller logs before resuming",
-                            c.failed,
-                            camp.failure_budget,
-                            c.pending,
-                            c.in_flight,
-                            c.done,
-                            c.skipped
+                            "campaign {id} stopped in phase=paused (failed={}/{fb}, pending={}, in_flight={}, done={}, skipped={}); inspect cluster-controller logs before resuming",
+                            c.failed, c.pending, c.in_flight, c.done, c.skipped
                         );
                         return Err(PollStop::failed(attached, camp, msg));
                     }
@@ -743,15 +720,20 @@ impl AdminClient {
                 CampaignPhase::Canary | CampaignPhase::Rolling => {
                     if camp.items.total() == 0 {
                         zero_scan_polls += 1;
-                        if zero_scan_polls >= args.max_zero_scan_polls.get() {
+                        let since = *zero_scan_started.get_or_insert_with(Instant::now);
+                        if zero_scan_polls >= args.max_zero_scan_polls.get()
+                            && since.elapsed() >= MIN_ZERO_SCAN_WINDOW
+                        {
                             let msg = format!(
-                                "campaign {id} stayed in phase={} with 0 discovered items across {zero_scan_polls} polls; check target_not_default, target_not_compiled, edge_not_certified, or cluster-controller runtime_upgrade reconciler status",
-                                camp.phase
+                                "campaign {id} stayed in phase={} with 0 discovered items across {zero_scan_polls} polls ({}s); check target_not_default, target_not_compiled, edge_not_certified, or cluster-controller runtime_upgrade reconciler status",
+                                camp.phase,
+                                since.elapsed().as_secs()
                             );
                             return Err(PollStop::failed(attached, camp, msg));
                         }
                     } else {
                         zero_scan_polls = 0;
+                        zero_scan_started = None;
                     }
 
                     if camp.phase == CampaignPhase::Canary
@@ -820,10 +802,10 @@ impl AdminClient {
                     latest.phase,
                     CampaignPhase::Rolling | CampaignPhase::Completed
                 ) || (retry_failed && latest.phase == CampaignPhase::Canary);
-                advanced.then_some(()).ok_or(PollStop::Cli {
-                    id: Some(camp.id),
-                    err: CliError::Api { status, body },
-                })
+                let api_err = CliError::Api { status, body };
+                advanced
+                    .then_some(())
+                    .ok_or(PollStop::Cli(Some(camp.id), api_err))
             }
             Err(err) => Err(poll_write_stop(err, attached, camp, dl)),
         }
@@ -854,23 +836,31 @@ impl AdminClient {
                     return Ok(());
                 };
                 let non_target = non_target_release_count(&pop1, target);
-                let confirmed = target_twins_confirmed(
-                    (&releases, &pools),
-                    &cur,
-                    &cur.campaign.source_environments,
-                    (non_target, true),
-                );
-                if !confirmed {
+                let srcs = &cur.campaign.source_environments;
+                if !target_twins_confirmed((&releases, &pools), &cur, srcs, (non_target, true)) {
                     return Err(CliError::Argument(
                         "failed to synchronize campaign twins: pre-campaign baseline could not be confirmed against current release inventory".into(),
                     ));
                 }
+                let (twins, t_pools) = discover_twins(&releases, &pools, &cur, true);
+                if dl.expired() {
+                    return Err(CliError::Argument(format!(
+                        "timed out after {}s before saving synchronized campaign twins",
+                        dl.secs()
+                    )));
+                }
                 store.update_for_target(target, lock, |state| {
-                    let (twins, t_pools) = discover_twins(&releases, &pools, state, true);
                     let r_ch = extend_unique(&mut state.campaign.twin_release_ids, twins);
                     let p_ch = extend_unique(&mut state.created_warm_pool_ids, t_pools);
                     r_ch || p_ch
                 })?;
+                if dl.expired() {
+                    return Err(CliError::Argument(format!(
+                        "timed out after {}s after durably saving synchronized campaign twins to {}",
+                        dl.secs(),
+                        store.path().display()
+                    )));
+                }
                 return Ok(());
             }
             if !dl.sleep(Duration::from_millis(250)).await || dl.expired() {
@@ -899,43 +889,22 @@ fn poll_write_stop(
             };
             PollStop::failed(attached, camp.clone(), msg)
         }
-        other => PollStop::Cli {
-            id: Some(camp.id),
-            err: other,
-        },
+        other => PollStop::Cli(Some(camp.id), other),
     }
 }
 
 enum PollStop {
-    Stopped {
-        id: Option<Uuid>,
-        attached: bool,
-        latest: Option<Box<WireCampaign>>,
-        reason: String,
-    },
-    Cli {
-        id: Option<Uuid>,
-        err: CliError,
-    },
+    Stopped(Option<Uuid>, bool, Option<Box<WireCampaign>>, String),
+    Cli(Option<Uuid>, CliError),
 }
 
 impl PollStop {
     fn failed(attached: bool, camp: WireCampaign, reason: String) -> Self {
-        Self::Stopped {
-            id: Some(camp.id),
-            attached,
-            latest: Some(Box::new(camp)),
-            reason,
-        }
+        Self::Stopped(Some(camp.id), attached, Some(Box::new(camp)), reason)
     }
 
     fn timed_out(id: Option<Uuid>, attached: bool, reason: String) -> Self {
-        Self::Stopped {
-            id,
-            attached,
-            latest: None,
-            reason,
-        }
+        Self::Stopped(id, attached, None, reason)
     }
 }
 
@@ -967,7 +936,7 @@ fn render_campaign_report(report: &CampaignRunReport) -> String {
     if !report.campaigns.is_empty() {
         let mut table = Table::new();
         table.load_style(UTF8_FULL_CONDENSED);
-        table.set_header([
+        let hdr = [
             "SOURCE",
             "CAMPAIGN",
             "PHASE",
@@ -976,14 +945,15 @@ fn render_campaign_report(report: &CampaignRunReport) -> String {
             "DONE",
             "FAILED",
             "SKIPPED",
-        ]);
+        ];
+        table.set_header(hdr);
         for entry in &report.campaigns {
             match entry {
                 CampaignSummaryEntry::Planned {
                     from_environment_ref,
                 } => {
                     let src = short_ref(&from_environment_ref.to_string());
-                    table.add_row([
+                    let row = [
                         src.as_str(),
                         "(dry-run)",
                         "planned",
@@ -992,22 +962,26 @@ fn render_campaign_report(report: &CampaignRunReport) -> String {
                         "-",
                         "-",
                         "-",
-                    ]);
+                    ];
+                    table.add_row(row);
                 }
                 CampaignSummaryEntry::Observed { campaign: c, .. } => {
                     let i = c.items;
                     let src = short_ref(&c.from_environment_ref.to_string());
                     let failed = format!("{}/{}", i.failed, c.failure_budget);
-                    table.add_row([
+                    let [p, inf, d, sk] =
+                        [i.pending, i.in_flight, i.done, i.skipped].map(|n| n.to_string());
+                    let row = [
                         src,
                         c.id.to_string(),
                         c.phase.to_string(),
-                        i.pending.to_string(),
-                        i.in_flight.to_string(),
-                        i.done.to_string(),
+                        p,
+                        inf,
+                        d,
                         failed,
-                        i.skipped.to_string(),
-                    ]);
+                        sk,
+                    ];
+                    table.add_row(row);
                 }
             }
         }
