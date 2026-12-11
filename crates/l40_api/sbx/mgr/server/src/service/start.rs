@@ -654,6 +654,21 @@ async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
+    let local_snapshot_path = canonical_suspend_snapshot_dir(&std::path::PathBuf::from(format!(
+        "{CACHE_DIR}/{sandbox_id}"
+    )))
+    .to_string_lossy()
+    .into_owned();
+    let clear_stale_pin = || {
+        service
+            .local_artifacts
+            .repin_staged_suspended(&sandbox_id, None, &local_snapshot_path)
+            .map_err(|error| {
+                crate::snapshot_restore::RestoreError::Other(format!(
+                    "clear stale suspend pin before in-place overwrite: {error}"
+                ))
+            })
+    };
     let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
@@ -663,6 +678,7 @@ async fn prepare_suspend_restore_dir(
                 storage_uri,
                 transfer_scope_id,
                 expected_local_artifact_id,
+                clear_stale_pin,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -675,6 +691,7 @@ async fn prepare_suspend_restore_dir(
                 execution_fence,
                 transfer_scope_id,
                 expected_local_artifact_id,
+                clear_stale_pin,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -1742,8 +1759,8 @@ impl SandboxManagerService {
                         .map_err(|err| {
                             Status::internal(format!("db staged artifact repin failed: {err}"))
                         })?;
-                    sandbox = self.lookup_sandbox(&sandbox.id)?;
                 }
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
             }
             drop(staging_guard);
         }

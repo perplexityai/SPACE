@@ -1371,21 +1371,30 @@ fn replacement_for_pull(local_path: &Path, s3_uri: &str, adopted: bool) -> PullR
 /// ([`restore_pull_metadata_scoped`] + [`restore_pull_rootfs`]) instead. Metadata is
 /// first pulled under a hidden, non-inventory name; the caller commits a
 /// `Restoring` row and publishes that directory before the slow rootfs phase.
-pub async fn prepare_restore_dir(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "in-place restore preparation bundles identity, fence, scope, pin, pre-overwrite hook, and transport dependencies"
+)]
+pub async fn prepare_restore_dir<F>(
     sandbox_id: &str,
     owner: &pplx_space_accounts::SandboxOwner,
     execution_fence: pplx_space_node_mgr_client::execution_fence::ExecutionFence,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     expected_local_artifact_id: Option<LocalArtifactId>,
+    before_in_place_overwrite: F,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
-) -> Result<RestorePrepared, RestoreError> {
+) -> Result<RestorePrepared, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let latest = latest_ready_snapshot(sandbox_id).await?;
     let staged = restore_pull_metadata_from_source_with_pin(
         sandbox_id,
         latest,
         RestoreMetadataDestination::InPlace(transfer_scope_id),
         expected_local_artifact_id,
+        before_in_place_overwrite,
     )
     .await?;
     restore_pull_rootfs(
@@ -1408,18 +1417,22 @@ pub async fn prepare_restore_dir(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "in-place restore preparation bundles identity, fence, URI, scope, pin, and transport dependencies"
+    reason = "in-place restore preparation bundles identity, fence, URI, scope, pin, pre-overwrite hook, and transport dependencies"
 )]
-pub async fn prepare_restore_dir_from_uri(
+pub async fn prepare_restore_dir_from_uri<F>(
     sandbox_id: &str,
     owner: &pplx_space_accounts::SandboxOwner,
     execution_fence: pplx_space_node_mgr_client::execution_fence::ExecutionFence,
     storage_uri: &str,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     expected_local_artifact_id: Option<LocalArtifactId>,
+    before_in_place_overwrite: F,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
-) -> Result<RestorePrepared, RestoreError> {
+) -> Result<RestorePrepared, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
     let staged = restore_pull_metadata_from_source_with_pin(
@@ -1430,6 +1443,7 @@ pub async fn prepare_restore_dir_from_uri(
         },
         RestoreMetadataDestination::InPlace(transfer_scope_id),
         expected_local_artifact_id,
+        before_in_place_overwrite,
     )
     .await?;
     restore_pull_rootfs(
@@ -1796,6 +1810,7 @@ async fn restore_pull_metadata_from_uri_as_new_at_destination(
         },
         destination,
         None,
+        || Ok(()),
     )
     .await
 }
@@ -1805,21 +1820,27 @@ async fn restore_pull_metadata_from_source(
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
-    restore_pull_metadata_from_source_with_pin(sandbox_id, latest, destination, None).await
+    restore_pull_metadata_from_source_with_pin(sandbox_id, latest, destination, None, || Ok(()))
+        .await
 }
 
-async fn restore_pull_metadata_from_source_with_pin(
+async fn restore_pull_metadata_from_source_with_pin<F>(
     sandbox_id: &str,
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
     expected_local_artifact_id: Option<LocalArtifactId>,
-) -> Result<RestoreMetadataStaged, RestoreError> {
+    before_in_place_overwrite: F,
+) -> Result<RestoreMetadataStaged, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     restore_pull_metadata_from_source_for_identity(
         sandbox_id,
         sandbox_id,
         latest,
         destination,
         expected_local_artifact_id,
+        before_in_place_overwrite,
     )
     .await
 }
@@ -1900,13 +1921,17 @@ pub(crate) fn validate_suspended_restore_pin(
     Ok(())
 }
 
-async fn restore_pull_metadata_from_source_for_identity(
+async fn restore_pull_metadata_from_source_for_identity<F>(
     sandbox_id: &str,
     expected_source_sandbox_id: &str,
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
     expected_local_artifact_id: Option<LocalArtifactId>,
-) -> Result<RestoreMetadataStaged, RestoreError> {
+    before_in_place_overwrite: F,
+) -> Result<RestoreMetadataStaged, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let config = latest.config;
 
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(sandbox_id));
@@ -2054,6 +2079,10 @@ async fn restore_pull_metadata_from_source_for_identity(
     // a rename rather than opening it for writing. In-place restores also
     // publish the validated sidecar into `<sandbox>/snapshot/` here.
     if let Some((_, scoped_dir)) = scoped_metadata_dir {
+        // Durably clear the old SQLite pin before touching any file under
+        // `<sandbox>/snapshot/`, so an interrupted or failed rootfs pull
+        // cannot leave mixed files behind a stale matching pin.
+        before_in_place_overwrite()?;
         create_restore_root(
             &sandbox_dir,
             destination,
