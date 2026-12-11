@@ -1354,8 +1354,13 @@ func TestCreateRefusesEgressForwardRules(t *testing.T) {
 			sandboxNetworkPolicyGenerationAnnotation: "1",
 		}
 	}
-	client := &requiredEnvironmentClient{}
-	err := createPod(t, client, policy(`[{"rule_id":"r1","destination":{"exact_host":"api.example.test"},"target":{"host":"proxy.example.net"}}]`))
+	// A required environment makes the create probe Sandbox Manager first, so
+	// the probe count shows the refusal comes before any call.
+	refused := policy(`[{"rule_id":"r1","destination":{"exact_host":"api.example.test"},"target":{"host":"proxy.example.net"}}]`)
+	refused[sandboxEnvironmentAnnotation] = "sha256:" + strings.Repeat("e", 64)
+	refused[sandboxEnvironmentRequiredAnnotation] = "true"
+	client := &requiredEnvironmentClient{supported: true}
+	err := createPod(t, client, refused)
 	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), egressForwardRulesNotSupported) {
 		t.Fatalf("Create error = %v, want InvalidArgument %q", err, egressForwardRulesNotSupported)
 	}
