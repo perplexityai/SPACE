@@ -102,17 +102,16 @@ where
         Self { config, sink }
     }
 
-    /// Delete expired sessions one batch at a time until a batch comes back
-    /// short of `max_records_per_batch` or the tick has run
-    /// `max_batches_per_tick`. Whatever is left waits for the next tick.
+    #[cfg(test)]
     pub async fn tick(&self) -> Result<TickReport, DbError> {
         self.tick_until(&CancellationToken::new()).await
     }
 
-    /// Like [`Self::tick`], but stops starting new batches once
-    /// `shutdown_token` is cancelled while letting any in-flight batch finish.
-    /// Committed deletions from earlier batches are reported even if a later
-    /// batch returns an error.
+    /// Delete expired sessions one batch at a time until a batch comes back
+    /// short of `max_records_per_batch`, the tick has run
+    /// `max_batches_per_tick`, or `shutdown_token` is cancelled (letting any
+    /// in-flight batch finish). Committed deletions from earlier batches are
+    /// reported even if a later batch fails or stalls past shutdown.
     pub async fn tick_until(
         &self,
         shutdown_token: &CancellationToken,
@@ -130,6 +129,11 @@ where
                 .await
             {
                 Ok(batch) => {
+                    if batch.sessions_deleted > 0 {
+                        crate::metrics::data_plane::session_retention_deleted(
+                            batch.sessions_deleted,
+                        );
+                    }
                     report.add(batch);
                     if batch.sessions_deleted < batch_size {
                         break;
@@ -142,7 +146,6 @@ where
             }
         }
         if report.sessions_deleted > 0 {
-            crate::metrics::data_plane::session_retention_deleted(report.sessions_deleted);
             tracing::info!(
                 sessions_deleted = report.sessions_deleted,
                 "data-plane session retention pruned expired records"
