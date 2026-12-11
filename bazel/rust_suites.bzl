@@ -110,6 +110,14 @@ CUSTOM_HARNESS_RUST_TESTS = [
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
 ]
 
+# Per-target extra CLI args for custom-harness test binaries (matching their
+# `args = [...]` in BUILD.bazel).
+RUST_TEST_EXTRA_ARGS = {
+    "//crates/l40_api/spaced/guest/server:integration_worker_telemetry": [
+        "--include-ignored",
+    ],
+}
+
 # Helper binaries invoked at runtime via `CARGO_BIN_EXE_*` by targets in the
 # service-backed and privileged suites.
 SERVICE_AND_PRIVILEGED_HELPER_BINS = [
