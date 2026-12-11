@@ -213,9 +213,10 @@ If the deployment offers named sizes (see the API reference's
 ["Named sizes" section](api/index.md)),
 `space.resources` may instead carry `size`, for example
 `{"size": "m"}`, and the create gets that size's shape as if its `vcpu`,
-`memory_mib` and `disk_mib` had been sent. `size` with any of those fields, a
-name the deployment does not offer, or any `size` when it offers none returns
-HTTP 400 before anything is created.
+`memory_mib` and, if the size declares one, `disk_mib` had been sent; a size
+without a `disk_mib` leaves the normal disk default. `size` with any of those
+fields, a name the deployment does not offer, or any `size` when it offers none
+returns HTTP 400 before anything is created.
 
 An explicit CPU, memory, or disk override selects a cold boot, bypassing
 warm-pool and base-snapshot creation. The extension does not resize an existing
