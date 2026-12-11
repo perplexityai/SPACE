@@ -260,9 +260,10 @@ impl KubernetesSubstrate {
         &self,
         sbx: Id,
         fenced_generation: Option<i64>,
-    ) -> SubRes<()> {
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> SubRes<bool> {
         let Some(row) = self.dispatch_row(sbx).await?.filter(|r| !r.is_settled()) else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(expected) = fenced_generation
             && row.execution_generation.map(i64::from) != Some(expected)
@@ -272,11 +273,13 @@ impl KubernetesSubstrate {
             )));
         }
         let op_id = row.operation_id;
+        let mut deleted_on_worker = false;
         if let Some(name) = self.worker_k8s_name(row.node_id).await? {
             let b = &self.budgets;
             let (tc, wait) = (b.teardown_worker_connect, b.teardown_node_delete_wait);
             let conn = timed(tc, &name, self.node_worker_client(&name)).await;
             let (addr, mut c) = conn.map_err(not_admitted)?;
+            Self::admit_rollback_dispatch(claim_slot)?;
             let mut ic = c.internal_client();
             let ab = ic.abandon_runtime_upgrade(abandon_req(sbx, op_id));
             timed(wait, &addr, ab).await.map_err(not_admitted)?;
@@ -301,6 +304,7 @@ impl KubernetesSubstrate {
                     DelDisp::ProbeAdmission => return Err(not_admitted(message)),
                 }
             }
+            deleted_on_worker = true;
         }
         let bump = Fence::bump_for(&row);
         let ok = self.settle_dispatch(sbx, op_id, bump).await?;
@@ -312,7 +316,7 @@ impl KubernetesSubstrate {
         {
             return Err(not_admitted(format!("sandbox {sbx} upgrade changed")));
         }
-        Ok(())
+        Ok(deleted_on_worker)
     }
 
     async fn read_pod_until(&self, name: &str, dl: Instant) -> SubRes<Option<Arc<Pod>>> {

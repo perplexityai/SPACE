@@ -201,7 +201,7 @@ async fn portable_upgrade_pins_worker_and_delete_fences() -> TestRes {
     sqlx::query(q).bind(sbx).execute(&db.pool).await?;
 
     let mismatched = sub
-        .fence_dispatched_runtime_upgrade_for_delete(sbx, Some(99))
+        .fence_dispatched_runtime_upgrade_for_delete(sbx, Some(99), None)
         .await;
     assert!(matches!(
         mismatched,

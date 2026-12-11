@@ -1036,12 +1036,18 @@ impl KubernetesSubstrate {
             }
         }
 
-        if mode.sends_sandbox_delete() {
-            self.fence_dispatched_runtime_upgrade_for_delete(
+        if mode.sends_sandbox_delete()
+            && Box::pin(self.fence_dispatched_runtime_upgrade_for_delete(
                 sandbox_id,
                 fenced.as_ref().map(|f| f.generation),
-            )
-            .await?;
+                claim_slot,
+            ))
+            .await?
+        {
+            progress = TeardownProgress::RuntimeStopped;
+            if let Some(slot) = claim_slot {
+                slot.mark_worker_delete_admitted();
+            }
         }
 
         let placement_clock = if mode.preserves_placement_freshness() {
@@ -1288,7 +1294,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    fn admit_rollback_dispatch(
+    pub(crate) fn admit_rollback_dispatch(
         claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<(), SubstrateError> {
         if claim_slot.is_some_and(|slot| !slot.try_mark_destructive_dispatched()) {
