@@ -685,6 +685,13 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
+	// Forward rules travel only through guarded create, which keeps traffic
+	// closed until the gateway enforces them. Until then, refuse them here.
+	if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
+		err := errors.New(egressForwardRulesNotSupported)
+		emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+	}
 	createReq := &pb.CreateRequest{
 		Template:                sandboxTemplate,
 		Owner:                   sandboxOwner,
@@ -1405,6 +1412,11 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 	}
 	return detach, err
 }
+
+// The refusal for a policy that carries egress forward rules, the same text as
+// EGRESS_FORWARD_RULES_NOT_SUPPORTED in crates/l20_domain/net/common/src/lib.rs.
+// Guarded create replaces the refusal once a node can enforce the rules.
+const egressForwardRulesNotSupported = "egress.forward_rules is not supported yet"
 
 // The health services naming sandbox-manager capabilities the shim probes
 // for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
@@ -2472,6 +2484,7 @@ type egressPolicyJSON struct {
 	DefaultAction string                  `json:"default_action"`
 	Allow         []egressDestinationJSON `json:"allow"`
 	Deny          []egressDestinationJSON `json:"deny"`
+	ForwardRules  json.RawMessage         `json:"forward_rules"`
 }
 
 type egressDestinationJSON struct {
@@ -2984,6 +2997,10 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 	if err != nil {
 		return nil, fmt.Errorf("network policy network_credential_rules: %w", err)
 	}
+	forwardRules, err := parseEgressForwardRules(decoded.Egress.ForwardRules)
+	if err != nil {
+		return nil, fmt.Errorf("network policy egress.forward_rules: %w", err)
+	}
 	return &netpb.NetworkPolicyV1{
 		Version:                   netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
 		EgressDefaultAction:       action,
@@ -2992,7 +3009,52 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 		TlsInterception:           tlsInterception,
 		TlsInterceptionExemptions: exemptions,
 		NetworkCredentialRules:    credentialRules,
+		EgressForwardRules:        forwardRules,
 	}, nil
+}
+
+// Like credential rules, the manager owns semantic validation of forward
+// rules. Preserve every rule here, rejecting fields or shapes the shim cannot
+// represent instead of dropping them.
+func parseEgressForwardRules(raw json.RawMessage) ([]*netpb.EgressForwardRuleV1, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded []*struct {
+		RuleID                   string                                `json:"rule_id"`
+		Destination              *netpb.NetworkCredentialDestinationV1 `json:"destination"`
+		Target                   *netpb.EgressForwardTargetV1          `json:"target"`
+		CredentialHeaderBindings []*netpb.CredentialHeaderBindingV1    `json:"credential_header_bindings"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	if decoded == nil {
+		return nil, errors.New("expected an array")
+	}
+	rules := make([]*netpb.EgressForwardRuleV1, 0, len(decoded))
+	for index, rule := range decoded {
+		if rule == nil || rule.Destination == nil || rule.Target == nil {
+			return nil, fmt.Errorf("rule %d requires a destination and a target", index)
+		}
+		for _, binding := range rule.CredentialHeaderBindings {
+			if binding == nil {
+				return nil, fmt.Errorf("rule %d has a null binding", index)
+			}
+			if _, err := uuid.Parse(binding.CredentialReferenceId); err != nil {
+				return nil, fmt.Errorf("rule %d has an invalid credential reference", index)
+			}
+		}
+		rules = append(rules, &netpb.EgressForwardRuleV1{
+			RuleId:                   rule.RuleID,
+			Destination:              rule.Destination,
+			Target:                   rule.Target,
+			CredentialHeaderBindings: rule.CredentialHeaderBindings,
+		})
+	}
+	return rules, nil
 }
 
 // The manager owns semantic policy validation. Preserve all credential intent
