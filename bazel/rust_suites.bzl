@@ -99,7 +99,6 @@ PRIVILEGED_RUST_TESTS = [
     "//crates/l40_api/template/mgr/server:unit_test",
     "//crates/l40_api/volmgr/server:unit_test",
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
-    "//crates/l50_app/spaced/guest/worker:spaced-filesystem-worker_test",
 ]
 
 # Test targets built with `use_libtest_harness = False` (custom harness) that

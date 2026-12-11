@@ -249,6 +249,7 @@ def run_one_test(
     suite: str,
     selected_cases: list[str] | None = None,
     skip_cases: list[str] | None = None,
+    test_threads: int | None = None,
 ) -> tuple[str, int, float, str]:
     label = entry["label"]
     binary = (artifacts_dir / entry["rel_path"]).resolve()
@@ -271,11 +272,15 @@ def run_one_test(
         argv.extend(extra_args)
     elif suite == "privileged":
         argv.append("--include-ignored")
+        if test_threads is not None:
+            argv.append(f"--test-threads={test_threads}")
         if selected_cases is not None:
             argv.append("--exact")
             argv.extend(selected_cases)
         argv.extend(extra_args)
     else:
+        if test_threads is not None:
+            argv.append(f"--test-threads={test_threads}")
         if skip_cases:
             for case in skip_cases:
                 argv.extend(["--skip", case])
@@ -311,6 +316,138 @@ def run_one_test(
     return label, proc.returncode, elapsed, proc.stdout
 
 
+def plan_all_suite_invocations(
+    manifest: dict[str, Any],
+    artifacts_dir: Path,
+    repo_root: Path,
+) -> dict[str, list[tuple[dict[str, Any], list[str] | None, list[str] | None]]]:
+    """Build exact per-binary case filters for both suites and verify full coverage."""
+    service_invocations: list[
+        tuple[dict[str, Any], list[str] | None, list[str] | None]
+    ] = []
+    privileged_invocations: list[
+        tuple[dict[str, Any], list[str] | None, list[str] | None]
+    ] = []
+
+    matched_clauses: set[tuple[str, str]] = set()
+    orphaned_binaries: list[str] = []
+    uncovered_cases: list[tuple[str, list[str]]] = []
+
+    for entry in manifest["tests"]:
+        label = entry["label"]
+        suites = entry["suites"]
+        in_service_suite = "postgres" in suites or "redis" in suites
+        in_privileged_suite = "privileged" in suites
+        is_custom = bool(entry.get("custom_harness", False))
+        is_priv_all = bool(entry.get("privileged_all", False))
+        clauses = entry.get("privileged_clauses", [])
+
+        if is_priv_all:
+            if in_privileged_suite:
+                privileged_invocations.append((entry, None, None))
+            else:
+                orphaned_binaries.append(label)
+            continue
+
+        if is_custom:
+            scheduled = False
+            if in_service_suite:
+                service_invocations.append((entry, None, None))
+                scheduled = True
+            if in_privileged_suite:
+                privileged_invocations.append((entry, None, None))
+                scheduled = True
+            if not scheduled:
+                orphaned_binaries.append(label)
+            continue
+
+        if not clauses:
+            if in_service_suite:
+                service_invocations.append((entry, None, None))
+            else:
+                orphaned_binaries.append(label)
+            continue
+
+        # Libtest binary with privileged clauses: partition cases so privileged
+        # cases run in `privileged` and all unmatched cases run in `service`.
+        binary = (artifacts_dir / entry["rel_path"]).resolve()
+        env = os.environ.copy()
+        env["CARGO_MANIFEST_DIR"] = str((repo_root / entry["crate_dir"]).resolve())
+        all_cases = list_libtest_cases(binary, repo_root, env)
+        pkg_name = entry["package_name"]
+
+        priv_cases: list[str] = []
+        unpriv_cases: list[str] = []
+        for case in all_cases:
+            hit = False
+            for cl in clauses:
+                if clause_matches(cl, case):
+                    if in_privileged_suite:
+                        matched_clauses.add((pkg_name, cl["raw"]))
+                    hit = True
+            if hit:
+                priv_cases.append(case)
+            else:
+                unpriv_cases.append(case)
+
+        service_covered: set[str] = set()
+        privileged_covered: set[str] = set()
+
+        if unpriv_cases:
+            service_invocations.append((entry, None, priv_cases))
+            service_covered.update(unpriv_cases)
+
+        if in_privileged_suite and priv_cases:
+            privileged_invocations.append((entry, priv_cases, None))
+            privileged_covered.update(priv_cases)
+
+        uncovered = [
+            c
+            for c in all_cases
+            if c not in service_covered and c not in privileged_covered
+        ]
+        if uncovered:
+            uncovered_cases.append((label, uncovered))
+
+    errors: list[str] = []
+    if orphaned_binaries:
+        lines = "\n".join(f"  - {label}" for label in sorted(orphaned_binaries))
+        errors.append(
+            "Staged binaries assigned to neither service nor privileged suite:\n"
+            + lines
+        )
+
+    if uncovered_cases:
+        lines = "\n".join(
+            f"  - {label}: {', '.join(cases)}"
+            for label, cases in sorted(uncovered_cases)
+        )
+        errors.append(
+            "Test cases covered by neither service nor privileged suite:\n" + lines
+        )
+
+    expected_clauses = {
+        (pkg, cl["raw"])
+        for pkg, cl_list in manifest.get("privileged_clauses_by_package", {}).items()
+        for cl in cl_list
+    }
+    unmatched = sorted(expected_clauses - matched_clauses)
+    if unmatched:
+        lines = "\n".join(f"  - [{pkg}] {raw}" for pkg, raw in unmatched)
+        errors.append(
+            "Privileged nextest clause inventory mismatch — clauses matched 0 test cases:\n"
+            + lines
+        )
+
+    if errors:
+        raise RuntimeError("\n\n".join(errors))
+
+    return {
+        "service": service_invocations,
+        "privileged": privileged_invocations,
+    }
+
+
 def plan_suite_invocations(
     manifest: dict[str, Any],
     artifacts_dir: Path,
@@ -318,73 +455,9 @@ def plan_suite_invocations(
     suite: str,
 ) -> list[tuple[dict[str, Any], list[str] | None, list[str] | None]]:
     """Build exact per-binary case filters matching `.config/nextest.toml`."""
-    invocations: list[tuple[dict[str, Any], list[str] | None, list[str] | None]] = []
-
-    if suite == "service":
-        for entry in manifest["tests"]:
-            if not ("postgres" in entry["suites"] or "redis" in entry["suites"]):
-                continue
-            if entry.get("privileged_all", False):
-                continue
-            clauses = entry.get("privileged_clauses", [])
-            if not clauses or entry.get("custom_harness", False):
-                invocations.append((entry, None, None))
-                continue
-            binary = (artifacts_dir / entry["rel_path"]).resolve()
-            env = os.environ.copy()
-            env["CARGO_MANIFEST_DIR"] = str((repo_root / entry["crate_dir"]).resolve())
-            all_cases = list_libtest_cases(binary, repo_root, env)
-            priv_cases = [
-                c for c in all_cases if any(clause_matches(cl, c) for cl in clauses)
-            ]
-            if len(priv_cases) == len(all_cases):
-                continue
-            invocations.append((entry, None, priv_cases))
-        return invocations
-
-    if suite == "privileged":
-        matched_clauses: set[tuple[str, str]] = set()
-        for entry in manifest["tests"]:
-            if "privileged" not in entry["suites"]:
-                continue
-            if entry.get("custom_harness", False) or entry.get("privileged_all", False):
-                invocations.append((entry, None, None))
-                continue
-            clauses = entry.get("privileged_clauses", [])
-            if not clauses:
-                continue
-            binary = (artifacts_dir / entry["rel_path"]).resolve()
-            env = os.environ.copy()
-            env["CARGO_MANIFEST_DIR"] = str((repo_root / entry["crate_dir"]).resolve())
-            all_cases = list_libtest_cases(binary, repo_root, env)
-            pkg_name = entry["package_name"]
-            selected_cases: list[str] = []
-            for case in all_cases:
-                hit = False
-                for cl in clauses:
-                    if clause_matches(cl, case):
-                        matched_clauses.add((pkg_name, cl["raw"]))
-                        hit = True
-                if hit:
-                    selected_cases.append(case)
-            if selected_cases:
-                invocations.append((entry, selected_cases, None))
-
-        expected_clauses = {
-            (pkg, cl["raw"])
-            for pkg, cl_list in manifest.get("privileged_clauses_by_package", {}).items()
-            for cl in cl_list
-        }
-        unmatched = sorted(expected_clauses - matched_clauses)
-        if unmatched:
-            lines = "\n".join(f"  - [{pkg}] {raw}" for pkg, raw in unmatched)
-            raise RuntimeError(
-                "Privileged nextest clause inventory mismatch — clauses matched 0 test cases:\n"
-                + lines
-            )
-        return invocations
-
-    raise ValueError(f"Unsupported suite: {suite}")
+    if suite not in ("service", "privileged"):
+        raise ValueError(f"Unsupported suite: {suite}")
+    return plan_all_suite_invocations(manifest, artifacts_dir, repo_root)[suite]
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -422,6 +495,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     args.suite,
                     selected_cases,
                     skip_cases,
+                    args.test_threads,
                 )
                 for entry, selected_cases, skip_cases in invocations
             ]
@@ -469,6 +543,12 @@ def main() -> int:
     p_run.add_argument("--repo-root", default=".")
     p_run.add_argument("--suite", choices=["service", "privileged"], required=True)
     p_run.add_argument("--jobs", type=int, default=4)
+    p_run.add_argument(
+        "--test-threads",
+        type=int,
+        default=None,
+        help="Optional --test-threads value passed to each libtest binary",
+    )
     p_run.set_defaults(func=cmd_run)
 
     args = parser.parse_args()

@@ -39,6 +39,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
       - name: Query, build, test, and lint
+        id: build-and-test
         shell: bash
         run: |
           set -euo pipefail
@@ -81,7 +82,9 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
-      - name: Stage Gateway traffic and privileged/service Rust bundles
+      - name: Stage Gateway traffic bundle
+        id: stage-gateway-traffic-bins
+        if: ${{ always() && !cancelled() && steps.build-and-test.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -90,6 +93,20 @@ jobs:
           while IFS= read -r exe; do
             cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
           done < <(bazel cquery --output=files //bazel:gateway_traffic_bins)
+      - name: Upload Gateway traffic binaries
+        id: upload-gateway-traffic-bins
+        if: ${{ always() && !cancelled() && steps.stage-gateway-traffic-bins.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gateway-traffic-bins/
+          retention-days: 1
+      - name: Stage privileged and service-backed Rust test bundle
+        id: stage-service-privileged-rust-tests
+        if: ${{ always() && !cancelled() && steps.build-and-test.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
           bazel build --remote_download_toplevel //bazel:service_and_privileged_rust_test_bins
           bazel cquery --output=files //bazel:service_and_privileged_rust_test_bins > service-privileged-files.txt
           python3 bazel/run_prebuilt_rust_suites.py stage \
@@ -99,15 +116,9 @@ jobs:
             --output-dir service-privileged-rust-tests
           tar --zstd -cf service-privileged-rust-tests.tar.zst -C service-privileged-rust-tests .
           rm -rf service-privileged-rust-tests service-privileged-files.txt
-      - name: Upload Gateway traffic binaries
-        id: upload-gateway-traffic-bins
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
-          path: gateway-traffic-bins/
-          retention-days: 1
       - name: Upload privileged and service-backed Rust test binaries
         id: upload-service-privileged-rust-tests
+        if: ${{ always() && !cancelled() && steps.stage-service-privileged-rust-tests.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: service-privileged-rust-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -239,6 +250,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+          sudo mkdir -p /space
       - name: Start Postgres and Redis test services
         id: test-services
         shell: bash
@@ -285,8 +297,10 @@ jobs:
           python3 bazel/run_prebuilt_rust_suites.py run \
             --artifacts-dir service-privileged-rust-tests \
             --suite service \
-            --jobs 4
+            --jobs 2 \
+            --test-threads 2
       - name: Run privileged Rust tests
+        if: ${{ always() && !cancelled() && steps.test-services.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -302,7 +316,8 @@ jobs:
             python3 bazel/run_prebuilt_rust_suites.py run \
               --artifacts-dir service-privileged-rust-tests \
               --suite privileged \
-              --jobs 4
+              --jobs 2 \
+              --test-threads 2
       - name: Stop test services
         if: always()
         shell: bash
