@@ -70,23 +70,6 @@ exports_files(
         "Tiltfile",
         "architecture-baseline.toml",
         "clippy.toml",
-        "docker/Dockerfile.api",
-        "docker/Dockerfile.builder-bundle",
-        "docker/Dockerfile.cluster-controller",
-        "docker/Dockerfile.data-plane",
-        "docker/Dockerfile.kind-fake-ec2",
-        "docker/Dockerfile.kind-key-broker",
-        "docker/Dockerfile.kind-sts-bridge",
-        "docker/Dockerfile.rust-artifacts-host",
-        "docker/Dockerfile.rust-build-common",
-        "docker/Dockerfile.rust-build-common.dockerignore",
-        "docker/Dockerfile.rust-build-kind",
-        "docker/Dockerfile.rust-build-kind.dockerignore",
-        "docker/Dockerfile.seed-publish",
-        "docker/Dockerfile.space-rollout-mng",
-        "docker/Dockerfile.ui",
-        "docker/Dockerfile.worker",
-        "docker/run-cargo-with-sccache.sh",
         "examples/first_sandbox.py",
         "infra/space/cluster/README.md",
         "infra/space/kind/charts/space-node-service/templates/_helpers.tpl",
@@ -135,6 +118,23 @@ exports_files(
         "pyproject.toml",
         "rust-toolchain.toml",
         "uv.lock",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "api_smoke_suite_srcs",
+    srcs = glob(
+        ["space_smoke/**"],
+        exclude = [
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+        ],
+    ) + [
+        "pyproject.toml",
+        "//scripts:space-cluster-smoke.py",
+        "//scripts:tests_srcs",
     ],
     visibility = ["//visibility:public"],
 )

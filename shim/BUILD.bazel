@@ -115,6 +115,33 @@ go_binary(
     visibility = ["//visibility:public"],
 )
 
+# Deployable static Linux/amd64 containerd shim binary matching
+# `.github/workflows/artifact-ci.yml`.
+go_binary(
+    name = "containerd-shim-space-v2",
+    embed = [":shim_lib"],
+    gc_linkopts = [
+        "-s",
+        "-w",
+    ],
+    goarch = "amd64",
+    goos = "linux",
+    pure = "on",
+    static = "on",
+    visibility = ["//visibility:public"],
+    x_defs = {
+        "main.Version": "{STABLE_GIT_SHA}",
+    },
+)
+
+genrule(
+    name = "containerd-shim-space-v2_sha256",
+    srcs = [":containerd-shim-space-v2"],
+    outs = ["containerd-shim-space-v2.sha256"],
+    cmd = "sha256sum $(execpath :containerd-shim-space-v2) | awk '{print $$1 \"  containerd-shim-space-v2\"}' > $@",
+    visibility = ["//visibility:public"],
+)
+
 go_test(
     name = "shim_test",
     srcs = [
