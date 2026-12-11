@@ -760,3 +760,87 @@ async fn lifecycle_writers_and_pod_less_mixed_reader_guards() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ready_suspend_projection_rechecks_capture_order_after_lock() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let nid = ins_node(pool, Sub::Kubernetes).await?;
+    let id = seed_sb(pool, Some(0), None).await?;
+    set_lc(pool, id, "started").await?;
+    let q_setup = sql! {
+        "WITH u AS (
+             UPDATE sandboxes
+                SET placement = 'on_node',
+                    active_node_id = $2,
+                    target_node_id = $2
+              WHERE id = $1
+         )
+         INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active)
+         VALUES ($1, 5, 'pod-capture-race', 'default', TRUE)"
+    };
+    sqlx::query(q_setup)
+        .bind(id)
+        .bind(nid)
+        .execute(pool)
+        .await?;
+    let uri = format!("s3://t/cap-a-{id}");
+    let (sn_a, _, art_a) = ins_snap(pool, id, Snap::S(5, -60.0, "ready", Some(&uri))).await?;
+    let q_src = sql! { "UPDATE snapshots SET source_node_id = $2 WHERE id = $1" };
+    sqlx::query(q_src)
+        .bind(sn_a)
+        .bind(nid)
+        .execute(pool)
+        .await?;
+
+    // Uncontended: pins capture A.
+    let mut uncontended_tx = pool.begin().await?;
+    let uncontended = pr::lock_candidates(&mut *uncontended_tx, SnId::from_uuid(sn_a)).await?;
+    assert_eq!(uncontended.len(), 1);
+    assert_eq!(
+        uncontended[0].captured_artifact,
+        Some(LaId::from_uuid(art_a))
+    );
+    uncontended_tx.rollback().await?;
+
+    // Contended: a newer capture B registers under KEY SHARE while lock_candidates
+    // waits for FOR UPDATE OF s; after lock acquisition, capture A must not be pinned.
+    let q_ks = sql! { "SELECT pg_backend_pid() FROM sandboxes WHERE id = $1 FOR KEY SHARE" };
+    let qb =
+        sql! { "SELECT COUNT(*) > 0 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))" };
+    let mut ks = pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar(q_ks)
+        .bind(id)
+        .fetch_one(&mut *ks)
+        .await?;
+    let reader = async {
+        let mut tx = pool.begin().await?;
+        let rows = pr::lock_candidates(&mut *tx, SnId::from_uuid(sn_a)).await?;
+        tx.rollback().await?;
+        TestResult::Ok(rows)
+    };
+    let writer = async {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !sqlx::query_scalar(qb).bind(pid).fetch_one(pool).await? {
+            assert!(tokio::time::Instant::now() <= dl);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        ins_snap(&mut *ks, id, Snap::S(6, 0.0, "creating", None)).await?;
+        ks.commit().await?;
+        TestResult::Ok(())
+    };
+    let (rows, written) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(reader, writer)
+    })
+    .await?;
+    written?;
+    let rows = rows?;
+    assert!(
+        rows.is_empty(),
+        "stale capture A must not pin after newer capture B committed during lock wait: {rows:?}"
+    );
+    Ok(())
+}

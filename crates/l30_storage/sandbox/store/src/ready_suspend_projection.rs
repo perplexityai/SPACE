@@ -100,6 +100,28 @@ where
             eligible = eligibility.eligible,
         ))
     });
+    let lock_query = sql!(
+        "SELECT s.id
+           FROM snapshots sn
+           JOIN sandboxes s ON s.id = sn.sandbox_id
+          WHERE sn.id = $1
+            AND sn.state = 'ready'
+            AND sn.type = 'full'
+            AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
+            AND sn.source_node_id IS NOT NULL
+          FOR UPDATE OF s"
+    );
+    // Acquire `FOR UPDATE OF s` in a separate statement before evaluating
+    // capture eligibility so READ COMMITTED takes a fresh snapshot that
+    // observes any newer capture whose `KEY SHARE` registration committed
+    // while lock acquisition waited.
+    let locked: Option<(SandboxId,)> = sqlx::query_as(lock_query)
+        .bind(snapshot_id)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+    if locked.is_none() {
+        return Ok(Vec::new());
+    }
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(snapshot_id)
         .fetch_all(tx.into_sqlx())
