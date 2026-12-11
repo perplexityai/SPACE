@@ -137,6 +137,9 @@ the baseline in the workspace; it does not create a release tag or implement
 serialized publication. Release owners must coordinate subsequent version
 allocations against main and advance both workspace version and guest marker
 for every guest-relevant change before publishing it to existing guests.
+When advancing the workspace version in `Cargo.toml`, also update `version` in
+`MODULE.bazel` and `_WORKSPACE_VERSION` in `bazel/rust.bzl` so Bazel-built
+binaries report the same version.
 Within the same recovery contract and architecture, never install a target
 catalog offering existing guests bytes different from an earlier target with
 the same workspace version. Different platform/architecture entries may share
