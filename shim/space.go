@@ -685,6 +685,13 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
+	// Forward rules travel only through guarded create, which keeps traffic
+	// closed until the gateway enforces them. Until then, refuse them here.
+	if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
+		err := errors.New(egressForwardRulesNotSupported)
+		emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+	}
 	createReq := &pb.CreateRequest{
 		Template:                sandboxTemplate,
 		Owner:                   sandboxOwner,
@@ -1405,6 +1412,11 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 	}
 	return detach, err
 }
+
+// The refusal for a policy that carries egress forward rules, the same text as
+// EGRESS_FORWARD_RULES_NOT_SUPPORTED in crates/l20_domain/net/common/src/lib.rs.
+// Guarded create replaces the refusal once a node can enforce the rules.
+const egressForwardRulesNotSupported = "egress.forward_rules is not supported yet"
 
 // The health services naming sandbox-manager capabilities the shim probes
 // for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
