@@ -5,11 +5,13 @@ module(
 )
 
 bazel_dep(name = "gazelle", version = "0.53.0")
+bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.26")
 bazel_dep(name = "rules_go", version = "0.63.0")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
+bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
 bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
@@ -19,7 +21,6 @@ bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
 bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
-bazel_dep(name = "zstd", version = "1.5.7.bcr.1", dev_dependency = True)
 
 archive_override(
     module_name = "gazelle_rs",
@@ -286,6 +287,21 @@ crate.annotation(
     build_script_tools = ["//bazel:protoc"],
     crate = "open-feature-flagd",
     repositories = ["space_crates"],
+)
+
+# Link pre-built BCR jemalloc and zstd instead of invoking host autoconf/make
+# or vendored C build scripts inside the sandbox.
+crate.annotation(
+    crate = "tikv-jemalloc-sys",
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+    deps = ["@jemalloc"],
+)
+crate.annotation(
+    crate = "zstd-sys",
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+    deps = ["@zstd"],
 )
 use_repo(crate, crates = "space_crates")
 
