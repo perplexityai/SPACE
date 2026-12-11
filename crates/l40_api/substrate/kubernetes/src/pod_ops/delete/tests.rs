@@ -1117,3 +1117,319 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map() -> TestResult {
+    use crate::store::{K8sStore, PodTrackingCleanup};
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+    use pplx_space_substrate::ActivationClientAttribution;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let replica_a = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+    let replica_b = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+
+    let sid = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "starting").await?;
+    let row = replica_a.ensure_active_execution_row(sid).await?;
+    let claim_ts = replica_a
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            row.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let own = (None, row.activation_attempt_id);
+    let (commit_tx, _commit_rx) = tokio::sync::oneshot::channel();
+    let fenced_ts = replica_a
+        .revoked_pre(
+            ((sid, row.generation), (Some("revoked-uid"), claim_ts), own),
+            commit_tx,
+        )
+        .await?
+        .expect("revoked_pre should advance claim fence");
+    assert!(fenced_ts > claim_ts);
+    assert!(replica_a.is_revoked_pod(sid, row.generation, Some("revoked-uid")));
+    assert!(!replica_b.is_revoked_pod(sid, row.generation, Some("revoked-uid")));
+
+    // Peer replica / post-restart process has an empty in-memory revoked_pods map,
+    // so Postgres CAS fences alone must reject stale pre-revocation writes.
+    assert!(
+        replica_b
+            .persist_materialized_pod_metadata_owned(
+                sid,
+                (row.generation, claim_ts),
+                SandboxLifecycle::Starting,
+                own,
+                (Some("revoked-uid"), Some("10.244.0.77"), None),
+            )
+            .await?
+            .is_none()
+    );
+    let identity = ExecutionIdentity {
+        pod_name: PodName::parse(&row.pod_name)?,
+        generation: Some(row.generation),
+        activation_attempt_id: row.activation_attempt_id,
+        recorded: RecordedExecution::Read {
+            pod_uid: None,
+            route_activation_id: row.route_activation_id,
+        },
+        pod: ObservedPod::Unobserved,
+    };
+    assert!(
+        !replica_b
+            .backfill_missing_pod_uid_at(sid, &identity, "revoked-uid", None, Some(claim_ts))
+            .await?
+    );
+    let after_stale = replica_b.active_execution_status(sid).await?.unwrap();
+    assert!(after_stale.pod_uid.is_none() && after_stale.pod_ip.is_none());
+
+    // Delete check with the fenced timestamp is still allowed before a successor claims.
+    assert!(
+        replica_b
+            .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
+            .await?
+    );
+    // Once a legitimate successor claims on replica_b (before persisting its UID),
+    // stale revoked delete/finalization steps using the old fenced_ts must be rejected
+    // by the timestamp CAS fence while pod_uid is still NULL.
+    let succ_ts = replica_b
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            row.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    assert!(succ_ts > fenced_ts);
+    assert!(
+        !replica_b
+            .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
+            .await?
+    );
+    assert_eq!(
+        replica_b
+            .revoked_step(((sid, row.generation), (Some("revoked-uid"), fenced_ts), own))
+            .await?,
+        PodTrackingCleanup::ExecutionChanged
+    );
+    assert!(
+        replica_b
+            .persist_materialized_pod_metadata_owned(
+                sid,
+                (row.generation, succ_ts),
+                SandboxLifecycle::Starting,
+                own,
+                (Some("successor-uid"), Some("10.244.0.88"), None),
+            )
+            .await?
+            .is_some()
+    );
+    // Orphaned revoked-uid is still eligible for UID-preconditioned delete, while
+    // the adopted successor-uid is protected and revoked_step preserves the row.
+    assert!(
+        replica_b
+            .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
+            .await?
+    );
+    assert!(
+        !replica_b
+            .can_delete_revoked_pod((sid, row.generation), "successor-uid", fenced_ts, own)
+            .await?
+    );
+    assert_eq!(
+        replica_b
+            .revoked_step(((sid, row.generation), (Some("revoked-uid"), fenced_ts), own))
+            .await?,
+        PodTrackingCleanup::ExecutionChanged
+    );
+    assert_eq!(
+        replica_b
+            .active_execution_status(sid)
+            .await?
+            .unwrap()
+            .pod_uid
+            .as_ref()
+            .map(|u| u.as_str()),
+        Some("successor-uid")
+    );
+
+    // Memory bounding under outage churn: reaching 16,384 entries must not evict
+    // an unexpired marker, and inserting past 16,384 must evict the oldest entry.
+    let now = std::time::Instant::now();
+    let (oldest_at, newer_at) = match now.checked_sub(Duration::from_millis(1)) {
+        Some(past) => (past, now),
+        None => {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            (now, std::time::Instant::now())
+        }
+    };
+    let oldest_sid = SandboxId::new();
+    {
+        let mut map = replica_a.revoked_pods.lock().unwrap();
+        map.clear();
+        map.insert(
+            (oldest_sid, 1, "oldest-uid".to_owned()),
+            (claim_ts, fenced_ts, oldest_at),
+        );
+        for i in 1..16_383usize {
+            map.insert(
+                (SandboxId::new(), 1, format!("uid-{i}")),
+                (claim_ts, fenced_ts, newer_at),
+            );
+        }
+        assert_eq!(map.len(), 16_383);
+    }
+    let sid2 = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid2, "starting").await?;
+    let row2 = replica_a.ensure_active_execution_row(sid2).await?;
+    let claim_ts2 = replica_a
+        .claim_active_execution_pod_materialization_at(
+            sid2,
+            row2.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    assert!(
+        replica_a
+            .revoked_pre(
+                (
+                    (sid2, row2.generation),
+                    (Some("revoked-cap-uid"), claim_ts2),
+                    (None, row2.activation_attempt_id)
+                ),
+                tx2,
+            )
+            .await?
+            .is_some()
+    );
+    assert_eq!(replica_a.revoked_pods.lock().unwrap().len(), 16_384);
+    assert!(replica_a.is_revoked_pod(oldest_sid, 1, Some("oldest-uid")));
+    assert!(replica_a.is_revoked_pod(sid2, row2.generation, Some("revoked-cap-uid")));
+
+    let sid3 = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid3, "starting").await?;
+    let row3 = replica_a.ensure_active_execution_row(sid3).await?;
+    let claim_ts3 = replica_a
+        .claim_active_execution_pod_materialization_at(
+            sid3,
+            row3.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let (tx3, _rx3) = tokio::sync::oneshot::channel();
+    assert!(
+        replica_a
+            .revoked_pre(
+                (
+                    (sid3, row3.generation),
+                    (Some("revoked-cap-uid-2"), claim_ts3),
+                    (None, row3.activation_attempt_id)
+                ),
+                tx3,
+            )
+            .await?
+            .is_some()
+    );
+    assert_eq!(replica_a.revoked_pods.lock().unwrap().len(), 16_384);
+    assert!(!replica_a.is_revoked_pod(oldest_sid, 1, Some("oldest-uid")));
+    assert!(replica_a.is_revoked_pod(sid2, row2.generation, Some("revoked-cap-uid")));
+    assert!(replica_a.is_revoked_pod(sid3, row3.generation, Some("revoked-cap-uid-2")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestResult {
+    use crate::store::K8sStore;
+    use crate::test_fixtures as rev_sd;
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+    use pplx_space_substrate::ActivationClientAttribution;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let mut st = K8sStore::new(
+        db.pool.clone(),
+        "space".into(),
+        ActivationClientAttribution::Enabled,
+    );
+    st.revoked_cleanup_max_delay = Some(Duration::from_millis(1));
+    let delete_entered = Arc::new(Notify::new());
+    let bg_delete_entered = Arc::new(Notify::new());
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new((
+        Arc::clone(&delete_entered),
+        Arc::clone(&bg_delete_entered),
+        Arc::clone(&delete_calls),
+    ));
+    let (client, _) = rev_sd::scripted_kube_client_async(move |req| {
+        let shared = Arc::clone(&shared);
+        async move {
+            let (de, bg_de, dc) = shared.as_ref();
+            match req.method {
+                Method::DELETE => {
+                    let idx = dc.fetch_add(1, Ordering::SeqCst);
+                    match idx {
+                        0 => {
+                            de.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        1 => {
+                            bg_de.notify_one();
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        other => panic!("unexpected DELETE attempt {other}"),
+                    }
+                }
+                ref other => panic!("unexpected method {other}"),
+            }
+        }
+    });
+    let mut substrate =
+        substrate_with_store_client_proxy_port_and_pod(db.pool.clone(), client, 9090, None);
+    substrate.k8s.k8s_blocking_delete_timeout = Duration::from_secs(30);
+    substrate.store = st.clone();
+
+    let sid = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "starting").await?;
+    let row = st.ensure_active_execution_row(sid).await?;
+    let claim_ts = st
+        .claim_active_execution_pod_materialization_at(
+            sid,
+            row.generation,
+            SandboxLifecycle::Starting,
+        )
+        .await?
+        .unwrap();
+    let revoked_view = SandboxPodView::from(pod_with_uid(&row.pod_name, "revoked-shutdown-uid"));
+    {
+        let own = (None, row.activation_attempt_id);
+        let hd = ((sid, row.pod_name.as_str(), row.generation), None);
+        let del_fut = substrate.del_revoked_pod((hd, &revoked_view, claim_ts, own));
+        tokio::pin!(del_fut);
+        tokio::select! {
+            res = &mut del_fut => panic!("expected delete to stay blocked, got {res:?}"),
+            () = delete_entered.notified() => {}
+        }
+    }
+    assert!(!substrate.task_tracker.is_empty());
+    tokio::time::timeout(Duration::from_secs(2), bg_delete_entered.notified()).await?;
+    substrate.shutdown_token.cancel();
+    substrate.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(2), substrate.task_tracker.wait()).await?;
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+    assert!(st.is_revoked_pod(sid, row.generation, Some("revoked-shutdown-uid")));
+    assert!(st.active_execution_status(sid).await?.is_some());
+    Ok(())
+}
