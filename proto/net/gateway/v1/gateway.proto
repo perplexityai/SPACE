@@ -126,6 +126,9 @@ message GetStatsResponse {
   // Live readiness of the TLS-interception dependencies. Unspecified on old
   // binaries.
   InterceptionReadiness interception_readiness = 25;
+  // Whether this gateway enforces egress forward rules. Unset on older
+  // binaries, which don't.
+  bool supports_egress_forward_rules = 26;
 }
 
 message GetNetworkStateRequest {}
