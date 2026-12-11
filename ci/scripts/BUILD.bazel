@@ -1,0 +1,79 @@
+# gazelle:ignore
+
+load("//bazel:sh_test.bzl", "space_sh_test")
+
+_CARGO_SH_TESTS = {
+    "test-check-release-build-features.sh": True,
+    "test-rust-affected-crates.sh": True,
+}
+
+_JQ_SH_TESTS = {
+    "test-guest-kernel-publish.sh": True,
+    "test-mirror-images.sh": True,
+    "test-order-archcheck-findings.sh": True,
+}
+
+_ZSTD_SH_TESTS = {
+    "test-rust-target-cache.sh": True,
+}
+
+_PYTHON_SH_TESTS = {
+    "test-check-needed.sh": True,
+    "test-guest-kernel-publish.sh": True,
+    "test-uv-run.sh": True,
+}
+
+# Shell tests that inspect repo git state (e.g. `git rev-parse` or `git ls-files`).
+_GIT_INIT_SH_TESTS = {
+    "test-guest-kernel-ci.sh": "templates/firecracker/kernel",
+    "test-shim-build-publish-targets.sh": "ci",
+}
+
+_MODERATE_SH_TESTS = {
+    "test-guest-kernel-ci.sh": True,
+    "test-setup-nextest-postgres.sh": True,
+}
+
+_EXTERNAL_SH_TESTS = {
+    "test-guest-kernel-publish.sh": True,
+}
+
+[
+    space_sh_test(
+        name = src.removesuffix(".sh").replace("-", "_"),
+        timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
+        src = src,
+        data = ["//:repo_test_inputs"],
+        init_git_subdir = _GIT_INIT_SH_TESTS.get(src, ""),
+        tags = [
+            "external",
+            "local",
+            "no-remote",
+        ] if src in _EXTERNAL_SH_TESTS else [],
+        tool_aliases = {"zstd": "@zstd//:zstd_cli"} if src in _ZSTD_SH_TESTS else None,
+        tools = (
+            [
+                "@rules_rust//rust/toolchain:current_cargo_files",
+                "@rules_rust//rust/toolchain:current_rustc_files",
+            ] if src in _CARGO_SH_TESTS else []
+        ) + (
+            ["@jq_linux_x86_64//file:jq"] if src in _JQ_SH_TESTS else []
+        ),
+        use_python_toolchain = src in _PYTHON_SH_TESTS,
+    )
+    for src in sorted(glob(["test-*.sh"]))
+]
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)

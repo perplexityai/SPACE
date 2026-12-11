@@ -1,1 +1,18 @@
 exports_files(["package-lock.json"])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            ".env",
+            ".env.*",
+            "**/.env",
+            "**/.env.*",
+            "node_modules/**",
+            "out/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)

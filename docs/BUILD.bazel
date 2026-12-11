@@ -2,3 +2,21 @@ exports_files([
     "api/package-lock.json",
     "configuration.md",
 ])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            ".env",
+            ".env.*",
+            "**/.env",
+            "**/.env.*",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "api/node_modules/**",
+        ],
+    ) + ["//docs/site:srcs"],
+    visibility = ["//visibility:public"],
+)

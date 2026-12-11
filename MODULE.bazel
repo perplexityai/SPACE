@@ -13,6 +13,14 @@ bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
 
 bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
+bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
+archive_override(
+    module_name = "gazelle_py",
+    integrity = "sha256-MhzpprTalXGB9KuMqmbSKJLxAb10l5TWjjwF4ig7sxI=",
+    strip_prefix = "gazelle_py-0.8.16",
+    urls = ["https://github.com/perplexityai/gazelle_py/releases/download/v0.8.16/gazelle_py-v0.8.16.tar.gz"],
+)
+
 bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
@@ -27,6 +35,8 @@ archive_override(
     strip_prefix = "gazelle_rs-1.5.0",
     urls = ["https://github.com/perplexityai/gazelle_rs/releases/download/v1.5.0/gazelle_rs-v1.5.0.tar.gz"],
 )
+
+bazel_dep(name = "rules_python_gazelle_plugin", version = "2.4.2", dev_dependency = True)
 
 single_version_override(
     module_name = "rules_rs",

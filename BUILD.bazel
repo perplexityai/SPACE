@@ -1,10 +1,13 @@
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+load("@pip//:requirements.bzl", "all_whl_requirements")
+load("@rules_python_gazelle_plugin//manifest:defs.bzl", "gazelle_python_manifest")
+load("@rules_python_gazelle_plugin//modules_mapping:def.bzl", "modules_mapping")
 
 # gazelle:exclude .cache
 # gazelle:exclude .venv
 # gazelle:exclude fuzz
 # gazelle:exclude infra
-# gazelle:exclude scripts
+# gazelle:exclude scripts/generate-env-contract.rs
 # gazelle:exclude target
 # gazelle:exclude ui/node_modules
 # gazelle:rust_edition 2024
@@ -16,11 +19,32 @@ load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 # gazelle:map_kind rust_binary space_rust_binary //bazel:rust.bzl
 # gazelle:map_kind rust_proc_macro space_rust_proc_macro //bazel:rust.bzl
 # gazelle:map_kind rust_test space_rust_test //bazel:rust.bzl
+# gazelle:python_generation_mode off
+# gazelle:python_manifest_file_name gazelle_python.yaml
+# gazelle:python_skip_empty_init true
+# gazelle:map_kind py_test space_py_test //bazel:pytest.bzl
+
+modules_mapping(
+    name = "python_modules_mapping",
+    exclude_patterns = [
+        "^_|(\\._)+",
+    ],
+    wheels = all_whl_requirements,
+)
+
+gazelle_python_manifest(
+    name = "gazelle_python_manifest",
+    lockfiles = "//bazel:requirements_test.txt",
+    modules_mapping = ":python_modules_mapping",
+    pip_repository_name = "pip",
+    tags = ["dependencies"],
+)
 
 gazelle_binary(
     name = "gazelle_bin",
     languages = [
         "@gazelle//language/go",
+        "@gazelle_py//py",
         "@gazelle_rs//rs",
     ],
 )
@@ -225,5 +249,71 @@ alias(
 alias(
     name = "spaced-svc",
     actual = "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    visibility = ["//visibility:public"],
+)
+
+_WORKSPACE_CRATE_SOURCES = [
+    "//" + pkg + ":crate_sources"
+    for pkg in subpackages(
+        include = ["crates/**"],
+        exclude = ["crates/l40_api/sandbox/pod/fixtures"],
+    )
+]
+
+filegroup(
+    name = "repo_test_files",
+    srcs = glob(
+        [
+            ".agents/**",
+            ".cargo/**",
+            ".claude-plugin/**",
+            ".github/**",
+            "ci/**",
+            "db/**",
+            "docker/**",
+            "examples/**",
+            "infra/**",
+            "proto/**",
+            "scripts/**",
+            "supply-chain/**",
+            "templates/**",
+        ],
+        exclude = [
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+            "**/.env",
+            "**/.env.*",
+            "**/*.env",
+            "**/*.local.*",
+            "infra/space/observability/charts/*/charts/**",
+        ],
+    ) + [
+        ".dockerignore",
+        "ARCHITECTURE.toml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "Tiltfile",
+        "architecture-baseline.toml",
+        "pyproject.toml",
+        "rust-toolchain.toml",
+        "uv.lock",
+        "//ci/scripts:srcs",
+        "//crates/l40_api/build/mgr/engine:scripts/build-seed.sh",
+        "//crates/l40_api/node/mgr/server:src/fixtures/live_inbound_reply_chain.json",
+        "//docs:srcs",
+        "//scripts/console-loop:srcs",
+        "//scripts/tests:srcs",
+        "//space_smoke:srcs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "repo_test_inputs",
+    srcs = _WORKSPACE_CRATE_SOURCES + [
+        ":repo_test_files",
+        "//shim:sources",
+    ],
     visibility = ["//visibility:public"],
 )

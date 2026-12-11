@@ -1,0 +1,50 @@
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel:pytest.bzl", "space_py_test")
+
+# gazelle:python_generation_mode package
+# gazelle:python_root
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "**/__pycache__/**",
+            "**/*.pyc",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "site",
+    srcs = [
+        "build.py",
+        "theme_assets.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "site_test",
+    srcs = ["test_build.py"],
+    data = ["//:repo_test_inputs"],
+    deps = [":site"],
+)
+
+py_binary(
+    name = "build",
+    srcs = ["build.py"],
+    main = "build.py",
+    visibility = ["//visibility:public"],
+    deps = [":site"],
+)
+
+py_binary(
+    name = "theme_assets",
+    srcs = ["theme_assets.py"],
+    main = "theme_assets.py",
+    visibility = ["//visibility:public"],
+    deps = [":site"],
+)

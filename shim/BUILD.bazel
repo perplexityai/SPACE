@@ -22,6 +22,18 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+filegroup(
+    name = "sources",
+    srcs = glob([
+        "**/*.go",
+        "testdata/**",
+    ]) + [
+        "go.mod",
+        "go.sum",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 go_library(
     name = "shim_lib",
     srcs = [

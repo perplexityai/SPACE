@@ -113,6 +113,20 @@ rust_error_policy_test = rule(
     },
 )
 
+def _register_crate_sources():
+    if native.package_name().startswith("crates/") and not native.existing_rule("crate_sources"):
+        native.filegroup(
+            name = "crate_sources",
+            srcs = ["Cargo.toml"] + native.glob(
+                [
+                    "**/*.rs",
+                    "**/*.sql",
+                ],
+                allow_empty = True,
+            ),
+            visibility = ["//:__pkg__"],
+        )
+
 def _emit_error_policy_test(name, visibility, srcs):
     rust_error_policy_test(
         name = name + "_error_policy_test",
@@ -162,7 +176,7 @@ def _test_impl(name, visibility, **kwargs):
         **_with_manifest_dir(kwargs, "rustc_env")
     )
 
-space_rust_library = macro(
+_space_rust_library = macro(
     inherit_attrs = _rust_library,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
@@ -171,7 +185,7 @@ space_rust_library = macro(
     implementation = _library_impl,
 )
 
-space_rust_binary = macro(
+_space_rust_binary = macro(
     inherit_attrs = _rust_binary,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
@@ -180,7 +194,7 @@ space_rust_binary = macro(
     implementation = _binary_impl,
 )
 
-space_rust_test = macro(
+_space_rust_test = macro(
     inherit_attrs = _rust_test,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
@@ -188,9 +202,22 @@ space_rust_test = macro(
     implementation = _test_impl,
 )
 
+def space_rust_library(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_library(name = name, **kwargs)
+
+def space_rust_binary(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_binary(name = name, **kwargs)
+
+def space_rust_test(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_test(name = name, **kwargs)
+
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
 # rule, so it cannot supply inherit_attrs to a symbolic macro.
 def space_rust_proc_macro(name, srcs, visibility = None, **kwargs):
+    _register_crate_sources()
     _emit_error_policy_test(name, visibility, srcs)
     _rust_proc_macro(
         name = name,

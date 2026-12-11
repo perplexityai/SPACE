@@ -1,0 +1,749 @@
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel:pytest.bzl", "space_py_test")
+
+# gazelle:python_generation_mode file
+# gazelle:python_test_file_pattern test_*.py
+# gazelle:python_root
+# gazelle:exclude lib
+# gazelle:exclude observability
+# gazelle:exclude smoke-webhook
+# gazelle:exclude populate-rollout-smoke.py
+# gazelle:exclude repro-ecw-timeout-rearm.py
+# gazelle:exclude smoke-ecw-byok-sandbox.py
+# gazelle:exclude smoke-ecw-reconnect-restore.py
+# gazelle:exclude test-credmgr-dek.py
+# gazelle:exclude test-ecw-sandbox.py
+# gazelle:exclude test-ecw-template-build-full.py
+# gazelle:exclude test-sandbox-egress-isolation.py
+# gazelle:exclude test-snapshot-s3-restore.py
+
+load("//bazel:sh_test.bzl", "space_sh_test")
+
+_JQ_SH_TESTS = {
+    "test-kind-up-restart.sh": True,
+}
+
+_PYTHON_SH_TESTS = {
+    "test-check-postgres-migrations-squawk.sh": True,
+    "test-kind-localhost-ports.sh": True,
+    "test-kind-rust-artifacts-mode.sh": True,
+    "test-kind-rust-artifacts-prebuilt.sh": True,
+    "test-kind-rust-artifacts-reuse.sh": True,
+    "test-kind-rust-input-key.sh": True,
+    "test-kind-rust-source-sync.sh": True,
+    "test-kind-stale-tilt-recovery.sh": True,
+}
+
+# Shell tests that inspect real files (not Bazel runfiles symlinks) via pathlib.is_symlink().
+_DEREF_SH_TESTS = {
+    "test-kind-rust-artifacts-prebuilt.sh": [
+        ".cargo",
+        "crates",
+        "db",
+        "docker",
+        "proto",
+        "scripts",
+        "templates",
+    ],
+    "test-kind-rust-input-key.sh": [
+        ".cargo",
+        "crates",
+        "db",
+        "docker",
+        "proto",
+        "scripts",
+        "templates",
+    ],
+}
+
+# Shell tests that inspect host /proc or process trees incompatible with linux-sandbox PID isolation.
+_NO_SANDBOX_SH_TESTS = {
+    "test-kind-localhost-ports.sh": True,
+    "test-kind-stale-tilt-recovery.sh": True,
+}
+
+_MODERATE_SH_TESTS = {
+    "test-check-sqlite-migrations-rollback.sh": True,
+    "test-kind-stale-tilt-recovery.sh": True,
+}
+
+# Scripts checked in without +x; invoked via `bash` instead of direct sh_test symlink.
+_NON_EXEC_SH_TESTS = {
+    "test-kind-build-cache.sh": True,
+    "test-kind-build-seed-lock.sh": True,
+    "test-seed-node-containerd.sh": True,
+    "test-stage-guest-kernel-ownership.sh": True,
+}
+
+# Shell tests requiring external host binaries (aws CLI, mksquashfs), network/uv cache,
+# or host-git-version-sensitive shallow-fetch fixtures.
+_EXTERNAL_SH_TESTS = {
+    "test-check-migration-versions.sh": True,
+    "test-check-postgres-migrations-isolated.sh": True,
+    "test-check-postgres-migrations-squawk.sh": True,
+    "test-seed-download-verification.sh": True,
+}
+
+[
+    space_sh_test(
+        name = src.removesuffix(".sh").replace("-", "_"),
+        timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
+        src = src,
+        data = ["//:repo_test_inputs"],
+        deref_subdirs = _DEREF_SH_TESTS.get(src),
+        non_executable = src in _NON_EXEC_SH_TESTS,
+        tags = (
+            [
+                "external",
+                "local",
+                "no-remote",
+            ] if src in _EXTERNAL_SH_TESTS else (
+                [
+                    "no-remote-exec",
+                    "no-sandbox",
+                ] if src in _NO_SANDBOX_SH_TESTS else []
+            )
+        ),
+        tools = ["@jq_linux_x86_64//file:jq"] if src in _JQ_SH_TESTS else None,
+        use_python_toolchain = src in _PYTHON_SH_TESTS,
+    )
+    for src in sorted(glob(["test-*.sh"]))
+]
+
+space_sh_test(
+    name = "migration_versions_test",
+    src = "//:scripts/check-migration-versions.sh",
+    data = [
+        "//:db_inputs",
+        "//:scripts/lib/migration-base.sh",
+    ],
+    # Invoke via `bash scripts/check-migration-versions.sh` so $0 resolves one
+    # level below the repo root rather than two levels down under scripts/tests/.
+    non_executable = True,
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "firewall_rules_postgres",
+    srcs = ["firewall_rules_postgres.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":required_test_deps",
+        "@pip//psycopg",
+    ],
+)
+
+py_library(
+    name = "guard_harness",
+    srcs = ["guard_harness.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "kind_chart_render",
+    srcs = ["kind_chart_render.py"],
+    visibility = ["//visibility:public"],
+    deps = ["@pip//pyyaml"],
+)
+
+py_library(
+    name = "required_test_deps",
+    srcs = ["required_test_deps.py"],
+    visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "test_bench_sbx_balloon_test",
+    timeout = "moderate",
+    srcs = ["test_bench_sbx_balloon.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_bench_sbx_xnode_test",
+    srcs = ["test_bench_sbx_xnode.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_bump_plugin_version_test",
+    srcs = ["test_bump_plugin_version.py"],
+    data = ["//:repo_test_inputs"],
+    explicit_deps = ["@pip//pyyaml"],
+)
+
+space_py_test(
+    name = "test_bundle_image_publishing_test",
+    srcs = ["test_bundle_image_publishing.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pyyaml"],
+)
+
+space_py_test(
+    name = "test_check_kind_exclusions_test",
+    srcs = ["test_check_kind_exclusions.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_check_postgres_partial_indexes_test",
+    srcs = ["test_check_postgres_partial_indexes.py"],
+    data = ["//:repo_test_inputs"],
+    explicit_deps = ["@pip//pglast"],
+)
+
+space_py_test(
+    name = "test_check_test_durations_test",
+    srcs = ["test_check_test_durations.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_cluster_chart_validate_test",
+    timeout = "moderate",
+    srcs = ["test_cluster_chart_validate.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
+    name = "test_ecw_reconnect_restore_smoke_test",
+    srcs = ["test_ecw_reconnect_restore_smoke.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_ecw_smoke_runtime_test",
+    srcs = ["test_ecw_smoke_runtime.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_env_test_hook_boundary_test",
+    srcs = ["test_env_test_hook_boundary.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_firewall_rules_pending_round_bound_test",
+    timeout = "moderate",
+    srcs = ["test_firewall_rules_pending_round_bound.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
+    name = "test_firewall_rules_pending_round_generation_test",
+    timeout = "moderate",
+    srcs = ["test_firewall_rules_pending_round_generation.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
+    name = "test_firewall_rules_rollout_slot_test",
+    timeout = "moderate",
+    srcs = ["test_firewall_rules_rollout_slot.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        ":required_test_deps",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
+    name = "test_first_sandbox_example_test",
+    srcs = ["test_first_sandbox_example.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_kind_control_plane_ha_test",
+    timeout = "moderate",
+    srcs = ["test_kind_control_plane_ha.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [":kind_chart_render"],
+)
+
+space_py_test(
+    name = "test_kind_data_plane_native_files_test",
+    timeout = "moderate",
+    srcs = ["test_kind_data_plane_native_files.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_kind_datadog_backend_test",
+    timeout = "moderate",
+    srcs = ["test_kind_datadog_backend.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+    ],
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
+    name = "test_kind_datadog_evidence_test",
+    timeout = "moderate",
+    srcs = ["test_kind_datadog_evidence.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_kind_host_paths_test",
+    srcs = ["test_kind_host_paths.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pyyaml"],
+)
+
+space_py_test(
+    name = "test_kind_image_provenance_test",
+    srcs = ["test_kind_image_provenance.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_kind_known_egress_chart_test",
+    timeout = "moderate",
+    srcs = ["test_kind_known_egress_chart.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [":kind_chart_render"],
+)
+
+space_py_test(
+    name = "test_kind_load_image_test",
+    srcs = ["test_kind_load_image.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_kind_node_service_env_test",
+    timeout = "moderate",
+    srcs = ["test_kind_node_service_env.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_kind_observability_helpers_test",
+    srcs = ["test_kind_observability_helpers.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_kind_parallel_report_test",
+    srcs = ["test_kind_parallel_report.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_kind_prune_superseded_images_test",
+    srcs = ["test_kind_prune_superseded_images.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_kind_registry_cache_test",
+    srcs = ["test_kind_registry_cache.py"],
+    data = ["//:repo_test_inputs"],
+    env = {"BAZEL_SHORT_PYTHON_EXECUTABLE": "1"},
+)
+
+space_py_test(
+    name = "test_kind_rust_artifact_handoff_test",
+    srcs = ["test_kind_rust_artifact_handoff.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_kind_sandbox_namespace_rbac_test",
+    timeout = "moderate",
+    srcs = ["test_kind_sandbox_namespace_rbac.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [":kind_chart_render"],
+)
+
+space_py_test(
+    name = "test_kind_telemetry_config_test",
+    timeout = "moderate",
+    srcs = ["test_kind_telemetry_config.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+    },
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_move_crates_test",
+    timeout = "moderate",
+    srcs = ["test_move_crates.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "@rules_rust//rust/toolchain:current_rustfmt_files",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": ":".join([
+            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
+        ]),
+    },
+    deps = [
+        ":required_test_deps",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_netgtw_reply_rule_audit_test",
+    srcs = ["test_netgtw_reply_rule_audit.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_node_manager_runtime_supervisor_test",
+    srcs = ["test_node_manager_runtime_supervisor.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_node_selector_extras_smoke_test",
+    srcs = ["test_node_selector_extras_smoke.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_observability_vendor_boundary_test",
+    srcs = ["test_observability_vendor_boundary.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_package_cache_test",
+    srcs = ["test_package_cache.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_prune_cluster_artifacts_test",
+    timeout = "moderate",
+    srcs = ["test_prune_cluster_artifacts.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [":required_test_deps"],
+)
+
+space_py_test(
+    name = "test_pull_ci_reuse_test",
+    srcs = ["test_pull_ci_reuse.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_reclaim_backed_btrfs_send_streams_test",
+    srcs = ["test_reclaim_backed_btrfs_send_streams.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_rollout_mng_test",
+    srcs = ["test_rollout_mng.py"],
+    data = ["//:repo_test_inputs"],
+    explicit_deps = [
+        "@pip//boto3",
+        "@pip//requests",
+    ],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_runtime_environment_states_memory_retired_test",
+    timeout = "moderate",
+    srcs = ["test_runtime_environment_states_memory_retired.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
+    name = "test_rust_artifact_inputs_test",
+    timeout = "moderate",
+    srcs = ["test_rust_artifact_inputs.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "@rules_rust//rust/toolchain:current_rustfmt_files",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": ":".join([
+            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
+        ]),
+    },
+    deps = [
+        ":required_test_deps",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_sandbox_runtime_upgrade_dispatches_test",
+    timeout = "moderate",
+    srcs = ["test_sandbox_runtime_upgrade_dispatches.py"],
+    data = ["//:repo_test_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
+    name = "test_sccache_snapshot_test",
+    srcs = ["test_sccache_snapshot.py"],
+    data = ["//:repo_test_inputs"],
+)
+
+space_py_test(
+    name = "test_space_cluster_smoke_test",
+    srcs = ["test_space_cluster_smoke.py"],
+    data = ["//:repo_test_inputs"],
+    explicit_deps = [
+        "@pip//grpcio",
+        "@pip//opentelemetry_api",
+        "@pip//opentelemetry_exporter_otlp_proto_grpc",
+        "@pip//opentelemetry_proto",
+        "@pip//opentelemetry_sdk",
+    ],
+    deps = [
+        "@pip//grpcio",
+        "@pip//opentelemetry_proto",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_space_observability_chart_test",
+    timeout = "moderate",
+    srcs = ["test_space_observability_chart.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+        "BAZEL_WRITABLE_SUBDIRS": "infra:scripts",
+    },
+    deps = [
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
+    name = "test_space_observability_node_wiring_test",
+    timeout = "moderate",
+    srcs = ["test_space_observability_node_wiring.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@helm_linux_x86_64//:helm",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
+        "BAZEL_WRITABLE_SUBDIRS": "infra:scripts",
+    },
+    deps = [
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
+    name = "test_split_rust_module_test",
+    timeout = "moderate",
+    srcs = ["test_split_rust_module.py"],
+    data = [
+        "//:repo_test_inputs",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "@rules_rust//rust/toolchain:current_rustfmt_files",
+    ],
+    env = {
+        "BAZEL_TEST_TOOL_BINS": ":".join([
+            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
+            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
+        ]),
+    },
+    deps = [
+        ":required_test_deps",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_template_recipe_build_smoke_test",
+    srcs = ["test_template_recipe_build_smoke.py"],
+    data = ["//:repo_test_inputs"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
+    name = "test_trace_parity_test",
+    srcs = ["test_trace_parity.py"],
+    data = ["//:repo_test_inputs"],
+)

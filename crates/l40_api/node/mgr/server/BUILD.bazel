@@ -745,3 +745,8 @@ space_rust_binary(
         "@crates//:tokio-util-0.7.19",
     ],
 )
+
+exports_files(
+    ["src/fixtures/live_inbound_reply_chain.json"],
+    visibility = ["//:__pkg__"],
+)
