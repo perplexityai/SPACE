@@ -19497,6 +19497,35 @@ pub(crate) mod service_tests {
             .into_inner();
         assert_eq!(response.sandbox_id, sandbox_id);
 
+        // Matching execution_generation with omitted activation_attempt_id reattaches
+        // without comparing a freshly generated attempt UUID.
+        let mut omitted_attempt = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
+        omitted_attempt.expected_local_artifact_id = Some(pin.clone());
+        omitted_attempt.route_identity = Some(crate::proto::SpaceApiRouteIdentity {
+            execution_generation: Some(7),
+            ..Default::default()
+        });
+        let response = service
+            .start_sandbox(omitted_attempt, false)
+            .await
+            .expect("pinned retry with omitted attempt ID should reattach on matching generation")
+            .into_inner();
+        assert_eq!(response.sandbox_id, sandbox_id);
+
+        // Explicitly different activation_attempt_id is refused.
+        let mut different_attempt = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
+        different_attempt.expected_local_artifact_id = Some(pin.clone());
+        different_attempt.route_identity = Some(crate::proto::SpaceApiRouteIdentity {
+            execution_generation: Some(7),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new().to_string()),
+            ..Default::default()
+        });
+        let err = service
+            .start_sandbox(different_attempt, false)
+            .await
+            .expect_err("explicitly different activation_attempt_id must not reattach");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
         // Mismatched execution_generation is refused.
         let mut mismatched = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
         mismatched.expected_local_artifact_id = Some(pin.clone());
