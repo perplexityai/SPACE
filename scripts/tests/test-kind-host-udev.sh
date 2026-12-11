@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise host-udev-mask.sh --check on scratch rule trees (HOST_UDEV_MASK_ROOT)
+# Exercise host-udev-mask.sh --check on scratch rule trees (--test-root)
 # and the bring-up's kind_stack_assert_host_udev with the check and sudo
 # stubbed; never touch the host's udev rules.
 #   1. --check exits 0 when every rule that runs pvscan or mdadm is masked and
@@ -12,10 +12,10 @@
 #      can search; an active rule above it still exits 1, and a link to a path
 #      that does not exist reads as missing.
 #   3. The bring-up passes 0 and refuses 1, even with
-#      SPACE_KIND_HOST_UDEV_CHECKED=1. It accepts the variable for 3, and for
-#      4 only when it could not rerun the check as root; with passwordless
-#      sudo it reruns 4 as root and takes that result, and a sudo that refuses
-#      the command leaves 4 as it was.
+#      SPACE_KIND_HOST_UDEV_CHECKED=1. With passwordless sudo it reruns 3 and
+#      4 as root and takes that result; a sudo that refuses the command leaves
+#      the status as it was. It accepts the variable for 3, and for 4 only
+#      when it could not rerun the check as root.
 # shellcheck disable=SC2016  # udev rule text and bash -c bodies are literal
 set -euo pipefail
 if [[ "$(uname -s)" != Linux ]]; then
@@ -39,7 +39,7 @@ fi
 
 check() {
     local rc=0
-    HOST_UDEV_MASK_ROOT="$1" bash "$script" --check >/dev/null 2>&1 || rc=$?
+    bash "$script" --check --test-root "$1" >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
 }
 tree() {
@@ -69,6 +69,9 @@ expect 1 "$root" "mdadm call continued across a comment line"
 root="$(tree comment)"
 printf '# pvscan used to run here \\\nSUBSYSTEM=="block", ENV{X}="1"\n' >"$root/usr/lib/udev/rules.d/62-comment.rules"
 expect 0 "$root" "pvscan only in a comment ending in a backslash"
+rc=0
+bash "$script" --test-root "$root" >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || fail "--test-root without --check: exited $rc, want 2 (usage)"
 
 # 2. Unreadable paths; root reads every file, so these need another user.
 if (( EUID != 0 )); then
@@ -169,6 +172,8 @@ if (( EUID != 0 )); then
     bring_up pass "unreadable rule, root rerun passes" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=0
     bring_up refuse "unreadable rule, root rerun finds an active rule" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=1 "$attest"
     bring_up refuse "unreadable rule, root rerun incomplete" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=4 "$attest"
+    bring_up pass "udev daemon hidden from the user, root rerun passes" STUB_RC=3 STUB_SUDO=run STUB_ROOT_RC=0
+    bring_up refuse "udev daemon hidden from the user, root rerun incomplete" STUB_RC=3 STUB_SUDO=run STUB_ROOT_RC=4 "$attest"
 else
     bring_up refuse "incomplete root scan, attested" STUB_RC=4 "$attest"
 fi

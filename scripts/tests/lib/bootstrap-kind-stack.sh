@@ -155,10 +155,11 @@ kind_stack_assert_host_udev() {
     else
         bash "$script" --check || rc=$?
         # Exit 4: a rule or rule directory only root can read, such as netplan's.
-        # With passwordless sudo, check again as root and take that result. The
-        # wrapper prints the check's own exit code, so a sudo that refuses the
-        # command leaves rc as it was.
-        if (( rc == 4 && EUID != 0 )); then
+        # Exit 3: no udev daemon visible, which on a /proc mounted with hidepid
+        # only root may see. With passwordless sudo, check again as root and take
+        # that result. The wrapper prints the check's own exit code, so a sudo
+        # that refuses the command leaves rc as it was.
+        if (( (rc == 3 || rc == 4) && EUID != 0 )); then
             root_rc="$(sudo -n bash -c 'bash "$1" --check >&2; echo "$?"' _ "$script")" || root_rc=""
             [[ "$root_rc" =~ ^[0-9]+$ ]] && rc=$root_rc || root_rc=""
         fi

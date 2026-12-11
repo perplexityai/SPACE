@@ -31,9 +31,17 @@
 # runs SPACE.
 set -euo pipefail
 
-# Test hook: with --check, read the rule directories under this scratch root
-# and skip the udev daemon check, which reads the real /proc.
-root="${HOST_UDEV_MASK_ROOT:-}"
+# Test hook: --check --test-root DIR reads the rule directories under a scratch
+# DIR and skips the udev daemon check, which reads the real /proc. It is an
+# argument, not an environment variable, so a caller's environment cannot
+# point a real check at a scratch tree.
+root=""
+if [[ "${1:-}" == --check && "${2:-}" == --test-root && $# -eq 3 ]]; then
+  root="$3"
+elif (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --check ]]; then
+  printf 'usage: %s [--check]\n' "${0##*/}" >&2
+  exit 2
+fi
 
 # udev reads each rule name from the first of these directories that has it.
 dirs=("$root/etc/udev/rules.d" "$root/run/udev/rules.d" "$root/usr/local/lib/udev/rules.d" "$root/usr/lib/udev/rules.d" "$root/lib/udev/rules.d")
@@ -138,18 +146,6 @@ same_rules_as_udevd() {
   return 1
 }
 
-case "${1:-}" in
-  "" | --check) ;;
-  *)
-    printf 'usage: %s [--check]\n' "${0##*/}" >&2
-    exit 2
-    ;;
-esac
-
-if [[ -n "$root" && "${1:-}" != --check ]]; then
-  echo "HOST_UDEV_MASK_ROOT is a test hook for --check only." >&2
-  exit 2
-fi
 if [[ -z "$root" ]] && ! same_rules_as_udevd; then
   echo "No udev daemon reading these rule directories is visible here, so the rules that apply are another host's or mount namespace's; run this on the host whose kernel runs SPACE." >&2
   exit 3
