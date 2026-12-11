@@ -730,8 +730,7 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     assert_eq!(pending["pending_retirement"], true);
 
     mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
-    let sp = ctx.state_path.to_str().unwrap();
-    let snap = upgrade_cmd_with_state(&format!("guards snapshot --state-file {sp}"), None);
+    let snap = upgrade_cmd_with_state("guards snapshot", Some(&ctx.state_path));
     ctx.client.runtime_command(snap).await.unwrap();
     let snapped = &ctx.read_state()["saved_warm_pools"][0];
     assert_eq!(snapped["enabled"], true);
@@ -740,7 +739,7 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     assert!(snapped.get("pending_retirement").is_none());
     assert_eq!(snapped["replacement_twin_pool_id"], P_TWIN);
 
-    let restore = upgrade_cmd_with_state(&format!("guards restore-pools --state-file {sp}"), None);
+    let restore = upgrade_cmd_with_state("guards restore-pools", Some(&ctx.state_path));
     ctx.client.runtime_command(restore).await.unwrap();
     let restored = mock.lock().await.put_pools.clone();
     let src_put = restored
@@ -756,8 +755,7 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     mock2.lock().await.retire_status = Some(StatusCode::INTERNAL_SERVER_ERROR);
     let _ = ctx2.err("retire-warm-pools").await;
     mock2.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, false, (7, 0, 0));
-    let sp2 = ctx2.state_path.to_str().unwrap();
-    let snap2 = upgrade_cmd_with_state(&format!("guards snapshot --state-file {sp2}"), None);
+    let snap2 = upgrade_cmd_with_state("guards snapshot", Some(&ctx2.state_path));
     ctx2.client.runtime_command(snap2).await.unwrap();
     let snapped2 = &ctx2.read_state()["saved_warm_pools"][0];
     assert_eq!(snapped2["enabled"], false);
@@ -765,8 +763,7 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     assert!(snapped2.get("retired").is_none());
     assert!(snapped2.get("pending_retirement").is_none());
     assert_eq!(snapped2["replacement_twin_pool_id"], P_TWIN);
-    let restore2 =
-        upgrade_cmd_with_state(&format!("guards restore-pools --state-file {sp2}"), None);
+    let restore2 = upgrade_cmd_with_state("guards restore-pools", Some(&ctx2.state_path));
     ctx2.client.runtime_command(restore2).await.unwrap();
     let src_put2 = mock2
         .lock()

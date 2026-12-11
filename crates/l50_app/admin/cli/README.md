@@ -153,10 +153,12 @@ checked here.
 `runtime upgrade retire-warm-pools` checks that each enabled pre-upgrade manual
 warm-pool config has an enabled, ready target twin (`--allow-twinless-disable`
 overrides missing, zero-capacity, or unready twins on verified source pools),
-saves pre-retirement sizing in `saved_warm_pools`, calls non-cascading
+saves pre-retirement sizing in `saved_warm_pools` for new journal entries (while
+preserving sizing already captured by `guards snapshot`), calls non-cascading
 `POST /admin/api/v1/warm-pools/{id}:retire` (failing closed on HTTP `405` rather
 than cascading `DELETE`), and polls until disabled warm slots drain to `0`
-(`--skip-drain-gate` skips polling). `--dry-run` mutates neither the cluster nor
+(`--skip-drain-gate` skips polling). `--timeout` bounds network operations, not
+local state-file durability sync. `--dry-run` mutates neither the cluster nor
 disk.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
