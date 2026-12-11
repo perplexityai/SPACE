@@ -278,4 +278,5 @@ py_test(
         "//docker:BUILD.bazel",
     ],
     main = "verify_main_ci_artifacts.py",
+    deps = ["@pip//pyyaml"],
 )

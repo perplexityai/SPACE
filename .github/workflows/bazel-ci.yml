@@ -140,9 +140,8 @@ jobs:
     # Non-blocking during the Bazel shadow CI rollout while verifying Main CI
     # artifact parity; remove once Bazel replaces artifact-ci.yml builds.
     continue-on-error: true
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_READ_ONLY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,10 +151,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel test --config=ci --stamp --build_tests_only=false --test_output=errors \
+          bazel test --config=ci --config=release --build_tests_only=false --test_output=errors \
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test
-          bazel build --stamp //bazel:main_ci_artifacts
+          bazel build --config=release //bazel:main_ci_artifacts
 
   postgres-migration-guard:
     name: Bazel shadow live Postgres migration guard

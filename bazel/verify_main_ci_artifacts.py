@@ -14,8 +14,9 @@ from __future__ import annotations
 import argparse
 import ast
 from pathlib import Path
-import re
 import sys
+
+import yaml
 
 # Mapping from `artifact-ci.yml` bundle_images matrix feature name to the
 # corresponding Bazel OCI target name in `docker/BUILD.bazel`.
@@ -33,10 +34,31 @@ NON_BAZEL_FEATURES = {"ui"}
 
 
 def parse_artifact_ci_features(artifact_ci: Path) -> set[str]:
-    text = artifact_ci.read_text(encoding="utf-8")
-    features = set(re.findall(r"^\s*-\s+feature:\s*([a-z0-9-]+)\s*$", text, re.MULTILINE))
-    if not features:
-        raise ValueError(f"Found no matrix features in {artifact_ci}")
+    data = yaml.safe_load(artifact_ci.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{artifact_ci}: expected top-level YAML mapping")
+    include = (
+        data.get("jobs", {})
+        .get("bundle_images", {})
+        .get("strategy", {})
+        .get("matrix", {})
+        .get("include")
+    )
+    if not isinstance(include, list) or not include:
+        raise ValueError(
+            f"{artifact_ci}: missing jobs.bundle_images.strategy.matrix.include list"
+        )
+    features: set[str] = set()
+    for idx, entry in enumerate(include):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("feature"), str)
+            or not entry["feature"].strip()
+        ):
+            raise ValueError(
+                f"{artifact_ci}: matrix include entry {idx} missing non-empty string 'feature'"
+            )
+        features.add(entry["feature"].strip())
     return features
 
 
