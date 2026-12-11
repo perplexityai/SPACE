@@ -1,26 +1,23 @@
 //! Shared runtime-node policy-lag evaluation and Admin API fence-gap
 //! classification used by `runtime upgrade block` and `watch-population`.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    time::Duration,
-};
-
-use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
-use jiff::Timestamp;
-use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_node_drain::V2DrainPhase;
-use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeManagedBy, NodeRole};
-use serde::Serialize;
-use uuid::Uuid;
-
 use super::{
     CliError, NodeConformance, NodeInventoryEntry, NodeInventorySnapshot, NodeIssue,
     NodeStatusTiming, PolicyEnvironmentState, UpgradeNodePage, UpgradeNodeStatus, UpgradePolicy,
     describe_legacy, opt_env, render_output, unhealthy_node_status_reason,
 };
 use crate::runtime::short_ref;
+use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
+use jiff::Timestamp;
+use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_node_drain::V2DrainPhase;
+use pplx_space_node_model::{NodeDrain, NodeDrainPhase, NodeManagedBy, NodeRole};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    time::Duration,
+};
+use uuid::Uuid;
 /// How far the Admin API can fence a runtime node that hasn't enforced a
 /// narrowing policy change yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -29,6 +26,7 @@ pub(super) enum LaggingNodeFenceStatus {
     DrainedOrTerminating,
     EvacuatingDrainActive,
     V2DrainSealedHolding,
+    V2DrainHoldExpiredAwaitingEvacuation,
     V2DrainPendingSeal,
     V2UndrainCancelling,
     CordonedOnly,
@@ -43,6 +41,9 @@ impl LaggingNodeFenceStatus {
             Self::DrainedOrTerminating => "drained_or_terminating",
             Self::EvacuatingDrainActive => "evacuating_drain_active",
             Self::V2DrainSealedHolding => "v2_drain_sealed_holding",
+            Self::V2DrainHoldExpiredAwaitingEvacuation => {
+                "v2_drain_hold_expired_awaiting_evacuation"
+            }
             Self::V2DrainPendingSeal => "v2_drain_pending_seal",
             Self::V2UndrainCancelling => "v2_undrain_cancelling",
             Self::CordonedOnly => "cordoned_only",
@@ -57,6 +58,9 @@ impl LaggingNodeFenceStatus {
             (Self::DrainedOrTerminating | Self::EvacuatingDrainActive, _) => None,
             (Self::V2DrainSealedHolding, _) => Some(
                 "v2 drain is sealed (refuses new activations), but its hold window is still open and resident VMs remain running until the deadline passes or the hold is shortened",
+            ),
+            (Self::V2DrainHoldExpiredAwaitingEvacuation, _) => Some(
+                "v2 drain hold deadline has expired, but the last worker report still shows wait=hold; awaiting updated evacuation evidence",
             ),
             (Self::V2DrainPendingSeal, _) => Some(
                 "v2 drain is recorded in Postgres (`drain_engine=v2`, `drain_phase=draining`), but the node hasn't reported its activation seal yet (`drain.reported_at` unset)",
@@ -228,13 +232,15 @@ fn classify_fence_status(
             phase: V2DrainPhase::Draining,
         }) => match entry.drain.as_ref() {
             Some(d) if d.reported_at.is_some() => {
-                let holding = d.pending.iter().any(|p| p.wait == "hold")
-                    || d.deadline
-                        .as_deref()
-                        .and_then(|ts| ts.parse::<Timestamp>().ok())
-                        .is_some_and(|dl| dl > now);
-                if holding {
+                let dl = d
+                    .deadline
+                    .as_deref()
+                    .and_then(|ts| ts.parse::<Timestamp>().ok());
+                let wait_hold = d.pending.iter().any(|p| p.wait == "hold");
+                if dl.is_some_and(|t| t > now) || (dl.is_none() && wait_hold) {
                     LaggingNodeFenceStatus::V2DrainSealedHolding
+                } else if wait_hold {
+                    LaggingNodeFenceStatus::V2DrainHoldExpiredAwaitingEvacuation
                 } else {
                     LaggingNodeFenceStatus::EvacuatingDrainActive
                 }
@@ -406,7 +412,6 @@ fn node_lag_reason(
         )
     })
 }
-
 pub(super) fn collect_node_scan_consistency_failures(
     nodes: &BlockNodesSummary,
     command_name: &str,
@@ -489,6 +494,17 @@ pub(super) async fn poll_until_deadline<T, F: Future<Output = Result<T, CliError
         Err(_) => Ok(None),
     }
 }
+pub(super) async fn sleep_until_next_poll(
+    deadline: tokio::time::Instant,
+    poll_interval: Duration,
+) -> bool {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let wait = rem.min(poll_interval);
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    rem <= poll_interval
+}
 pub(super) fn finish_upgrade_gate<T: Serialize>(
     report: &T,
     ok: bool,
@@ -521,7 +537,6 @@ pub(super) fn append_titled_list(out: &mut String, title: &str, items: &[String]
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum BlockEnvironmentOutcome {
@@ -533,7 +548,6 @@ pub(super) enum BlockEnvironmentOutcome {
     RequiresStrand,
     Failed,
 }
-
 impl BlockEnvironmentOutcome {
     pub(super) const fn as_str(self) -> &'static str {
         match self {

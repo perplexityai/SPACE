@@ -1,26 +1,21 @@
 use super::{CliError, lagging::LaggingNodeFenceStatus};
-use crate::runtime::{
-    tests::{E0, E1, with_server},
-    upgrade::tests::{BUILDER_B, CLUSTER_A, E2, WORKER_A, run_gate_raw, run_raw},
-};
+use crate::runtime::tests::{E0, E1, with_server};
+use crate::runtime::upgrade::tests::{BUILDER_B, CLUSTER_A, E2, WORKER_A, run_gate_raw, run_raw};
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 use tokio::sync::Mutex;
-
 const WORKER_C: &str = "01900000-0000-7000-8000-00000000001c";
 const WORKER_D: &str = "01900000-0000-7000-8000-00000000001d";
 const DIRECT_W: &str = "01900000-0000-7000-8000-00000000002d";
@@ -53,7 +48,6 @@ struct MockNode {
     current: bool,
     allowed: Vec<&'static str>,
 }
-
 impl MockNode {
     fn worker(id: &'static str, current: bool, applied_gen: u64) -> Self {
         let allowed = if current { vec![E1] } else { vec![E0, E1] };
@@ -68,20 +62,17 @@ impl MockNode {
             ..Default::default()
         }
     }
-
     fn enforced(&self) -> Value {
         json!({"allowed_environment_references": self.allowed, "default_environment_reference": E1, "legacy_unbound_allowed": false, "applied_generation": self.applied_gen})
     }
     fn inv(&self) -> Value {
         json!({"id": self.id, "role": self.role, "managed_by": self.managed_by, "cordoned": self.cordoned, "drain_phase": self.drain_phase, "drain_mode": self.drain_mode, "drain_engine": self.drain_engine, "drain": self.drain_info, "status": {"observed_at": OBS_AT, "stale_after": STALE_AT, "reachable": true, "execution_inventory": {"status": "complete", "policy": self.enforced(), "policy_received_at": OBS_AT}}})
     }
-
     fn status(&self) -> Value {
         let c = if self.current { "conforms" } else { "diverges" };
         json!({"node_id": self.id, "name": self.id, "role": self.role, "substrate_node_id": null, "status_fresh": true, "policy_received_at": OBS_AT, "enforced": self.enforced(), "applied_generation": self.applied_gen, "applied_current": self.current, "conformance": c})
     }
 }
-
 #[derive(Default)]
 struct BlockMock {
     e0_state: &'static str,
@@ -102,7 +93,6 @@ struct BlockMock {
     puts: usize,
     cordons: Vec<String>,
 }
-
 fn block_router(state: SharedMock) -> Router {
     Router::new()
         .route("/admin/api/v1/cluster", get(|State(m): State<SharedMock>| async move {
@@ -175,11 +165,10 @@ fn block_router(state: SharedMock) -> Router {
         }))
         .with_state(state)
 }
-
 #[tokio::test]
 async fn watch_population_polling_and_timeouts() {
-    let (polls, slow_c, pop_in) = (
-        Arc::new(AtomicUsize::new(0)),
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (slow_c, pop_in) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
@@ -223,7 +212,6 @@ async fn watch_population_polling_and_timeouts() {
         assert!(matches!(run_raw(&c, &wp("--timeout 1s")).await.unwrap_err(), CliError::Transport(ref m) if m.contains("before initial cluster lookup completed")));
     }).await;
 }
-
 #[cfg(unix)]
 #[tokio::test]
 async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
@@ -242,7 +230,6 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
     with_server(block_router(Arc::clone(&mock)), |c| async move {
         let blk = |x: &str| format!("block --environment {E0} --state-file {sf} {x}");
         let base = format!("--target {E1} --strand --wait-timeout 0s --reason cve --json");
-
         let (dry, _) = run_gate_raw(&c, &blk(&format!("--target {E1} --reason cve --dry-run --json"))).await;
         assert!(dry["contained"] == false && dry["environments"][0]["outcome"] == "requires_strand" && mock.lock().await.puts == 0 && !std::path::Path::new(&sf).exists());
         { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current) = (Some(E0), 3, false); }

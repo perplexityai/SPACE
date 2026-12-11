@@ -1,13 +1,5 @@
 //! `space-admin-cli runtime upgrade block`: 0-day environment policy blocking,
 //! pre-mutation rollback state capture, and runtime-node convergence tracking.
-
-use std::{path::PathBuf, time::Duration};
-
-use futures_util::StreamExt;
-use pplx_space_execution_spec::EnvironmentReference;
-use serde::Deserialize;
-use uuid::Uuid;
-
 use super::{
     ADMIN_API_PREFIX, AdminClient, CliError, ClusterIdentity, PolicyEnvironmentState,
     PopulationSummary, UpgradePolicy, UpgradePopulation, UpgradeState, UpgradeStateStore,
@@ -23,7 +15,11 @@ use crate::{
     admin_client::action_url,
     runtime::{Paged, decode, runtime_environments_url, with_query},
 };
-
+use futures_util::StreamExt;
+use pplx_space_execution_spec::EnvironmentReference;
+use serde::Deserialize;
+use std::{path::PathBuf, time::Duration};
+use uuid::Uuid;
 mod render;
 use render::{
     BlockEnvironmentPlan, BlockReport, BlockStateCaptureSummary, UnattributedPopulationSummary,
@@ -333,6 +329,15 @@ impl AdminClient {
             warnings.push(msg.clone());
             gate_failures.push(msg);
         };
+        if args.dry_run
+            && let Some(lp) = live_policy.as_ref()
+            && lp.generation != expected_generation
+        {
+            push_warn_fail(format!(
+                "dry-run preview policy generation changed from {expected_generation} to {}; retry to re-evaluate strand requirements",
+                lp.generation
+            ));
+        }
         if args.cordon_lagging
             && has_confirmed_blocks
             && !confirmed_blocked.is_empty()
@@ -407,14 +412,18 @@ impl AdminClient {
             gate_failures,
         };
         let count = report.gate_failures.len();
-        let plural = if count == 1 { "" } else { "s" };
         finish_upgrade_gate(
             &report,
             report.contained,
             args.report_only,
             args.json,
             render_block_report,
-            || format!("runtime upgrade block incomplete: {count} gate failure{plural}"),
+            || {
+                format!(
+                    "runtime upgrade block incomplete: {count} gate failure{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            },
         )
     }
     async fn fetch_unfinished_campaigns(&self) -> Result<Vec<UnfinishedCampaign>, CliError> {
@@ -483,7 +492,8 @@ impl AdminClient {
                 first_write = false;
             }
             match res {
-                Ok((_, BlockEnvironmentOutcome::RequiresStrand)) => {
+                Ok((_, prev_state, BlockEnvironmentOutcome::RequiresStrand)) => {
+                    plan.previous_state = prev_state;
                     plan.requires_strand = true;
                     plan.outcome = BlockEnvironmentOutcome::RequiresStrand;
                     let msg = format!(
@@ -498,8 +508,9 @@ impl AdminClient {
                     );
                     break;
                 }
-                Ok((generation, outcome)) => {
+                Ok((generation, prev_state, outcome)) => {
                     latest_gen = generation;
+                    plan.previous_state = prev_state;
                     plan.applied_generation = Some(generation);
                     plan.requires_strand |= outcome == BlockEnvironmentOutcome::BlockedWithStrand;
                     plan.outcome = outcome;
@@ -551,12 +562,13 @@ impl AdminClient {
         mut refresh_baseline: Option<&mut BaselineHandle<'_>>,
         put_sent: &mut bool,
         put_attempted: &mut bool,
-    ) -> Result<(u64, BlockEnvironmentOutcome), CliError> {
+    ) -> Result<(u64, Option<PolicyEnvironmentState>, BlockEnvironmentOutcome), CliError> {
         for attempt in 0..=MAX_STALE_POLICY_RETRIES {
             let current = match (attempt, seeded_policy) {
                 (0, Some(p)) => p.clone(),
                 _ => self.fetch_upgrade_policy().await?,
             };
+            let prev_state = current.entry(environment).map(|e| e.state);
             if (attempt > 0 || seeded_policy.is_none())
                 && !*put_sent
                 && let Some((doc, store, lock)) = refresh_baseline.as_deref_mut()
@@ -574,25 +586,35 @@ impl AdminClient {
             validate_active_target_default(target, &current, "blocking")
                 .map_err(CliError::Argument)?;
             if is_blocked(&current, environment) {
-                return Ok((current.generation, BlockEnvironmentOutcome::AlreadyBlocked));
+                return Ok((
+                    current.generation,
+                    prev_state,
+                    BlockEnvironmentOutcome::AlreadyBlocked,
+                ));
             }
             if attempt > 0 && !send_strand {
                 let population = self.fetch_upgrade_population().await?;
                 let unattributed = UnattributedPopulationSummary::from_population(&population);
                 let campaigns = self.fetch_unfinished_campaigns().await?;
-                let refreshed = evaluate_block_environments(
+                if evaluate_block_environments(
                     &[environment],
                     allow_strand,
                     &current,
                     &population,
                     &unattributed,
                     &campaigns,
-                );
-                if refreshed.first().is_some_and(|p| p.requires_strand) {
+                )
+                .first()
+                .is_some_and(|p| p.requires_strand)
+                {
                     if allow_strand {
                         send_strand = true;
                     } else {
-                        return Ok((current.generation, BlockEnvironmentOutcome::RequiresStrand));
+                        return Ok((
+                            current.generation,
+                            prev_state,
+                            BlockEnvironmentOutcome::RequiresStrand,
+                        ));
                     }
                 }
             }
@@ -615,7 +637,7 @@ impl AdminClient {
                     } else {
                         BlockEnvironmentOutcome::BlockedCleanly
                     };
-                    return Ok((generation, outcome));
+                    return Ok((generation, prev_state, outcome));
                 }
                 Err(CliError::Api { status: 412, .. }) if attempt < MAX_STALE_POLICY_RETRIES => {}
                 Err(CliError::Api { status: 409, body })
@@ -624,7 +646,11 @@ impl AdminClient {
                     if allow_strand && attempt < MAX_STALE_POLICY_RETRIES {
                         send_strand = true;
                     } else if !allow_strand {
-                        return Ok((current.generation, BlockEnvironmentOutcome::RequiresStrand));
+                        return Ok((
+                            current.generation,
+                            prev_state,
+                            BlockEnvironmentOutcome::RequiresStrand,
+                        ));
                     } else {
                         return Err(CliError::Api { status: 409, body });
                     }
@@ -716,7 +742,15 @@ impl AdminClient {
             {
                 return Ok((nodes, effective_policy, reconcile_nudged, polls, true));
             }
-            if !reconcile_nudged && !nodes.lagging_nodes.is_empty() {
+            let verified_block = confirmed_blocked
+                .iter()
+                .chain(unconfirmed_blocked.iter())
+                .any(|e| is_blocked(&effective_policy, *e));
+            if !reconcile_nudged
+                && !nodes.lagging_nodes.is_empty()
+                && nodes.scan_consistent()
+                && verified_block
+            {
                 reconcile_nudged = true;
                 let ids: Vec<Uuid> = nodes.lagging_nodes.iter().map(|n| n.node_id).collect();
                 if let Some(d) = deadline {
@@ -732,17 +766,11 @@ impl AdminClient {
                 }
             }
             last = Some((nodes, effective_policy));
-            let remaining = deadline
-                .expect("single_shot returned above")
-                .saturating_duration_since(tokio::time::Instant::now());
-            if remaining <= args.poll_interval {
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
-                final_pass = true;
-            } else {
-                tokio::time::sleep(args.poll_interval).await;
-            }
+            final_pass = super::lagging::sleep_until_next_poll(
+                deadline.expect("single_shot returned above"),
+                args.poll_interval,
+            )
+            .await;
         }
     }
     async fn nudge_runtime_reconcile(&self, node_ids: &[Uuid], warnings: &mut Vec<String>) {
@@ -808,22 +836,22 @@ impl AdminClient {
             .collect()
             .await;
         for (idx, outcome) in results {
-            let Some(entry) = lagging.get_mut(idx) else {
-                continue;
-            };
-            match outcome {
-                Ok(_) => {
-                    entry.cordoned = Some(true);
-                    if !matches!(
-                        entry.fence_status,
-                        LaggingNodeFenceStatus::V2DrainPendingSeal
-                            | LaggingNodeFenceStatus::V2UndrainCancelling
-                    ) {
-                        entry.fence_status = LaggingNodeFenceStatus::CordonedOnly;
+            if let Some(entry) = lagging.get_mut(idx) {
+                match outcome {
+                    Ok(_) => {
+                        entry.cordoned = Some(true);
+                        if !matches!(
+                            entry.fence_status,
+                            LaggingNodeFenceStatus::V2DrainPendingSeal
+                                | LaggingNodeFenceStatus::V2UndrainCancelling
+                        ) {
+                            entry.fence_status = LaggingNodeFenceStatus::CordonedOnly;
+                        }
+                        entry.fence_gap =
+                            entry.fence_status.gap_note(entry.role).map(str::to_string);
                     }
-                    entry.fence_gap = entry.fence_status.gap_note(entry.role).map(str::to_string);
+                    Err(err) => entry.cordon_error = Some(err.to_string()),
                 }
-                Err(err) => entry.cordon_error = Some(err.to_string()),
             }
         }
     }
@@ -844,7 +872,6 @@ fn is_strand_refusal(body: &str) -> bool {
         })
         || body.contains("strand: true")
 }
-
 fn mark_remaining_unattempted<'a>(
     remaining: impl IntoIterator<Item = &'a mut BlockEnvironmentPlan>,
     write_failures: &mut Vec<String>,
@@ -861,7 +888,6 @@ fn mark_remaining_unattempted<'a>(
         }
     }
 }
-
 fn validate_block_default_guard(
     environments: &[EnvironmentReference],
     policy: &UpgradePolicy,
@@ -883,7 +909,6 @@ fn validate_block_default_guard(
     }
     Ok(())
 }
-
 fn collect_block_node_failures(
     environments: &[EnvironmentReference],
     target: Option<EnvironmentReference>,
@@ -893,15 +918,15 @@ fn collect_block_node_failures(
     require_legacy_refused: bool,
     gate_failures: &mut Vec<String>,
 ) {
+    if let Some(target_env) = target
+        && !is_active_allowed_default(live_policy, target_env)
+    {
+        gate_failures.push(format!("target environment {target_env} is no longer the active allowed default in live cluster policy (generation {})", live_policy.generation));
+    }
     if expect_blocked_policy {
         let lp_gen = live_policy.generation;
         if live_policy.default_environment_ref.is_none() {
             gate_failures.push(format!("cluster default_environment_ref is unset in live policy (generation {lp_gen}) after block"));
-        }
-        if let Some(target_env) = target
-            && !is_active_allowed_default(live_policy, target_env)
-        {
-            gate_failures.push(format!("target environment {target_env} is no longer the active allowed default in live cluster policy (generation {lp_gen})"));
         }
         for &env in environments {
             if !is_blocked(live_policy, env) {
@@ -909,17 +934,10 @@ fn collect_block_node_failures(
                 gate_failures.push(format!("environment {env} is `{actual}` in live cluster policy (generation {lp_gen}), expected `blocked`; another policy write modified it after block"));
             }
         }
-    } else {
-        if let Some(default_ref) = live_policy.default_environment_ref
-            && environments.contains(&default_ref)
-        {
-            gate_failures.push(format!("environment {default_ref} is now the cluster default in live policy (generation {}); move the default to a safe environment and rerun the preview", live_policy.generation));
-        }
-        if let Some(target_env) = target
-            && !is_active_allowed_default(live_policy, target_env)
-        {
-            gate_failures.push(format!("target environment {target_env} is no longer the active allowed default in live cluster policy (generation {})", live_policy.generation));
-        }
+    } else if let Some(default_ref) = live_policy.default_environment_ref
+        && environments.contains(&default_ref)
+    {
+        gate_failures.push(format!("environment {default_ref} is now the cluster default in live policy (generation {}); move the default to a safe environment and rerun the preview", live_policy.generation));
     }
     collect_node_scan_consistency_failures(nodes, "runtime upgrade block", gate_failures);
     if !nodes.lagging_nodes.is_empty() {
@@ -932,10 +950,7 @@ fn collect_block_node_failures(
     }
     if require_legacy_refused {
         if live_policy.legacy_unbound_allowed != Some(false) {
-            gate_failures.push(format!(
-                "cluster policy legacy_unbound_allowed is {} (expected refused; Admin API has no write route for legacy_unbound_allowed)",
-                describe_legacy(live_policy.legacy_unbound_allowed)
-            ));
+            gate_failures.push(format!("cluster policy legacy_unbound_allowed is {} (expected refused; Admin API has no write route for legacy_unbound_allowed)", describe_legacy(live_policy.legacy_unbound_allowed)));
         }
         if !nodes.legacy_unbound_nodes.is_empty() {
             gate_failures.push(format_node_issues(

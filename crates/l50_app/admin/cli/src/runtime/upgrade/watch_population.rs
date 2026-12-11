@@ -1,19 +1,16 @@
 //! `space-admin-cli runtime upgrade watch-population`: aggregate population
 //! convergence polling over `GET /admin/api/v1/runtime-environments/population`.
-
-use std::{collections::BTreeMap, time::Duration};
-
-use clap::ValueEnum;
-use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_sandbox_model::SandboxLifecycle;
-use serde::Serialize;
-use uuid::Uuid;
-
 use super::{
     AdminClient, CliError, ClusterIdentity, Counts, UpgradePopulation, append_titled_list,
     finish_upgrade_gate, lagging::dedup_environments, new_condensed_table, parse_duration,
     parse_positive_duration, poll_until_deadline,
 };
+use clap::ValueEnum;
+use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_sandbox_model::SandboxLifecycle;
+use serde::Serialize;
+use std::{collections::BTreeMap, time::Duration};
+use uuid::Uuid;
 #[derive(clap::Args)]
 pub(crate) struct RuntimeUpgradeWatchPopulationArgs {
     /// Environment to watch (`sha256:...` or `blake3:...`, repeatable).
@@ -274,18 +271,9 @@ impl AdminClient {
                 break report;
             }
             last_report = Some(report);
-            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
-            if remaining <= args.poll_interval {
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
-                final_pass = true;
-            } else {
-                tokio::time::sleep(args.poll_interval).await;
-            }
+            final_pass = super::lagging::sleep_until_next_poll(d, args.poll_interval).await;
         };
         let (count, polls_done) = (report.gate_failures.len(), report.polls);
-        let s = if count == 1 { "" } else { "s" };
         finish_upgrade_gate(
             &report,
             report.converged,
@@ -294,7 +282,8 @@ impl AdminClient {
             render_watch_population_report,
             || {
                 format!(
-                    "watch-population timed out after {polls_done} poll(s): {count} unconverged bucket{s}"
+                    "watch-population timed out after {polls_done} poll(s): {count} unconverged bucket{}",
+                    if count == 1 { "" } else { "s" }
                 )
             },
         )
