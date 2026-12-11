@@ -5,6 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:rust_suites.bzl",
@@ -20,7 +21,6 @@ load(
 )
 
 exports_files([
-    "dependency_vetting_runner.sh",
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
@@ -236,30 +236,13 @@ py_test(
 # Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
 # ---------------------------------------------------------------------------
 
-sh_test(
+cargo_deny_test(
     name = "cargo_deny_test",
     size = "medium",
-    srcs = ["dependency_vetting_runner.sh"],
-    args = [
-        "--mode",
-        "deny",
-        "--tool",
-        "$(rootpath @cargo_deny_linux_x86_64//:cargo-deny)",
-        "--cargo",
-        "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "--rustc",
-        "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-        "--manifest",
-        "$(rootpath //:Cargo.toml)",
-    ],
     data = [
         "//:Cargo.lock",
-        "//:Cargo.toml",
         "//:deny.toml",
         "//:workspace_crate_sources",
-        "@cargo_deny_linux_x86_64//:cargo-deny",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
     ],
     # cargo metadata and RustSec advisory-db fetch require outbound network;
     # no-remote-exec runs on the CI host runner rather than network-isolated RBE,
@@ -274,33 +257,17 @@ sh_test(
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
     ],
+    tool = "@cargo_deny_linux_x86_64//:cargo-deny",
 )
 
-sh_test(
+cargo_vet_test(
     name = "cargo_vet_test",
     size = "medium",
-    srcs = ["dependency_vetting_runner.sh"],
-    args = [
-        "--mode",
-        "vet",
-        "--tool",
-        "$(rootpath @cargo_vet_linux_x86_64//:cargo-vet)",
-        "--cargo",
-        "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "--rustc",
-        "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-        "--manifest",
-        "$(rootpath //:Cargo.toml)",
-    ],
     data = [
         "//:Cargo.lock",
-        "//:Cargo.toml",
-        "//:supply_chain_files",
         "//:workspace_crate_sources",
-        "@cargo_vet_linux_x86_64//:cargo-vet",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
     ],
+    supply_chain = ["//:supply_chain_files"],
     # cargo metadata --locked resolves crate manifests from crates.io;
     # supply-chain audits use the checked-in imports.lock via --locked.
     tags = [
@@ -311,4 +278,5 @@ sh_test(
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
     ],
+    tool = "@cargo_vet_linux_x86_64//:cargo-vet",
 )
