@@ -71,6 +71,7 @@ exports_files(
         "architecture-baseline.toml",
         "clippy.toml",
         "docker/Dockerfile.api",
+        "docker/Dockerfile.builder-bundle",
         "docker/Dockerfile.cluster-controller",
         "docker/Dockerfile.data-plane",
         "docker/Dockerfile.kind-fake-ec2",
@@ -82,6 +83,7 @@ exports_files(
         "docker/Dockerfile.rust-build-kind",
         "docker/Dockerfile.rust-build-kind.dockerignore",
         "docker/Dockerfile.seed-publish",
+        "docker/Dockerfile.space-rollout-mng",
         "docker/Dockerfile.ui",
         "docker/Dockerfile.worker",
         "docker/run-cargo-with-sccache.sh",
@@ -356,6 +358,7 @@ filegroup(
             "infra/space/cluster/chart/charts/*.tgz",
         ],
     ) + [
+        "infra/space/cluster/install-shim.sh",
         "infra/space/cluster/values.example.yaml",
     ],
     visibility = ["//scripts/tests:__pkg__"],
@@ -384,5 +387,28 @@ filegroup(
 filegroup(
     name = "kind_node_files",
     srcs = glob(["infra/space/kind/node/**"]),
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+filegroup(
+    name = "kind_observability_local",
+    srcs = glob([
+        "infra/space/kind/grafana/**",
+        "infra/space/kind/logs/**",
+        "infra/space/kind/metrics/**",
+        "infra/space/kind/traces/**",
+    ]),
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+filegroup(
+    name = "agent_plugins",
+    srcs = glob([".agents/plugins/**"]),
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+filegroup(
+    name = "github_workflows",
+    srcs = glob([".github/workflows/*.yml"]),
     visibility = ["//scripts/tests:__pkg__"],
 )

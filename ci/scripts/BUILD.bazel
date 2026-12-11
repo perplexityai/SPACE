@@ -8,6 +8,7 @@ exports_files(
         "check-sqlite-migrations-rollback-per-commit.sh",
         "check-test-durations.py",
         "ensure-uv.sh",
+        "install-tools.py",
         "lib/test-deps.sh",
         "lib/uv-run.sh",
         "mirror-images.sh",

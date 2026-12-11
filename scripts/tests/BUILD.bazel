@@ -370,6 +370,7 @@ space_py_test(
     name = "test_bench_sbx_xnode_test",
     srcs = ["test_bench_sbx_xnode.py"],
     data = [
+        "//scripts:benchmarks/bench-sbx-balloon.py",
         "//scripts:benchmarks/bench-sbx-xnode.py",
         "//scripts:benchmarks/bench-sbx-xnode-summary.py",
         "//scripts:benchmarks/sbx_bench_common.py",
@@ -379,7 +380,10 @@ space_py_test(
 space_py_test(
     name = "test_bump_plugin_version_test",
     srcs = ["test_bump_plugin_version.py"],
-    data = ["//scripts:bump_plugin_version.py"],
+    data = [
+        "//:agent_plugins",
+        "//scripts:bump_plugin_version.py",
+    ],
     explicit_deps = ["@pip//pyyaml"],
 )
 
@@ -387,8 +391,24 @@ space_py_test(
     name = "test_bundle_image_publishing_test",
     srcs = ["test_bundle_image_publishing.py"],
     data = [
-        "//:.github/workflows/artifact-ci.yml",
+        "//:docker/Dockerfile.api",
+        "//:docker/Dockerfile.builder-bundle",
+        "//:docker/Dockerfile.cluster-controller",
+        "//:docker/Dockerfile.data-plane",
+        "//:docker/Dockerfile.rust-build-common",
+        "//:docker/Dockerfile.space-rollout-mng",
+        "//:docker/Dockerfile.ui",
+        "//:docker/Dockerfile.worker",
+        "//:docker/run-cargo-with-sccache.sh",
+        "//:github_workflows",
+        "//ci:mirrored-images.txt",
+        "//ci:runtime-capabilities.json",
+        "//ci:space-helm-release-images.json",
+        "//ci/scripts:ensure-uv.sh",
+        "//ci/scripts:install-tools.py",
         "//ci/scripts:run-space-bundle-builds.py",
+        "//infra/space/identity:node-identities.sh",
+        "//scripts:build-runtime-supervisor.sh",
     ],
     deps = ["@pip//pyyaml"],
 )
@@ -451,6 +471,7 @@ space_py_test(
     data = [
         "//:Cargo.toml",
         "//:workspace_crate_sources",
+        "//docs:configuration.md",
         "//scripts:source_guards/env_test_hook_boundary.py",
     ],
     deps = ["@pip//pytest"],
@@ -564,6 +585,9 @@ space_py_test(
     data = [
         "observability/datadog_evidence.py",
         "observability/datadog_trace_chunks.py",
+        "//:infra/space/kind/lib/node-services.sh",
+        "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/telemetry_config.py",
         "//:kind_charts",
     ],
     system_tools = ["//bazel/system_tools:helm"],
@@ -577,19 +601,20 @@ space_py_test(
     name = "test_kind_host_paths_test",
     srcs = ["test_kind_host_paths.py"],
     data = [
-        "lib/bootstrap-kind-stack.sh",
         "test-credmgr-dek.py",
-        "//:infra/space/kind/scripts/install-fc-vendor.sh",
-        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
         "//:infra/space/kind/scripts/render-cluster-config.sh",
-    ],
+    ] + _BOOTSTRAP_KIND_STACK_DATA,
     deps = ["@pip//pyyaml"],
 )
 
 space_py_test(
     name = "test_kind_image_provenance_test",
     srcs = ["test_kind_image_provenance.py"],
-    data = ["//:infra/space/kind/scripts/image-provenance.py"],
+    data = [
+        "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/image-provenance.py",
+        "//:infra/space/kind/scripts/telemetry_config.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
@@ -613,7 +638,10 @@ space_py_test(
     name = "test_kind_node_service_env_test",
     timeout = "moderate",
     srcs = ["test_kind_node_service_env.py"],
-    data = ["//:kind_charts"],
+    data = [
+        "//:infra/space/kind/lib/node-services.sh",
+        "//:kind_charts",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -624,7 +652,18 @@ space_py_test(
 space_py_test(
     name = "test_kind_observability_helpers_test",
     srcs = ["test_kind_observability_helpers.py"],
-    data = ["//:infra/space/kind/scripts/install-observability.sh"],
+    data = [
+        "//:infra/space/kind/lib/cluster-name.sh",
+        "//:infra/space/kind/lib/release.sh",
+        "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/install-observability.sh",
+        "//:infra/space/kind/scripts/telemetry_config.py",
+        "//:kind_observability_local",
+        "//:observability_charts",
+        "//ci:mirrored-images.txt",
+        "//ci/scripts:lib/test-deps.sh",
+        "//ci/scripts:mirror-images.sh",
+    ],
 )
 
 space_py_test(
@@ -637,7 +676,10 @@ space_py_test(
 space_py_test(
     name = "test_kind_prune_superseded_images_test",
     srcs = ["test_kind_prune_superseded_images.py"],
-    data = ["//:infra/space/kind/scripts/prune-superseded-images.py"],
+    data = [
+        "//:infra/space/kind/lib/space-images.sh",
+        "//:infra/space/kind/scripts/prune-superseded-images.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
@@ -645,8 +687,11 @@ space_py_test(
     name = "test_kind_registry_cache_test",
     srcs = ["test_kind_registry_cache.py"],
     data = [
+        "//:docker/Dockerfile.rust-artifacts-host",
+        "//:docker/Dockerfile.rust-build-kind",
         "//:infra/space/kind/lib/build-cache.sh",
         "//:infra/space/kind/lib/rust-build.sh",
+        "//:infra/space/kind/lib/shared-build-inputs.sh",
         "//:infra/space/kind/scripts/build-rust-artifacts.sh",
     ],
 )
@@ -672,10 +717,12 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_kind_telemetry_config.py"],
     data = [
+        "//:infra/space/kind/scripts/check-disk-headroom.sh",
+        "//:infra/space/kind/scripts/datadog_backend.py",
         "//:infra/space/kind/scripts/telemetry_config.py",
         "//:infra/space/kind/scripts/up.sh",
         "//:kind_charts",
-    ],
+    ] + _BOOTSTRAP_KIND_STACK_DATA,
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -724,6 +771,7 @@ space_py_test(
         "//:workspace_crate_sources",
         "//scripts:source_guards/node_selector_extras_smoke.py",
     ],
+    explicit_deps = ["//space_smoke"],
     deps = ["@pip//pytest"],
 )
 
@@ -821,10 +869,23 @@ space_py_test(
     srcs = ["test_rust_artifact_inputs.py"],
     data = [
         "//:.cargo/config.toml",
+        "//:.dockerignore",
         "//:Cargo.lock",
         "//:Cargo.toml",
+        "//:db_inputs",
+        "//:docker/Dockerfile.rust-build-common",
+        "//:docker/run-cargo-with-sccache.sh",
+        "//:firecracker_recipes",
+        "//:proto_inputs",
+        "//:rust-toolchain.toml",
         "//:workspace_crate_sources",
+        "//ci:mirrored-images.txt",
+        "//ci:runtime-capabilities.json",
+        "//ci:space-helm-release-images.json",
         "//ci/scripts:run-space-bundle-builds.py",
+        "//infra/space/identity:node-identities.sh",
+        "//scripts:build-runtime-supervisor.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     system_tools = ["//bazel/system_tools:rust"],
     deps = [

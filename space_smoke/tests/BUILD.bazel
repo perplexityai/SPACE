@@ -335,6 +335,7 @@ space_py_test(
 space_py_test(
     name = "test_suite_test",
     srcs = ["test_suite.py"],
+    data = ["//ci:kind-direct-known-failures.txt"],
     deps = ["//space_smoke"],
 )
 
