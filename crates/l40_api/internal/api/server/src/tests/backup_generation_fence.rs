@@ -375,8 +375,10 @@ async fn teardown_backup_racing_a_newer_execution_sees_it() -> TestResult {
         loop {
             let waiting: i64 = sqlx::query_scalar(sql!(
                 "SELECT COUNT(*) FROM pg_stat_activity
-                  WHERE wait_event_type = 'Lock'
-                    AND query LIKE '%INSERT INTO snapshots%'"
+                  WHERE datname = current_database()
+                    AND wait_event_type = 'Lock'
+                    AND query LIKE '%FROM sandboxes%'
+                    AND query LIKE '%FOR SHARE%'"
             ))
             .fetch_one(pool)
             .await?;
