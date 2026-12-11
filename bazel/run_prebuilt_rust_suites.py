@@ -248,7 +248,6 @@ def run_one_test(
     repo_root: Path,
     suite: str,
     selected_cases: list[str] | None = None,
-    skip_cases: list[str] | None = None,
     test_threads: int | None = None,
 ) -> tuple[str, int, float, str]:
     label = entry["label"]
@@ -270,21 +269,13 @@ def run_one_test(
 
     if is_custom:
         argv.extend(extra_args)
-    elif suite == "privileged":
+    else:
         argv.append("--include-ignored")
         if test_threads is not None:
             argv.append(f"--test-threads={test_threads}")
         if selected_cases is not None:
             argv.append("--exact")
             argv.extend(selected_cases)
-        argv.extend(extra_args)
-    else:
-        argv.append("--include-ignored")
-        if test_threads is not None:
-            argv.append(f"--test-threads={test_threads}")
-        if skip_cases:
-            for case in skip_cases:
-                argv.extend(["--skip", case])
         argv.extend(extra_args)
 
     if (
@@ -299,7 +290,13 @@ def run_one_test(
             "--fork",
             "bash",
             "-c",
-            'mount --make-rprivate / && mount -t cgroup2 none /sys/fs/cgroup && exec "$@"',
+            (
+                "set -euo pipefail; "
+                "mount --make-rprivate /; "
+                "umount -l /sys/fs/cgroup 2>/dev/null || true; "
+                "mount -t cgroup2 cgroup2 /sys/fs/cgroup; "
+                'exec "$@"'
+            ),
             "--",
             *argv,
         ]
@@ -321,14 +318,10 @@ def plan_all_suite_invocations(
     manifest: dict[str, Any],
     artifacts_dir: Path,
     repo_root: Path,
-) -> dict[str, list[tuple[dict[str, Any], list[str] | None, list[str] | None]]]:
+) -> dict[str, list[tuple[dict[str, Any], list[str] | None]]]:
     """Build exact per-binary case filters for both suites and verify full coverage."""
-    service_invocations: list[
-        tuple[dict[str, Any], list[str] | None, list[str] | None]
-    ] = []
-    privileged_invocations: list[
-        tuple[dict[str, Any], list[str] | None, list[str] | None]
-    ] = []
+    service_invocations: list[tuple[dict[str, Any], list[str] | None]] = []
+    privileged_invocations: list[tuple[dict[str, Any], list[str] | None]] = []
 
     matched_clauses: set[tuple[str, str]] = set()
     orphaned_binaries: list[str] = []
@@ -345,7 +338,7 @@ def plan_all_suite_invocations(
 
         if is_priv_all:
             if in_privileged_suite:
-                privileged_invocations.append((entry, None, None))
+                privileged_invocations.append((entry, None))
             else:
                 orphaned_binaries.append(label)
             continue
@@ -353,10 +346,10 @@ def plan_all_suite_invocations(
         if is_custom:
             scheduled = False
             if in_service_suite:
-                service_invocations.append((entry, None, None))
+                service_invocations.append((entry, None))
                 scheduled = True
             if in_privileged_suite:
-                privileged_invocations.append((entry, None, None))
+                privileged_invocations.append((entry, None))
                 scheduled = True
             if not scheduled:
                 orphaned_binaries.append(label)
@@ -364,13 +357,15 @@ def plan_all_suite_invocations(
 
         if not clauses:
             if in_service_suite:
-                service_invocations.append((entry, None, None))
+                service_invocations.append((entry, None))
             else:
                 orphaned_binaries.append(label)
             continue
 
         # Libtest binary with privileged clauses: partition cases so privileged
-        # cases run in `privileged` and all unmatched cases run in `service`.
+        # cases run in `privileged` and all unmatched cases run in `service`,
+        # both using exact case selection (`--exact`) to avoid libtest substring
+        # matching hazards.
         binary = (artifacts_dir / entry["rel_path"]).resolve()
         env = os.environ.copy()
         env["CARGO_MANIFEST_DIR"] = str((repo_root / entry["crate_dir"]).resolve())
@@ -395,12 +390,14 @@ def plan_all_suite_invocations(
         privileged_covered: set[str] = set()
 
         if unpriv_cases:
-            service_invocations.append((entry, None, priv_cases))
-            service_covered.update(unpriv_cases)
+            service_selected = list(unpriv_cases)
+            service_invocations.append((entry, service_selected))
+            service_covered.update(service_selected)
 
         if in_privileged_suite and priv_cases:
-            privileged_invocations.append((entry, priv_cases, None))
-            privileged_covered.update(priv_cases)
+            privileged_selected = list(priv_cases)
+            privileged_invocations.append((entry, privileged_selected))
+            privileged_covered.update(privileged_selected)
 
         uncovered = [
             c
@@ -454,7 +451,7 @@ def plan_suite_invocations(
     artifacts_dir: Path,
     repo_root: Path,
     suite: str,
-) -> list[tuple[dict[str, Any], list[str] | None, list[str] | None]]:
+) -> list[tuple[dict[str, Any], list[str] | None]]:
     """Build exact per-binary case filters matching `.config/nextest.toml`."""
     if suite not in ("service", "privileged"):
         raise ValueError(f"Unsupported suite: {suite}")
@@ -495,10 +492,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     repo_root,
                     args.suite,
                     selected_cases,
-                    skip_cases,
                     args.test_threads,
                 )
-                for entry, selected_cases, skip_cases in invocations
+                for entry, selected_cases in invocations
             ]
             for fut in concurrent.futures.as_completed(futures):
                 label, rc, elapsed, output = fut.result()

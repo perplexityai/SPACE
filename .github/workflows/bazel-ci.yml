@@ -241,8 +241,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p service-privileged-rust-tests
-          tar --zstd -xf service-privileged-rust-tests.tar.zst -C service-privileged-rust-tests
+          # Extract into a world-traversable directory outside /home/runner
+          # (which is 0750) so privileged tests that re-exec current_exe() after
+          # dropping to non-root UIDs (e.g. volume_socket, gateway_isolation)
+          # can execute the staged binary.
+          rm -rf /tmp/service-privileged-rust-tests
+          mkdir -p /tmp/service-privileged-rust-tests
+          tar --zstd -xf service-privileged-rust-tests.tar.zst -C /tmp/service-privileged-rust-tests
+          chmod -R a+rX /tmp/service-privileged-rust-tests
           rm -f service-privileged-rust-tests.tar.zst
       - name: Install privileged test host dependencies
         shell: bash
@@ -279,7 +285,7 @@ jobs:
           bare_pg_admin_url="postgres://postgres@${bare_ip}:5432/postgres?sslmode=disable"
 
           # Initialize the migrated template database on the primary Postgres server.
-          ./service-privileged-rust-tests/crates/test_support/db/test/fixtures/space-nextest-postgres-setup "${pg_admin_url}"
+          /tmp/service-privileged-rust-tests/crates/test_support/db/test/fixtures/space-nextest-postgres-setup "${pg_admin_url}"
 
           {
             echo "pg_admin_url=${pg_admin_url}"
@@ -295,7 +301,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 bazel/run_prebuilt_rust_suites.py run \
-            --artifacts-dir service-privileged-rust-tests \
+            --artifacts-dir /tmp/service-privileged-rust-tests \
             --suite service \
             --jobs 2 \
             --test-threads 2
@@ -314,7 +320,7 @@ jobs:
             SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
             python3 bazel/run_prebuilt_rust_suites.py run \
-              --artifacts-dir service-privileged-rust-tests \
+              --artifacts-dir /tmp/service-privileged-rust-tests \
               --suite privileged \
               --jobs 2 \
               --test-threads 2
