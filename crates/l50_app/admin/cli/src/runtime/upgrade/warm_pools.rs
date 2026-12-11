@@ -540,11 +540,15 @@ impl AdminClient {
             .iter()
             .filter(|s| {
                 !s.retired
-                    && s.enabled
+                    && (s.enabled || s.replacement_twin_pool_id.is_some())
                     && pools.iter().find(|p| p.id == s.id).map_or(
                         s.replacement_twin_pool_id.is_some()
                             || base_pools.is_some_and(|b| b.contains(&s.id)),
-                        |p| !p.enabled && origins.get(&p.id) == Some(&PoolOrigin::PreUpgradeSource),
+                        |p| {
+                            !p.enabled
+                                && p.target_ready_slots == 0
+                                && origins.get(&p.id) == Some(&PoolOrigin::PreUpgradeSource)
+                        },
                     )
             })
             .map(|s| s.id)
@@ -583,18 +587,33 @@ impl AdminClient {
                 self.post_retire_warm_pool(row.id, dl).await
             };
             if let Err(err) = step.await {
-                if matches!(err, CliError::Unsupported(_)) {
-                    let _ = store.update_for_target(args.to, lock.as_ref(), |st| {
-                        let before = st.saved_warm_pools.len();
-                        st.saved_warm_pools
-                            .retain(|s| !(s.id == row.id && !s.retired && s.pending_retirement));
-                        st.saved_warm_pools.len() != before
+                let cleanup_err = if matches!(err, CliError::Unsupported(_)) {
+                    store
+                        .update_for_target(args.to, lock.as_ref(), |st| {
+                            let before = st.saved_warm_pools.len();
+                            st.saved_warm_pools.retain(|s| {
+                                !(s.id == row.id && !s.retired && s.pending_retirement)
+                            });
+                            st.saved_warm_pools.len() != before
+                        })
+                        .err()
+                } else {
+                    None
+                };
+                if report.retired_pool_ids.is_empty() {
+                    return Err(match (err, cleanup_err) {
+                        (CliError::Unsupported(msg), Some(cerr)) => CliError::Unsupported(format!(
+                            "{msg}; also failed to clear pending rollback state: {cerr}"
+                        )),
+                        (err, _) => err,
                     });
                 }
-                if report.retired_pool_ids.is_empty() {
-                    return Err(err);
+                let mut summary = format!("failed to retire warm pool {}: {err}", row.id);
+                if let Some(cerr) = cleanup_err {
+                    summary.push_str(&format!(
+                        "; also failed to clear pending rollback state: {cerr}"
+                    ));
                 }
-                let summary = format!("failed to retire warm pool {}: {err}", row.id);
                 report.open_retired_slots = None;
                 report.gate_failures.push(summary.clone());
                 return Err(CliError::Upgrade {
