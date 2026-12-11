@@ -1068,6 +1068,62 @@ async fn a_failed_location_s_cleanup_finishes_before_the_next_attempt() {
     slot.finish().await;
 }
 
+/// A pull whose node-manager subvolume create fails, as when node-manager's
+/// socket can't be reached in time, installs a plain build dir only where the
+/// cache is positively not btrfs. On a btrfs cache, or one whose filesystem
+/// couldn't be read, it fails retryably and leaves no build dir, so no build
+/// is committed that every btrfs-send restore on the node would reject as its
+/// parent, and the caller's retry pulls the digest again. Finalize refuses a
+/// plain build dir it finds on such a cache the same way, rather than letting
+/// the pull commit it.
+#[rstest::rstest]
+#[case::btrfs(CacheFilesystem::Btrfs, false)]
+#[case::unknown(CacheFilesystem::Unknown("statfs failed".into()), false)]
+#[case::not_btrfs(CacheFilesystem::NotBtrfs, true)]
+#[tokio::test]
+async fn a_failed_subvolume_create_installs_a_plain_build_dir_only_off_btrfs(
+    #[case] cache_filesystem: CacheFilesystem,
+    #[case] plain_dir_expected: bool,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let content_hash = format!("sha256:{}", "f".repeat(64));
+    let digest_dir = root.path().join("seed").join(&content_hash);
+    let unreachable = Err(crate::btrfs_via_nodemgr::BtrfsViaNodemgrError::Connect(
+        "timed out".into(),
+    ));
+
+    let created = create_build_dir(
+        "seed",
+        &content_hash,
+        digest_dir.to_str().unwrap(),
+        &cache_filesystem,
+        unreachable,
+    )
+    .await;
+
+    match created {
+        Ok(()) => assert!(
+            plain_dir_expected,
+            "installed a plain dir on {cache_filesystem}"
+        ),
+        Err(PullError::Retryable(status)) => {
+            assert!(
+                !plain_dir_expected,
+                "refused a plain dir on {cache_filesystem}"
+            );
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        Err(other) => panic!("unexpected pull error on {cache_filesystem}: {other}"),
+    }
+    assert_eq!(digest_dir.is_dir(), plain_dir_expected);
+    let refusal =
+        plain_build_dir_refusal("seed", &content_hash, &cache_filesystem, "needs subvolume");
+    assert_eq!(
+        matches!(refusal, Some(PullError::Retryable(_))),
+        !plain_dir_expected
+    );
+}
+
 /// A build dir on disk without a catalog row, laid out under `root` in
 /// `partition` as recovery keeps one.
 async fn place_rowless_build_dir(
