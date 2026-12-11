@@ -472,6 +472,13 @@ async fn only_the_bound_process_exiting_closes_a_live_session() -> TestResult {
     assert!(close_exited_process_session(&db.pool, "dps_closes", None, "proc-1").await?);
     let closed = writable_columns(&db.pool, "dps_closes").await?;
     assert_eq!(closed.state, "closed");
+    let adapter_state: serde_json::Value = sqlx::query_scalar(sql!(
+        "SELECT adapter_state FROM data_plane_sessions WHERE session_id = $1"
+    ))
+    .bind("dps_closes")
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(adapter_state, serde_json::json!({}));
     assert!(!close_exited_process_session(&db.pool, "dps_closes", None, "proc-1").await?);
     assert_eq!(writable_columns(&db.pool, "dps_closes").await?, closed);
 

@@ -578,6 +578,10 @@ pub async fn live_process_session_bound_process_id(
 /// or open session bound to `process_id` that has not expired by the
 /// database clock closes, and one that carries another protocol session id
 /// than `protocol_session_id` (when one is given) does not.
+///
+/// Clearing `adapter_state` drops the original launch request payload (command,
+/// args, env) once the process has exited, since bound sessions never read
+/// `adapter_state` again and otherwise hold TOAST storage for the session TTL.
 pub async fn close_exited_process_session(
     executor: impl Executor<'_>,
     session_id: &str,
@@ -587,6 +591,7 @@ pub async fn close_exited_process_session(
     let closed = sqlx::query(sql!(
         "UPDATE data_plane_sessions
          SET state = 'closed',
+             adapter_state = '{}'::jsonb,
              updated_at = NOW()
          WHERE session_id = $1
            AND ($2::TEXT IS NULL OR protocol_session_id = $2)

@@ -15,9 +15,9 @@ use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::{
     DataPlaneAttachInfo, DataPlaneScope, DataPlaneSessionId, DataPlaneTokenTransport,
-    OperationKind, OperationState, OperationTargetType, PublicOperationResult, PublicSandboxId,
-    PublicSession, PublicSessionOperationResult, RequestFingerprint, SessionKind, SessionState,
-    SessionTargetProtocol, data_plane_session_events_path,
+    OperationKind, OperationState, OperationTargetType, PublicSandboxId, PublicSession,
+    RequestFingerprint, SessionKind, SessionState, SessionTargetProtocol,
+    data_plane_session_events_path,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -33,7 +33,6 @@ mod public_api_error;
 const API_PRODUCT_NATIVE: ApiProduct = ApiProduct::Native;
 /// How long a session create's idempotency record replays it.
 const IDEMPOTENCY_TTL_HOURS: i64 = 24;
-const SESSION_OPERATION_PROGRESS: &str = "session created";
 const DEFAULT_ATTACH_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_ATTACH_DEADLINE: Duration = Duration::from_secs(60);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -129,14 +128,19 @@ impl PublicSessionStore {
             if existing.request_fingerprint != fingerprint {
                 return Err(PublicSessionStoreError::IdempotencyConflict);
             }
-            let operation_id = existing
-                .operation_id
-                .ok_or(PublicSessionStoreError::MissingIdempotencyOperation)?;
-            let session_id = fetch_operation_target_session(&mut tx, operation_id)
-                .await?
-                .ok_or(PublicSessionStoreError::MissingIdempotencyTarget)?;
+            let session_id = match existing.session_id {
+                Some(session_id) => session_id,
+                None => {
+                    let operation_id = existing
+                        .operation_id
+                        .ok_or(PublicSessionStoreError::MissingIdempotencyOperation)?;
+                    fetch_operation_target_session(&mut tx, operation_id)
+                        .await?
+                        .ok_or(PublicSessionStoreError::MissingIdempotencyTarget)?
+                }
+            };
             // A replay must not hand out a token for a session that is revoked,
-            // expired or gone. The create wrote the session, operation and key
+            // expired or gone. The create wrote the session and idempotency
             // record together under the key's lock, so a missing row was swept
             // by retention after it ended. An expired row means the API host's
             // clock ran behind the database's, which set the key's expiry.
@@ -156,7 +160,6 @@ impl PublicSessionStore {
         let session_id = DataPlaneSessionId::new_for_kind(input.kind);
         let scope = input.kind.connect_scope();
         let token = DataPlaneToken::new();
-        let operation_id = Uuid::now_v7();
         let session_id_string = session_id.to_string();
         let now = OffsetDateTime::now_utc();
         let token_expires_at = now + DEFAULT_ATTACH_TOKEN_TTL;
@@ -186,22 +189,12 @@ impl PublicSessionStore {
         )
         .await?;
 
-        insert_completed_session_operation_tx(
-            &mut tx,
-            operation_id,
-            input.org_id,
-            input.actor_user_id,
-            session_id,
-            input.sandbox_id,
-            input.kind,
-        )
-        .await?;
         insert_idempotency_record_tx(
             &mut tx,
             input.org_id,
             input.idempotency,
             &fingerprint,
-            operation_id,
+            session_id,
         )
         .await?;
         tx.commit().await?;
@@ -439,6 +432,7 @@ fn hash_token(raw_token: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct PublicSessionIdempotencyRecord {
+    session_id: Option<DataPlaneSessionId>,
     operation_id: Option<Uuid>,
     request_fingerprint: RequestFingerprint,
 }
@@ -553,51 +547,15 @@ async fn fetch_session_tx(
         .await
 }
 
-async fn insert_completed_session_operation_tx(
-    tx: &mut Tx<'_>,
-    operation_id: Uuid,
-    org_id: OrgId,
-    actor_user_id: Option<UserId>,
-    session_id: DataPlaneSessionId,
-    sandbox_id: PublicSandboxId,
-    kind: SessionKind,
-) -> Result<(), DbError> {
-    let result = PublicOperationResult::Session(PublicSessionOperationResult {
-        session_id,
-        sandbox_id,
-        kind,
-    });
-    let result_json = serde_json::to_value(&result).expect("public session result serializes");
-
-    // The operation is new, so its completion is its first event: sequence 1
-    // is what `operation_store::events::append` would compute.
-    pplx_space_public_operation_store::operations::insert_completed_session_create(
-        &mut *tx,
-        pplx_space_public_operation_store::operations::CompletedSessionCreate {
-            operation_id,
-            org_id,
-            actor_user_id,
-            api_product: API_PRODUCT_NATIVE.as_str(),
-            session_id: session_id.to_string(),
-            progress_message: SESSION_OPERATION_PROGRESS,
-            result_json: result_json.clone(),
-            event_json: serde_json::json!({
-                "state": OperationState::Succeeded.as_str(),
-                "result": result_json,
-            }),
-        },
-    )
-    .await
-}
-
 async fn insert_idempotency_record_tx(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     idempotency: CreatePublicSessionIdempotency<'_>,
     request_fingerprint: &RequestFingerprint,
-    operation_id: Uuid,
+    session_id: DataPlaneSessionId,
 ) -> Result<(), DbError> {
-    pplx_space_public_operation_store::idempotency::insert_for_operation(
+    let response_json = serde_json::json!({ "session_id": session_id.to_string() });
+    pplx_space_public_operation_store::idempotency::insert_for_response_with_ttl(
         &mut *tx,
         Uuid::now_v7(),
         API_PRODUCT_NATIVE.as_str(),
@@ -608,7 +566,7 @@ async fn insert_idempotency_record_tx(
             idempotency_key: idempotency.key.as_str(),
         },
         request_fingerprint.as_str(),
-        operation_id,
+        &response_json,
         IDEMPOTENCY_TTL_HOURS,
     )
     .await
@@ -722,11 +680,23 @@ fn session_into_public(
     })
 }
 
-impl TryFrom<operation_store::idempotency::OperationKeyRow> for PublicSessionIdempotencyRecord {
+impl TryFrom<operation_store::idempotency::LiveKeyRow> for PublicSessionIdempotencyRecord {
     type Error = PublicSessionStoreError;
 
-    fn try_from(row: operation_store::idempotency::OperationKeyRow) -> Result<Self, Self::Error> {
+    fn try_from(row: operation_store::idempotency::LiveKeyRow) -> Result<Self, Self::Error> {
+        let session_id = row
+            .response_json
+            .as_ref()
+            .and_then(|json| json.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(|value| {
+                value
+                    .parse::<DataPlaneSessionId>()
+                    .map_err(|_| PublicSessionStoreError::InvalidStoredSessionId(value.to_string()))
+            })
+            .transpose()?;
         Ok(Self {
+            session_id,
             operation_id: row.operation_id,
             request_fingerprint: RequestFingerprint::parse(row.request_fingerprint.clone())
                 .map_err(|_| {

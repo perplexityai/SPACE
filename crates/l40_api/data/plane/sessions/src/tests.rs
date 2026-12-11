@@ -3,7 +3,6 @@ use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organization
 use pplx_space_data_plane_session_store::direct::SessionRoute;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_public_api::PublicOperationEventType;
 use pplx_space_public_operation_test_fixtures::aged;
 use pplx_space_sql_locator::sql;
 
@@ -132,41 +131,10 @@ async fn create_terminal_session_persists_scoped_token_and_operation() -> TestRe
     );
 
     let route = session_route(&db.pool, session.id).await?;
-    let stored: (String, Vec<String>, i64) = (
-        route.token_hash.ok_or("the session keeps its token hash")?,
-        route.scopes,
-        i64::try_from(operations_on(&db.pool, None, session.id).await?.len())?,
-    );
-    assert_ne!(stored.0, attach.token);
-    assert_eq!(stored.1, vec!["terminal:connect".to_string()]);
-    assert_eq!(stored.2, 1);
-
-    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), session.id)
-        .await?
-        .first()
-        .ok_or("the session has an operation")?
-        .operation
-        .operation_id;
-    let operation =
-        pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
-            db.pool.clone(),
-        )
-        .fetch_operation(
-            OrgId::from_uuid(org_id),
-            pplx_space_public_api::OperationId::from_uuid(operation_id),
-        )
-        .await?
-        .expect("session operation should be tenant-visible");
-    assert_eq!(
-        operation.result,
-        Some(PublicOperationResult::Session(
-            PublicSessionOperationResult {
-                session_id: session.id,
-                sandbox_id: public_sandbox_id,
-                kind: SessionKind::Terminal,
-            }
-        ))
-    );
+    let token_hash = route.token_hash.ok_or("the session keeps its token hash")?;
+    assert_ne!(token_hash, attach.token);
+    assert_eq!(route.scopes, vec!["terminal:connect".to_string()]);
+    assert!(operations_on(&db.pool, None, session.id).await?.is_empty());
 
     let fetched = store
         .fetch_session(OrgId::from_uuid(org_id), public_sandbox_id, session.id)
@@ -409,11 +377,11 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
         },
     };
 
-    // Lock, lookup (discarding an expired record), session, operation with
-    // its event, idempotency record, commit. This was nine before the
-    // expired-record delete, the event, and the session re-read were folded.
+    // Lock, lookup (discarding an expired record), session, idempotency record,
+    // commit. Skipping the synchronous public_operations + events insert drops
+    // both create and replay to five statements.
     let (first, statements) = create_statements(&store, input.clone()).await?;
-    assert_eq!(statements.len(), 6, "{statements:#?}");
+    assert_eq!(statements.len(), 5, "{statements:#?}");
     assert_eq!(statements.last().map(String::as_str), Some("COMMIT"));
     assert_eq!(first.kind, SessionKind::Process);
     assert_eq!(first.state, SessionState::Pending);
@@ -425,51 +393,25 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
     assert_eq!(fetched.created_at, first.created_at);
     assert_eq!(fetched.updated_at, first.updated_at);
     assert_eq!(fetched.expires_at, first.expires_at);
-
-    // The folded event is still the operation's first and only one.
-    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
-        .await?
-        .first()
-        .ok_or("the session has an operation")?
-        .operation
-        .operation_id;
-    let events = pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
-        db.pool.clone(),
-    )
-    .fetch_operation_events(
-        OrgId::from_uuid(org_id),
-        pplx_space_public_api::OperationId::from_uuid(operation_id),
-        None,
-        10,
-    )
-    .await?
-    .expect("session operation should be tenant-visible");
-    assert_eq!(events.len(), 1, "{events:#?}");
-    let event = events.first().expect("one event");
-    assert_eq!(event.sequence, 1);
-    assert_eq!(event.event_type, PublicOperationEventType::Completed);
-    assert_eq!(
-        event.event.pointer("/state"),
-        Some(&serde_json::json!("succeeded"))
-    );
-    assert_eq!(
-        event.event.pointer("/result/session_id"),
-        Some(&serde_json::json!(first.id.to_string()))
+    assert!(
+        operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
+            .await?
+            .is_empty()
     );
 
-    // A replay reads the session the record points to; it is unchanged.
+    // A replay reads the session id directly from the idempotency record.
     let (replayed, statements) = create_statements(&store, input.clone()).await?;
     assert_eq!(replayed.id, first.id);
-    assert_eq!(statements.len(), 6, "{statements:#?}");
+    assert_eq!(statements.len(), 5, "{statements:#?}");
 
-    // Past retention the key starts a new session in the same six, and its
+    // Past retention the key starts a new session in the same five, and its
     // record replaces the expired one rather than colliding with it.
     aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
     let (renewed, statements) = create_statements(&store, input).await?;
     assert_ne!(renewed.id, first.id);
-    assert_eq!(statements.len(), 6, "{statements:#?}");
-    let records: Vec<(Uuid, bool)> = sqlx::query_as(sql!(
-        "SELECT r.operation_id, r.expires_at > NOW()
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    let records: Vec<(Option<String>, bool)> = sqlx::query_as(sql!(
+        "SELECT r.response_json->>'session_id', r.expires_at > NOW()
          FROM public_idempotency_records r
          WHERE r.org_id = $1 AND r.idempotency_key = $2"
     ))
@@ -478,7 +420,11 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(records.len(), 1, "{records:#?}");
-    assert_ne!(records.first().map(|r| r.0), Some(operation_id));
+    let renewed_id = renewed.id.to_string();
+    assert_eq!(
+        records.first().and_then(|r| r.0.as_deref()),
+        Some(renewed_id.as_str())
+    );
     assert_eq!(records.first().map(|r| r.1), Some(true));
     Ok(())
 }
@@ -551,7 +497,7 @@ async fn concurrent_idempotent_create_replays_one_session() -> TestResult {
     let operation_count = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first_id)
         .await?
         .len();
-    assert_eq!(operation_count, 1);
+    assert_eq!(operation_count, 0);
     Ok(())
 }
 
