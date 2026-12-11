@@ -6931,9 +6931,9 @@ async fn begin_artifact_backup_accepts_unnamed_fork_disk_artifacts() -> TestResu
     Ok(())
 }
 
-/// A node's suspend lookup returns the capture the control plane restores: a
-/// pinned sandbox's pinned artifact, not a full artifact of another origin
-/// registered after it.
+/// A node's suspend lookup returns the capture the control plane restores: both
+/// when unpinned (ignoring a newer stop-origin full artifact) and when pinned
+/// to the suspend artifact.
 #[tokio::test(flavor = "current_thread")]
 async fn suspend_lookup_returns_the_pinned_capture_over_newer_full_artifacts() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
@@ -6952,17 +6952,6 @@ async fn suspend_lookup_returns_the_pinned_capture_over_newer_full_artifacts() -
     )
     .await?;
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(suspend_attempt)).await?;
-    sqlx::query(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1",
-    )
-    .bind(sandbox_id)
-    .bind(suspend_artifact.as_uuid())
-    .execute(&fixture.db.pool)
-    .await?;
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let stop_full_artifact = LocalArtifactId::new();
@@ -6978,11 +6967,30 @@ async fn suspend_lookup_returns_the_pinned_capture_over_newer_full_artifacts() -
     .await?;
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(stop_full_attempt)).await?;
 
-    let location = get_location(&fixture.service, sandbox_id).await?;
+    let unpinned_location = get_location(&fixture.service, sandbox_id).await?;
     assert_eq!(
-        location.snapshot_id,
+        unpinned_location.snapshot_id,
         suspend_attempt.to_string(),
-        "the lookup must return the pinned capture"
+        "an unpinned lookup must ignore a newer stop-origin full artifact"
+    );
+
+    sqlx::query(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1",
+    )
+    .bind(sandbox_id)
+    .bind(suspend_artifact.as_uuid())
+    .execute(&fixture.db.pool)
+    .await?;
+
+    let pinned_location = get_location(&fixture.service, sandbox_id).await?;
+    assert_eq!(
+        pinned_location.snapshot_id,
+        suspend_attempt.to_string(),
+        "a pinned lookup must return the pinned capture"
     );
     Ok(())
 }
