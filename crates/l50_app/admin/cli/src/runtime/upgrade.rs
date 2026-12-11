@@ -162,6 +162,8 @@ struct NodeInventoryEntry {
     k8s_node_name: Option<String>,
     #[serde(default)]
     address: Option<NodeAddress>,
+    #[serde(default)]
+    instance_id: Option<String>,
     role: NodeRole,
     #[serde(default)]
     managed_by: Option<String>,
