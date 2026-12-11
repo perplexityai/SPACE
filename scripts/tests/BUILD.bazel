@@ -20,11 +20,17 @@ load("//bazel:pytest.bzl", "space_py_test")
 load("//bazel:sh_test.bzl", "space_sh_test")
 
 _JQ_SH_TESTS = {
+    "test-kind-node-image.sh": True,
     "test-kind-up-restart.sh": True,
+}
+
+_ZSTD_SH_TESTS = {
+    "test-kind-rust-state-cache.sh": True,
 }
 
 _PYTHON_SH_TESTS = {
     "test-check-postgres-migrations-squawk.sh": True,
+    "test-check-sqlite-migrations-rollback.sh": True,
     "test-kind-localhost-ports.sh": True,
     "test-kind-rust-artifacts-mode.sh": True,
     "test-kind-rust-artifacts-prebuilt.sh": True,
@@ -32,6 +38,7 @@ _PYTHON_SH_TESTS = {
     "test-kind-rust-input-key.sh": True,
     "test-kind-rust-source-sync.sh": True,
     "test-kind-stale-tilt-recovery.sh": True,
+    "test-list-rollback-unsafe-migrations.sh": True,
 }
 
 # Shell tests that inspect real files (not Bazel runfiles symlinks) via pathlib.is_symlink().
@@ -104,6 +111,7 @@ _EXTERNAL_SH_TESTS = {
                 ] if src in _NO_SANDBOX_SH_TESTS else []
             )
         ),
+        tool_aliases = {"zstd": "@zstd//:zstd_cli"} if src in _ZSTD_SH_TESTS else None,
         tools = ["@jq_linux_x86_64//file:jq"] if src in _JQ_SH_TESTS else None,
         use_python_toolchain = src in _PYTHON_SH_TESTS,
     )

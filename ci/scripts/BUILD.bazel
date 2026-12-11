@@ -8,6 +8,7 @@ _CARGO_SH_TESTS = {
 }
 
 _JQ_SH_TESTS = {
+    "test-guest-kernel-ci.sh": True,
     "test-guest-kernel-publish.sh": True,
     "test-mirror-images.sh": True,
     "test-order-archcheck-findings.sh": True,
@@ -20,6 +21,7 @@ _ZSTD_SH_TESTS = {
 _PYTHON_SH_TESTS = {
     "test-check-needed.sh": True,
     "test-guest-kernel-publish.sh": True,
+    "test-rust-affected-crates.sh": True,
     "test-uv-run.sh": True,
 }
 
