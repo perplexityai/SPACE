@@ -56,6 +56,11 @@ if [ -n "${SPACE_NEXTEST_REDIS_ADDRESS:-}" ]; then
         fail_open "Redis at ${SPACE_NEXTEST_REDIS_ADDRESS} is not accepting connections"
     fi
     printf 'SPACE_TEST_REDIS_URL=redis://%s\n' "${SPACE_NEXTEST_REDIS_ADDRESS}" >>"${NEXTEST_ENV}"
+    # The caller's cluster-mode Redis, if it runs one. Without it the cluster
+    # tests start their own one-node cluster.
+    if [ -n "${SPACE_NEXTEST_REDIS_CLUSTER_ADDRESS:-}" ]; then
+        printf 'SPACE_TEST_REDIS_CLUSTER_URL=redis://%s\n' "${SPACE_NEXTEST_REDIS_CLUSTER_ADDRESS}" >>"${NEXTEST_ENV}"
+    fi
     exit 0
 fi
 
