@@ -1769,7 +1769,9 @@ udev rules run `pvscan` or `mdadm`; `docs/installation.md` shows how to mask
 them. Inside a container, or with a Docker daemon not reached through a local
 socket, it cannot read the rules of the host whose kernel runs the cluster, and
 refuses unless `SPACE_KIND_HOST_UDEV_CHECKED=1` records that the host passes
-`host-udev-mask.sh --check`. The check is best effort: it reads only the rules
+a root `host-udev-mask.sh --check`. A rule only root can read, such as
+netplan's, is checked again with passwordless sudo, or needs the same variable
+without it. The check is best effort: it reads only the rules
 visible where it runs and cannot prove what the kernel host's udev daemon reads.
 
 Before it creates anything, `up.sh` warns, without refusing, when the

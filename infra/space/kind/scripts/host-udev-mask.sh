@@ -18,9 +18,10 @@
 #   bash infra/space/kind/scripts/host-udev-mask.sh --check
 #
 # --check changes nothing: it lists each matching rule udev would run and
-# exits 1 if there is one. Otherwise it exits 3 when a rule, a rule directory
-# or a directory above one is unreadable, as root-only netplan rules are to
-# other users; rerun it as root to check those.
+# exits 1 if there is one it can read. Otherwise it exits 4 when a rule, a rule
+# directory or a directory above one is unreadable, as root-only netplan rules
+# are to other users; an unreadable directory hides every lower one, masks
+# included. Rerun it as root to check those.
 #
 # Both modes exit 3 unless a udev daemon is visible here and each rule
 # directory, with any mount inside it, resolves to the same filesystem and path
@@ -30,8 +31,20 @@
 # runs SPACE.
 set -euo pipefail
 
+# Test hook: --check --test-root DIR reads the rule directories under a scratch
+# DIR and skips the udev daemon check, which reads the real /proc. It is an
+# argument, not an environment variable, so a caller's environment cannot
+# point a real check at a scratch tree.
+root=""
+if [[ "${1:-}" == --check && "${2:-}" == --test-root && $# -eq 3 ]]; then
+  root="$3"
+elif (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --check ]]; then
+  printf 'usage: %s [--check]\n' "${0##*/}" >&2
+  exit 2
+fi
+
 # udev reads each rule name from the first of these directories that has it.
-dirs=(/etc/udev/rules.d /run/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d)
+dirs=("$root/etc/udev/rules.d" "$root/run/udev/rules.d" "$root/usr/local/lib/udev/rules.d" "$root/usr/lib/udev/rules.d" "$root/lib/udev/rules.d")
 
 # Exits 0 when a rule runs pvscan or mdadm, 1 when none does, and 2 when the
 # file cannot be read. As udev reads a rules file, comment lines are dropped
@@ -50,34 +63,52 @@ runs_scanner() {
   ' "$1"
 }
 
-# Prints each rule udev would run that calls either tool. Names every rule, rule
-# directory, or directory above one that cannot be read, so an unreadable path
-# is never taken for a missing one, keeps going, and then returns 3.
+# Lets the kernel resolve a path, symlinks and .. included. Exits 0 when it
+# finds something there, 1 when it fails with ENOENT or ENOTDIR, and 2 on any
+# other failure, such as a directory on the way that only root can search.
+resolve() {
+  local err
+  err="$(LC_ALL=C stat -L -- "$1" 2>&1 >/dev/null)" && return 0
+  case "$err" in
+    *": No such file or directory" | *": Not a directory") return 1 ;;
+  esac
+  return 2
+}
+
+# Prints each rule udev would run that calls either tool. Names a rule or rule
+# directory that cannot be read, so an unreadable path is never taken for a
+# missing one, and then returns 4. It keeps going past an unreadable rule but
+# stops at an unreadable directory, which could hold masks for every rule
+# below it.
 active_rules() {
-  local dir parent rule name status unreadable=0 blocked
+  local dir rule name status unreadable=0
   local -A seen=()
   for dir in "${dirs[@]}"; do
-    parent="$dir" blocked=0
-    while parent="${parent%/*}"; [[ -n "$parent" ]]; do
-      if [[ -d "$parent" && ! -x "$parent" ]]; then
-        echo "Cannot read $parent; rerun as root." >&2
-        unreadable=1 blocked=1
-        break
-      fi
-    done
-    (( blocked == 0 )) || continue
+    status=0
+    resolve "$dir" || status=$?
+    (( status != 1 )) || continue
+    if (( status == 2 )); then
+      echo "Cannot read $dir; rerun as root." >&2
+      unreadable=1
+      break
+    fi
     [[ -d "$dir" ]] || continue
     if [[ ! -r "$dir" || ! -x "$dir" ]]; then
       echo "Cannot read $dir; rerun as root." >&2
       unreadable=1
-      continue
+      break
     fi
     for rule in "$dir"/*.rules; do
-      # A symlink whose target cannot be checked counts as unreadable below.
       [[ -e "$rule" || -L "$rule" ]] || continue
       name="${rule##*/}"
       [[ -z "${seen[$name]:-}" ]] || continue
       seen[$name]=1
+      # udev lets a dangling link override a rule of the same name below it
+      # and reads nothing from it, so it runs nothing, as a mask does. A link
+      # whose target cannot be checked counts as unreadable below.
+      status=0
+      resolve "$rule" || status=$?
+      (( status != 1 )) || continue
       status=0
       runs_scanner "$rule" 2>/dev/null || status=$?
       case "$status" in
@@ -87,7 +118,7 @@ active_rules() {
       esac
     done
   done
-  (( unreadable == 0 )) || return 3
+  (( unreadable == 0 )) || return 4
 }
 
 # For each rule directory, the filesystem (major:minor) and the normalized path
@@ -128,15 +159,7 @@ same_rules_as_udevd() {
   return 1
 }
 
-case "${1:-}" in
-  "" | --check) ;;
-  *)
-    printf 'usage: %s [--check]\n' "${0##*/}" >&2
-    exit 2
-    ;;
-esac
-
-if ! same_rules_as_udevd; then
+if [[ -z "$root" ]] && ! same_rules_as_udevd; then
   echo "No udev daemon reading these rule directories is visible here, so the rules that apply are another host's or mount namespace's; run this on the host whose kernel runs SPACE." >&2
   exit 3
 fi
