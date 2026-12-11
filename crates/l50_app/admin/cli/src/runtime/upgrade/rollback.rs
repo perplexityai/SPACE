@@ -491,7 +491,13 @@ impl AdminClient {
                 .await?;
         }
         // Persist inferred candidate pool IDs before moving tags; remove once retired.
-        record_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
+        record_inferred_candidates(
+            store,
+            state_lock,
+            state,
+            report.target_environment,
+            &report.disabled_warm_pools,
+        )?;
         for e in report
             .template_tags
             .iter_mut()
@@ -569,7 +575,13 @@ impl AdminClient {
                     None => report.disabled_warm_pools.push(item),
                 }
             }
-            record_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
+            record_inferred_candidates(
+                store,
+                state_lock,
+                state,
+                report.target_environment,
+                &report.disabled_warm_pools,
+            )?;
             self.delete_planned_temp_tags(&mut report.temporary_template_tags, |rel_id| {
                 scope.release_ids.contains(&rel_id)
             })

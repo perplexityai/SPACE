@@ -211,22 +211,6 @@ pub(super) fn verify_no_twin_reenable_hazard(
                 && r.template_name == orig_rel.template_name
                 && strip_sha256(&r.content_hash) == digest
         };
-        let has_earlier = orig_rel
-            .created_at
-            .parse::<Timestamp>()
-            .ok()
-            .is_some_and(|ots| {
-                releases.iter().any(|e| {
-                    same_digest(&e)
-                        && e.created_at
-                            .parse::<Timestamp>()
-                            .ok()
-                            .is_some_and(|ets| (ets, e.id) < (ots, orig_rel.id))
-                })
-            });
-        if orig_rel.tags.iter().all(|t| t.starts_with("sha256:")) && has_earlier {
-            continue;
-        }
         let has_default_release = restored_default.is_some_and(|def| {
             releases.iter().any(|r| {
                 !scope.release_ids.contains(&r.id)
@@ -661,6 +645,7 @@ pub(super) fn record_inferred_candidates(
     store: &UpgradeStateStore,
     lock: Option<&StateFileLock>,
     state: &mut UpgradeState,
+    target_environment: Option<EnvironmentReference>,
     disabled_pools: &[DisabledWarmPoolEntry],
 ) -> Result<(), CliError> {
     let planned = disabled_pools
@@ -668,6 +653,9 @@ pub(super) fn record_inferred_candidates(
         .filter(|e| e.outcome == Planned)
         .map(|e| e.id);
     if state.record_inferred_candidates(planned) {
+        if state.target_environment.is_none() {
+            state.target_environment = target_environment;
+        }
         store.save(state, lock)?;
     }
     Ok(())
@@ -742,12 +730,17 @@ impl AdminClient {
                 let resp = self
                     .send_write(self.http.put(&pools_url).json(&body), None, WARM_POOL_CHECK)
                     .await?;
-                let ns_mismatch = entry.saved.saved_namespace().and_then(|saved_ns| {
-                    serde_json::from_str::<WarmPoolConfigResponse>(&resp)
-                        .ok()
-                        .filter(|l| l.namespace != saved_ns)
-                        .map(|l| (saved_ns.to_owned(), l.namespace))
-                });
+                let ns_mismatch = if let Some(saved_ns) = entry.saved.saved_namespace() {
+                    let stored: WarmPoolConfigResponse =
+                        serde_json::from_str(&resp).map_err(|err| {
+                            CliError::Decode(format!(
+                                "could not parse PUT /admin/api/v1/warm-pools response while verifying saved namespace {saved_ns}: {err}"
+                            ))
+                        })?;
+                    (stored.namespace != saved_ns).then(|| (saved_ns.to_owned(), stored.namespace))
+                } else {
+                    None
+                };
                 if let Some((saved_ns, live_ns)) = ns_mismatch {
                     entry.outcome = Blocked;
                     push_warn(

@@ -323,7 +323,7 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
             &body["vcpu"],
             &body["memory_mib"],
         );
-        let mut matched = false;
+        let mut returned = None;
         for p in &mut g.pools {
             if (&p["vcpu"], &p["memory_mib"]) == (vcpu, mem)
                 && (p["template_release_id"] == rel_id
@@ -337,21 +337,27 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                     body["enabled"].clone(),
                     json!("manual"),
                 );
-                matched = true;
+                if p["template_release_id"] == rel_id || returned.is_none() {
+                    returned = Some(p.clone());
+                }
             }
         }
-        if !matched {
-            let mut c = pool_row(
-                "01900000-0000-7000-8000-000000000099",
-                rel_id,
-                HASH_E1,
-                body["target_ready_slots"].as_u64().unwrap() as u32,
-                body["enabled"] == true,
-            );
-            (c["vcpu"], c["memory_mib"]) = (vcpu.clone(), mem.clone());
-            g.pools.push(c);
-        }
-        return j(json!({ "ok": true }));
+        let resp = match returned {
+            Some(p) => p,
+            None => {
+                let mut c = pool_row(
+                    "01900000-0000-7000-8000-000000000099",
+                    rel_id,
+                    HASH_E1,
+                    body["target_ready_slots"].as_u64().unwrap() as u32,
+                    body["enabled"] == true,
+                );
+                (c["vcpu"], c["memory_mib"]) = (vcpu.clone(), mem.clone());
+                g.pools.push(c.clone());
+                c
+            }
+        };
+        return j(resp);
     }
     if method == Method::POST
         && let Some(id) = path
@@ -839,6 +845,49 @@ async fn rollback_blocks_retention_shrink_after_tag_refresh_412() {
             }));
             let muts = &shared.lock().await.mutations;
             assert!(!muts.iter().any(|(m, _)| m == "PUT /warm-pool-policies"));
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rollback_binds_inferred_pool_recovery_to_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("state.json");
+    let fstr = f.to_str().unwrap();
+    let mut mock = base_mock();
+    mock.default_env = Some(E0.into());
+    mock.envs = BTreeMap::from([
+        (E0.into(), ("allowed".into(), false)),
+        (E1.into(), ("allowed".into(), false)),
+        (E2.into(), ("allowed".into(), false)),
+    ]);
+    mock.fail_first_retire = true;
+    mock.releases = vec![(REL_E1.into(), "seed", HASH_E1.into(), vec!["latest".into()])];
+    mock.pools = vec![pool_row(POOL_E1, REL_E1, HASH_E1, 2, true)];
+    let shared = Arc::new(Mutex::new(mock));
+    let mut st = new_state();
+    st.target_environment = None;
+    st.rebuilt_release_ids = vec![uid(REL_E1)];
+    save_state(&f, &st);
+    with_server(
+        Router::new()
+            .fallback(handle_admin)
+            .with_state(shared.clone()),
+        |cli| async move {
+            let e1_cmd = format!("rollback --target {E1} --reason r");
+            let e2_cmd = format!("rollback --target {E2} --reason r");
+            assert!(matches!(
+                run_err(&cli, &sf(&e1_cmd, fstr)).await,
+                CliError::Api { status: 500, .. }
+            ));
+            // Subsequent run for a different target must be refused rather than retiring E1's pool.
+            assert!(matches!(
+                run_err(&cli, &sf(&e2_cmd, fstr)).await,
+                CliError::StateFile(StateFileError::TargetMismatch { .. })
+            ));
+            // Retrying E1 still recovers and retires the recorded pool.
+            let _ = run_ok(&cli, &sf(&e1_cmd, fstr)).await;
         },
     )
     .await;

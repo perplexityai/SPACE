@@ -160,7 +160,9 @@ rejecting `--default` when neither has a default), restores saved template
 tags (redirecting twin release IDs to their digest original) and removes
 temporary tags, retires candidate warm-pool configs, and restores saved
 warm-pool configs and policies. `--dry-run` performs the read sweep and prints
-every planned rollback step without mutating the cluster or state file.
+the initial rollback plan without mutating the cluster or state file (live apply
+may add steps from post-abort rescans or original-to-twin warm-pool mirror
+refreshes).
 Deployment-side configuration outside those Admin API endpoints isn't checked
 here.
 
