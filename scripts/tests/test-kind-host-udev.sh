@@ -33,7 +33,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; status=1; }
 # nobody first, so the unreadable-path cases run there too.
 if (( EUID == 0 )); then
     setpriv --reuid=65534 --regid=65534 --clear-groups -- \
-        bash "$repo_root/scripts/tests/test-kind-host-udev.sh" \
+        env -u TMPDIR bash "$repo_root/scripts/tests/test-kind-host-udev.sh" \
         || fail "the rerun as nobody failed"
 fi
 
@@ -69,6 +69,15 @@ expect 1 "$root" "mdadm call continued across a comment line"
 root="$(tree comment)"
 printf '# pvscan used to run here \\\nSUBSYSTEM=="block", ENV{X}="1"\n' >"$root/usr/lib/udev/rules.d/62-comment.rules"
 expect 0 "$root" "pvscan only in a comment ending in a backslash"
+root="$(tree dangling-rule)"
+printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
+ln -s /dev/null "$root/etc/udev/rules.d/69-lvm.rules"
+ln -s "$root/absent.rules" "$root/etc/udev/rules.d/99-stale.rules"
+expect 0 "$root" "masked vendor rule beside a dangling rule link"
+root="$(tree dangling-rule-same-name)"
+printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
+ln -s "$root/absent.rules" "$root/etc/udev/rules.d/69-lvm.rules"
+expect 1 "$root" "active vendor rule below a dangling link of the same name"
 rc=0
 bash "$script" --test-root "$root" >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 2 ]] || fail "--test-root without --check: exited $rc, want 2 (usage)"
@@ -162,6 +171,7 @@ attest=SPACE_KIND_HOST_UDEV_CHECKED=1
 bring_up pass "masked" STUB_RC=0
 bring_up refuse "active rule" STUB_RC=1
 bring_up refuse "active rule, attested" STUB_RC=1 "$attest"
+bring_up refuse "active rule, sudo would pass it" STUB_RC=1 STUB_SUDO=run STUB_ROOT_RC=0
 bring_up refuse "host not visible" STUB_RC=3
 bring_up pass "host not visible, attested" STUB_RC=3 "$attest"
 bring_up refuse "remote Docker" STUB_RC=0 DOCKER_HOST=tcp://192.0.2.1:2376
@@ -172,10 +182,11 @@ if (( EUID != 0 )); then
     bring_up pass "unreadable rule, root rerun passes" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=0
     bring_up refuse "unreadable rule, root rerun finds an active rule" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=1 "$attest"
     bring_up refuse "unreadable rule, root rerun incomplete" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=4 "$attest"
+    bring_up pass "unreadable rule, root cannot run the check, attested" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=127 "$attest"
     bring_up pass "udev daemon hidden from the user, root rerun passes" STUB_RC=3 STUB_SUDO=run STUB_ROOT_RC=0
     bring_up refuse "udev daemon hidden from the user, root rerun incomplete" STUB_RC=3 STUB_SUDO=run STUB_ROOT_RC=4 "$attest"
 else
-    bring_up refuse "incomplete root scan, attested" STUB_RC=4 "$attest"
+    bring_up refuse "incomplete root scan, attested" STUB_RC=4 STUB_SUDO=run STUB_ROOT_RC=0 "$attest"
 fi
 
 if (( status == 0 )); then

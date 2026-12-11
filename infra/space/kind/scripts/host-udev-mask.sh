@@ -63,23 +63,31 @@ runs_scanner() {
   ' "$1"
 }
 
+# Lets the kernel resolve a path, symlinks and .. included. Exits 0 when it
+# finds something there, 1 when it fails with ENOENT or ENOTDIR, and 2 on any
+# other failure, such as a directory on the way that only root can search.
+resolve() {
+  local err
+  err="$(LC_ALL=C stat -L -- "$1" 2>&1 >/dev/null)" && return 0
+  case "$err" in
+    *": No such file or directory" | *": Not a directory") return 1 ;;
+  esac
+  return 2
+}
+
 # Prints each rule udev would run that calls either tool. Names a rule or rule
 # directory that cannot be read, so an unreadable path is never taken for a
 # missing one, and then returns 4. It keeps going past an unreadable rule but
 # stops at an unreadable directory, which could hold masks for every rule
 # below it.
 active_rules() {
-  local dir err rule name status unreadable=0
+  local dir rule name status unreadable=0
   local -A seen=()
   for dir in "${dirs[@]}"; do
-    # Let the kernel resolve the path, symlinks and .. included: a directory
-    # is missing only when that fails with ENOENT or ENOTDIR. Any other
-    # failure, such as a directory on the way that only root can search,
-    # leaves the scan incomplete.
-    if ! err="$(LC_ALL=C stat -L -- "$dir" 2>&1 >/dev/null)"; then
-      case "$err" in
-        *": No such file or directory" | *": Not a directory") continue ;;
-      esac
+    status=0
+    resolve "$dir" || status=$?
+    (( status != 1 )) || continue
+    if (( status == 2 )); then
       echo "Cannot read $dir; rerun as root." >&2
       unreadable=1
       break
@@ -91,8 +99,13 @@ active_rules() {
       break
     fi
     for rule in "$dir"/*.rules; do
-      # A symlink whose target cannot be checked counts as unreadable below.
       [[ -e "$rule" || -L "$rule" ]] || continue
+      # A dangling link reads as missing and does not hide a rule of the same
+      # name below it; a link whose target cannot be checked counts as
+      # unreadable below.
+      status=0
+      resolve "$rule" || status=$?
+      (( status != 1 )) || continue
       name="${rule##*/}"
       [[ -z "${seen[$name]:-}" ]] || continue
       seen[$name]=1

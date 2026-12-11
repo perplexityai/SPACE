@@ -158,10 +158,11 @@ kind_stack_assert_host_udev() {
         # Exit 3: no udev daemon visible, which on a /proc mounted with hidepid
         # only root may see. With passwordless sudo, check again as root and take
         # that result. The wrapper prints the check's own exit code, so a sudo
-        # that refuses the command leaves rc as it was.
+        # that refuses the command, or a root that cannot run the check (126,
+        # 127), leaves rc as it was.
         if (( (rc == 3 || rc == 4) && EUID != 0 )); then
             root_rc="$(sudo -n bash -c 'bash "$1" --check >&2; echo "$?"' _ "$script")" || root_rc=""
-            [[ "$root_rc" =~ ^[0-9]+$ ]] && rc=$root_rc || root_rc=""
+            [[ "$root_rc" =~ ^[0134]$ ]] && rc=$root_rc || root_rc=""
         fi
     fi
     # SPACE_KIND_HOST_UDEV_CHECKED=1 vouches that the host passed a root --check:
