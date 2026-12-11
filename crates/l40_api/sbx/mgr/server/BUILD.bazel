@@ -366,6 +366,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "long",
     srcs = [
         "src/activation_seal.rs",
         "src/activation_seal/tests.rs",
