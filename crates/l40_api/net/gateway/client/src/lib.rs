@@ -15,8 +15,11 @@ pub type NetGatewayControlGrpcClient = proto::net_gateway_control_client::NetGat
 pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 
 /// Run alone, this argument makes `space-netgtw-svc` print the capabilities
-/// of its build as one line of [`capabilities_json`] and exit before any
-/// setup, so Sandbox Manager can ask the installed binary what it supports.
+/// of its build as one line of [`capabilities_json`] and exit before parsing
+/// its options or starting telemetry, sockets or policy hydration. It answers
+/// for the installed binary, which Sandbox Manager asks before a launch; a
+/// running gateway keeps its launch-time binary and answers through
+/// `GetStatsResponse.supports_egress_forward_rules`.
 pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
 
 /// The capability of a gateway that enforces egress forward rules.

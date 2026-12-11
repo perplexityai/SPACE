@@ -155,7 +155,8 @@ impl Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Answer the capability probe before parsing or setting anything up.
+    // Answer the capability probe before parsing options or starting
+    // telemetry, sockets or policy hydration.
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from(
         pplx_space_net_gateway::PRINT_CAPABILITIES_FLAG,
     )]) {
