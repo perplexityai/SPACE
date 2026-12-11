@@ -1,5 +1,3 @@
-# gazelle:ignore
-
 exports_files(
     [
         "build-pipeline-smoke.toml",
