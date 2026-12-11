@@ -106,16 +106,39 @@ where
     /// short of `max_records_per_batch` or the tick has run
     /// `max_batches_per_tick`. Whatever is left waits for the next tick.
     pub async fn tick(&self) -> Result<TickReport, DbError> {
+        self.tick_until(&CancellationToken::new()).await
+    }
+
+    /// Like [`Self::tick`], but stops starting new batches once
+    /// `shutdown_token` is cancelled while letting any in-flight batch finish.
+    /// Committed deletions from earlier batches are reported even if a later
+    /// batch returns an error.
+    pub async fn tick_until(
+        &self,
+        shutdown_token: &CancellationToken,
+    ) -> Result<TickReport, DbError> {
         let batch_size = u64::from(self.config.max_records_per_batch);
         let mut report = TickReport::default();
+        let mut batch_error = None;
         for _ in 0..self.config.max_batches_per_tick {
-            let batch = self
+            if shutdown_token.is_cancelled() {
+                break;
+            }
+            match self
                 .sink
                 .gc_expired_sessions(self.config.grace, self.config.max_records_per_batch)
-                .await?;
-            report.add(batch);
-            if batch.sessions_deleted < batch_size {
-                break;
+                .await
+            {
+                Ok(batch) => {
+                    report.add(batch);
+                    if batch.sessions_deleted < batch_size {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    batch_error = Some(error);
+                    break;
+                }
             }
         }
         if report.sessions_deleted > 0 {
@@ -124,6 +147,9 @@ where
                 sessions_deleted = report.sessions_deleted,
                 "data-plane session retention pruned expired records"
             );
+        }
+        if let Some(error) = batch_error {
+            return Err(error);
         }
         Ok(report)
     }
@@ -151,7 +177,7 @@ where
             _ = shutdown_token.cancelled() => break,
             _ = interval.tick() => {
                 let started = Instant::now();
-                match reconciler.tick().await {
+                match reconciler.tick_until(&shutdown_token).await {
                     Ok(report) => {
                         tracing::debug!(
                             sessions_deleted = report.sessions_deleted,

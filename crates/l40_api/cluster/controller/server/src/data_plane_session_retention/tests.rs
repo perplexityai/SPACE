@@ -6,6 +6,7 @@ use super::*;
 struct FakeSink {
     requests: Arc<Mutex<Vec<(Duration, u32)>>>,
     reports: Arc<Mutex<Vec<TickReport>>>,
+    cancel_after_first: Option<CancellationToken>,
 }
 
 impl FakeSink {
@@ -25,6 +26,9 @@ impl RetentionSink for FakeSink {
         max_records: u32,
     ) -> Result<TickReport, DbError> {
         self.requests.lock().unwrap().push((grace, max_records));
+        if let Some(token) = &self.cancel_after_first {
+            token.cancel();
+        }
         Ok(self.reports.lock().unwrap().pop().unwrap_or_default())
     }
 }
@@ -89,4 +93,27 @@ async fn tick_stops_at_its_batch_budget() {
 
     assert_eq!(sink.requests().len(), 3);
     assert_eq!(report, batch(30));
+}
+
+/// When shutdown is requested during a full batch, the tick finishes that
+/// batch and does not start another.
+#[tokio::test]
+async fn tick_stops_between_batches_on_shutdown() {
+    let shutdown = CancellationToken::new();
+    let sink = FakeSink {
+        cancel_after_first: Some(shutdown.clone()),
+        ..FakeSink::default()
+    };
+    for _ in 0..5 {
+        sink.push_report(batch(10));
+    }
+    let reconciler = Reconciler::new(config(900, 10, 20), sink.clone());
+
+    let report = reconciler
+        .tick_until(&shutdown)
+        .await
+        .expect("tick should succeed");
+
+    assert_eq!(sink.requests().len(), 1);
+    assert_eq!(report, batch(10));
 }
