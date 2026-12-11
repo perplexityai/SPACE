@@ -262,8 +262,11 @@ sh_test(
         "@rules_rust//rust/toolchain:current_rustc_files",
     ],
     # cargo metadata and RustSec advisory-db fetch require outbound network;
-    # no-remote-exec runs on the CI host runner rather than network-isolated RBE.
+    # no-remote-exec runs on the CI host runner rather than network-isolated RBE,
+    # and no-cache prevents reusing a cached pass when new advisories are published
+    # against an unchanged Cargo.lock (unlike `external`, which --config=ci filters).
     tags = [
+        "no-cache",
         "no-remote-exec",
         "requires-network",
     ],
