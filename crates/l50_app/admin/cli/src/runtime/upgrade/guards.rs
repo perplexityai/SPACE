@@ -791,6 +791,7 @@ impl AdminClient {
             let tagged_id = if dry_run {
                 *release_id
             } else {
+                let _held = self.open_guard_tag_store(None).await?;
                 assign_release_tag(
                     self,
                     TagAssignmentRequest {
@@ -830,9 +831,10 @@ impl AdminClient {
             }
             _ => {}
         }
-        let store = self
+        let mut store = self
             .open_upgrade_store(args.common.state_file.as_deref(), dry_run)
             .await?;
+        store.hold_lock_no_drill()?;
         let ctx = GuardsContext {
             client: self,
             store: &store,
