@@ -964,6 +964,12 @@ pub(super) async fn connect_sandbox_inner(
     if should_wake_on_connect(&sandbox, &native) {
         wake_attempted = true;
         wake_trace.wake_required();
+        if let Err(err) =
+            record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await
+        {
+            wake_trace.failed();
+            return Err(err);
+        }
         match state
             .sandbox_controller
             .action(
@@ -1032,6 +1038,13 @@ pub(super) async fn connect_sandbox_inner(
                 ConnectTouchRecovery::Wake => {
                     wake_attempted = true;
                     wake_trace.wake_required();
+                    if let Err(err) =
+                        record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle)
+                            .await
+                    {
+                        wake_trace.failed();
+                        return Err(err);
+                    }
                     state
                         .sandbox_controller
                         .action(
@@ -1373,6 +1386,13 @@ pub(super) async fn action_sandbox_e2b(
         return Err(E2bApiError::failed_to_place_sandbox());
     }
 
+    if matches!(
+        action,
+        SandboxAction::Start | SandboxAction::Wake | SandboxAction::Restore
+    ) {
+        record_e2b_external_activation(&state.pool, sandbox.id).await?;
+    }
+
     match state
         .sandbox_controller
         .action(
@@ -1386,7 +1406,11 @@ pub(super) async fn action_sandbox_e2b(
         )
         .await
     {
-        Ok(_) => {}
+        Ok(_) => {
+            if matches!(action, SandboxAction::Stop | SandboxAction::Kill) {
+                record_e2b_external_stop(&state.pool, sandbox.id).await?;
+            }
+        }
         Err(err) if action == SandboxAction::Restore => return Err(restore_controller_error(err)),
         Err(err) => return Err(controller_error(err)),
     }
@@ -1413,6 +1437,72 @@ pub(super) async fn action_sandbox_e2b(
         domain,
         sandbox.ecw_credential_epoch,
     )))
+}
+
+/// Record external activation intent before dispatching an E2B connect wake.
+///
+/// Cold wakes (`Stopped`, `Suspended`, `Paused`) fail closed so a transient DB
+/// error aborts before transitioning the sandbox. When the sandbox is already
+/// `Restoring`, callers are joining an in-flight restore, so treat a transient
+/// stamp failure as best-effort instead of refusing the join.
+pub(super) async fn record_e2b_connect_activation(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+    lifecycle: &str,
+) -> Result<(), E2bApiError> {
+    if matches!(
+        lifecycle.parse::<SandboxLifecycle>(),
+        Ok(SandboxLifecycle::Restoring)
+    ) {
+        if let Err(error) =
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+                db, sandbox_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "failed to record external sandbox activation timestamp while joining in-flight restore"
+            );
+        }
+        return Ok(());
+    }
+    record_e2b_external_activation(db, sandbox_id).await
+}
+
+async fn record_e2b_external_activation(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> Result<(), E2bApiError> {
+    pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+        db, sandbox_id,
+    )
+    .await
+    .map_err(|error| {
+        controller_error(pplx_space_substrate::controller_error::db_contention_error(
+            "failed to record external sandbox activation timestamp",
+            &error,
+        ))
+    })?;
+    Ok(())
+}
+
+async fn record_e2b_external_stop(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> Result<(), E2bApiError> {
+    pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_stopped(
+        db, sandbox_id,
+    )
+    .await
+    .map_err(|error| {
+        controller_error(pplx_space_substrate::controller_error::db_contention_error(
+            "failed to record external sandbox stop timestamp",
+            &error,
+        ))
+    })?;
+    Ok(())
 }
 
 pub(super) async fn timeout_sandbox(

@@ -210,11 +210,12 @@
 //! speculatively — and so are transition modules, which arrive with their
 //! first moved statement.
 //!
-//! The placement and lifecycle timestamps, the evacuation restore target, the
-//! restore lease, the command-ready flag, the local artifact's kind, origin
-//! and preserve flag, and the next restore attempt and attempt count are the
-//! exception: they joined the record before any production caller read them,
-//! so that tests can read them through [`get`] instead of with raw SQL.
+//! The placement, lifecycle, and external lifecycle timestamps, the
+//! evacuation restore target, the restore lease, the command-ready flag, the
+//! local artifact's kind, origin and preserve flag, and the next restore
+//! attempt and attempt count are the exception: they joined the record before
+//! any production caller read them, so that tests can read them through [`get`]
+//! instead of with raw SQL.
 //!
 //! Keep the module declarations below sorted.
 
@@ -257,6 +258,7 @@ pub mod drain_terminate;
 pub mod ecw_credential_epochs;
 pub mod evacuation_candidates;
 pub mod evacuation_restores;
+pub mod external_lifecycle_timestamps;
 pub mod fork_source_lifecycle;
 pub mod idle_delete;
 pub mod ingest;
@@ -403,6 +405,8 @@ pub struct SandboxRecord {
     pub preserve_local_artifact_on_restore_failure: bool,
     pub next_restore_attempt_at: Option<OffsetDateTime>,
     pub restore_attempt_count: i32,
+    pub last_external_stopped_at: Option<OffsetDateTime>,
+    pub last_external_activated_at: Option<OffsetDateTime>,
 }
 
 /// Fetch one sandbox row by id. `None` when no row exists.
@@ -423,7 +427,8 @@ pub async fn get(
                 restore_lease_expires_at, command_ready_pending,
                 current_local_artifact_kind, current_local_artifact_origin,
                 preserve_local_artifact_on_restore_failure,
-                next_restore_attempt_at, restore_attempt_count
+                next_restore_attempt_at, restore_attempt_count,
+                last_external_stopped_at, last_external_activated_at
          FROM sandboxes
          WHERE id = $1"
     ))
