@@ -1,0 +1,21 @@
+# Hand-written Bazel fuzz smoke targets (`dhcp-fuzz-ci.yml` parity).
+# fuzz/ is excluded from Gazelle in the root BUILD.bazel (`# gazelle:exclude fuzz`).
+
+load("//bazel:rust.bzl", "space_rust_test")
+
+space_rust_test(
+    name = "slot_dhcp_fuzz_smoke_test",
+    size = "small",
+    srcs = ["slot_dhcp_fuzz_smoke_test.rs"],
+    aliases = {
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+    },
+    compile_data = [
+        "seeds/slot_dhcp/discover",
+        "seeds/slot_dhcp/request",
+    ],
+    edition = "2024",
+    deps = [
+        "//crates/l20_domain/net/common:lib",
+    ],
+)

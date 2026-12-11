@@ -195,6 +195,17 @@ exports_files(["cargo-deny"])
 )
 
 http_archive(
+    name = "cargo_vet_linux_x86_64",
+    build_file_content = """
+exports_files(["cargo-vet"])
+""",
+    dev_dependency = True,
+    sha256 = "b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae",
+    strip_prefix = "cargo-vet-x86_64-unknown-linux-gnu",
+    urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"],
+)
+
+http_archive(
     name = "helm_linux_x86_64",
     build_file_content = """
 exports_files(["helm"])
