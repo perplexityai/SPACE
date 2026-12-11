@@ -7,7 +7,11 @@ filegroup(
     name = "srcs",
     srcs = glob(
         ["**"],
-        exclude = ["BUILD.bazel"],
+        exclude = [
+            "BUILD.bazel",
+            ".cache/**",
+            "output/**",
+        ],
     ),
     visibility = ["//visibility:public"],
 )
