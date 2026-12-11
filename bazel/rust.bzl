@@ -165,6 +165,7 @@ def _test_impl(name, visibility, **kwargs):
 space_rust_library = macro(
     inherit_attrs = _rust_library,
     attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
         "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
     },
     implementation = _library_impl,
@@ -173,6 +174,7 @@ space_rust_library = macro(
 space_rust_binary = macro(
     inherit_attrs = _rust_binary,
     attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
         "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
     },
     implementation = _binary_impl,
@@ -180,6 +182,9 @@ space_rust_binary = macro(
 
 space_rust_test = macro(
     inherit_attrs = _rust_test,
+    attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
+    },
     implementation = _test_impl,
 )
 
