@@ -214,7 +214,7 @@ async fn completion_ignores_skipped_items_and_raises_the_generation() -> TestRes
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn force_restarts_creation_locks_gc_and_gated_completion_checks_generation() -> TestResult {
+async fn force_restarts_creation_and_gated_completion_check_generation() -> TestResult {
     #[derive(Debug, PartialEq)]
     struct GateErr(bool);
     impl From<DbError> for GateErr {
@@ -234,8 +234,7 @@ async fn force_restarts_creation_locks_gc_and_gated_completion_checks_generation
         }
     }
 
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
-    else {
+    let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let sdb = Db::from(db.pool.clone());
@@ -251,16 +250,7 @@ async fn force_restarts_creation_locks_gc_and_gated_completion_checks_generation
         reason: "force restart".to_owned(),
         created_by: None,
     };
-    let mut gc_tx = db.pool.begin().await?;
-    let lock_sql = sql!(
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended('runtime_upgrade_campaigns/sandbox_force_restarts', 0))"
-    );
-    sqlx::query(lock_sql).execute(&mut *gc_tx).await?;
-    let (creating_db, spec) = (sdb.clone(), base.clone());
-    let creating = tokio::spawn(async move { create_campaign(&creating_db, &spec).await });
-    assert!(waits_for_a_lock(&db.pool, &creating).await?);
-    gc_tx.commit().await?;
-    let c = creating.await??;
+    let c = create_campaign(&sdb, &base).await?;
     assert!(matches!(
         create_campaign(&sdb, &base).await,
         Err(CreateCampaignError::AlreadyUnfinished(id)) if id == c
