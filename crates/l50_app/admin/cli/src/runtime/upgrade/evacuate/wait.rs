@@ -437,6 +437,18 @@ impl AdminClient {
                         node.detail = Some(detail);
                         continue;
                     }
+                    if let (Some(expected_engine), Some(live_engine)) =
+                        (node.engine, entry_drain_engine(entry))
+                        && live_engine != expected_engine
+                    {
+                        node.outcome = EvacuateNodeOutcome::Failed;
+                        node.detail = Some(format!(
+                            "in-flight drain engine changed from {} to {} (concurrent drain replacement)",
+                            super::plan::drain_engine_label(Some(expected_engine)),
+                            super::plan::drain_engine_label(Some(live_engine))
+                        ));
+                        continue;
+                    }
                     if was_settled {
                         node.outcome = EvacuateNodeOutcome::AlreadyDraining;
                     }

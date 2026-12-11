@@ -2,14 +2,18 @@
 //! evacuation (`/admin/api/v1/nodes/{node}:drain`) across targeted or
 //! policy-lagging worker nodes.
 
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    time::Duration,
+};
 
 use clap::ValueEnum;
 use futures_util::StreamExt;
 use pplx_space_admin_protocol::DrainRequest;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_drain::NodeDrainEngine;
-use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole};
+use pplx_space_node_model::{NodeAddress, NodeDrainMode, NodeDrainPhase, NodeRole};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -64,6 +68,8 @@ pub(crate) struct RuntimeUpgradeEvacuateArgs {
     #[arg(long, conflicts_with = "hold")]
     pub(crate) gentle: bool,
     /// Hold window in whole seconds for v2 drains (`0s` suspends running sandboxes at once).
+    /// On an active v2 drain, the deadline is measured from the original drain start, so an
+    /// existing hold can only be shortened and a positive duration may leave no time remaining.
     #[arg(long, value_name = "DURATION", value_parser = parse_hold_duration)]
     pub(crate) hold: Option<Duration>,
     /// Set `replace_after_terminate=false` on drain requests (409s if an active drain disagrees).
@@ -238,6 +244,7 @@ impl AdminClient {
         };
 
         let mut lagging_scan_generation = None;
+        let mut ip_selected_nodes = BTreeSet::new();
         if args.all_workers {
             for entry in node_snapshot.entries.values() {
                 if is_drainable_worker(entry) {
@@ -251,6 +258,9 @@ impl AdminClient {
         } else {
             for raw_node in &args.nodes {
                 let id = resolve_inventory_node(raw_node, &node_snapshot.entries)?;
+                if raw_node.trim().parse::<NodeAddress>().is_ok() {
+                    ip_selected_nodes.insert(id);
+                }
                 push_unique(id);
             }
             if args.lagging_nodes {
@@ -370,6 +380,7 @@ impl AdminClient {
                                 node_id,
                                 &node_snapshot,
                                 &initial_entries,
+                                &ip_selected_nodes,
                                 &args,
                             )
                         })
@@ -550,11 +561,30 @@ impl AdminClient {
         node_id: Uuid,
         snapshot: &NodeInventorySnapshot,
         initial_entries: &BTreeMap<Uuid, NodeInventoryEntry>,
+        ip_selected_nodes: &BTreeSet<Uuid>,
         args: &RuntimeUpgradeEvacuateArgs,
     ) -> (EvacuateNodeReport, Option<RepairedCordonState>) {
         let Some(entry) = snapshot.entries.get(&node_id) else {
             return (missing_node_report(node_id, initial_entries), None);
         };
+        if ip_selected_nodes.contains(&node_id)
+            && let Some(initial) = initial_entries.get(&node_id)
+            && (entry.address != initial.address || entry.instance_id != initial.instance_id)
+        {
+            return (
+                EvacuateNodeReport::for_entry(
+                    entry,
+                    entry_drain_engine(entry),
+                    EvacuateNodeOutcome::Failed,
+                    entry.drain_phase.clone(),
+                    Some(
+                        "IP-selected node registration changed (address or instance_id differs from selection); refusing to drain replacement machine"
+                            .to_string(),
+                    ),
+                ),
+                None,
+            );
+        }
         let step = plan_node_drain(
             entry,
             args.engine.map(EvacuateDrainEngineArg::as_engine),
@@ -779,13 +809,14 @@ impl AdminClient {
         warnings: &mut Vec<String>,
         phase: &'static str,
     ) -> Result<(), String> {
-        *policy = self
+        let refreshed = self
             .fetch_upgrade_policy()
             .await
             .map_err(|e| format!("{phase} policy refresh failed ({e})"))?;
         self.verify_cluster_unchanged(spec.cluster, "evacuate containment policy check")
             .await
             .map_err(|e| format!("cluster verification failed ({e})"))?;
+        *policy = refreshed;
         let mut unused_gates = Vec::new();
         validate_evacuate_policy_guards(
             spec.environments,

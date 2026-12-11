@@ -35,6 +35,8 @@ struct EvacNode {
     id: &'static str,
     name: &'static str,
     role: &'static str,
+    address: Option<&'static str>,
+    instance_id: Option<&'static str>,
     cordoned: Option<bool>,
     drain_phase: Option<&'static str>,
     drain_mode: Option<&'static str>,
@@ -48,6 +50,8 @@ impl EvacNode {
             id,
             name,
             role: "worker",
+            address: None,
+            instance_id: None,
             cordoned: Some(false),
             drain_phase: None,
             drain_mode: None,
@@ -59,6 +63,7 @@ impl EvacNode {
     fn inv(&self) -> Value {
         json!({
             "id": self.id, "name": self.name, "k8s_node_name": format!("k8s-{}", self.name),
+            "address": self.address, "instance_id": self.instance_id,
             "role": self.role, "managed_by": "k8s", "cordoned": self.cordoned,
             "drain_phase": self.drain_phase, "drain_mode": self.drain_mode,
             "drain_engine": self.drain_engine,
@@ -85,6 +90,8 @@ struct EvacMock {
     undrain_a_on_cordon_d: bool,
     reallow_e0_on_nodes_call: Option<usize>,
     uncordon_d_on_nodes_call: Option<usize>,
+    switch_a_to_v2_on_nodes_call: Option<usize>,
+    replace_d_identity_on_nodes_call: Option<usize>,
     drain_returns_replacing: bool,
     v2_only: bool,
     fail_d_drain_409: bool,
@@ -134,6 +141,17 @@ fn evac_router(state: SharedMock) -> Router {
                 && let Some(d) = g.nodes.iter_mut().find(|n| n.id == WORKER_D)
             {
                 d.cordoned = Some(false);
+            }
+            if g.switch_a_to_v2_on_nodes_call == Some(call)
+                && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
+            {
+                a.drain_engine = Some("v2");
+                a.drain_mode = None;
+            }
+            if g.replace_d_identity_on_nodes_call == Some(call)
+                && let Some(d) = g.nodes.iter_mut().find(|n| n.id == WORKER_D)
+            {
+                d.instance_id = Some("i-replacement");
             }
             let rows: Vec<Value> = g.nodes.iter().map(EvacNode::inv).collect();
             ([(header::DATE, HTTP_NOW)], Json(rows)).into_response()
@@ -456,5 +474,30 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         }
         let (settled_recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
         assert!(settled_recheck["evacuated"] == false && settled_recheck["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"));
+
+        // Auto-mode no-wait run catches a concurrent v1->v2 drain replacement on wave 1 before wave 2 dispatches.
+        {
+            let mut g = mock.lock().await;
+            (g.undrain_a_on_cordon_d, g.lag_cordon_reflector, g.switch_a_to_v2_on_nodes_call, g.replace_d_identity_on_nodes_call, g.nodes_calls) = (false, false, Some(3), None, 0);
+            for n in &mut g.nodes {
+                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+            }
+            g.drain_calls.clear();
+        }
+        let (eng_swap, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+        assert!(eng_swap["waves"] == 1 && eng_swap["evacuated"] == false && eng_swap["nodes"][0]["outcome"] == "failed" && mock.lock().await.drain_calls.len() == 1, "eng_swap={eng_swap}");
+
+        // IP-selected worker rejects wave 2 dispatch when its registration `instance_id` changed after selection.
+        {
+            let mut g = mock.lock().await;
+            (g.switch_a_to_v2_on_nodes_call, g.replace_d_identity_on_nodes_call, g.nodes_calls) = (None, Some(3), 0);
+            for n in &mut g.nodes {
+                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+            }
+            (g.nodes[1].address, g.nodes[1].instance_id) = (Some("10.0.0.10"), Some("i-original"));
+            g.drain_calls.clear();
+        }
+        let (ip_rep, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node 10.0.0.10 --max-parallel 1 --environment {E0} --json")).await;
+        assert!(ip_rep["evacuated"] == false && ip_rep["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_D && n["outcome"] == "failed") && mock.lock().await.drain_calls.len() == 1, "ip_rep={ip_rep}");
     }).await;
 }
