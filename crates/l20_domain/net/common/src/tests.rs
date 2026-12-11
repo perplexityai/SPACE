@@ -675,6 +675,82 @@ fn network_policy_json_matches_shim_fixture() {
     );
 }
 
+/// The policy rendered into `shim/testdata/network-policy-v1-forward-rules.json`
+/// and, as protobuf, `network-policy-v1-forward-rules.binpb`: one rule with
+/// every field set and one with every default left out.
+#[cfg(feature = "serde")]
+fn shim_forward_rules_fixture_policy() -> NetworkPolicyV1 {
+    let binding = |header_name: &str, reference: &str| CredentialHeaderBindingV1 {
+        header_name: header_name.to_string(),
+        credential_reference_id: reference.parse().unwrap(),
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![
+        EgressDestinationV1::Domain("api.example.test".parse().unwrap()),
+        EgressDestinationV1::Domain("files.example.test".parse().unwrap()),
+    ];
+    policy.egress.forward_rules = vec![
+        EgressForwardRuleV1 {
+            rule_id: "custom".to_string(),
+            destination: NetworkCredentialDestinationV1::new(
+                "api.example.test".parse().unwrap(),
+                Some(8443),
+                None,
+            )
+            .unwrap(),
+            target: EgressForwardTargetV1::new(
+                "proxy.example.net".parse().unwrap(),
+                Some(9443),
+                Some("/in".to_string()),
+            )
+            .unwrap(),
+            credential_header_bindings: vec![
+                binding("authorization", "00000000-0000-4000-8000-000000000001"),
+                binding("x-api-key", "00000000-0000-4000-8000-000000000002"),
+            ],
+        },
+        EgressForwardRuleV1 {
+            rule_id: "defaults".to_string(),
+            destination: NetworkCredentialDestinationV1::new(
+                "files.example.test".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap(),
+            target: EgressForwardTargetV1::new("relay.example.net".parse().unwrap(), None, None)
+                .unwrap(),
+            credential_header_bindings: Vec::new(),
+        },
+    ];
+    policy
+}
+
+/// The containerd shim decodes this JSON and must produce exactly this
+/// protobuf; its Go test reads both files.
+#[cfg(feature = "serde")]
+#[test]
+fn network_policy_json_matches_shim_forward_rules_fixture() {
+    let policy = shim_forward_rules_fixture_policy();
+    let json = include_str!("../../../../../shim/testdata/network-policy-v1-forward-rules.json");
+    let wire = include_bytes!("../../../../../shim/testdata/network-policy-v1-forward-rules.binpb");
+
+    assert_eq!(
+        serde_json::to_string_pretty(&policy).unwrap() + "\n",
+        json,
+        "regenerate shim/testdata/network-policy-v1-forward-rules.json from this policy"
+    );
+    assert_eq!(
+        serde_json::from_str::<NetworkPolicyV1>(json).unwrap(),
+        policy
+    );
+    assert_eq!(
+        prost::Message::encode_to_vec(&proto::NetworkPolicyV1::from(&policy)),
+        wire.as_slice(),
+        "regenerate shim/testdata/network-policy-v1-forward-rules.binpb from this policy"
+    );
+}
+
 #[test]
 fn tls_interception_proto_unspecified_defaults_off_and_on_round_trips() {
     use prost::Message;
@@ -1284,6 +1360,21 @@ fn forward_rules_round_trip_proto() {
     assert_eq!(NetworkPolicyV1::try_from(&proto).unwrap(), policy);
     assert!(policy.has_egress_forward_rules());
     assert!(!NetworkPolicyV1::deny_all().has_egress_forward_rules());
+}
+
+/// The default target port is left out on the wire, as it is in JSON, so the
+/// shim's decoding of the JSON matches this encoding exactly.
+#[test]
+fn forward_rule_default_target_port_encodes_as_zero() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].target =
+        EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None).unwrap();
+    let proto = proto::NetworkPolicyV1::from(&policy);
+    assert_eq!(
+        proto.egress_forward_rules[0].target.as_ref().unwrap().port,
+        0
+    );
+    assert_eq!(NetworkPolicyV1::try_from(&proto).unwrap(), policy);
 }
 
 #[cfg(feature = "serde")]

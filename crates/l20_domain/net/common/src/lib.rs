@@ -1614,7 +1614,12 @@ impl From<&EgressForwardRuleV1> for proto::EgressForwardRuleV1 {
             destination: Some(credential_destination_to_proto(&rule.destination)),
             target: Some(proto::EgressForwardTargetV1 {
                 host: rule.target.host.to_string(),
-                port: u32::from(rule.target.port),
+                // Zero means 443, so the default is left out as it is in JSON.
+                port: if rule.target.port == DEFAULT_NETWORK_CREDENTIAL_PORT {
+                    0
+                } else {
+                    u32::from(rule.target.port)
+                },
                 path_prefix: rule.target.path_prefix.clone().unwrap_or_default(),
             }),
             credential_header_bindings: credential_header_bindings_to_proto(
