@@ -5,6 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:archcheck.bzl", "archcheck_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:rust_suites.bzl",
@@ -229,4 +230,22 @@ py_test(
         "//:.config/nextest.toml",
     ] + _PARITY_CARGO_TOMLS,
     main = "verify_suite_parity.py",
+)
+
+# ---------------------------------------------------------------------------
+# Repository structure check (`rust-static-ci.yml` archcheck parity)
+# ---------------------------------------------------------------------------
+
+archcheck_test(
+    name = "repo_structure_test",
+    size = "small",
+    archcheck = "//crates/tools/archcheck",
+    data = [
+        "//:ARCHITECTURE.toml",
+        "//:Cargo.lock",
+        "//:Cargo.toml",
+        "//:architecture-baseline.toml",
+        "//:db_inputs",
+        "//:workspace_crate_sources",
+    ],
 )

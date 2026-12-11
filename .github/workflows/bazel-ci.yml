@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -47,20 +49,6 @@ jobs:
           )
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build --remote_download_toplevel \
-            //crates/tools/archcheck:archcheck \
-            @rules_rust//rust/toolchain:current_cargo_files \
-            @rules_rust//rust/toolchain:current_rustc_files \
-            @rules_rust//rust/toolchain:current_rustfmt_toolchain
-          OUTBASE=$(bazel info output_base)
-          ARCHCHECK=$(bazel cquery --output=files //crates/tools/archcheck:archcheck | head -n1)
-          CARGO_BIN=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_cargo_files | head -n1)
-          RUSTC_BIN=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_rustc_files | head -n1)
-          RUSTFMT_REL=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_rustfmt_toolchain | head -n1)
-          PATH="$(dirname "$PWD/$CARGO_BIN"):$(dirname "$PWD/$RUSTC_BIN"):$(dirname "$OUTBASE/$RUSTFMT_REL"):$PATH"
-          export PATH
-          cargo fmt --all -- --check
-          "$ARCHCHECK" --root "$PWD"
           bazel build @buildifier_prebuilt//:buildifier
           BUILDIFIER=$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n1)
           git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
