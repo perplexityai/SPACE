@@ -18,5 +18,11 @@ common --output_groups=+clippy_checks
 common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
 common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_default
 
+# Deployable release builds stamp STABLE_GIT_SHA and STABLE_BUILD_TIME into
+# go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
+# OCI image metadata without busting normal or shadow CI caches.
+build:release --stamp
+build:release --workspace_status_command=bazel/workspace_status.sh
+
 import %workspace%/tools/buildbuddy.bazelrc
 try-import %workspace%/.bazelrc.user

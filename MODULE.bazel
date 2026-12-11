@@ -13,8 +13,10 @@ bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
+bazel_dep(name = "bazel_lib", version = "3.2.2", dev_dependency = True)
 bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
+bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
 bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
 archive_override(
     module_name = "gazelle_py",
@@ -120,6 +122,9 @@ http_file(
     sha256 = "98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4",
     urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-arm64"],
 )
+
+bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
+use_repo(bazel_lib_toolchains, "coreutils_toolchains")
 
 oci = use_extension("@rules_oci//oci:extensions.bzl", "oci", dev_dependency = True)
 oci.pull(

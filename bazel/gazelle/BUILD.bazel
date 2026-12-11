@@ -1,0 +1,39 @@
+# Dev-only Gazelle targets live in a subpackage so downstream Bzlmod consumers
+# loading root //: targets do not evaluate dev_dependency repositories (@pip,
+# @rules_python_gazelle_plugin, @gazelle_py, @gazelle_rs).
+
+load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+load("@pip//:requirements.bzl", "all_whl_requirements")
+load("@rules_python_gazelle_plugin//manifest:defs.bzl", "gazelle_python_manifest")
+load("@rules_python_gazelle_plugin//modules_mapping:def.bzl", "modules_mapping")
+
+modules_mapping(
+    name = "python_modules_mapping",
+    exclude_patterns = [
+        "^_|(\\._)+",
+    ],
+    wheels = all_whl_requirements,
+)
+
+gazelle_python_manifest(
+    name = "gazelle_python_manifest",
+    lockfiles = "//bazel:requirements_test.txt",
+    manifest = "//:gazelle_python.yaml",
+    modules_mapping = ":python_modules_mapping",
+    pip_repository_name = "pip",
+    tags = ["dependencies"],
+)
+
+gazelle_binary(
+    name = "gazelle_bin",
+    languages = [
+        "@gazelle//language/go",
+        "@gazelle_py//py",
+        "@gazelle_rs//rs",
+    ],
+)
+
+gazelle(
+    name = "gazelle",
+    gazelle = ":gazelle_bin",
+)

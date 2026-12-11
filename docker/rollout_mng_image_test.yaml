@@ -1,0 +1,31 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space"
+  user: "955:955"
+  entrypoint: ["/opt/space/bin/space_rollout_mng"]
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-rollout-mng"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space_rollout_mng"
+    path: "/opt/space/bin/space_rollout_mng"
+    shouldExist: true
+  - name: "kubectl"
+    path: "/usr/local/bin/kubectl"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+
+fileContentTests:
+  - name: "space_rollout_mng uses shell bootstrap without system python3"
+    path: "/opt/space/bin/space_rollout_mng"
+    expectedContents:
+      - "^#!/usr/bin/env bash"
+    excludedContents:
+      - "#!/usr/bin/env python"

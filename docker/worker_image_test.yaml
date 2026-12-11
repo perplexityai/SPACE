@@ -1,0 +1,120 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  envVars:
+    - key: "PATH"
+      value: "^/opt/space/bin:"
+      isRegex: true
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-worker"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "grpc_health_probe"
+    path: "/opt/space/bin/grpc_health_probe"
+    shouldExist: true
+  - name: "space-runtime-supervisor-svc"
+    path: "/opt/space/bin/space-runtime-supervisor-svc"
+    shouldExist: true
+  - name: "space-rtmgr-svc"
+    path: "/opt/space/bin/space-rtmgr-svc"
+    shouldExist: true
+  - name: "space-rtmgr"
+    path: "/opt/space/bin/space-rtmgr"
+    shouldExist: true
+  - name: "space-nodemgr-svc"
+    path: "/opt/space/bin/space-nodemgr-svc"
+    shouldExist: true
+  - name: "space-sbxmgr"
+    path: "/opt/space/bin/space-sbxmgr"
+    shouldExist: true
+  - name: "space-nodectl"
+    path: "/opt/space/bin/space-nodectl"
+    shouldExist: true
+  - name: "space-sbxmgr-svc"
+    path: "/opt/space/bin/space-sbxmgr-svc"
+    shouldExist: true
+  - name: "space-spaced-host-svc"
+    path: "/opt/space/bin/space-spaced-host-svc"
+    shouldExist: true
+  - name: "space-netgtw-svc"
+    path: "/opt/space/bin/space-netgtw-svc"
+    shouldExist: true
+  - name: "space-tmplmgr-svc"
+    path: "/opt/space/bin/space-tmplmgr-svc"
+    shouldExist: true
+  - name: "space-volmgr"
+    path: "/opt/space/bin/space-volmgr"
+    shouldExist: true
+  - name: "space-credmgr-svc"
+    path: "/opt/space/bin/space-credmgr-svc"
+    shouldExist: true
+  - name: "space-volmgr-svc"
+    path: "/opt/space/bin/space-volmgr-svc"
+    shouldExist: true
+  - name: "space-nodectl-svc"
+    path: "/opt/space/bin/space-nodectl-svc"
+    shouldExist: true
+  - name: "space-node-api-svc"
+    path: "/opt/space/bin/space-node-api-svc"
+    shouldExist: true
+  - name: "space-internal-api-svc"
+    path: "/opt/space/bin/space-internal-api-svc"
+    shouldExist: true
+  - name: "space-buildmgr"
+    path: "/opt/space/bin/space-buildmgr"
+    shouldExist: true
+  - name: "space-buildmgr-svc"
+    path: "/opt/space/bin/space-buildmgr-svc"
+    shouldExist: true
+  - name: "space-tmplmgr"
+    path: "/opt/space/bin/space-tmplmgr"
+    shouldExist: true
+  - name: "space-db-migrator"
+    path: "/opt/space/bin/space-db-migrator"
+    shouldExist: true
+  - name: "spaced"
+    path: "/opt/space/data/spaced/spaced"
+    shouldExist: true
+  - name: "spaced-svc"
+    path: "/opt/space/data/spaced/spaced-svc"
+    shouldExist: true
+  - name: "space-sbx-db-migrate.sh"
+    path: "/opt/space/bin/space-sbx-db-migrate.sh"
+    shouldExist: true
+  - name: "node-manager-init.sh"
+    path: "/opt/space/bin/node-manager-init.sh"
+    shouldExist: true
+  - name: "node-manager-runtime-supervisor.sh"
+    path: "/opt/space/bin/node-manager-runtime-supervisor.sh"
+    shouldExist: true
+  - name: "stage-guest-kernel.sh"
+    path: "/opt/space/bin/stage-guest-kernel.sh"
+    shouldExist: true
+  - name: "sandbox-manager-start.sh"
+    path: "/opt/space/bin/sandbox-manager-start.sh"
+    shouldExist: true
+  - name: "space-runtime-supervisor-compatibility"
+    path: "/opt/space/etc/space-runtime-supervisor-compatibility"
+    shouldExist: true
+  - name: "node-identities.sh"
+    path: "/opt/space/etc/node-identities.sh"
+    shouldExist: true
+  - name: "guest-update dir"
+    path: "/opt/space/guest-update"
+    shouldExist: true
+  - name: "etc guest-update dir"
+    path: "/etc/space/guest-update"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

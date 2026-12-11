@@ -1,0 +1,554 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@container_structure_test//:defs.bzl", "container_structure_test")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary")
+
+exports_files(
+    [
+        "Dockerfile.api",
+        "Dockerfile.builder-bundle",
+        "Dockerfile.cluster-controller",
+        "Dockerfile.data-plane",
+        "Dockerfile.kind-fake-ec2",
+        "Dockerfile.kind-key-broker",
+        "Dockerfile.kind-sts-bridge",
+        "Dockerfile.rust-artifacts-host",
+        "Dockerfile.rust-build-common",
+        "Dockerfile.rust-build-common.dockerignore",
+        "Dockerfile.rust-build-kind",
+        "Dockerfile.rust-build-kind.dockerignore",
+        "Dockerfile.seed-publish",
+        "Dockerfile.space-rollout-mng",
+        "Dockerfile.ui",
+        "Dockerfile.worker",
+        "run-cargo-with-sccache.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+config_setting(
+    name = "stamped",
+    values = {"stamp": "true"},
+)
+
+expand_template(
+    name = "build_git_sha",
+    out = "build-git-sha",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "{STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+[
+    expand_template(
+        name = name + "_labels",
+        out = name + ".labels",
+        stamp = -1,
+        stamp_substitutions = {
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+        substitutions = {
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+        template = [
+            "org.opencontainers.image.title={}".format(title),
+            "org.opencontainers.image.description={}".format(description),
+            "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+            "",
+        ],
+    )
+    for name, title, description in [
+        ("api_image", "space-api", "Deployable SPACE API image."),
+        ("data_plane_image", "space-data-plane", "Deployable SPACE public data-plane stream gateway."),
+        ("cluster_controller_image", "space-cluster-controller", "Deployable SPACE cluster-controller image hosting cluster-singleton reconciler loops."),
+        ("builder_bundle_image", "space-buildmgr-bundle", "Deployable SPACE build manager artifact bundle for packer and CI validation."),
+        ("worker_image", "space-worker", "SPACE worker node services (node-manager + sandbox-manager)"),
+    ]
+]
+
+pkg_tar(
+    name = "etc_build_git_sha_layer",
+    srcs = [":build_git_sha"],
+    mode = "0644",
+    package_dir = "/etc/space",
+)
+
+pkg_tar(
+    name = "ca_certificates_layer",
+    srcs = ["@ca_certificates_bundle//file"],
+    mode = "0644",
+    package_dir = "/etc/ssl/certs",
+)
+
+# ---------------------------------------------------------------------------
+# 1. space-api
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "api_bins_layer",
+    srcs = [
+        "//crates/l50_app/api/svc:space-api-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/template/publish:space-template-publish",
+    ],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+pkg_tar(
+    name = "api_scripts_layer",
+    srcs = [
+        "//scripts:space-db-bootstrap-roles.sh",
+        "//scripts:space-db-migrate.sh",
+        "//scripts:space-db-provision.sh",
+    ],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+pkg_tar(
+    name = "api_smoke_suites_layer",
+    srcs = [
+        "//:pyproject.toml",
+        "//scripts:space-cluster-smoke.py",
+        "//scripts/tests:test-sandbox-egress-isolation.py",
+        "//space_smoke",
+    ],
+    package_dir = "/space/smoke/suites",
+    strip_prefix = "/",
+)
+
+oci_py_binary(
+    name = "space_cluster_smoke",
+    srcs = ["//scripts:space-cluster-smoke.py"],
+    data = ["//scripts/tests:test-sandbox-egress-isolation.py"],
+    main = "//scripts:space-cluster-smoke.py",
+    deps = [
+        "//space_smoke",
+        "@pip//boto3",
+        "@pip//e2b",
+        "@pip//e2b_code_interpreter",
+        "@pip//opentelemetry_exporter_otlp_proto_grpc",
+        "@pip//opentelemetry_sdk",
+        "@pip//pydantic",
+        "@pip//python_dateutil",
+        "@pip//pyyaml",
+        "@pip//requests",
+        "@pip//typing_extensions",
+        "@pip//urllib3",
+        "@pip//websockets",
+    ],
+)
+
+pkg_tar(
+    name = "api_smoke_runner_layer",
+    srcs = [":space_cluster_smoke"],
+    include_runfiles = True,
+    package_dir = "/space/smoke/bin",
+)
+
+oci_image(
+    name = "api_image",
+    base = "@oci_debian_bookworm_slim",
+    env = {
+        "PATH": "/space/smoke/bin:/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    },
+    exposed_ports = ["8080/tcp"],
+    labels = ":api_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":api_bins_layer",
+        ":api_scripts_layer",
+        ":api_smoke_runner_layer",
+        ":api_smoke_suites_layer",
+        ":ca_certificates_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "952:952",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 2. space-data-plane
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "data_plane_bins_layer",
+    srcs = ["//crates/l50_app/data/plane/svc:space-data-plane-svc"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+oci_image(
+    name = "data_plane_image",
+    base = "@oci_debian_bookworm_slim",
+    exposed_ports = ["8090/tcp"],
+    labels = ":data_plane_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":data_plane_bins_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "954:954",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 3. space-cluster-controller
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "cluster_controller_bins_layer",
+    srcs = ["//crates/l50_app/cluster/controller/svc:space-cluster-controller"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+oci_image(
+    name = "cluster_controller_image",
+    base = "@oci_debian_bookworm_slim",
+    labels = ":cluster_controller_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":cluster_controller_bins_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "953:953",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 4. space-buildmgr-bundle (FROM scratch)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "builder_bundle_bins_layer",
+    srcs = [
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+    ],
+    mode = "0755",
+    package_dir = "/bundle/space/bin",
+)
+
+pkg_tar(
+    name = "builder_bundle_recipes_layer",
+    srcs = ["//:firecracker_recipes"],
+    package_dir = "/bundle/space/templates/firecracker/recipes",
+    strip_prefix = "/templates/firecracker/recipes",
+)
+
+pkg_tar(
+    name = "builder_bundle_sha_layer",
+    srcs = [":build_git_sha"],
+    mode = "0644",
+    package_dir = "/bundle/space/etc",
+)
+
+oci_image(
+    name = "builder_bundle_image",
+    architecture = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "//conditions:default": "amd64",
+    }),
+    labels = ":builder_bundle_image_labels",
+    os = "linux",
+    target_compatible_with = ["@platforms//os:linux"],
+    tars = [
+        ":builder_bundle_bins_layer",
+        ":builder_bundle_recipes_layer",
+        ":builder_bundle_sha_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# 5. space-worker
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "worker_bins_layer",
+    srcs = [
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
+        "//crates/l50_app/credmgr/svc:space-credmgr-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/internal/api/svc:space-internal-api-svc",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/l50_app/node/api/svc:space-node-api-svc",
+        "//crates/l50_app/node/ctl/cli:space-nodectl",
+        "//crates/l50_app/node/ctl/svc:space-nodectl-svc",
+        "//crates/l50_app/node/mgr/svc:space-nodemgr-svc",
+        "//crates/l50_app/node/runtime/manager/cli:space-rtmgr",
+        "//crates/l50_app/node/runtime/manager/svc:space-rtmgr-svc",
+        "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+        "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
+        "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
+        "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+        "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
+        "//crates/l50_app/volmgr/cli:space-volmgr",
+        "//crates/l50_app/volmgr/svc:space-volmgr-svc",
+        "@grpc_health_probe_linux_amd64//file",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+)
+
+py_binary(
+    name = "agent_bundle_tool",
+    srcs = ["//scripts:build/agent-bundle.py"],
+    main = "//scripts:build/agent-bundle.py",
+)
+
+py_binary(
+    name = "install_agent_bundle_tool",
+    srcs = ["//scripts:build/install-agent-bundle.py"],
+    main = "//scripts:build/install-agent-bundle.py",
+)
+
+# Package guest spaced binaries into /opt/space/data/spaced and, for stamped
+# release builds (--config=release), mint the guest-update bundle descriptor
+# and install the catalog + payload matching docker/Dockerfile.worker:129-149.
+# Unstamped builds keep empty guest-update directories via pkg_mkdirs.
+pkg_tar(
+    name = "worker_guest_bins_layer",
+    srcs = [
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/data/spaced",
+)
+
+pkg_mkdirs(
+    name = "worker_guest_update_empty_dirs",
+    dirs = [
+        "/opt/space/guest-update",
+        "/etc/space/guest-update",
+    ],
+)
+
+guest_update_catalog_dir(
+    name = "worker_guest_update_catalog",
+    agent_bundle_tool = ":agent_bundle_tool",
+    arch = select({
+        "@platforms//cpu:aarch64": "aarch64",
+        "//conditions:default": "x86_64",
+    }),
+    install_agent_bundle_tool = ":install_agent_bundle_tool",
+    required_since = "//ci:guest-update-required-since",
+    spaced = "//crates/l50_app/spaced/guest/cli:spaced",
+    spaced_svc = "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    version = "0.8.2",
+)
+
+pkg_tar(
+    name = "worker_guest_update_layer",
+    srcs = select({
+        ":stamped": [":worker_guest_update_catalog"],
+        "//conditions:default": [":worker_guest_update_empty_dirs"],
+    }),
+    strip_prefix = select({
+        ":stamped": "/docker/worker_guest_update_catalog",
+        "//conditions:default": ".",
+    }),
+)
+
+pkg_tar(
+    name = "worker_scripts_layer",
+    srcs = [
+        "//scripts:k8s/node-manager-init.sh",
+        "//scripts:k8s/node-manager-runtime-supervisor.sh",
+        "//scripts:k8s/sandbox-manager-start.sh",
+        "//scripts:k8s/stage-guest-kernel.sh",
+        "//scripts:space-sbx-db-migrate.sh",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+)
+
+pkg_tar(
+    name = "worker_nftables_layer",
+    srcs = ["//:nftables_inputs"],
+    package_dir = "/etc/space/nftables",
+    strip_prefix = "/docker/space/nftables",
+)
+
+genrule(
+    name = "runtime_supervisor_compatibility",
+    srcs = ["//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc"],
+    outs = ["space-runtime-supervisor-compatibility"],
+    cmd = "$(COREUTILS_BIN) sha256sum $< | $(COREUTILS_BIN) cut -d ' ' -f1 > $@",
+    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+)
+
+pkg_tar(
+    name = "worker_etc_layer",
+    srcs = [
+        ":runtime_supervisor_compatibility",
+        "//infra/space/identity:node-identities.sh",
+    ],
+    mode = "0644",
+    package_dir = "/opt/space/etc",
+)
+
+pkg_tar(
+    name = "worker_recipes_layer",
+    srcs = ["//:firecracker_recipes"],
+    package_dir = "/opt/space/templates/firecracker/recipes",
+    strip_prefix = "/templates/firecracker/recipes",
+)
+
+# Note on host-OS base layer parity: docker/Dockerfile.worker:49-114 installs
+# OS-level apt packages (containerd, iproute2, nftables, btrfs-progs, e2fsprogs,
+# cryptsetup-bin, dmsetup, kmod, procps, aws-cli) and runs groupadd/useradd
+# using /opt/space/etc/node-identities.sh. This target packages all Bazel-built
+# SPACE binaries, scripts, compatibility identity, guest-update bundle/catalog,
+# node-identities.sh, nftables configs, and Firecracker recipes hermetically on
+# @oci_ubuntu_24_04; switching `base` to a pre-baked worker-runtime base image
+# provides full production OS tool parity without running apt-get inside Bazel
+# actions.
+oci_image(
+    name = "worker_image",
+    base = "@oci_ubuntu_24_04",
+    env = {
+        "PATH": "/opt/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    },
+    labels = ":worker_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":worker_bins_layer",
+        ":worker_guest_bins_layer",
+        ":worker_guest_update_layer",
+        ":worker_scripts_layer",
+        ":worker_etc_layer",
+        ":worker_nftables_layer",
+        ":worker_recipes_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# 6. space-rollout-mng
+# ---------------------------------------------------------------------------
+
+oci_py_binary(
+    name = "space_rollout_mng",
+    srcs = ["//scripts:space-rollout-mng.py"],
+    main = "//scripts:space-rollout-mng.py",
+    deps = [
+        "@pip//boto3",
+        "@pip//requests",
+    ],
+)
+
+pkg_tar(
+    name = "rollout_mng_py_layer",
+    srcs = [":space_rollout_mng"],
+    include_runfiles = True,
+    package_dir = "/opt/space/bin",
+)
+
+pkg_tar(
+    name = "rollout_mng_kubectl_layer",
+    srcs = ["@kubectl_linux_x86_64//file"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+oci_image(
+    name = "rollout_mng_image",
+    base = "@oci_python_3_14_slim",
+    entrypoint = ["/opt/space/bin/space_rollout_mng"],
+    labels = {
+        "org.opencontainers.image.description": "Two-MNG node rollout orchestrator for SPACE EKS clusters.",
+        "org.opencontainers.image.title": "space-rollout-mng",
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":rollout_mng_py_layer",
+        ":rollout_mng_kubectl_layer",
+    ],
+    user = "955:955",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# Aggregate bundle target + container_structure_test targets (driver = "tar")
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "bundle_images",
+    srcs = [
+        ":api_image",
+        ":builder_bundle_image",
+        ":cluster_controller_image",
+        ":data_plane_image",
+        ":rollout_mng_image",
+        ":worker_image",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+[
+    (
+        oci_load(
+            name = name + "_load",
+            image = ":" + name,
+            repo_tags = ["space/{}:test".format(name)],
+        ),
+        filegroup(
+            name = name + "_tarball",
+            srcs = [":" + name + "_load"],
+            output_group = "tarball",
+        ),
+        container_structure_test(
+            name = name + "_test",
+            configs = [name + "_test.yaml"] + (select({
+                ":stamped": ["worker_image_release_test.yaml"],
+                "//conditions:default": [],
+            }) if name == "worker_image" else []),
+            driver = "tar",
+            image = ":" + name + "_tarball",
+            platform = select({
+                "@platforms//cpu:aarch64": "linux/arm64",
+                "//conditions:default": "linux/amd64",
+            }) if name == "builder_bundle_image" else "linux/amd64",
+        ),
+    )
+    for name in [
+        "api_image",
+        "builder_bundle_image",
+        "cluster_controller_image",
+        "data_plane_image",
+        "rollout_mng_image",
+        "worker_image",
+    ]
+]

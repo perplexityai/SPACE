@@ -1,0 +1,9 @@
+schemaVersion: "2.0.0"
+
+fileExistenceTests:
+  - name: "spaced artifact.json"
+    path: "/opt/space/data/spaced/artifact.json"
+    shouldExist: true
+  - name: "guest-update policy.json"
+    path: "/etc/space/guest-update/policy.json"
+    shouldExist: true
