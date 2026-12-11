@@ -153,6 +153,13 @@ kind_stack_assert_host_udev() {
         rc=3
     else
         bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || rc=$?
+        # A rule only root can read, such as netplan's, makes this run exit 3,
+        # or 1 if it could also be hiding a visible match; with passwordless
+        # sudo, check again as root, which reads every rule.
+        if (( rc != 0 )) && sudo -n true 2>/dev/null; then
+            rc=0
+            sudo -n bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || rc=$?
+        fi
     fi
     if (( rc == 3 )) && [[ "${SPACE_KIND_HOST_UDEV_CHECKED:-}" == 1 ]]; then
         return 0
@@ -161,7 +168,8 @@ kind_stack_assert_host_udev() {
         echo "ERROR: the kind bring-up needs the host's LVM and md RAID udev rules masked:" >&2
         echo "       run 'sudo bash infra/space/kind/scripts/host-udev-mask.sh' on the host whose" >&2
         echo "       kernel runs the cluster (docs/installation.md); inside a container or with a" >&2
-        echo "       remote Docker daemon, set SPACE_KIND_HOST_UDEV_CHECKED=1 once that host passes --check." >&2
+        echo "       remote Docker daemon, or without sudo to read root-only rules, set" >&2
+        echo "       SPACE_KIND_HOST_UDEV_CHECKED=1 once that host passes a root --check." >&2
         exit 1
     fi
 }
