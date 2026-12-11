@@ -1746,20 +1746,11 @@ impl SandboxManagerService {
                 } else {
                     staged.local_artifact_id
                 };
-                if staged.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Disk)
-                    || sandbox.current_local_artifact_kind
-                        != Some(pplx_space_snapshot_model::ArtifactKind::Disk)
-                {
-                    self.local_artifacts
-                        .repin_staged_suspended(
-                            &sandbox.id,
-                            repin_artifact_id,
-                            &local_snapshot_path,
-                        )
-                        .map_err(|err| {
-                            Status::internal(format!("db staged artifact repin failed: {err}"))
-                        })?;
-                }
+                self.local_artifacts
+                    .repin_staged_suspended(&sandbox.id, repin_artifact_id, &local_snapshot_path)
+                    .map_err(|err| {
+                        Status::internal(format!("db staged artifact repin failed: {err}"))
+                    })?;
                 sandbox = self.lookup_sandbox(&sandbox.id)?;
             }
             drop(staging_guard);

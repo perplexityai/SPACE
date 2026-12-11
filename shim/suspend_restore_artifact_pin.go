@@ -31,9 +31,10 @@ func (s *ociSpec) sandboxSuspendRestoreArtifactID() string {
 // suspended artifact pin on `Start` when the worker's sandbox-manager serves
 // the suspend-restore artifact-pin capability. A pre-upgrade sandbox-manager
 // that doesn't register the capability returns NotFound/Unimplemented (or
-// NOT_SERVING), in which case the pin is omitted so normal suspend restores
+// SERVICE_UNKNOWN), in which case the pin is omitted so normal suspend restores
 // continue across a mixed-version rollout before `SPACE_MEMORY_DROP_ENABLED` is
-// turned on.
+// turned on. NOT_SERVING fails closed as Unavailable so a shutting-down or
+// unhealthy upgraded sandbox-manager does not bypass pin verification.
 func applySuspendRestoreArtifactPin(
 	ctx context.Context,
 	connection io.Closer,
@@ -81,7 +82,7 @@ func probeSuspendRestoreArtifactPinSupport(ctx context.Context, connection io.Cl
 	switch response.GetStatus() {
 	case healthpb.HealthCheckResponse_SERVING:
 		return true, nil
-	case healthpb.HealthCheckResponse_NOT_SERVING, healthpb.HealthCheckResponse_SERVICE_UNKNOWN:
+	case healthpb.HealthCheckResponse_SERVICE_UNKNOWN:
 		return false, nil
 	default:
 		return false, status.Errorf(

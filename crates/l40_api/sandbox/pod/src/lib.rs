@@ -1027,7 +1027,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             source_node.to_string(),
         );
     }
-    if checkpoint.is_some_and(|cp| cp == "suspend" || cp == "suspend-disk")
+    if checkpoint == Some("suspend")
         && let Some(artifact_id) = suspend_restore_artifact_id
     {
         annotations.insert(

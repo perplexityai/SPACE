@@ -212,6 +212,20 @@ pub enum RestoreError {
         expected: LocalArtifactId,
         staged: Option<LocalArtifactId>,
     },
+    /// The staged sidecar names the requested artifact on a suspended restore
+    /// but is not a `Full` checkpoint (for example, a `Disk`-only artifact).
+    ///
+    /// Checked before the rootfs transfer so a `checkpoint = "suspend"` restore
+    /// fails permanently after reading `snapshot.json` rather than downloading
+    /// the rootfs and failing finalize with a retryable error.
+    #[error(
+        "restoring a suspended sandbox expected a full checkpoint for artifact {expected} \
+         but the staged metadata has artifact_kind {kind:?}"
+    )]
+    SuspendedRestoreArtifactUnsuitable {
+        expected: LocalArtifactId,
+        kind: Option<ArtifactKind>,
+    },
     #[error("artifact snapshot is missing sandbox ownership metadata")]
     MissingSandboxOwnershipMetadata,
     #[error("restored rootfs capacity is not permitted: {0}")]
@@ -340,6 +354,7 @@ impl RestoreError {
             Self::StoppedMaterializationArtifactUnsuitable { .. }
                 | Self::StoppedMaterializationArtifactMismatch { .. }
                 | Self::SuspendedRestoreArtifactMismatch { .. }
+                | Self::SuspendedRestoreArtifactUnsuitable { .. }
         )
     }
 
@@ -359,6 +374,7 @@ impl RestoreError {
             | Self::StoppedMaterializationArtifactUnsuitable { .. }
             | Self::StoppedMaterializationArtifactMismatch { .. }
             | Self::SuspendedRestoreArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactUnsuitable { .. }
             | Self::MissingSandboxOwnershipMetadata => Kind::SourceMismatch,
             Self::CreateDirectory { .. }
             | Self::RemoveFile { .. }
@@ -488,6 +504,7 @@ impl RestoreError {
             | Self::StoppedMaterializationArtifactUnsuitable { .. }
             | Self::StoppedMaterializationArtifactMismatch { .. }
             | Self::SuspendedRestoreArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactUnsuitable { .. }
             | Self::CanonicalRootConflict { .. } => Some(self.to_string()),
         }
     }
@@ -545,6 +562,9 @@ impl RestoreError {
                 "stopped_materialization_artifact_mismatch"
             }
             Self::SuspendedRestoreArtifactMismatch { .. } => "suspended_restore_artifact_mismatch",
+            Self::SuspendedRestoreArtifactUnsuitable { .. } => {
+                "suspended_restore_artifact_unsuitable"
+            }
             Self::Other(..) => "other",
         }
     }
@@ -1910,13 +1930,19 @@ pub(crate) fn validate_suspended_restore_pin(
     meta: &crate::snapshot_upload::SnapshotMeta,
     expected_local_artifact_id: Option<LocalArtifactId>,
 ) -> Result<(), RestoreError> {
-    if let Some(expected) = expected_local_artifact_id
-        && meta.local_artifact_id != Some(expected)
-    {
-        return Err(RestoreError::SuspendedRestoreArtifactMismatch {
-            expected,
-            staged: meta.local_artifact_id,
-        });
+    if let Some(expected) = expected_local_artifact_id {
+        if meta.local_artifact_id != Some(expected) {
+            return Err(RestoreError::SuspendedRestoreArtifactMismatch {
+                expected,
+                staged: meta.local_artifact_id,
+            });
+        }
+        if crate::snapshot_upload::artifact_kind_from_meta(meta) != ArtifactKind::Full {
+            return Err(RestoreError::SuspendedRestoreArtifactUnsuitable {
+                expected,
+                kind: meta.artifact_kind,
+            });
+        }
     }
     Ok(())
 }
@@ -1993,6 +2019,7 @@ where
     // directory first and validate identity, pin, and codec before touching
     // `<sandbox>/snapshot/snapshot.json`. That keeps a refused remote sidecar
     // from clobbering local files that already sit in `<sandbox>/snapshot/`.
+    let mut scoped_metadata_guard = None;
     let pull_snapshot_dir = if let Some((scope, ref scoped_dir)) = scoped_metadata_dir {
         create_restore_root(
             scoped_dir,
@@ -2003,6 +2030,7 @@ where
             path: scoped_dir.clone(),
             source,
         })?;
+        scoped_metadata_guard = Some(SandboxCacheDirGuard::for_restore_staging(scoped_dir, None));
         let dir = scoped_dir.join("snapshot");
         std::fs::create_dir_all(&dir).map_err(|source| RestoreError::CreateDirectory {
             path: dir.clone(),
@@ -2079,10 +2107,24 @@ where
     // a rename rather than opening it for writing. In-place restores also
     // publish the validated sidecar into `<sandbox>/snapshot/` here.
     if let Some((_, scoped_dir)) = scoped_metadata_dir {
-        // Durably clear the old SQLite pin before touching any file under
-        // `<sandbox>/snapshot/`, so an interrupted or failed rootfs pull
-        // cannot leave mixed files behind a stale matching pin.
+        // Durably clear the old SQLite pin and remove stale runtime checkpoint
+        // files (`vmstate`, `memory`, `snapshot.luks`) before overwriting
+        // `<sandbox>/snapshot/snapshot.json`, so an interrupted or failed
+        // rootfs pull cannot leave mixed-generation files eligible for an
+        // unpinned or rolled-back local restore.
         before_in_place_overwrite()?;
+        remove_stale_checkpoint_runtime_files(&snapshot_dir).await?;
+        let instance_encrypted_snapshot = instance_dir.join("snapshot.luks");
+        match tokio::fs::remove_file(&instance_encrypted_snapshot).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(RestoreError::RemoveFile {
+                    path: instance_encrypted_snapshot,
+                    source,
+                });
+            }
+        }
         create_restore_root(
             &sandbox_dir,
             destination,
@@ -2104,6 +2146,9 @@ where
         })?;
         let meta_path = snapshot_dir.join("snapshot.json");
         let dir = snapshot_dir.clone();
+        if let Some(guard) = scoped_metadata_guard.as_mut() {
+            guard.disarm();
+        }
         let (guard, rewritten) = tokio::task::spawn_blocking(move || {
             let rewritten = replace_restored_sidecar(&dir, &meta).map(|()| meta);
             let _ = std::fs::remove_dir_all(&scoped_dir);
