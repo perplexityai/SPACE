@@ -115,6 +115,7 @@ def _check_image(
     layout_dir: Path,
     *,
     expected_title: str,
+    expected_arch: str = "amd64",
     expected_workdir: str | None = None,
     expected_ports: list[str] | None = None,
     expected_user: str | None = None,
@@ -124,9 +125,9 @@ def _check_image(
     required_paths: list[str],
 ) -> tuple[dict, set[str], list[Path]]:
     config, layer_paths = _load_oci_image(layout_dir)
-    if config.get("architecture") != "amd64" or config.get("os") != "linux":
+    if config.get("architecture") != expected_arch or config.get("os") != "linux":
         raise AssertionError(
-            f"{name}: expected linux/amd64, got {config.get('os')}/{config.get('architecture')}"
+            f"{name}: expected linux/{expected_arch}, got {config.get('os')}/{config.get('architecture')}"
         )
     img_cfg = config.get("config", {})
     labels = img_cfg.get("Labels") or {}
@@ -187,6 +188,7 @@ def main() -> int:
     parser.add_argument("--data-plane-image", required=True, type=Path)
     parser.add_argument("--cluster-controller-image", required=True, type=Path)
     parser.add_argument("--builder-bundle-image", required=True, type=Path)
+    parser.add_argument("--builder-bundle-arch", default="amd64")
     parser.add_argument("--worker-image", required=True, type=Path)
     parser.add_argument("--rollout-mng-image", required=True, type=Path)
     args = parser.parse_args()
@@ -251,6 +253,7 @@ def main() -> int:
         "builder_bundle_image",
         args.builder_bundle_image,
         expected_title="space-buildmgr-bundle",
+        expected_arch=args.builder_bundle_arch,
         revision_sha_path="/bundle/space/etc/build-git-sha",
         required_paths=[
             "/bundle/space/bin/space-buildmgr",

@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("//bazel:oci.bzl", "sha256_file")
 
 # gazelle:prefix github.com/perplexityai/SPACE/shim
 # gazelle:proto disable_global
@@ -134,11 +135,11 @@ go_binary(
     },
 )
 
-genrule(
+sha256_file(
     name = "containerd-shim-space-v2_sha256",
-    srcs = [":containerd-shim-space-v2"],
-    outs = ["containerd-shim-space-v2.sha256"],
-    cmd = "sha256sum $(execpath :containerd-shim-space-v2) | awk '{print $$1 \"  containerd-shim-space-v2\"}' > $@",
+    src = ":containerd-shim-space-v2",
+    out = "containerd-shim-space-v2.sha256",
+    filename = "containerd-shim-space-v2",
     visibility = ["//visibility:public"],
 )
 

@@ -1,32 +1,39 @@
 load("@rules_oci//oci:defs.bzl", "oci_image")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("//bazel:oci.bzl", "guest_update_catalog_dir", "sha256_file", "stamped_template_file")
 load("//bazel:python_oci.bzl", "python_runtime_files", "python_site_packages_files")
 
-genrule(
+config_setting(
+    name = "stamped",
+    values = {"stamp": "true"},
+)
+
+_IS_STAMPED = select({
+    ":stamped": True,
+    "//conditions:default": False,
+})
+
+stamped_template_file(
     name = "build_git_sha",
-    outs = ["build-git-sha"],
-    cmd = """
-sha="unknown"
-if [ -f bazel-out/stable-status.txt ]; then
-  val="$$(awk '$$1 == "STABLE_GIT_SHA" {print $$2; exit}' bazel-out/stable-status.txt)"
-  if [ -n "$$val" ]; then
-    sha="$$val"
-  fi
-fi
-printf '%s\\n' "$$sha" > $@
-""",
-    stamp = -1,
+    out = "build-git-sha",
+    default_substitutions = {"STABLE_GIT_SHA": "unknown"},
+    stamped = _IS_STAMPED,
+    template = "{STABLE_GIT_SHA}\n",
 )
 
 [
-    genrule(
+    stamped_template_file(
         name = name + "_labels",
-        srcs = [":build_git_sha"],
-        outs = [name + ".labels"],
-        cmd = """sha="$$(tr -d '\\r\\n' < $(execpath :build_git_sha))"
-printf 'org.opencontainers.image.title=%s\\norg.opencontainers.image.description=%s\\norg.opencontainers.image.revision=%s\\n' \
-  '{title}' '{description}' "$$sha" > $@""".format(
+        out = name + ".labels",
+        default_substitutions = {"STABLE_GIT_SHA": "unknown"},
+        stamped = _IS_STAMPED,
+        template = (
+            "org.opencontainers.image.title={title}\n" +
+            "org.opencontainers.image.description={description}\n" +
+            "org.opencontainers.image.revision={{STABLE_GIT_SHA}}\n"
+        ).format(
             description = description,
             title = title,
         ),
@@ -287,60 +294,52 @@ py_binary(
     main = "//scripts:build/install-agent-bundle.py",
 )
 
-# Package guest spaced binaries and, for stamped release builds
-# (--config=release), mint the guest-update bundle descriptor and install the
-# catalog + payload matching docker/Dockerfile.worker:129-149. Unstamped builds
-# keep empty guest-update directories for development/CI cacheability.
-genrule(
-    name = "worker_guest_bundle_layer",
+# Package guest spaced binaries into /opt/space/data/spaced and, for stamped
+# release builds (--config=release), mint the guest-update bundle descriptor
+# and install the catalog + payload matching docker/Dockerfile.worker:129-149.
+# Unstamped builds keep empty guest-update directories via pkg_mkdirs.
+pkg_tar(
+    name = "worker_guest_bins_layer",
     srcs = [
-        "//ci:guest-update-required-since",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
-    outs = ["worker_guest_bundle_layer.tar"],
-    cmd = """
-set -euo pipefail
-stage="$$(mktemp -d)"
-trap 'rm -rf "$$stage"' EXIT
+    mode = "0755",
+    package_dir = "/opt/space/data/spaced",
+)
 
-mkdir -p "$$stage/opt/space/data/spaced"
-cp "$(execpath //crates/l50_app/spaced/guest/cli:spaced)" "$$stage/opt/space/data/spaced/spaced"
-cp "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)" "$$stage/opt/space/data/spaced/spaced-svc"
-chmod 0755 "$$stage/opt/space/data/spaced/spaced" "$$stage/opt/space/data/spaced/spaced-svc"
-
-sha="unknown"
-build_time=""
-if [ -f bazel-out/stable-status.txt ]; then
-  sha="$$(awk '$$1 == "STABLE_GIT_SHA" {print $$2; exit}' bazel-out/stable-status.txt || true)"
-  build_time="$$(awk '$$1 == "STABLE_BUILD_TIME" {print $$2; exit}' bazel-out/stable-status.txt || true)"
-fi
-
-if printf '%s' "$$sha" | grep -Eq '^[0-9a-f]{40,64}$$'; then
-  if [ -z "$$build_time" ] || [ "$$build_time" = "unknown" ]; then
-    echo "STABLE_BUILD_TIME must be set for stamped release builds" >&2
-    exit 1
-  fi
-  version="$$("$$stage/opt/space/data/spaced/spaced-svc" --version | awk '{print $$2}')"
-  required_since="$$(tr -d '\\r\\n' < "$(execpath //ci:guest-update-required-since)")"
-  "$(execpath :agent_bundle_tool)" "$$stage/opt/space/data/spaced" \
-    --revision "$$sha" \
-    --built-at "$$build_time" \
-    --version "$$version" \
-    --guest-update-required-since "$$required_since" \
-    --arch x86_64 >/dev/null
-  "$(execpath :install_agent_bundle_tool)" "$$stage/opt/space/data/spaced" --root "$$stage" >/dev/null
-else
-  mkdir -p "$$stage/opt/space/guest-update" "$$stage/etc/space/guest-update"
-fi
-
-tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf "$@" -C "$$stage" .
-""",
-    stamp = -1,
-    tools = [
-        ":agent_bundle_tool",
-        ":install_agent_bundle_tool",
+pkg_mkdirs(
+    name = "worker_guest_update_empty_dirs",
+    dirs = [
+        "/opt/space/guest-update",
+        "/etc/space/guest-update",
     ],
+)
+
+guest_update_catalog_dir(
+    name = "worker_guest_update_catalog",
+    agent_bundle_tool = ":agent_bundle_tool",
+    arch = select({
+        "@platforms//cpu:aarch64": "aarch64",
+        "//conditions:default": "x86_64",
+    }),
+    install_agent_bundle_tool = ":install_agent_bundle_tool",
+    required_since = "//ci:guest-update-required-since",
+    spaced = "//crates/l50_app/spaced/guest/cli:spaced",
+    spaced_svc = "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    version = "0.8.2",
+)
+
+pkg_tar(
+    name = "worker_guest_update_layer",
+    srcs = select({
+        ":stamped": [":worker_guest_update_catalog"],
+        "//conditions:default": [":worker_guest_update_empty_dirs"],
+    }),
+    strip_prefix = select({
+        ":stamped": "/docker/worker_guest_update_catalog",
+        "//conditions:default": ".",
+    }),
 )
 
 pkg_tar(
@@ -363,11 +362,10 @@ pkg_tar(
     strip_prefix = "/docker/space/nftables",
 )
 
-genrule(
+sha256_file(
     name = "runtime_supervisor_compatibility",
-    srcs = ["//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc"],
-    outs = ["space-runtime-supervisor-compatibility"],
-    cmd = "sha256sum $(execpath //crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc) | awk '{print $$1}' > $@",
+    src = "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+    out = "space-runtime-supervisor-compatibility",
 )
 
 pkg_tar(
@@ -406,7 +404,8 @@ oci_image(
     tars = [
         ":ca_certificates_layer",
         ":worker_bins_layer",
-        ":worker_guest_bundle_layer",
+        ":worker_guest_bins_layer",
+        ":worker_guest_update_layer",
         ":worker_scripts_layer",
         ":worker_etc_layer",
         ":worker_nftables_layer",
@@ -507,6 +506,11 @@ py_test(
         "$(rootpath :cluster_controller_image)",
         "--builder-bundle-image",
         "$(rootpath :builder_bundle_image)",
+        "--builder-bundle-arch",
+    ] + select({
+        "@platforms//cpu:aarch64": ["arm64"],
+        "//conditions:default": ["amd64"],
+    }) + [
         "--worker-image",
         "$(rootpath :worker_image)",
         "--rollout-mng-image",
