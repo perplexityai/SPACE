@@ -19,10 +19,10 @@ pub(crate) struct RuntimeUpgradeCampaignArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(0..=1))]
     pub(crate) canary_size: u64,
     /// Maximum template twin items in flight across the cluster.
-    #[arg(long, value_name = "N", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "N", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
     pub(crate) wave_size: u64,
     /// Failed items at which the campaign pauses itself.
-    #[arg(long, value_name = "N", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "N", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
     pub(crate) failure_budget: u64,
     /// Resume a paused campaign once with `retry_failed = true` if it paused at
     /// its failure budget.

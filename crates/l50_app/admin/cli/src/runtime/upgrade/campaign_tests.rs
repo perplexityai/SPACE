@@ -184,12 +184,26 @@ fn tmpl_camp(id: &str, edge: (&str, &str), ph: &str, g: u64, c: (u64, u64, u64, 
 
 #[tokio::test]
 async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
+    let (max_i64, over_i64) = (i64::MAX as u64, i64::MAX as u64 + 1);
     for (cmdline, valid) in [
         (&*format!("campaign --to {E1}"), true),
         (&*format!("campaign --to {E1} --canary-size 0"), true),
         (&*format!("campaign --to {E1} --canary-size 2"), false),
         (&*format!("campaign --to {E1} --wave-size 0"), false),
+        (&*format!("campaign --to {E1} --wave-size {max_i64}"), true),
+        (
+            &*format!("campaign --to {E1} --wave-size {over_i64}"),
+            false,
+        ),
         (&*format!("campaign --to {E1} --failure-budget 0"), false),
+        (
+            &*format!("campaign --to {E1} --failure-budget {max_i64}"),
+            true,
+        ),
+        (
+            &*format!("campaign --to {E1} --failure-budget {over_i64}"),
+            false,
+        ),
         (
             &*format!("campaign --to {E1} --max-zero-scan-polls 0"),
             false,
@@ -587,6 +601,11 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         "planned"
     );
     assert!(!ctx.state_path.exists());
+    let empty_unf = tmpl_camp(CAMP_2, (E2, E1), "canary", 0, (1, 0, 0, 0));
+    state.lock().await.unfinished_pages = vec![(None, vec![empty_unf], None)];
+    let attached_empty = ctx.json("campaign --dry-run").await;
+    assert_eq!(attached_empty["sources"], json!([E0, E2]));
+    assert_eq!(attached_empty["campaigns"][1]["campaign_id"], CAMP_2);
     let conflict = tmpl_camp(CAMP_2, (E0, E3), "canary", 0, (1, 0, 0, 0));
     state.lock().await.unfinished_pages = vec![(None, vec![conflict], None)];
     assert!(matches!(
@@ -759,8 +778,6 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     {
         let mut g = state.lock().await;
         g.started_bodies.clear();
-        let envs = g.population["environments"].as_array_mut().unwrap();
-        envs.push(pop_env(E2, "allowed", false, 1));
         g.seed_camp(CAMP_1, Vec::new(), vec![c1_fail]);
     }
     ctx.upgrade_err(&m2_cmd, "no successful items").await;
@@ -809,7 +826,6 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     {
         let mut g = state.lock().await;
-        g.population["environments"].as_array_mut().unwrap().pop();
         g.started_bodies.clear();
         g.start_conflict_attach = Some(c1_can.clone());
         g.resume_race_status = Some(StatusCode::PRECONDITION_FAILED);
@@ -908,7 +924,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         g.started_bodies.clear();
         g.releases = vec![base_rels[0].clone()];
         g.pools = vec![src_manual];
-        g.seed_camp(CAMP_1, Vec::new(), vec![c1_can]);
+        g.seed_camp(CAMP_1, Vec::new(), vec![c1_can.clone()]);
     }
     let _ = ctx.json(can_cmd).await;
     {
@@ -924,6 +940,15 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         ctx.read_state()["campaign"]["twin_release_ids"],
         json!([R_TWIN])
     );
+    for cmd in ["campaign", "campaign --json"] {
+        let mut g = state.lock().await;
+        g.population["invalid"] = pop_bucket(1);
+        g.seed_camp(CAMP_1, vec![c1_can.clone()], vec![Value::Null]);
+        drop(g);
+        let (sum, out) = ctx.upgrade_err(cmd, "API error (HTTP 500)").await;
+        assert!(sum.contains("failed to sync campaign twins") && out.contains("failed to sync"));
+    }
+    state.lock().await.population["invalid"] = pop_bucket(0);
 
     // Saved campaign IDs alone (empty history) and terminal reconciliation each sync twins; persistent drift fails.
     {

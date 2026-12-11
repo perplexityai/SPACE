@@ -557,14 +557,6 @@ impl UpgradeDeadline {
         Ok(Self { at, budget })
     }
 
-    pub(super) fn recovery() -> Self {
-        let budget = Duration::from_secs(5);
-        Self {
-            at: Instant::now() + budget,
-            budget,
-        }
-    }
-
     pub(super) fn capped(self, max: Duration) -> Self {
         match Instant::now().checked_add(max) {
             Some(at) if at < self.at => Self { at, budget: max },

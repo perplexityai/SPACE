@@ -261,11 +261,10 @@ impl AdminClient {
             discover_sources(&args.from, args.to, &policy, &population, prior_default);
         if args.from.is_empty() {
             for c in &camps_after {
-                let saved = initial_state
-                    .campaign
-                    .source_environments
-                    .contains(&c.from_environment_ref);
-                if saved && c.phase.is_unfinished() && c.to_environment_ref == args.to {
+                if c.from_environment_ref != args.to
+                    && c.phase.is_unfinished()
+                    && c.to_environment_ref == args.to
+                {
                     extend_unique(&mut sources, [c.from_environment_ref]);
                     skipped_empty_sources.retain(|e| e != &c.from_environment_ref);
                 }
@@ -461,20 +460,19 @@ impl AdminClient {
         );
         if !args.dry_run && !cluster_mismatch && (!campaign_ids.is_empty() || has_saved_campaigns) {
             let recovering = failure.is_some() || fatal_err.is_some();
-            let sync_dl = if recovering {
-                UpgradeDeadline::recovery()
-            } else {
-                dl.capped(Duration::from_secs(10))
-            };
+            let sync_dl = dl.capped(Duration::from_secs(if recovering { 5 } else { 10 }));
             match self
                 .sync_campaign_twins(&cluster, &store, lock.as_ref(), args.to, sync_dl)
                 .await
             {
                 Ok(()) => {}
                 Err(err) if recovering => {
-                    warnings.push(format!(
-                        "failed to sync campaign twins after campaign failure: {err}"
-                    ));
+                    let msg =
+                        format!("failed to sync campaign twins after campaign failure: {err}");
+                    if let Some(orig) = fatal_err.take() {
+                        failure = Some(format!("{orig}; {msg}"));
+                    }
+                    warnings.push(msg);
                 }
                 Err(CliError::Argument(msg)) => failure = Some(msg),
                 Err(err) => return Err(err),
