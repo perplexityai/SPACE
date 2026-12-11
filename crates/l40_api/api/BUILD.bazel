@@ -299,6 +299,7 @@ rust_library(
         "//crates/l10_foundation/observability:lib",
         "//crates/l10_foundation/semver:lib",
         "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/test/hooks:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/admin/audit:lib",
         "//crates/l20_domain/admin/protocol:lib",
