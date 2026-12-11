@@ -1937,7 +1937,7 @@ pub(crate) fn validate_suspended_restore_pin(
                 staged: meta.local_artifact_id,
             });
         }
-        if crate::snapshot_upload::artifact_kind_from_meta(meta) != ArtifactKind::Full {
+        if meta.artifact_kind != Some(ArtifactKind::Full) {
             return Err(RestoreError::SuspendedRestoreArtifactUnsuitable {
                 expected,
                 kind: meta.artifact_kind,

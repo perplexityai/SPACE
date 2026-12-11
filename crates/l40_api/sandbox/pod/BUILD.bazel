@@ -65,6 +65,7 @@ rust_test(
         "src/placement/tests.rs",
         "src/runtime_upgrade.rs",
         "src/tests.rs",
+        "src/tests/suspend_restore_artifact_id.rs",
     ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",

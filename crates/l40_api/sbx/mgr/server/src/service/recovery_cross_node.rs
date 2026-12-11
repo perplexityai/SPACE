@@ -634,13 +634,14 @@ pub(super) fn decide_suspend_restore(
         _ if selected_storage_uri => {
             SuspendRestoreDecision::StageRemote(RestoreSourceSelection::UriSelected)
         }
-        // Local files exist on the source/legacy node, so only an artifact-pin
-        // mismatch kept `UseLocal` from taking them. Distinct from
-        // `LocalFilesMissing` so an existing `instance/rootfs.ext4` from the
-        // stale checkpoint is replaced by staging rather than refused as
+        // The caller pinned an artifact that this node's SQLite row does not
+        // hold (whether the stale checkpoint files are still present or were
+        // already cleared before an interrupted in-place restage). Distinct
+        // from `LocalFilesMissing` so an existing `instance/rootfs.ext4` from
+        // the stale checkpoint is replaced by staging rather than refused as
         // missing-snapshot corruption.
         SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
-            if !local_snapshot_missing =>
+            if !local_pin_matches =>
         {
             SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalArtifactMismatch)
         }
