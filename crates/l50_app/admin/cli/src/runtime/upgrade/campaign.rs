@@ -273,9 +273,9 @@ impl AdminClient {
                 camp.phase,
             );
             let (in_scope, saved) = (sources.contains(&from), saved_srcs.contains(&from));
-            if !in_scope && saved && !ph.is_finished() && to == args.to {
+            if !in_scope && !ph.is_finished() && to == args.to {
                 return Err(CliError::Argument(format!(
-                    "previously recorded source {from} still has unfinished template campaign {id} targeting {} (phase={ph}); include --from {from} or omit --from",
+                    "source {from} still has unfinished template campaign {id} targeting {} (phase={ph}); include --from {from} or omit --from",
                     args.to
                 )));
             }

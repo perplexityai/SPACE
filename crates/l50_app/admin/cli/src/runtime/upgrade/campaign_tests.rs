@@ -720,13 +720,15 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         c2("canary", 0, (0, 1, 0, 0)),
         c2("completed", 1, (0, 0, 0, 1)),
     );
-    let (r_skip, c_fail, z_step) = (
+    let (r_skip, c_fail, z2_step, z3_step) = (
         (roll, vec![d_skip]),
         (c_inf, vec![d_fail]),
+        (zscan.clone(), vec![zscan.clone(); 2]),
         (zscan.clone(), vec![zscan; 3]),
     );
     let (rf, pc) = ("campaign --retry-failed", "campaign --pause-at-canary");
-    let z_cmd = "campaign --max-zero-scan-polls 3 --poll-interval 30s";
+    let z2_cmd = "campaign --max-zero-scan-polls 2 --poll-interval 30s";
+    let z3_cmd = "campaign --max-zero-scan-polls 3 --poll-interval 30s";
     let r_cmd = "campaign --retry-failed --poll-interval 1s";
     let p_cmd = "campaign --pause-at-canary --retry-failed";
     for ((init, polls), cmd, err, retried, gets) in [
@@ -737,7 +739,8 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         (r_skip, pc, "passed the canary gate", false, Some(1)),
         (c_fail, pc, "no successful items", false, Some(1)),
         (one(held), "campaign", "nodes_dont_read_twins", false, None),
-        (z_step, z_cmd, "0 discovered items", false, Some(3)),
+        (z2_step, z2_cmd, "0 discovered items", false, Some(2)),
+        (z3_step, z3_cmd, "0 discovered items", false, Some(3)),
     ] {
         state.lock().await.seed_camp(CAMP_2, vec![init], polls);
         ctx.upgrade_err(cmd, err).await;
