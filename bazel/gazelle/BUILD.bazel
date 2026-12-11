@@ -1,7 +1,6 @@
 # Dev-only Gazelle targets live in a subpackage so downstream Bzlmod consumers
 # loading root //: targets do not evaluate dev_dependency repositories (@pip,
 # @rules_python_gazelle_plugin, @gazelle_py, @gazelle_rs).
-# gazelle:ignore
 
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 load("@pip//:requirements.bzl", "all_whl_requirements")
