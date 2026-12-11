@@ -413,3 +413,10 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
     ],
 )
+
+exports_files(
+    [
+        "src/auto_lifecycle.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

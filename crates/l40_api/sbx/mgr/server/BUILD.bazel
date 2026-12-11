@@ -5,6 +5,14 @@ exports_files(
     visibility = ["//crates/l40_api/build/mgr/engine:__pkg__"],
 )
 
+exports_files(
+    [
+        "src/service/suspend_snapshot_publication.rs",
+        "src/snapshot_upload.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [

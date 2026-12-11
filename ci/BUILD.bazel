@@ -1,4 +1,9 @@
 exports_files(
-    ["guest-update-required-since"],
+    [
+        "check-scopes/README.md",
+        "guest-update-required-since",
+        "kind-placement-paths.txt",
+        "kind-pull-paths.txt",
+    ],
     visibility = ["//visibility:public"],
 )

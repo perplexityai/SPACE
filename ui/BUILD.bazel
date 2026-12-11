@@ -1,1 +1,67 @@
-exports_files(["package-lock.json"])
+load("//bazel:node.bzl", "next_build", "node_test")
+
+exports_files([
+    "package-lock.json",
+    "src/lib/drain-preview.ts",
+])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            ".env",
+            ".env.*",
+            "**/.env",
+            "**/.env.*",
+            ".next/**",
+            "node_modules/**",
+            "out/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+node_test(
+    name = "unit_test",
+    timeout = "short",
+    srcs = [":srcs"],
+    node_modules = "@npm_ui//:node_modules.tar",
+    test_args = [
+        "--experimental-strip-types",
+        "--test",
+    ] + sorted(glob(["src/lib/*.test.mjs"])),
+    workdir = "ui",
+)
+
+node_test(
+    name = "typecheck_test",
+    timeout = "short",
+    srcs = [":srcs"],
+    command = "tsc",
+    node_modules = "@npm_ui//:node_modules.tar",
+    test_args = [
+        "--noEmit",
+        "-p",
+        ".",
+    ],
+    workdir = "ui",
+)
+
+next_build(
+    name = "build",
+    srcs = [":srcs"],
+    out = "ui_next_build.tar",
+    node_modules = "@npm_ui//:node_modules.tar",
+    visibility = ["//visibility:public"],
+    workdir = "ui",
+)
+
+test_suite(
+    name = "ui_tests",
+    tests = [
+        ":typecheck_test",
+        ":unit_test",
+    ],
+)

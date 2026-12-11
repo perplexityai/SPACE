@@ -146,3 +146,10 @@ space_rust_test(
         "@crates//:zstd-0.14.3",
     ],
 )
+
+exports_files(
+    [
+        "src/lib.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

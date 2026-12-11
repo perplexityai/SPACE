@@ -192,3 +192,10 @@ space_rust_test(
         "//conditions:default": [],
     }),
 )
+
+exports_files(
+    [
+        "README.md",
+    ],
+    visibility = ["//:__pkg__"],
+)

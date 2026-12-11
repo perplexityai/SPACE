@@ -7,6 +7,7 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 exports_files([
     "go.mod",
     "go.sum",
+    "otlp.go",
 ])
 
 genrule(

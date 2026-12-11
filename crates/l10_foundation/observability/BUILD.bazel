@@ -168,3 +168,12 @@ space_rust_test(
         "@crates//:tracing-0.1.44",
     ],
 )
+
+exports_files(
+    [
+        "src/lib.rs",
+        "src/sink/otlp.rs",
+        "src/traces.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)
