@@ -155,14 +155,19 @@ on stdout. `rebuild-templates` rebuilds SPACE Firecracker templates for `--envir
 `space-admin-cli`, `drill --environment <env>` tests a Firecracker execution
 environment over the public SPACE Admin API and data-plane SSE stream (untagged
 `seed` build or `--drill-template`, guest `uname -r`, snapshot upload, wake,
-and cordoned restore with local state cleanup). Pass `--data-plane-url <URL>`
+and cordoned cross-node restore with local state cleanup; cross-node restore is
+skipped on Direct workers or when no eligible Kubernetes peer exists, passing as
+`same-node only` with a recorded skip reason unless `--require-cross-node` is
+set, in which case the drill fails). Pass `--data-plane-url <URL>`
 (an HTTPS or loopback HTTP origin) unless the Admin API returns an absolute
 HTTPS or loopback HTTP `events_url` (for example, it's required whenever
 `SPACE_DATA_PLANE_PUBLIC_URL` isn't configured or uses non-loopback `http://`). To recover an interrupted run,
 pass `runtime upgrade drill --environment <env> --state-file FILE --cleanup-only`
 against the same rollback file (adding `--uncordon-nodes` only after confirming
 no maintenance cordon applies to a recorded worker, and `--clear-pending` only
-when deliberately dropping an unresolvable pending record; `--dry-run` conflicts
+when deliberately dropping an unresolvable pending record or the record of a
+recorded worker that is still cordoned—which leaves that worker cordoned so it
+must be uncordoned separately; `--dry-run` conflicts
 with recovery flags), and retain a drill-capable CLI binary until cleanup finishes
 because older CLI binaries reject non-empty `drill` state. Deployment-side
 configuration outside those endpoints isn't checked here.
