@@ -904,13 +904,12 @@ impl KubernetesSubstrate {
             let restore_src = (suspend_restore_storage_uri, suspend_restore_source_node);
             let ctx = (act, claim_lifecycle, restore_src, deadline);
             let q = (ctx, &claim, activation_attempt.as_ref());
-            runtime_upgrade =
-                self.resolve_claim_upgrade(sandbox_id, q)
-                    .await
-                    .map_err(|(e, s)| {
-                        witness.state = s;
-                        e
-                    })?;
+            runtime_upgrade = Box::pin(self.resolve_claim_upgrade(sandbox_id, q))
+                .await
+                .map_err(|(e, s)| {
+                    witness.state = s;
+                    e
+                })?;
         }
         // From here on a pod carrying the upgrade may exist at the claim's
         // name, an earlier attempt's or this one's, so every error reports
@@ -2025,7 +2024,7 @@ impl KubernetesSubstrate {
             {
                 let srcs = (suspend_restore_source_node, suspend_restore_storage_uri);
                 let cons = (node_group_placement.placement(), environment.as_ref());
-                Some(self.pin_worker(sandbox.id, &claim, (u, srcs, cons)).await?)
+                Some(Box::pin(self.pin_worker(sandbox.id, &claim, (u, srcs, cons))).await?)
             }
             (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u)) => {
                 u.pinned_worker_node_name = suspend_restore_source_node.map(str::to_owned);
@@ -2138,7 +2137,8 @@ impl KubernetesSubstrate {
             pinned_worker,
             runtime_upgrade_kept,
         );
-        let (exp_attempt, unsent) = self.record_dispatch(sandbox.id, &claim, disp_in).await?;
+        let (exp_attempt, unsent) =
+            Box::pin(self.record_dispatch(sandbox.id, &claim, disp_in)).await?;
 
         // From the POST on, the apiserver may commit the pod even if this
         // future is cancelled, so a drop lets the member lapse instead.

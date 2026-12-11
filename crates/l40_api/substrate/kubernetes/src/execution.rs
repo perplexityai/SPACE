@@ -2360,7 +2360,7 @@ impl KubernetesSubstrate {
                         plan.source_node_name.as_deref(),
                     );
                     let q = (src, kept, intent.allows_runtime_upgrade, phase_deadline);
-                    match self.precheck_restore(sandbox_id, q).await? {
+                    match Box::pin(self.precheck_restore(sandbox_id, q)).await? {
                         crate::runtime_upgrade_dispatch::RestorePrecheck::Pod(out) => out,
                         crate::runtime_upgrade_dispatch::RestorePrecheck::DropMemoryAndColdBoot(
                             to_default,
