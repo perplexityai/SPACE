@@ -207,6 +207,12 @@ spec:
             - name: space-etc
               mountPath: /space/etc
               readOnly: true
+            # The node's gateway binary, which Sandbox Manager runs with
+            # --print-capabilities to learn what it enforces
+            # (crates/l40_api/sbx/mgr/server/src/gateway_capabilities.rs).
+            - name: space-bin
+              mountPath: /space/bin
+              readOnly: true
             # The node's sandbox cgroup parent, whose per-VM jailer cgroups the
             # watchdog samples for a health transition's evidence
             # (SANDBOX_CGROUP_PARENT in
@@ -230,6 +236,10 @@ spec:
         - name: space-etc
           hostPath:
             path: /space/etc
+            type: DirectoryOrCreate
+        - name: space-bin
+          hostPath:
+            path: /space/bin
             type: DirectoryOrCreate
         # Created at boot by space-cgroup.service (the Kind node image orders
         # it before kubelet); node-manager also requires it. Until it exists,
