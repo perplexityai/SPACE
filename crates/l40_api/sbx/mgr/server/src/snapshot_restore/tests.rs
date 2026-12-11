@@ -1835,6 +1835,12 @@ async fn restore_template_lookup_uses_validated_owner(
     );
 }
 
+// A parseable digest: the build-directory check only recognizes real ones.
+const TEMPLATE_HASH: &str =
+    "sha256:abababababababababababababababababababababababababababababababab";
+const LEGACY_BUILD_DIR: &str =
+    "/t/base/sha256:abababababababababababababababababababababababababababababababab";
+
 fn template_dir_answer(
     template_dir: String,
 ) -> Result<
@@ -1867,7 +1873,7 @@ async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
     #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
 ) {
     use pplx_space_template_model::TemplateCachePartition;
-    let hash = "sha256:cached";
+    let hash = TEMPLATE_HASH;
     let twin = format!(
         "/t/base/{}",
         TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
@@ -1914,7 +1920,7 @@ async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
 // preference returns, because node-manager also searches that digest's other
 // partitions for it.
 #[rstest::rstest]
-#[case::legacy_build(None, "/t/base/sha256:cached")]
+#[case::legacy_build(None, LEGACY_BUILD_DIR)]
 #[case::bound_elsewhere(Some(other_environment()), "/t/base/anything")]
 #[tokio::test]
 async fn restore_template_lookup_keeps_a_usable_first_answer(
@@ -1930,7 +1936,7 @@ async fn restore_template_lookup_keeps_a_usable_first_answer(
         &pplx_space_sandbox_model::SandboxId::new().to_string(),
         &"root@local".parse().unwrap(),
         "base",
-        "sha256:cached",
+        TEMPLATE_HASH,
         environment,
     )
     .await
@@ -1946,7 +1952,7 @@ async fn restore_template_lookup_keeps_a_usable_first_answer(
 #[tokio::test]
 async fn restore_template_lookup_refuses_a_twin_for_a_required_legacy_build() {
     use pplx_space_template_model::TemplateCachePartition;
-    let hash = "sha256:cached";
+    let hash = TEMPLATE_HASH;
     let twin = format!(
         "/t/base/{}",
         TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
