@@ -4,37 +4,37 @@ crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 crate.annotation(
     crate = "pplx-space-aes-gcm-stream",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-atomic-file",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-aws-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-aws-imds",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-bearer-token",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-block-device",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-btrfs",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-byte-size",
@@ -42,17 +42,17 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cgroup-v2",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-common-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-common-grpc",
@@ -61,7 +61,7 @@ crate.annotation(
         "internal-tls",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-common-jobs",
@@ -69,17 +69,17 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-common-proto-build",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-connection-admission",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-content-digest",
@@ -87,12 +87,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-content-hasher",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cpu-admission",
@@ -100,7 +100,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cpu-arch",
@@ -108,12 +108,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-dependency-drain",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-disk-headroom",
@@ -121,7 +121,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-domain-name",
@@ -129,7 +129,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-durations",
@@ -137,7 +137,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-env-map",
@@ -145,12 +145,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-env-vars",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-feature-flags",
@@ -160,17 +160,17 @@ crate.annotation(
         "flagd",
         "openfeature",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-firecracker-api",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-fs-verity",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-grpc-lb",
@@ -178,32 +178,32 @@ crate.annotation(
         "default",
         "k8s",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-grpc-metrics",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-grpc-rate-limiter",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-guest-capability",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-guest-status",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-host-command",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-host-cpu",
@@ -211,17 +211,17 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-host-linux",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-http-server",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-idempotency-key",
@@ -229,7 +229,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-ip-cidr",
@@ -237,7 +237,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-job-id",
@@ -247,7 +247,7 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-k8s-ids",
@@ -256,22 +256,22 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-keyed-lock",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-kube-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-kube-leader-election",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-linux-ids",
@@ -279,37 +279,37 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-lru-reaper",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-metrics-emit",
     crate_features = ["test-capture"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-migration-checksums",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-netns",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-nofollow-fs",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-object-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-observability",
@@ -321,7 +321,7 @@ crate.annotation(
         "otlp-metrics",
         "test-capture",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-oci-registry",
@@ -329,82 +329,82 @@ crate.annotation(
         "aws-ecr",
         "default",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-page-cache",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-path-protection",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-pidfd-process",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-pii",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-postgres-contention",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-procfs",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-pty",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-reconcile-metrics",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-redis-limiter",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-reflink",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-request-id",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-rollout-queue",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-root-command",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-rustls-provider",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-s3-http-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-semver",
@@ -413,27 +413,27 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-service-lifecycle",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-service-mutex",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-build",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-span-hook",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sparse-file",
@@ -441,7 +441,7 @@ crate.annotation(
         "extent",
         "sparse-read",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sql-codec",
@@ -450,82 +450,82 @@ crate.annotation(
         "postgres",
         "sqlite",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sql-locator",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sqlite",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-stopwatch",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-storage-uri",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-stream-relay",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-systemd-watchdog",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-tar-extract",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-test-hooks",
     crate_features = ["default"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-token-review",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-tokio-runtime",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-transparent-proxy-socket",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-uds-peer-auth",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-unix-socket-bind",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-unix-socket-path",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-upload-writer",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-uuid-id",
@@ -534,22 +534,22 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-windows-vsock",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-work-coalescer",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-zstd-file-codec",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-zstd-stream",
@@ -557,7 +557,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-accounts",
@@ -566,12 +566,12 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-admin-audit",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-admin-protocol",
@@ -584,7 +584,7 @@ crate.annotation(
         "pplx-space-template-model",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-api-route",
@@ -592,12 +592,12 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-archive-model",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-artifact-model",
@@ -605,7 +605,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-auto-lifecycle",
@@ -613,12 +613,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-auto-lifecycle-receipt",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-byok-model",
@@ -626,7 +626,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-id",
@@ -634,12 +634,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credential-injection",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credential-provider-proto",
@@ -647,12 +647,12 @@ crate.annotation(
         "conformance",
         "default",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-db-identity",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-ecw-credential",
@@ -660,12 +660,12 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-events",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-execution-common",
@@ -673,7 +673,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-execution-spec",
@@ -681,22 +681,22 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-federated-identity",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-firewall-rules-model",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-firewall-rules-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-guest-process",
@@ -704,17 +704,17 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-host-layout",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-k8s-node-id",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-common",
@@ -722,17 +722,17 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-egress-profiles",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-network-roles",
@@ -740,7 +740,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-drain",
@@ -749,12 +749,12 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-model",
@@ -763,7 +763,7 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-policy-authority",
@@ -771,7 +771,7 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-public-api",
@@ -780,27 +780,27 @@ crate.annotation(
         "schema",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-request-spans",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-rpc-contracts",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-rpc-status-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-admission-model",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-model",
@@ -809,12 +809,12 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-snapshot-model",
@@ -823,22 +823,22 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-protocol",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-update",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-state-reconciliation",
@@ -846,7 +846,7 @@ crate.annotation(
         "default",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-subject-model",
@@ -854,12 +854,12 @@ crate.annotation(
         "default",
         "serde",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-manifest",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-model",
@@ -868,22 +868,22 @@ crate.annotation(
         "serde",
         "sqlx",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-runtime",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-accounts-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-admin-audit-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr-store",
@@ -891,12 +891,12 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-byok-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-pool",
@@ -904,7 +904,7 @@ crate.annotation(
         "default",
         "kubernetes",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-trigger-queue",
@@ -912,12 +912,12 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credential-injection-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-data-plane-session-store",
@@ -925,17 +925,17 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-db-migrate",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-direct-coordinator",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-direct-store",
@@ -943,17 +943,17 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-federated-grant-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-firewall-rules-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-store",
@@ -961,17 +961,17 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-execution-inventory-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-group-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr-store",
@@ -979,12 +979,12 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-registration-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-manager-store",
@@ -992,22 +992,22 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-status-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-template-inventory-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-postgres-pool",
@@ -1015,7 +1015,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-public-operation-store",
@@ -1023,32 +1023,32 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-public-operation-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-runtime-environment-catalog-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-runtime-environment-policy-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-runtime-upgrade-campaign-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-admission-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-portability",
@@ -1056,22 +1056,22 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-quarantine-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-residency",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-routability",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-store",
@@ -1079,7 +1079,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-teardown",
@@ -1087,17 +1087,17 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-migrations",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-store",
@@ -1105,7 +1105,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-snapshot-storage",
@@ -1113,22 +1113,22 @@ crate.annotation(
         "default",
         "s3",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-snapshot-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-snapshot-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-storage-vend-store",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-mgr-store",
@@ -1136,27 +1136,27 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-release-original",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-release-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-store",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-volmgr-store",
@@ -1164,7 +1164,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-accounts-auth",
@@ -1172,7 +1172,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-api",
@@ -1185,12 +1185,12 @@ crate.annotation(
         "otel",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr-client",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr",
@@ -1201,7 +1201,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr-server",
@@ -1213,7 +1213,7 @@ crate.annotation(
         "k8s",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-controller-server",
@@ -1224,32 +1224,32 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-reconciler",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credential-provider-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credential-references",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credmgr-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credmgr-intermediate-ca",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credmgr",
@@ -1259,7 +1259,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-data-plane-server",
@@ -1270,12 +1270,12 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-data-plane-sessions",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-execution-catalog",
@@ -1283,22 +1283,22 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-federated-identity-resolver",
     crate_features = ["default"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-grpc-server",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-ingress-admission",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-internal-api-server",
@@ -1310,27 +1310,27 @@ crate.annotation(
         "otel",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-local-health",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-native-files",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway-reserved-dns",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway",
@@ -1341,7 +1341,7 @@ crate.annotation(
         "otel",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-api-client",
@@ -1349,7 +1349,7 @@ crate.annotation(
         "default",
         "kubernetes",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-api-server",
@@ -1360,17 +1360,17 @@ crate.annotation(
         "k8s",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-kubernetes",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-server",
@@ -1382,22 +1382,22 @@ crate.annotation(
         "otel",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-disk-admission",
     crate_features = ["default"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-id-file",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr",
@@ -1407,7 +1407,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-core",
@@ -1417,12 +1417,12 @@ crate.annotation(
         "host-runtime",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-manager-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-manager",
@@ -1433,7 +1433,7 @@ crate.annotation(
         "github",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-supervisor",
@@ -1443,27 +1443,27 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-oci-guest-bundle",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-oci-image-mount",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-public-api-http",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-public-operation-engine",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-rpc-auth",
@@ -1472,17 +1472,17 @@ crate.annotation(
         "k8s",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-admission",
     crate_features = ["test-support"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-grpc",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-lifecycle",
@@ -1491,17 +1491,17 @@ crate.annotation(
         "kubernetes",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-metrics",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sandbox-pod",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-client",
@@ -1509,7 +1509,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-node-mgr-transport",
@@ -1517,7 +1517,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr",
@@ -1527,7 +1527,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-vm-diagnostics",
@@ -1535,7 +1535,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-service-host",
@@ -1544,7 +1544,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-snapshot-retention",
@@ -1552,17 +1552,17 @@ crate.annotation(
         "default",
         "s3",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-execution",
@@ -1571,22 +1571,22 @@ crate.annotation(
         "otel",
         "telemetry",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-file-watch",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-port-forward",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-rpc-status",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-server",
@@ -1597,17 +1597,17 @@ crate.annotation(
         "otel",
         "service-entrypoint",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-update",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-host-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-host-server",
@@ -1618,7 +1618,7 @@ crate.annotation(
         "otel",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-substrate",
@@ -1627,7 +1627,7 @@ crate.annotation(
         "kubernetes",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-substrate-direct",
@@ -1635,7 +1635,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-substrate-kubernetes",
@@ -1643,7 +1643,7 @@ crate.annotation(
         "default",
         "test-support",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-substrate-placement",
@@ -1651,17 +1651,17 @@ crate.annotation(
         "default",
         "kubernetes",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-builds",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-cache-permissions",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-mgr-client",
@@ -1671,7 +1671,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-mgr",
@@ -1681,17 +1681,17 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-publisher",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-volmgr-client",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-volmgr",
@@ -1701,12 +1701,12 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-admin-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-api-svc",
@@ -1718,12 +1718,12 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-build-mgr-svc",
@@ -1735,7 +1735,7 @@ crate.annotation(
         "k8s",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-cluster-controller-svc",
@@ -1746,7 +1746,7 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-credmgr-svc",
@@ -1756,7 +1756,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-data-plane-svc",
@@ -1767,12 +1767,12 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-db-migrator",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-internal-api-svc",
@@ -1783,7 +1783,7 @@ crate.annotation(
         "k8s",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway-svc",
@@ -1793,7 +1793,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-api-svc",
@@ -1804,12 +1804,12 @@ crate.annotation(
         "k8s",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-ctl-svc",
@@ -1820,12 +1820,12 @@ crate.annotation(
         "kubernetes",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-mgr-svc",
@@ -1835,12 +1835,12 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-manager-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-manager-svc",
@@ -1850,7 +1850,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-runtime-supervisor-svc",
@@ -1860,12 +1860,12 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-sbx-mgr-svc",
@@ -1875,12 +1875,12 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-svc",
@@ -1890,7 +1890,7 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-guest-worker",
@@ -1899,12 +1899,12 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-host-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-host-svc",
@@ -1914,17 +1914,17 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-ssh-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-mgr-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-mgr-svc",
@@ -1934,17 +1934,17 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-template-publish",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-volmgr-cli",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-volmgr-svc",
@@ -1954,45 +1954,45 @@ crate.annotation(
         "default",
         "otel",
     ],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-db-test-fixtures",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-mock-branching-key-provider-svc",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-node-api-sim",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-test-env",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-archcheck",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-metrics-workload",
     crate_features = ["otlp-metrics"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-net-gateway-bench",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     crate = "pplx-space-spaced-loopback-test",
     crate_features = [],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )

@@ -1,0 +1,21 @@
+exports_files(
+    [
+        "build-pipeline-smoke.toml",
+        "build-pipeline-smoke/payload.txt",
+        "code-runtime.toml",
+        "code-runtime/pyproject.toml",
+        "code-runtime/uv.lock",
+        "oci-python-smoke.toml",
+        "seed.toml",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

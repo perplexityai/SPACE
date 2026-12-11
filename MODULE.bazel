@@ -4,22 +4,23 @@ module(
     bazel_compatibility = [">=9.2.0"],
 )
 
-bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "gazelle", version = "0.53.0")
-bazel_dep(name = "llvm", version = "0.8.26")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.26")
 bazel_dep(name = "rules_go", version = "0.63.0")
-bazel_dep(name = "rules_oci", version = "2.3.5")
-bazel_dep(name = "rules_pkg", version = "1.2.0")
-bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
-bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
-bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
+bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
 bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
+bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
+bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
+bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
+bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
+bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
+bazel_dep(name = "zstd", version = "1.5.7.bcr.1", dev_dependency = True)
+
 archive_override(
     module_name = "gazelle_rs",
     integrity = "sha256-sQ/NvYOy5W2StdPkePj+F9bFwPzqZ7hVvcv9JK3f2ss=",
@@ -33,7 +34,7 @@ single_version_override(
     patches = ["//bazel/patches:rules-rs-cfg-and-optional-deps.patch"],
 )
 
-rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains", dev_dependency = True)
 
 # Use a short repo name ("rs") so Windows MSVC link.exe sysroot .rlib paths stay
 # well below the 260-character MAX_PATH limit.
@@ -47,9 +48,10 @@ use_repo(rust, "rs")
 register_toolchains(
     "@rs//...",
     "@llvm//toolchain:all",
+    dev_dependency = True,
 )
 
-cc_configure = use_extension("@rules_cc//cc:extensions.bzl", "cc_configure_extension")
+cc_configure = use_extension("@rules_cc//cc:extensions.bzl", "cc_configure_extension", dev_dependency = True)
 use_repo(cc_configure, "local_config_cc_toolchains")
 
 rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
@@ -66,6 +68,7 @@ http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_
 
 http_file(
     name = "jq_linux_x86_64",
+    dev_dependency = True,
     downloaded_file_path = "jq",
     executable = True,
     sha256 = "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5",
@@ -74,6 +77,7 @@ http_file(
 
 http_file(
     name = "kubectl_linux_x86_64",
+    dev_dependency = True,
     downloaded_file_path = "kubectl",
     executable = True,
     sha256 = "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989",
@@ -82,6 +86,7 @@ http_file(
 
 http_file(
     name = "ca_certificates_bundle",
+    dev_dependency = True,
     downloaded_file_path = "ca-certificates.crt",
     sha256 = "f1407d974c5ed87d544bd931a278232e13925177e239fca370619aba63c757b4",
     urls = ["https://curl.se/ca/cacert-2025-12-02.pem"],
@@ -89,6 +94,7 @@ http_file(
 
 http_file(
     name = "grpc_health_probe_linux_amd64",
+    dev_dependency = True,
     downloaded_file_path = "grpc_health_probe",
     executable = True,
     sha256 = "ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6",
@@ -97,13 +103,14 @@ http_file(
 
 http_file(
     name = "grpc_health_probe_linux_arm64",
+    dev_dependency = True,
     downloaded_file_path = "grpc_health_probe",
     executable = True,
     sha256 = "98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4",
     urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-arm64"],
 )
 
-oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+oci = use_extension("@rules_oci//oci:extensions.bzl", "oci", dev_dependency = True)
 oci.pull(
     name = "oci_debian_bookworm_slim",
     digest = "sha256:f3034a6ec3c1205360777c4aae76234998866ad18806ae62b63a3f84ccad782b",
@@ -165,6 +172,7 @@ http_archive(
     build_file_content = """
 exports_files(["cargo-deny"])
 """,
+    dev_dependency = True,
     sha256 = "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f",
     strip_prefix = "cargo-deny-0.20.2-x86_64-unknown-linux-musl",
     urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"],
@@ -175,6 +183,7 @@ http_archive(
     build_file_content = """
 exports_files(["helm"])
 """,
+    dev_dependency = True,
     sha256 = "961e587fc2c03807f8a99ac25ef063fa9e6915f1894729399cbb95d2a79af931",
     strip_prefix = "linux-amd64",
     urls = ["https://get.helm.sh/helm-v3.18.0-linux-amd64.tar.gz"],
@@ -185,6 +194,7 @@ http_archive(
     build_file_content = """
 exports_files(["mdbook"])
 """,
+    dev_dependency = True,
     sha256 = "c96bdabf3754d9e016fb803c1565a41050434479b2dc1e02a87c8d0da7524c6c",
     urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-musl.tar.gz"],
 )
@@ -199,12 +209,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 """,
+    dev_dependency = True,
     sha256 = "df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de",
     strip_prefix = "node-v22.23.3-linux-x64",
     urls = ["https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.xz"],
 )
 
-npm_lock = use_extension("//bazel:npm.bzl", "npm_lock")
+npm_lock = use_extension("//bazel:npm.bzl", "npm_lock", dev_dependency = True)
 npm_lock.lockfile(
     name = "npm_ui",
     lockfile = "//ui:package-lock.json",
@@ -219,16 +230,16 @@ npm_lock.lockfile(
 )
 use_repo(npm_lock, "npm_console_loop", "npm_docs_api", "npm_ui")
 
-rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config")
+rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config", dev_dependency = True)
 rules_python_config.explicit_init_py(default = True)
 
-python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python = use_extension("@rules_python//python/extensions:python.bzl", "python", dev_dependency = True)
 python.toolchain(
     is_default = True,
     python_version = "3.11",
 )
 
-pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
 pip.parse(
     hub_name = "pip",
     python_version = "3.11",
@@ -238,12 +249,15 @@ use_repo(pip, "pip")
 
 crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "crates",
+    name = "space_crates",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
     platform_triples = [
-        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
         "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
     ],
 )
 
@@ -252,7 +266,7 @@ crate.annotation(
     crate = "aws-lc-sys",
     patch_args = ["-p1"],
     patches = ["//bazel/patches:aws-lc-sys-msvc-trimfile.patch"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 
 # Avoid embedding a sandbox-specific CARGO_MANIFEST_DIR path in the compiled build script.
@@ -260,23 +274,24 @@ crate.annotation(
     crate = "libsqlite3-sys",
     patch_args = ["-p1"],
     patches = ["//bazel/patches:sqlite-build-script.patch"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     build_script_data = ["//bazel:protoc_include_dir"],
     build_script_env = {
-        "PROTOC": "$(execpath @@//bazel:protoc)",
-        "PROTOC_INCLUDE": "$(execpath @@//bazel:protoc_include_dir)",
+        "PROTOC": "$${pwd}/$(PROTOC)",
+        "PROTOC_INCLUDE": "$${pwd}/$(PROTOC_INCLUDE)",
     },
+    build_script_toolchains = ["//bazel:protoc_vars"],
     build_script_tools = ["//bazel:protoc"],
     crate = "open-feature-flagd",
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
-use_repo(crate, "crates")
+use_repo(crate, crates = "space_crates")
 
 include("//bazel:crates.MODULE.bazel")
 
-go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")
 go_sdk.nogo(
     includes = ["//shim:__subpackages__"],
@@ -285,7 +300,6 @@ go_sdk.nogo(
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//shim:go.mod")
-go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(
     go_deps,
     "com_github_containerd_cgroups_v3",
@@ -313,10 +327,14 @@ use_repo(
     "org_golang_x_sys",
 )
 
+go_deps_dev = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+go_deps_dev.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
+
 # Register windows_x86_64 after @platforms//host so cross-compiling Windows test
 # targets resolves @bazel_tools//tools/test:default_test_toolchain_type without
 # overriding Linux RBE (--extra_execution_platforms) or local host execution.
 register_execution_platforms(
     "@platforms//host",
     "//platforms:windows_x86_64",
+    dev_dependency = True,
 )

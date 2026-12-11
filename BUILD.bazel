@@ -1,5 +1,4 @@
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
-load("//bazel:rust.bzl", "space_rust_binary")
 
 # gazelle:exclude .cache
 # gazelle:exclude .venv
@@ -12,6 +11,7 @@ load("//bazel:rust.bzl", "space_rust_binary")
 # gazelle:rust_crate_catalog bazel/crates_catalog.json
 # gazelle:rust_visibility //visibility:public
 # gazelle:resolve rs windows_sys @crates//:windows-sys-0.61.2
+# gazelle:map_kind cargo_build_script space_cargo_build_script //bazel:rust.bzl
 # gazelle:map_kind rust_library space_rust_library //bazel:rust.bzl
 # gazelle:map_kind rust_binary space_rust_binary //bazel:rust.bzl
 # gazelle:map_kind rust_proc_macro space_rust_proc_macro //bazel:rust.bzl
@@ -30,32 +30,21 @@ gazelle(
     gazelle = ":gazelle_bin",
 )
 
-exports_files([
-    "ARCHITECTURE.toml",
-    "Cargo.lock",
-    "Cargo.toml",
-    "architecture-baseline.toml",
-    "clippy.toml",
-    "infra/space/identity/node-identities.sh",
-    "rust-toolchain.toml",
-    "scripts/bootstrap-templates.sh",
-    "scripts/build/agent-bundle.py",
-    "scripts/generate-env-contract.rs",
-    "templates/firecracker/seed/rootfs-builder.sh",
-])
-
-space_rust_binary(
-    name = "env_contract_generator",
-    srcs = ["scripts/generate-env-contract.rs"],
-    compile_data = ["//crates/l10_foundation/env/map:src/contract.rs"],
-    crate_root = "scripts/generate-env-contract.rs",
-    edition = "2024",
-    visibility = ["//shim:__pkg__"],
+exports_files(
+    [
+        "ARCHITECTURE.toml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "architecture-baseline.toml",
+        "clippy.toml",
+        "rust-toolchain.toml",
+    ],
+    visibility = ["//visibility:public"],
 )
 
 filegroup(
     name = "bundled_recipes",
-    srcs = glob(["templates/*/recipes/**"]),
+    srcs = glob(["templates/*/recipes/**"]) + ["//templates/firecracker/recipes:srcs"],
     visibility = ["//visibility:public"],
 )
 
@@ -65,20 +54,176 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-filegroup(
+alias(
     name = "firecracker_recipes",
-    srcs = glob(["templates/firecracker/recipes/**"]),
+    actual = "//templates/firecracker/recipes:srcs",
     visibility = ["//visibility:public"],
 )
 
-filegroup(
+alias(
     name = "nftables_inputs",
-    srcs = glob(["docker/space/nftables/**"]),
+    actual = "//docker/space/nftables:srcs",
     visibility = ["//visibility:public"],
 )
 
 filegroup(
     name = "proto_inputs",
     srcs = glob(["proto/**"]),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-api-svc",
+    actual = "//crates/l50_app/api/svc:space-api-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-buildmgr",
+    actual = "//crates/l50_app/build/mgr/cli:space-buildmgr",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-buildmgr-svc",
+    actual = "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-cluster-controller",
+    actual = "//crates/l50_app/cluster/controller/svc:space-cluster-controller",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-credmgr-svc",
+    actual = "//crates/l50_app/credmgr/svc:space-credmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-data-plane-svc",
+    actual = "//crates/l50_app/data/plane/svc:space-data-plane-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-db-migrator",
+    actual = "//crates/l50_app/db/migrator:space-db-migrator",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-internal-api-svc",
+    actual = "//crates/l50_app/internal/api/svc:space-internal-api-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-netgtw-svc",
+    actual = "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-node-api-svc",
+    actual = "//crates/l50_app/node/api/svc:space-node-api-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-nodectl",
+    actual = "//crates/l50_app/node/ctl/cli:space-nodectl",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-nodectl-svc",
+    actual = "//crates/l50_app/node/ctl/svc:space-nodectl-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-nodemgr-svc",
+    actual = "//crates/l50_app/node/mgr/svc:space-nodemgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-rtmgr",
+    actual = "//crates/l50_app/node/runtime/manager/cli:space-rtmgr",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-rtmgr-svc",
+    actual = "//crates/l50_app/node/runtime/manager/svc:space-rtmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-runtime-supervisor-svc",
+    actual = "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-sbxmgr",
+    actual = "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-sbxmgr-svc",
+    actual = "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-spaced-host-svc",
+    actual = "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-template-publish",
+    actual = "//crates/l50_app/template/publish:space-template-publish",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-tmplmgr",
+    actual = "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-tmplmgr-svc",
+    actual = "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-volmgr",
+    actual = "//crates/l50_app/volmgr/cli:space-volmgr",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "space-volmgr-svc",
+    actual = "//crates/l50_app/volmgr/svc:space-volmgr-svc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "spaced",
+    actual = "//crates/l50_app/spaced/guest/cli:spaced",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "spaced-svc",
+    actual = "//crates/l50_app/spaced/guest/svc:spaced-svc",
     visibility = ["//visibility:public"],
 )

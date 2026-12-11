@@ -1,0 +1,13 @@
+exports_files(
+    ["sandbox-pre-tproxy-guardrails.json"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

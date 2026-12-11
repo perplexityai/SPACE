@@ -52,7 +52,7 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_spaced_update",
     crate_root = "src/lib.rs",
-    data = ["//:scripts/build/agent-bundle.py"],
+    data = ["//scripts:build/agent-bundle.py"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/update",

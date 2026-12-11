@@ -1,0 +1,4 @@
+exports_files(
+    ["guest-update-required-since"],
+    visibility = ["//visibility:public"],
+)
