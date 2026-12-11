@@ -187,6 +187,7 @@ fn tmpl_camp(id: &str, edge: (&str, &str), ph: &str, g: u64, c: (u64, u64, u64, 
 async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
     let (max_i64, over_i64) = (i64::MAX as u64, i64::MAX as u64 + 1);
     let cf = |f: &str| format!("campaign --to {E1} {f}");
+    let ra = format!("retire-warm-pools --to {E1} --allow-twinless-disable");
     for (cmdline, valid) in [
         (cf(""), true),
         (cf("--canary-size 0"), true),
@@ -198,10 +199,7 @@ async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
         (cf(&format!("--failure-budget {max_i64}")), true),
         (cf(&format!("--failure-budget {over_i64}")), false),
         (cf("--max-zero-scan-polls 0"), false),
-        (
-            format!("retire-warm-pools --to {E1} --allow-twinless-disable"),
-            true,
-        ),
+        (ra, true),
         ("retire-warm-pools".into(), false),
     ] {
         assert_eq!(parses(&cmdline), valid, "cmdline: {cmdline}");
@@ -213,10 +211,8 @@ async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
         format!("campaign --to {E1} --reason {}", "x".repeat(981)),
         format!("retire-warm-pools --from {E0} --to {E0}"),
     ] {
-        assert!(matches!(
-            client.runtime_command(upgrade_cmd(&bad)).await,
-            Err(CliError::Argument(_))
-        ));
+        let r = client.runtime_command(upgrade_cmd(&bad)).await;
+        assert!(matches!(r, Err(CliError::Argument(_))));
     }
 
     // Pure `discover_sources`: ranks active/prior default ahead of allowed ahead of deprecated, includes unbound via initial env, skips empty/blocked.
@@ -307,6 +303,8 @@ async fn cli_validation_source_ranking_and_twin_discovery_invariants() {
 struct UpgradeMock {
     cluster_id: String,
     policy: Value,
+    policy_gets: usize,
+    delay_policy_at: Option<(usize, Duration)>,
     population: Value,
     releases: Vec<Value>,
     release_gets: usize,
@@ -361,6 +359,13 @@ impl UpgradeMock {
         self.resumed_calls.clear();
         self.unfinished_pages = vec![(None, init, None)];
         self.campaign_polls.insert(id.into(), polls);
+    }
+
+    fn reset_run(&mut self, id: &str, init: Vec<Value>, polls: Vec<Value>) {
+        self.policy["default_environment_ref"] = json!(E1);
+        self.cluster_id = CLUSTER_ID.into();
+        self.started_bodies.clear();
+        self.seed_camp(id, init, polls);
     }
 }
 
@@ -507,7 +512,7 @@ async fn retire_pool_handler(
 fn mock_app(state: SharedMock) -> Router {
     Router::new()
         .route("/admin/api/v1/cluster", get(|State(s): State<SharedMock>| async move { Json(json!({ "id": s.lock().await.cluster_id, "name": "alpha" })) }))
-        .route("/admin/api/v1/runtime-environments", get(|State(s): State<SharedMock>| async move { Json(s.lock().await.policy.clone()) }))
+        .route("/admin/api/v1/runtime-environments", get(|State(s): State<SharedMock>| async move { let mut g = s.lock().await; g.policy_gets += 1; let k = g.policy_gets; let d = g.delay_policy_at.take_if(|(n, _)| *n == k); let b = g.policy.clone(); drop(g); if let Some((_, dur)) = d { tokio::time::sleep(dur).await; } Json(b) }))
         .route("/admin/api/v1/runtime-environments/population", get(|State(s): State<SharedMock>| async move { Json(s.lock().await.population.clone()) }))
         .route("/admin/api/v1/template-releases", get(|State(s): State<SharedMock>| async move {
             let mut g = s.lock().await;
@@ -669,26 +674,19 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let src_manual = manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4));
     let ready_twin = manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 0, 4));
     let post_manual = manual_pool(P_POST, R_POST, H_POST, true, (2, 0, 2));
-    let src_resized = manual_pool(P_SRC, R_SRC, H_CODE, true, (6, 0, 6));
+    let sr = manual_pool(P_SRC, R_SRC, H_CODE, true, (6, 0, 6));
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let draining = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 1, 0));
-    let drained = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 0));
-    let stale_a = auto_pool(P_AUTO, R_SRC, true);
-    let moved_a = auto_pool(P_AUTO, R_TWIN, true);
-    let poll = |m: &Value, a: &Value| {
-        let (t, p) = (ready_twin.clone(), post_manual.clone());
-        vec![m.clone(), t, p, a.clone()]
-    };
+    let dg = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 1, 0));
+    let dd = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 0));
+    let a0 = auto_pool(P_AUTO, R_SRC, true);
+    let a1 = auto_pool(P_AUTO, R_TWIN, true);
+    let (t, p) = (ready_twin.clone(), post_manual.clone());
+    let poll = |m: &Value, a: &Value| vec![m.clone(), t.clone(), p.clone(), a.clone()];
+    let seq = [(&sr, &a0), (&sr, &a0), (&dg, &a1), (&dd, &a0), (&dd, &a1)];
     {
         let mut g = state.lock().await;
         g.retire_pause = Some((Arc::clone(&entered), Arc::clone(&release)));
-        g.pool_polls = vec![
-            poll(&src_resized, &stale_a),
-            poll(&src_resized, &stale_a),
-            poll(&draining, &moved_a),
-            poll(&drained, &stale_a),
-            poll(&drained, &moved_a),
-        ];
+        g.pool_polls = seq.into_iter().map(|(m, a)| poll(m, a)).collect();
     }
     let ret_cmd = "retire-warm-pools --poll-interval 1s";
     let retired = run_holding_state_lock(&ctx, ret_cmd, &entered, &release).await;
@@ -699,7 +697,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let s1 = &ctx.read_state()["saved_warm_pools"][0];
     assert_eq!(s1["target_ready_slots"], 6);
     assert_eq!(s1["retired"], true);
-    state.lock().await.pools = vec![drained, ready_twin.clone(), post_manual];
+    state.lock().await.pools = vec![dd, ready_twin.clone(), post_manual];
 
     // Manual pause, reconciler budget pause, canary-stop guards (observed rolling + failed canary), held, zero-scan, and `--timeout`.
     let c2 = |ph, g, cts| tmpl_camp(CAMP_2, (E0, E1), ph, g, cts);
@@ -712,20 +710,13 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let zscan = c2("canary", 4, (0, 0, 0, 0));
     let one = |v: Value| (v.clone(), vec![v]);
     let b_step = (p_b2.clone(), vec![p_b2.clone(), p_b3]);
-    let (roll, d_skip) = (
-        c2("rolling", 2, (1, 0, 1, 0)),
-        c2("completed", 3, (0, 0, 0, 0)),
-    );
-    let (c_inf, d_fail) = (
-        c2("canary", 0, (0, 1, 0, 0)),
-        c2("completed", 1, (0, 0, 0, 1)),
-    );
-    let (r_skip, c_fail, z2_step, z3_step) = (
-        (roll, vec![d_skip]),
-        (c_inf, vec![d_fail]),
-        (zscan.clone(), vec![zscan.clone(); 2]),
-        (zscan.clone(), vec![zscan; 3]),
-    );
+    let r0 = c2("rolling", 2, (1, 0, 1, 0));
+    let r1 = c2("completed", 3, (0, 0, 0, 0));
+    let f0 = c2("canary", 0, (0, 1, 0, 0));
+    let f1 = c2("completed", 1, (0, 0, 0, 1));
+    let (r_skip, c_fail) = ((r0, vec![r1]), (f0, vec![f1]));
+    let z2_step = (zscan.clone(), vec![zscan.clone(); 2]);
+    let z3_step = (zscan.clone(), vec![zscan; 3]);
     let (rf, pc) = ("campaign --retry-failed", "campaign --pause-at-canary");
     let z2_cmd = "campaign --max-zero-scan-polls 2 --poll-interval 30s";
     let z3_cmd = "campaign --max-zero-scan-polls 3 --poll-interval 30s";
@@ -770,11 +761,10 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     // Default-mode one-item canary failure (`done=0, failed=1`) fails without starting the next source.
     let c1_fail = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 1));
     let m2_cmd = format!("campaign --from {E0} --from {E2}");
-    {
-        let mut g = state.lock().await;
-        g.started_bodies.clear();
-        g.seed_camp(CAMP_1, Vec::new(), vec![c1_fail]);
-    }
+    state
+        .lock()
+        .await
+        .reset_run(CAMP_1, Vec::new(), vec![c1_fail]);
     ctx.upgrade_err(&m2_cmd, "no successful items").await;
     assert_eq!(state.lock().await.started_bodies.len(), 1);
     let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
@@ -786,23 +776,17 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ] {
         {
             let mut g = state.lock().await;
-            g.policy["default_environment_ref"] = json!(E1);
-            g.cluster_id = CLUSTER_ID.into();
-            g.started_bodies.clear();
             g.on_poll_default = Some(E3.into());
-            g.seed_camp(CAMP_1, init.clone(), polls.clone());
+            g.reset_run(CAMP_1, init.clone(), polls.clone());
         }
         let d_err = ctx.err(cmd).await;
         assert!(matches!(d_err, CliError::Argument(m) if m.contains("no longer")));
         {
             let mut g = state.lock().await;
             assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty());
-            g.policy["default_environment_ref"] = json!(E1);
-            g.cluster_id = CLUSTER_ID.into();
-            g.started_bodies.clear();
             g.release_gets = 0;
             g.on_poll_cluster = Some(P_CUR.into());
-            g.seed_camp(CAMP_1, init, polls);
+            g.reset_run(CAMP_1, init, polls);
         }
         let c_err = ctx.err(cmd).await;
         assert!(matches!(
@@ -816,25 +800,34 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     }
     state.lock().await.cluster_id = CLUSTER_ID.into();
 
-    // `409` start-attach fallback + `412` benign `:resume` race succeed; unadvanced `409`/`412` `:resume` surfaces API error.
+    // `409` start-attach + `:resume` races (`Rolling` polls on; `Completed` skips extra GET); unadvanced surfaces API error.
     let c1_roll = tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (0, 1, 1, 0));
     let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     {
         let mut g = state.lock().await;
-        g.started_bodies.clear();
         g.start_conflict_attach = Some(c1_can.clone());
         g.resume_race_status = Some(StatusCode::PRECONDITION_FAILED);
         let polls = vec![c1_can.clone(), c1_roll, c1_done.clone()];
-        g.seed_camp(CAMP_1, Vec::new(), polls);
+        g.reset_run(CAMP_1, Vec::new(), polls);
     }
     let race_ok = ctx.json("campaign --poll-interval 1s").await;
     assert_eq!(race_ok["completed"], true);
     assert_eq!(race_ok["campaigns"][0]["attached_existing"], true);
+    {
+        let mut g = state.lock().await;
+        g.resume_race_status = Some(StatusCode::CONFLICT);
+        let polls = vec![c1_can.clone(), c1_done.clone(), Value::Null];
+        g.seed_camp(CAMP_1, vec![c1_can.clone()], polls);
+    }
+    assert_eq!(
+        ctx.json("campaign --poll-interval 1s").await["completed"],
+        true
+    );
+    assert_eq!(state.lock().await.campaign_gets, 2);
     for code in [StatusCode::CONFLICT, StatusCode::PRECONDITION_FAILED] {
         let mut g = state.lock().await;
         g.resume_race_status = Some(code);
-        let init = vec![c1_can.clone()];
-        g.seed_camp(CAMP_1, init, vec![c1_can.clone(), c1_can.clone()]);
+        g.seed_camp(CAMP_1, vec![c1_can.clone()], vec![c1_can.clone(); 2]);
         drop(g);
         let err = ctx.err("campaign").await;
         assert!(matches!(err, CliError::Api { status, .. } if status == code.as_u16()));
@@ -842,9 +835,8 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     }
     {
         let mut g = state.lock().await;
-        g.started_bodies.clear();
         g.campaign_poll_delay = Some(Duration::from_secs(5));
-        g.seed_camp(CAMP_1, Vec::new(), vec![c1_can.clone()]);
+        g.reset_run(CAMP_1, Vec::new(), vec![c1_can.clone()]);
     }
     let start = tokio::time::Instant::now();
     let m_cmd = format!("campaign --from {E0} --from {E2} --timeout 2s --poll-interval 1s");
@@ -854,14 +846,24 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert_eq!((g.started_bodies.len(), g.resumed_calls.len()), (1, 0));
     drop(g);
 
-    // Start and resume timeouts preserve `send_write_until` reconciliation guidance (`runtime campaign list`).
+    // Preflight GET timeout omits `while starting`; start and resume POST timeouts preserve `runtime campaign list`.
     {
         let mut g = state.lock().await;
         g.campaign_poll_delay = None;
-        g.start_delay = Some(Duration::from_secs(5));
+        g.started_bodies.clear();
+        g.policy_gets = 0;
+        g.delay_policy_at = Some((2, Duration::from_secs(5)));
     }
-    ctx.upgrade_err("campaign --timeout 2s", "runtime campaign list")
+    let (pre_s, _) = ctx
+        .upgrade_err("campaign --timeout 2s", "before starting")
         .await;
+    assert!(!pre_s.contains("while starting") && !pre_s.contains("runtime campaign list"));
+    assert!(state.lock().await.started_bodies.is_empty());
+    state.lock().await.start_delay = Some(Duration::from_secs(5));
+    let (post_s, _) = ctx
+        .upgrade_err("campaign --timeout 2s", "while starting")
+        .await;
+    assert!(post_s.contains("runtime campaign list"));
     {
         let mut g = state.lock().await;
         g.start_delay = None;
@@ -873,7 +875,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     state.lock().await.resume_delay = None;
 
     // Concurrent completion race and prior aborted campaign (lapsed back to pending) both skip baseline and reconcile IDs.
-    let (c2_done, c2_aborted) = (
+    let (c2_done, c2_ab) = (
         c2("completed", 1, (0, 0, 1, 0)),
         c2("aborted", 1, (1, 0, 0, 0)),
     );
@@ -883,16 +885,15 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ];
     for list_polls in [
         vec![Vec::new(), vec![c2_done]],
-        vec![vec![c2_aborted.clone()], vec![c2_aborted]],
+        vec![vec![c2_ab.clone()], vec![c2_ab]],
     ] {
         ctx.reset().await.unwrap();
         {
             let mut g = state.lock().await;
-            g.started_bodies.clear();
             g.releases = base_rels.to_vec();
             g.pools = vec![src_manual.clone(), ready_twin.clone()];
             g.campaign_list_polls = list_polls;
-            g.seed_camp(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
         }
         let raced = ctx.json("campaign --poll-interval 1s").await;
         assert!(raced["warnings"].to_string().contains("snapshot skipped"));
@@ -905,11 +906,10 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ctx.reset().await.unwrap();
     {
         let mut g = state.lock().await;
-        g.started_bodies.clear();
         g.releases = vec![base_rels[0].clone()];
         g.pools = vec![src_manual];
         g.on_complete_spawn_twins = true;
-        g.seed_camp(CAMP_1, Vec::new(), vec![Value::Null]);
+        g.reset_run(CAMP_1, Vec::new(), vec![Value::Null]);
     }
     let api_err = ctx.err("campaign").await;
     assert!(matches!(api_err, CliError::Api { status: 500, .. }));
@@ -980,20 +980,17 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         g.population["invalid"] = pop_bucket(0);
         g.release_tag_mutations = 20;
     }
-    let (_, sync_out) = ctx
-        .upgrade_err("campaign --timeout 1s --json", "synchronize")
+    let pv = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let (_, s1) = ctx
+        .upgrade_err("campaign --timeout 1s --json", "sync")
         .await;
-    let fail_json: Value = serde_json::from_str(&sync_out).unwrap();
-    assert_eq!(fail_json["completed"], false);
+    assert_eq!(pv(&s1)["completed"], false);
     {
         let mut g = state.lock().await;
         g.release_gets = 0;
         g.release_tag_mutations = 0;
         g.fail_release_get_at = Some(2);
     }
-    let (_, api_sync_out) = ctx
-        .upgrade_err("campaign --json", "API error (HTTP 500)")
-        .await;
-    let api_sync_v: Value = serde_json::from_str(&api_sync_out).unwrap();
-    assert_eq!(api_sync_v["completed"], false);
+    let (_, s2) = ctx.upgrade_err("campaign --json", "HTTP 500").await;
+    assert_eq!(pv(&s2)["completed"], false);
 }

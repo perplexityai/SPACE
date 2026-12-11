@@ -246,57 +246,47 @@ impl AdminClient {
             .map(|p| p.template_release_id);
         extend_unique(&mut encrypted_releases, enc_ids);
         let encryptable_pool_releases = encrypted_releases.len();
-        collect_campaign_warnings(
-            &population,
-            encryptable_pool_releases,
-            args.to,
-            &mut warnings,
-        );
+        let to = args.to;
+        collect_campaign_warnings(&population, encryptable_pool_releases, to, &mut warnings);
 
         let mut attached_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
         let mut reconciled_ids = Vec::new();
         let saved_srcs = &initial_state.campaign.source_environments;
         for camp in &camps_after {
             if camp.phase == CampaignPhase::Aborted
-                && camp.to_environment_ref == args.to
+                && camp.to_environment_ref == to
                 && camp.items.in_flight > 0
             {
                 return Err(CliError::Argument(format!(
-                    "aborted template campaign {} targeting {} still has {} item(s) in flight; wait for active leases to finish before re-running",
-                    camp.id, args.to, camp.items.in_flight
+                    "aborted template campaign {} targeting {to} still has {} item(s) in flight; wait for active leases to finish before re-running",
+                    camp.id, camp.items.in_flight
                 )));
             }
-            let (id, from, to, ph) = (
+            let (id, from, c_to, ph) = (
                 camp.id,
                 camp.from_environment_ref,
                 camp.to_environment_ref,
                 camp.phase,
             );
             let (in_scope, saved) = (sources.contains(&from), saved_srcs.contains(&from));
-            if !in_scope && !ph.is_finished() && to == args.to {
+            if !in_scope && !ph.is_finished() && c_to == to {
                 return Err(CliError::Argument(format!(
-                    "source {from} still has unfinished template campaign {id} targeting {} (phase={ph}); include --from {from} or omit --from",
-                    args.to
+                    "source {from} still has unfinished template campaign {id} targeting {to} (phase={ph}); include --from {from} or omit --from"
                 )));
             }
             if ph.is_finished() || !in_scope {
-                if (in_scope || saved)
-                    && ph.is_finished()
-                    && to == args.to
-                    && camp.items.total() > 0
-                {
+                if (in_scope || saved) && ph.is_finished() && c_to == to && camp.items.total() > 0 {
                     extend_unique(&mut reconciled_ids, [id]);
                 }
                 continue;
             }
-            if to != args.to {
+            if c_to != to {
                 return Err(CliError::Argument(format!(
-                    "source {from} already has unfinished template campaign {id} targeting {to} (phase={ph}); wait for it or abort it before targeting {}",
-                    args.to
+                    "source {from} already has unfinished template campaign {id} targeting {c_to} (phase={ph}); wait for it or abort it before targeting {to}"
                 )));
             }
             attached_by_source
-                .entry(camp.from_environment_ref)
+                .entry(from)
                 .or_insert_with(|| camp.clone());
         }
 
@@ -307,7 +297,7 @@ impl AdminClient {
                 let prior_target_work = camps_before
                     .iter()
                     .chain(&camps_after)
-                    .any(|c| c.to_environment_ref == args.to);
+                    .any(|c| c.to_environment_ref == to);
                 let concurrent = camps_before.iter().any(|c| !c.phase.is_finished())
                     || camps_after.iter().any(|c| !c.phase.is_finished())
                     || campaign_inventory_sig(&camps_before)
@@ -317,8 +307,7 @@ impl AdminClient {
                     None
                 } else if concurrent {
                     return Err(CliError::Argument(format!(
-                        "unrelated template campaign activity overlapped pre-campaign baseline capture for {}; wait for unfinished campaigns to settle or abort them, then re-run",
-                        args.to
+                        "unrelated template campaign activity overlapped pre-campaign baseline capture for {to}; wait for unfinished campaigns to settle or abort them, then re-run"
                     )));
                 } else if !pop_stable {
                     return Err(CliError::Argument(
@@ -327,7 +316,7 @@ impl AdminClient {
                 } else {
                     Some(collect_baseline(
                         &population,
-                        args.to,
+                        to,
                         &sources,
                         &pre_releases,
                         &pre_pools,
@@ -407,9 +396,12 @@ impl AdminClient {
                         break;
                     }
                 }
+                Err(PollStop::AmbiguousStartTimeout(reason)) => {
+                    ambiguous_start |= fresh_start;
+                    failure = Some(reason);
+                    break;
+                }
                 Err(PollStop::Stopped(id, attached, latest, reason)) => {
-                    ambiguous_start |=
-                        fresh_start && id.is_none() && reason.contains("while starting");
                     extend_unique(&mut campaign_ids, id);
                     if let Some(campaign) = latest {
                         entries.push(CampaignSummaryEntry::Observed {
@@ -420,11 +412,11 @@ impl AdminClient {
                     failure = Some(reason);
                     break;
                 }
-                Err(PollStop::Cli(id, err)) => {
+                Err(PollStop::Cli(id, sent, err)) => {
                     ambiguous_start |= fresh_start
                         && id.is_none()
-                        && (matches!(&err, CliError::Transport(d) if d != PRE_WRITE_TIMEOUT)
-                            || matches!(&err, CliError::Decode(_)));
+                        && sent
+                        && matches!(&err, CliError::Transport(_) | CliError::Decode(_));
                     extend_unique(&mut campaign_ids, id);
                     fatal_err = Some(err);
                     break;
@@ -493,13 +485,10 @@ impl AdminClient {
                 }
             }
             for msg in rec_msgs {
-                if let Some(orig) = fatal_err.take() {
-                    failure = Some(format!("{orig}; {msg}"));
-                } else if let Some(prev) = failure.as_mut() {
-                    prev.push_str("; ");
-                    prev.push_str(&msg);
-                } else {
-                    failure = Some(msg.clone());
+                match (fatal_err.take(), failure.as_mut()) {
+                    (Some(orig), _) => failure = Some(format!("{orig}; {msg}")),
+                    (None, Some(prev)) => prev.push_str(&format!("; {msg}")),
+                    (None, None) => failure = Some(msg.clone()),
                 }
                 warnings.push(msg);
             }
@@ -555,27 +544,28 @@ impl AdminClient {
                 .await
             {
                 Ok(pair) => pair,
-                Err(CliError::Transport(d)) if dl.expired() => {
+                Err((sent, CliError::Transport(d))) if dl.expired() => {
                     let s = dl.secs();
-                    let msg = if d == PRE_WRITE_TIMEOUT {
-                        format!(
-                            "timed out after {s}s before starting template campaign for source {src}"
-                        )
+                    let pre = format!(
+                        "timed out after {s}s before starting template campaign for source {src}"
+                    );
+                    let post = format!(
+                        "timed out after {s}s while starting template campaign for source {src}: {d}"
+                    );
+                    return Err(if sent {
+                        PollStop::AmbiguousStartTimeout(post)
                     } else {
-                        format!(
-                            "timed out after {s}s while starting template campaign for source {src}: {d}"
-                        )
-                    };
-                    return Err(PollStop::timed_out(None, false, msg));
+                        PollStop::timed_out(None, false, pre)
+                    });
                 }
-                Err(err) => return Err(PollStop::Cli(None, err)),
+                Err((sent, err)) => return Err(PollStop::Cli(None, sent, err)),
             },
         };
         store
             .update_for_target(args.to, lock, |st| {
                 extend_unique(&mut st.campaign_ids, [id])
             })
-            .map_err(|e| PollStop::Cli(Some(id), e.into()))?;
+            .map_err(|e| PollStop::Cli(Some(id), false, e.into()))?;
         let (camp, canary_stop) = self
             .poll_template_campaign(id, attached, initial_obs, args, (cluster, state_path), dl)
             .await?;
@@ -612,10 +602,14 @@ impl AdminClient {
         cluster: &ClusterIdentity,
         state_path: &Path,
         dl: UpgradeDeadline,
-    ) -> Result<(Uuid, bool), CliError> {
+    ) -> Result<(Uuid, bool), (bool, CliError)> {
         let confirm = self.confirm_same_cluster(cluster, state_path);
-        dl.run("confirming cluster identity", confirm).await?;
-        self.confirm_target_default(args.to, dl).await?;
+        dl.run("confirming cluster identity", confirm)
+            .await
+            .map_err(|e| (false, e))?;
+        self.confirm_target_default(args.to, dl)
+            .await
+            .map_err(|e| (false, e))?;
         let body = StartBody {
             kind: RuntimeCampaignKindArg::Templates.as_str(),
             from_environment_ref: from.to_string(),
@@ -630,10 +624,13 @@ impl AdminClient {
         let url = campaigns_url(&self.base_url, "");
         let req = self.http.post(&url).json(&body);
         match self.send_write_until(req, None, CAMPAIGN_CHECK, dl).await {
-            Ok(raw) => Ok((decode::<StartResponse>(&raw, "campaign start")?.id, false)),
+            Ok(raw) => decode::<StartResponse>(&raw, "campaign start")
+                .map(|r| (r.id, false))
+                .map_err(|e| (true, e)),
             Err(CliError::Api { status: 409, body }) => dl
                 .run("attaching campaign", self.fetch_template_campaigns(true))
-                .await?
+                .await
+                .map_err(|e| (false, e))?
                 .into_iter()
                 .find(|c| {
                     !c.phase.is_finished()
@@ -641,8 +638,11 @@ impl AdminClient {
                         && c.to_environment_ref == args.to
                 })
                 .map(|existing| (existing.id, true))
-                .ok_or(CliError::Api { status: 409, body }),
-            Err(other) => Err(other),
+                .ok_or((false, CliError::Api { status: 409, body })),
+            Err(CliError::Transport(d)) if d == PRE_WRITE_TIMEOUT => {
+                Err((false, CliError::Transport(d)))
+            }
+            Err(other) => Err((true, other)),
         }
     }
 
@@ -665,25 +665,26 @@ impl AdminClient {
             (0usize, None, false);
         let mut seen_past_canary =
             args.pause_at_canary && last_observed.as_ref().is_some_and(passed_canary_gate);
+        let mut rechecked: Option<WireCampaign> = None;
 
         loop {
-            let camp = match tokio::time::timeout_at(dl.at, self.fetch_campaign(id)).await {
-                Ok(Ok(camp)) => camp,
-                Ok(Err(err)) => return Err(PollStop::Cli(Some(id), err)),
-                Err(_) => {
-                    return Err(match last_observed {
-                        Some(prev) => {
-                            let msg = timeout_reason(&prev, dl.secs());
-                            PollStop::failed(attached, prev, msg)
-                        }
-                        None => {
-                            let msg = format!(
-                                "timed out after {}s waiting for template campaign {id}",
-                                dl.secs()
-                            );
-                            PollStop::timed_out(Some(id), attached, msg)
-                        }
-                    });
+            let camp = if let Some(c) = rechecked.take() {
+                c
+            } else {
+                match tokio::time::timeout_at(dl.at, self.fetch_campaign(id)).await {
+                    Ok(Ok(camp)) => camp,
+                    Ok(Err(err)) => return Err(PollStop::Cli(Some(id), false, err)),
+                    Err(_) => {
+                        let s = dl.secs();
+                        return Err(match last_observed {
+                            Some(p) => PollStop::failed(attached, p.clone(), timeout_reason(&p, s)),
+                            None => PollStop::timed_out(
+                                Some(id),
+                                attached,
+                                format!("timed out after {s}s waiting for template campaign {id}"),
+                            ),
+                        });
+                    }
                 }
             };
             seen_past_canary |= args.pause_at_canary && passed_canary_gate(&camp);
@@ -727,15 +728,10 @@ impl AdminClient {
                         retried_failed = true;
                         let reason =
                             format!("{} (retry failed template campaign items)", args.reason);
-                        self.resume_in_poll(
-                            attached,
-                            &camp,
-                            (true, args.pause_at_canary),
-                            &reason,
-                            target_ctx,
-                            dl,
-                        )
-                        .await?;
+                        let flags = (true, args.pause_at_canary);
+                        rechecked = self
+                            .resume_in_poll(attached, &camp, flags, &reason, target_ctx, dl)
+                            .await?;
                     } else {
                         let (c, fb) = (camp.items, camp.failure_budget);
                         let msg = format!(
@@ -774,12 +770,16 @@ impl AdminClient {
                         let reason =
                             format!("{} (canary verified; resume rolling waves)", args.reason);
                         let flags = (false, false);
-                        self.resume_in_poll(attached, &camp, flags, &reason, target_ctx, dl)
+                        rechecked = self
+                            .resume_in_poll(attached, &camp, flags, &reason, target_ctx, dl)
                             .await?;
                     }
                 }
             }
 
+            if rechecked.is_some() {
+                continue;
+            }
             if !dl.sleep(poll_interval).await {
                 let msg = timeout_reason(&camp, dl.secs());
                 return Err(PollStop::failed(attached, camp, msg));
@@ -795,7 +795,7 @@ impl AdminClient {
         reason: &str,
         target_ctx: (&ClusterIdentity, &Path),
         dl: UpgradeDeadline,
-    ) -> Result<(), PollStop> {
+    ) -> Result<Option<WireCampaign>, PollStop> {
         if dl.expired() {
             let msg = timeout_reason(camp, dl.secs());
             return Err(PollStop::failed(attached, camp.clone(), msg));
@@ -816,7 +816,7 @@ impl AdminClient {
             .send_write_until(req, Some(camp.generation), CAMPAIGN_CHECK, dl)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(None),
             Err(CliError::Api { status, body }) if matches!(status, 409 | 412) => {
                 let latest = dl
                     .run("rechecking campaign phase", self.fetch_campaign(camp.id))
@@ -832,8 +832,8 @@ impl AdminClient {
                 ) || (retry_failed && latest.phase == CampaignPhase::Canary);
                 let api_err = CliError::Api { status, body };
                 advanced
-                    .then_some(())
-                    .ok_or(PollStop::Cli(Some(camp.id), api_err))
+                    .then_some(Some(latest))
+                    .ok_or(PollStop::Cli(Some(camp.id), false, api_err))
             }
             Err(err) => Err(poll_write_stop(err, attached, camp, dl)),
         }
@@ -917,13 +917,14 @@ fn poll_write_stop(
             };
             PollStop::failed(attached, camp.clone(), msg)
         }
-        other => PollStop::Cli(Some(camp.id), other),
+        other => PollStop::Cli(Some(camp.id), false, other),
     }
 }
 
 enum PollStop {
+    AmbiguousStartTimeout(String),
     Stopped(Option<Uuid>, bool, Option<Box<WireCampaign>>, String),
-    Cli(Option<Uuid>, CliError),
+    Cli(Option<Uuid>, bool, CliError),
 }
 
 impl PollStop {

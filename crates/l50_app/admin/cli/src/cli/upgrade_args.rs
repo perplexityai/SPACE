@@ -35,7 +35,9 @@ pub(crate) struct RuntimeUpgradeCampaignArgs {
     /// Poll interval while watching campaign progress (e.g. `15s`, `0.5s`).
     #[arg(long, default_value = "15s")]
     pub(crate) poll_interval: SimpleDuration,
-    /// End-to-end timeout across all source campaigns (e.g. `60m`, `2h`).
+    /// End-to-end deadline for network calls and polling across all source
+    /// campaigns (e.g. `60m`, `2h`). Synchronous local state-file writes are
+    /// not interrupted and can hold the command and lock past the deadline.
     #[arg(long, default_value = "60m")]
     pub(crate) timeout: SimpleDuration,
     /// Consecutive zero-item scan polls allowed before failing closed on a
