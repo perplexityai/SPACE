@@ -1,3 +1,7 @@
+# Hand-written custom Bazel rules, aliases, and test targets (no Go/Rust packages
+# managed by Gazelle live under bazel/).
+# gazelle:ignore
+
 load("//bazel:protoc.bzl", "protoc_include_dir")
 
 alias(

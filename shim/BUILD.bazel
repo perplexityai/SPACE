@@ -2,12 +2,19 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 # gazelle:prefix github.com/perplexityai/SPACE/shim
 # gazelle:proto disable_global
+# gazelle:exclude env_contract_generated.go
 
 exports_files([
-    "env_contract_generated.go",
     "go.mod",
     "go.sum",
 ])
+
+genrule(
+    name = "generated_env_contract",
+    outs = ["env_contract_bazel_generated.go"],
+    cmd = "$(execpath //:env_contract_generator) > $@",
+    tools = ["//:env_contract_generator"],
+)
 
 filegroup(
     name = "testdata",
@@ -20,7 +27,7 @@ go_library(
     srcs = [
         "cgroup.go",
         "data_plane_proxy.go",
-        "env_contract_generated.go",
+        "env_contract_bazel_generated.go",
         "identity.go",
         "lifecycle.go",
         "main.go",

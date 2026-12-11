@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
 
-rust_binary(
+space_rust_binary(
     name = "space-nodemgr",
     srcs = [
         "src/guest_channel.rs",
@@ -35,7 +34,7 @@ rust_binary(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "space-nodemgr_test",
     srcs = [
         "src/guest_channel.rs",

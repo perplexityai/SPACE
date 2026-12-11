@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/active_requests.rs",
@@ -70,7 +69,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/active_requests.rs",
@@ -159,7 +158,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_client_transport_failure",
     srcs = ["tests/client_transport_failure.rs"],
     aliases = {
@@ -192,7 +191,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_retry",
     srcs = ["tests/retry.rs"],
     aliases = {

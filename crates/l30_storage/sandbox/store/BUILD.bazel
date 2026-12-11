@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/action_stamp.rs",
@@ -51,6 +50,7 @@ rust_library(
         "src/k8s_executions/retire.rs",
         "src/k8s_executions/runtime_attribution.rs",
         "src/k8s_executions/started_recovery.rs",
+        "src/k8s_executions/stopped_evacuation.rs",
         "src/k8s_executions/stopped_runtime_upgrade.rs",
         "src/k8s_executions/suspend.rs",
         "src/k8s_executions/suspended_reaper.rs",
@@ -175,7 +175,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/action_stamp.rs",
@@ -256,6 +256,8 @@ rust_test(
         "src/k8s_executions/runtime_attribution/tests.rs",
         "src/k8s_executions/started_recovery.rs",
         "src/k8s_executions/started_recovery/tests.rs",
+        "src/k8s_executions/stopped_evacuation.rs",
+        "src/k8s_executions/stopped_evacuation/tests.rs",
         "src/k8s_executions/stopped_runtime_upgrade.rs",
         "src/k8s_executions/stopped_runtime_upgrade/tests.rs",
         "src/k8s_executions/suspend.rs",

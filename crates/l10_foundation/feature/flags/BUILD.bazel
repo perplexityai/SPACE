@@ -1,7 +1,6 @@
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/client.rs",
@@ -45,7 +44,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/client.rs",
@@ -104,7 +103,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_flagd_end_to_end",
     srcs = ["tests/flagd_end_to_end.rs"],
     aliases = {
@@ -140,7 +139,7 @@ rust_test(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "integration_flagd_reference",
     srcs = ["tests/flagd_reference.rs"],
     aliases = {

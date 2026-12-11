@@ -1,8 +1,6 @@
-load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
-load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
-rust_library(
+space_rust_library(
     name = "lib",
     srcs = [
         "src/cache_ownership.rs",
@@ -254,7 +252,7 @@ rust_library(
     ],
 )
 
-rust_test(
+space_rust_test(
     name = "unit_test",
     srcs = [
         "src/cache_ownership.rs",
@@ -653,7 +651,7 @@ rust_test(
     ],
 )
 
-rust_binary(
+space_rust_binary(
     name = "example_firewall-reply-fixture",
     srcs = ["examples/firewall-reply-fixture.rs"],
     aliases = {
