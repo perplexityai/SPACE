@@ -7508,6 +7508,7 @@ dependencies = [
  "kube",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
+ "pplx-space-env-vars",
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",

@@ -812,7 +812,12 @@ message NodeResourceStatusResponse {
   CacheDiskStatus cache_disk = 1;
 }
 
-message NetworkPoolStatusRequest {}
+message NetworkPoolStatusRequest {
+  // Also measure node memory and fill `memory_admittable_sandboxes`. Reads
+  // every active sandbox's cgroup, so only node-ctl's capacity reconcile asks;
+  // the sbx-manager hot paths leave it unset.
+  bool include_memory_admission = 1;
+}
 
 message CloneCapabilitiesRequest {}
 message CloneCapabilitiesResponse {
@@ -844,6 +849,21 @@ message NetworkPoolStatusResponse {
   uint64 sandbox_guest_memory_max_mib = 17;
   uint64 sandbox_memory_headroom_mib = 18;
   uint64 sandbox_cgroup_total_memory_mib = 19;
+  // How many more sandboxes node memory admission would accept right now, by
+  // the same rule `Allocate` applies, each sized at `sandbox_cgroup_memory_mib`
+  // (the most `Allocate` charges a new sandbox) or the largest active lease
+  // if that is larger.
+  // Absent when node memory could not be read, or when the request did not
+  // ask. Node-ctl clamps the advertised network-slot capacity with it so
+  // kube-scheduler stops placing pods that memory admission would refuse.
+  optional uint32 memory_admittable_sandboxes = 20;
+  // Set when the request asked for `memory_admittable_sandboxes` and node
+  // memory or the lease table could not be read: an absent count with this
+  // set means "couldn't measure", and without it "doesn't measure". Node-ctl
+  // holds the capacity it advertised only on this signal; for a node-manager
+  // that sets neither (one that doesn't measure) it advertises
+  // `network_pool_max_slots`.
+  bool memory_admission_unreadable = 21;
 }
 
 message ListNetworkLeasesRequest {}

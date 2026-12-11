@@ -1010,12 +1010,65 @@ impl NodeManagerService {
         let counts = self.pool.counts().map_err(slot_store_status)?;
         let draining = self.pool.is_draining().map_err(slot_store_status)?;
         let config = self.pool.config();
+        let include_memory_admission = request.get_ref().include_memory_admission;
+        let memory_admittable_sandboxes = if include_memory_admission {
+            self.memory_admittable_new_sandboxes(config.max_slots).await
+        } else {
+            None
+        };
         Ok(Response::new(network_pool_status_response(
             &counts,
             draining,
             &config,
             self.sandbox_cgroup_config,
+            memory_admittable_sandboxes,
+            include_memory_admission && memory_admittable_sandboxes.is_none(),
         )))
+    }
+
+    /// How many more sandboxes memory admission would accept
+    /// now (see `MemoryAdmissionConfig::admittable_new_sandboxes`), at most
+    /// `max_slots`; `None` when node memory or the lease table can't be read,
+    /// reported as `memory_admission_unreadable` so node-ctl holds the
+    /// capacity it last advertised.
+    async fn memory_admittable_new_sandboxes(&self, max_slots: u32) -> Option<u32> {
+        let active_leases = match self.pool.active_memory_reservations() {
+            Ok(leases) => leases,
+            Err(error) => {
+                tracing::warn!(%error, "memory-admittable count: active lease read failed");
+                return None;
+            }
+        };
+        let observation = match self
+            .memory_admission_config
+            .observe_active_leases(&active_leases, &self.memory_admission_sources)
+            .await
+        {
+            Ok(observation) => observation,
+            Err(error) => {
+                tracing::warn!(%error, "memory-admittable count: node memory read failed");
+                return None;
+            }
+        };
+        // Count in units of the largest demand a new sandbox can bring:
+        // `Allocate` clamps each demand to the node's configured sandbox
+        // memory, so with that set every unit is the node's maximum sandbox
+        // size, whatever size is running here. A node of small sandboxes then
+        // advertises fewer slots than small creates would fill, but never a
+        // slot a maximum-size create would be refused on. An active lease
+        // above it (one admitted before the limit was lowered, or any lease
+        // on a node with no limit) raises the unit.
+        let reference_demand_mib = active_leases
+            .iter()
+            .map(|lease| lease.memory_reservation_mib)
+            .max()
+            .unwrap_or(0)
+            .max(self.sandbox_cgroup_config.memory_mib_or_default());
+        Some(self.memory_admission_config.admittable_new_sandboxes(
+            reference_demand_mib,
+            &observation,
+            max_slots,
+        ))
     }
 
     pub(super) async fn list_network_leases(

@@ -33,6 +33,7 @@ PAIRS: tuple[tuple[str, type], ...] = tuple(
         ("OrphanedSandboxLostControl", adapters.KindHarness),
         ("ReconcileQueueGcControl", adapters.KindHarness),
         ("UnansweredTemplateEvictionControl", adapters.KindHarness),
+        ("NodeMemoryAdmissionControl", adapters.KindHarness),
         ("NodeCtlFacetControl", adapters.KindHarness),
         ("TemplateBuildControl", adapters.KindHarness),
         ("SandboxNetworkIsolationControl", adapters.KindHarness),

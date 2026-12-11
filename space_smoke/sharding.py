@@ -90,6 +90,7 @@ _DURATION_SECONDS = {
         "local.gentle_drain_leaves_sandbox_resident": 29,
         "local.interrupted_suspend_keeps_only_copy_until_discard": 79,
         "local.leader_election_brownout_keeps_one_leader": 133,
+        "local.network_slots_clamp_to_node_memory": 280,
         "local.node_ctl_fence_refuses_and_reconciles": 10,
         "local.node_group_boundary_schedules": 150,
         "local.node_selector_extras_render_and_enforce": 63,

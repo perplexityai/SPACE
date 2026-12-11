@@ -15,6 +15,7 @@ futures-util = { workspace = true }
 k8s-openapi = { workspace = true, features = ["v1_32"] }
 kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls"] }
 pplx-space-common-grpc = { workspace = true }
+pplx-space-env-vars = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
