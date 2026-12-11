@@ -279,6 +279,7 @@ def run_one_test(
             argv.extend(selected_cases)
         argv.extend(extra_args)
     else:
+        argv.append("--include-ignored")
         if test_threads is not None:
             argv.append(f"--test-threads={test_threads}")
         if skip_cases:
