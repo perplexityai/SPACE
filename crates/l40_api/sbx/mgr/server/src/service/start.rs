@@ -1456,6 +1456,7 @@ impl SandboxManagerService {
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if expected_suspended_artifact.is_none()
             && sandbox.current_local_artifact_id.is_none()
+            && !crate::snapshot_restore::in_place_restage_incomplete(&local_snapshot_dir)
             && local_vmstate.exists()
         {
             let local_artifact_id = LocalArtifactId::new();
@@ -2030,6 +2031,31 @@ impl SandboxManagerService {
                 return Err(Status::failed_precondition(
                     "restore retry targets a different execution",
                 ));
+            }
+            if start_ctx
+                .restore_target
+                .expected_suspended_artifact()
+                .is_some()
+            {
+                let execution_matches = start_ctx
+                    .space_api_route_identity
+                    .execution_generation
+                    .is_some()
+                    && start_ctx.space_api_route_identity.execution_generation
+                        == sandbox.space_api_route_identity.execution_generation;
+                let attempt_matches = match (
+                    start_ctx.space_api_route_identity.activation_attempt_id,
+                    sandbox.space_api_route_identity.activation_attempt_id,
+                ) {
+                    (Some(req_id), Some(existing_id)) => req_id == existing_id,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !execution_matches || !attempt_matches {
+                    return Err(Status::failed_precondition(
+                        "pinned restore retry does not match the started runtime's restore execution identity",
+                    ));
+                }
             }
             tracing::info!(
                 sandbox_id = %sandbox.id,

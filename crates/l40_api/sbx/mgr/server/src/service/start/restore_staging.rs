@@ -31,6 +31,9 @@ pub(super) fn local_suspend_snapshot_materialized(
 ) -> bool {
     let sandbox_dir = cache_dir.join(sandbox_id);
     let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    if crate::snapshot_restore::in_place_restage_incomplete(&snapshot_dir) {
+        return false;
+    }
     let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
 
     let plaintext_snapshot =
@@ -256,6 +259,9 @@ pub(in crate::service) async fn finish_in_place_restore(
         }
         None
     };
+    crate::snapshot_restore::clear_in_place_restage_incomplete(&prepared.snapshot_dir).map_err(
+        |err| RestoreError::Other(format!("clear in-place restage marker failed: {err}")),
+    )?;
     Ok(RestoredSnapshotProvenance {
         preparation,
         storage_uri: Some(prepared.storage_uri),
