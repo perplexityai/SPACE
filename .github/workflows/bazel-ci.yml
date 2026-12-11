@@ -45,7 +45,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel run //:gazelle -- -mode=diff
+          bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
           bazel build --remote_download_toplevel \
             //crates/tools/archcheck:archcheck \
