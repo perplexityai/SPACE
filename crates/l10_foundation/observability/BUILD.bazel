@@ -173,3 +173,12 @@ exports_files(
     ["src/identity.rs"],
     visibility = ["//scripts/tests:__pkg__"],
 )
+
+exports_files(
+    [
+        "src/lib.rs",
+        "src/sink/otlp.rs",
+        "src/traces.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

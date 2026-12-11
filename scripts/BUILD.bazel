@@ -3,6 +3,7 @@ load("//bazel:rust.bzl", "space_rust_binary")
 exports_files(
     [
         "admin/prune_cluster_artifacts.py",
+        "benchmarks/README.md",
         "benchmarks/bench-sbx-balloon-summary.py",
         "benchmarks/bench-sbx-balloon.py",
         "benchmarks/bench-sbx-balloon.sh",
@@ -10,6 +11,7 @@ exports_files(
         "benchmarks/bench-sbx-xnode.py",
         "benchmarks/sbx_bench_common.py",
         "bootstrap-templates.sh",
+        "build-guide-docs.sh",
         "build-runtime-supervisor.sh",
         "build/agent-bundle.py",
         "build/install-agent-bundle.py",

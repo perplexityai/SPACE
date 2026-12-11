@@ -224,3 +224,10 @@ space_rust_test(
         "@crates//:tracing-0.1.44",
     ],
 )
+
+exports_files(
+    [
+        "src/installs/operations.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

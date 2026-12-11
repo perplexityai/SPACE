@@ -1,6 +1,7 @@
 exports_files(
     [
         "Dockerfile",
+        "README.md",
         "rootfs-builder.sh",
     ],
     visibility = ["//visibility:public"],
