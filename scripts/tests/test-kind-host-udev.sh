@@ -29,6 +29,14 @@ trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 status=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; status=1; }
 
+# Root reads every file, and CI runs this as root: rerun the whole test as
+# nobody first, so the unreadable-path cases run there too.
+if (( EUID == 0 )); then
+    setpriv --reuid=65534 --regid=65534 --clear-groups -- \
+        bash "$repo_root/scripts/tests/test-kind-host-udev.sh" \
+        || fail "the rerun as nobody failed"
+fi
+
 check() {
     local rc=0
     HOST_UDEV_MASK_ROOT="$1" bash "$script" --check >/dev/null 2>&1 || rc=$?
@@ -113,8 +121,6 @@ if (( EUID != 0 )); then
     rmdir "$root/etc/udev/rules.d"
     ln -s "$root/absent/rules.d" "$root/etc/udev/rules.d"
     expect 1 "$root" "active vendor rule below a dangling /etc/udev/rules.d link"
-else
-    echo "skip: unreadable-path cases need a user other than root" >&2
 fi
 
 # 3. The bring-up, against a stubbed check and sudo.
