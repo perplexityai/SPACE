@@ -308,11 +308,12 @@ class RuntimeUpgradeAssertions:
         """Both settings on, on the API and controller Deployments and their running pods."""
 
         standing = self._ensure_leases_and_preflight()
-        self._restore_env = self._scope.defer(
-            "restore the standing runtime-upgrade env",
-            lambda: self._control.restore_runtime_upgrade_env(*standing),
-            critical=True,
-        )
+        if self._restore_env is None:
+            self._restore_env = self._scope.defer(
+                "restore the standing runtime-upgrade env",
+                lambda: self._control.restore_runtime_upgrade_env(*standing),
+                critical=True,
+            )
         if self._wait_restored_workers is not None and self._restore_catalog is not None:
             self._scope.redefer(self._wait_restored_workers, self._restore_catalog)
         self._control.set_runtime_upgrade_env(
@@ -349,6 +350,16 @@ class RuntimeUpgradeAssertions:
                     "refusing a bench whose runtime environment policy already holds "
                     f"scenario state: default={snapshot.default_environment_ref!r}, "
                     f"states={conflicting_states}"
+                )
+            lagging = worker_enforces(
+                self._control.runtime_policy_nodes(),
+                snapshot.default_environment_ref,
+                allow_startup_only=True,
+            )
+            if lagging:
+                raise SmokeConfigurationError(
+                    "refusing a bench whose workers do not enforce the standing runtime policy "
+                    f"(default={snapshot.default_environment_ref!r}): lagging={lagging}"
                 )
             self._snapshot = snapshot
             self._wait_restored_workers = self._scope.defer(
