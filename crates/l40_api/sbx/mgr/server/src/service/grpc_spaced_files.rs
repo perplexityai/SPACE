@@ -451,15 +451,25 @@ impl SandboxManagerService {
         }
 
         if updates_resources {
-            let mut node_client = connect_node(&self.node_manager)
-                .await
-                .map_err(|e| Status::unavailable(format!("cannot connect to node-manager: {e}")))?;
+            let running_guest_memory_mib =
+                super::tail_support::sandbox_guest_memory_in(self.cache_root(), &sandbox.id)
+                    .map(|memory| memory.as_mib_floor());
             // The request names guest memory; node-manager takes the host
-            // cgroup limit, which launch sets to the guest's memory plus the
-            // node's headroom. Sending the guest's value would leave the VM
-            // no headroom.
+            // cgroup limit, which launch sets to the guest's memory plus
+            // headroom. When a live update repeats the running execution's
+            // guest memory, keep its existing cgroup limit so a headroom
+            // policy change during a rollout cannot turn a same-size update
+            // into a rejected decrease.
             let cgroup_memory_mib = match req.memory_mib {
+                Some(guest_memory_mib)
+                    if running_guest_memory_mib == Some(u64::from(guest_memory_mib)) =>
+                {
+                    None
+                }
                 Some(guest_memory_mib) => {
+                    let mut node_client = connect_node(&self.node_manager).await.map_err(|e| {
+                        Status::unavailable(format!("cannot connect to node-manager: {e}"))
+                    })?;
                     let policy = Self::node_sandbox_memory_policy(&mut node_client).await?;
                     let limit = self
                         .resolve_sandbox_memory_policy(guest_memory_mib, policy)
@@ -471,18 +481,23 @@ impl SandboxManagerService {
                 None => None,
             };
 
-            node_client
-                .update_cgroup(pplx_space_node_mgr_client::proto::UpdateCgroupRequest {
-                    execution_fence: sandbox.node_execution_fence(),
-                    sandbox_id: sandbox.id.clone(),
-                    vcpu_count: req.vcpu,
-                    memory_mib: cgroup_memory_mib,
-                    pids_max: req.pids_max,
-                })
-                .await
-                .map_err(|e| {
-                    Status::new(e.code(), format!("update cgroup failed: {}", e.message()))
+            if req.vcpu.is_some() || cgroup_memory_mib.is_some() || req.pids_max.is_some() {
+                let mut node_client = connect_node(&self.node_manager).await.map_err(|e| {
+                    Status::unavailable(format!("cannot connect to node-manager: {e}"))
                 })?;
+                node_client
+                    .update_cgroup(pplx_space_node_mgr_client::proto::UpdateCgroupRequest {
+                        execution_fence: sandbox.node_execution_fence(),
+                        sandbox_id: sandbox.id.clone(),
+                        vcpu_count: req.vcpu,
+                        memory_mib: cgroup_memory_mib,
+                        pids_max: req.pids_max,
+                    })
+                    .await
+                    .map_err(|e| {
+                        Status::new(e.code(), format!("update cgroup failed: {}", e.message()))
+                    })?;
+            }
         }
 
         Ok(Response::new(UpdateResponse {}))

@@ -1,6 +1,6 @@
 use super::*;
 use pplx_space_cgroup_v2::memory::CgroupMemoryLimit;
-use pplx_space_node_runtime_core::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+use pplx_space_node_runtime_core::cgroup::sandbox_memory_headroom_mib;
 
 #[test]
 fn samples_only_populated_cgroups_and_never_substitutes_zero_for_unreadable_memory() {
@@ -14,10 +14,11 @@ fn samples_only_populated_cgroups_and_never_substitutes_zero_for_unreadable_memo
     write("cgroup.events", "populated 1\nfrozen 1\n");
     write("memory.current", "987654321\n");
     write("memory.stat", "anon_thp 1024\nfile 5678\nanon 123456789\n");
-    let two_gib_limit = (2048 + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB) * 1024 * 1024;
+    let two_gib_limit = (2048 + sandbox_memory_headroom_mib(2048)) * 1024 * 1024;
+    let over_two_gib_limit = (2049 + sandbox_memory_headroom_mib(2049)) * 1024 * 1024;
     for (limit, bucket) in [
         (two_gib_limit, CgroupLimitBucket::UpTo2Gib),
-        (two_gib_limit + 1, CgroupLimitBucket::UpTo4Gib),
+        (over_two_gib_limit, CgroupLimitBucket::UpTo4Gib),
     ] {
         write("memory.max", &format!("{limit}\n"));
         let sample = read_sample(root).expect("populated cgroup is sampled");

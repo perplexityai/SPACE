@@ -474,7 +474,11 @@ pub(super) struct NodeSandboxMemoryPolicy {
 
 impl NodeSandboxMemoryPolicy {
     pub(super) fn cgroup_memory_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
-        (u64::from(guest_memory_mib) + self.headroom_mib).min(self.cgroup_memory_mib)
+        let guest_mib = u64::from(guest_memory_mib);
+        let headroom_mib =
+            pplx_space_node_runtime_core::cgroup::sandbox_memory_headroom_mib(guest_mib)
+                .min(self.headroom_mib);
+        (guest_mib + headroom_mib).min(self.cgroup_memory_mib)
     }
 }
 
@@ -888,13 +892,15 @@ impl SandboxManagerService {
         let effective_memory_mib = requested_memory_mib
             .min(sandbox_config_cap)
             .min(node_memory_policy.guest_memory_max_mib);
+        let cgroup_memory_mib =
+            node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib);
         ResolvedSandboxMemoryPolicy {
             requested_memory_mib,
             effective_memory_mib,
-            cgroup_memory_mib: node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib),
+            cgroup_memory_mib,
             guest_memory_max_mib: node_memory_policy.guest_memory_max_mib,
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
-            memory_headroom_mib: node_memory_policy.headroom_mib,
+            memory_headroom_mib: cgroup_memory_mib.saturating_sub(u64::from(effective_memory_mib)),
         }
     }
 

@@ -477,14 +477,13 @@ fn resolve_sandbox_cgroup_config(
     if config.vcpu_count == Some(0) {
         return Err(RunNodeMgrError::SandboxCgroupVcpuCountZero);
     }
-    if let Some(memory_mib) = config.memory_mib {
-        let headroom_mib = crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
-        if memory_mib <= headroom_mib {
-            return Err(RunNodeMgrError::SandboxCgroupMemoryBelowHeadroom {
-                memory_mib,
-                headroom_mib,
-            });
-        }
+    if let Some(memory_mib) = config.memory_mib
+        && crate::cgroup::sandbox_guest_memory_max_mib(memory_mib).unwrap_or(0) == 0
+    {
+        return Err(RunNodeMgrError::SandboxCgroupMemoryBelowHeadroom {
+            memory_mib,
+            headroom_mib: crate::cgroup::sandbox_memory_headroom_mib(1),
+        });
     }
     Ok(config)
 }
@@ -716,11 +715,10 @@ pub async fn run(
     // Host-cgroup writes happen only after we hold the mutex: two coexisting
     // instances would otherwise clobber each other's parent cgroup limits.
     let sandbox_memory_mib = sandbox_cgroup_config.memory_mib_or_default();
-    let sandbox_memory_headroom_mib = crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
-    if sandbox_memory_mib <= sandbox_memory_headroom_mib {
+    if crate::cgroup::sandbox_guest_memory_max_mib(sandbox_memory_mib).unwrap_or(0) == 0 {
         return Err(RunNodeMgrError::InvalidSandboxCgroupMemory {
             memory_mib: sandbox_memory_mib,
-            headroom_mib: sandbox_memory_headroom_mib,
+            headroom_mib: crate::cgroup::sandbox_memory_headroom_mib(1),
         });
     }
     let parent_cpu_reserved_count = crate::cgroup::default_parent_cpu_reserved_count();
@@ -866,7 +864,7 @@ pub async fn run(
             .memory_mib
             .map_or_else(|| "-".to_string(), |value| value.to_string());
         let sandbox_guest_memory_max_mib = sandbox_cgroup_config.guest_memory_max_mib();
-        let sandbox_memory_headroom_mib = crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+        let sandbox_memory_headroom_mib = sandbox_cgroup_config.memory_headroom_mib();
 
         let listener = pplx_space_unix_socket_bind::bind_unix_socket(
             &cli.socket_path,
