@@ -6,13 +6,19 @@ use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TICK: Duration = Duration::from_secs(300);
 const DEFAULT_GRACE: Duration = Duration::from_secs(3600);
-const DEFAULT_MAX_RECORDS_PER_TICK: u32 = 5_000;
+const DEFAULT_MAX_RECORDS_PER_BATCH: u32 = 5_000;
+/// Native API traffic creates a data-plane session per command/process, so
+/// expired sessions can arrive faster than one batch per tick removes them.
+/// A tick keeps deleting while its batches come back full, up to this many,
+/// which bounds a tick's work at 100,000 sessions.
+const DEFAULT_MAX_BATCHES_PER_TICK: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilerConfig {
     pub tick: Duration,
     pub grace: Duration,
-    pub max_records_per_tick: u32,
+    pub max_records_per_batch: u32,
+    pub max_batches_per_tick: u32,
 }
 
 impl Default for ReconcilerConfig {
@@ -20,7 +26,8 @@ impl Default for ReconcilerConfig {
         Self {
             tick: DEFAULT_TICK,
             grace: DEFAULT_GRACE,
-            max_records_per_tick: DEFAULT_MAX_RECORDS_PER_TICK,
+            max_records_per_batch: DEFAULT_MAX_RECORDS_PER_BATCH,
+            max_batches_per_tick: DEFAULT_MAX_BATCHES_PER_TICK,
         }
     }
 }
@@ -34,6 +41,12 @@ impl ReconcilerConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TickReport {
     pub sessions_deleted: u64,
+}
+
+impl TickReport {
+    fn add(&mut self, batch: Self) {
+        self.sessions_deleted = self.sessions_deleted.saturating_add(batch.sessions_deleted);
+    }
 }
 
 pub trait RetentionSink: Send + Sync + 'static {
@@ -89,11 +102,22 @@ where
         Self { config, sink }
     }
 
+    /// Delete expired sessions one batch at a time until a batch comes back
+    /// short of `max_records_per_batch` or the tick has run
+    /// `max_batches_per_tick`. Whatever is left waits for the next tick.
     pub async fn tick(&self) -> Result<TickReport, DbError> {
-        let report = self
-            .sink
-            .gc_expired_sessions(self.config.grace, self.config.max_records_per_tick)
-            .await?;
+        let batch_size = u64::from(self.config.max_records_per_batch);
+        let mut report = TickReport::default();
+        for _ in 0..self.config.max_batches_per_tick {
+            let batch = self
+                .sink
+                .gc_expired_sessions(self.config.grace, self.config.max_records_per_batch)
+                .await?;
+            report.add(batch);
+            if batch.sessions_deleted < batch_size {
+                break;
+            }
+        }
         if report.sessions_deleted > 0 {
             crate::metrics::data_plane::session_retention_deleted(report.sessions_deleted);
             tracing::info!(
@@ -112,7 +136,8 @@ where
     tracing::info!(
         tick_secs = config.tick.as_secs(),
         grace_secs = config.grace.as_secs(),
-        max_records_per_tick = config.max_records_per_tick,
+        max_records_per_batch = config.max_records_per_batch,
+        max_batches_per_tick = config.max_batches_per_tick,
         "starting data-plane-session-retention reconciler"
     );
 
