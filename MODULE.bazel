@@ -249,7 +249,7 @@ use_repo(pip, "pip")
 
 crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 crate.from_cargo(
-    name = "crates",
+    name = "space_crates",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
     platform_triples = [
@@ -266,7 +266,7 @@ crate.annotation(
     crate = "aws-lc-sys",
     patch_args = ["-p1"],
     patches = ["//bazel/patches:aws-lc-sys-msvc-trimfile.patch"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 
 # Avoid embedding a sandbox-specific CARGO_MANIFEST_DIR path in the compiled build script.
@@ -274,30 +274,31 @@ crate.annotation(
     crate = "libsqlite3-sys",
     patch_args = ["-p1"],
     patches = ["//bazel/patches:sqlite-build-script.patch"],
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
 crate.annotation(
     build_script_data = ["//bazel:protoc_include_dir"],
     build_script_env = {
-        "PROTOC": "$(execpath @@//bazel:protoc)",
-        "PROTOC_INCLUDE": "$(execpath @@//bazel:protoc_include_dir)",
+        "PROTOC": "$${pwd}/$(PROTOC)",
+        "PROTOC_INCLUDE": "$${pwd}/$(PROTOC_INCLUDE)",
     },
+    build_script_toolchains = ["//bazel:protoc_vars"],
     build_script_tools = ["//bazel:protoc"],
     crate = "open-feature-flagd",
-    repositories = ["crates"],
+    repositories = ["space_crates"],
 )
-use_repo(crate, "crates")
+use_repo(crate, crates = "space_crates")
 
 include("//bazel:crates.MODULE.bazel")
 
-go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")
 go_sdk.nogo(
     includes = ["//shim:__subpackages__"],
     nogo = "@rules_go//:tools_nogo",
 )
 
-go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
 go_deps.from_file(go_mod = "//shim:go.mod")
 go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(

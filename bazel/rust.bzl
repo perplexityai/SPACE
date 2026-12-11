@@ -1,9 +1,12 @@
 """SPACE Rust compilation macros with per-target error policy checks."""
 
+load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
 load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+
+_REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
 _LIBRARY_ROOTS = (
     "crates/l10_foundation/",
@@ -118,13 +121,29 @@ def _emit_error_policy_test(name, visibility, srcs):
         visibility = visibility,
     )
 
+def _prefix_manifest_dir(env):
+    if not _REPO_ROOT or type(env) != "dict":
+        return env
+    manifest_dir = env.get("CARGO_MANIFEST_DIR")
+    if not manifest_dir or manifest_dir.startswith("/") or manifest_dir.startswith(_REPO_ROOT + "/"):
+        return env
+    updated = dict(env)
+    updated["CARGO_MANIFEST_DIR"] = _REPO_ROOT + "/" + manifest_dir
+    return updated
+
+def _with_manifest_dir(kwargs, attr_name):
+    if attr_name in kwargs:
+        kwargs = dict(kwargs)
+        kwargs[attr_name] = _prefix_manifest_dir(kwargs[attr_name])
+    return kwargs
+
 def _library_impl(name, visibility, srcs, **kwargs):
     _emit_error_policy_test(name, visibility, srcs)
     _rust_library(
         name = name,
         visibility = visibility,
         srcs = srcs,
-        **kwargs
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 def _binary_impl(name, visibility, srcs, **kwargs):
@@ -133,14 +152,14 @@ def _binary_impl(name, visibility, srcs, **kwargs):
         name = name,
         visibility = visibility,
         srcs = srcs,
-        **kwargs
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 def _test_impl(name, visibility, **kwargs):
     _rust_test(
         name = name,
         visibility = visibility,
-        **kwargs
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 space_rust_library = macro(
@@ -172,5 +191,14 @@ def space_rust_proc_macro(name, srcs, visibility = None, **kwargs):
         name = name,
         srcs = srcs,
         visibility = visibility,
-        **kwargs
+        **_with_manifest_dir(kwargs, "rustc_env")
+    )
+
+# @rules_rs//rs:cargo_build_script.bzl exports a Starlark wrapper function
+# rather than a rule, so it cannot supply inherit_attrs to a symbolic macro.
+def space_cargo_build_script(name, visibility = None, **kwargs):
+    _cargo_build_script(
+        name = name,
+        visibility = visibility,
+        **_with_manifest_dir(kwargs, "build_script_env")
     )

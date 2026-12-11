@@ -25,3 +25,27 @@ protoc_include_dir = rule(
         ),
     },
 )
+
+def _protoc_vars_impl(ctx):
+    return [
+        platform_common.TemplateVariableInfo({
+            "PROTOC": ctx.executable.protoc.path,
+            "PROTOC_INCLUDE": ctx.file.include_dir.path,
+        }),
+    ]
+
+protoc_vars = rule(
+    implementation = _protoc_vars_impl,
+    attrs = {
+        "include_dir": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "protoc": attr.label(
+            allow_single_file = True,
+            cfg = "exec",
+            executable = True,
+            mandatory = True,
+        ),
+    },
+)

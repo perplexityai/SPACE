@@ -11,6 +11,7 @@ load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 # gazelle:rust_crate_catalog bazel/crates_catalog.json
 # gazelle:rust_visibility //visibility:public
 # gazelle:resolve rs windows_sys @crates//:windows-sys-0.61.2
+# gazelle:map_kind cargo_build_script space_cargo_build_script //bazel:rust.bzl
 # gazelle:map_kind rust_library space_rust_library //bazel:rust.bzl
 # gazelle:map_kind rust_binary space_rust_binary //bazel:rust.bzl
 # gazelle:map_kind rust_proc_macro space_rust_proc_macro //bazel:rust.bzl

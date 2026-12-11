@@ -2,7 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
-load("//bazel:protoc.bzl", "protoc_include_dir")
+load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:windows_guest.bzl",
     "windows_guest_clippy",
@@ -25,6 +25,13 @@ alias(
 protoc_include_dir(
     name = "protoc_include_dir",
     srcs = ["@protoc_linux_x86_64//:includes"],
+    visibility = ["//visibility:public"],
+)
+
+protoc_vars(
+    name = "protoc_vars",
+    include_dir = ":protoc_include_dir",
+    protoc = ":protoc",
     visibility = ["//visibility:public"],
 )
 

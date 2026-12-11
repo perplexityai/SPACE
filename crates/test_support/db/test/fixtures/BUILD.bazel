@@ -1,7 +1,6 @@
-load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
-load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_cargo_build_script", "space_rust_binary", "space_rust_library", "space_rust_test")
 
-cargo_build_script(
+space_cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
     build_script_env = {
