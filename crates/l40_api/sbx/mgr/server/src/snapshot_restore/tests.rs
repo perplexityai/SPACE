@@ -2024,9 +2024,14 @@ fn only_the_artifact_pin_refusals_are_classified_as_permanent() {
         expected: LocalArtifactId::new(),
         staged: None,
     };
+    let suspend_unsuitable = RestoreError::SuspendedRestoreArtifactUnsuitable {
+        expected: LocalArtifactId::new(),
+        kind: Some(ArtifactKind::Disk),
+    };
     assert!(unsuitable.is_artifact_pin_refusal());
     assert!(mismatch.is_artifact_pin_refusal());
     assert!(suspend_mismatch.is_artifact_pin_refusal());
+    assert!(suspend_unsuitable.is_artifact_pin_refusal());
     assert!(!RestoreError::MissingSandboxOwnershipMetadata.is_artifact_pin_refusal());
 }
 
@@ -2333,4 +2338,22 @@ fn suspend_snapshot_location_refusals_keep_their_meaning() {
         suspend_snapshot_location_error(sandbox, &tonic::Status::unavailable("blip")),
         RestoreError::Other(_)
     ));
+}
+#[test]
+fn validate_suspended_restore_pin_rejects_disk_only_sidecar_as_unsuitable() {
+    let expected = LocalArtifactId::new();
+    let mut meta = meta_with_diff_format(Some("btrfs-send-v1"));
+    meta.local_artifact_id = Some(expected);
+    meta.artifact_kind = Some(ArtifactKind::Disk);
+
+    let err = validate_suspended_restore_pin(&meta, Some(expected))
+        .expect_err("a Disk sidecar must be rejected for a suspended restore");
+    assert!(matches!(
+        err,
+        RestoreError::SuspendedRestoreArtifactUnsuitable {
+            expected: got,
+            kind: Some(ArtifactKind::Disk),
+        } if got == expected
+    ));
+    assert!(err.is_artifact_pin_refusal());
 }
