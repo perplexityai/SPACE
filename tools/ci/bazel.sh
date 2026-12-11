@@ -23,6 +23,10 @@ case "$command" in
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
+    # Read-only shadow jobs (such as guest-kernel) set BB_READ_ONLY=1 to use
+    # BB_RO_KEY without expanding `environment: ci` / `secrets.BB_RW_KEY`
+    # credential scope; the primary `bazel` job omits BB_READ_ONLY so main CI
+    # continues to strictly require BB_RW_KEY.
     if [[ "${BB_READ_ONLY:-0}" != 1 &&
           "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&

@@ -21,6 +21,7 @@ set -euo pipefail
 } | sha256sum | cut -c1-16 > "$@"
 """,
     local = True,
+    tags = ["no-cache"],
     visibility = ["//visibility:public"],
 )
 
