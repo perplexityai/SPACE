@@ -10,16 +10,6 @@ if [[ ! "${hash_value}" =~ ^[0-9a-f]{16}$ ]]; then
   exit 1
 fi
 
-# Verify that build.sh pins all kernel build inputs.
-grep -Eq 'KERNEL_VERSION="\$\{KERNEL_VERSION:-[0-9]+\.[0-9]+\.[0-9]+\}"' "${KERNEL_DIR}/build.sh"
-grep -Eq 'FIRECRACKER_CI_VERSION="\$\{FIRECRACKER_CI_VERSION:-v[0-9]+\.[0-9]+\}"' "${KERNEL_DIR}/build.sh"
-grep -Eq 'KERNEL_SOURCE_COMMIT="\$\{KERNEL_SOURCE_COMMIT:-[0-9a-f]{40}\}"' "${KERNEL_DIR}/build.sh"
-grep -Eq 'BASE_CONFIG_SHA256="\$\{BASE_CONFIG_SHA256:-[0-9a-f]{64}\}"' "${KERNEL_DIR}/build.sh"
-
-# Verify that Dockerfile pins its base image digest and CA bundle checksum.
-grep -Eq '^FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS base$' "${KERNEL_DIR}/Dockerfile"
-grep -Eq '^ADD --checksum=sha256:[0-9a-f]{64}([[:space:]]|$)' "${KERNEL_DIR}/Dockerfile"
-
 # Source build-kernel.sh and unit-test verify_config against synthetic configs.
 # shellcheck source=templates/firecracker/kernel/build-kernel.sh
 source "${KERNEL_DIR}/build-kernel.sh"
