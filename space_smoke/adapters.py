@@ -24,8 +24,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -11168,6 +11167,7 @@ class KindHarness:
         name = self._public_api_deployment()
         with self._fast_rollout(name, api_lease):
             self._set_deployment_env(name, api, timeout=240)
+        self._renew_runtime_upgrade_leases("a runtime-upgrade controller env write")
         self._set_deployment_env(self._controller_deployment(), controller, timeout=180)
         self.wait_public_api_ready(timeout=240)
 
