@@ -286,7 +286,10 @@ _WORKSPACE_CRATE_SOURCES = [
 filegroup(
     name = "workspace_crate_sources",
     srcs = _WORKSPACE_CRATE_SOURCES,
-    visibility = ["//scripts/tests:__pkg__"],
+    visibility = [
+        "//bazel:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
 )
 
 filegroup(
