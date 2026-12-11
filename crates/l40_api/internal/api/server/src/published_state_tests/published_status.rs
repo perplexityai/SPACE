@@ -15,6 +15,7 @@ use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_LOCAL_SUSPEND_KEY,
 };
@@ -455,5 +456,154 @@ async fn suspended_projection_reads_every_ascii_spelling_of_suspended() -> TestR
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// `release_completed_activations`: completing a `started` or `paused`
+/// activation clears a stopped `disk` artifact pin so the cluster row matches
+/// the node's cold-boot clear (`action_stamp::stamp_started_after_start`),
+/// while preserving `full` suspend pins and `created` materializations.
+#[tokio::test(flavor = "current_thread")]
+async fn activation_completion_clears_disk_artifact_pin_on_started_or_paused_and_keeps_full_pin()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+
+    for (initial_lifecycle, target, kind, origin, should_clear) in [
+        (
+            "stopped",
+            "started",
+            ArtifactKind::Disk,
+            ArtifactOrigin::Stop,
+            true,
+        ),
+        (
+            "stopped",
+            "paused",
+            ArtifactKind::Disk,
+            ArtifactOrigin::Stop,
+            true,
+        ),
+        (
+            "restoring",
+            "started",
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            false,
+        ),
+        (
+            "created",
+            "created",
+            ArtifactKind::Disk,
+            ArtifactOrigin::Stop,
+            false,
+        ),
+    ] {
+        let sandbox_id = insert_running(pool, node_id, initial_lifecycle).await?;
+        let artifact_id = LocalArtifactId::new();
+        let mut tx = Db::from(pool.clone()).begin().await?;
+        pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+            &mut tx,
+            sandbox_id,
+            Some((artifact_id, kind)),
+            origin,
+        )
+        .await?;
+        tx.commit().await?;
+
+        let attempt = Uuid::now_v7();
+        set_activation_attempt(pool, sandbox_id, attempt, target).await?;
+        let report = with_receipt(
+            published_sandbox_state(sandbox_id, target),
+            "activation_completed",
+            target,
+            attempt,
+            "",
+        );
+        publish(pool, node_id, report).await?;
+
+        let row = pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?;
+        assert_eq!(
+            (
+                row.lifecycle.as_str(),
+                activation_attempt(pool, sandbox_id).await?
+            ),
+            (target, None)
+        );
+        let got = row
+            .current_local_artifact_id
+            .zip(row.current_local_artifact_kind.as_deref())
+            .zip(row.current_local_artifact_origin.as_deref());
+        let expected = (!should_clear).then_some(((artifact_id, kind.as_str()), origin.as_str()));
+        assert_eq!(got, expected, "target {target} from {initial_lifecycle}");
+    }
+    Ok(())
+}
+
+/// A node-reported observed policy that carries a forward rule is not stored;
+/// the sandbox's lifecycle still publishes. A rule-free policy is the control.
+#[tokio::test(flavor = "current_thread")]
+async fn an_observed_policy_with_forward_rules_is_not_stored() -> TestResult {
+    let db = pg_test_db().await?;
+    let node_id = ready_node(&db.pool).await?;
+    let stored_policy = |sandbox_id: SandboxId| {
+        let pool = db.pool.clone();
+        async move {
+            pplx_space_sandbox_teardown::test_support::facet_status(
+                &pool,
+                node_id,
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+                &format!("sandbox:{}", sandbox_id.as_uuid()),
+            )
+            .await
+            .map(|status| status.and_then(|status| status.observed_payload))
+        }
+    };
+    let observed = |sandbox_id: SandboxId, policy: &pplx_space_net_common::NetworkPolicyV1| {
+        PublishedSandboxState {
+            observed_network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+                policy,
+            )),
+            observed_network_policy_generation: 1,
+            ..published_sandbox_state(sandbox_id, "running")
+        }
+    };
+
+    let rule_free = insert_running(&db.pool, node_id, "running").await?;
+    publish(
+        &db.pool,
+        node_id,
+        observed(
+            rule_free,
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        ),
+    )
+    .await?;
+    assert!(stored_policy(rule_free).await?.is_some());
+
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+    let sandbox_id = insert_running(&db.pool, node_id, "running").await?;
+    publish(&db.pool, node_id, observed(sandbox_id, &forwarding)).await?;
+    assert_eq!(stored_policy(sandbox_id).await?, None);
+    assert_eq!(
+        observed_status(&db.pool, sandbox_id).await?.as_deref(),
+        Some("running")
+    );
     Ok(())
 }

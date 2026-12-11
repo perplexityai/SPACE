@@ -8,7 +8,7 @@
 //! statement here should need; a bare `SubstrateError::Failed` on a database
 //! result is a call site that will report a lost lock race as permanent.
 //!
-//! Two deliberate departures remain: `persist_pod_node_placement_after_pod_exists`
+//! Two deliberate departures remain: `persist_fenced_pod_node_placement`
 //! demotes a contention error to `Failed` where a retry would duplicate the
 //! execution (`SubstrateError::demoted_after_side_effect`), and best-effort
 //! statements, such as releasing a finished activation, log their error
@@ -51,7 +51,13 @@ mod environment_placement;
 mod execution_rows;
 mod node_inventory;
 mod pod_placement;
+pub(super) use pod_placement::{
+    ExpectedExecutionPod, ExpectedPodFence, FencedPodMetadataOutcome,
+    sandbox_allows_fenced_node_placement,
+};
 mod pod_tracking;
+pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
+pub(super) use pod_tracking::{REVOKED_POD_TTL, is_non_terminal_lc};
 mod pool_template_lock;
 mod restore_lease;
 mod restore_source;
@@ -61,9 +67,20 @@ mod restore_dispatch_fence;
 pub(crate) use restore_dispatch_fence::RestoreDispatch;
 mod runtime_upgrade;
 mod started_recovery;
+mod stopped_evacuation;
 mod suspend;
 
+pub(super) use activation_fence::{
+    RecordedRuntimeUpgrade, StoppedRuntimeUpgradeClaim, StoppedUpgradeRecord,
+};
+pub(super) use restore_lease::{
+    is_memory_drop_in_progress, memory_drop_in_progress, memory_dropped_restore_pending,
+};
 pub(super) use restore_source::RestoreSnapshotChoice;
+pub use stopped_evacuation::{LeftoverStoppedUpgrade, StoppedEvacuationOpening};
+
+type RevTs = time::OffsetDateTime;
+type RevMap = HashMap<(SandboxId, i64, String), (RevTs, RevTs, std::time::Instant)>;
 
 #[derive(Clone)]
 pub(super) struct K8sStore {
@@ -73,10 +90,15 @@ pub(super) struct K8sStore {
     attribution: pplx_space_substrate::ActivationClientAttribution,
     /// Off, user restores write no dispatch fence and claims take none over.
     restore_dispatch_fence: super::RestoreDispatchFence,
+    pub(super) revoked_pods: std::sync::Arc<std::sync::Mutex<RevMap>>,
+    #[cfg(test)]
+    pub(super) revoked_cleanup_notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(super) revoked_cleanup_max_delay: Option<std::time::Duration>,
 }
 
 /// Where a sandbox's pod landed. Groups the identity columns
-/// [`K8sStore::persist_pod_node_placement_after_pod_exists`] writes so adding
+/// [`K8sStore::persist_fenced_pod_node_placement`] writes so adding
 /// the retry disposition keeps its signature under clippy's
 /// `too_many_arguments` ceiling, as `PodProxyWaitTarget` does for the
 /// proxy-reachability wait.
@@ -359,13 +381,33 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) pod_ip: Option<String>,
     pub(super) k8s_node_name: Option<String>,
     pub(super) current_node_id: Option<NodeId>,
+    pub(super) pod_node_placed: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) lifecycle: String,
     pub(super) create_age_expired: bool,
+    pub(super) updated_at: time::OffsetDateTime,
     pub(super) activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
+    /// Whether this execution records a stay-stopped runtime upgrade.
+    pub(super) records_stopped_runtime_upgrade: bool,
+}
+
+impl ActiveExecutionStatusRow {
+    pub(super) fn pod_fence(&self) -> ExpectedPodFence<'_> {
+        ExpectedPodFence(
+            self.pod_uid.as_ref().map(PodUid::as_str),
+            Some(self.updated_at),
+        )
+    }
+
+    pub(super) fn placed_worker_node(&self) -> Option<String> {
+        let node_name = self.k8s_node_name.as_deref()?;
+        let expected_id = super::space_k8s_node_id(node_name, NodeRole::Worker.as_str());
+        (self.pod_node_placed && self.current_node_id == Some(expected_id))
+            .then(|| node_name.to_owned())
+    }
 }
 
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
@@ -391,12 +433,15 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             pod_ip: status.pod_ip,
             k8s_node_name: status.k8s_node_name,
             current_node_id: status.current_node_id,
+            pod_node_placed: status.pod_node_placed,
             state,
             lifecycle: status.lifecycle,
             create_age_expired: status.create_age_expired,
+            updated_at: status.updated_at,
             activation_attempt_id: status.activation_attempt_id,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
+            records_stopped_runtime_upgrade: status.records_stopped_runtime_upgrade,
         })
     }
 }
@@ -446,9 +491,11 @@ impl ReconciledActivationFence {
 pub(super) struct SandboxExecutionRow {
     pub(super) generation: i64,
     pub(super) pod_name: String,
+    pub(super) pod_uid: Option<String>,
     pub(super) pod_materialized: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) create_age_expired: bool,
+    pub(super) updated_at: time::OffsetDateTime,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
 }
@@ -467,13 +514,13 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
         let pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord {
             generation,
             pod_name,
-            pod_uid: _,
+            pod_uid,
             pod_materialized,
             state,
             create_age_expired,
+            updated_at,
             activation_attempt_id,
             route_activation_id,
-            updated_at: _,
         } = record;
         let state =
             ActiveExecutionState::try_from(state).map_err(|error| RowDecodeError::Column {
@@ -483,9 +530,11 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
         Ok(Self {
             generation,
             pod_name,
+            pod_uid,
             pod_materialized,
             state,
             create_age_expired,
+            updated_at,
             activation_attempt_id,
             route_activation_id,
         })
@@ -496,6 +545,10 @@ impl SandboxExecutionRow {
     pub(super) fn bootstrap_route_activation_id(&self) -> Option<SandboxActivationAttemptId> {
         // Published route wins; the operation is a fallback only for legacy rows.
         self.route_activation_id.or(self.activation_attempt_id)
+    }
+
+    pub(super) fn pod_fence(&self) -> ExpectedPodFence<'_> {
+        ExpectedPodFence(self.pod_uid.as_deref(), Some(self.updated_at))
     }
 }
 
@@ -772,11 +825,19 @@ pub(super) enum UserRestoreObservation {
         pod_ip: String,
     },
     /// A restore owner still holds the lease (or is mid-completion); keep
-    /// polling.
-    InFlight { lease_remaining: Duration },
+    /// polling. `memory_drop_sealed` is true when a control-plane memory drop
+    /// holds the lease on a `suspended` row rather than an active restore.
+    InFlight {
+        lease_remaining: Duration,
+        memory_drop_sealed: bool,
+    },
     /// No live lease guards the row; the caller may retry its own claim and
     /// let the claim CAS adjudicate the current lifecycle.
     Claimable,
+    /// A memory drop parked the row back on `suspended` with a durable disk
+    /// artifact (`pplx_space_sandbox_store::memory_drop`), and no restore path
+    /// boots a disk-only suspended sandbox yet.
+    MemoryDropped,
     /// The row reached `started` without a routable execution and no lease
     /// is live — the started-without-restore-context shape. Neither joining
     /// nor claiming can converge it; callers must not drive a fresh pod.
@@ -900,6 +961,11 @@ impl K8sStore {
             namespace,
             attribution,
             restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
+            revoked_pods: Default::default(),
+            #[cfg(test)]
+            revoked_cleanup_notify: Default::default(),
+            #[cfg(test)]
+            revoked_cleanup_max_delay: None,
         }
     }
 

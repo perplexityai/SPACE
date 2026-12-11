@@ -1,0 +1,47 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_fs_verity",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:serde-1.0.229",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_fs_verity",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:serde-1.0.229",
+        "@crates//:sha2-0.11.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

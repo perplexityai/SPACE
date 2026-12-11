@@ -790,9 +790,11 @@ async fn every_pod_build_path_renders_the_environment() {
     let execution = SandboxExecutionRow {
         generation: 1,
         pod_name: "space-sbx-env-g1".to_string(),
+        pod_uid: None,
         pod_materialized: false,
         state: ActiveExecutionState::Creating,
         create_age_expired: false,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
         route_activation_id: None,
     };
@@ -1398,9 +1400,11 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
     let execution = SandboxExecutionRow {
         generation: 2,
         pod_name: "space-sbx-upgrade-shortlist-g2".to_string(),
+        pod_uid: None,
         pod_materialized: false,
         state: ActiveExecutionState::Creating,
         create_age_expired: false,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
         route_activation_id: None,
     };

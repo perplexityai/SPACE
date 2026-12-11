@@ -1,0 +1,20 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "gateway",
+    srcs = [
+        "gateway.pb.go",
+        "gateway_grpc.pb.go",
+    ],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//shim/proto/net/policy/v1:policy",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//reflect/protoreflect",
+        "@org_golang_google_protobuf//runtime/protoimpl",
+        "@org_golang_google_protobuf//types/known/emptypb",
+    ],
+)

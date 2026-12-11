@@ -296,6 +296,8 @@ struct ConnectSuspendRaceFixture {
 struct MissingPodSuspendFixture {
     app: axum::Router,
     sandbox_id: SandboxId,
+    current_snapshot_id: SnapshotId,
+    current_artifact_id: Uuid,
     storage_uri: &'static str,
     app_state: KubernetesAppStateFixture,
 }
@@ -640,6 +642,8 @@ async fn missing_pod_suspend_fixture(
     Ok(MissingPodSuspendFixture {
         app,
         sandbox_id,
+        current_snapshot_id,
+        current_artifact_id,
         storage_uri,
         app_state,
     })
@@ -2955,6 +2959,23 @@ fn e2b_full_network_policy_translation() {
     }
 }
 
+/// ECW refuses a forward rule while translating, before the create looks up
+/// the template or materializes its owner.
+#[test]
+fn e2b_network_policy_with_forward_rules_is_refused_at_translation() {
+    let mut request = base_create_request();
+    request.metadata.insert(
+        "network.policy".into(),
+        serde_json::to_string(&crate::test_support::policy_with_egress_forward_rule()).unwrap(),
+    );
+    let error = translate_create_request(request).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> TestResult {
     use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
@@ -4947,24 +4968,36 @@ async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() 
 
 #[cfg(feature = "kubernetes")]
 #[rstest]
+#[case::same_artifact_retry(true)]
+#[case::distinct_newer_capture(false)]
 #[tokio::test(flavor = "current_thread")]
 async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attempt(
+    #[case] same_artifact: bool,
     #[future] missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
+    use pplx_space_snapshot_test_fixtures::{DbTime, aged::date_snapshot};
 
     // Arrange.
     let fixture = missing_pod_suspend_fixture.await?;
-    // A later upload attempt, which failed.
+    let t = DbTime::Ago(Duration::from_secs(5));
+    date_snapshot(&fixture.app_state.pool, fixture.current_snapshot_id, t).await?;
+    // A failed retry of the suspend's own capture is ignored, whereas a newer
+    // distinct failed capture blocks remote fallback in the pre-claim window.
     let failed_attempt = SnapshotId::new();
+    let failed_artifact = if same_artifact {
+        fixture.current_artifact_id
+    } else {
+        Uuid::now_v7()
+    };
     insert_suspend_snapshot(
         &fixture.app_state.pool,
         fixture.sandbox_id,
         failed_attempt,
         pplx_space_snapshot_model::SnapshotState::Creating,
-        (Some(fixture.app_state.worker_node_id), Uuid::now_v7()),
+        (Some(fixture.app_state.worker_node_id), failed_artifact),
         "s3://space-test/suspend-snapshots/failed-attempt?region=us-east-1",
     )
     .await?;
@@ -4977,12 +5010,6 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
     )
     .await?
     .ok_or("the upload attempt is open")?;
-    // Time passing: the attempt came a second after the ready snapshot.
-    pplx_space_snapshot_test_fixtures::aged::date_snapshot_a_second_ahead(
-        &fixture.app_state.pool,
-        failed_attempt,
-    )
-    .await?;
 
     // Act.
     let response = fixture
@@ -5021,8 +5048,10 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
                     .get(SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION)
                     .and_then(serde_json::Value::as_str)
             }),
-        Some(fixture.storage_uri)
+        same_artifact.then_some(fixture.storage_uri)
     );
+    let src_key = pplx_space_sandbox_pod::SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION;
+    assert!(pod_creates[0]["metadata"]["annotations"][src_key].is_string());
 
     Ok(())
 }
@@ -8545,5 +8574,186 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
         )
         .await?;
     assert_eq!(get.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_null() -> TestResult
+{
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let node = NodeId::new();
+    let worker = start_connect_route_sim_worker(node).await?;
+    insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
+    let sandbox = SandboxId::new();
+    insert_connect_route_sandbox(&db.pool, sandbox, "suspended", "on_node", Some(node)).await?;
+    initialize_route_provenance(&db.pool, sandbox).await?;
+    let org = seed_organization(&db.pool).await?;
+    let org_id = org.id;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    configure_test_ecw_credential_keyring(&mut state);
+    let app = e2b_api_routes()
+        .layer(Extension(AuthOrg(org)))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(state);
+
+    let initial = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("seeded sandbox exists");
+    assert_eq!(initial.last_external_stopped_at, None);
+    assert_eq!(initial.last_external_activated_at, None);
+
+    // 1. E2B connect waking a suspended sandbox stamps last_external_activated_at.
+    let connect_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/connect"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timeout":300}"#))?,
+        )
+        .await?;
+    assert_eq!(connect_res.status(), StatusCode::OK);
+    let after_connect = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    let connect_ts = after_connect
+        .last_external_activated_at
+        .expect("e2b connect wake stamps last_external_activated_at");
+    assert_eq!(after_connect.last_external_stopped_at, None);
+
+    // 2. E2B pause maps to SPACE suspend (NOT stop), so it must leave
+    // last_external_stopped_at NULL and last_external_activated_at unchanged.
+    let pause_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/pause"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(pause_res.status(), StatusCode::OK);
+    let after_pause = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    assert_eq!(after_pause.last_external_stopped_at, None);
+    assert_eq!(after_pause.last_external_activated_at, Some(connect_ts));
+
+    // 3. E2B resume maps to SPACE restore, so it advances
+    // last_external_activated_at and keeps last_external_stopped_at NULL.
+    insert_connect_route_observed_state(&db.pool, sandbox, node, "suspended").await?;
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    let execution = serde_json::from_value(json!({
+        "runtime": { "kind": "fc", "version": "1.15.1" },
+        "guest": { "os": "linux", "architecture": "aarch64" },
+        "state_format": {
+            "format": "firecracker-snapshot",
+            "version": "9.0.0",
+        },
+        "components": [],
+    }))?;
+    pplx_space_snapshot_store::insert(
+        &mut *db.pool.acquire().await?,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox,
+            pplx_space_snapshot_model::SnapshotKind::Full,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            org_id,
+            "s3://test-bucket/snapshots/e2b-resume?region=us-east-1".parse()?,
+        )
+        .with_source_node_id(Some(node))
+        .with_execution_metadata(execution),
+    )
+    .await?;
+    let older_activated_at = connect_ts - time::Duration::hours(1);
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET last_external_activated_at = $2 WHERE id = $1"
+    ))
+    .bind(sandbox)
+    .bind(older_activated_at)
+    .execute(&db.pool)
+    .await?;
+    let resume_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/sandboxes/{sandbox}/resume"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let resume_status = resume_res.status();
+    let resume_body = axum::body::to_bytes(resume_res.into_body(), 1024 * 1024).await?;
+    assert_eq!(
+        resume_status,
+        StatusCode::OK,
+        "resume body: {}",
+        String::from_utf8_lossy(&resume_body)
+    );
+    let after_resume = pplx_space_sandbox_store::get(&db.pool, sandbox)
+        .await?
+        .expect("sandbox exists");
+    let resume_ts = after_resume
+        .last_external_activated_at
+        .expect("e2b resume stamps last_external_activated_at");
+    assert!(
+        resume_ts > older_activated_at,
+        "resume must advance last_external_activated_at past {older_activated_at}, got {resume_ts}"
+    );
+    assert_eq!(after_resume.last_external_stopped_at, None);
+
+    // 4. Connect activation guard: a transient DB failure fails closed for
+    // cold wakes (Suspended) but is best-effort when joining an already-
+    // Restoring sandbox.
+    sqlx::raw_sql(
+        r#"
+        CREATE OR REPLACE FUNCTION fail_e2b_activated_ts_update() RETURNS trigger AS $$
+        BEGIN
+            IF NEW.last_external_activated_at IS DISTINCT FROM OLD.last_external_activated_at THEN
+                RAISE EXCEPTION 'injected e2b activation timestamp failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_e2b_activated_ts
+        BEFORE UPDATE ON sandboxes
+        FOR EACH ROW EXECUTE FUNCTION fail_e2b_activated_ts_update();
+        "#,
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let suspended_err = super::lifecycle::record_e2b_connect_activation(
+        &db.pool.clone().into(),
+        sandbox,
+        "suspended",
+    )
+    .await;
+    assert!(
+        suspended_err.is_err(),
+        "cold connect wake on suspended sandbox must fail closed on timestamp DB error"
+    );
+
+    let restoring_res = super::lifecycle::record_e2b_connect_activation(
+        &db.pool.clone().into(),
+        sandbox,
+        "restoring",
+    )
+    .await;
+    assert!(
+        restoring_res.is_ok(),
+        "connect joining an already-restoring sandbox must tolerate transient timestamp DB error"
+    );
+
+    sqlx::raw_sql("DROP TRIGGER trg_fail_e2b_activated_ts ON sandboxes;")
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }

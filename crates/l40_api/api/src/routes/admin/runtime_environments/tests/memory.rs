@@ -385,9 +385,18 @@ async fn audit_persistence_is_atomic_with_memory_policy_commit_and_disconnect() 
         return Ok(());
     };
     let (p, e0, e1) = (&h.db.pool, environment(0), environment(1));
+    let sc = base.sandbox_controller.clone();
+    let cached = || sc.cached_runtime_policy_for_test();
+    assert_eq!(cached().await?.policy.default_environment, None);
     assert_eq!(h.set_default(e1).await.0, StatusCode::OK);
+    assert_eq!(cached().await?.policy.default_environment, Some(e1));
     assert_eq!(h.set_state(e0, dep("r")).await.0, StatusCode::OK);
+    let dep_state =
+        pplx_space_runtime_environment_policy_store::RuntimeEnvironmentState::Deprecated;
+    assert_eq!(cached().await?.policy.environments[&e0], dep_state);
     seed_retired(p, e0, h.user_id).await?;
+    sc.invalidate_runtime_policy_cache();
+    assert!(cached().await?.is_memory_retired(e0));
 
     let mut blocker = p.begin().await?;
     let lock_sql =
@@ -405,6 +414,7 @@ async fn audit_persistence_is_atomic_with_memory_policy_commit_and_disconnect() 
     blocker.commit().await?;
     tracker.close();
     tracker.wait().await;
+    assert!(!cached().await?.is_memory_retired(e0));
     assert_eq!(
         (aud_n(p).await?, ret_aud(p, e0).await?),
         (before + 1, (false, 200))

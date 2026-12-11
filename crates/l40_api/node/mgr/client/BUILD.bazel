@@ -1,0 +1,76 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/environment_selection.rs",
+        "src/execution_fence.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l20_domain/node/mgr/protocol:lib": "pplx_space_node_mgr_protocol",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    compile_data = ["//:proto_inputs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_node_mgr_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l20_domain/execution/common:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l20_domain/node/mgr/protocol:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/environment_selection.rs",
+        "src/environment_selection/tests.rs",
+        "src/execution_fence.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l20_domain/node/mgr/protocol:lib": "pplx_space_node_mgr_protocol",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    compile_data = ["//:proto_inputs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_node_mgr_client",
+    crate_root = "src/lib.rs",
+    data = ["//:proto_inputs"],
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/node/mgr/client",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/execution/common:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l20_domain/node/mgr/protocol:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:prost-0.14.4",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",
+    ],
+)

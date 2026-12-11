@@ -1238,9 +1238,21 @@ async fn absence_is_proven_only_when_every_pod_name_reads_absent() {
         (PodPresenceStatus::Missing, Ok(())),
         (PodPresenceStatus::TerminalSucceeded, Ok(())),
         (PodPresenceStatus::TerminalFailed, Ok(())),
+        (
+            PodPresenceStatus::Preempted {
+                terminal_failed: true,
+            },
+            Ok(()),
+        ),
         // A lingering older-generation pod blocks as surely as the newest.
         (PodPresenceStatus::Present, Err(PodLessHold::PodPresent)),
         (PodPresenceStatus::Unready, Err(PodLessHold::PodPresent)),
+        (
+            PodPresenceStatus::Preempted {
+                terminal_failed: false,
+            },
+            Err(PodLessHold::PodPresent),
+        ),
         // An unreadable pod fails safe.
         (PodPresenceStatus::Unknown, Err(PodLessHold::PodUnreadable)),
     ] {

@@ -150,7 +150,58 @@ async fn listed_pinned(pool: &PgPool, live_names: &[String]) -> TestDbResult<Vec
 }
 
 async fn reap(pool: &PgPool, node_id: NodeId, uid: Option<&str>) -> TestDbResult<bool> {
-    Ok(delete_if_orphan(pool, node_id, uid).await?)
+    let mut tx = pool.begin().await?;
+    let deleted = delete_if_orphan(&mut *tx, node_id, uid).await?;
+    if deleted {
+        tx.commit().await?;
+    }
+    Ok(deleted)
+}
+
+async fn insert_ready_durable_snapshot(
+    pool: &PgPool,
+    sandbox_id: Uuid,
+    source_node_id: NodeId,
+) -> TestDbResult<Uuid> {
+    let snapshot_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, org_id, type, state, source_node_id, timestamp)
+         VALUES ($1, $2, $3, 'full', 'ready', $4, NOW())"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(SEED_ORG_ID)
+    .bind(source_node_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
+         VALUES ($1, $2)"
+    ))
+    .bind(snapshot_id)
+    .bind(format!("s3://test-bucket/{snapshot_id}"))
+    .execute(pool)
+    .await?;
+    Ok(snapshot_id)
+}
+
+async fn insert_creating_snapshot(
+    pool: &PgPool,
+    sandbox_id: Uuid,
+    source_node_id: NodeId,
+) -> TestDbResult<Uuid> {
+    let snapshot_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, org_id, type, state, source_node_id, timestamp)
+         VALUES ($1, $2, $3, 'full', 'creating', $4, NOW())"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(SEED_ORG_ID)
+    .bind(source_node_id)
+    .execute(pool)
+    .await?;
+    Ok(snapshot_id)
 }
 
 /// A row under an engine is never an orphan candidate and its DELETE
@@ -422,5 +473,122 @@ async fn start_forced_drain_if_gone_guards_uid_instance_id_phase_engine_role_sub
     let pq = sqlx::query_scalar(sql!("SELECT drain_phase FROM nodes WHERE id = $1"));
     let phase: Option<Option<String>> = pq.bind(replaced).fetch_optional(pool).await?;
     assert_eq!(phase, Some(None));
+    Ok(())
+}
+
+/// Durable-suspended-only workers are listed by `candidates` (not `pinned_candidates`)
+/// and reaped by `delete_if_orphan`, while local-only suspended, active, uploading
+/// (target-pinned or source-node-only), and `node_k8s`-less rows are refused.
+#[tokio::test]
+async fn durable_suspended_orphans_reap_while_local_uploading_active_and_unregistered_refuse()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+
+    // Durable suspended on target_node_id (no active_node_id, no creating upload): reaps.
+    let durable_only = node(pool, None).await?;
+    let sb_durable = sandbox(pool, durable_only, "suspended", false).await?;
+    insert_ready_durable_snapshot(pool, sb_durable, durable_only).await?;
+    assert!(listed(pool).await?.contains(&durable_only));
+    assert!(!listed_pinned(pool, &[]).await?.contains(&durable_only));
+    assert!(reap(pool, durable_only, Some("uid")).await?);
+    assert!(!exists(pool, durable_only).await?);
+
+    // Local-only suspended (no durable ready snapshot): refuses.
+    let local_only = node(pool, None).await?;
+    sandbox(pool, local_only, "suspended", false).await?;
+    assert!(!listed(pool).await?.contains(&local_only));
+    assert!(!reap(pool, local_only, Some("uid")).await?);
+    assert!(exists(pool, local_only).await?);
+
+    // Durable suspended WITH an in-flight creating upload from another node: Probe 2's
+    // `NOT inflight_suspend_upload_exists` refuses even though Probe 3 doesn't match.
+    let uploading_target = node(pool, None).await?;
+    let uploader_other = node(pool, None).await?;
+    let sb_uploading = sandbox(pool, uploading_target, "suspended", false).await?;
+    insert_ready_durable_snapshot(pool, sb_uploading, uploading_target).await?;
+    insert_creating_snapshot(pool, sb_uploading, uploader_other).await?;
+    assert!(!listed(pool).await?.contains(&uploading_target));
+    assert!(!reap(pool, uploading_target, Some("uid")).await?);
+    assert!(exists(pool, uploading_target).await?);
+
+    // In-flight creating upload sourced from a node that is no longer target_node_id: refuses.
+    let uploading_source = node(pool, None).await?;
+    let other_target = node(pool, None).await?;
+    let sb_other = sandbox(pool, other_target, "suspended", false).await?;
+    insert_ready_durable_snapshot(pool, sb_other, other_target).await?;
+    insert_creating_snapshot(pool, sb_other, uploading_source).await?;
+    assert!(!listed(pool).await?.contains(&uploading_source));
+    assert!(!reap(pool, uploading_source, Some("uid")).await?);
+    assert!(exists(pool, uploading_source).await?);
+
+    // Suspended with active_node_id still set (even with durable snapshot): refuses.
+    let active_suspended = node(pool, None).await?;
+    let sb_active_susp = sandbox(pool, active_suspended, "suspended", true).await?;
+    insert_ready_durable_snapshot(pool, sb_active_susp, active_suspended).await?;
+    assert!(!listed(pool).await?.contains(&active_suspended));
+    assert!(!reap(pool, active_suspended, Some("uid")).await?);
+    assert!(exists(pool, active_suspended).await?);
+
+    // Missing node_k8s row: share_lock_k8s_registration_with_uid refuses even for expected_uid=None.
+    let no_k8s_row = NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '10.0.0.99', 'worker', 'k8s', 'ready')"
+    ))
+    .bind(no_k8s_row)
+    .execute(pool)
+    .await?;
+    assert!(!reap(pool, no_k8s_row, None).await?);
+    assert!(exists(pool, no_k8s_row).await?);
+    Ok(())
+}
+
+/// `delete_if_orphan` locks `nodes` `FOR UPDATE` then `node_k8s` `FOR SHARE`
+/// matching `expected_uid`, serializing against concurrent UID replacements on
+/// either table.
+#[tokio::test]
+async fn delete_if_orphan_serializes_under_node_and_k8s_row_locks() -> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
+    let pool = &db.pool;
+
+    // 1. Concurrent writer locks `nodes` and bumps `node_k8s.k8s_node_uid`.
+    let replaced_node_lock = node(pool, None).await?;
+    let mut tx_node = pool.begin().await?;
+    let pid_node: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *tx_node)
+        .await?;
+    assert!(crate::locks::lock_node_for_update(&mut *tx_node, replaced_node_lock).await?);
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_uid = 'uid-replacement' WHERE node_id = $1"
+    ))
+    .bind(replaced_node_lock)
+    .execute(&mut *tx_node)
+    .await?;
+    let p1 = pool.clone();
+    let t1 = tokio::spawn(async move { reap(&p1, replaced_node_lock, Some("uid")).await });
+    wait_until_blocked_by_pid(pool, pid_node).await;
+    tx_node.commit().await?;
+    assert!(!t1.await.unwrap()?);
+    assert!(exists(pool, replaced_node_lock).await?);
+
+    // 2. Concurrent writer locks only `node_k8s` and bumps `k8s_node_uid`.
+    let replaced_k8s_lock = node(pool, None).await?;
+    let mut tx_k8s = pool.begin().await?;
+    let pid_k8s: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *tx_k8s)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_uid = 'uid-replacement-2' WHERE node_id = $1"
+    ))
+    .bind(replaced_k8s_lock)
+    .execute(&mut *tx_k8s)
+    .await?;
+    let p2 = pool.clone();
+    let t2 = tokio::spawn(async move { reap(&p2, replaced_k8s_lock, Some("uid")).await });
+    wait_until_blocked_by_pid(pool, pid_k8s).await;
+    tx_k8s.commit().await?;
+    assert!(!t2.await.unwrap()?);
+    assert!(exists(pool, replaced_k8s_lock).await?);
     Ok(())
 }

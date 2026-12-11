@@ -1,0 +1,57 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = [
+        "default",
+        "test-hooks",
+    ],
+    crate_name = "pplx_space_test_hooks",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l10_foundation/env/vars:lib"],
+)
+
+# Test-hooks-enabled library variant for test targets so normal :lib
+# and binary targets never compile with test-hooks.
+space_rust_library(
+    name = "lib_test_hooks",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = [
+        "default",
+        "test-hooks",
+    ],
+    crate_name = "pplx_space_test_hooks",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l10_foundation/env/vars:lib"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = [
+        "default",
+        "test-hooks",
+    ],
+    crate_name = "pplx_space_test_hooks",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l10_foundation/env/vars:lib"],
+)

@@ -107,6 +107,7 @@ pub(crate) fn delete_can_skip_runtime_cleanup(err: &SubstrateError) -> bool {
 /// 30s of readiness waiting. The outer backstop is provably
 /// `≤ CREATE_READY_BUDGET`, so the wait always returns a structured response
 /// before the node-RPC channel timeout severs the connection.
+#[cfg(test)]
 pub(crate) fn ready_wait_bounds(requested: Duration) -> (Duration, Instant) {
     // `READY_WAIT_PHASE_MARGIN < CREATE_READY_BUDGET` is statically
     // asserted next to the constants, so neither bound can underflow or

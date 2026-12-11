@@ -1,0 +1,91 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "spaced-filesystem-worker",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+    },
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "spaced_filesystem_worker",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l40_api/spaced/guest/execution:lib"],
+)
+
+space_rust_test(
+    name = "spaced-filesystem-worker_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "spaced_filesystem_worker",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l40_api/spaced/guest/execution:lib"],
+)
+
+space_rust_test(
+    name = "integration_embedding",
+    srcs = [
+        "tests/embedding.rs",
+        "tests/embedding/boundary.rs",
+        "tests/embedding/boundary/descriptors.rs",
+        "tests/embedding/exiting.rs",
+        "tests/embedding/identity.rs",
+        "tests/embedding/incompatible.rs",
+        "tests/embedding/linux.rs",
+        "tests/embedding/sigchld.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    compile_data = [":spaced-filesystem-worker"],
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "embedding",
+    crate_root = "tests/embedding.rs",
+    data = [":spaced-filesystem-worker"],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_BIN_EXE_spaced-filesystem-worker": "$(rootpath :spaced-filesystem-worker)",
+    },
+    tags = ["privileged"],
+    use_libtest_harness = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/l40_api/spaced/guest/execution:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:nix-0.31.3",
+        "@crates//:rustix-1.1.6",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tonic-prost-0.14.6",
+    ],
+)

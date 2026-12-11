@@ -1,0 +1,39 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/disk.rs",
+        "src/lib.rs",
+        "src/path_errors.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_host_linux",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/disk.rs",
+        "src/disk/tests.rs",
+        "src/lib.rs",
+        "src/path_errors.rs",
+        "src/path_errors/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_host_linux",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+    ],
+)

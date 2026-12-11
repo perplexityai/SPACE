@@ -1,0 +1,73 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/aws_private_ca.rs",
+        "src/certificate.rs",
+        "src/csr.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/grpc/rate/limiter:lib": "pplx_space_grpc_rate_limiter",
+        "//crates/l40_api/credmgr/client:lib": "pplx_space_credmgr_client",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_credmgr_intermediate_ca",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/grpc/rate/limiter:lib",
+        "//crates/l40_api/credmgr/client:lib",
+        "@crates//:aws-config-1.12.0",
+        "@crates//:aws-sdk-acmpca-1.116.0",
+        "@crates//:base64-0.23.1",
+        "@crates//:hex-0.4.3",
+        "@crates//:jiff-0.2.37",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:x509-parser-0.18.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/aws_private_ca.rs",
+        "src/aws_private_ca/tests.rs",
+        "src/certificate.rs",
+        "src/certificate/tests.rs",
+        "src/csr.rs",
+        "src/csr/tests.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/grpc/rate/limiter:lib": "pplx_space_grpc_rate_limiter",
+        "//crates/l40_api/credmgr/client:lib": "pplx_space_credmgr_client",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_credmgr_intermediate_ca",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/grpc/rate/limiter:lib",
+        "//crates/l40_api/credmgr/client:lib",
+        "@crates//:aws-config-1.12.0",
+        "@crates//:aws-sdk-acmpca-1.116.0",
+        "@crates//:base64-0.23.1",
+        "@crates//:hex-0.4.3",
+        "@crates//:jiff-0.2.37",
+        "@crates//:rcgen-0.14.10",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:x509-parser-0.18.1",
+    ],
+)

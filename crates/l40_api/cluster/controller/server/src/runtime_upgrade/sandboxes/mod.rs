@@ -183,6 +183,7 @@ fn sandbox_plan(
     };
     match decide(
         policy,
+        &std::collections::BTreeSet::new(),
         UpgradeActivation::Start,
         campaign.from,
         from_catalog,
@@ -203,8 +204,10 @@ fn sandbox_plan(
         }
         // A deprecated source without an edge: its sandboxes still execute
         // where they are, and nothing moves them. A start never restores, so
-        // `RestoreOnDefault` doesn't arise.
-        RuntimePlan::AsRecorded | RuntimePlan::RestoreOnDefault(_) => SandboxPlan::Scan {
+        // `RestoreOnDefault` and `DropMemoryAndColdBoot` don't arise.
+        RuntimePlan::AsRecorded
+        | RuntimePlan::RestoreOnDefault(_)
+        | RuntimePlan::DropMemoryAndColdBoot(_) => SandboxPlan::Scan {
             moves: false,
             takes_running: false,
         },
@@ -245,7 +248,13 @@ pub(super) fn retired_memory_edge_plan(
         return RetiredMemoryPlan::Hold("memory_not_retired");
     }
     let moves = matches!(
-        decide(policy, UpgradeActivation::Start, from, from_catalog),
+        decide(
+            policy,
+            &std::collections::BTreeSet::new(),
+            UpgradeActivation::Start,
+            from,
+            from_catalog,
+        ),
         RuntimePlan::ColdBootUpgrade(EnvironmentMove { to: target, .. }) if target == to
     );
     RetiredMemoryPlan::Scan { moves }

@@ -109,6 +109,18 @@ These checks do not verify privileged Docker operations, loop devices, or btrfs 
 
 This deployment uses development passwords and signing keys. Keep it private and do not use production credentials.
 
+### Keep host LVM and md RAID off sandbox disks
+
+SPACE presents sandbox disks to the host as loop and device-mapper devices and uses neither LVM nor md RAID. Before you deploy, mask the host's udev rules that run `pvscan` or `mdadm` on new block devices, so the LVM and md tools do not scan sandbox disks:
+
+```bash
+sudo bash infra/space/kind/scripts/host-udev-mask.sh
+```
+
+The [mask script](../infra/space/kind/scripts/host-udev-mask.sh) links each such rule to `/dev/null` in `/etc/udev/rules.d` and reloads udev; rerunning it changes nothing. The mask would also stop the host from activating its own LVM volumes or md arrays automatically, so the script refuses, changing nothing, on a host that has any LVM or md RAID device or member; run SPACE in a dedicated VM instead. Once SPACE has run, its sandbox disks can carry such signatures too, so run the script before you deploy. It also refuses if a rule in `/etc/udev/rules.d` runs either tool. The Kind bring-up stops while any such rule remains. That check is a safety net for a forgotten mask: it can read only the rules visible where it runs, so it does not replace running the script on the host.
+
+Run the script on the host whose kernel runs the cluster. Inside a container, such as a development container that runs its own Docker daemon, udev rules belong to the kernel host and the script cannot read them; with a remote Docker daemon, they belong to that daemon's host. In either case, run `sudo bash infra/space/kind/scripts/host-udev-mask.sh --check` on that host, then set `SPACE_KIND_HOST_UDEV_CHECKED=1` before bring-up. The bring-up also reads the rules as root with passwordless sudo when a rule only root can read, such as netplan's, keeps it from checking them; without that sudo, use the same root `--check` and variable.
+
 ## Install and verify tools
 
 Run the prerequisite installer before bringing the stack up. It supplies Kind, kubectl, Helm, grpcurl, Tilt, Go, and Linux support tools including jq, lsof, and the AWS CLI; the bring-up does not install missing host tools.

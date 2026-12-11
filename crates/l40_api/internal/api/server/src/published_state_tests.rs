@@ -31,12 +31,16 @@ fn published_fork_artifact_origin_maps_to_the_core_vocabulary() {
 }
 
 async fn register_inventory_template(pool: &PgPool) -> TestResult {
+    register_template_named(pool, "code-runtime").await
+}
+
+async fn register_template_named(pool: &PgPool, name: &str) -> TestResult {
     ClusterApiService::new(pool.clone())
         .register_template(crate::tests::publisher_request(
             crate::RegisterTemplateRequest {
                 system_publication_grant_id: None,
                 tenant_publication_grant_id: None,
-                name: "code-runtime".to_string(),
+                name: name.to_string(),
                 description: None,
                 org_id: None,
             },
@@ -452,6 +456,137 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
         current_component_ctid, component_ctid,
         "unchanged publish should not rewrite component rows"
     );
+    Ok(())
+}
+
+/// A template report whose policy carries a forward rule still publishes the
+/// template, but leaves the template's observed policy and apply failure as
+/// they were. A later rule-free report records its policy and clears the
+/// failure, which shows both writes would otherwise run. A malformed rule is
+/// dropped the same way, without failing a sibling template in its report.
+#[tokio::test(flavor = "current_thread")]
+async fn a_template_policy_with_forward_rules_is_not_recorded_as_observed() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    register_inventory_template(&db.pool).await?;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let element = "template:code-runtime";
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+    let report = |template: &str,
+                  policy: pplx_space_net_common::proto::NetworkPolicyV1,
+                  generation: u64| PublishedTemplateState {
+        template: template.to_string(),
+        execution: Some((&test_execution()).into()),
+        network_policy: Some(policy),
+        network_policy_generation: generation,
+        ..template_state()
+    };
+    let publish_states = |states: Vec<PublishedTemplateState>| {
+        let pool = db.pool.clone();
+        async move {
+            let mut tx = Db::from(pool).begin().await?;
+            let accepted =
+                publish_template_states(&mut tx, node_id, NodeRole::Builder, &states).await?;
+            tx.commit().await?;
+            TestResult::<u64>::Ok(accepted)
+        }
+    };
+    let publish = |policy: &pplx_space_net_common::NetworkPolicyV1, generation: u64| {
+        publish_states(vec![report(
+            "code-runtime",
+            pplx_space_net_common::proto::NetworkPolicyV1::from(policy),
+            generation,
+        )])
+    };
+    let observed_at = |element: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            let status = pplx_space_sandbox_teardown::test_support::facet_status(
+                &pool,
+                node_id,
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+                element,
+            )
+            .await?
+            .ok_or("no template network-policy observation")?;
+            TestResult::<_>::Ok((status.observed_generation, status.observed_payload))
+        }
+    };
+    let observed = || observed_at(element);
+    let apply_failed = || {
+        let pool = db.pool.clone();
+        async move {
+            TestResult::<bool>::Ok(
+                sqlx::query_scalar(sql!(
+                    "SELECT EXISTS (
+                     SELECT 1 FROM node_facet_conditions
+                     WHERE node_id = $1 AND facet = $2 AND element = $3
+                       AND condition_type = 'ApplyFailed'
+                 )"
+                ))
+                .bind(node_id)
+                .bind(pplx_space_state_reconciliation::FACET_NETWORK_POLICY)
+                .bind(element)
+                .fetch_one(&pool)
+                .await?,
+            )
+        }
+    };
+
+    let rule_free = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    assert_eq!(publish(&rule_free, 1).await?, 1);
+    let before = observed().await?;
+    assert_eq!(before.0, Some(1));
+    assert!(before.1.is_some());
+    pplx_space_sandbox_teardown::conditions::record_apply_failed(
+        &db.pool,
+        node_id,
+        pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+        Some(element),
+        "synthetic failure",
+    )
+    .await?;
+
+    assert_eq!(publish(&forwarding, 2).await?, 1);
+    assert_eq!(observed().await?, before);
+    assert!(apply_failed().await?);
+
+    assert_eq!(publish(&rule_free, 3).await?, 1);
+    assert_eq!(observed().await?.0, Some(3));
+    assert!(!apply_failed().await?);
+
+    register_template_named(&db.pool, "sibling-runtime").await?;
+    let mut malformed = pplx_space_net_common::proto::NetworkPolicyV1::from(&forwarding);
+    for rule in &mut malformed.egress_forward_rules {
+        rule.target = None;
+    }
+    let accepted = publish_states(vec![
+        report("code-runtime", malformed, 4),
+        report(
+            "sibling-runtime",
+            pplx_space_net_common::proto::NetworkPolicyV1::from(&rule_free),
+            1,
+        ),
+    ])
+    .await?;
+    assert_eq!(accepted, 2);
+    assert_eq!(observed().await?.0, Some(3));
+    assert_eq!(observed_at("template:sibling-runtime").await?.0, Some(1));
     Ok(())
 }
 
@@ -972,7 +1107,7 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     }
     let projected = apply_suspended_k8s_finalization(
         &mut tx,
-        &[SuspendedFinalizationCandidate {
+        &[SuspendedCaptureFinalizationCandidate {
             sandbox_id,
             clear_marker: false,
             published_artifact: Some(sandbox_quarantine_store::PublishedSuspendArtifact {
@@ -987,6 +1122,7 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
                     pod_uid_was_missing: false,
                 },
             ),
+            captured_artifact: None,
         }],
     )
     .await?;

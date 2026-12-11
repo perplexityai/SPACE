@@ -20,14 +20,15 @@ use crate::{
     runtime::tests::{E0, E1, with_server},
 };
 
-const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-const CLUSTER_A: &str = "01900000-0000-7000-8000-00000000c1a0";
-const CLUSTER_B: &str = "01900000-0000-7000-8000-00000000c1b0";
-const WORKER_A: &str = "01900000-0000-7000-8000-00000000001a";
-const BUILDER_B: &str = "01900000-0000-7000-8000-00000000001b";
+pub(super) const E2: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+pub(super) const CLUSTER_A: &str = "01900000-0000-7000-8000-00000000c1a0";
+pub(super) const CLUSTER_B: &str = "01900000-0000-7000-8000-00000000c1b0";
+pub(super) const WORKER_A: &str = "01900000-0000-7000-8000-00000000001a";
+pub(super) const BUILDER_B: &str = "01900000-0000-7000-8000-00000000001b";
 const CTRL_C: &str = "01900000-0000-7000-8000-00000000001c";
 
-fn upgrade(args: &[&str]) -> RuntimeCommands {
+pub(super) fn upgrade(args: &[&str]) -> RuntimeCommands {
     let cli = Cli::try_parse_from(["space-admin-cli", "runtime", "upgrade"].iter().chain(args))
         .expect("argv should parse");
     let Commands::Runtime { command } = cli.command else {
@@ -36,23 +37,38 @@ fn upgrade(args: &[&str]) -> RuntimeCommands {
     command
 }
 
-fn upgrade_parses(args: &[&str]) -> bool {
+pub(super) fn upgrade_parses(args: &[&str]) -> bool {
     Cli::try_parse_from(["space-admin-cli", "runtime", "upgrade"].iter().chain(args)).is_ok()
 }
 
-fn env_ref(raw: &str) -> EnvironmentReference {
+pub(super) fn env_ref(raw: &str) -> EnvironmentReference {
     raw.parse().expect("valid environment reference")
 }
 
-async fn run_ok(client: &AdminClient, args: &[&str]) -> String {
+pub(super) fn uid(raw: &str) -> Uuid {
+    Uuid::parse_str(raw).unwrap()
+}
+
+pub(super) fn cluster_a() -> ClusterIdentity {
+    ClusterIdentity {
+        id: uid(CLUSTER_A),
+        name: "alpha-cluster".into(),
+    }
+}
+
+pub(super) fn new_state() -> UpgradeState {
+    UpgradeState::new(&cluster_a())
+}
+
+pub(super) async fn run_ok(client: &AdminClient, args: &[&str]) -> String {
     client.runtime_command(upgrade(args)).await.unwrap()
 }
 
-async fn run_json(client: &AdminClient, args: &[&str]) -> Value {
+pub(super) async fn run_json(client: &AdminClient, args: &[&str]) -> Value {
     serde_json::from_str(&run_ok(client, args).await).unwrap()
 }
 
-async fn run_err(client: &AdminClient, args: &[&str]) -> CliError {
+pub(super) async fn run_err(client: &AdminClient, args: &[&str]) -> CliError {
     client.runtime_command(upgrade(args)).await.unwrap_err()
 }
 

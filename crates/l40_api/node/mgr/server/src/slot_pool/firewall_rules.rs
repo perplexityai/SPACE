@@ -1,5 +1,5 @@
-//! Replaces the owned firewall table in one existing slot's sandbox namespace
-//! with the accepted assignment, and reports what a fresh readback showed. A
+//! Installs the accepted assignment as the owned firewall table in one
+//! existing slot's sandbox namespace, and reports what a fresh readback showed. A
 //! local operation: nothing here schedules, retries or admits traffic.
 
 use std::fs::File;
@@ -9,14 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_firewall_rules_model::FirewallRuleRevision;
 use uuid::Uuid;
 
 use super::db::query_record_by_slot;
 use super::reset::{RulesNotStarted, SlotGuard};
 use super::{NetworkPool, SlotHealth, SlotRecord, SlotState, SlotStoreError};
 use crate::firewall::assignment::{DesiredAssignment, FirewallAssignments, Unavailable};
-use crate::firewall::rules::install::{InstallOutcome, install_with};
-use crate::firewall::rules::verify::{Verification, verify_with};
+use crate::firewall::rules::install::{InstallOutcome, create_with, install_with};
+use crate::firewall::rules::trial::{Trial, trial_with};
+use crate::firewall::rules::verify::{Read, Verification, read_with, verify_with};
 use crate::firewall::rules::{Nft, nft, render};
 use crate::net::SlotInfo;
 
@@ -35,7 +37,8 @@ pub struct SlotFirewallRequest {
     pub slot_id: u32,
     /// When set, a slot or namespace that isn't this target is `Changed`.
     pub expected: Option<SlotTarget>,
-    /// Reads the table first, and submits only if that isn't a match.
+    /// Reads the table first, and submits only if that isn't a match: a
+    /// create where it found none, otherwise a replace.
     pub skip_matching: bool,
 }
 
@@ -292,8 +295,9 @@ impl NetworkPool {
         let target = Target {
             record: &record,
             expected: expected.as_ref(),
-            // An existing slot may already match; a created or scrubbed one
-            // has no table.
+            // An existing slot may already match. A created or scrubbed one
+            // is replaced: `lock_ready`'s turn for a newer acceptance finds
+            // the table its last turn built.
             skip_matching: validated.is_some(),
         };
         let (host, nft) = (&*rules.host, &*rules.nft);
@@ -324,6 +328,42 @@ impl NetworkPool {
         Ok(eligible
             .map(|record| (record.info.slot, SlotTarget::of(&record.info)))
             .collect())
+    }
+
+    /// Tries `revision`, not yet accepted, in the first idle Ready slot it can
+    /// own, as a trial; `None` if there is no idle Ready slot, and `Untested`
+    /// if it can own and pin none. The slot is released on return, and its
+    /// next apply reads it back first.
+    pub(crate) fn prove_on_idle_slot(
+        self: &Arc<Self>,
+        revision: &FirewallRuleRevision,
+        host: &dyn SlotHost,
+        nft: &Nft<'_>,
+    ) -> Result<Option<Trial>, SlotStoreError> {
+        let idle: Vec<_> = self
+            .all_records()?
+            .into_iter()
+            .filter(|record| {
+                record.state == SlotState::Ready
+                    && eligible(record.state, record.health, &record.info.sandbox_id)
+            })
+            .collect();
+        if idle.is_empty() {
+            return Ok(None);
+        }
+        for record in idle {
+            let Ok(owned) = self.own(record) else {
+                continue;
+            };
+            let path = host.namespace_path(&owned.record.info);
+            let Ok((netns, _)) = pin(&path) else {
+                continue;
+            };
+            return Ok(Some(trial_with(revision, &netns, nft)));
+        }
+        Ok(Some(Trial::Untested(
+            "no idle slot could be owned and pinned".into(),
+        )))
     }
 
     fn lookup_eligible(&self, slot_id: u32) -> Result<SlotRecord, NotRun> {
@@ -464,13 +504,23 @@ fn attempt(
     }
     let before = target
         .skip_matching
-        .then(|| verify_with(&desired.revision, &netns, nft));
-    let (submitted, readback) = match before {
-        Some(Verification::Match) => (None, Verification::Match),
-        _ => {
-            let submitted = install_with(&render(&desired.revision), &netns, nft);
-            (Some(submitted), verify_with(&desired.revision, &netns, nft))
-        }
+        .then(|| read_with(&desired.revision, &netns, nft));
+    let construction = || render(&desired.revision);
+    let submitted = match before {
+        Some(Read {
+            verification: Verification::Match,
+            ..
+        }) => None,
+        // Builds the table without the replace's delete, which waits for the
+        // kernel to free the old table. One made meanwhile refuses the whole
+        // batch, so the readback decides, and a mismatch is remembered with
+        // nft's refusal.
+        Some(Read { absent: true, .. }) => Some(create_with(&construction(), &netns, nft)),
+        _ => Some(install_with(&construction(), &netns, nft)),
+    };
+    let readback = match submitted {
+        None => Verification::Match,
+        Some(_) => verify_with(&desired.revision, &netns, nft),
     };
     let current = still_current(pool, assignments, desired, target.record, &path, namespace);
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {

@@ -13,7 +13,7 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn origin(value: &str) -> Result<Url> {
+pub(crate) fn origin(value: &str) -> Result<Url> {
     let url = Url::parse(value)?;
     let loopback = is_loopback(&url);
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {

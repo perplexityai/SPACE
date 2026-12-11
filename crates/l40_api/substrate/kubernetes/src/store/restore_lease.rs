@@ -19,27 +19,48 @@ pub(crate) fn memory_dropped_restore_pending() -> SubstrateError {
     }
 }
 
+const MEMORY_DROP_IN_PROGRESS_MSG: &str =
+    "cannot restore suspended sandbox yet: a memory drop of it is in progress";
+
 /// A memory drop holds the row sealed while it copies the disk. Retryable:
 /// the drop commits, gives up or its seal lapses within a minute.
 pub(crate) fn memory_drop_in_progress() -> SubstrateError {
     SubstrateError::Timeout {
-        message: "cannot restore suspended sandbox yet: a memory drop of it is in progress"
-            .to_string(),
+        message: MEMORY_DROP_IN_PROGRESS_MSG.to_string(),
         phase: None,
     }
+}
+
+pub(crate) fn is_memory_drop_in_progress(err: &SubstrateError) -> bool {
+    matches!(
+        err,
+        SubstrateError::Timeout { message, phase: None } if message == MEMORY_DROP_IN_PROGRESS_MSG
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreOwnershipSnapshotView {
+    pub(crate) lifecycle: SandboxLifecycle,
+    pub(crate) marker: Option<String>,
+    pub(crate) memory_dropped: bool,
+    pub(crate) memory_drop_sealed: bool,
+    pub(crate) ownership_remaining_secs: f64,
+    pub(crate) execution_remaining_secs: f64,
 }
 
 impl K8sStore {
     /// Post-CAS-loss snapshot of the restore gate. Fresh execution work keeps
     /// ownership live after the original lease deadline so an already-issued
     /// Kubernetes or worker request cannot overlap a replacement owner.
-    pub(crate) async fn fetch_restore_ownership_snapshot(
+    pub(crate) async fn fetch_restore_ownership_snapshot_view(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<(SandboxLifecycle, Option<String>, f64), SubstrateError> {
+    ) -> Result<RestoreOwnershipSnapshotView, SubstrateError> {
         let restore_lease::RestoreOwnershipSnapshot {
             lifecycle,
             evacuation_restore_target: marker,
+            memory_dropped,
+            memory_drop_sealed,
             lease_remaining_secs,
             execution_remaining_secs,
         } = restore_lease::restore_ownership_snapshot(
@@ -63,7 +84,24 @@ impl K8sStore {
         } else {
             lease_remaining_secs
         };
-        Ok((lifecycle, marker, ownership_remaining_secs))
+        Ok(RestoreOwnershipSnapshotView {
+            lifecycle,
+            marker,
+            memory_dropped,
+            memory_drop_sealed,
+            ownership_remaining_secs,
+            execution_remaining_secs,
+        })
+    }
+
+    pub(crate) async fn fetch_restore_ownership_snapshot(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<(SandboxLifecycle, Option<String>, f64), SubstrateError> {
+        let snap = self
+            .fetch_restore_ownership_snapshot_view(sandbox_id)
+            .await?;
+        Ok((snap.lifecycle, snap.marker, snap.ownership_remaining_secs))
     }
 
     pub(super) fn restore_ownership_collision(
@@ -120,6 +158,7 @@ impl K8sStore {
                      sandbox_id,
                      lifecycle,
                      evacuation_restore_target: marker,
+                     memory_dropped,
                      lease_remaining_secs,
                      execution_remaining_secs,
                      generation,
@@ -159,6 +198,8 @@ impl K8sStore {
                             }
                             _ => UserRestoreObservation::StartedUnroutable,
                         }
+                    } else if memory_dropped {
+                        UserRestoreObservation::MemoryDropped
                     } else if matches!(
                         lifecycle,
                         SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
@@ -167,6 +208,7 @@ impl K8sStore {
                     {
                         UserRestoreObservation::InFlight {
                             lease_remaining: Duration::from_secs_f64(ownership_remaining_secs),
+                            memory_drop_sealed: lifecycle == SandboxLifecycle::Suspended,
                         }
                     } else {
                         UserRestoreObservation::Claimable
@@ -257,12 +299,18 @@ impl K8sStore {
 
         // Under the row lock no other claim can replace the execution, so the
         // claimed execution the evidence names is the one this claim created
-        // (see `restore_revert_evidence`).
+        // (see `restore_revert_evidence`). When reverting to `suspended` would
+        // forfeit the pre-claim source window to a post-claim snapshot, keep
+        // `lifecycle = 'restoring'` with the lease cleared and evaluate
+        // execution retirement against the `restoring` retry proof instead.
         let pplx_space_sandbox_store::restore_lease::RestoreRevertEvidence {
             claimed_generation,
             claimed_pod_name: claimed_pod,
             any_active_execution: any_active,
             source_proven,
+            forfeits_window,
+            forfeits_window_retaining_placement,
+            retry_source_proven,
         } = pplx_space_sandbox_store::restore_lease::restore_revert_evidence(
             &mut tx,
             sandbox_id,
@@ -272,7 +320,8 @@ impl K8sStore {
         .await
         .db_context("failed to read restore revert evidence")?;
 
-        let retire = source_proven && retirement.is_enabled();
+        let retire =
+            (source_proven || (forfeits_window && retry_source_proven)) && retirement.is_enabled();
         let outcome = match (claimed_generation.zip(claimed_pod), retire) {
             (Some((generation, pod_name)), true) => {
                 if !self
@@ -299,9 +348,13 @@ impl K8sStore {
                 // pre-restore source, and both the suspended selector and
                 // `durably_restorable` take a markerless snapshot only when
                 // it is newer than the last placement.
-                restore_lease::revert_restore_claim_retiring_placement(&mut tx, sandbox_id)
-                    .await
-                    .db_context("failed to revert sandbox lifecycle to suspended")?;
+                restore_lease::revert_restore_claim_retiring_placement_preserving_window(
+                    &mut tx,
+                    sandbox_id,
+                    forfeits_window,
+                )
+                .await
+                .db_context("failed to revert sandbox lifecycle to suspended")?;
                 RestoreClaimRevert::ExecutionRetired { pod_name }
             }
             (None, true) if !any_active => {
@@ -309,13 +362,22 @@ impl K8sStore {
                 // clear as above. An execution the claim reused rather than
                 // created keeps the clock, since nothing proves its pod
                 // holds no state of its own.
-                restore_lease::revert_restore_claim_clearing_placement_clock(&mut tx, sandbox_id)
-                    .await
-                    .db_context("failed to revert sandbox lifecycle to suspended")?;
+                restore_lease::revert_restore_claim_clearing_placement_clock_preserving_window(
+                    &mut tx,
+                    sandbox_id,
+                    forfeits_window,
+                )
+                .await
+                .db_context("failed to revert sandbox lifecycle to suspended")?;
                 RestoreClaimRevert::LifecycleOnly
             }
             (claimed, _) => {
-                restore_lease::revert_restore_claim_lifecycle(&mut tx, sandbox_id)
+                let rotated_token =
+                    restore_lease::revert_restore_claim_lifecycle_preserving_window(
+                        &mut tx,
+                        sandbox_id,
+                        forfeits_window_retaining_placement,
+                    )
                     .await
                     .db_context("failed to revert sandbox lifecycle to suspended")?;
                 // An execution left active holds the row behind the user
@@ -328,6 +390,7 @@ impl K8sStore {
                         &mut tx,
                         sandbox_id,
                         restore_lease_token,
+                        rotated_token,
                     )
                     .await?;
                 }
@@ -437,31 +500,24 @@ impl K8sStore {
         };
 
         let Some(restore_claim) = restore_claim else {
-            // Both claims refuse a row whose memory was dropped, or one a
-            // memory drop holds sealed. Checked first: their other answers (a
-            // lost drain claim the drain drops, an ownership collision, a
-            // lifecycle conflict) would hide why, and a sealed row is
-            // retryable.
-            if pplx_space_sandbox_store::memory_drop::dropped(&self.pool, sandbox_id)
-                .await
-                .db_context("failed to read whether the sandbox's memory was dropped")?
-            {
-                return Err(memory_dropped_restore_pending());
-            }
-            if pplx_space_sandbox_store::memory_drop::sealed(&self.pool, sandbox_id)
-                .await
-                .db_context("failed to read the memory drop seal")?
-            {
-                return Err(memory_drop_in_progress());
-            }
-            let (lifecycle, marker, ownership_remaining_secs) =
-                self.fetch_restore_ownership_snapshot(sandbox_id).await?;
+            // Single atomic snapshot of lifecycle, marker, disk pin, seal, and
+            // ownership remainders.
+            let RestoreOwnershipSnapshotView {
+                lifecycle,
+                marker,
+                memory_dropped,
+                memory_drop_sealed,
+                ownership_remaining_secs,
+                execution_remaining_secs,
+            } = self
+                .fetch_restore_ownership_snapshot_view(sandbox_id)
+                .await?;
             // When the marker was required and the row is still in the
-            // suspend/restore window, the CAS lost to a concurrent user
-            // restore that cleared the marker — surface that distinctly so the
-            // drain re-drive treats it as "no longer mine; drop it" rather
-            // than a generic failure.
+            // suspend/restore window without it, the CAS lost to a concurrent
+            // user restore that cleared the marker — surface that distinctly so
+            // the drain re-drive defers rather than recording a failure.
             if require_evacuation_marker
+                && marker.is_none()
                 && matches!(
                     lifecycle,
                     SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
@@ -496,6 +552,12 @@ impl K8sStore {
                     });
                 }
             }
+            if memory_dropped {
+                return Err(memory_dropped_restore_pending());
+            }
+            if memory_drop_sealed {
+                return Err(memory_drop_in_progress());
+            }
             if !require_evacuation_marker
                 && marker.is_none()
                 && ownership_remaining_secs > 0.0
@@ -508,6 +570,16 @@ impl K8sStore {
                     sandbox_id,
                     ownership_remaining_secs,
                 ));
+            }
+            // Without a live execution fence, a `suspended` row missed the CAS on a
+            // clearing drop seal; with a live fence, keep `Conflict` for `ConflictRedrive`.
+            if !require_evacuation_marker
+                && lifecycle == SandboxLifecycle::Suspended
+                && execution_remaining_secs <= 0.0
+            {
+                return Err(SubstrateError::restore_in_flight(format!(
+                    "sandbox {sandbox_id} became claimable while checking its restore lease"
+                )));
             }
             return Err(SubstrateError::Conflict {
                 message: format!("sandbox cannot be restored while lifecycle is {lifecycle}"),
@@ -612,6 +684,39 @@ impl K8sStore {
         restore_lease::complete_owned_user_restore(&self.pool, sandbox_id, restore_lease_token)
             .await
             .db_context("failed to complete owned sandbox restore")
+    }
+
+    pub(crate) async fn is_memory_dropped_disk_pin(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::memory_drop::pinned_to_disk(&self.pool, sandbox_id)
+            .await
+            .db_context("failed to check whether sandbox restore source is pinned to a disk")
+    }
+
+    pub(crate) async fn park_unplaced_restore_as_suspended(
+        &self,
+        sandbox_id: SandboxId,
+        restore_lease_token: Uuid,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start transaction to park unplaced restore as suspended")?;
+        let parked =
+            pplx_space_sandbox_store::memory_drop::restore::park_unplaced_restore_as_suspended(
+                &mut tx,
+                sandbox_id,
+                restore_lease_token,
+            )
+            .await
+            .db_context("failed to park unplaced restore as suspended")?;
+        tx.commit()
+            .await
+            .db_context("failed to commit transaction to park unplaced restore as suspended")?;
+        Ok(parked)
     }
 
     pub(crate) async fn release_user_restore_lease(

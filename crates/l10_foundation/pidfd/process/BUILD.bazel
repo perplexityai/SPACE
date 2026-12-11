@@ -1,0 +1,71 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/other.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+        "//crates/l10_foundation/linux/ids:lib": "pplx_space_linux_ids",
+        "//crates/l10_foundation/uds/peer/auth:lib": "pplx_space_uds_peer_auth",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_pidfd_process",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/linux/ids:lib",
+        "//crates/l10_foundation/uds/peer/auth:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/linux:lib",
+            "@crates//:rustix-1.1.6",
+            "@crates//:socket2-0.6.5",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/linux/tests.rs",
+        "src/other.rs",
+        "src/other/tests.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+        "//crates/l10_foundation/linux/ids:lib": "pplx_space_linux_ids",
+        "//crates/l10_foundation/uds/peer/auth:lib": "pplx_space_uds_peer_auth",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_pidfd_process",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/linux/ids:lib",
+        "//crates/l10_foundation/uds/peer/auth:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/host/linux:lib",
+            "@crates//:rustix-1.1.6",
+            "@crates//:socket2-0.6.5",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)

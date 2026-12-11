@@ -632,10 +632,49 @@ impl SandboxController {
             .check_node_pool_placement(node_pool)
     }
 
+    /// Whether the substrate enforces runtime-environment memory retirement on
+    /// restore (see [`SubstrateAdapter::check_environment_memory_retirement`]).
+    pub fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        self.lifecycle
+            .substrate
+            .check_environment_memory_retirement()
+    }
+
+    /// Clear any cached runtime environment policy after a local admin write.
+    pub fn invalidate_runtime_policy_cache(&self) {
+        self.lifecycle.substrate.invalidate_runtime_policy_cache();
+    }
+
+    #[cfg(all(test, feature = "kubernetes"))]
+    pub(crate) async fn cached_runtime_policy_for_test(
+        &self,
+    ) -> Result<
+        std::sync::Arc<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord>,
+        SubstrateError,
+    > {
+        super::substrate::cached_runtime_policy_for_test(&self.lifecycle.substrate).await
+    }
+
     /// Whether this deployment records activating clients (see
     /// [`super::substrate::ActivationClientAttribution`]).
     pub fn activation_client_attribution(&self) -> super::substrate::ActivationClientAttribution {
         self.lifecycle.substrate.activation_client_attribution()
+    }
+
+    /// See [`super::substrate::SubstrateAdapter::upgrade_stopped_runtime`].
+    pub async fn upgrade_stopped_runtime(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<
+        super::substrate::runtime_upgrade::StoppedRuntimeUpgrade,
+        super::substrate::SubstrateError,
+    > {
+        use super::substrate::SubstrateAdapter;
+        self.lifecycle
+            .substrate
+            .upgrade_stopped_runtime(sandbox_id, timeout)
+            .await
     }
 
     pub async fn set_node_schedulability(

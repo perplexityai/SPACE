@@ -1,0 +1,46 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_test_env",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:tempfile-3.27.0",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix-0.31.3"],
+        "@platforms//os:macos": ["@crates//:nix-0.31.3"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_test_env",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:tempfile-3.27.0",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix-0.31.3"],
+        "@platforms//os:macos": ["@crates//:nix-0.31.3"],
+        "//conditions:default": [],
+    }),
+)

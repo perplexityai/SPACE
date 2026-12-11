@@ -1,0 +1,46 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/sparse/file:lib": "pplx_space_sparse_file",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_reflink",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sparse/file:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:tempfile-3.27.0",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sparse/file:lib": "pplx_space_sparse_file",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_reflink",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sparse/file:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:tempfile-3.27.0",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "//conditions:default": [],
+    }),
+)

@@ -56,7 +56,7 @@ pub(crate) fn pod_matches_execution_generation(
 ///   execution ([`pod_matches_execution_generation`] — never trust a name
 ///   collision or a stale prior-generation pod),
 /// * the pod is phase `Running` and not being deleted,
-/// * the pod has an IP.
+/// * the pod has a UID, an IP, and a scheduled node name.
 pub(super) fn restored_pod_routability(
     pod: &SandboxPodView,
     sandbox_id: SandboxId,
@@ -71,10 +71,13 @@ pub(super) fn restored_pod_routability(
     if pod.phase() != Some("Running") {
         return None;
     }
+    let pod_uid = pod.uid().filter(|u| !u.trim().is_empty())?.to_owned();
     let pod_ip = pod.pod_ip()?.to_owned();
+    let node_name = super::support::assigned_pod_node_name(pod)?.to_owned();
     Some(RoutablePodIdentity {
-        pod_uid: pod.uid().map(str::to_owned),
+        pod_uid,
         pod_ip,
+        node_name,
     })
 }
 
@@ -92,13 +95,13 @@ impl KubernetesSubstrate {
     /// behind the gen≥2 fresh-pod refusal.
     ///
     /// Truth-copying, not truth-inventing: the only write is
-    /// [`K8sStore::persist_pod_metadata`] — the exact statement the wake path
-    /// uses, CAS-guarded on `sandbox_id + generation + active` — and only
+    /// [`K8sStore::persist_fenced_pod_metadata`] — CAS-guarded on the observed
+    /// execution generation and pod fence — and only
     /// with values read from an **uncached** apiserver GET of a pod whose
     /// sandbox-id and generation annotations match the active execution
-    /// ([`restored_pod_routability`]). Placement is never written: an
-    /// execution row with a probe-reachable node necessarily had its node
-    /// placement persisted transactionally with `k8s_node_name` already.
+    /// ([`restored_pod_routability`]). `sandboxes` node placement is not
+    /// rewritten here, while `k8s_node_name` on the execution row is hydrated
+    /// from the verified pod so a replacement pod never clears it.
     ///
     /// `budget` bounds the apiserver GET so a wedged apiserver can't stall
     /// the caller's loop. A timeout or transport error is returned as an
@@ -122,7 +125,10 @@ impl KubernetesSubstrate {
         let Some(execution) = self.store.active_execution_status(sandbox_uuid).await? else {
             return Ok(ExecutionHydrationOutcome::NotRoutable);
         };
-        if execution.state == ActiveExecutionState::Running && execution.pod_ip.is_some() {
+        if execution.state == ActiveExecutionState::Running
+            && execution.pod_ip.is_some()
+            && execution.k8s_node_name.is_some()
+        {
             return Ok(ExecutionHydrationOutcome::AlreadyRoutable);
         }
         // Authoritative uncached GET: DB state is about to be written from
@@ -153,21 +159,27 @@ impl KubernetesSubstrate {
         else {
             return Ok(ExecutionHydrationOutcome::NotRoutable);
         };
+        let pod_client = pod.as_ref().and_then(|pod| pod.client_id());
+        let meta = (
+            Some(identity.pod_uid.as_str()),
+            Some(identity.pod_ip.as_str()),
+            Some(identity.node_name.as_str()),
+            pod_client.as_ref(),
+        );
         match self
             .store
-            .persist_pod_metadata(
+            .persist_fenced_pod_metadata(
                 sandbox_uuid,
-                execution.generation,
-                identity.pod_uid.as_deref(),
-                Some(identity.pod_ip.as_str()),
-                pod.as_ref().and_then(|pod| pod.client_id()).as_ref(),
+                (execution.generation, execution.pod_fence()),
+                meta,
+                (None, PlacementRetryDisposition::RetryConverges),
             )
             .await?
         {
             // `Hydrated` is claimed only when the resulting row satisfies
             // the exact predicate the converge CAS checks: `running` with a
             // pod IP.
-            Some(ActiveExecutionState::Running) => Ok(ExecutionHydrationOutcome::Hydrated),
+            Some((ActiveExecutionState::Running, _)) => Ok(ExecutionHydrationOutcome::Hydrated),
             // The row exists but is not `running` — e.g. `recovering`, whose
             // promote to `running` is owned by the node-side recovery flow
             // and deliberately not overridden by a metadata write. The pod
@@ -225,6 +237,9 @@ impl KubernetesSubstrate {
         sandbox: &Sandbox,
         snapshot: RestoreSnapshotChoice,
     ) -> Result<SuspendRestorePlan, SubstrateError> {
+        if self.store.is_memory_dropped_disk_pin(sandbox.id).await? {
+            return Err(super::store::memory_dropped_restore_pending());
+        }
         let existing = self
             .existing_suspend_restore_annotations(sandbox.id)
             .await?;

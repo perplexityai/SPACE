@@ -19,8 +19,10 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    current_disk_artifact_backup_ready, failed_repair_revert_eligibility,
-    restore_retry_suspended_revert_snapshot_exists, started_suspend_revert_eligibility,
+    current_disk_artifact_backup_ready, failed_repair_capture_revert_eligibility,
+    newest_suspend_activity_capture_agreed, newest_suspend_capture_agreed,
+    pinned_capture_is_restore_source, pinned_snapshot_is_restore_source,
+    restore_retry_suspended_revert_agreed, started_suspend_capture_revert_eligibility,
 };
 use pplx_space_sql_locator::sql;
 
@@ -162,11 +164,15 @@ where
 /// abandoned).
 ///
 /// Guarded on `restoring`, no evacuation marker, no active execution, and
-/// [`restore_retry_suspended_revert_snapshot_exists`]. The caller holds the
-/// sandbox row lock, which execution creation also takes, so no successor
-/// execution can appear between this proof and commit. Callers retire the
-/// execution, or confirm that none is active, earlier in this transaction.
-/// The caller must pass its open transaction.
+/// [`restore_retry_suspended_revert_agreed`]. A pinned row whose
+/// history is unordered ([`restore_order_unordered`]) or whose pinned capture
+/// isn't the newest suspend capture ([`no_newer_suspend_capture`]) isn't
+/// reverted here: clearing its pin would change or block what `suspended`
+/// restores, so it stays `restoring` until the sweeper's revert keeps the pin.
+/// The caller holds the sandbox row lock, which execution creation also takes,
+/// so no successor execution can appear between this proof and commit. Callers
+/// retire the execution, or confirm that none is active, earlier in this
+/// transaction. The caller must pass its open transaction.
 pub async fn recover_markerless_restoring_after_execution_cleanup<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -174,7 +180,9 @@ pub async fn recover_markerless_restoring_after_execution_cleanup<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let safe_revert_snapshot = restore_retry_suspended_revert_snapshot_exists("s");
+    let agreed_revert_snapshot = restore_retry_suspended_revert_agreed("s", false);
+    let restore_loads_pinned = pinned_capture_is_restore_source("s");
+    let k8s_loads_pinned = pinned_snapshot_is_restore_source("s");
     let query = format!(
         "UPDATE sandboxes s
                 SET lifecycle = 'suspended',
@@ -197,7 +205,9 @@ where
                      WHERE e.sandbox_id = s.id
                        AND e.active
                 )
-                AND {safe_revert_snapshot}"
+                AND {agreed_revert_snapshot}
+                AND {restore_loads_pinned}
+                AND {k8s_loads_pinned}"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
@@ -208,7 +218,7 @@ where
 
 /// Revert an unplaced `started` row to `suspended` when no execution is
 /// active and no execution row still has a `pod_ip`, and its current suspend
-/// snapshot is still eligible ([`started_suspend_revert_eligibility`]).
+/// snapshot is still eligible ([`started_suspend_capture_revert_eligibility`]).
 /// Execution retirement clears `pod_ip`, so this does not prove that no pod
 /// ever had an IP. Writes an **inference**. Returns whether the row moved.
 ///
@@ -233,7 +243,7 @@ where
 /// Revert an unplaced `started` row to `suspended` when its active execution
 /// at `generation` is a `recovery_failed` one that tracks no pod and no newer
 /// execution is active, and its snapshot passes
-/// [`failed_repair_revert_eligibility`]. Writes an **inference**. Returns
+/// [`failed_repair_capture_revert_eligibility`]. Writes an **inference**. Returns
 /// whether the row moved.
 ///
 /// The caller holds the sandbox row lock. The `recovery_failed` execution
@@ -272,7 +282,8 @@ where
 {
     /// Built once: every input is a literal or a bind placeholder.
     static EXECUTION_RETIRED_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let eligibility = started_suspend_revert_eligibility("s");
+        let eligibility = started_suspend_capture_revert_eligibility("s");
+        let k8s_current = newest_suspend_capture_agreed("s", false);
         sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
@@ -310,14 +321,16 @@ where
                      WHERE e.sandbox_id = s.id
                        AND e.pod_ip IS NOT NULL
                  )
-                AND {eligible}",
+                AND {eligible}
+                AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
         ))
     });
     /// Built once: every input is a literal or a bind placeholder.
     static FAILED_RECOVERY_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let eligibility = failed_repair_revert_eligibility("s");
+        let eligibility = failed_repair_capture_revert_eligibility("s");
+        let k8s_current = newest_suspend_activity_capture_agreed("s");
         sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
@@ -361,7 +374,8 @@ where
                        AND newer.active
                        AND newer.generation > args.generation
                  )
-                AND {eligible}",
+                AND {eligible}
+                AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
         ))
@@ -387,7 +401,15 @@ where
 ///
 /// * an active execution that doesn't predate the row's current stop: the row
 ///   is no longer `stopped`, or the execution was created after its
-///   `lifecycle_changed_at`;
+///   `lifecycle_changed_at`. One execution newer than the stop is retired all
+///   the same: the one a stay-stopped runtime upgrade claimed and recorded
+///   and didn't finish (its upgrade recorded, its claim targeting `stopped`),
+///   once its lease has ended (a live one refuses, below). The row stays
+///   `stopped` throughout such an upgrade, so its execution postdates the
+///   stop, and refusing it would hold the evacuation, and the drain, forever.
+///   The evacuation took it over when it opened and deleted the upgrade's pod,
+///   and saw it gone, before it minted the backup the teardown requires
+///   durable; that backup stands in for the one the upgrade may still owe;
 /// * an active execution holding an activation attempt that hasn't expired,
 ///   or that has no expiry;
 /// * no row carries the `'stopped'` evacuation marker. A start moves the
@@ -415,7 +437,13 @@ where
                            AND execution.active
                            AND NOT (
                                sandbox.lifecycle = 'stopped'
-                               AND execution.created_at <= sandbox.lifecycle_changed_at
+                               AND (
+                                   execution.created_at <= sandbox.lifecycle_changed_at
+                                   OR (
+                                       execution.runtime_upgrade_operation_id IS NOT NULL
+                                       AND COALESCE(execution.activation_attempt_target_state = 'stopped', FALSE)
+                                   )
+                               )
                            )
                     )
                  OR EXISTS (
@@ -424,7 +452,7 @@ where
                          WHERE execution.sandbox_id = $1
                            AND execution.active
                            AND execution.activation_attempt_id IS NOT NULL
-                           AND COALESCE(execution.activation_attempt_expires_at > NOW(), TRUE)
+                           AND COALESCE(execution.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE)
                     )
                  OR NOT EXISTS (
                         SELECT 1

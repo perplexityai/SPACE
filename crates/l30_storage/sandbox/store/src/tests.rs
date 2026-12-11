@@ -854,15 +854,8 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     .execute(pool)
     .await?;
     let marked_id = SandboxId::from_uuid(marked);
-    insert_full_snapshot(
-        pool,
-        marked,
-        Uuid::now_v7(),
-        "ready",
-        "2026-01-01T00:00:00Z",
-        false,
-    )
-    .await?;
+    let older = Uuid::now_v7();
+    insert_full_snapshot(pool, marked, older, "ready", "2026-01-01T00:00:00Z", false).await?;
     assert!(
         !durably_restorable(pool, marked_id).await?,
         "another artifact's snapshot"
@@ -889,6 +882,53 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     assert!(
         durably_restorable(pool, marked_id).await?,
         "a newer failed row of another artifact doesn't displace the marked one"
+    );
+    insert_full_snapshot(
+        pool,
+        marked,
+        older,
+        "creating",
+        "2026-01-05T00:00:00Z",
+        false,
+    )
+    .await?;
+    assert!(
+        durably_restorable(pool, marked_id).await?,
+        "a late retry of an older capture doesn't block release of the marked one"
+    );
+    let gen1_failed = Uuid::now_v7();
+    insert_full_snapshot(
+        pool,
+        marked,
+        gen1_failed,
+        "failed",
+        "2026-01-06T00:00:00Z",
+        false,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots SET generation = 1 WHERE sandbox_id = $1 AND local_artifact_id = $2"
+    ))
+    .bind(marked)
+    .bind(gen1_failed)
+    .execute(pool)
+    .await?;
+    assert!(
+        durably_restorable(pool, marked_id).await?,
+        "inferred rank-zero tie still ignores a late retry of an older capture"
+    );
+    insert_full_snapshot(
+        pool,
+        marked,
+        Uuid::now_v7(),
+        "creating",
+        "2026-01-07T00:00:00Z",
+        false,
+    )
+    .await?;
+    assert!(
+        !durably_restorable(pool, marked_id).await?,
+        "inferred rank-zero tie still preserves first-registration order for newer in-flight capture"
     );
 
     let unmarked = insert_sandbox(pool, None, "suspended").await?;

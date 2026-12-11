@@ -14,8 +14,8 @@ use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_cluster_trigger_queue::test_support::node_refs;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_db_test_fixtures::{
-    insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state, publish_ready_disk_artifact,
-    try_pg_test_db, try_pg_test_db_with_max_connections,
+    insert_pool_slot_receipt, insert_ready_worker_node, pg_test_db, pool_slot_receipt_state,
+    publish_ready_disk_artifact, try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_internal_api_server::{
@@ -4538,6 +4538,136 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     Ok(())
 }
 
+/// A stopped sandbox's runtime upgrade boots its disk under an activation
+/// attempt that targets `stopped`, while the row stays `stopped`. No
+/// activation-completion receipt the boot can publish, for the started boot
+/// or the stopped end, moves the row or releases the attempt; the upgrade
+/// retires the execution itself.
+#[tokio::test(flavor = "current_thread")]
+async fn activation_completion_receipt_never_moves_a_stopped_runtime_upgrade() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let sandbox_id = SandboxId::new();
+    let attempt = Uuid::now_v7();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
+    insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+    sqlx::query(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                route_activation_id = $2,
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                activation_attempt_target_state = 'stopped'
+          WHERE sandbox_id = $1 AND generation = 7",
+    )
+    .bind(sandbox_id)
+    .bind(attempt)
+    .execute(&db.pool)
+    .await?;
+
+    for target in ["started", "stopped"] {
+        let receipt = activation_completed_state(sandbox_id, Uuid::now_v7(), target, 7, attempt);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[receipt]).await?;
+        tx.commit().await?;
+
+        assert_eq!(
+            sandbox_lifecycle(&db.pool, sandbox_id).await?,
+            "stopped",
+            "{target}"
+        );
+        let owner = sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
+            "SELECT activation_attempt_id, activation_attempt_target_state
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = $1 AND generation = 7",
+        )
+        .bind(sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            owner,
+            (Some(attempt), Some("stopped".to_string())),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+/// A stopped sandbox's runtime upgrade whose boot fails publishes an
+/// activation-rollback receipt for its attempt, targeting `stopped`. The
+/// receipt retires the upgrade's execution, but the sandbox stays placed on
+/// the node holding its disk: a `stopped` row no node is recorded as holding
+/// is one node drain neither evacuates nor waits for.
+#[tokio::test(flavor = "current_thread")]
+async fn activation_rollback_of_a_stopped_runtime_upgrade_keeps_its_placement() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let sandbox_id = SandboxId::new();
+    let attempt = Uuid::now_v7();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
+    insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
+    sqlx::query(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                route_activation_id = $2,
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                activation_attempt_target_state = 'stopped',
+                runtime_upgrade_operation_id = $3,
+                runtime_upgrade_target_environment_ref = $4,
+                runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
+          WHERE sandbox_id = $1 AND generation = 7",
+    )
+    .bind(sandbox_id)
+    .bind(attempt)
+    .bind(Uuid::now_v7())
+    .bind(format!("sha256:{}", "e1".repeat(32)))
+    .execute(&db.pool)
+    .await?;
+
+    let receipt = activation_rollback_state(
+        sandbox_id,
+        Uuid::now_v7(),
+        "stopped",
+        7,
+        attempt,
+        SandboxQuarantineReasonCode::ColdActivationInterrupted,
+    );
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[receipt]).await?;
+    tx.commit().await?;
+
+    let active: bool = sqlx::query_scalar(
+        "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7",
+    )
+    .bind(sandbox_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(
+        !active,
+        "the rollback receipt retires the upgrade's execution"
+    );
+    let (lifecycle, active_node_id, placement) =
+        sqlx::query_as::<_, (String, Option<NodeId>, String)>(
+            "SELECT lifecycle, active_node_id, placement FROM sandboxes WHERE id = $1",
+        )
+        .bind(sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(lifecycle, "stopped");
+    assert_eq!(
+        active_node_id,
+        Some(node_id),
+        "the rollback unplaced the sandbox"
+    );
+    assert_eq!(placement, "on_node");
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn activation_completion_receipt_cannot_overwrite_a_newer_suspend_claim() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -5042,6 +5172,36 @@ async fn complete_template_inventory_keeps_network_policy_row_across_a_rebuild()
 
     publish(vec![build("sha256:h3", generation)]).await?;
     assert_eq!(policy_generation().await?, Some(Some(template_generation)));
+
+    // A rebuild whose policy carries a forward rule records no observation,
+    // so it must not keep the old one either.
+    let forwarding: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))?;
+    publish(vec![PublishedTemplateState {
+        network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+            &forwarding,
+        )),
+        ..build("sha256:h4", generation)
+    }])
+    .await?;
+    assert_eq!(builds().await?, ["sha256:h4"]);
+    assert_eq!(
+        policy_generation().await?,
+        None,
+        "a rebuild whose policy carries a forward rule must not keep the old one"
+    );
 
     publish(Vec::new()).await?;
     assert!(builds().await?.is_empty());

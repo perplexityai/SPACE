@@ -1,0 +1,57 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-spaced-host-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/spaced/host/server:lib": "pplx_space_spaced_host_server",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_spaced_host_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/spaced/host/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "space-spaced-host-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/spaced/host/server:lib": "pplx_space_spaced_host_server",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_spaced_host_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/spaced/host/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)

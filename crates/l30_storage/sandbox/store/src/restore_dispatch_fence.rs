@@ -315,28 +315,28 @@ where
 }
 
 /// Expire the fence `restore_lease_token` holds on the sandbox's active
-/// execution, as its owner rolls the claim back to `suspended` without
-/// retiring the execution. Writes an **operation step** (the claim's
+/// execution, rotating it to `rotated_token` when the revert keeps the row
+/// `restoring`, so [`take_over_unsent_user_restore`] or
+/// [`take_over_reverted_user_restore`] may take over while the reverted
+/// owner's old token is fenced out. Writes an **operation step** (the claim's
 /// compensation). Returns whether the execution carried that fence.
 ///
-/// The expiry is the transaction's `NOW()`, which is also the
-/// `lifecycle_changed_at` the revert writes, so
-/// [`take_over_reverted_user_restore`] finds the fence in force when the row
-/// last changed lifecycle and may take the row over at once. No guard of its
-/// own: the caller holds the row lock it took on `restoring` under that token
-/// and moves the lifecycle in the same transaction. The caller must pass its
-/// open transaction.
+/// No guard of its own: the caller holds the row lock it took on `restoring`
+/// under `restore_lease_token` and moves the lifecycle in the same
+/// transaction. The caller must pass its open transaction.
 pub async fn release_reverted_user_restore_fence<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
+    rotated_token: Option<Uuid>,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     let released = sqlx::query_scalar::<_, bool>(sql!(
         "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_expires_at = NOW(),
+            SET restore_dispatch_fence_token = COALESCE($3::uuid, restore_dispatch_fence_token),
+                restore_dispatch_fence_expires_at = NOW(),
                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
           WHERE sandbox_id = $1
             AND active
@@ -345,6 +345,7 @@ where
     ))
     .bind(sandbox_id)
     .bind(restore_lease_token)
+    .bind(rotated_token)
     .fetch_optional(tx.into_sqlx())
     .await?;
     Ok(released.is_some())
@@ -371,7 +372,11 @@ where
 /// its own execution claim leaves the row to the next one, as its owner did.
 ///
 /// The caller holds the sandbox row lock in `tx`, which the owner's
-/// [`clear_for_dispatch`] path also takes. The caller must pass its open
+/// [`clear_for_dispatch`] path also takes. Converts
+/// [`crate::restore_lease::RestoreClaimError::CaptureAheadOfClock`] into a
+/// lock-contention [`DbError`] (`SQLSTATE 55P03`) when a pre-claim snapshot
+/// or `placement_changed_at` sits at or ahead of `clock_timestamp()`, in
+/// which case the caller must roll back `tx`. The caller must pass its open
 /// transaction.
 pub async fn take_over_reverted_user_restore<C>(
     tx: &mut C,
@@ -398,6 +403,7 @@ where
             AND s.id = e.sandbox_id
             AND s.lifecycle = 'suspended'
             AND s.evacuation_restore_target IS NULL
+            AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
             AND (
               s.restore_lease_expires_at IS NULL
               OR s.restore_lease_expires_at <= NOW()
@@ -410,22 +416,30 @@ where
     .bind(restore_lease_token)
     .bind(fence_ttl_secs as f64)
     .fetch_optional((&mut *tx).into_sqlx())
-    .await?;
+    .await
+    .map_err(DbError::from)?;
     if fenced.is_none() {
         return Ok(None);
     }
-    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+    let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'restoring',
                 restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
                 restore_lease_token = $3
           WHERE id = $1
             AND lifecycle = 'suspended'
+            AND current_local_artifact_kind IS DISTINCT FROM 'disk'
          RETURNING 'suspended' AS lifecycle, $3::uuid AS restore_lease_token"
     ))
     .bind(sandbox_id)
     .bind(lease_ttl_secs)
     .bind(restore_lease_token)
-    .fetch_optional(tx.into_sqlx())
-    .await?)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if claimed.is_some() {
+        crate::restore_lease::advance_fresh_restore_claim_cutoff(tx.into_sqlx(), sandbox_id)
+            .await?;
+    }
+    Ok(claimed)
 }

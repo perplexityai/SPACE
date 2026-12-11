@@ -7,9 +7,9 @@
 //! `runtime_upgrade` reconciler records the subjects a kind's driver finds
 //! ([`insert_pending`]), leases them under the campaign's pacing
 //! ([`lease_items`]), and records each outcome under its lease
-//! ([`finish_item`]). A sandbox campaign's driver finds its subjects with
-//! [`sandbox_candidates`] and re-reads one with [`subject_sandbox`]. The
-//! admin API starts ([`create_campaign`]), pauses ([`pause_campaign`]),
+//! ([`finish_item`]). Sandbox campaign drivers find their subjects with
+//! [`sandbox_candidates`] or [`force_restart_candidates`] and re-read one with
+//! [`subject_sandbox`]. The admin API starts ([`create_campaign`]), pauses ([`pause_campaign`]),
 //! resumes ([`resume_campaign`]), aborts ([`abort_campaign`]) and reads
 //! ([`get_record`], [`list_records`]) campaigns.
 //!
@@ -41,11 +41,12 @@
 //! * **Subject kind follows the campaign.** Items go only into unfinished
 //!   campaigns whose kind names their subject kind
 //!   ([`CampaignKind::subject_kind`]).
-//! * **Per-node pacing only where the campaign paces by node.** A `sandboxes`
-//!   item counts against `max_in_flight_per_node` on the node that last
-//!   published its sandbox; `templates` and `sandbox_memory_drops` items run
-//!   in the controller rather than on a worker node, so they count against the
-//!   cluster cap only ([`CampaignKind::paces_per_node`]).
+//! * **Per-node pacing only where the campaign paces by node.** `sandboxes`
+//!   and `sandbox_force_restarts` items count against `max_in_flight_per_node`
+//!   on the node that last published their sandbox; `templates` and
+//!   `sandbox_memory_drops` items run in the controller rather than on a worker
+//!   node, so they count against the cluster cap only
+//!   ([`CampaignKind::paces_per_node`]).
 //! * **Generation.** The schema owns `generation`: a `BEFORE UPDATE`
 //!   trigger raises it by exactly one whenever an update changes another
 //!   column (other than `updated_at` and the user columns), and overrides any
@@ -114,7 +115,11 @@ pub use phase::{
     CompletionGate, complete_if_drained, complete_if_drained_when, pause_if_over_budget,
 };
 pub use pplx_space_rollout_queue::{MAX_LEASE, clamp_lease};
-pub use sandboxes::{SandboxCandidate, SubjectSandbox, sandbox_candidates, subject_sandbox};
+pub use sandboxes::{
+    ForceRestartCandidate, ForceRestartCandidatePage, SandboxCandidate, StartedPendingTargetPage,
+    StartedPendingTargetSandbox, SubjectSandbox, force_restart_candidates, sandbox_candidates,
+    started_pending_target_sandboxes, stopped_pending_target_sandboxes, subject_sandbox,
+};
 pub use twin_readers::{
     HOLDING_SAMPLE, KubernetesWorkerPresence, TwinReaders, WorkerTwinStatus, worker_twin_statuses,
     workers_not_reading_twins,
@@ -218,6 +223,9 @@ closed_vocabulary!(
         Templates => "templates",
         Sandboxes => "sandboxes",
         SandboxMemoryDrops => "sandbox_memory_drops",
+        /// Cold-restart running and paused sandboxes from a blocked source
+        /// onto the target and start them again on the target.
+        SandboxForceRestarts => "sandbox_force_restarts",
     }
 );
 
@@ -292,26 +300,29 @@ impl CampaignKind {
     pub const fn subject_kind(self) -> SubjectKind {
         match self {
             Self::Templates => SubjectKind::TemplateRelease,
-            Self::Sandboxes | Self::SandboxMemoryDrops => SubjectKind::Sandbox,
+            Self::Sandboxes | Self::SandboxMemoryDrops | Self::SandboxForceRestarts => {
+                SubjectKind::Sandbox
+            }
         }
     }
 
     /// Whether [`lease_items`] paces this campaign's items by the node that
     /// last published each subject (`max_in_flight_per_node`) and gates them
-    /// on that node's reachability and environment evidence. `sandboxes` runs
-    /// on the worker node; `templates` and `sandbox_memory_drops` run in the
-    /// controller and count against `max_in_flight_per_cluster` alone.
+    /// on that node's reachability and environment evidence. `sandboxes` and
+    /// `sandbox_force_restarts` pace by the source worker node; `templates`
+    /// and `sandbox_memory_drops` run in the controller and count against
+    /// `max_in_flight_per_cluster` alone.
     pub const fn paces_per_node(self) -> bool {
         match self {
-            Self::Sandboxes => true,
+            Self::Sandboxes | Self::SandboxForceRestarts => true,
             Self::Templates | Self::SandboxMemoryDrops => false,
         }
     }
 }
 
 /// Campaign kinds a cluster-controller driver moves, so the API starts
-/// campaigns of them: templates. The sandbox driver adds its kind here as it
-/// lands, with the controller's `runtime_upgrade::Drivers` registration. A
+/// campaigns of them: templates. The sandbox drivers add their kinds here as
+/// they land, with the controller's `runtime_upgrade::Drivers` registration. A
 /// campaign of a kind without a driver would sit in canary forever.
 pub const RUNTIME_UPGRADE_DRIVEN_KINDS: &[CampaignKind] = &[CampaignKind::Templates];
 

@@ -44,6 +44,10 @@ uv run --frozen --python 3.11 -m space_smoke list --tier manual
 uv run --frozen --python 3.11 -m space_smoke run local.garbage_collectors_reclaim_independent_resources
 ```
 
+Kind Firewall Rules CI runs the four `local.firewall_rules_*` scenarios by name
+nightly and on pull requests that change the firewall rules code, each on its
+own bench ("Firewall rules lane in CI" in `infra/space/kind/README.md`).
+
 A set that runs by name, manual scenarios included, splits across benches
 with the same duration hints as `--shard` (`space_smoke/sharding.py`): `list`
 takes an ID prefix and a shard, and each bench runs its share by name, one
@@ -568,12 +572,11 @@ uv run --frozen --python 3.11 -m space_smoke.inventory --check
 | [native_recovery.slow_operation_does_not_block_later_work](native_recovery_slow_operation_does_not_block_later_work.py) | routine | `kind-native-hardening`; kind; kubernetes | With an idle dispatcher slot, a later pause finishes while an earlier sandbox suspend is held running by a reversible object-storage outage. |
 | [network_policy.v1_cidr_allow](network_policy_v1_cidr_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A matching V1 CIDR allow overrides default deny. |
 | [network_policy.v1_cidr_deny](network_policy_v1_cidr_deny.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A matching V1 CIDR deny overrides default allow. |
-| [network_policy.v1_deny_precedes_allow](network_policy_v1_deny_precedes_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | V1 blocks an explicitly allowed IP when a broader denied CIDR contains it. |
 | [network_policy.v1_domain_binding](network_policy_v1_domain_binding.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A domain allow rejects mismatched SNI, missing SNI, and mismatched Host. |
 | [network_policy.v1_exact_ip_allow](network_policy_v1_exact_ip_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A V1 exact-IP allow overrides default deny without using CIDR syntax. |
 | [network_policy.v1_exact_ip_deny](network_policy_v1_exact_ip_deny.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A V1 exact-IP deny overrides default allow without using CIDR syntax. |
 | [network_policy.v1_fastly_shared_edge_bypass](network_policy_v1_fastly_shared_edge_bypass.py) | routine | `ecw`; deployed, kind; direct, kubernetes | An allowed Fastly tenant cannot authorize another host on its edge IP. |
-| [network_policy.v1_rules_survive_restore](network_policy_v1_rules_survive_restore.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A V1 allow/deny policy enforces default deny and retains the same behavior after the sandbox is suspended and restored. |
+| [network_policy.v1_rules_survive_restore](network_policy_v1_rules_survive_restore.py) | routine | `ecw`; deployed, kind; direct, kubernetes | A V1 allow/deny policy enforces deny-before-allow and default deny, and retains the same behavior after the sandbox is suspended and restored. |
 | [network_policy.v1_tcp_dns_transport_respects_ip_allow](network_policy_v1_tcp_dns_transport_respects_ip_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | TCP DNS enforces reserved resolver IPs and queried domains independently. |
 | [network_policy.v1_udp_deny_precedes_allow](network_policy_v1_udp_deny_precedes_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | An overlapping V1 CIDR deny takes precedence over an exact UDP allow. |
 | [network_policy.v1_udp_respects_cidr_allow](network_policy_v1_udp_respects_cidr_allow.py) | routine | `ecw`; deployed, kind; direct, kubernetes | UDP DNS enforces the resolver CIDR and queried domain independently. |

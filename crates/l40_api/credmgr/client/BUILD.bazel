@@ -1,0 +1,111 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/credmgr/client",
+        "CARGO_WORKSPACE_DIR": "../../../../",
+        "PROTOC": "$(execpath //bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_credmgr_client_build_script",
+    data = [
+        "Cargo.toml",
+        "//:proto_inputs",
+        "//bazel:protoc_include_dir",
+        "//bazel:protoc_includes",
+    ],
+    edition = "2024",
+    tools = ["//bazel:protoc"],
+    deps = [
+        "//crates/l10_foundation/common/proto/build:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/endpoint.rs",
+        "src/lib.rs",
+        "src/token.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
+        "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_credmgr_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/env/vars:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
+        "//crates/l20_domain/credential/injection:lib",  # keep
+        "//crates/l20_domain/host/layout:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+        "@crates//:zeroize-1.9.0",  # keep
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/debug_redaction_tests.rs",
+        "src/endpoint.rs",
+        "src/endpoint/tests.rs",
+        "src/error_reason_tests.rs",
+        "src/lib.rs",
+        "src/token.rs",
+        "src/token/tests.rs",
+        "src/zeroize_tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
+        "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_credmgr_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/credmgr/client",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/env/vars:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
+        "//crates/l20_domain/credential/injection:lib",  # keep
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:rustls-0.23.46",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+        "@crates//:uuid-1.26.1",
+        "@crates//:zeroize-1.9.0",  # keep
+    ],
+)

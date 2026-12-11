@@ -110,6 +110,12 @@ fn campaign_kind_metadata_and_item_error_sanitization_cover_all_variants() {
         (Templates, "templates", TemplateRelease, false),
         (Sandboxes, "sandboxes", Sandbox, true),
         (MemDrops, "sandbox_memory_drops", Sandbox, false),
+        (
+            CampaignKind::SandboxForceRestarts,
+            "sandbox_force_restarts",
+            Sandbox,
+            true,
+        ),
     ];
     assert_eq!(CampaignKind::ALL.len(), cases.len());
     for (k, wire, sk, paced) in cases {

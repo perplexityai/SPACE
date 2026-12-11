@@ -917,6 +917,7 @@ fn wire_policy(egress: Egress) -> policy_proto::NetworkPolicyV1 {
                 ],
             }],
             tls_interception_exemptions: Vec::new(),
+            egress_forward_rules: Vec::new(),
         },
     }
 }
@@ -939,6 +940,7 @@ fn stored_policy(egress: Egress) -> NetworkPolicyV1 {
                     RULED_ALLOW_DOMAIN.parse().unwrap(),
                 )],
                 deny: vec![EgressDestinationV1::Cidr(RULED_DENY_CIDR.parse().unwrap())],
+                forward_rules: Vec::new(),
             },
             tls_interception: TlsInterception::On,
             network_credential_rules: vec![NetworkCredentialRuleV1 {

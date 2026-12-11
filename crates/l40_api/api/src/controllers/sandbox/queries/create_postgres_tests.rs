@@ -1167,6 +1167,10 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         panic!("unused")
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
     async fn create_execution(
         &self,
         _request: CreateExecutionRequest<'_>,
@@ -1182,6 +1186,15 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         &self,
         _request: crate::controllers::substrate::RetireExecutionRequest,
     ) -> Result<crate::controllers::substrate::RetireExecutionOutcome, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::controllers::substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError>
+    {
         panic!("unused")
     }
 
@@ -1483,6 +1496,13 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError> {
         panic!("unused")
     }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        panic!("unused")
+    }
 }
 
 /// The real Kubernetes substrate with only its node RPC faked: admitted-claim
@@ -1512,6 +1532,10 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         panic!("unused")
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
+
     async fn create_execution(
         &self,
         _request: CreateExecutionRequest<'_>,
@@ -1527,6 +1551,15 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         &self,
         _request: crate::controllers::substrate::RetireExecutionRequest,
     ) -> Result<crate::controllers::substrate::RetireExecutionOutcome, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        _sandbox_id: SandboxId,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::controllers::substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError>
+    {
         panic!("unused")
     }
 
@@ -1722,6 +1755,13 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
             .unwrap()
             .push((claim.sandbox_id, wait_until_ready));
         Ok(())
+    }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        panic!("unused")
     }
 }
 
@@ -4327,5 +4367,48 @@ async fn postgres_pooled_adoption_transient_label_failure_fails_retryably_withou
     assert_eq!(substrate.prepare_calls(), 0);
     let committed = sandbox_exists(&db.pool, sandbox_id).await?;
     assert!(!committed, "the adoption didn't commit");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_rejects_egress_forward_rules_before_persisting() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id = insert_template_release(&db.pool, "seed", "sha256:forward-rules").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+    let controller = direct_sandbox_controller(&db.pool);
+    let mut req = pooled_create_request(
+        "forward-rules-probe",
+        Some(crate::test_support::policy_with_egress_forward_rule()),
+    );
+    req.boot_mode = Some("cold".to_string());
+    req.template = Some("seed:latest".parse()?);
+
+    let error = controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &req,
+            SandboxApiMetricIdentity::native("create"),
+            FederatedSandboxCreateContext::new(None, None),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.to_string(),
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+    let created = admin_listed(
+        &db.pool,
+        AdminListFilter {
+            user_id: Some(actor.id),
+            ..AdminListFilter::default()
+        },
+    )
+    .await?;
+    assert_eq!(created, 0);
     Ok(())
 }

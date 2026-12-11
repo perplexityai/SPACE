@@ -1,0 +1,65 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/content/hasher:lib": "pplx_space_content_hasher",
+        "//crates/l10_foundation/page/cache:lib": "pplx_space_page_cache",
+        "//crates/l10_foundation/sparse/file:lib": "pplx_space_sparse_file",
+        "//crates/l10_foundation/stopwatch:lib": "pplx_space_stopwatch",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_zstd_file_codec",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/content/hasher:lib",
+        "//crates/l10_foundation/page/cache:lib",
+        "//crates/l10_foundation/sparse/file:lib",
+        "//crates/l10_foundation/stopwatch:lib",
+        "@crates//:hex-0.4.3",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
+        "@crates//:zstd-0.14.3",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/content/hasher:lib": "pplx_space_content_hasher",
+        "//crates/l10_foundation/page/cache:lib": "pplx_space_page_cache",
+        "//crates/l10_foundation/sparse/file:lib": "pplx_space_sparse_file",
+        "//crates/l10_foundation/stopwatch:lib": "pplx_space_stopwatch",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_zstd_file_codec",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/content/hasher:lib",
+        "//crates/l10_foundation/page/cache:lib",
+        "//crates/l10_foundation/sparse/file:lib",
+        "//crates/l10_foundation/stopwatch:lib",
+        "@crates//:blake3-1.8.7",
+        "@crates//:hex-0.4.3",
+        "@crates//:rstest-0.27.0",
+        "@crates//:sha2-0.11.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
+        "@crates//:zstd-0.14.3",
+    ],
+)

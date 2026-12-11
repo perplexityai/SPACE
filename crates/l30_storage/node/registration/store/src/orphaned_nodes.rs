@@ -12,63 +12,41 @@
 //!   and a v2 drain's row (whose cancel pending has no phase) to the v2
 //!   loop. A row under an engine this build doesn't know is someone's drain
 //!   too, so it is never a candidate.
-//! - `unheld_by_sandbox` guards empty-orphan deletion ([`candidates`] /
-//!   [`delete_if_orphan`]): no sandbox outside `failed` and `deleted` names the
-//!   node through `active_node_id` or `target_node_id`. `quarantined` is not
-//!   terminal here: it keeps the node association until an operator or a healer
-//!   releases the sandbox.
+//! - `node_unheld_by_sandbox` guards empty and durable-suspended orphan
+//!   deletion ([`candidates`] / [`delete_if_orphan`]): no sandbox outside
+//!   `failed` and `deleted` names the node through `active_node_id`, no
+//!   non-terminal sandbox names it through `target_node_id` unless it is
+//!   `suspended`, durably portable, and has no in-flight snapshot upload, and
+//!   no non-terminal sandbox has an in-flight upload sourced from the node.
+//!   `quarantined` is not terminal here: it keeps the node association until an
+//!   operator or a healer releases the sandbox.
 //! - `handoff_eligible_by_sandbox` guards the forced-drain handoff
 //!   ([`pinned_candidates`] / [`start_forced_drain_if_gone`]): the worker fails
-//!   `unheld_by_sandbox`, holds no `quarantined` sandbox, and holds no active
-//!   resident counted by the drained-node terminator's residency guard that v1's
-//!   gone-node bulk give-up spares (outside `RESIDENT_LIFECYCLES`, or marked
-//!   `suspending` with [`recoverable_suspend_snapshot_exists`]). Workers held by
-//!   unreleasable sandboxes stay parked outside both paths.
+//!   `node_unheld_by_sandbox`, holds no `quarantined` sandbox, and holds no
+//!   active resident counted by the drained-node terminator's residency guard
+//!   that v1's gone-node bulk give-up spares (outside `RESIDENT_LIFECYCLES`, or
+//!   marked `suspending` with [`recoverable_suspend_snapshot_exists`]). Workers
+//!   held by unreleasable sandboxes stay parked outside both paths.
 //!
-//! The delete also re-checks the `node_k8s.k8s_node_uid` the scan read:
-//! `nodes.id` derives from the Kubernetes node name, so a replacement
-//! instance behind the same name lands on the same row, and its
-//! registration moves the uid.
+//! The delete locks `nodes` `FOR UPDATE` then `node_k8s` `FOR SHARE` matching
+//! `expected_uid` (`nodes -> node_k8s` lock order): `nodes.id` derives from the
+//! Kubernetes node name, so a replacement instance behind the same name lands
+//! on the same row, and its registration moves the uid.
 
 use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_portability::recoverable_suspend_snapshot_exists;
+use pplx_space_sandbox_portability::{node_unheld_by_sandbox, recoverable_suspend_snapshot_exists};
 use pplx_space_sandbox_residency::{non_resident_lifecycle_exclusion, resident_lifecycle};
 use pplx_space_sql_locator::sql;
-
-/// Two-valued (`TRUE` / `FALSE`, never `NULL`) SQL fragment evaluating to TRUE
-/// iff no sandbox outside `failed` and `deleted` names `node_expr` through
-/// `active_node_id` or `target_node_id`.
-///
-/// The placement test is two `NOT EXISTS` probes rather than one over
-/// `active_node_id = n.id OR target_node_id = n.id`: the `OR` makes the planner
-/// `BitmapOr` both partial indexes and read every row pinned to the node, while
-/// each probe walks its own index and stops at the first non-terminal row.
-fn unheld_by_sandbox(node_expr: &str) -> String {
-    format!(
-        "(\n\
-             NOT EXISTS (\n\
-                 SELECT 1 FROM sandboxes\n\
-                  WHERE active_node_id = {node_expr}\n\
-                    AND lifecycle NOT IN ('failed', 'deleted')\n\
-             )\n\
-             AND NOT EXISTS (\n\
-                 SELECT 1 FROM sandboxes\n\
-                  WHERE target_node_id = {node_expr}\n\
-                    AND lifecycle NOT IN ('failed', 'deleted')\n\
-             )\n\
-         )"
-    )
-}
 
 /// Two-valued SQL fragment evaluating to TRUE iff `node_expr` is held by at
 /// least one non-terminal sandbox and every holder can release under v1's
 /// gone-node forced drain and [`crate::drained_node::delete_if_orphan`].
 fn handoff_eligible_by_sandbox(node_expr: &str) -> String {
-    let unheld = unheld_by_sandbox(node_expr);
+    let unheld = node_unheld_by_sandbox(node_expr);
     let terminator_holds = non_resident_lifecycle_exclusion("s");
     let v1_clears = resident_lifecycle("s");
     let recoverable = recoverable_suspend_snapshot_exists("s");
@@ -126,7 +104,7 @@ pub async fn candidates(
     limit: i64,
 ) -> Result<Vec<OrphanCandidateRow>, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let unheld = unheld_by_sandbox("n.id");
+        let unheld = node_unheld_by_sandbox("n.id");
         sql!(format!(
             "SELECT n.id, k.k8s_node_name, k.k8s_node_uid
              FROM nodes n
@@ -161,37 +139,48 @@ pub async fn candidates(
 }
 
 /// Delete `node_id`'s row while it is still eligible (see the module docs)
-/// and its `node_k8s.k8s_node_uid` is still `expected_uid`. Returns whether
-/// the row was deleted.
+/// and its `node_k8s.k8s_node_uid` is still `expected_uid`, under
+/// `nodes -> node_k8s` lock order ([`crate::locks::lock_node_for_update`] then
+/// [`crate::locks::share_lock_k8s_registration_with_uid`]). Returns whether
+/// the row was deleted. Caller must pass its open transaction.
 ///
-/// The uid compares through `COALESCE(…, '')`, so a missing or NULL stored
-/// uid matches a `None` expected one; a uid that appeared or moved since
-/// the scan refuses.
-pub async fn delete_if_orphan(
-    executor: impl Executor<'_>,
+/// A missing `node_k8s` row or a `k8s_node_uid` that appeared or moved since
+/// the scan refuses without deleting.
+pub async fn delete_if_orphan<C>(
+    tx: &mut C,
     node_id: NodeId,
     expected_uid: Option<&str>,
-) -> Result<bool, DbError> {
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let unheld = unheld_by_sandbox("$1");
+        let unheld = node_unheld_by_sandbox("$1");
         sql!(format!(
             "DELETE FROM nodes n
              WHERE n.id = $1
                AND n.managed_by = $3
                AND n.drain_phase IS NULL
                AND n.drain_engine IS NULL
-               AND COALESCE(
-                   (SELECT k8s_node_uid FROM node_k8s WHERE node_id = $1),
-                   ''
-               ) = COALESCE($2, '')
+               AND EXISTS (
+                   SELECT 1 FROM node_k8s k
+                    WHERE k.node_id = $1
+                      AND k.k8s_node_uid IS NOT DISTINCT FROM $2
+               )
                AND {unheld}"
         ))
     });
+    if !crate::locks::lock_node_for_update(&mut *tx, node_id).await? {
+        return Ok(false);
+    }
+    if !crate::locks::share_lock_k8s_registration_with_uid(&mut *tx, node_id, expected_uid).await? {
+        return Ok(false);
+    }
     let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(node_id)
         .bind(expected_uid)
         .bind(SubstrateKind::Kubernetes)
-        .execute(executor.into_sqlx())
+        .execute(tx.into_sqlx())
         .await?;
     Ok(result.rows_affected() > 0)
 }

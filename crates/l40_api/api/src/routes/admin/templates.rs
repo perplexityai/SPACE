@@ -507,6 +507,13 @@ pub async fn create_template(
             .into_response();
         }
     };
+    if let Err(message) =
+        crate::controllers::ensure_no_egress_forward_rules(&request.network_policy, |message| {
+            message
+        })
+    {
+        return api_error(StatusCode::BAD_REQUEST, message).into_response();
+    }
     let managing_org_id = match managing_org_id(
         &state.pool,
         "failed to load managing org for template create",
@@ -608,6 +615,12 @@ pub async fn update_template(
 ) -> impl IntoResponse {
     if let Err(error) = require_template_admin(&state.pool, &actor).await {
         return error.into_response();
+    }
+    if let Some(policy) = &request.network_policy
+        && let Err(message) =
+            crate::controllers::ensure_no_egress_forward_rules(policy, |message| message)
+    {
+        return api_error(StatusCode::BAD_REQUEST, message).into_response();
     }
     let expected_generation = if request.network_policy.is_some() {
         match parse_if_match_generation(&headers) {

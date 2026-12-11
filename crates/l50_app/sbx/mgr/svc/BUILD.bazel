@@ -1,0 +1,66 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-sbxmgr-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_sbxmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",  # keep
+        "//crates/l40_api/sbx/mgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)
+
+space_rust_test(
+    name = "space-sbxmgr-svc_test",
+    srcs = [
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_sbxmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",  # keep
+        "//crates/l40_api/sbx/mgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)

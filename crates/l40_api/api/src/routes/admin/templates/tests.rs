@@ -2378,3 +2378,80 @@ async fn wait_until_sessions_wait_on_locks(pool: &sqlx::PgPool, sessions: i64) -
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
+
+fn template_named<'a>(
+    templates: &'a [crate::models::TemplateResponse],
+    name: &str,
+) -> Option<&'a crate::models::TemplateResponse> {
+    templates.iter().find(|template| template.name == name)
+}
+
+#[tokio::test]
+async fn create_template_rejects_egress_forward_rules() -> TestResult {
+    let db = pg_test_db().await?;
+    let state = AppState::from_pool(db.pool.clone())
+        .await
+        .expect("app state from the test pool");
+    let actor = managing_org_admin(&db.pool).await?;
+    let request: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
+        "name": "forward-rules-probe",
+        "network_policy": crate::test_support::policy_with_egress_forward_rule(),
+    }))?;
+
+    let response = create_template(State(state), Extension(AuthUser(actor)), Json(request))
+        .await
+        .into_response();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let templates = pplx_space_template_store::templates::list_admin(&db.pool, None)
+        .await?
+        .into_iter()
+        .map(template_response)
+        .collect::<Vec<_>>();
+    assert!(template_named(&templates, "forward-rules-probe").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_template_rejects_egress_forward_rules() -> TestResult {
+    let db = pg_test_db().await?;
+    let template = TemplateName::parse("forward-rules-update-probe")?;
+    insert_template(&db.pool, &template).await?;
+    let state = AppState::from_pool(db.pool.clone())
+        .await
+        .expect("app state from the test pool");
+    let actor = managing_org_admin(&db.pool).await?;
+    let read = || async {
+        let templates = pplx_space_template_store::templates::list_admin(&db.pool, None)
+            .await?
+            .into_iter()
+            .map(template_response)
+            .collect::<Vec<_>>();
+        let found = template_named(&templates, template.as_str()).map(|found| {
+            (
+                found.network_policy.clone(),
+                found.network_policy_generation,
+            )
+        });
+        TestResult::Ok(found)
+    };
+    let before = read().await?;
+
+    let response = update_template(
+        State(state),
+        Extension(AuthUser(actor)),
+        Path(template.clone()),
+        HeaderMap::new(),
+        Json(UpdateTemplateRequest {
+            description: None,
+            default_auto_lifecycle: None,
+            network_policy: Some(crate::test_support::policy_with_egress_forward_rule()),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read().await?, before);
+    Ok(())
+}

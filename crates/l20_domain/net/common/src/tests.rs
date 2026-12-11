@@ -590,11 +590,9 @@ fn network_policy_json_ignores_unknown_top_level_fields() {
     .unwrap_err();
 }
 
-/// The containerd shim decodes the policy annotation strictly; its Go test
-/// decodes this same fixture.
+/// The policy rendered into `shim/testdata/network-policy-v1.json`.
 #[cfg(feature = "serde")]
-#[test]
-fn network_policy_json_matches_shim_fixture() {
+fn shim_fixture_policy() -> NetworkPolicyV1 {
     let destinations = |prefix: &str| {
         vec![
             EgressDestinationV1::Ip(format!("192.0.2.{prefix}").parse().unwrap()),
@@ -611,7 +609,7 @@ fn network_policy_json_matches_shim_fixture() {
         header_name: header_name.to_string(),
         credential_reference_id: reference.parse().unwrap(),
     };
-    let policy = NetworkPolicyV1 {
+    NetworkPolicyV1 {
         version: NetworkPolicyVersion::V1,
         egress: EgressPolicyV1::new(
             EgressDefaultAction::Deny,
@@ -655,7 +653,15 @@ fn network_policy_json_matches_shim_fixture() {
             },
         ],
         tls_interception_exemptions: destinations("30"),
-    };
+    }
+}
+
+/// The containerd shim decodes the policy annotation strictly; its Go test
+/// decodes this same fixture.
+#[cfg(feature = "serde")]
+#[test]
+fn network_policy_json_matches_shim_fixture() {
+    let policy = shim_fixture_policy();
     let fixture = include_str!("../../../../../shim/testdata/network-policy-v1.json");
     let rendered = serde_json::to_string_pretty(&policy).unwrap() + "\n";
 
@@ -666,6 +672,82 @@ fn network_policy_json_matches_shim_fixture() {
     assert_eq!(
         serde_json::from_str::<NetworkPolicyV1>(fixture).unwrap(),
         policy
+    );
+}
+
+/// The policy rendered into `shim/testdata/network-policy-v1-forward-rules.json`
+/// and, as protobuf, `network-policy-v1-forward-rules.binpb`: one rule with
+/// every field set and one with every default left out.
+#[cfg(feature = "serde")]
+fn shim_forward_rules_fixture_policy() -> NetworkPolicyV1 {
+    let binding = |header_name: &str, reference: &str| CredentialHeaderBindingV1 {
+        header_name: header_name.to_string(),
+        credential_reference_id: reference.parse().unwrap(),
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![
+        EgressDestinationV1::Domain("api.example.test".parse().unwrap()),
+        EgressDestinationV1::Domain("files.example.test".parse().unwrap()),
+    ];
+    policy.egress.forward_rules = vec![
+        EgressForwardRuleV1 {
+            rule_id: "custom".to_string(),
+            destination: NetworkCredentialDestinationV1::new(
+                "api.example.test".parse().unwrap(),
+                Some(8443),
+                None,
+            )
+            .unwrap(),
+            target: EgressForwardTargetV1::new(
+                "proxy.example.net".parse().unwrap(),
+                Some(9443),
+                Some("/in".to_string()),
+            )
+            .unwrap(),
+            credential_header_bindings: vec![
+                binding("authorization", "00000000-0000-4000-8000-000000000001"),
+                binding("x-api-key", "00000000-0000-4000-8000-000000000002"),
+            ],
+        },
+        EgressForwardRuleV1 {
+            rule_id: "defaults".to_string(),
+            destination: NetworkCredentialDestinationV1::new(
+                "files.example.test".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap(),
+            target: EgressForwardTargetV1::new("relay.example.net".parse().unwrap(), None, None)
+                .unwrap(),
+            credential_header_bindings: Vec::new(),
+        },
+    ];
+    policy
+}
+
+/// The containerd shim decodes this JSON and must produce exactly this
+/// protobuf; its Go test reads both files.
+#[cfg(feature = "serde")]
+#[test]
+fn network_policy_json_matches_shim_forward_rules_fixture() {
+    let policy = shim_forward_rules_fixture_policy();
+    let json = include_str!("../../../../../shim/testdata/network-policy-v1-forward-rules.json");
+    let wire = include_bytes!("../../../../../shim/testdata/network-policy-v1-forward-rules.binpb");
+
+    assert_eq!(
+        serde_json::to_string_pretty(&policy).unwrap() + "\n",
+        json,
+        "regenerate shim/testdata/network-policy-v1-forward-rules.json from this policy"
+    );
+    assert_eq!(
+        serde_json::from_str::<NetworkPolicyV1>(json).unwrap(),
+        policy
+    );
+    assert_eq!(
+        prost::Message::encode_to_vec(&proto::NetworkPolicyV1::from(&policy)),
+        wire.as_slice(),
+        "regenerate shim/testdata/network-policy-v1-forward-rules.binpb from this policy"
     );
 }
 
@@ -1126,4 +1208,584 @@ fn network_policy_condition_json_names_its_type_and_keeps_absent_fields() {
         serde_json::from_str::<NetworkPolicyCondition>(json).unwrap(),
         condition
     );
+}
+
+/// Stored policy shapes whose bytes must not change when the schema grows.
+#[cfg(feature = "serde")]
+fn compatibility_policies() -> Vec<(&'static str, NetworkPolicyV1)> {
+    let mut exemptions_and_credentials = NetworkPolicyV1::allow_all();
+    exemptions_and_credentials.tls_interception = TlsInterception::On;
+    exemptions_and_credentials.tls_interception_exemptions = vec![
+        EgressDestinationV1::Cidr("198.51.100.0/24".parse().unwrap()),
+        EgressDestinationV1::Domain("cdn.example.test".parse().unwrap()),
+    ];
+    exemptions_and_credentials.network_credential_rules = vec![NetworkCredentialRuleV1 {
+        rule_id: "api".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.com".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        credential_header_bindings: vec![CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "018f1e9d-7b7a-7d3a-8000-000000000001".parse().unwrap(),
+        }],
+        supported_http_methods: vec![NetworkCredentialHttpMethodV1::Get],
+    }];
+    vec![
+        ("deny_all", NetworkPolicyV1::deny_all()),
+        ("allow_all", NetworkPolicyV1::allow_all()),
+        ("shim_fixture", shim_fixture_policy()),
+        ("exemptions_and_credentials", exemptions_and_credentials),
+    ]
+}
+
+/// Each entry is the policy hash and the SHA-256 of its protobuf encoding,
+/// recorded before `egress.forward_rules` existed.
+#[cfg(feature = "serde")]
+#[test]
+fn existing_policy_shapes_keep_their_bytes() {
+    use prost::Message;
+    use sha2::Digest;
+
+    let actual = compatibility_policies()
+        .into_iter()
+        .map(|(name, policy)| {
+            let proto = proto::NetworkPolicyV1::from(&policy).encode_to_vec();
+            (
+                name,
+                network_policy_hash(&policy),
+                hex::encode(sha2::Sha256::digest(proto)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        (
+            "deny_all",
+            "dd5502196868b187f6af7595127426118377be9933dc8a666d2d2cc4debe5843",
+            "f92048cfb1a10368bd183d3af4f21515a5c26aa8f3b6c46eab178dc28d47d152",
+        ),
+        (
+            "allow_all",
+            "7e9bf786ae525d1c2143aa2b372fb0a79ac0157000aae2722e29c8c934342d1b",
+            "8fe546efcd4214f28b1f61e7af7c4556c71fb30268334100adffe877796bf150",
+        ),
+        (
+            "shim_fixture",
+            "04a5df15a25a832b46fbe18e5d831d9e372d2ee1096883b2f9cc083559226092",
+            "abc0d59276695ec3dbbee4b059a355ba9d30c5fa777dce9f3340d61cda899b6c",
+        ),
+        (
+            "exemptions_and_credentials",
+            "099fa61e5c799e74402e7356ddcc48c23f8aad5d4998a263d84734bacc23d44e",
+            "d0b445a5123f558f72d54e7741a4a09188c7b96cd1d255f55a71808f29d3c58c",
+        ),
+    ];
+    assert_eq!(actual.len(), expected.len());
+    for ((name, hash, proto), (expected_name, expected_hash, expected_proto)) in
+        actual.iter().zip(expected)
+    {
+        assert_eq!(*name, expected_name);
+        assert_eq!(hash, expected_hash, "{name}: network_policy_hash changed");
+        assert_eq!(proto, expected_proto, "{name}: protobuf bytes changed");
+    }
+}
+
+/// One valid forward rule: interception on, the destination allowed by a
+/// domain rule, and a target that is neither a destination nor exempt.
+fn forward_rule_policy() -> NetworkPolicyV1 {
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new(
+            "proxy.example.net".parse().unwrap(),
+            Some(8443),
+            Some("/in".into()),
+        )
+        .unwrap(),
+        credential_header_bindings: vec![CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        }],
+    }];
+    policy
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn explicit_empty_forward_rules_are_omitted() {
+    let decoded: NetworkPolicyV1 = serde_json::from_str(
+        r#"{"version":"v1","egress":{"default_action":"deny","forward_rules":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(decoded, NetworkPolicyV1::deny_all());
+    let rendered = serde_json::to_string(&decoded).unwrap();
+    assert!(!rendered.contains("forward_rules"), "{rendered}");
+    assert_eq!(
+        rendered,
+        serde_json::to_string(&NetworkPolicyV1::deny_all()).unwrap()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_round_trip_json() {
+    let policy = forward_rule_policy();
+    let json = serde_json::to_string(&policy).unwrap();
+    assert!(json.contains(r#""egress":{"#), "{json}");
+    assert!(json.contains(r#""forward_rules":[{"#), "{json}");
+    assert!(json.contains(r#""port":8443"#), "{json}");
+    assert_eq!(
+        serde_json::from_str::<NetworkPolicyV1>(&json).unwrap(),
+        policy
+    );
+}
+
+#[test]
+fn forward_rules_round_trip_proto() {
+    let policy = forward_rule_policy();
+    let proto = proto::NetworkPolicyV1::from(&policy);
+    assert_eq!(proto.egress_forward_rules.len(), 1);
+    assert_eq!(NetworkPolicyV1::try_from(&proto).unwrap(), policy);
+    assert!(policy.has_egress_forward_rules());
+    assert!(!NetworkPolicyV1::deny_all().has_egress_forward_rules());
+}
+
+/// The default target port is left out on the wire, as it is in JSON, so the
+/// shim's decoding of the JSON matches this encoding exactly.
+#[test]
+fn forward_rule_default_target_port_encodes_as_zero() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].target =
+        EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None).unwrap();
+    let proto = proto::NetworkPolicyV1::from(&policy);
+    assert_eq!(
+        proto.egress_forward_rules[0].target.as_ref().unwrap().port,
+        0
+    );
+    assert_eq!(NetworkPolicyV1::try_from(&proto).unwrap(), policy);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_rejects_unknown_fields() {
+    let value = serde_json::to_value(forward_rule_policy()).unwrap();
+    for mutate in [
+        (|v: &mut serde_json::Value| v["egress"]["forward_rules"][0]["extra"] = 1.into())
+            as fn(&mut serde_json::Value),
+        |v| v["egress"]["forward_rules"][0]["target"]["extra"] = 1.into(),
+        |v| v["egress"]["forward_rulez"] = serde_json::json!([]),
+    ] {
+        let mut candidate = value.clone();
+        mutate(&mut candidate);
+        assert!(
+            serde_json::from_value::<NetworkPolicyV1>(candidate.clone()).is_err(),
+            "accepted {candidate}"
+        );
+    }
+}
+
+/// Both decoders must reject the policy with the same validation error.
+#[cfg(feature = "serde")]
+fn assert_rejected(policy: &NetworkPolicyV1, expected: NetworkPolicyValidationError) {
+    let expected = expected.to_string();
+    let json = serde_json::to_string(policy).unwrap();
+    let json_error = serde_json::from_str::<NetworkPolicyV1>(&json)
+        .unwrap_err()
+        .to_string();
+    assert!(json_error.contains(&expected), "JSON error: {json_error}");
+    let proto_error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(policy))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        proto_error.contains(&expected),
+        "protobuf error: {proto_error}"
+    );
+}
+
+#[cfg(feature = "serde")]
+fn decodes(policy: &NetworkPolicyV1) -> NetworkPolicyV1 {
+    let json = serde_json::to_string(policy).unwrap();
+    let decoded = serde_json::from_str::<NetworkPolicyV1>(&json).unwrap();
+    assert_eq!(
+        NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(policy)).unwrap(),
+        decoded
+    );
+    decoded
+}
+
+fn forward_rule(rule_id: &str, host: &str, port: Option<u32>, target: &str) -> EgressForwardRuleV1 {
+    EgressForwardRuleV1 {
+        rule_id: rule_id.into(),
+        destination: NetworkCredentialDestinationV1::new(host.parse().unwrap(), port, None)
+            .unwrap(),
+        target: EgressForwardTargetV1::new(target.parse().unwrap(), None, None).unwrap(),
+        credential_header_bindings: Vec::new(),
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_require_tls_interception() {
+    let mut policy = forward_rule_policy();
+    policy.tls_interception = TlsInterception::Off;
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRulesRequireTlsInterception,
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_destination_path_prefix_unsupported() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].destination.path_prefix = Some("/v1".into());
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRuleDestinationPathPrefixUnsupported,
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_destination_must_be_resolvable() {
+    let mut policy = forward_rule_policy();
+    policy.egress.allow.clear();
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRuleDestinationNotAllowed("api.example.test".into()),
+    );
+
+    policy.egress.default_action = EgressDefaultAction::Allow;
+    decodes(&policy);
+    policy.egress.deny = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRuleDestinationNotAllowed("api.example.test".into()),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_ids_are_nonempty_and_unique() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].rule_id.clear();
+    assert_rejected(&policy, NetworkPolicyValidationError::InvalidForwardRuleId);
+
+    let mut policy = forward_rule_policy();
+    policy.egress.allow.push(EgressDestinationV1::Domain(
+        "files.example.test".parse().unwrap(),
+    ));
+    policy.egress.forward_rules.push(forward_rule(
+        "r1",
+        "files.example.test",
+        None,
+        "proxy.example.net",
+    ));
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::DuplicateForwardRuleId("r1".into()),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_destinations_are_unique() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules.push(forward_rule(
+        "r2",
+        "api.example.test",
+        Some(8443),
+        "proxy.example.net",
+    ));
+    decodes(&policy);
+    policy.egress.forward_rules.push(forward_rule(
+        "r3",
+        "api.example.test",
+        None,
+        "proxy.example.net",
+    ));
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::DuplicateForwardRuleDestination(
+            "api.example.test:443".into(),
+        ),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_target_is_not_a_destination() {
+    let mut policy = forward_rule_policy();
+    policy.egress.allow.push(EgressDestinationV1::Domain(
+        "proxy.example.net".parse().unwrap(),
+    ));
+    policy.egress.forward_rules.push(forward_rule(
+        "r2",
+        "proxy.example.net",
+        None,
+        "other.example.net",
+    ));
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRuleTargetIsDestination("proxy.example.net".into()),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_destination_has_no_credential_rule() {
+    let mut policy = forward_rule_policy();
+    policy.network_credential_rules = vec![NetworkCredentialRuleV1 {
+        rule_id: "credential".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            Some(8443),
+            None,
+        )
+        .unwrap(),
+        credential_header_bindings: vec![CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+        }],
+        supported_http_methods: vec![NetworkCredentialHttpMethodV1::Get],
+    }];
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ForwardRuleDestinationHasCredentialRule(
+            "api.example.test".into(),
+        ),
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_destination_is_not_exempt() {
+    for exemption in [
+        EgressDestinationV1::Domain("api.example.test".parse().unwrap()),
+        EgressDestinationV1::WildcardDomain("*.example.test".parse().unwrap()),
+    ] {
+        let mut policy = forward_rule_policy();
+        policy.tls_interception_exemptions = vec![exemption];
+        assert_rejected(
+            &policy,
+            NetworkPolicyValidationError::ForwardRuleDestinationExempt("api.example.test".into()),
+        );
+    }
+    let mut policy = forward_rule_policy();
+    policy.tls_interception_exemptions = vec![EgressDestinationV1::Domain(
+        "cdn.example.org".parse().unwrap(),
+    )];
+    decodes(&policy);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_reject_address_exemptions() {
+    for exemption in [
+        EgressDestinationV1::Ip("198.51.100.7".parse().unwrap()),
+        EgressDestinationV1::Cidr("198.51.100.0/24".parse().unwrap()),
+    ] {
+        let mut policy = forward_rule_policy();
+        policy.tls_interception_exemptions = vec![exemption];
+        assert_rejected(
+            &policy,
+            NetworkPolicyValidationError::ForwardRulesWithAddressExemption,
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_bindings_are_normalized() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].credential_header_bindings[0].header_name =
+        "Authorization".into();
+    let decoded = decodes(&policy);
+    assert_eq!(
+        decoded.egress.forward_rules[0].credential_header_bindings[0].header_name,
+        "authorization"
+    );
+
+    policy.egress.forward_rules[0].credential_header_bindings[0].header_name =
+        "x-space-sandbox-id".into();
+    assert_rejected(
+        &policy,
+        NetworkPolicyValidationError::ReservedNetworkCredentialHeaderName(
+            "x-space-sandbox-id".into(),
+        ),
+    );
+
+    policy.egress.forward_rules[0]
+        .credential_header_bindings
+        .clear();
+    decodes(&policy);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_target_host_rejects_address_literals() {
+    for host in [
+        "192.0.2.7",
+        "127.1",
+        "10.0.0.1.",
+        "127.0x1",
+        "0x7f.0x1",
+        "a.0XFF",
+    ] {
+        assert!(
+            matches!(
+                EgressForwardTargetV1::new(host.parse().unwrap(), None, None),
+                Err(NetworkPolicyValidationError::InvalidForwardTargetHost(_))
+            ),
+            "accepted {host}"
+        );
+    }
+    let mut policy = forward_rule_policy();
+    let mut value = serde_json::to_value(&policy).unwrap();
+    value["egress"]["forward_rules"][0]["target"]["host"] = "API.Example.COM.".into();
+    policy = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        policy.egress.forward_rules[0].target.host.as_str(),
+        "api.example.com"
+    );
+}
+
+#[test]
+fn forward_target_path_prefix_rejects_unsafe_forms() {
+    let target = |path: &str| {
+        EgressForwardTargetV1::new(
+            "proxy.example.net".parse().unwrap(),
+            None,
+            Some(path.into()),
+        )
+    };
+    let too_long = format!("/{}", "a".repeat(MAX_NETWORK_CREDENTIAL_PATH_PREFIX_BYTES));
+    for path in [
+        "in",
+        "/in?x",
+        "/in#x",
+        "/in\r\nx-forwarded-host: other",
+        "/a b",
+        "/a\0b",
+        "/a/../b",
+        "/./a",
+        "//a",
+        "/a\\b",
+        "/%2e%2e",
+        "/caf\u{e9}",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                target(path),
+                Err(NetworkPolicyValidationError::InvalidForwardTargetPathPrefix)
+            ),
+            "accepted {path:?}"
+        );
+    }
+    for path in ["/", "/in", "/in/", "/v1/a-b_c.d~e"] {
+        assert!(target(path).is_ok(), "rejected {path:?}");
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rules_are_capped() {
+    let mut policy = forward_rule_policy();
+    policy.egress.default_action = EgressDefaultAction::Allow;
+    policy.egress.forward_rules = (0..MAX_EGRESS_FORWARD_RULES)
+        .map(|index| {
+            forward_rule(
+                &format!("r{index}"),
+                &format!("h{index}.example.test"),
+                None,
+                "proxy.example.net",
+            )
+        })
+        .collect();
+    decodes(&policy);
+    policy.egress.forward_rules.push(forward_rule(
+        "over",
+        "over.example.test",
+        None,
+        "proxy.example.net",
+    ));
+    assert_rejected(&policy, NetworkPolicyValidationError::TooManyForwardRules);
+}
+
+#[test]
+fn proto_forward_rules_are_validated() {
+    let mut policy = forward_rule_policy();
+    policy.tls_interception = TlsInterception::Off;
+    let error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NetworkPolicyProtoError::InvalidEgressForwardRules { .. }
+        ),
+        "{error}"
+    );
+}
+
+/// A rule's own failure names that rule; a failure of the whole list names
+/// no rule.
+#[test]
+fn proto_forward_rule_errors_name_the_rule() {
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules.push(forward_rule(
+        "r2",
+        "api.example.test",
+        None,
+        "other.example.net",
+    ));
+    let error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NetworkPolicyProtoError::InvalidEgressForwardRule { index: 1, .. }
+        ),
+        "{error}"
+    );
+    policy.egress.forward_rules[1].destination.port = 8443;
+    policy.egress.forward_rules[1].target = policy.egress.forward_rules[0].target.clone();
+    policy.egress.forward_rules[1].credential_header_bindings = vec![CredentialHeaderBindingV1 {
+        header_name: "x-space-forbidden".into(),
+        credential_reference_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+    }];
+    let error = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            NetworkPolicyProtoError::InvalidEgressForwardRule { index: 1, .. }
+        ),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_rule_id_is_visible_ascii_within_the_limit() {
+    let too_long = "a".repeat(MAX_FORWARD_RULE_ID_BYTES + 1);
+    for rule_id in ["a b", "a\0b", "caf\u{e9}", too_long.as_str()] {
+        let mut policy = forward_rule_policy();
+        policy.egress.forward_rules[0].rule_id = rule_id.into();
+        assert_rejected(&policy, NetworkPolicyValidationError::InvalidForwardRuleId);
+    }
+    let mut policy = forward_rule_policy();
+    policy.egress.forward_rules[0].rule_id = "a".repeat(MAX_FORWARD_RULE_ID_BYTES);
+    decodes(&policy);
 }

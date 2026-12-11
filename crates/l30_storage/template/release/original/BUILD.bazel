@@ -1,0 +1,60 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    compile_data = [
+        "src/digest_original.sql",
+        "src/spelling_original.sql",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_release_original",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",
+    },
+    visibility = ["//visibility:public"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l30_storage/template/release/store:lib": "pplx_space_template_release_store",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+    },
+    compile_data = [
+        "src/digest_original.sql",
+        "src/spelling_original.sql",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_release_original",
+    crate_root = "src/lib.rs",
+    data = [
+        "src/digest_original.sql",
+        "src/spelling_original.sql",
+    ] + ["//:scripts/bootstrap-templates.sh"],
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",
+    },
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l30_storage/template/release/store:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)

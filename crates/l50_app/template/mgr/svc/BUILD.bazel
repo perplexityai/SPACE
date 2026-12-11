@@ -1,0 +1,59 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-tmplmgr-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/template/mgr/server:lib": "pplx_space_template_mgr",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_tmplmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/template/mgr/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)
+
+space_rust_test(
+    name = "space-tmplmgr-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/template/mgr/server:lib": "pplx_space_template_mgr",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_tmplmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/template/mgr/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)

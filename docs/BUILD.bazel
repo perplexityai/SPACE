@@ -1,0 +1,4 @@
+exports_files([
+    "api/package-lock.json",
+    "configuration.md",
+])

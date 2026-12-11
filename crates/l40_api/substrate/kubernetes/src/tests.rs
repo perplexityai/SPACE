@@ -23,12 +23,15 @@ use pplx_space_sandbox_test_fixtures::{
 
 mod activating_client;
 pub(super) mod environment_placement;
+mod leftover_upgrade_pod;
 mod native_pod_failover;
 mod node_instance;
 mod runtime_upgrade_dispatch;
 mod runtime_upgrade_fixture;
+mod runtime_upgrade_memory_drop;
 mod selected_wake_contention;
 mod slot_headroom;
+pub(super) mod stopped_runtime_upgrade;
 mod stopped_start_stale_pod;
 mod substrate_scope;
 
@@ -683,10 +686,10 @@ mod kubernetes_tests {
             nodes,
         );
 
-        assert!(substrate.started_recovery_source_node_available("healthy"));
+        assert!(substrate.local_source_node_available("healthy"));
         for unavailable in ["blocked", "wrong-selector", "full"] {
             assert!(
-                !substrate.started_recovery_source_node_available(unavailable),
+                !substrate.local_source_node_available(unavailable),
                 "{unavailable} must not receive a direct nodeName restore"
             );
         }
@@ -2133,12 +2136,16 @@ mod kubernetes_tests {
         pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
         set_test_node_drain(pool, node_id, false).await?;
         expect_lifecycle(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-        insert_ready_full_snapshot_relative_to_lifecycle(
+        // Stamp at NOW() (`>=` suspend's `lifecycle_changed_at`, `<` the immediate restore claim)
+        // instead of `+1s`, which would fall after the claim's `lifecycle_changed_at`.
+        insert_suspend_snapshot(
             pool,
             sandbox_id,
+            SnapshotId::new(),
             "s3://space-test/suspend-snapshots/paused?region=us-east-1",
-            1,
             Uuid::now_v7(),
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            None,
         )
         .await?;
         let initial_pod = Pod {
@@ -4974,6 +4981,8 @@ mod kubernetes_tests {
                     pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
                     SandboxTransitionTargetState::Started,
                 )),
+                None,
+                None,
             )
             .await?;
         aged::active_execution_fence_expiry_lapsed(&pool, sandbox_id).await?;
@@ -6590,9 +6599,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: None,
         };
@@ -6666,9 +6677,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 3,
             pod_name: "space-sbx-test-g3".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: Some(operation),
             route_activation_id: Some(route),
         };
@@ -10591,6 +10604,10 @@ mod kubernetes_tests {
         /// activation-rollback receipt) while the create waits for its pod,
         /// and the caller then drops the create.
         CancelledAfterExecutionRetiredElsewhere,
+        /// A successor pod supersedes the created pod UID on the same
+        /// `(generation, activation_attempt_id)` before the caller drops the
+        /// create.
+        CancelledAfterPodSupersededSameAttempt,
     }
 
     /// What an ended create must leave behind.
@@ -10603,6 +10620,10 @@ mod kubernetes_tests {
         Retained,
         /// The pod exists: it is deleted by UID and the claim retired.
         RetiredWithItsPod,
+        /// A successor pod superseded the created pod on the active row: the
+        /// active execution keeps the successor's UID while the cancelled
+        /// create's pod is deleted by its own UID.
+        SupersededPodKept,
     }
 
     impl CreateEnd {
@@ -10616,6 +10637,7 @@ mod kubernetes_tests {
                 Self::CancelledDuringPodCreate => ClaimAfterEnd::Retained,
                 Self::CancelledDuringReadinessWait
                 | Self::CancelledAfterExecutionRetiredElsewhere => ClaimAfterEnd::RetiredWithItsPod,
+                Self::CancelledAfterPodSupersededSameAttempt => ClaimAfterEnd::SupersededPodKept,
             }
         }
     }
@@ -10687,6 +10709,9 @@ mod kubernetes_tests {
     #[case::cancelled_during_readiness_wait(CreateEnd::CancelledDuringReadinessWait)]
     #[case::cancelled_after_execution_retired_elsewhere(
         CreateEnd::CancelledAfterExecutionRetiredElsewhere
+    )]
+    #[case::cancelled_after_pod_superseded_same_attempt(
+        CreateEnd::CancelledAfterPodSupersededSameAttempt
     )]
     #[tokio::test(flavor = "current_thread")]
     async fn create_ending_early_gives_back_exactly_what_it_claimed(
@@ -10799,6 +10824,7 @@ mod kubernetes_tests {
                     })
                     .collect(),
                 deny: Vec::new(),
+                forward_rules: Vec::new(),
             },
             ..Default::default()
         };
@@ -11042,7 +11068,8 @@ mod kubernetes_tests {
                 drop(create);
             }
             CreateEnd::CancelledDuringReadinessWait
-            | CreateEnd::CancelledAfterExecutionRetiredElsewhere => {
+            | CreateEnd::CancelledAfterExecutionRetiredElsewhere
+            | CreateEnd::CancelledAfterPodSupersededSameAttempt => {
                 let mut create = Box::pin(
                     unreachable_substrate.create_execution(request(sandbox_id, Some(end))),
                 );
@@ -11069,6 +11096,16 @@ mod kubernetes_tests {
                 {
                     return Err(format!("{end:?}: no execution to retire").into());
                 }
+                if matches!(end, CreateEnd::CancelledAfterPodSupersededSameAttempt) {
+                    pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                        &pool,
+                        sandbox_id,
+                        1,
+                        Some("successor-uid"),
+                        Some("10.0.0.55"),
+                    )
+                    .await?;
+                }
                 drop(create);
                 assert_eq!(
                     unreachable_substrate.cancel_tracker.current_count(),
@@ -11083,7 +11120,13 @@ mod kubernetes_tests {
         let expected = end.claim_after_end();
         assert_eq!(
             executions(sandbox_id).await?,
-            vec![(1, expected == ClaimAfterEnd::Retained)],
+            vec![(
+                1,
+                matches!(
+                    expected,
+                    ClaimAfterEnd::Retained | ClaimAfterEnd::SupersededPodKept
+                )
+            )],
             "{end:?}: the claim must be {expected:?}"
         );
         let new_pod_deletes = pod_deletes().split_off(pod_deletes_before);
@@ -11113,12 +11156,19 @@ mod kubernetes_tests {
                     "{end:?}: no pod may be deleted"
                 );
             }
-            ClaimAfterEnd::RetiredWithItsPod => {
-                let pod_name = execution_rows(&pool, sandbox_id)
+            ClaimAfterEnd::RetiredWithItsPod | ClaimAfterEnd::SupersededPodKept => {
+                let row = execution_rows(&pool, sandbox_id)
                     .await?
-                    .first()
-                    .map(|e| e.pod_name.clone())
-                    .ok_or("the retired execution must keep its row")?;
+                    .into_iter()
+                    .next()
+                    .ok_or("the execution must keep its row")?;
+                if expected == ClaimAfterEnd::SupersededPodKept {
+                    assert_eq!(
+                        row.pod_uid.as_ref().map(PodUid::as_str),
+                        Some("successor-uid")
+                    );
+                }
+                let pod_name = row.pod_name;
                 let [(path, body)] = new_pod_deletes.as_slice() else {
                     panic!("{end:?}: expected one pod delete, got {new_pod_deletes:?}");
                 };
@@ -13553,12 +13603,15 @@ mod kubernetes_tests {
                 pod_ip: Some("127.0.0.1".to_string()),
                 k8s_node_name: None,
                 current_node_id: None,
+                pod_node_placed: false,
                 state,
                 lifecycle: lifecycle.to_string(),
                 create_age_expired: false,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 activation_attempt_id: Some(operation),
                 route_activation_id: selected,
                 activating_client_id: None,
+                records_stopped_runtime_upgrade: false,
             };
             let action = activation_wake_action(
                 &execution,
@@ -13590,12 +13643,15 @@ mod kubernetes_tests {
             pod_ip: Some("127.0.0.1".to_string()),
             k8s_node_name: None,
             current_node_id: None,
+            pod_node_placed: false,
             state: ActiveExecutionState::Running,
             lifecycle: "started".to_string(),
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id,
             activating_client_id: None,
+            records_stopped_runtime_upgrade: false,
         };
         assert!(matches!(
             activation_wake_action(
@@ -13823,9 +13879,11 @@ mod kubernetes_tests {
         let row = |state, pod_materialized, route_initialized: bool| SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized,
             state,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: route_initialized.then(SandboxActivationAttemptId::new),
         };

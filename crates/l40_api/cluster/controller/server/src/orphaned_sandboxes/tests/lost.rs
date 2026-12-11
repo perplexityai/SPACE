@@ -983,3 +983,388 @@ async fn clear_pod_uid(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn classify_pod_presence_marks_preempted_pods_even_while_deleting() {
+    let from_json = |value: serde_json::Value| -> SandboxPodView {
+        serde_json::from_value::<k8s_openapi::api::core::v1::Pod>(value)
+            .expect("valid pod")
+            .into()
+    };
+
+    // Kueue sets DisruptionTarget=True (TerminationByKueue) and deletes the pod.
+    let kueue_preempted = from_json(serde_json::json!({
+        "metadata": {
+            "name": "sbx-kueue-preempted",
+            "deletionTimestamp": "2026-04-12T00:00:00Z",
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "10.0.0.2",
+            "conditions": [{
+                "type": "DisruptionTarget",
+                "status": "True",
+                "reason": "TerminationByKueue",
+            }],
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&kueue_preempted),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        }
+    );
+
+    // Failed/Evicted pod without container statuses is Preempted but not confirmed terminal_failed.
+    let evicted = from_json(serde_json::json!({
+        "metadata": {"name": "sbx-evicted"},
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted",
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&evicted),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        }
+    );
+
+    // Failed/Evicted pod with all containers terminated is confirmed terminal_failed.
+    let evicted_terminal = from_json(serde_json::json!({
+        "metadata": {"name": "sbx-evicted-terminal"},
+        "status": {
+            "phase": "Failed",
+            "reason": "Evicted",
+            "containerStatuses": [{
+                "name": "sandbox",
+                "ready": false,
+                "restartCount": 0,
+                "image": "sandbox:test",
+                "imageID": "docker-pullable://sandbox@sha256:0000",
+                "state": {
+                    "terminated": {
+                        "exitCode": 137,
+                    }
+                }
+            }],
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&evicted_terminal),
+        PodPresenceStatus::Preempted {
+            terminal_failed: true,
+        }
+    );
+
+    // A normal deleting pod without a preemption signal stays Unready.
+    let normal_deleting = from_json(serde_json::json!({
+        "metadata": {
+            "name": "sbx-deleting",
+            "deletionTimestamp": "2026-04-12T00:00:00Z",
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "10.0.0.3",
+        },
+    }));
+    assert_eq!(
+        classify_pod_presence(&normal_deleting),
+        PodPresenceStatus::Unready
+    );
+}
+
+#[test]
+fn preempted_pod_bypasses_only_lost_idle_in_decide_disposition() {
+    let started = SandboxLifecycle::Started;
+    let non_idle = orphan::plan::OrphanPlanRow {
+        lost_idle: false,
+        ..plan_row(started)
+    };
+
+    // Non-preempted Absent/Terminal pods still wait for lost_idle.
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Absent)),
+        OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)
+    );
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Terminal)),
+        OrphanDisposition::Defer(OrphanDeferReason::AwaitingLostIdle)
+    );
+
+    // Preempted pod bypasses lost_idle and transitions to MarkLost immediately.
+    assert_eq!(
+        decide_disposition(&non_idle, &pod_guard(PodGone::Preempted)),
+        OrphanDisposition::MarkLost
+    );
+
+    // Every other safety guard still holds for a preempted pod.
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                creating_snapshot: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::Defer(OrphanDeferReason::InFlightSnapshot)
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                recoverable: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::RecoverSuspended
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                node_reports_copy: true,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::QuarantineAmbiguous
+    );
+    assert_eq!(
+        decide_disposition(
+            &orphan::plan::OrphanPlanRow {
+                lost_shape: false,
+                ..non_idle
+            },
+            &pod_guard(PodGone::Preempted),
+        ),
+        OrphanDisposition::QuarantineAmbiguous
+    );
+}
+
+#[tokio::test]
+async fn preempted_pod_reconfirms_with_apiserver_and_marks_lost_on_first_sighting() {
+    let candidate = candidate_with_id(1, "preempted-1");
+    let sink = FakeSink::new(vec![candidate.clone()]);
+    sink.lose(candidate.sandbox_id);
+    sink.resolve_on_action();
+
+    let mut presence = ScriptedPresence::default();
+    presence.cached.insert(
+        candidate.pod_name.clone(),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
+    );
+    presence.confirm.insert(
+        (candidate.pod_namespace.clone(), candidate.pod_name.clone()),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
+    );
+
+    let mut reconciler = Reconciler::new(lost_config(false, 5), presence, sink);
+    let report = reconciler.tick(Instant::now()).await;
+    assert_eq!(report.lost, 1);
+    assert_eq!(reconciler.sink.lost_actions(), vec![candidate.sandbox_id]);
+    assert_eq!(
+        reconciler.presence.confirms.lock().unwrap().as_slice(),
+        &[(candidate.pod_namespace.clone(), candidate.pod_name.clone())]
+    );
+
+    // If the apiserver says the pod is actually Present, do not mark lost.
+    let alive = candidate_with_id(2, "preempted-stale-cache");
+    let sink = FakeSink::new(vec![alive.clone()]);
+    sink.lose(alive.sandbox_id);
+    let mut presence = ScriptedPresence::default();
+    presence.cached.insert(
+        alive.pod_name.clone(),
+        PodPresenceStatus::Preempted {
+            terminal_failed: false,
+        },
+    );
+    presence.confirm.insert(
+        (alive.pod_namespace.clone(), alive.pod_name.clone()),
+        PodPresenceStatus::Present,
+    );
+    let mut reconciler = Reconciler::new(lost_config(false, 5), presence, sink);
+    let report = reconciler.tick(Instant::now()).await;
+    assert_eq!(report.lost, 0);
+    assert!(reconciler.sink.lost_actions().is_empty());
+}
+
+/// A transient pod-delete failure on a preempted pod must NOT commit the
+/// sandbox as `failed`: it returns a retryable `Deferred` outcome so the next
+/// sweep retries, and once pod deletion succeeds it commits `failed`.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_lost_preempted_defers_on_transient_delete_failure_and_commits_on_success()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+    let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+        return Err("a missing-pod guard names its pod".into());
+    };
+    let guard = ClassifyGuard::PodName {
+        name: name.clone(),
+        uid: uid.clone(),
+        gone: PodGone::Preempted,
+    };
+
+    // First attempt: transient pod-delete failure defers without committing `failed`.
+    let failing_cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::TimedOut));
+    let failing_sink =
+        SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), failing_cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+    let deferred = failing_sink
+        .mark_lost(sandbox_id, guard.clone(), KUBERNETES_NAMESPACE)
+        .await?;
+    assert_eq!(
+        deferred,
+        ClassifyOutcome::Deferred {
+            from_lifecycle: SandboxLifecycle::Started,
+            reason: OrphanDeferReason::PodCleanupUnconfirmed,
+        }
+    );
+    assert_eq!(failing_cleaner.calls(), vec![name.clone()]);
+    assert_eq!(failing_cleaner.expected_uids(), vec![uid.clone()]);
+    let lifecycle_after_failure: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(lifecycle_after_failure, "started");
+
+    // Second attempt: pod deletion succeeds and transitions the row to `failed`.
+    let ok_cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+    let ok_sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), ok_cleaner.clone())
+        .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+    let outcome = ok_sink
+        .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+        .await?;
+    assert!(
+        matches!(
+            outcome,
+            ClassifyOutcome::Lost {
+                from_lifecycle: SandboxLifecycle::Started
+            }
+        ),
+        "expected Lost after delete succeeded, got {outcome:?}"
+    );
+    assert_eq!(ok_cleaner.calls(), vec![name]);
+    assert_eq!(ok_cleaner.expected_uids(), vec![uid]);
+    let lifecycle_after_success: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(lifecycle_after_success, "failed");
+
+    Ok(())
+}
+
+/// Preempted sandboxes must never commit `failed` when pod deletion cannot be
+/// confirmed: a missing pod cleaner, a namespace mismatch between the pod and
+/// cleaner, or an execution without a recorded pod UID must all defer with
+/// `PodCleanupUnconfirmed` and leave the row untouched.
+#[tokio::test(flavor = "current_thread")]
+async fn mark_lost_preempted_defers_when_cleanup_cannot_be_confirmed() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+
+    // Case 1: missing pod UID on the execution.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        clear_pod_uid(&db.pool, sandbox_id).await?;
+        let cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+        let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid: None,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink
+            .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+            .await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert!(cleaner.calls().is_empty());
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    // Case 2: pod namespace does not match cleaner namespace.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        let cleaner = Arc::new(FakePodCleaner::new(K8sBlockingDeleteOutcome::Deleted));
+        let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink.mark_lost(sandbox_id, guard, "other-ns").await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert!(cleaner.calls().is_empty());
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    // Case 3: sink has no pod cleaner configured.
+    {
+        let (sandbox_id, _) = insert_idle_lost_row(&db.pool).await?;
+        let ClassifyGuard::PodName { name, uid, .. } = missing_pod_guard(sandbox_id) else {
+            return Err("a missing-pod guard names its pod".into());
+        };
+        let sink = SubstrateActionSink::new_without_substrate(db.pool.clone())
+            .with_lost_idle(Duration::from_secs(7 * 24 * 60 * 60));
+        let guard = ClassifyGuard::PodName {
+            name,
+            uid,
+            gone: PodGone::Preempted,
+        };
+
+        let outcome = sink
+            .mark_lost(sandbox_id, guard, KUBERNETES_NAMESPACE)
+            .await?;
+        assert_eq!(
+            outcome,
+            ClassifyOutcome::Deferred {
+                from_lifecycle: SandboxLifecycle::Started,
+                reason: OrphanDeferReason::PodCleanupUnconfirmed,
+            }
+        );
+        assert_eq!(
+            stored_lifecycle(&db.pool, sandbox_id).await?,
+            SandboxLifecycle::Started
+        );
+    }
+
+    Ok(())
+}

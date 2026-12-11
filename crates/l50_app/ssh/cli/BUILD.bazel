@@ -1,0 +1,58 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-ssh",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
+    },
+    crate_name = "space_ssh",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l40_api/sbx/mgr/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "space-ssh_test",
+    srcs = [
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
+    },
+    crate_name = "space_ssh",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l40_api/sbx/mgr/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)

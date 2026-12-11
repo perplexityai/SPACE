@@ -41,6 +41,8 @@ space-admin-cli runtime campaign show <campaign> [--json]
 space-admin-cli runtime campaign list [--unfinished] [--json]
 space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry-run] | --reset [--dry-run]] [--state-file FILE] [--json]
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
+space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
+space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -162,10 +164,25 @@ another rollout is unfinished or while the server doesn't enable rollouts. A
 push answers with the rollout, its generation, the new revision and the change
 against the default by rule ID. A rollout starts with a canary on one node.
 Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
-`rollout items` shows `node_offline` as a pending item's blocker while its
-node is offline: the controller doesn't lease it, so it holds the rollout open
-until the node returns, its registration is deleted before it's issued, or the
-rollout is aborted.
+`rollout items` shows `node_offline` as a pending item's blocker while its node
+is offline: the controller doesn't lease it, so it holds the rollout open until
+the node returns or is removed, or the rollout is aborted, or, if it was never
+issued and the controller's `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS`
+is set, completion skips it once its node has been offline that long. It shows
+`node_removed` while its node is removed (its registration deleted, or its
+instance fenced for termination by a v2 drain): the controller never leases it,
+and completion skips it, issued or not, except an issued canary, which keeps
+the rollout in canary until its node is no longer removed and its check proves
+it, or the rollout is aborted. A node a drain hasn't fenced (draining, drained,
+or terminating under v1 or before a v2 drain's fence) can still return to
+service, so it's issued and checked and holds the rollout until it proves, but
+never made a new canary; in canary its unissued item shows no blocker, so a
+canary that isn't chosen while every online target has a drain phase says
+nothing about why. Only the v2 drain's `aws` terminator fences: under a v1
+drain or the `kube-delete` or `noop` terminator, a drained or terminating
+node's item holds the rollout until it proves, its registration is deleted, or
+the rollout is aborted. Only pending items show a blocker: a failed one, even
+once its node is removed, shows none and holds the rollout until it's aborted.
 
 `pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
 records, and `--if-generation` with the generation `rollout show` printed. A
@@ -192,9 +209,10 @@ revision the answer prints.
 `rollout show` prints the phase and generation, the rollout's targets (the
 nodes frozen at its start) with their item counts, whether its revision is the
 adopted default, and whether promotion is ready. Once the rollout is completed,
-it also prints how many targets its completion skipped: ones not yet issued
-whose registration was deleted, which keep whatever they last accepted rather
-than the rollout's revision (`unknown` from a server that doesn't report them).
+it also prints how many targets its completion skipped: pending ones whose
+node was removed, none of which proved the rollout's revision, an unissued one
+keeping whatever it last accepted (`unknown` from a server that doesn't report
+them).
 `list` follows every page, newest first, and `--unfinished` keeps only canary,
 rolling and paused rollouts. `items` follows every page in node order, and
 `--phase` keeps one item phase. With `--json`, both print every page's entries

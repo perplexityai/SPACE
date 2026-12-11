@@ -1,0 +1,41 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-db-migrator",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l30_storage/db/migrate:lib": "pplx_space_db_migrate",
+    },
+    crate_name = "space_db_migrator",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l30_storage/db/migrate:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "space-db-migrator_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l30_storage/db/migrate:lib": "pplx_space_db_migrate",
+    },
+    crate_name = "space_db_migrator",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l30_storage/db/migrate:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ],
+)

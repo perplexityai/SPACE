@@ -17,6 +17,9 @@ use crate::{
     cli::RuntimeUpgradeCommands,
 };
 
+pub(crate) mod guards;
+mod records;
+mod rollback;
 mod state;
 pub(crate) use state::StateFileError;
 use state::{
@@ -436,6 +439,7 @@ impl AdminClient {
                 self.upgrade_preflight_command(from, to, report_only, json)
                     .await
             }
+            RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
         }
     }
 
@@ -637,10 +641,10 @@ impl AdminClient {
     }
 }
 
-fn render_output<T: Serialize>(
+pub(super) fn render_output<T: Serialize>(
     report: &T,
     json: bool,
-    render_text: fn(&T) -> String,
+    render_text: impl FnOnce(&T) -> String,
 ) -> Result<String, CliError> {
     if json {
         serde_json::to_string_pretty(report).map_err(|err| CliError::Decode(err.to_string()))
@@ -1015,6 +1019,10 @@ fn render_state_report(report: &StateReport) -> String {
             b.environments.len()
         )),
     }
+    for line in state.summary_lines() {
+        out.push('\n');
+        out.push_str(&line);
+    }
     out
 }
 
@@ -1123,5 +1131,7 @@ fn render_preflight_report(report: &PreflightReport) -> String {
     out
 }
 
+#[cfg(test)]
+mod guards_tests;
 #[cfg(test)]
 mod tests;

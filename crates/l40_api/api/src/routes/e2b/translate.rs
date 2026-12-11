@@ -116,11 +116,12 @@ pub(super) fn translate_create_request(
             ));
         }
         // Full policies have native replacement semantics, including explicit DNS permissions.
-        Some(
-            serde_json::from_str::<NetworkPolicyV1>(&raw).map_err(|error| {
-                E2bApiError::bad_request(format!("invalid network.policy: {error}"))
-            })?,
-        )
+        let policy = serde_json::from_str::<NetworkPolicyV1>(&raw).map_err(|error| {
+            E2bApiError::bad_request(format!("invalid network.policy: {error}"))
+        })?;
+        // Refused here, before the create resolves the template or its owner.
+        crate::controllers::ensure_no_egress_forward_rules(&policy, E2bApiError::bad_request)?;
+        Some(policy)
     } else {
         let parsed_network = parse_e2b_network_config(req.network.as_ref())?;
         let tls_interception = parse_e2b_tls_interception(&req.metadata)?;

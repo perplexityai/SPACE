@@ -1,0 +1,43 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_firecracker_api",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:http-body-util-0.1.5",
+        "@crates//:hyper-1.11.1",
+        "@crates//:hyper-util-0.1.20",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_firecracker_api",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:http-body-util-0.1.5",
+        "@crates//:hyper-1.11.1",
+        "@crates//:hyper-util-0.1.20",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

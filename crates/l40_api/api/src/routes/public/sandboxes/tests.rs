@@ -3039,3 +3039,47 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn native_create_rejects_egress_forward_rules() {
+    let mut request = create_request_with_auto_lifecycle(None);
+    request.network_policy = Some(crate::test_support::policy_with_egress_forward_rule());
+    let (status, envelope) =
+        error_envelope(prepare_native_create_request(request).unwrap_err()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        envelope.message,
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn native_create_accepts_explicit_empty_forward_rules() {
+    let request: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
+        "template": "seed:latest",
+        "network_policy": {
+            "version": "v1",
+            "egress": {"default_action": "deny", "forward_rules": []}
+        }
+    }))
+    .unwrap();
+    prepare_native_create_request(request).unwrap();
+}
+
+#[tokio::test]
+async fn native_update_rejects_egress_forward_rules() {
+    let request = UpdateSandboxRequest {
+        metadata: None,
+        resources: None,
+        network_policy: Some(pplx_space_public_api::SandboxNetworkPolicyPatch::Set {
+            policy: crate::test_support::policy_with_egress_forward_rule(),
+        }),
+        auto_lifecycle: None,
+    };
+    let (status, envelope) = error_envelope(validate_update_request(&request).unwrap_err()).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        envelope.message,
+        crate::controllers::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+}

@@ -36,11 +36,13 @@
 //! a stale one, on the default. [`accept_report`] records the node's answer
 //! to that round. [`check_target`] judges a leased due check: it asks, waits,
 //! or writes the item's outcome (done, a retry or failed). [`complete_rollout`]
-//! finishes a rolling rollout once every saved target is done, or unissued
-//! with its `nodes` row deleted, adopting its revision and moving every other
-//! live worker on the old default, or on none, to it unless it's there
-//! already; [`all_targets_done`] says,
-//! unlocked, whether it might.
+//! finishes a rolling rollout once every saved target is done, or pending on
+//! a removed node (deregistered, or fenced for termination by a v2 drain;
+//! see [`removed`]), adopting its
+//! revision and moving every other live worker on the old default, or on
+//! none, to it unless it's there already; [`all_targets_done`] says,
+//! unlocked, whether it might. A removed node is never leased and holds no
+//! slot, and one with any drain phase is never made a new canary.
 //!
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the
@@ -60,8 +62,10 @@ mod fetch;
 mod issue;
 mod lease;
 mod leased_item;
+mod offline;
 mod operator;
 mod read;
+mod removed;
 mod report;
 mod round;
 mod start;

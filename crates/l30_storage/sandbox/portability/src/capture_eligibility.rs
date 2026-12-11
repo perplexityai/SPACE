@@ -2,20 +2,19 @@
 //! suspend finalization and pinning predicates, and source-release durability.
 
 use pplx_space_sandbox_model::SandboxLifecycle;
-use pplx_space_snapshot_model::ArtifactOrigin;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
 use crate::capture_order::{
-    self, FULL_CAPTURES, Newest, Ranks, capture_rank_where, capture_rank_where_with_ready,
-    newer_suspend_capture, not_failed_retry_of, suspend_captures, unordered_capture_order,
+    self, FULL_CAPTURES, LIVE_CAPTURE, Newest, Ranks, capture_rank_where,
+    capture_rank_where_with_ready, newer_suspend_capture, not_failed_retry_of, suspend_captures,
+    unordered_capture_order, unranked_capture,
 };
-use crate::pinnable;
 use crate::{
     SuspendRevertEligibility, capture_rank, capture_registered_at,
     current_suspend_origin_marker_snapshot_ready_with_guards,
     full_snapshot_outranked_by_generation, inflight_suspend_upload_from_node_exists,
     no_newer_full_capture, no_newer_full_capture_ignoring_failed_retry,
-    registered_before_restore_claim, restore_order_unordered,
-    restore_order_unordered_in_retry_window, restore_pin_predates_claim,
+    registered_before_restore_claim, restore_order_unordered, restore_pin_predates_claim,
     snapshot_is_current_local_artifact, suspend_revert_eligibility,
 };
 
@@ -229,7 +228,7 @@ pub fn snapshot_is_live_capture_restore_source(
                              AND ({shadow_captured} > {captured} \
                                   OR ({shadow_captured} = {captured} \
                                       AND NOT ({snapshot_alias}.local_artifact_id IS NOT NULL \
-                                               AND shadow.local_artifact_id = {snapshot_alias}.local_artifact_id \
+                                               AND shadow.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id \
                                                AND shadow.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind) \
                                       AND ((shadow.local_artifact_id IS NOT NULL \
                                             AND ({snapshot_alias}.local_artifact_id IS NULL \
@@ -352,57 +351,340 @@ pub fn restore_retry_source_capture_is_current(
     format!("({source_window} AND {current})")
 }
 
+fn unordered_retry_capture_order(s: &str) -> String {
+    let win = restore_retry_source_capture_window(s, "unordered");
+    let era = restore_retry_source_capture_window(s, "era");
+    let unranked = unranked_capture("retry_rank", &win);
+    format!(
+        "(EXISTS (SELECT 1 FROM capture_order era WHERE era.generation IS NOT NULL AND {era}) AND {unranked})"
+    )
+}
+
+fn retry_source_in_order(s: &str, unord_retry: &str, pin_pre: &str, agreed: bool) -> String {
+    let c_win = restore_retry_source_capture_window(s, "me");
+    let dom = restore_retry_source_capture_window(s, "dom");
+    let n_win = restore_retry_source_capture_window(s, "newer");
+    let newer = format!("{n_win} AND {}", not_failed_retry_of("me"));
+    let spec = Newest {
+        rank: "retry_rank",
+        newer: &newer,
+        outranking: &dom,
+    };
+    let newest = capture_order::newest("me", &spec);
+    let pinned = snapshot_is_current_local_artifact(s, "me");
+    let win = registered_before_restore_claim(s, "me");
+    let (k8s, tie) = if agreed {
+        let snap = crate::restore_retry_source_snapshot_is_current(s, "me");
+        let s_win = crate::restore_retry_source_snapshot_window(s, "k8s_tie");
+        let k8s_win = k8s_ready_winner(s, "me", &format!("AND {s_win}"));
+        let p_win = restore_retry_source_capture_window(s, "cap_peer");
+        let no_tie = no_capture_tie("me", "retry_rank", &p_win);
+        (
+            format!(" AND {snap} AND {k8s_win}"),
+            format!(" AND {no_tie}"),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM capture_order me JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = me.id AND ssl.orphaned_at IS NULL WHERE me.state = 'ready'{k8s} AND CASE WHEN {pin_pre} THEN {pinned} AND {win} ELSE ({c_win} AND {newest} AND ({pinned} OR (NOT {unord_retry}{tie}))) OR ({pinned} AND {win}) END)"
+    )
+}
+
 /// Capture-ordered counterpart of [`crate::restore_retry_source_snapshot_exists`]:
 /// honors [`restore_pin_predates_claim`] and refuses unordered retry windows
-/// ([`restore_order_unordered_in_retry_window`]).
+/// ([`crate::restore_order_unordered_in_retry_window`]).
 pub fn restore_retry_source_capture_exists(sandbox_alias: &str) -> String {
-    let source_is_current = restore_retry_source_capture_is_current(sandbox_alias, "sn");
-    let pinned = snapshot_is_current_local_artifact(sandbox_alias, "sn");
-    let window = registered_before_restore_claim(sandbox_alias, "sn");
-    let unordered = restore_order_unordered_in_retry_window(sandbox_alias);
-    let pin_pre_claim = restore_pin_predates_claim(sandbox_alias);
-    format!(
-        "EXISTS (SELECT 1 FROM snapshots sn \
-         JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id \
-         WHERE sn.sandbox_id = {sandbox_alias}.id AND ssl.orphaned_at IS NULL \
-           AND sn.type = 'full' AND sn.state = 'ready' \
-           AND CASE WHEN {pin_pre_claim} THEN {pinned} AND {window} \
-                    ELSE ({source_is_current} AND ({pinned} OR NOT {unordered})) \
-                         OR ({pinned} AND {window}) END)"
-    )
+    let order = capture_order::with_capture_order(sandbox_alias, Ranks::WithRetry);
+    let unord = unordered_retry_capture_order(sandbox_alias);
+    let pin_pre = restore_pin_predates_claim(sandbox_alias);
+    let body = retry_source_in_order(sandbox_alias, &unord, &pin_pre, false);
+    format!("EXISTS ({order} SELECT 1 WHERE {body})")
+}
+
+fn suspended_revert_in_order(
+    s: &str,
+    unord: &str,
+    pin_pre: &str,
+    exact_extra: &str,
+    legacy_extra: &str,
+) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let exact = format!(
+        "EXISTS (SELECT 1 FROM capture_order sn JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id WHERE ssl.orphaned_at IS NULL AND sn.local_artifact_id = {s}.current_local_artifact_id AND sn.artifact_kind = {s}.current_local_artifact_kind AND sn.state = 'ready' AND ({s}.lifecycle_changed_at IS NULL OR {pin_pre}){exact_extra})"
+    );
+    let no_cap = capture_order::newest("me", &FULL_CAPTURES);
+    let legacy = format!(
+        "(NOT {unord} AND EXISTS (SELECT 1 FROM capture_order me JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = me.id AND ssl.orphaned_at IS NULL WHERE me.state = 'ready' AND COALESCE(me.artifact_origin, '{suspend}') = '{suspend}' AND ({s}.lifecycle_changed_at IS NULL OR me.registered_at < {s}.lifecycle_changed_at) AND ({s}.placement_changed_at IS NULL OR {s}.lifecycle_changed_at IS NULL OR {s}.placement_changed_at >= {s}.lifecycle_changed_at OR me.registered_at >= {s}.placement_changed_at) AND {no_cap}{legacy_extra}))"
+    );
+    artifact_identity_or_legacy(s, &exact, &legacy)
+}
+
+fn suspended_revert_capture_exists(s: &str, exact_extra: &str, legacy_extra: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let pin_pre = restore_pin_predates_claim(s);
+    let exact = format!(
+        "EXISTS (SELECT 1 FROM snapshots sn JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id WHERE sn.sandbox_id = {s}.id AND ssl.orphaned_at IS NULL AND sn.local_artifact_id = {s}.current_local_artifact_id AND sn.artifact_kind = {s}.current_local_artifact_kind AND sn.type = 'full' AND sn.state = 'ready' AND ({s}.lifecycle_changed_at IS NULL OR {pin_pre}){exact_extra})"
+    );
+    let order = capture_order::with_capture_order(s, Ranks::Plain);
+    let unord = unordered_capture_order();
+    let no_cap = capture_order::newest("me", &FULL_CAPTURES);
+    let legacy = format!(
+        "EXISTS ({order} SELECT 1 FROM capture_order me JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = me.id AND ssl.orphaned_at IS NULL WHERE NOT {unord} AND me.state = 'ready' AND COALESCE(me.artifact_origin, '{suspend}') = '{suspend}' AND ({s}.lifecycle_changed_at IS NULL OR me.registered_at < {s}.lifecycle_changed_at) AND ({s}.placement_changed_at IS NULL OR {s}.lifecycle_changed_at IS NULL OR {s}.placement_changed_at >= {s}.lifecycle_changed_at OR me.registered_at >= {s}.placement_changed_at) AND {no_cap}{legacy_extra})"
+    );
+    artifact_identity_or_legacy(s, &exact, &legacy)
 }
 
 /// Capture-ordered counterpart of
 /// [`crate::restore_retry_suspended_revert_snapshot_exists`].
 pub fn restore_retry_suspended_revert_capture_exists(sandbox_alias: &str) -> String {
-    let exact = format!(
-        "EXISTS (SELECT 1 FROM snapshots sn \
-         JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id \
-         WHERE sn.sandbox_id = {sandbox_alias}.id AND ssl.orphaned_at IS NULL \
-           AND sn.local_artifact_id = {sandbox_alias}.current_local_artifact_id \
-           AND sn.artifact_kind = {sandbox_alias}.current_local_artifact_kind \
-           AND sn.type = 'full' AND sn.state = 'ready' \
-           AND ({sandbox_alias}.lifecycle_changed_at IS NULL \
-                OR sn.timestamp < {sandbox_alias}.lifecycle_changed_at))"
+    suspended_revert_capture_exists(sandbox_alias, "", "")
+}
+
+fn pinned_k8s_extra(s: &str) -> String {
+    let full = ArtifactKind::Full.as_str();
+    let same = same_artifact("sn", "newer");
+    let k8s_win = k8s_ready_winner(
+        s,
+        "sn",
+        &format!("AND k8s_tie.local_artifact_id IS NOT NULL AND k8s_tie.artifact_kind = '{full}'"),
     );
-    let no_newer = no_newer_full_capture(sandbox_alias, "sn");
-    let source_window = restore_retry_source_capture_window(sandbox_alias, "sn");
-    let unordered = restore_order_unordered(sandbox_alias);
-    let legacy = format!(
-        "(NOT {unordered} AND EXISTS (\
-             SELECT 1 FROM snapshots sn \
-             JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id \
-             WHERE sn.sandbox_id = {sandbox_alias}.id AND ssl.orphaned_at IS NULL \
-               AND sn.type = 'full' AND sn.state = 'ready' \
-               AND {source_window} AND {no_newer}))"
+    format!(
+        " AND sn.artifact_kind = '{full}' AND NOT EXISTS (SELECT 1 FROM snapshots newer WHERE newer.sandbox_id = {s}.id AND newer.type = 'full' AND newer.local_artifact_id IS NOT NULL AND newer.artifact_kind = '{full}' AND newer.timestamp > sn.timestamp AND NOT (newer.state = 'failed' AND {same})) AND {k8s_win}"
+    )
+}
+
+fn same_artifact(me: &str, peer: &str) -> String {
+    let s = ArtifactOrigin::Suspend.as_str();
+    format!(
+        "({me}.local_artifact_id IS NOT NULL AND {peer}.local_artifact_id IS NOT DISTINCT FROM {me}.local_artifact_id AND {peer}.artifact_kind IS NOT DISTINCT FROM {me}.artifact_kind AND COALESCE({peer}.artifact_origin, '{s}') = COALESCE({me}.artifact_origin, '{s}'))"
+    )
+}
+
+fn k8s_ready_winner(s: &str, me: &str, extra: &str) -> String {
+    let same = same_artifact(me, "k8s_tie");
+    format!(
+        "NOT EXISTS (SELECT 1 FROM snapshots k8s_tie JOIN snapshot_storage_locations k8s_ssl ON k8s_ssl.snapshot_id = k8s_tie.id AND k8s_ssl.orphaned_at IS NULL WHERE k8s_tie.sandbox_id = {s}.id AND k8s_tie.type = 'full' AND k8s_tie.state = 'ready' AND k8s_tie.id <> {me}.id AND k8s_tie.timestamp >= {me}.timestamp {extra} AND NOT {same})"
+    )
+}
+
+fn no_capture_tie(me: &str, rank_col: &str, peer_filter: &str) -> String {
+    let same = same_artifact(me, "cap_peer");
+    format!(
+        "NOT EXISTS (SELECT 1 FROM capture_order cap_peer JOIN snapshot_storage_locations cap_peer_ssl ON cap_peer_ssl.snapshot_id = cap_peer.id AND cap_peer_ssl.orphaned_at IS NULL WHERE cap_peer.state = 'ready' AND {peer_filter} AND cap_peer.id <> {me}.id AND NOT {same} AND cap_peer.{rank_col} IS NOT DISTINCT FROM {me}.{rank_col} AND cap_peer.registered_at = {me}.registered_at AND ({me}.local_artifact_id IS NULL OR cap_peer.local_artifact_id > {me}.local_artifact_id))"
+    )
+}
+
+/// Mixed-reader counterpart of [`restore_retry_source_capture_exists`].
+pub fn restore_retry_source_agreed(s: &str) -> String {
+    let order = capture_order::with_capture_order(s, Ranks::WithRetry);
+    let unord = unordered_retry_capture_order(s);
+    let pin_pre = restore_pin_predates_claim(s);
+    let body = retry_source_in_order(s, &unord, &pin_pre, true);
+    format!("EXISTS ({order} SELECT 1 WHERE {body})")
+}
+
+/// Mixed-reader counterpart of [`restore_retry_suspended_revert_capture_exists`].
+///
+/// `retain_placement` adds placement-freshness parity (`=`) for revert paths
+/// that leave an active execution in place and keep `placement_changed_at`
+/// ahead of the pre-restore capture: both `PlacementFresh` readers may select
+/// `me` (`true = true`) or both may refuse while that placement clock stands
+/// (`false = false`), blocking only mixed-reader disagreement.
+pub fn restore_retry_suspended_revert_agreed(s: &str, retain_placement: bool) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let pin_k8s = pinned_k8s_extra(s);
+    let no_snap = crate::no_newer_full_snapshot(s, "me");
+    let k8s_win = k8s_ready_winner(s, "me", "");
+    let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
+    let no_tie = no_capture_tie("me", "rank", &peer);
+    let pf = if retain_placement {
+        let k8s_pf = k8s_placement_fresh_exists(s);
+        format!(
+            " AND ({s}.placement_changed_at IS NULL OR (me.registered_at >= {s}.placement_changed_at) = {k8s_pf})"
+        )
+    } else {
+        String::new()
+    };
+    suspended_revert_capture_exists(
+        s,
+        &pin_k8s,
+        &format!(" AND {no_snap} AND {k8s_win} AND {no_tie}{pf}"),
+    )
+}
+
+fn k8s_placement_fresh_exists(s: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM snapshots pf_sn JOIN snapshot_storage_locations pf_ssl ON pf_ssl.snapshot_id = pf_sn.id AND pf_ssl.orphaned_at IS NULL WHERE pf_sn.sandbox_id = {s}.id AND pf_sn.type = 'full' AND pf_sn.state = 'ready' AND ({s}.placement_changed_at IS NULL OR pf_sn.timestamp >= {s}.placement_changed_at))"
+    )
+}
+
+fn pf_winner_in_order(s: &str, unord: &str, extra: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let outranked = capture_order::outranked("me.rank", "TRUE");
+    let k8s_win = k8s_ready_winner(s, "me", "");
+    let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
+    let no_tie = no_capture_tie("me", "rank", &peer);
+    format!(
+        "(NOT {unord} AND EXISTS (SELECT 1 FROM capture_order me JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = me.id AND ssl.orphaned_at IS NULL WHERE me.state = 'ready' AND COALESCE(me.artifact_origin, '{suspend}') = '{suspend}' AND NOT {outranked} AND {k8s_win} AND {no_tie} AND NOT EXISTS (SELECT 1 FROM capture_order cap_later JOIN snapshot_storage_locations cap_later_ssl ON cap_later_ssl.snapshot_id = cap_later.id AND cap_later_ssl.orphaned_at IS NULL WHERE cap_later.state = 'ready' AND COALESCE(cap_later.artifact_origin, '{suspend}') = '{suspend}' AND (cap_later.rank > me.rank OR (cap_later.rank IS NOT DISTINCT FROM me.rank AND cap_later.registered_at > me.registered_at))){extra}))"
+    )
+}
+
+/// Mixed-reader counterpart of [`restore_revert_forfeits_source_window`].
+///
+/// `retain_placement` keeps the restore window only when leaving
+/// `placement_changed_at` set makes timestamp-ordered and capture-ordered
+/// `PlacementFresh` readers disagree (`<>`), not when both refuse a
+/// pre-placement capture behind an unretired execution (`false = false`).
+pub fn restore_revert_forfeits_window_agreed(s: &str, retain_placement: bool) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let order = capture_order::with_capture_order(s, Ranks::WithRetry);
+    let unord = unordered_capture_order();
+    let unord_retry = unordered_retry_capture_order(s);
+    let pin_pre = restore_pin_predates_claim(s);
+    let k8s_pf = k8s_placement_fresh_exists(s);
+    let retry_ok = retry_source_in_order(s, "flags.unord_retry", "flags.pin_pre", true);
+    let no_snap =
+        "NOT EXISTS (SELECT 1 FROM capture_order newer WHERE newer.timestamp > me.timestamp)";
+    let k8s_win = k8s_ready_winner(s, "me", "");
+    let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
+    let no_tie = no_capture_tie("me", "rank", &peer);
+    let (pf_agree, pf_pre_fresh, bp_pf) = if retain_placement {
+        (
+            format!(
+                " AND ({s}.placement_changed_at IS NULL OR (me.registered_at >= {s}.placement_changed_at) = flags.k8s_pf)"
+            ),
+            format!(
+                "({s}.placement_changed_at IS NULL OR me.registered_at >= {s}.placement_changed_at)"
+            ),
+            format!(
+                " AND ({s}.placement_changed_at IS NULL OR (me.registered_at >= {s}.placement_changed_at) = flags.k8s_pf)"
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            format!(
+                "({s}.placement_changed_at IS NULL OR {s}.lifecycle_changed_at IS NULL OR {s}.placement_changed_at >= {s}.lifecycle_changed_at OR me.registered_at >= {s}.placement_changed_at)"
+            ),
+            format!(
+                " AND ({s}.placement_changed_at IS NULL OR ({s}.lifecycle_changed_at IS NOT NULL AND {s}.placement_changed_at >= {s}.lifecycle_changed_at) OR (me.registered_at >= {s}.placement_changed_at) = flags.k8s_pf)"
+            ),
+        )
+    };
+    let pin_k8s = pinned_k8s_extra(s);
+    let agreed_retry = suspended_revert_in_order(
+        s,
+        "flags.unord",
+        "flags.pin_pre",
+        &pin_k8s,
+        &format!(" AND {no_snap} AND {k8s_win} AND {no_tie}{pf_agree}"),
     );
-    artifact_identity_or_legacy(sandbox_alias, &exact, &legacy)
+    let agreed_pf = pf_winner_in_order(
+        s,
+        "flags.unord",
+        &format!(
+            " AND ({s}.lifecycle_changed_at IS NULL OR me.registered_at < {s}.lifecycle_changed_at) AND {pf_pre_fresh}"
+        ),
+    );
+    let agreed = format!(
+        "CASE WHEN rflags.retry_ok OR {s}.current_local_artifact_id IS NOT NULL THEN {agreed_retry} ELSE {agreed_pf} END"
+    );
+    let s_susp = crate::restore_retry_suspended_revert_snapshot_exists(s);
+    let c_susp = suspended_revert_in_order(s, "flags.unord", "flags.pin_pre", "", "");
+    let s_retry = crate::restore_retry_source_snapshot_exists(s);
+    let c_retry = retry_source_in_order(s, "flags.unord_retry", "flags.pin_pre", false);
+    let pin = crate::restore_pinnable_pre_claim_capture_exists(s);
+    let pre_c = restore_retry_source_capture_window(s, "pre_sn");
+    let pre_s = crate::restore_retry_source_snapshot_window(s, "pre_sn");
+    let post_pre = registered_before_restore_claim(s, "post_sn");
+    let prior_pre = registered_before_restore_claim(s, "prior_attempt");
+    let both_pick = pf_winner_in_order(s, "flags.unord", &bp_pf);
+    let nr_no_snap = crate::no_newer_full_snapshot(s, "nr_sn");
+    let cm_out = capture_order::outranked("cm.rank", "TRUE");
+    format!(
+        "({s}.evacuation_restore_target IS NULL AND EXISTS ({order} SELECT 1 FROM (SELECT {unord} AS unord, {unord_retry} AS unord_retry, {pin_pre} AS pin_pre, {k8s_pf} AS k8s_pf) flags CROSS JOIN LATERAL (SELECT {retry_ok} AS retry_ok) rflags WHERE NOT ({agreed}) AND ({s_susp} OR {c_susp} OR {pin} OR (NOT flags.pin_pre AND EXISTS (SELECT 1 FROM capture_order pre_sn WHERE ({pre_c} OR {pre_s})) AND (({s}.current_local_artifact_id IS NULL AND {s}.placement_changed_at IS NOT NULL AND {s}.lifecycle_changed_at IS NOT NULL AND {s}.placement_changed_at >= {s}.lifecycle_changed_at) OR EXISTS (SELECT 1 FROM capture_order post_sn WHERE NOT {post_pre} AND NOT EXISTS (SELECT 1 FROM capture_order prior_attempt WHERE post_sn.local_artifact_id IS NOT NULL AND prior_attempt.local_artifact_id = post_sn.local_artifact_id AND prior_attempt.artifact_kind = post_sn.artifact_kind AND COALESCE(prior_attempt.artifact_origin, '{suspend}') = COALESCE(post_sn.artifact_origin, '{suspend}') AND {prior_pre})))) OR ({s}.current_local_artifact_id IS NULL AND NOT {both_pick} AND (flags.k8s_pf OR EXISTS (SELECT 1 FROM capture_order nr_sn JOIN snapshot_storage_locations nr_ssl ON nr_ssl.snapshot_id = nr_sn.id AND nr_ssl.orphaned_at IS NULL WHERE nr_sn.state = 'ready' AND {nr_no_snap}) OR EXISTS (SELECT 1 FROM capture_order cm JOIN snapshot_storage_locations cm_ssl ON cm_ssl.snapshot_id = cm.id AND cm_ssl.orphaned_at IS NULL WHERE cm.state = 'ready' AND COALESCE(cm.artifact_origin, '{suspend}') = '{suspend}' AND NOT {cm_out}))) OR ({s}.current_local_artifact_id IS NULL AND ({s_retry} OR {c_retry})))))"
+    )
+}
+
+fn unpinned_agreed(s: &str, prefix: &str) -> String {
+    let no_snap = crate::no_newer_full_snapshot(s, "me");
+    let k8s_win = k8s_ready_winner(s, "me", "");
+    let cap = unpinned_restore_capture_exists(s, &format!("{prefix}{no_snap} AND {k8s_win}"));
+    format!("({s}.current_local_artifact_id IS NOT NULL OR {cap})")
+}
+
+/// Mixed-reader markerless restore-source agreement for adopting a remote snapshot.
+pub fn unpinned_latest_restore_source_agreed(s: &str) -> String {
+    unpinned_agreed(s, "")
+}
+
+/// Mixed-reader markerless restore-source agreement for a current-suspend capture.
+pub fn unpinned_current_suspend_restore_source_agreed(s: &str) -> String {
+    let p = format!("me.registered_at >= {s}.lifecycle_changed_at AND ");
+    unpinned_agreed(s, &p)
+}
+
+fn agreed_suspend_capture_exists(s: &str, freshness: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let order = capture_order::with_capture_order(s, Ranks::Plain);
+    let other_cap = capture_registered_at("sn2");
+    let extra = format!(
+        " AND {freshness} AND NOT EXISTS (SELECT 1 FROM snapshots sn2 JOIN snapshot_storage_locations ssl2 ON ssl2.snapshot_id = sn2.id AND ssl2.orphaned_at IS NULL WHERE sn2.sandbox_id = {s}.id AND sn2.type = 'full' AND sn2.state = 'ready' AND sn2.artifact_origin IS NOT NULL AND sn2.artifact_origin <> '{suspend}' AND {other_cap} >= me.registered_at)"
+    );
+    let body = pf_winner_in_order(s, &unordered_capture_order(), &extra);
+    format!("EXISTS ({order} SELECT 1 WHERE {body})")
+}
+
+fn fresh_agreed(s: &str, reg: &str) -> String {
+    let pf = k8s_placement_fresh_exists(s);
+    format!("({s}.placement_changed_at IS NULL OR ({reg} >= {s}.placement_changed_at AND {pf}))")
+}
+
+/// Mixed-reader markerless counterpart of [`newest_suspend_capture_current`].
+pub fn newest_suspend_capture_agreed(s: &str, retain_placement: bool) -> String {
+    let p = format!(" AND {}", fresh_agreed(s, "me.registered_at"));
+    let p = if retain_placement { p.as_str() } else { "" };
+    let f = format!(
+        "me.registered_at >= GREATEST({s}.lifecycle_changed_at, COALESCE({s}.last_command_at, {s}.lifecycle_changed_at), COALESCE({s}.last_access_at, {s}.lifecycle_changed_at)){p}"
+    );
+    agreed_suspend_capture_exists(s, &f)
+}
+
+/// Mixed-reader markerless counterpart of [`newest_suspend_capture_activity_current`].
+pub fn newest_suspend_activity_capture_agreed(s: &str) -> String {
+    let f = format!(
+        "({s}.last_command_at IS NULL OR me.registered_at >= {s}.last_command_at) AND ({s}.last_access_at IS NULL OR me.registered_at >= {s}.last_access_at)"
+    );
+    agreed_suspend_capture_exists(s, &f)
+}
+
+/// Eligibility of a pre-quarantine recovery snapshot `sn` for an unpinned
+/// sandbox `s` (`{s}.current_local_artifact_id IS NULL`): a stamped `'full'`
+/// artifact pins `{s}` on recovery finalization so
+/// [`pre_quarantine_suspend_capture_current`] suffices, while a markerless
+/// snapshot stays unpinned and must also win the unmigrated `timestamp DESC`
+/// reader (`finalize_suspended` clears `placement_changed_at`).
+pub fn pre_quarantine_suspend_capture_agreed(s: &str, sn: &str, entered_at: &str) -> String {
+    let full = ArtifactKind::Full.as_str();
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
+    let tie = no_capture_tie("me", "rank", &peer);
+    let no_tie = capture_order::for_snapshot(s, Ranks::Plain, sn, &tie);
+    let cap = pre_quarantine_suspend_capture_current(s, sn, entered_at);
+    let snap = crate::pre_quarantine_suspend_snapshot_current(s, sn, entered_at);
+    let kw = k8s_ready_winner(s, sn, "");
+    format!(
+        "({cap} AND (({sn}.local_artifact_id IS NOT NULL AND {sn}.artifact_kind = '{full}') \
+                     OR ({sn}.local_artifact_id IS NULL AND {snap} AND {kw} AND {no_tie})))"
+    )
 }
 
 /// Returns a SQL fragment evaluating to TRUE iff reverting a non-evacuation
 /// `restoring` row aliased as `sandbox_alias` to `suspended` would forfeit the
 /// pre-claim source window that still protects its restore retry.
 pub fn restore_revert_forfeits_source_window(sandbox_alias: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
     let pin_pre_claim = restore_pin_predates_claim(sandbox_alias);
     let suspended_safe = restore_retry_suspended_revert_capture_exists(sandbox_alias);
     let retry_ready = restore_retry_source_capture_exists(sandbox_alias);
@@ -416,17 +698,23 @@ pub fn restore_revert_forfeits_source_window(sandbox_alias: &str) -> String {
                OR (EXISTS (SELECT 1 FROM snapshots pre_claim \
                            WHERE pre_claim.sandbox_id = {sandbox_alias}.id \
                              AND pre_claim.type = 'full' AND {pre_window}) \
-                   AND EXISTS (SELECT 1 FROM snapshots post_claim \
-                               WHERE post_claim.sandbox_id = {sandbox_alias}.id \
-                                 AND post_claim.type = 'full' AND NOT {post_before_claim} \
-                                 AND NOT EXISTS (\
-                                     SELECT 1 FROM snapshots prior_attempt \
-                                     WHERE prior_attempt.sandbox_id = post_claim.sandbox_id \
-                                       AND prior_attempt.type = 'full' \
-                                       AND post_claim.local_artifact_id IS NOT NULL \
-                                       AND prior_attempt.local_artifact_id = post_claim.local_artifact_id \
-                                       AND prior_attempt.artifact_kind = post_claim.artifact_kind \
-                                       AND {prior_before_claim})))))"
+                   AND (({sandbox_alias}.current_local_artifact_id IS NULL \
+                         AND {sandbox_alias}.placement_changed_at IS NOT NULL \
+                         AND {sandbox_alias}.lifecycle_changed_at IS NOT NULL \
+                         AND {sandbox_alias}.placement_changed_at >= {sandbox_alias}.lifecycle_changed_at) \
+                        OR EXISTS (SELECT 1 FROM snapshots post_claim \
+                                   WHERE post_claim.sandbox_id = {sandbox_alias}.id \
+                                     AND post_claim.type = 'full' AND NOT {post_before_claim} \
+                                     AND NOT EXISTS (\
+                                         SELECT 1 FROM snapshots prior_attempt \
+                                         WHERE prior_attempt.sandbox_id = post_claim.sandbox_id \
+                                           AND prior_attempt.type = 'full' \
+                                           AND post_claim.local_artifact_id IS NOT NULL \
+                                           AND prior_attempt.local_artifact_id = post_claim.local_artifact_id \
+                                           AND prior_attempt.artifact_kind = post_claim.artifact_kind \
+                                           AND COALESCE(prior_attempt.artifact_origin, '{suspend}') =\
+                                               COALESCE(post_claim.artifact_origin, '{suspend}') \
+                                           AND {prior_before_claim}))))))"
     )
 }
 
@@ -448,17 +736,12 @@ pub fn pinned_capture_is_restore_source(sandbox_alias: &str) -> String {
     format!("({sandbox_alias}.current_local_artifact_id IS NULL OR {loaded})")
 }
 
-/// Requires `newest` so omitting or clearing a pin holds across both
-/// placement-fresh and newest-full (off-node/evacuation) unpinned restores.
-fn unpinned_restore_capture_exists(sandbox_alias: &str, condition: &str) -> String {
+fn unpinned_restore_capture_in_order(unord: &str, condition: &str) -> String {
     let suspend = ArtifactOrigin::Suspend.as_str();
-    let order = capture_order::with_capture_order(sandbox_alias, Ranks::Plain);
-    let unordered = unordered_capture_order();
     let newest = capture_order::newest("me", &suspend_captures());
     format!(
-        "EXISTS ({order} SELECT 1 FROM capture_order me \
-         WHERE NOT {unordered} \
-           AND me.state = 'ready' \
+        "(NOT {unord} AND EXISTS (SELECT 1 FROM capture_order me \
+         WHERE me.state = 'ready' \
            AND COALESCE(me.artifact_origin, '{suspend}') = '{suspend}' \
            AND {condition} \
            AND EXISTS (SELECT 1 FROM snapshot_storage_locations ssl \
@@ -474,8 +757,16 @@ fn unpinned_restore_capture_exists(sandbox_alias: &str, condition: &str) -> Stri
                  AND (me.local_artifact_id IS NULL \
                       OR tie.local_artifact_id > me.local_artifact_id) \
                  AND EXISTS (SELECT 1 FROM snapshot_storage_locations tie_ssl \
-                             WHERE tie_ssl.snapshot_id = tie.id AND tie_ssl.orphaned_at IS NULL)))"
+                             WHERE tie_ssl.snapshot_id = tie.id AND tie_ssl.orphaned_at IS NULL))))"
     )
+}
+
+/// Requires `newest` so omitting or clearing a pin holds across both
+/// placement-fresh and newest-full (off-node/evacuation) unpinned restores.
+fn unpinned_restore_capture_exists(sandbox_alias: &str, condition: &str) -> String {
+    let order = capture_order::with_capture_order(sandbox_alias, Ranks::Plain);
+    let body = unpinned_restore_capture_in_order(&unordered_capture_order(), condition);
+    format!("EXISTS ({order} SELECT 1 WHERE {body})")
 }
 
 fn marker_capture_ready_with_guards(sandbox_alias: &str, extra: &str) -> String {
@@ -550,7 +841,7 @@ pub fn newest_full_capture_unambiguous(sandbox_alias: &str) -> String {
                      AND tied.type = 'full' AND tied.state = 'ready' AND tied.id <> source.id \
                      AND {tied_cap} = {src_cap} AND {tied_rank} IS NOT DISTINCT FROM {source_rank} \
                      AND NOT (source.local_artifact_id IS NOT NULL \
-                              AND tied.local_artifact_id = source.local_artifact_id \
+                              AND tied.local_artifact_id IS NOT DISTINCT FROM source.local_artifact_id \
                               AND tied.artifact_kind IS NOT DISTINCT FROM source.artifact_kind))))"
     )
 }
@@ -762,13 +1053,29 @@ pub fn snapshot_durable_copy_exists(sandbox_alias: &str) -> String {
     let unordered = unordered_capture_order();
     let ordered = ordered_unpinned_copy(sandbox_alias);
     let released = released_unpinned_copy(sandbox_alias);
-    let pinnable = pinnable::pinnable_in_capture_order("sn");
+    let pinnable = durable_pinnable_copy("sn");
     durable_copy_exists_where(
         sandbox_alias,
         &format!(
             "((sn.artifact_origin IS NULL OR sn.artifact_origin = '{suspend}') \
               AND ({pinnable} OR (NOT {unordered} AND ({ordered} OR {released}))))"
         ),
+    )
+}
+
+/// [`crate::pinnable_suspend_capture`] check for a `capture_order` row already
+/// joined to a live `snapshot_storage_locations` row in [`durable_copy_exists_where`].
+fn durable_pinnable_copy(row: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let outranked = capture_order::outranked_or_followed_by_execution(row, LIVE_CAPTURE);
+    format!(
+        "({row}.local_artifact_id IS NOT NULL AND {row}.artifact_kind = 'full' \
+          AND {row}.artifact_origin = '{suspend}' AND NOT {outranked} \
+          AND NOT EXISTS (SELECT 1 FROM capture_order pl \
+           WHERE (pl.artifact_origin IS NULL OR pl.artifact_origin = '{suspend}') \
+             AND pl.local_artifact_id IS DISTINCT FROM {row}.local_artifact_id \
+             AND pl.rank IS NOT DISTINCT FROM {row}.rank AND pl.state <> 'failed' \
+             AND pl.registered_at > {row}.registered_at))"
     )
 }
 

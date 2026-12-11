@@ -94,7 +94,7 @@ fn replica(
             ReconcilerAuthority::Leader(leadership),
             &shutdown,
             |token| async move {
-                firewall_rules_rollout::run(Some(config), pool, token).await;
+                firewall_rules_rollout::run(Some(config), pool, || None, token).await;
                 Ok(reconcilers::ShutdownOutcome::Drained)
             },
         )

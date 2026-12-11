@@ -1,0 +1,39 @@
+package(default_visibility = ["//visibility:public"])
+
+platform(
+    name = "buildbuddy_linux_x86_64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    exec_properties = {
+        "Arch": "amd64",
+        "OSFamily": "Linux",
+        "container-image": "docker://gcr.io/flame-public/rbe-ubuntu22-04@sha256:c5bd51bd7e4a40cdd8bce5a7afb8f292a02c395b7a7c0e82e1ad745cb665f9c0",
+        "dockerNetwork": "off",
+        # OCI currently checks literal "off"; generic network=off becomes "none".
+        "workload-isolation-type": "oci",
+    },
+)
+
+[
+    platform(
+        name = name,
+        constraint_values = [
+            "@platforms//cpu:" + cpu,
+            "@platforms//os:" + os,
+        ] + extra,
+    )
+    for name, cpu, os, extra in [
+        ("linux_x86_64", "x86_64", "linux", []),
+        ("linux_aarch64", "aarch64", "linux", []),
+        ("macos_x86_64", "x86_64", "osx", []),
+        ("macos_aarch64", "aarch64", "osx", []),
+        (
+            "windows_x86_64",
+            "x86_64",
+            "windows",
+            ["@llvm//constraints/windows/abi:msvc"],
+        ),
+    ]
+]

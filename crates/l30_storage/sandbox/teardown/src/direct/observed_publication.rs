@@ -23,16 +23,18 @@ mod tests;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DegradedObservedState {
     pub sandbox_id: SandboxId,
-    /// Serialized as JSON `null` when absent, which keeps a stored status.
+    /// Serialized as JSON `null` when absent, which keeps a stored status on
+    /// the same node.
     pub status: Option<String>,
 }
 
 /// Observed projection: records the status of sandboxes whose publication
 /// was degraded to a status alone, and returns the ids it wrote.
 ///
-/// A sandbox not placed on `node_id` is skipped. A new row has snapshots
-/// off; an existing one keeps its other columns, and keeps its status when
-/// the published one is NULL.
+/// A sandbox not placed on `node_id` is skipped. Execution fields are cleared
+/// because a degraded publication doesn't carry them; a row already on
+/// `node_id` keeps its other non-execution columns (and its status when the
+/// published one is NULL), while a row moving from another node resets them.
 pub async fn write_degraded_observed_states(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -63,7 +65,39 @@ pub async fn write_degraded_observed_states(
              FROM publishable
              ON CONFLICT (sandbox_id) DO UPDATE
              SET node_id = EXCLUDED.node_id,
-                 status = COALESCE(EXCLUDED.status, sandbox_observed_states.status),
+                 status = CASE
+                     WHEN sandbox_observed_states.node_id = EXCLUDED.node_id
+                         THEN COALESCE(EXCLUDED.status, sandbox_observed_states.status)
+                     ELSE EXCLUDED.status
+                 END,
+                 runtime = NULL,
+                 spaced_version = NULL,
+                 runtime_version = NULL,
+                 guest_os = NULL,
+                 guest_arch = NULL,
+                 state_format_name = NULL,
+                 state_format_version = NULL,
+                 execution_metadata = NULL,
+                 pid = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.pid END,
+                 namespace = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.namespace END,
+                 uptime = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.uptime END,
+                 sandbox_owner = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.sandbox_owner END,
+                 sandbox_user = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.sandbox_user END,
+                 image_hash = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.image_hash END,
+                 snapshots_enabled = CASE
+                     WHEN sandbox_observed_states.node_id = EXCLUDED.node_id
+                         THEN sandbox_observed_states.snapshots_enabled
+                     ELSE FALSE
+                 END,
+                 template = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.template END,
+                 pool_template = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.pool_template END,
+                 failure_reason = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.failure_reason END,
+                 observed_created_at = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.observed_created_at END,
+                 network_tx_bytes = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.network_tx_bytes END,
+                 network_rx_bytes = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.network_rx_bytes END,
+                 disk_usage_bytes = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.disk_usage_bytes END,
+                 auto_lifecycle_authority = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.auto_lifecycle_authority END,
+                 network_policy_authority = CASE WHEN sandbox_observed_states.node_id = EXCLUDED.node_id THEN sandbox_observed_states.network_policy_authority END,
                  missing_publish_count = 0,
                  observed_at = EXCLUDED.observed_at,
                  updated_at = NOW()

@@ -1,0 +1,62 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/byok/model:lib": "pplx_space_byok_model",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_byok_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/byok/model:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:time-0.3.55",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/byok/model:lib": "pplx_space_byok_model",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_byok_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/byok/model:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:time-0.3.55",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)

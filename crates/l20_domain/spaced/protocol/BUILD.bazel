@@ -1,0 +1,110 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/protocol",
+        "CARGO_WORKSPACE_DIR": "../../../../",
+        "PROTOC": "$(execpath //bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_protocol_build_script",
+    data = [
+        "Cargo.toml",
+        "//:proto_inputs",
+        "//bazel:protoc_include_dir",
+        "//bazel:protoc_includes",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    tools = ["//bazel:protoc"],
+    version = "0.8.2",
+    deps = [
+        "//crates/l10_foundation/common/proto/build:lib",
+        "//crates/l10_foundation/spaced/build:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/compatibility.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l20_domain/credential/injection:lib",  # keep
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/net/common:lib",  # keep
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
+        "@crates//:semver-1.0.28",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/compatibility.rs",
+        "src/compatibility/tests.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/protocol",
+    },
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l20_domain/credential/injection:lib",  # keep
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/net/common:lib",  # keep
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
+        "@crates//:semver-1.0.28",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)

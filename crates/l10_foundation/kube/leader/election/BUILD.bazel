@@ -1,0 +1,63 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/store.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_kube_leader_election",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:k8s-openapi-0.28.0",
+        "@crates//:kube-4.2.1",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/store.rs",
+        "src/store/tests.rs",
+        "src/tests/fixtures.rs",
+        "src/tests/mod.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    args = ["--test-threads=1"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_kube_leader_election",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["exclusive"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/env/vars:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:k8s-openapi-0.28.0",
+        "@crates//:kube-4.2.1",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ],
+)

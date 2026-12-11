@@ -344,28 +344,50 @@ async fn materialization_and_uid_fill_attribute_the_new_pod() -> TestResult {
 
     let materialized = SandboxId::new();
     insert_sandbox(&fixture.pool, materialized, "started").await?;
-    let generation = fixture
+    let claim = fixture
         .store
         .ensure_active_execution_claim(materialized)
-        .await?
-        .row
-        .generation;
+        .await?;
+    let generation = claim.row.generation;
     set_record(&fixture.pool, materialized, Some("previous")).await?;
-    fixture
+    let _ = fixture
         .store
-        .persist_materialized_pod_metadata(
+        .persist_materialized_pod_metadata_owned(
             materialized,
-            generation,
+            (generation, claim.row.updated_at),
             SandboxLifecycle::Started,
-            Some("materialized-pod"),
-            None,
-            Some(&client("alpha")),
+            (None, None),
+            (Some("materialized-pod"), None, Some(&client("alpha"))),
         )
         .await?;
     assert_eq!(
         record(&fixture.pool, materialized).await?,
         Some(client("alpha")),
         "a materialized pod sets the record"
+    );
+
+    let legacy_materialized = SandboxId::new();
+    insert_sandbox(&fixture.pool, legacy_materialized, "started").await?;
+    let legacy_claim = fixture
+        .store
+        .ensure_active_execution_claim(legacy_materialized)
+        .await?;
+    set_record(&fixture.pool, legacy_materialized, Some("previous")).await?;
+    let _ = fixture
+        .store
+        .persist_materialized_pod_metadata(
+            legacy_materialized,
+            (legacy_claim.row.generation, legacy_claim.row.updated_at),
+            SandboxLifecycle::Started,
+            Some("legacy-materialized-pod"),
+            None,
+            Some(&client("alpha")),
+        )
+        .await?;
+    assert_eq!(
+        record(&fixture.pool, legacy_materialized).await?,
+        Some(client("alpha")),
+        "the legacy materialization writer still sets the record"
     );
 
     let backfilled = SandboxId::new();

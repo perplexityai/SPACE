@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import os
 import socket
 import sys
 import time
@@ -442,11 +443,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
         self.assertEqual(result.evidence["timeout_seconds"], REFRESH_TIMEOUT_SECONDS)
         self.assertEqual(
             result.evidence["original_deadline_exceeded_by_seconds"],
-            7,
+            8,
         )
         self.assertEqual(
             result.evidence["renewed_deadline_remaining_seconds"],
-            13,
+            12,
         )
         self.assertEqual(
             [call.args[0] for call in sleep.call_args_list],
@@ -1055,8 +1056,14 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 seen["connected"] = (sandbox_id, timeout, kwargs)
                 return cls()
 
-        with mock.patch.dict(
-            sys.modules, {"e2b": types.SimpleNamespace(Sandbox=Sandbox)}
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
+        with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
+            mock.patch.dict(
+                sys.modules, {"e2b": types.SimpleNamespace(Sandbox=Sandbox)}
+            ),
         ):
             sandbox = EcwSdk(
                 EcwConfig(
@@ -1087,7 +1094,10 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 "api_key": "key",
                 "domain": "local.e2b.test",
                 "api_url": "http://127.0.0.1:8080",
-                "headers": {"Host": "api.local.e2b.test"},
+                "headers": {
+                    "Host": "api.local.e2b.test",
+                    "X-Client-ID": "space-smoke",
+                },
             },
         )
         self.assertEqual(seen["command"], ("printf marker", 60))
@@ -1105,7 +1115,10 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                     "api_key": "key",
                     "domain": "local.e2b.test",
                     "api_url": "http://127.0.0.1:8080",
-                    "headers": {"Host": "api.local.e2b.test"},
+                    "headers": {
+                        "Host": "api.local.e2b.test",
+                        "X-Client-ID": "space-smoke",
+                    },
                 },
             ),
         )
@@ -2228,7 +2241,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
     def test_deployed_backend_uses_public_sdk_defaults_and_caller_credentials(
         self,
     ) -> None:
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
         with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
             mock.patch(
                 "space_smoke.services.importlib.util.find_spec",
                 return_value=object(),
@@ -2259,11 +2276,16 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             {
                 "api_key": "deployed-key",
                 "domain": "e2b.testing.example",
+                "headers": {"X-Client-ID": "space-smoke"},
             },
         )
 
     def test_deployed_backend_routes_through_in_cluster_endpoints(self) -> None:
+        env_without_client_id = {
+            k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"
+        }
         with (
+            mock.patch.dict(os.environ, env_without_client_id, clear=True),
             mock.patch(
                 "space_smoke.services.importlib.util.find_spec",
                 return_value=object(),
@@ -2292,7 +2314,10 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 "api_key": "deployed-key",
                 "domain": "e2b.prod-3.example",
                 "api_url": "http://space-api:8080",
-                "headers": {"Host": "api.e2b.prod-3.example"},
+                "headers": {
+                    "Host": "api.e2b.prod-3.example",
+                    "X-Client-ID": "space-smoke",
+                },
             },
         )
         self.assertEqual(
@@ -2424,6 +2449,117 @@ class RunKeyRevokeLetsATimeoutThrough(unittest.TestCase):
                 ):
                     harness.revoke_api_key("run-key-name")
                 self.assertIs(raised.exception, timeout)
+
+
+class EcwClientIdHeaderTests(unittest.TestCase):
+    def _env_without_client_id(self) -> dict[str, str]:
+        return {k: v for k, v in os.environ.items() if k != "SPACE_SMOKE_CLIENT_ID"}
+
+    def test_default_sends_space_smoke_client_id_in_sdk_options_and_api_headers(self) -> None:
+        with mock.patch.dict(os.environ, self._env_without_client_id(), clear=True):
+            bare = EcwConfig(api_key="key", domain="e2b.example")
+            with_host = EcwConfig(
+                api_key="key",
+                domain="e2b.example",
+                api_url="http://127.0.0.1:8080/",
+                api_host="api.e2b.example",
+            )
+
+        self.assertEqual(
+            bare.sdk_options(),
+            {
+                "api_key": "key",
+                "domain": "e2b.example",
+                "headers": {"X-Client-ID": "space-smoke"},
+            },
+        )
+        self.assertEqual(
+            with_host.sdk_options(),
+            {
+                "api_key": "key",
+                "domain": "e2b.example",
+                "api_url": "http://127.0.0.1:8080",
+                "headers": {"Host": "api.e2b.example", "X-Client-ID": "space-smoke"},
+            },
+        )
+        self.assertEqual(bare.api_headers()["X-Client-ID"], "space-smoke")
+        self.assertEqual(with_host.api_headers()["Host"], "api.e2b.example")
+        self.assertEqual(with_host.api_headers()["X-Client-ID"], "space-smoke")
+
+    def test_env_override_configures_or_omits_default_client_id(self) -> None:
+        base_env = self._env_without_client_id()
+        with mock.patch.dict(
+            os.environ, {**base_env, "SPACE_SMOKE_CLIENT_ID": "  custom-smoke  "}, clear=True
+        ):
+            custom = EcwConfig(api_key="key", domain="e2b.example")
+        self.assertEqual(custom.sdk_options()["headers"], {"X-Client-ID": "custom-smoke"})
+        self.assertEqual(custom.api_headers()["X-Client-ID"], "custom-smoke")
+
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                with mock.patch.dict(
+                    os.environ, {**base_env, "SPACE_SMOKE_CLIENT_ID": blank}, clear=True
+                ):
+                    omitted = EcwConfig(api_key="key", domain="e2b.example")
+                self.assertNotIn("headers", omitted.sdk_options())
+                self.assertNotIn("X-Client-ID", omitted.api_headers())
+
+    def test_explicit_config_and_per_call_overrides_and_omission(self) -> None:
+        base_env = self._env_without_client_id()
+        with mock.patch.dict(
+            os.environ, {**base_env, "SPACE_SMOKE_CLIENT_ID": "env-client"}, clear=True
+        ):
+            explicit = EcwConfig(api_key="key", domain="e2b.example", client_id="cfg-client")
+            disabled = EcwConfig(api_key="key", domain="e2b.example", client_id=None)
+
+        self.assertEqual(explicit.sdk_options()["headers"], {"X-Client-ID": "cfg-client"})
+        self.assertEqual(explicit.api_headers()["X-Client-ID"], "cfg-client")
+        self.assertNotIn("headers", disabled.sdk_options())
+        self.assertNotIn("X-Client-ID", disabled.api_headers())
+
+        self.assertEqual(
+            explicit.sdk_options(client_id="call-client")["headers"],
+            {"X-Client-ID": "call-client"},
+        )
+        self.assertEqual(
+            explicit.api_headers(client_id="call-client")["X-Client-ID"],
+            "call-client",
+        )
+        self.assertEqual(
+            disabled.sdk_options(client_id="call-client")["headers"],
+            {"X-Client-ID": "call-client"},
+        )
+
+        for omit in (None, "", "   "):
+            with self.subTest(omit=omit):
+                self.assertNotIn("headers", explicit.sdk_options(client_id=omit))
+                self.assertNotIn("X-Client-ID", explicit.api_headers(client_id=omit))
+
+    def test_race_ecw_request_preserves_custom_and_omitted_client_ids(self) -> None:
+        with mock.patch.dict(os.environ, self._env_without_client_id(), clear=True):
+            sdk = EcwSdk(EcwConfig(api_key="key", api_url="http://127.0.0.1:8080"))
+
+        def fake_response() -> object:
+            return nullcontext(
+                types.SimpleNamespace(
+                    status=201,
+                    headers={},
+                    read=lambda: b'{"sandboxID": "sbx-1"}',
+                )
+            )
+
+        with mock.patch("space_smoke.adapters.urlopen", side_effect=lambda *_a, **_kw: fake_response()) as opened:
+            sdk.race_ecw_request("POST", "/sandboxes", {"templateID": "base"}, client_id="other-client", timeout=5)
+            custom_req = opened.call_args.args[0]
+            custom_headers = {k.lower(): v for k, v in custom_req.header_items()}
+            self.assertEqual(custom_headers.get("x-client-id"), "other-client")
+
+            for omit in ("", "   ", None):
+                with self.subTest(omit=omit):
+                    sdk.race_ecw_request("POST", "/sandboxes", {"templateID": "base"}, client_id=omit, timeout=5)
+                    omitted_req = opened.call_args.args[0]
+                    omitted_headers = {k.lower(): v for k, v in omitted_req.header_items()}
+                    self.assertNotIn("x-client-id", omitted_headers)
 
 
 if __name__ == "__main__":

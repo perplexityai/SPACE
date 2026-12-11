@@ -1,0 +1,57 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/nodes.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/k8s/node/id:lib": "pplx_space_k8s_node_id",
+        "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
+        "//crates/l30_storage/node/registration/store:lib": "pplx_space_node_registration_store",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_node_test_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/k8s/node/id:lib",
+        "//crates/l20_domain/node/model:lib",
+        "//crates/l30_storage/node/registration/store:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "@crates//:sqlx-0.9.0",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/nodes.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/k8s/node/id:lib": "pplx_space_k8s_node_id",
+        "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
+        "//crates/l30_storage/node/registration/store:lib": "pplx_space_node_registration_store",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_node_test_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/k8s/node/id:lib",
+        "//crates/l20_domain/node/model:lib",
+        "//crates/l30_storage/node/registration/store:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "@crates//:sqlx-0.9.0",
+    ],
+)

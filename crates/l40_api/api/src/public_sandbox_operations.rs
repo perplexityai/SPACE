@@ -799,6 +799,12 @@ impl SandboxLifecycleOperationExecutor {
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
         {
+            record_external_lifecycle_timestamp(
+                &self.pool,
+                sandbox_uuid.into(),
+                external_lifecycle_timestamp_for_action(payload.action, None),
+            )
+            .await?;
             return Ok(lifecycle_success_result(
                 payload.sandbox_id,
                 payload.action,
@@ -829,6 +835,18 @@ impl SandboxLifecycleOperationExecutor {
             if rollback.snapshot_name.trim().is_empty() {
                 return Err(SandboxLifecycleExecutionError::MissingRollbackSnapshotName);
             }
+            let auto_restart = rollback.auto_restart;
+            if auto_restart {
+                // Record activation intent before dispatching rollback so a
+                // transient DB failure aborts before the destructive RPC runs
+                // and never triggers a post-rollback replay.
+                record_external_lifecycle_timestamp(
+                    &self.pool,
+                    sandbox_uuid.into(),
+                    Some(ExternalLifecycleTimestamp::Activated),
+                )
+                .await?;
+            }
             let body = self
                 .controller
                 .rollback(
@@ -836,9 +854,15 @@ impl SandboxLifecycleOperationExecutor {
                     sandbox,
                     sandbox_uuid.into(),
                     rollback.snapshot_name,
-                    rollback.auto_restart,
+                    auto_restart,
                 )
                 .await?;
+            if !auto_restart {
+                // Rollback has no already-completed short-circuit; once the
+                // controller acknowledges it, do not requeue the operation on a
+                // transient timestamp write failure.
+                record_post_rollback_stop_timestamp(&self.pool, sandbox_uuid.into()).await;
+            }
             let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
             let state = updated
                 .as_ref()
@@ -871,6 +895,12 @@ impl SandboxLifecycleOperationExecutor {
                 pplx_space_substrate::ActivationClient::Native,
             )
         };
+        let timestamp = external_lifecycle_timestamp_for_action(payload.action, None);
+        if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
+            // Record activation intent before dispatching Start/Wake/Restore so
+            // a transient DB failure aborts before transitioning the sandbox.
+            record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
+        }
         let body = self
             .controller
             .action(
@@ -883,6 +913,9 @@ impl SandboxLifecycleOperationExecutor {
                 activating_client,
             )
             .await?;
+        if timestamp == Some(ExternalLifecycleTimestamp::Stopped) {
+            record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
+        }
         let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
         let state = updated
             .as_ref()
@@ -1072,6 +1105,77 @@ fn lifecycle_success_result(
             controller_response: Some(controller_response),
         }),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalLifecycleTimestamp {
+    Stopped,
+    Activated,
+}
+
+fn external_lifecycle_timestamp_for_action(
+    action: SandboxLifecycleAction,
+    rollback_auto_restart: Option<bool>,
+) -> Option<ExternalLifecycleTimestamp> {
+    match action {
+        SandboxLifecycleAction::Stop | SandboxLifecycleAction::Kill => {
+            Some(ExternalLifecycleTimestamp::Stopped)
+        }
+        SandboxLifecycleAction::Start
+        | SandboxLifecycleAction::Wake
+        | SandboxLifecycleAction::Restore => Some(ExternalLifecycleTimestamp::Activated),
+        SandboxLifecycleAction::Rollback => Some(if rollback_auto_restart.unwrap_or(false) {
+            ExternalLifecycleTimestamp::Activated
+        } else {
+            ExternalLifecycleTimestamp::Stopped
+        }),
+        SandboxLifecycleAction::Pause
+        | SandboxLifecycleAction::Resume
+        | SandboxLifecycleAction::Suspend
+        | SandboxLifecycleAction::Checkpoint
+        | SandboxLifecycleAction::EnableSnapshots
+        | SandboxLifecycleAction::DisableSnapshots
+        | SandboxLifecycleAction::Delete => None,
+    }
+}
+
+async fn record_external_lifecycle_timestamp(
+    db: &Db,
+    sandbox_id: SandboxId,
+    timestamp: Option<ExternalLifecycleTimestamp>,
+) -> Result<(), DbError> {
+    match timestamp {
+        Some(ExternalLifecycleTimestamp::Stopped) => {
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_stopped(
+                db, sandbox_id,
+            )
+            .await?;
+        }
+        Some(ExternalLifecycleTimestamp::Activated) => {
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+                db, sandbox_id,
+            )
+            .await?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+async fn record_post_rollback_stop_timestamp(db: &Db, sandbox_id: SandboxId) {
+    if let Err(error) = record_external_lifecycle_timestamp(
+        db,
+        sandbox_id,
+        Some(ExternalLifecycleTimestamp::Stopped),
+    )
+    .await
+    {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            error = %error,
+            "failed to record external sandbox stop timestamp after rollback; continuing without requeuing rollback"
+        );
+    }
 }
 
 fn completed_lifecycle_target_state(

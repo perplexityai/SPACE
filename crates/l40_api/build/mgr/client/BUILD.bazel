@@ -1,0 +1,112 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/client",
+        "CARGO_WORKSPACE_DIR": "../../../../../",
+        "PROTOC": "$(execpath //bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_build_mgr_client_build_script",
+    data = [
+        "Cargo.toml",
+        "//:proto_inputs",
+        "//bazel:protoc_include_dir",
+        "//bazel:protoc_includes",
+    ],
+    edition = "2024",
+    tools = ["//bazel:protoc"],
+    deps = [
+        "//crates/l10_foundation/common/proto/build:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/environment.rs",
+        "src/lib.rs",
+        "src/runtime.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_build_mgr_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/bearer/token:lib",
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/template/runtime:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/environment.rs",
+        "src/lib.rs",
+        "src/runtime.rs",
+        "src/runtime/tests.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_build_mgr_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/client",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/bearer/token:lib",
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/template/runtime:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:rcgen-0.14.10",
+        "@crates//:rustls-0.23.46",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-health-0.14.6",
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)

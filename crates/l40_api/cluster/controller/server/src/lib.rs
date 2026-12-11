@@ -151,7 +151,10 @@ pub async fn run(
     tracing::info!("{SERVICE_NAME} initializing substrate");
     let substrate = Substrate::from_env(&pplx_space_postgres_pool::Db::from(pool.clone()))
         .await
-        .map_err(RunClusterControllerError::Substrate)?;
+        .map_err(RunClusterControllerError::Substrate)?
+        .with_memory_drop(
+            pplx_space_api::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env(),
+        );
     // A drain v2 switch the node drain can't serve fails here too, in every
     // replica before leader election can mark it Ready, so a rollout that
     // sets it stalls with the working pods intact. Admission is the API's;

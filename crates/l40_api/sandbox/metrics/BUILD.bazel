@@ -1,0 +1,51 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/admission.rs",
+        "src/gateway_readiness.rs",
+        "src/lib.rs",
+        "src/publication.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sandbox_metrics",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l10_foundation/observability:lib",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/admission.rs",
+        "src/gateway_readiness.rs",
+        "src/lib.rs",
+        "src/publication.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sandbox_metrics",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l10_foundation/observability:lib",
+    ],
+)

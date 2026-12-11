@@ -2240,3 +2240,528 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
     assert!(fetch_sandbox(&db.pool, sandbox_id).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activation_timestamps()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        direct_sandbox_controller(&db.pool),
+    );
+
+    let make_op = |sandbox_id: SandboxId,
+                   api_product: ApiProduct,
+                   action: SandboxLifecycleAction|
+     -> TestResult<ClaimedPublicOperation> {
+        Ok(ClaimedPublicOperation {
+            kind: action.operation_kind(),
+            payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+                sandbox_id: PublicSandboxId::from(sandbox_id),
+                action,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: None,
+            })?,
+            ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
+        })
+    };
+
+    // Repeated public and admin stop/kill on an already-stopped sandbox stamp
+    // and monotonically advance last_external_stopped_at without setting
+    // last_external_activated_at.
+    let stopped_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle: SandboxLifecycle::Stopped,
+            placement: SeedSandboxPlacement::Unplaced,
+        },
+    )
+    .await?;
+    let initial = pplx_space_sandbox_store::get(&db.pool, stopped_id)
+        .await?
+        .expect("stopped sandbox exists");
+    assert_eq!(initial.last_external_stopped_at, None);
+    assert_eq!(initial.last_external_activated_at, None);
+
+    let first_stop = executor
+        .execute(&make_op(
+            stopped_id,
+            ApiProduct::Native,
+            SandboxLifecycleAction::Stop,
+        )?)
+        .await;
+    assert_eq!(
+        first_stop.state,
+        OperationState::Succeeded,
+        "{first_stop:?}"
+    );
+    let after_first = pplx_space_sandbox_store::get(&db.pool, stopped_id)
+        .await?
+        .expect("stopped sandbox exists");
+    let t1 = after_first
+        .last_external_stopped_at
+        .expect("already_completed native stop stamps last_external_stopped_at");
+    assert_eq!(after_first.last_external_activated_at, None);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second_stop = executor
+        .execute(&make_op(
+            stopped_id,
+            ApiProduct::Admin,
+            SandboxLifecycleAction::Kill,
+        )?)
+        .await;
+    assert_eq!(
+        second_stop.state,
+        OperationState::Succeeded,
+        "{second_stop:?}"
+    );
+    let after_second = pplx_space_sandbox_store::get(&db.pool, stopped_id)
+        .await?
+        .expect("stopped sandbox exists");
+    let t2 = after_second
+        .last_external_stopped_at
+        .expect("already_completed admin kill stamps last_external_stopped_at");
+    assert!(
+        t2 >= t1,
+        "repeated stop must not move backward: {t1} -> {t2}"
+    );
+    assert_eq!(after_second.last_external_activated_at, None);
+
+    // Already-running start/wake/restore stamp last_external_activated_at,
+    // while already-running resume leaves both timestamps NULL.
+    for (api_product, action, expects_activated) in [
+        (ApiProduct::Native, SandboxLifecycleAction::Start, true),
+        (ApiProduct::Admin, SandboxLifecycleAction::Wake, true),
+        (ApiProduct::Native, SandboxLifecycleAction::Restore, true),
+        (ApiProduct::Native, SandboxLifecycleAction::Resume, false),
+    ] {
+        let running_id = seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                org_id,
+                user_id,
+                lifecycle: SandboxLifecycle::Started,
+                placement: SeedSandboxPlacement::Unplaced,
+            },
+        )
+        .await?;
+        let res = executor
+            .execute(&make_op(running_id, api_product, action)?)
+            .await;
+        assert_eq!(res.state, OperationState::Succeeded, "{action:?}: {res:?}");
+        let row = pplx_space_sandbox_store::get(&db.pool, running_id)
+            .await?
+            .expect("running sandbox exists");
+        assert_eq!(
+            row.last_external_activated_at.is_some(),
+            expects_activated,
+            "{action:?} activated timestamp mismatch"
+        );
+        assert_eq!(
+            row.last_external_stopped_at, None,
+            "{action:?} must not set last_external_stopped_at"
+        );
+    }
+
+    // Already-paused pause and already-suspended suspend leave both NULL.
+    for (lifecycle, action) in [
+        (SandboxLifecycle::Paused, SandboxLifecycleAction::Pause),
+        (SandboxLifecycle::Suspended, SandboxLifecycleAction::Suspend),
+    ] {
+        let id = seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                org_id,
+                user_id,
+                lifecycle,
+                placement: SeedSandboxPlacement::Unplaced,
+            },
+        )
+        .await?;
+        let res = executor
+            .execute(&make_op(id, ApiProduct::Native, action)?)
+            .await;
+        assert_eq!(res.state, OperationState::Succeeded, "{action:?}: {res:?}");
+        let row = pplx_space_sandbox_store::get(&db.pool, id)
+            .await?
+            .expect("sandbox exists");
+        assert_eq!(row.last_external_stopped_at, None);
+        assert_eq!(row.last_external_activated_at, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_controller_leaves_them_null()
+-> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let node_id = NodeId::new();
+    let worker = pplx_space_node_api_sim::SimWorkerHarness::builder(node_id.to_string())
+        .with_internal_api()
+        .start()
+        .await?;
+    use pplx_space_node_registration_store::direct::registry;
+    registry::register_node(
+        &db.pool,
+        node_id,
+        &registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node_id,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &serde_json::json!({}),
+        },
+    )
+    .await?;
+
+    let controller = direct_sandbox_controller(&db.pool);
+    let executor = SandboxLifecycleOperationExecutor::new(db.pool.clone(), controller.clone());
+
+    let seed_direct_resident =
+        |sandbox_id: SandboxId, lifecycle: SandboxLifecycle, sim_status: &str| {
+            let pool = db.pool.clone();
+            let state = worker.state().clone();
+            let sim_status = sim_status.to_string();
+            async move {
+                sqlx::query(sql!(
+                    "INSERT INTO sandboxes
+                    (id, user_id, org_id, managed_by, lifecycle, placement,
+                     active_node_id, template_id, network_policy_generation)
+                 VALUES ($1, $2, $3, $4, $5, 'on_node', $6, 'tmpl-ext-ts', 1)"
+                ))
+                .bind(sandbox_id)
+                .bind(user_id)
+                .bind(org_id)
+                .bind(pplx_space_node_model::SubstrateKind::Space)
+                .bind(lifecycle.as_str())
+                .bind(node_id)
+                .execute(&pool)
+                .await?;
+                let mut rec = pplx_space_node_api_sim::SandboxRecord::new_creating(
+                    sandbox_id.to_string(),
+                    format!("sbx-{sandbox_id}"),
+                    "firecracker".to_string(),
+                    "tmpl-ext-ts".to_string(),
+                    None,
+                    false,
+                );
+                rec.status = sim_status;
+                state.insert_new(rec).await?;
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            }
+        };
+
+    let make_op = |sandbox_id: SandboxId,
+                   api_product: ApiProduct,
+                   action: SandboxLifecycleAction,
+                   rollback: Option<RollbackSandboxRequest>|
+     -> TestResult<ClaimedPublicOperation> {
+        Ok(ClaimedPublicOperation {
+            kind: action.operation_kind(),
+            payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+                sandbox_id: PublicSandboxId::from(sandbox_id),
+                action,
+                rollback,
+                wake_activity: None,
+                delete_if_idle: None,
+            })?,
+            ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
+        })
+    };
+
+    // 1. Internal controller stop & start (used by drain / campaign / internal
+    // paths) must leave both external timestamps NULL.
+    let internal_id = SandboxId::new();
+    seed_direct_resident(
+        internal_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let internal_db = Db::from(db.pool.clone());
+    controller
+        .action(
+            &internal_db,
+            internal_id,
+            None,
+            SandboxApiMetricIdentity::native("stop"),
+            SandboxAction::Stop,
+            None,
+            pplx_space_substrate::ActivationClient::Inherit,
+        )
+        .await?;
+    controller
+        .action(
+            &internal_db,
+            internal_id,
+            None,
+            SandboxApiMetricIdentity::native("start"),
+            SandboxAction::Start,
+            None,
+            pplx_space_substrate::ActivationClient::Inherit,
+        )
+        .await?;
+    let internal_row = pplx_space_sandbox_store::get(&db.pool, internal_id)
+        .await?
+        .expect("internal sandbox exists");
+    assert_eq!(internal_row.last_external_stopped_at, None);
+    assert_eq!(internal_row.last_external_activated_at, None);
+
+    // 2. Public Stop -> stamps last_external_stopped_at; Admin Start -> stamps
+    // last_external_activated_at; Public Suspend -> leaves both unchanged.
+    let lifecycle_id = SandboxId::new();
+    seed_direct_resident(
+        lifecycle_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let stop_res = executor
+        .execute(&make_op(
+            lifecycle_id,
+            ApiProduct::Native,
+            SandboxLifecycleAction::Stop,
+            None,
+        )?)
+        .await;
+    assert_eq!(stop_res.state, OperationState::Succeeded, "{stop_res:?}");
+    let after_stop = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
+        .await?
+        .expect("sandbox exists");
+    let stopped_ts = after_stop
+        .last_external_stopped_at
+        .expect("public stop stamps last_external_stopped_at");
+    assert_eq!(after_stop.last_external_activated_at, None);
+
+    let start_res = executor
+        .execute(&make_op(
+            lifecycle_id,
+            ApiProduct::Admin,
+            SandboxLifecycleAction::Start,
+            None,
+        )?)
+        .await;
+    assert_eq!(start_res.state, OperationState::Succeeded, "{start_res:?}");
+    let after_start = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
+        .await?
+        .expect("sandbox exists");
+    let activated_ts = after_start
+        .last_external_activated_at
+        .expect("admin start stamps last_external_activated_at");
+    assert_eq!(after_start.last_external_stopped_at, Some(stopped_ts));
+
+    let suspend_res = executor
+        .execute(&make_op(
+            lifecycle_id,
+            ApiProduct::Native,
+            SandboxLifecycleAction::Suspend,
+            None,
+        )?)
+        .await;
+    assert_eq!(
+        suspend_res.state,
+        OperationState::Succeeded,
+        "{suspend_res:?}"
+    );
+    let after_suspend = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
+        .await?
+        .expect("sandbox exists");
+    assert_eq!(after_suspend.last_external_stopped_at, Some(stopped_ts));
+    assert_eq!(after_suspend.last_external_activated_at, Some(activated_ts));
+
+    // 3. Public Kill advances last_external_stopped_at; Admin Wake advances
+    // last_external_activated_at.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let wake_res = executor
+        .execute(&make_op(
+            lifecycle_id,
+            ApiProduct::Admin,
+            SandboxLifecycleAction::Wake,
+            None,
+        )?)
+        .await;
+    assert_eq!(wake_res.state, OperationState::Succeeded, "{wake_res:?}");
+    let after_wake = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
+        .await?
+        .expect("sandbox exists");
+    let woken_ts = after_wake
+        .last_external_activated_at
+        .expect("admin wake stamps last_external_activated_at");
+    assert!(woken_ts >= activated_ts);
+    assert_eq!(after_wake.last_external_stopped_at, Some(stopped_ts));
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let kill_res = executor
+        .execute(&make_op(
+            lifecycle_id,
+            ApiProduct::Native,
+            SandboxLifecycleAction::Kill,
+            None,
+        )?)
+        .await;
+    assert_eq!(kill_res.state, OperationState::Succeeded, "{kill_res:?}");
+    let after_kill = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
+        .await?
+        .expect("sandbox exists");
+    let killed_ts = after_kill
+        .last_external_stopped_at
+        .expect("public kill stamps last_external_stopped_at");
+    assert!(killed_ts >= stopped_ts);
+    assert_eq!(after_kill.last_external_activated_at, Some(woken_ts));
+
+    // 4. Rollback classification + Postgres write for auto_restart=false
+    // (stopped) vs auto_restart=true (activated).
+    for auto_restart in [false, true] {
+        let rb_id = SandboxId::new();
+        seed_direct_resident(
+            rb_id,
+            SandboxLifecycle::Stopped,
+            pplx_space_node_api_sim::state::status::STOPPED,
+        )
+        .await?;
+        let ts_kind = external_lifecycle_timestamp_for_action(
+            SandboxLifecycleAction::Rollback,
+            Some(auto_restart),
+        );
+        assert_eq!(
+            ts_kind,
+            Some(if auto_restart {
+                ExternalLifecycleTimestamp::Activated
+            } else {
+                ExternalLifecycleTimestamp::Stopped
+            })
+        );
+        record_external_lifecycle_timestamp(&Db::from(db.pool.clone()), rb_id, ts_kind).await?;
+        let row = pplx_space_sandbox_store::get(&db.pool, rb_id)
+            .await?
+            .expect("rollback sandbox exists");
+        if auto_restart {
+            assert!(row.last_external_activated_at.is_some());
+            assert_eq!(row.last_external_stopped_at, None);
+        } else {
+            assert!(row.last_external_stopped_at.is_some());
+            assert_eq!(row.last_external_activated_at, None);
+        }
+    }
+
+    // 5. Rollback replay-safety guards:
+    //    - auto_restart=true stamps last_external_activated_at BEFORE
+    //      controller.rollback runs (visible even when SimWorker returns
+    //      Unimplemented), and a DB failure during that pre-dispatch write
+    //      aborts before controller.rollback is reached.
+    //    - auto_restart=false post-rollback stop recording never returns an
+    //      error on a transient DB failure so an acknowledged rollback is
+    //      never requeued/replayed.
+    let rb_pre_id = SandboxId::new();
+    seed_direct_resident(
+        rb_pre_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let rb_op = make_op(
+        rb_pre_id,
+        ApiProduct::Native,
+        SandboxLifecycleAction::Rollback,
+        Some(RollbackSandboxRequest {
+            snapshot_name: "snap-1".to_string(),
+            auto_restart: true,
+        }),
+    )?;
+    let rb_res = executor.execute(&rb_op).await;
+    assert!(
+        rb_res
+            .progress_message
+            .contains("not implemented by simulated node-api"),
+        "expected rollback to reach SimWorker: {rb_res:?}"
+    );
+    let after_rb_pre = pplx_space_sandbox_store::get(&db.pool, rb_pre_id)
+        .await?
+        .expect("rollback sandbox exists");
+    assert!(
+        after_rb_pre.last_external_activated_at.is_some(),
+        "auto_restart rollback must stamp last_external_activated_at before controller dispatch"
+    );
+
+    sqlx::raw_sql(
+        r#"
+        CREATE OR REPLACE FUNCTION fail_external_lifecycle_ts_update() RETURNS trigger AS $$
+        BEGIN
+            IF NEW.last_external_stopped_at IS DISTINCT FROM OLD.last_external_stopped_at
+                OR NEW.last_external_activated_at IS DISTINCT FROM OLD.last_external_activated_at
+            THEN
+                RAISE EXCEPTION 'injected timestamp write failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_external_lifecycle_ts
+        BEFORE UPDATE ON sandboxes
+        FOR EACH ROW EXECUTE FUNCTION fail_external_lifecycle_ts_update();
+        "#,
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let rb_fail_id = SandboxId::new();
+    seed_direct_resident(
+        rb_fail_id,
+        SandboxLifecycle::Started,
+        pplx_space_node_api_sim::state::status::RUNNING,
+    )
+    .await?;
+    let rb_fail_op = make_op(
+        rb_fail_id,
+        ApiProduct::Native,
+        SandboxLifecycleAction::Rollback,
+        Some(RollbackSandboxRequest {
+            snapshot_name: "snap-2".to_string(),
+            auto_restart: true,
+        }),
+    )?;
+    let rb_fail_res = executor.execute(&rb_fail_op).await;
+    assert_eq!(
+        rb_fail_res.state,
+        OperationState::Queued,
+        "pre-dispatch DB error must retry before controller.rollback runs: {rb_fail_res:?}"
+    );
+    assert!(
+        !rb_fail_res
+            .progress_message
+            .contains("not implemented by simulated node-api"),
+        "pre-dispatch DB error must abort before reaching SimWorker::rollback_sandbox: {rb_fail_res:?}"
+    );
+    // Post-rollback stop stamp swallows the injected DB failure without
+    // returning an error (preventing requeue/replay after rollback succeeded).
+    record_post_rollback_stop_timestamp(&Db::from(db.pool.clone()), rb_fail_id).await;
+    let after_post_rb_fail = pplx_space_sandbox_store::get(&db.pool, rb_fail_id)
+        .await?
+        .expect("rollback sandbox exists");
+    assert_eq!(after_post_rb_fail.last_external_stopped_at, None);
+
+    sqlx::raw_sql("DROP TRIGGER trg_fail_external_lifecycle_ts ON sandboxes;")
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}

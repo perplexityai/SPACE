@@ -11,7 +11,6 @@ use pplx_space_firewall_rules_store::{
     Acceptance, Census, Failure, PendingRound, RevisionId, SlotEvidence, SlotOutcome, Stamp,
     accept_report, list_rollouts, rollout_phase,
 };
-use pplx_space_metrics_emit::test_capture::{CapturedValue, capture_values_guard};
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
@@ -38,6 +37,7 @@ const CONFIG: Config = Config {
         proof_max_age: Duration::from_secs(600),
     },
     manager_epoch: EPOCH,
+    offline_skip_after: None,
 };
 
 /// `count` registered, online nodes in node order, saved as the targets of
@@ -127,7 +127,7 @@ async fn schedule(pool: &PgPool, node: NodeId) -> TestResult<(String, i64, bool,
 }
 
 async fn tick_with(pool: &PgPool, config: &Config) -> TestResult<Vec<Handled>> {
-    Ok(tokio::time::timeout(WAIT, tick(pool, config)).await??)
+    Ok(tokio::time::timeout(WAIT, tick(pool, config, || None)).await??)
 }
 
 async fn tick_once(pool: &PgPool) -> TestResult<Vec<Handled>> {
@@ -397,8 +397,8 @@ async fn only_a_completions_wakeup_revives_a_held_trigger() -> TestResult {
 }
 
 /// Catches a loop that reads the database with no config, even once, which
-/// would make every deployment a firewall producer; one that never ticks or
-/// reports, or whose tick waits on a stuck report; and one that outlives its
+/// would make every deployment a firewall producer; one that never ticks, or
+/// whose tick waits on a stuck report; and one that outlives its
 /// shutdown token, which would keep issuing after leadership is lost.
 #[tokio::test(flavor = "current_thread")]
 async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResult {
@@ -414,6 +414,7 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     let off = tokio::spawn(run(
         None,
         PgPoolOptions::new().connect_lazy_with(options),
+        || None,
         shutdown.clone(),
     ));
     for _ in 0..10 {
@@ -452,7 +453,12 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     .execute(&mut *control)
     .await?;
     let shutdown = CancellationToken::new();
-    let on = tokio::spawn(run(Some(hourly), db.pool.clone(), shutdown.clone()));
+    let on = tokio::spawn(run(
+        Some(hourly),
+        db.pool.clone(),
+        || None,
+        shutdown.clone(),
+    ));
     let deadline = tokio::time::Instant::now() + WAIT;
     let issued = async || {
         sqlx::query_scalar::<_, bool>(sql!(
@@ -469,115 +475,9 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // A guard is read only by finishing it, so they take turns.
-    let mut values = capture_values_guard();
     control.rollback().await?;
-    let mut reported = Vec::new();
-    while !gauges(&reported).contains(&(
-        "firewall_rules.rollout.items",
-        "phase:awaiting_proof",
-        1.0,
-    )) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the loop didn't report"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        reported.extend(std::mem::replace(&mut values, capture_values_guard()).finish());
-    }
     shutdown.cancel();
     tokio::time::timeout(WAIT, on).await??;
-    Ok(())
-}
-
-/// Each gauge as name, tag and value.
-fn gauges(values: &[CapturedValue]) -> Vec<(&str, &str, f64)> {
-    values
-        .iter()
-        .map(|value| {
-            let [tag] = &value.tags[..] else {
-                panic!("one tag expected: {value:?}");
-            };
-            (value.name.as_str(), tag.as_str(), value.value)
-        })
-        .collect()
-}
-
-/// Catches a phase left unreported, which leaves a stale series once the
-/// rollout moves on, the age reported under another phase, a finished
-/// rollout reported as unfinished, and nothing reported when none is.
-#[tokio::test(flavor = "current_thread")]
-async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let reported = async || {
-        let values = capture_values_guard();
-        report(pool).await;
-        let values = values.finish();
-        gauges(&values)
-            .into_iter()
-            .map(|(name, tag, value)| (name.to_owned(), tag.to_owned(), value))
-            .collect::<Vec<_>>()
-    };
-    let expected = |items: [f64; 5], ages: [f64; 3]| {
-        let items = ["unissued", "awaiting_proof", "in_flight", "done", "failed"]
-            .into_iter()
-            .zip(items)
-            .map(|(phase, count)| ("firewall_rules.rollout.items", phase, count));
-        let ages = ["canary", "rolling", "paused"]
-            .into_iter()
-            .zip(ages)
-            .map(|(phase, age)| ("firewall_rules.rollout.progress_age_seconds", phase, age));
-        items
-            .chain(ages)
-            .map(|(name, phase, value)| (name.to_owned(), format!("phase:{phase}"), value))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(reported().await, expected([0.0; 5], [0.0; 3]));
-
-    let (finished, _) = targets(pool, "completed", 1).await?;
-    // Inserted aged, which an update's trigger would restamp.
-    let aged = async |phase: &str, hours: i32| -> TestResult<RolloutId> {
-        let rollout = RolloutId(Uuid::now_v7());
-        sqlx::query(sql!(
-            "INSERT INTO firewall_rules_rollouts (
-                 id, to_revision_id, phase, unfinished_slot, reason, created_at, updated_at
-             )
-             SELECT $1, to_revision_id, $3, 1, 'test', now() - make_interval(hours => $4),
-                    now() - make_interval(hours => $4)
-             FROM firewall_rules_rollouts WHERE id = $2"
-        ))
-        .bind(rollout)
-        .bind(finished)
-        .bind(phase)
-        .bind(hours)
-        .execute(pool)
-        .await?;
-        Ok(rollout)
-    };
-    let age_under = |reported: &[(String, String, f64)], phase: &str| {
-        reported
-            .iter()
-            .find(|(name, tag, _)| {
-                name.ends_with("age_seconds") && *tag == format!("phase:{phase}")
-            })
-            .map_or(0.0, |(_, _, age)| *age)
-    };
-    let rolling = aged("rolling", 1).await?;
-    save_targets(pool, rolling, &[NodeId::new(), NodeId::new()]).await?;
-    let got = reported().await;
-    let age = age_under(&got, "rolling");
-    assert!((3600.0..=3660.0).contains(&age), "{got:?}");
-    assert_eq!(got, expected([2.0, 0.0, 0.0, 0.0, 0.0], [0.0, age, 0.0]));
-
-    set_phase(pool, rolling, "aborted").await?;
-    aged("paused", 2).await?;
-    let got = reported().await;
-    let age = age_under(&got, "paused");
-    assert!((7200.0..=7260.0).contains(&age), "{got:?}");
-    assert_eq!(got, expected([0.0; 5], [0.0, 0.0, age]));
     Ok(())
 }
 
@@ -737,6 +637,56 @@ async fn a_proved_rollout_completes_on_the_next_tick_even_if_it_leases_nothing()
     Ok(())
 }
 
+/// Catches a tick that doesn't pass the cluster's live Node names through to
+/// completion: a proved rollout whose other targets' nodes were gone before
+/// the start completes only once the names are known and leave them out.
+#[tokio::test(flavor = "current_thread")]
+async fn a_tick_completes_past_a_dormant_target_by_the_live_node_names() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (rollout, nodes) = targets(pool, "canary", 1).await?;
+    let node = nodes[0];
+    tick_once(pool).await?;
+    make_checks_due(pool, rollout).await?;
+    let question = asked(&tick_once(pool).await?, node);
+    answer(pool, node, question, SlotOutcome::Verified).await?;
+    make_checks_due(pool, rollout).await?;
+    tick_once(pool).await?;
+    // Two, past the offline budget and the floor, never published.
+    let gone = [NodeId::new(), NodeId::new()];
+    for node in gone {
+        insert_ready_worker_node(pool, node).await?;
+    }
+    sqlx::query(sql!(
+        "UPDATE nodes SET created_at = now() - interval '30 days' WHERE id = ANY($1)"
+    ))
+    .bind(&gone[..])
+    .execute(pool)
+    .await?;
+    save_targets(pool, rollout, &gone).await?;
+    set_phase(pool, rollout, "rolling").await?;
+    let config = Config {
+        offline_skip_after: Some(Duration::from_secs(600)),
+        ..CONFIG
+    };
+    let live = HashSet::from([format!("ip-test-{node}")]);
+    for live in [None, Some(HashSet::new()), Some(live)] {
+        let completes = live.as_ref().is_some_and(|names| !names.is_empty());
+        let handled = tokio::time::timeout(WAIT, tick(pool, &config, || live)).await??;
+        assert_eq!(handled, []);
+        let phase = sqlx::query_scalar::<_, String>(sql!(
+            "SELECT phase FROM firewall_rules_rollouts WHERE id = $1"
+        ))
+        .bind(rollout)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(phase == "completed", completes, "{phase}");
+    }
+    Ok(())
+}
+
 /// Catches more than `active_limit` issued at once, a lease kept after its
 /// issuance, and a slot freed while its target awaits proof, which spreads an
 /// unproven revision to every target.
@@ -778,7 +728,7 @@ async fn a_node_gone_offline_during_issuance_is_released_uncharged() -> TestResu
     assert!(!wakeup_held_tx(&mut *holder, node).await?);
     let racing = tokio::spawn({
         let pool = db.pool.clone();
-        async move { tick(&pool, &CONFIG).await }
+        async move { tick(&pool, &CONFIG, || None).await }
     });
     wait_for_lock_waiters(&db.pool, 1).await?;
     set_reachable(&db.pool, node, false).await?;
@@ -820,7 +770,7 @@ async fn a_trigger_held_while_a_check_asks_is_waited_on() -> TestResult {
     .await?;
     let racing = tokio::spawn({
         let pool = db.pool.clone();
-        async move { tick(&pool, &CONFIG).await }
+        async move { tick(&pool, &CONFIG, || None).await }
     });
     wait_for_lock_waiters(&db.pool, 1).await?;
     holder.commit().await?;

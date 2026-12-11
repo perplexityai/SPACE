@@ -181,6 +181,7 @@ impl OrphanedNodesSink for Arc<FakeSink> {
 #[derive(Default)]
 struct FakeLookup {
     verdicts: Mutex<HashMap<String, Result<InstanceLookupOutcome, String>>>,
+    dns_calls: Mutex<Vec<String>>,
     id_verdicts: Mutex<HashMap<String, Result<InstanceIdVerdict, String>>>,
     id_calls: Mutex<Vec<String>>,
 }
@@ -221,6 +222,10 @@ impl FakeLookup {
             .insert(instance_id.to_string(), verdict.map_err(str::to_string));
     }
 
+    fn dns_calls(&self) -> Vec<String> {
+        self.dns_calls.lock().unwrap().clone()
+    }
+
     fn id_calls(&self) -> Vec<String> {
         self.id_calls.lock().unwrap().clone()
     }
@@ -231,6 +236,10 @@ impl InstanceLookup for Arc<FakeLookup> {
         &self,
         private_dns_name: String,
     ) -> Result<InstanceLookupOutcome, InstanceLookupError> {
+        self.dns_calls
+            .lock()
+            .unwrap()
+            .push(private_dns_name.clone());
         match self
             .verdicts
             .lock()
@@ -276,7 +285,12 @@ fn config(max_per_tick: u32) -> ReconcilerConfig {
 
 impl<S: OrphanedNodesSink, L: InstanceLookup> Reconciler<S, L, Arc<FakePresence>> {
     fn new(config: ReconcilerConfig, sink: S, lookup: L) -> Self {
-        Self::new_with_presence(config, sink, lookup, None)
+        Self::new_with_presence(
+            config,
+            sink,
+            lookup,
+            FakePresence::warm_with(&["ip-cluster-live"]),
+        )
     }
 }
 
@@ -335,7 +349,7 @@ async fn r1_disabled_returns_on_shutdown_without_ticking() {
             disabled,
             sink_for_run,
             lookup_for_run,
-            None::<Arc<FakePresence>>,
+            FakePresence::warm_with(&["ip-cluster-live"]),
             token,
         )
         .await;
@@ -846,7 +860,7 @@ fn forced_drain_config(max_per_tick: u32) -> ReconcilerConfig {
 
 impl<S: OrphanedNodesSink, L: InstanceLookup, P: KubeNodePresence> Reconciler<S, L, P> {
     fn with_drain_handoff(config: ReconcilerConfig, sink: S, lookup: L, presence: P) -> Self {
-        Self::new_with_presence(config, sink, lookup, Some(presence))
+        Self::new_with_presence(config, sink, lookup, presence)
     }
 }
 
@@ -939,17 +953,20 @@ async fn forced_drain_flag_and_sustained_absence_with_terminated_ec2_gate_handof
     let lookup = FakeLookup::new();
     let presence = FakePresence::warm_with(&["ip-live"]);
 
-    // Default `forced_drain_enabled = false` or `presence = None` leaves pinned workers untouched.
+    // Default `forced_drain_enabled = false` leaves pinned workers untouched while
+    // still deleting empty orphans confirmed absent from Kubernetes and EC2.
     let mut off_rec =
         Reconciler::with_drain_handoff(config(10), sink.clone(), lookup.clone(), presence.clone());
     let _ = off_rec.tick().await;
     tokio::time::advance(DEFAULT_ABSENCE_GRACE + Duration::from_secs(1)).await;
     let _ = off_rec.tick().await;
-    let mut none_rec = Reconciler::new(forced_drain_config(10), sink.clone(), lookup.clone());
-    let _ = none_rec.tick().await;
     assert!(sink.pinned_list_cursors.lock().unwrap().is_empty());
     assert!(sink.drain_calls().is_empty());
-    assert_eq!(sink.delete_calls().len(), 3);
+    assert_eq!(sink.delete_calls().len(), 2);
+    assert_eq!(
+        presence.take_direct_polls(),
+        vec!["ip-empty".to_string(), "ip-empty".to_string()]
+    );
 
     sink.set_candidates(vec![]);
     let cfg = forced_drain_config(10);
@@ -1224,4 +1241,65 @@ async fn store_deletes_empty_orphan_drains_terminated_pinned_worker_and_parks_nu
     assert_eq!(read(pinned_null).await?.unwrap().drain_phase, None);
     assert_eq!(read(live).await?.unwrap().drain_phase, None);
     Ok(())
+}
+
+/// Immediate orphan deletion fails closed on cold/empty reflectors, skips live
+/// Kubernetes workers (even when their `k8s_node_name` is not an EC2 private
+/// DNS name and EC2 would return `Gone`), confirms absence with a direct `Node`
+/// GET, and deletes immediately once absent without waiting for `absence_grace`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn kube_presence_gates_immediate_deletion() {
+    let [non_ec2_live, stale_live, direct_err, gone_now] = std::array::from_fn(|_| NodeId::new());
+    let sink = FakeSink::new();
+    sink.set_candidates(vec![
+        candidate(non_ec2_live, "kind-worker-1", Some("uid-1")),
+        candidate(stale_live, "custom-node-2", Some("uid-2")),
+        candidate(direct_err, "ip-10-0-0-3", Some("uid-3")),
+        candidate(gone_now, "ip-10-0-0-4", Some("uid-4")),
+    ]);
+    // EC2 reports Gone for all four (including the non-EC2 names).
+    let lookup = FakeLookup::new();
+    let presence = Arc::new(FakePresence::default());
+    let mut rec =
+        Reconciler::new_with_presence(config(10), sink.clone(), lookup.clone(), presence.clone());
+
+    // 1. Cold reflector (None) and frozen-empty reflector (Some({})) fail closed.
+    for empty_warm in [false, true] {
+        if empty_warm {
+            presence.set_live(&[]);
+        } else {
+            presence.set_cold();
+        }
+        let r = rec.tick().await;
+        assert_eq!(r, TickReport::default());
+        assert!(lookup.dns_calls().is_empty());
+        assert!(sink.delete_calls().is_empty());
+    }
+
+    // 2. Warm reflector containing `kind-worker-1`: skips it without EC2 lookup
+    //    or direct poll; catches `custom-node-2` via direct Node GET (stale
+    //    reflector); fails closed on direct GET error for `ip-10-0-0-3`; and
+    //    deletes `ip-10-0-0-4` immediately (t=0, before DEFAULT_ABSENCE_GRACE).
+    presence.set_live(&["kind-worker-1"]);
+    presence.set_direct("custom-node-2", DirectNodeVerdict::Exists(true));
+    presence.set_direct("ip-10-0-0-3", DirectNodeVerdict::Err);
+    presence.set_direct("ip-10-0-0-4", DirectNodeVerdict::Exists(false));
+
+    let r = rec.tick().await;
+    assert_eq!(r.scanned, 4);
+    assert_eq!(r.skipped_live, 2);
+    assert_eq!(r.lookup_errors, 1);
+    assert_eq!(r.deleted, 1);
+    assert_eq!(
+        lookup.dns_calls(),
+        vec!["custom-node-2", "ip-10-0-0-3", "ip-10-0-0-4"]
+    );
+    assert_eq!(
+        presence.take_direct_polls(),
+        vec!["custom-node-2", "ip-10-0-0-3", "ip-10-0-0-4"]
+    );
+    assert_eq!(
+        sink.delete_calls(),
+        vec![(gone_now, Some("uid-4".to_string()))]
+    );
 }

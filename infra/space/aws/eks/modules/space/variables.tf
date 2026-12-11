@@ -173,6 +173,24 @@ variable "cluster_addons" {
   }
 }
 
+variable "coredns_configuration_values" {
+  description = "Optional JSON object string passed unchanged to the EKS coredns addon as its configuration_values; it must satisfy the pinned addon version's configuration schema. Null stops managing EKS's stored optional/computed configuration; it does not clear it, so it plans no change on an existing cluster. \"{}\" replaces the stored configuration with an empty one, returning the addon to its EKS defaults. Requires coredns in cluster_addons when non-null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.coredns_configuration_values == null || can(keys(jsondecode(var.coredns_configuration_values)))
+    error_message = "coredns_configuration_values must be null or a JSON object string such as \"{}\"."
+  }
+
+  # Without the addon nothing receives the value, and the plan would drop it
+  # without saying so.
+  validation {
+    condition     = var.coredns_configuration_values == null || contains(keys(var.cluster_addons), "coredns")
+    error_message = "coredns_configuration_values is set, but cluster_addons does not include coredns."
+  }
+}
+
 variable "metrics_server_resources" {
   description = "Optional memory request and limit override for the EKS metrics-server addon. Once applied, retain the block: roll back by setting the pinned version's reviewed defaults, then update that retained default pair with future addon version bumps. Null stops managing EKS's stored optional/computed configuration; it does not clear it."
   type = object({

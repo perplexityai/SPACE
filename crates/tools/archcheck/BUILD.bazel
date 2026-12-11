@@ -1,0 +1,163 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/baseline.rs",
+        "src/config.rs",
+        "src/config/layers.rs",
+        "src/context.rs",
+        "src/context/state.rs",
+        "src/finding.rs",
+        "src/lib.rs",
+        "src/renames.rs",
+        "src/report.rs",
+        "src/report/rdjson.rs",
+        "src/rules.rs",
+        "src/rules/crate_names.rs",
+        "src/rules/layers.rs",
+        "src/rules/layers/coordinator.rs",
+        "src/rules/layers/domain.rs",
+        "src/rules/layers/facade.rs",
+        "src/rules/layers/graph.rs",
+        "src/rules/layers/policy.rs",
+        "src/rules/layers/sql.rs",
+        "src/rules/layers/state.rs",
+        "src/rules/layers/storage.rs",
+        "src/rules/pattern_ratchet.rs",
+        "src/rules/ratchet.rs",
+        "src/rules/test_features.rs",
+    ],
+    crate_name = "pplx_space_archcheck",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:globset-0.4.20",
+        "@crates//:regex-1.13.1",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:syn-2.0.119",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/baseline.rs",
+        "src/baseline/tests.rs",
+        "src/config.rs",
+        "src/config/layers.rs",
+        "src/context.rs",
+        "src/context/state.rs",
+        "src/finding.rs",
+        "src/lib.rs",
+        "src/renames.rs",
+        "src/renames/tests.rs",
+        "src/report.rs",
+        "src/report/rdjson.rs",
+        "src/rules.rs",
+        "src/rules/crate_names.rs",
+        "src/rules/layers.rs",
+        "src/rules/layers/coordinator.rs",
+        "src/rules/layers/domain.rs",
+        "src/rules/layers/facade.rs",
+        "src/rules/layers/graph.rs",
+        "src/rules/layers/policy.rs",
+        "src/rules/layers/sql.rs",
+        "src/rules/layers/state.rs",
+        "src/rules/layers/storage.rs",
+        "src/rules/layers/tests.rs",
+        "src/rules/pattern_ratchet.rs",
+        "src/rules/ratchet.rs",
+        "src/rules/ratchet/tests.rs",
+        "src/rules/test_features.rs",
+    ],
+    crate_name = "pplx_space_archcheck",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:globset-0.4.20",
+        "@crates//:regex-1.13.1",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:syn-2.0.119",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
+space_rust_binary(
+    name = "archcheck",
+    srcs = ["src/main.rs"],
+    crate_name = "archcheck",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
+space_rust_test(
+    name = "archcheck_test",
+    srcs = ["src/main.rs"],
+    crate_name = "archcheck",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
+space_rust_test(
+    name = "integration_cli",
+    srcs = ["tests/cli.rs"],
+    compile_data = [":archcheck"],
+    crate_name = "cli",
+    crate_root = "tests/cli.rs",
+    data = [":archcheck"],
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    rustc_env = {
+        "CARGO_BIN_EXE_archcheck": "$(rootpath :archcheck)",
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:rstest-0.27.0",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+    ],
+)

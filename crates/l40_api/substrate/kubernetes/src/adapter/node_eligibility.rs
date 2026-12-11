@@ -85,14 +85,21 @@ fn node_network_slot_capacity(node: &Node) -> Option<u64> {
         .or(Some(advertised))
 }
 
-pub(crate) fn node_network_slot_available(node: &Node, network_slots: &NodeNetworkSlots) -> bool {
+/// Whether `node` has a network slot free for one more sandbox pod. `held`
+/// is what a pod the caller will reuse instead of creating already holds
+/// there: it's counted in the node's requests but takes no new slot.
+pub(crate) fn node_network_slot_available(
+    node: &Node,
+    network_slots: &NodeNetworkSlots,
+    held: u64,
+) -> bool {
     let Some(node_name) = node.metadata.name.as_deref() else {
         return false;
     };
     let Some(capacity) = node_network_slot_capacity(node) else {
         return false;
     };
-    network_slots.requested_on(node_name) < capacity
+    network_slots.requested_on(node_name).saturating_sub(held) < capacity
 }
 
 pub(crate) fn network_slot_capacity_preflight(
@@ -144,7 +151,7 @@ pub(crate) fn network_slot_headroom(
         .any(|node| node_network_slot_capacity(node).is_none());
     if eligible_nodes
         .iter()
-        .any(|node| node_network_slot_available(node, network_slots))
+        .any(|node| node_network_slot_available(node, network_slots, 0))
     {
         NetworkSlotHeadroom::Available { slotless_nodes }
     } else {
@@ -181,7 +188,10 @@ impl KubernetesSubstrate {
             .await
             .ok()
             .flatten()?;
-        if execution_pod_create_in_flight(row.state) || row.pod_ip.is_none() {
+        if row.pod_name != pod_name
+            || execution_pod_create_in_flight(row.state)
+            || row.pod_ip.is_none()
+        {
             return None;
         }
         let pod = match self.lookup_sandbox_pod(pod_name) {
@@ -192,7 +202,11 @@ impl KubernetesSubstrate {
             // through to the authoritative GET in that window.
             Some(pod)
                 if assigned_pod_node_name(&pod).is_some()
-                    && assigned_pod_ip(&pod).ok().flatten().is_some() =>
+                    && assigned_pod_ip(&pod).ok().flatten().is_some()
+                    && row
+                        .pod_uid
+                        .as_ref()
+                        .is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
             {
                 pod
             }
@@ -229,9 +243,14 @@ impl KubernetesSubstrate {
         if !reachable {
             return None;
         }
-        self.remember_pod_node_placement(
+        self.remember_fenced_pod_node_placement(
             sandbox_uuid,
             &pod,
+            Some(crate::store::ExpectedExecutionPod(
+                row.generation,
+                row.pod_fence(),
+                pod.uid(),
+            )),
             PlacementRetryDisposition::RetryDuplicatesExecution,
         )
         .await

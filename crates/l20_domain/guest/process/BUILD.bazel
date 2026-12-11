@@ -1,0 +1,72 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/path.rs",
+        "src/process.rs",
+        "src/time.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/env/map:lib": "pplx_space_env_map",
+        "//crates/l10_foundation/guest/status:lib": "pplx_space_guest_status",
+        "//crates/l10_foundation/idempotency/key:lib": "pplx_space_idempotency_key",
+    },
+    crate_features = [
+        "default",
+        "serde",
+    ],
+    crate_name = "pplx_space_guest_process",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/env/map:lib",
+        "//crates/l10_foundation/guest/status:lib",
+        "//crates/l10_foundation/idempotency/key:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/linux/paths/tests.rs",
+        "src/path.rs",
+        "src/path/tests.rs",
+        "src/process.rs",
+        "src/process/tests.rs",
+        "src/time.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/env/map:lib": "pplx_space_env_map",
+        "//crates/l10_foundation/guest/status:lib": "pplx_space_guest_status",
+        "//crates/l10_foundation/idempotency/key:lib": "pplx_space_idempotency_key",
+    },
+    crate_features = [
+        "default",
+        "serde",
+    ],
+    crate_name = "pplx_space_guest_process",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/env/map:lib",
+        "//crates/l10_foundation/guest/status:lib",
+        "//crates/l10_foundation/idempotency/key:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)

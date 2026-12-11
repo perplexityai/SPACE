@@ -1,0 +1,46 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/metrics.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_ingress_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/metrics.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_ingress_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:tonic-0.14.6",
+    ],
+)

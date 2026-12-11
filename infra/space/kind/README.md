@@ -788,6 +788,60 @@ SPACE_SMOKE_SUBSTRATE=direct SKIP_BOOTSTRAP=1 \
 Leave out `SPACE_SMOKE_KNOWN_FAILURES` to see every listed scenario fail as it
 does on its own. Each scenario that did not pass prints a `rerun:` command.
 
+## Firewall rules lane in CI
+
+`Kind Firewall Rules CI` (`.github/workflows/kind-firewall-rules-ci.yml`)
+runs the four firewall rules scenarios nightly on `main`, on demand
+(`workflow_dispatch`), and on pull requests that change a path in its filter:
+the firewall rules crates and modules (any path under `crates/` named for the
+firewall), their migrations, the scenarios and their helpers, and the lane's
+own wiring. The nightly run covers every other change, as
+[Direct lane in CI](#direct-lane-in-ci) does. As with the required Kind smoke,
+a draft pull request skips the lane unless it has the `kind-smoke` label, and
+marking it ready runs it on the same head. The four scenarios:
+
+- `local.firewall_rules_rollout_proves_and_adopts`
+- `local.firewall_rules_refused_install_stops_rollout`
+- `local.firewall_rules_controller_and_wakeup_faults_are_safe`
+- `local.firewall_rules_node_manager_crashes_are_safe`
+
+They stay manual-tier, so the shards never select them. Each one rolls the
+Internal API, every worker's node-manager and node-ctl, the cluster controller
+and the public APIs to turn the firewall rules path on and back, and none can
+run beside another on one bench.
+
+The workflow calls `kind-ci.yml` with `scenarios`, a JSON array of their IDs.
+The usual Rust producer runs, reusing main's image when one exists for the same
+Rust inputs. Then the smoke job runs once per listed scenario in place of the
+fourteen shards. Each job prepares and brings up a bench of its own as a shard
+does, runs the baseline, and then runs its one scenario by name
+(`smoke-kind-typed.sh <id>`, through `scripts/tests/lib/kind-typed-shard.sh`
+with `SMOKE_SCENARIO`).
+
+Because every bench is fresh, `proves_and_adopts` never meets a worker an
+earlier firewall rules run assigned. A pull request's runs have a concurrency
+group of their own, so a new push cancels its superseded run and never the
+required Kubernetes lane. Each job uploads its bring-up timeline as
+`kind-bringup-timeline-<scenario id>-<attempt>`, and a failed one its node and
+telemetry evidence as `kind-node-diagnostics-<scenario id>-<attempt>`. The job
+gets 240 minutes in place of a shard's 180: a cold Rust build, bring-up, the
+baseline and a 105-minute scenario can outlast 180, and a job timeout skips the
+failure evidence. No required check depends on the lane. Its owner is
+[gilalon-pplx](https://github.com/gilalon-pplx); nightly failures are not yet
+routed to the owner, as GitHub emails a failed scheduled run only to whoever
+last edited the cron line.
+
+To run one of them on a local bench as the lane does:
+
+```bash
+SKIP_BOOTSTRAP=1 bash scripts/tests/smoke-kind-typed.sh \
+  local.firewall_rules_rollout_proves_and_adopts
+```
+
+Run `proves_and_adopts` first on a new bench: after any earlier firewall rules
+run there it ends inconclusive, as the other worker no longer launches
+unchecked. The other three can follow it on the same bench, one at a time.
+
 ## Bring it up
 
 ### CI layer cache
@@ -1708,6 +1762,17 @@ container is using at that moment, which includes SPACE images Kind cannot pull
 back: the seed publisher between publishes, or the worker image while a builder
 or debug pod on that node is restarting. The next pod that needs one fails with
 `ImagePullBackOff` until the image is rebuilt and loaded.
+
+Before it creates or reuses a cluster, the bring-up (`up.sh`,
+`prepare-cluster.sh` and the smoke suites) refuses on Linux while the host's
+udev rules run `pvscan` or `mdadm`; `docs/installation.md` shows how to mask
+them. Inside a container, or with a Docker daemon not reached through a local
+socket, it cannot read the rules of the host whose kernel runs the cluster, and
+refuses unless `SPACE_KIND_HOST_UDEV_CHECKED=1` records that the host passes
+a root `host-udev-mask.sh --check`. A rule only root can read, such as
+netplan's, is checked again with passwordless sudo, or needs the same variable
+without it. The check is best effort: it reads only the rules
+visible where it runs and cannot prove what the kernel host's udev daemon reads.
 
 Before it creates anything, `up.sh` warns, without refusing, when the
 Docker data root or `$SPACE_KIND_DATA_ROOT` has less than

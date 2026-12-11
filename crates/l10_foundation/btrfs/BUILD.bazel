@@ -1,0 +1,63 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/fd.rs",
+        "src/fd/send_signals.rs",
+        "src/lib.rs",
+        "src/send_stream.rs",
+    ],
+    compile_data = ["fixtures/btrfs_send_v1.stream"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_btrfs",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:crc-3.4.0",
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/fd.rs",
+        "src/fd/send_signals.rs",
+        "src/fd/send_signals/tests.rs",
+        "src/fd/tests.rs",
+        "src/lib.rs",
+        "src/send_stream.rs",
+        "src/send_stream/tests.rs",
+        "src/tests.rs",
+    ],
+    compile_data = ["fixtures/btrfs_send_v1.stream"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_btrfs",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:crc-3.4.0",
+        "@crates//:nix-0.31.3",
+        "@crates//:rstest-0.27.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)

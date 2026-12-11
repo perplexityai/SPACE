@@ -19,6 +19,10 @@ impl SubstrateAdapter for KubernetesSubstrate {
         Ok(())
     }
 
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        Ok(())
+    }
+
     async fn create_execution<'a>(
         &'a self,
         request: CreateExecutionRequest<'a>,
@@ -298,7 +302,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         // backstop sits one phase margin above the caller's requested wait
         // (capped at `CREATE_READY_BUDGET`), so the caller's effective
         // readiness wait is never shortened by the margin.
-        let (wait_budget, phase_deadline) = ready_wait_bounds(options.ready_timeout);
+        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let activation_assignment = ActivationAttemptAssignment::new(
             requested_attempt_id,
@@ -564,6 +568,15 @@ impl SubstrateAdapter for KubernetesSubstrate {
             });
             activation
         })
+    }
+
+    async fn upgrade_stopped_runtime(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        self.upgrade_stopped_runtime_on_kubernetes(sandbox_id, timeout)
+            .await
     }
 
     async fn restore_execution(
@@ -1211,5 +1224,16 @@ impl SubstrateAdapter for KubernetesSubstrate {
             });
         }
         Ok(Some(dedupe_inventory_entries(candidates)))
+    }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _request: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        let msg =
+            "runtime-upgrade worker observation/fencing not yet wired on kubernetes substrate";
+        Err(SubstrateError::Unsupported {
+            message: msg.into(),
+        })
     }
 }

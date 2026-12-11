@@ -44,10 +44,13 @@ use uuid::Uuid;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
     any_durable_snapshot_exists, current_disk_artifact_backup_ready,
-    current_suspend_snapshot_ready, failed_repair_revert_eligibility,
-    gone_node_stopped_resident_spared, inflight_suspend_upload_exists, latest_full_snapshot_ready,
-    newest_full_snapshot_unambiguous, pod_less_drain_revert_loses_no_newer_bytes,
-    recoverable_suspend_snapshot_exists, snapshot_durable_for_source_release,
+    current_suspend_snapshot_ready, failed_repair_capture_revert_eligibility,
+    gone_node_stopped_resident_spared, inflight_suspend_upload_exists, latest_full_capture_ready,
+    latest_full_snapshot_ready, newest_full_capture_unambiguous,
+    newest_suspend_activity_capture_agreed, pinned_capture_is_restore_source,
+    pinned_snapshot_is_restore_source, pod_less_drain_revert_loses_no_newer_bytes,
+    recoverable_suspend_snapshot_exists, restore_order_unordered, snapshot_durable_copy_exists,
+    unpinned_current_suspend_restore_source_agreed, unpinned_latest_restore_source_agreed,
 };
 use pplx_space_sandbox_residency::active_execution_bound_elsewhere;
 use pplx_space_sql_locator::sql;
@@ -720,13 +723,10 @@ pub async fn redrive_stranded_suspending_evacuations(
 /// artifacts) may finalize `ready`
 /// milliseconds later.
 pub fn mark_sandbox_lost_query() -> String {
-    // Marker-aware, matching `pinned_local_only_sandboxes_query` and the
-    // source-release guards. Give-up runs only after a backup attempt returned
-    // `ArtifactMissing`, so a marked sandbox is backed up again first and only
-    // marked `failed` if its artifacts are genuinely gone, never restored
-    // from a stale older snapshot. For an unmarked sandbox this is identical
-    // to `fresh_ready_snapshot_exists`.
-    let snapshot_exists = snapshot_durable_for_source_release("sandboxes");
+    // Marker-aware (`snapshot_durable_copy_exists`): an unordered history's
+    // durable suspend captures spare the row too, while a named/stop backup on
+    // an unpinned row doesn't keep it blocking forever.
+    let snapshot_exists = snapshot_durable_copy_exists("sandboxes");
     // Node-agnostic: marking the sandbox `failed` is a terminal flip on the
     // sandbox row, so it must not race a durable upload from *any* node. A
     // `$2`-scoped check would miss an upload still in flight from the
@@ -771,7 +771,7 @@ pub async fn mark_sandbox_lost(
 /// artifact is gone" needs no on-node RPC to establish.
 ///
 /// **Stricter snapshot guard than [`mark_sandbox_lost_query`], on purpose.**
-/// That query refuses on `snapshot_durable_for_source_release`, whose
+/// That query refuses on `snapshot_durable_copy_exists`, whose
 /// unmarked branch is placement-freshness-anchored — a ready snapshot left
 /// placement-stale by a stuck restore's pod bump does *not* refuse it. On
 /// the artifact-missing path that's correct (the freshness test is the
@@ -893,10 +893,19 @@ pub fn gone_node_identity_guards(node_param: &str, uid_param: &str) -> String {
 ///   identity-carrying rows the anchor adds nothing (their exact-artifact
 ///   branch already pins the snapshot to the current artifact), so the
 ///   composition only tightens the legacy branch.
+/// - **Restore source match** ([`unpinned_current_suspend_restore_source_agreed`],
+///   [`pinned_capture_is_restore_source`], and `NOT restore_order_unordered`):
+///   adopting unpins the row, so adopt only when both unpinned readers load
+///   the current/pinned suspend capture without refusing.
 pub fn adopt_remote_snapshot_on_gone_node_query() -> String {
     let inflight_upload = inflight_suspend_upload_exists("s");
-    let latest_ready = latest_full_snapshot_ready("s");
+    let latest_ready = latest_full_capture_ready("s");
+    let k8s_latest_ready = latest_full_snapshot_ready("s");
     let current_cycle_ready = current_suspend_snapshot_ready("s");
+    let restore_loads_current_cycle = unpinned_current_suspend_restore_source_agreed("s");
+    let restore_loads_pinned = pinned_capture_is_restore_source("s");
+    let k8s_loads_pinned = pinned_snapshot_is_restore_source("s");
+    let unordered = restore_order_unordered("s");
     // The identity guards are uncorrelated EXISTS subqueries on `nodes` /
     // `node_k8s`, so they compose unchanged under this query's `s` alias.
     let identity_guards = gone_node_identity_guards("$2", "$3");
@@ -913,7 +922,12 @@ pub fn adopt_remote_snapshot_on_gone_node_query() -> String {
             AND s.lifecycle_changed_at < NOW() - make_interval(secs => $4::BIGINT)
             AND NOT {inflight_upload}
             AND {latest_ready}
+            AND {k8s_latest_ready}
             AND {current_cycle_ready}
+            AND {restore_loads_current_cycle}
+            AND {restore_loads_pinned}
+            AND {k8s_loads_pinned}
+            AND NOT {unordered}
             {identity_guards}"
     )
 }
@@ -1023,7 +1037,7 @@ pub async fn mark_sandbox_failed_on_node(
 /// The flip clears the current-artifact pointer (`current_local_artifact_id`
 /// /kind/origin → NULL) and the `evacuation_restore_target` marker, and resets
 /// `placement_changed_at` to NULL. Together these route the portability gate
-/// ([`snapshot_durable_for_source_release`]) through the unmarked legacy
+/// (`capture_durable_for_source_release`) through the unmarked legacy
 /// `fresh_ready_snapshot_exists` branch with the placement-freshness
 /// comparison short-circuited, so the existing ready full snapshot satisfies
 /// "durable for source release" unconditionally and the row drops out of both
@@ -1057,6 +1071,9 @@ pub async fn mark_sandbox_failed_on_node(
 ///   `suspending`, then `evacuate_sandbox` advances `lifecycle_changed_at` to
 ///   the later `suspended` transition, so a `sn.timestamp >= lifecycle_changed_at`
 ///   gate would never match the legitimately-current snapshot.
+/// - capture-ordered unpinned restore also loads the pinned capture
+///   ([`latest_full_capture_ready`], [`pinned_capture_is_restore_source`],
+///   [`pinned_snapshot_is_restore_source`], `NOT` [`restore_order_unordered`]).
 ///
 /// The caller reads `rows_affected()` to detect whether the flip fired (1 row)
 /// or was a no-op (0 rows: still settling, newest snapshot not ready, in-flight
@@ -1079,6 +1096,11 @@ pub fn adopt_remote_snapshot_for_drain_query() -> String {
     // unwedges the drain and refuses a stale prior-cycle snapshot left behind a
     // newer failed re-suspend.
     let latest_ready = latest_full_snapshot_ready("s");
+    let latest_capture = latest_full_capture_ready("s");
+    let unpinned_agreed = unpinned_latest_restore_source_agreed("s");
+    let restore_loads_pinned = pinned_capture_is_restore_source("s");
+    let k8s_loads_pinned = pinned_snapshot_is_restore_source("s");
+    let unordered = restore_order_unordered("s");
     format!(
         "UPDATE sandboxes s
             SET current_local_artifact_id = NULL,
@@ -1091,7 +1113,12 @@ pub fn adopt_remote_snapshot_for_drain_query() -> String {
             AND s.target_node_id = $2
             AND s.lifecycle_changed_at < NOW() - make_interval(secs => $3::BIGINT)
             AND NOT {inflight_upload}
-            AND {latest_ready}"
+            AND {latest_ready}
+            AND {latest_capture}
+            AND {unpinned_agreed}
+            AND {restore_loads_pinned}
+            AND {k8s_loads_pinned}
+            AND NOT {unordered}"
     )
 }
 
@@ -1395,9 +1422,9 @@ where
 
 /// The pod-less give-up's revert of a resident with no pod to `suspended`,
 /// unplaced. Matches nothing unless a durable suspend snapshot passes
-/// [`failed_repair_revert_eligibility`] and both
+/// [`failed_repair_capture_revert_eligibility`] and both
 /// [`pod_less_drain_revert_loses_no_newer_bytes`] and
-/// [`newest_full_snapshot_unambiguous`] hold, all evaluated by this
+/// [`newest_full_capture_unambiguous`] hold, all evaluated by this
 /// statement: the same predicates the drain's precheck reads. Returns whether
 /// the row flipped; when it did, the caller retires the executions and resets
 /// the port exposures in the same transaction.
@@ -1417,7 +1444,8 @@ where
 {
     /// Built once: every input is a literal or a bind placeholder.
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let eligibility = failed_repair_revert_eligibility("s");
+        let eligibility = failed_repair_capture_revert_eligibility("s");
+        let k8s_agreed = newest_suspend_activity_capture_agreed("s");
         sql!(format!(
             "WITH pre AS (
              SELECT id,
@@ -1439,11 +1467,12 @@ where
           WHERE s.id = pre.id
             AND {eligible}
             AND {loses_no_newer_bytes}
-            AND {unambiguous}",
+            AND {unambiguous}
+            AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_agreed})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
             loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),
-            unambiguous = newest_full_snapshot_unambiguous("s"),
+            unambiguous = newest_full_capture_unambiguous("s"),
         ))
     });
     let reverted = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))

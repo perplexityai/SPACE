@@ -1,0 +1,22 @@
+common --incompatible_strict_action_env
+common --nosandbox_default_allow_network
+common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
+common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
+common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
+
+# Default shadow CI test filter: exclude tests requiring external services
+# (Postgres/Redis), host privilege, or external host tools, while keeping
+# every target visible to `bazel build //...` without `manual` tags.
+test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis
+
+# Run Clippy automatically on every Rust target built or tested.
+# rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
+# MIR to clippy::box_default on blake3::Hasher::new(); allow it to match Cargo.
+common --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+common --output_groups=+clippy_checks
+common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_default
+
+import %workspace%/tools/buildbuddy.bazelrc
+try-import %workspace%/.bazelrc.user

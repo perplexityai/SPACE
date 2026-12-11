@@ -146,7 +146,8 @@ test-group = "state-render"
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
 #
 # Root to create network namespaces and nftables tables: the node-mgr firewall
-# installation tests and the external address read.
+# installation tests, the external address read, and netns's persistent tap
+# lifecycle, which creates a tap in its own namespace to set the tap's owner.
 #
 # Root to mount a private root over the node's fixed paths, as the
 # net-gateway-client test does: sbx-mgr's guest-update driver tests serve a
@@ -201,8 +202,10 @@ or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::install_creates_and_replaces_only_the_owned_table))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::create_builds_only_an_absent_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::late_kernel_refusal_leaves_the_previous_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::timeout_after_dispatch_is_unknown_and_reaps_the_child))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::cases::tests::linux::every_case_gets_its_expected_result_on_real_nft))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::live_tables_match_only_their_revision))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::guardless_rule_installed_by_the_installer_is_a_mismatch))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::verified_table_drops_denied_and_established_traffic_only))
@@ -212,6 +215,7 @@ or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::test
 or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::reads_real_tables_and_leaves_drift_alone))
 or (package(pplx-space-node-mgr) and test(=net::tests::external_address_is_the_shim_redirect_address))
 or (package(pplx-space-netns) and test(=tests::entering_its_own_namespace_as_root_succeeds))
+or (package(pplx-space-netns) and test(=tests::persistent_tap_ownership_lifecycle))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_start_s_first_guest_traffic_meets_the_accepted_assignment))
 or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_ruleset_nft_or_the_kernel_refuses_never_reaches_a_slot))
 or (package(pplx-space-sbx-mgr) and test(=transfer_directory::tests::distinct_service_uids_can_exchange_downloads))

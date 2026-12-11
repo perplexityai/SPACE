@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 pub use pplx_space_netns::{
     add_netns, add_tproxy_rule_tolerant, clear_tproxy_policy_routing, default_iface,
     delete_default_route_for_link, delete_link, delete_netns, flush_neighbours, link_exists,
-    ns_exists, read_sysctl, replace_tproxy_route, try_link_exists, write_sysctl,
+    ns_exists, read_sysctl, replace_tproxy_route, try_link_exists, try_tap_ownership, write_sysctl,
 };
 pub(crate) use pplx_space_netns::{
     command_output_in_ns, command_output_in_pinned_ns, command_output_with_stdin_in_ns,
@@ -67,15 +67,18 @@ pub fn setup_host_veth(
 
 pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError> {
     let net = NetId::from_slot(net.slot);
+    let uid = super::sandbox_uid_for_slot(net.slot);
     run_in_netns(ns, move || {
-        create_persistent_tap(TAP_DEVICE).map_err(NetworkOpError::transient)?;
+        create_persistent_tap(TAP_DEVICE, uid, uid).map_err(NetworkOpError::transient)?;
         configure_namespace_links(&net)
     })
 }
 
 pub fn reset_namespace_links(ns: &str, net: &NetId) -> Result<(), String> {
     let net = NetId::from_slot(net.slot);
+    let uid = super::sandbox_uid_for_slot(net.slot);
     run_in_netns(ns, move || {
+        create_persistent_tap(TAP_DEVICE, uid, uid)?;
         configure_namespace_links(&net).map_err(|error| error.to_string())
     })
 }

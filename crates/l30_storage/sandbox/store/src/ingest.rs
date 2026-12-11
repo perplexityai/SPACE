@@ -191,15 +191,28 @@ pub struct SuspendedFinalizationCandidate {
     pub published_execution_identity: Option<PublishedExecutionIdentity>,
 }
 
+/// One sandbox the caller selected for capture-aware suspended finalization.
+#[derive(Debug)]
+pub struct SuspendedCaptureFinalizationCandidate {
+    pub sandbox_id: SandboxId,
+    pub clear_marker: bool,
+    pub published_artifact: Option<PublishedSuspendArtifact>,
+    pub published_execution_identity: Option<PublishedExecutionIdentity>,
+    /// Capture proven by `suspend_snapshot_is_current_capture` when no artifact was published.
+    pub captured_artifact: Option<LocalArtifactId>,
+}
+
 /// Finalize the selected rows as `suspended`, returning each finalized row
 /// with its `clear_marker`. **Observed projection**: a node reported the
 /// sandbox suspended, or reported its suspend backup ready.
 ///
 /// One statement retires the active execution, resets open port exposures
 /// to pending and leaves the row `suspended` and unplaced, backfilling its
-/// target node from its active node, with the artifact marker published,
-/// cleared or kept. A candidate with a published artifact finalizes only
-/// when its active execution is the exact one the node published from
+/// target node from its active node, clearing `placement_changed_at` when
+/// recovering from `quarantined`, and setting the artifact marker as published,
+/// proven by capture order, cleared or kept. A candidate carrying
+/// `published_execution_identity` finalizes only when its active execution is
+/// the exact one the node published from
 /// ([`node_published_execution_identity_matches`]); one without finalizes
 /// whatever its execution, or with none, as a Direct row has.
 ///
@@ -207,9 +220,9 @@ pub struct SuspendedFinalizationCandidate {
 /// relies on the caller's candidate selection, which holds the row locks
 /// (`FOR UPDATE OF s`) in the same transaction. The caller must pass its open
 /// transaction.
-pub async fn finalize_suspended<C>(
+pub async fn finalize_suspended_with_captures<C>(
     tx: &mut C,
-    candidates: &[SuspendedFinalizationCandidate],
+    candidates: &[SuspendedCaptureFinalizationCandidate],
 ) -> Result<Vec<(SandboxId, bool)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -276,6 +289,10 @@ where
                 .map(|identity| identity.pod_uid_was_missing)
         })
         .collect::<Vec<_>>();
+    let captured_artifact_ids = candidates
+        .iter()
+        .map(|candidate| candidate.captured_artifact.map(LocalArtifactId::as_uuid))
+        .collect::<Vec<_>>();
     /// Built once: every input is a literal or a bind placeholder.
     static FINALIZATION_QUERY: LazyLock<String> = LazyLock::new(|| {
         let exact_execution_identity = node_published_execution_identity_matches(
@@ -289,12 +306,12 @@ where
              SELECT *
                FROM UNNEST(
                    $1::UUID[], $2::BOOL[], $3::UUID[], $4::TEXT[], $5::TEXT[],
-                   $6::BIGINT[], $7::TEXT[], $8::BOOL[]
+                   $6::BIGINT[], $7::TEXT[], $8::BOOL[], $9::UUID[]
                ) AS candidate(
                    id, clear_marker, published_artifact_id,
                    published_artifact_kind, published_artifact_origin,
                    published_execution_generation, published_pod_uid,
-                   published_pod_uid_was_missing
+                   published_pod_uid_was_missing, captured_artifact_id
                )
          ),
          retired_execution AS (
@@ -308,7 +325,7 @@ where
               WHERE e.sandbox_id = candidate.id
                 AND e.active
                 AND (
-                    candidate.published_artifact_id IS NULL
+                    candidate.published_execution_generation IS NULL
                     OR ({exact_execution_identity})
                 )
              RETURNING e.sandbox_id
@@ -316,7 +333,7 @@ where
          eligible_candidate AS (
              SELECT candidate.*
                FROM candidate
-              WHERE candidate.published_artifact_id IS NULL
+              WHERE candidate.published_execution_generation IS NULL
                  OR EXISTS (
                      SELECT 1
                        FROM retired_execution retired
@@ -343,18 +360,25 @@ where
                     active_node_id = NULL,
                     command_ready_pending = FALSE,
                     target_node_id = COALESCE(s.target_node_id, s.active_node_id),
+                    placement_changed_at = CASE
+                        WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined' THEN NULL
+                        ELSE s.placement_changed_at
+                    END,
                     current_local_artifact_id = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_id
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN candidate.captured_artifact_id
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_id
          END,
          current_local_artifact_kind = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_kind
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN 'full'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_kind
          END,
          current_local_artifact_origin = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_origin
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN 'suspend'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_origin
          END
@@ -373,9 +397,31 @@ where
             .bind(&published_execution_generations)
             .bind(&published_pod_uids)
             .bind(&published_pod_uids_were_missing)
+            .bind(&captured_artifact_ids)
             .fetch_all(tx.into_sqlx())
             .await?,
     )
+}
+
+/// Delegates to [`finalize_suspended_with_captures`]. Caller must pass an open tx.
+pub async fn finalize_suspended<C>(
+    tx: &mut C,
+    candidates: &[SuspendedFinalizationCandidate],
+) -> Result<Vec<(SandboxId, bool)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let mapped: Vec<_> = candidates
+        .iter()
+        .map(|c| SuspendedCaptureFinalizationCandidate {
+            sandbox_id: c.sandbox_id,
+            clear_marker: c.clear_marker,
+            published_artifact: c.published_artifact.clone(),
+            published_execution_identity: c.published_execution_identity.clone(),
+            captured_artifact: None,
+        })
+        .collect();
+    finalize_suspended_with_captures(tx, &mapped).await
 }
 
 /// Converge the publisher's `restoring` rows it published `started` to
@@ -698,7 +744,10 @@ pub async fn converge_published_stopped(
 /// writes an activation-completed receipt only once the guest has passed its
 /// readiness gate, so the receipt for the attempt a create gave up waiting on
 /// is the evidence the marker was waiting for. A receipt that releases
-/// nothing leaves the marker to the data-plane confirmation.
+/// nothing leaves the marker to the data-plane confirmation. A projected
+/// `started` or `paused` target also clears a `disk` local-artifact pin (matching
+/// `action_stamp::stamp_started_after_start`), while preserving a `full`
+/// suspend pin for started-recovery until guest activity invalidates it.
 pub async fn release_completed_activations(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -773,6 +822,24 @@ pub async fn release_completed_activations(
                     WHEN released.transition_receipt_target_state = 'started'
                     THEN FALSE
                     ELSE sandbox.command_ready_pending
+                END,
+                current_local_artifact_id = CASE
+                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                     AND sandbox.current_local_artifact_kind = 'disk'
+                    THEN NULL
+                    ELSE sandbox.current_local_artifact_id
+                END,
+                current_local_artifact_kind = CASE
+                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                     AND sandbox.current_local_artifact_kind = 'disk'
+                    THEN NULL
+                    ELSE sandbox.current_local_artifact_kind
+                END,
+                current_local_artifact_origin = CASE
+                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                     AND sandbox.current_local_artifact_kind = 'disk'
+                    THEN NULL
+                    ELSE sandbox.current_local_artifact_origin
                 END
            FROM released
           WHERE sandbox.id = released.sandbox_id

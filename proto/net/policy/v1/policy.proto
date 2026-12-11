@@ -51,6 +51,32 @@ message NetworkPolicyV1 {
   repeated NetworkCredentialRuleV1 network_credential_rules = 6;
   // Skip TLS termination after egress admission; this grants no network access.
   repeated EgressDestinationV1 tls_interception_exemptions = 7;
+  // Each rule forwards every request for one admitted destination to one
+  // target. Rules grant no access. Writers reject them until forwarding ships.
+  repeated EgressForwardRuleV1 egress_forward_rules = 8;
+}
+
+message EgressForwardRuleV1 {
+  // Caller-chosen key, unique within this policy.
+  string rule_id = 1;
+  // destination.path_prefix must be omitted in version one. A present value,
+  // even an empty string, is rejected.
+  NetworkCredentialDestinationV1 destination = 2;
+  EgressForwardTargetV1 target = 3;
+  // Headers injected toward the target only. Same reference-only semantics
+  // as network_credential_rules.
+  repeated CredentialHeaderBindingV1 credential_header_bindings = 4;
+}
+
+message EgressForwardTargetV1 {
+  // DNS name of an HTTPS/1.1 server with a public WebPKI certificate.
+  string host = 1;
+  // Zero means 443.
+  uint32 port = 2;
+  // Empty, or an absolute path prepended to the original path: at most 2048
+  // bytes of visible ASCII, with no backslash, query, fragment, percent sign,
+  // "//", or "." or ".." segment.
+  string path_prefix = 3;
 }
 
 message NetworkCredentialRuleV1 {

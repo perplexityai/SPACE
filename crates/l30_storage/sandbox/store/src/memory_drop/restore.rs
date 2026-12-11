@@ -192,7 +192,25 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
             AND s.lifecycle = 'restoring'
             AND s.restore_lease_token = $2
             AND {UNPLACED}
-            AND {safe_revert}"
+            AND (
+                {safe_revert}
+                OR (
+                    s.current_local_artifact_kind = 'disk'
+                    AND s.current_local_artifact_origin = 'stop'
+                    AND EXISTS (
+                        SELECT 1
+                          FROM snapshots sn
+                          JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+                         WHERE sn.sandbox_id = s.id
+                           AND sn.local_artifact_id = s.current_local_artifact_id
+                           AND sn.type = 'disk'
+                           AND sn.artifact_kind = 'disk'
+                           AND sn.artifact_origin = 'stop'
+                           AND sn.state = 'ready'
+                           AND ssl.orphaned_at IS NULL
+                    )
+                )
+            )"
     ))
 });
 
@@ -381,10 +399,11 @@ pub async fn commit_for_restore(
 
 /// **Guarded transition.** Park an unplaced `restoring` row owned by `token`
 /// back to `suspended` without changing its artifact pin when a pre-pod
-/// restore-time memory drop fails retryably and its pre-restore snapshot is
-/// still revertable. Locks `sandboxes` `FOR UPDATE` in its own statement inside
-/// the caller's open `READ COMMITTED` transaction so child-table guards read a
-/// post-lock snapshot.
+/// restore-time memory drop fails retryably and either its pre-restore snapshot
+/// is still revertable or the row is already pinned to a ready, unorphaned
+/// `disk` `stop` snapshot. Locks `sandboxes` `FOR UPDATE` in its own statement
+/// inside the caller's open `READ COMMITTED` transaction so child-table guards
+/// read a post-lock snapshot.
 pub async fn park_unplaced_restore_as_suspended(
     tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,

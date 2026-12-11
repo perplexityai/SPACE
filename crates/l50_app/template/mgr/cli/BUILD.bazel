@@ -1,0 +1,65 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-tmplmgr",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/policy/authority:lib": "pplx_space_policy_authority",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
+        "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
+    },
+    crate_name = "space_tmplmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/auto/lifecycle/policy:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/policy/authority:lib",
+        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/template/mgr/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "space-tmplmgr_test",
+    srcs = [
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/policy/authority:lib": "pplx_space_policy_authority",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
+        "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
+    },
+    crate_name = "space_tmplmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/auto/lifecycle/policy:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/policy/authority:lib",
+        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/sbx/mgr/client:lib",
+        "//crates/l40_api/template/mgr/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)

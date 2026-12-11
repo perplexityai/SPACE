@@ -24,7 +24,7 @@ Tables named here are in volume-manager's own SQLite database.
   RPCs admit `space-volmgr` and no other service account. Operator steps are
   in "Volume-manager identity and credentials" in
   `docs/installation.md`.
-- Give a new RPC one of the peer allowlists in `src/service.rs`;
+- Give a new RPC one of the peer allowlists in `src/service/auth.rs`;
   socket-group membership grants connection, not authority.
 
 ## Tests

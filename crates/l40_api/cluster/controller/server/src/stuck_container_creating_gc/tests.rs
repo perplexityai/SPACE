@@ -1098,6 +1098,43 @@ fn from_pod_flags_restore_pods() {
 }
 
 #[tokio::test]
+async fn a_stopped_runtime_upgrade_pod_is_never_reaped() {
+    let pod: Pod = serde_json::from_value(json!({
+        "metadata": {
+            "name": "p", "uid": "p-uid", "resourceVersion": "p-rv",
+            "annotations": {
+                "space.pplx.net/sandbox-id": SandboxId::new().to_string(),
+                "space.pplx.net/suspend-restore-source-node": "node-a",
+                "space.pplx.net/checkpoint": "runtime-upgrade",
+                "space.pplx.net/runtime-upgrade-operation-id": Uuid::now_v7().to_string(),
+                "space.pplx.net/runtime-upgrade-target-state": "stopped"
+            }
+        },
+        "spec": { "nodeName": "node-a" },
+        "status": {
+            "phase": "Pending",
+            "containerStatuses": [{
+                "name": "sandbox", "image": "sandbox", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "ContainerCreating" } }
+            }]
+        }
+    }))
+    .unwrap();
+    let snapshot = PodSnapshot::from_pod(&SandboxPodView::from(pod));
+    assert!(is_stuck_shaped(&snapshot), "{snapshot:?}");
+    let (mut reconciler, _clock) = build(
+        test_config(60),
+        FakeBackend::new(vec![stuck_snapshot("unrelated"), snapshot]),
+    );
+    let report = reconciler.tick().await;
+    assert_eq!(
+        (report.deleted, skip_count(&report, SkipReason::RestorePod)),
+        (1, 1)
+    );
+    assert_eq!(reconciler.backend.deleted_names(), vec!["unrelated"]);
+}
+
+#[tokio::test]
 async fn tick_skips_missing_sandbox_id() {
     let mut pod = stuck_snapshot("p");
     pod.sandbox_id = None;

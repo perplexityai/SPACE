@@ -1037,8 +1037,9 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
         }
         AcceptanceFailure::DeletedBuilder => {
             // The builder has no drain or sandboxes: an orphan.
+            let mut tx = pool.begin().await?;
             if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-                pool,
+                &mut *tx,
                 fixture.builder_node_id,
                 Some(&k8s_builder_uid(fixture.builder_node_id)),
             )
@@ -1046,6 +1047,7 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
             {
                 return Err("the builder node was not deleted".into());
             }
+            tx.commit().await?;
         }
         AcceptanceFailure::MissingBuilder => response.builder_node_id.clear(),
         AcceptanceFailure::InvalidBuilder => response.builder_node_id = "not-a-node-id".into(),
