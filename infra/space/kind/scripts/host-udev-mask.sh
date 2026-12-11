@@ -18,7 +18,9 @@
 #   bash infra/space/kind/scripts/host-udev-mask.sh --check
 #
 # --check changes nothing: it lists each matching rule udev would run and
-# exits 1 if there is one or a rule it needs to read is unreadable.
+# exits 1 if there is one. Otherwise it exits 3 when a rule, a rule directory
+# or a directory above one is unreadable, as root-only netplan rules are to
+# other users; rerun it as root to check those.
 #
 # Both modes exit 3 unless a udev daemon is visible here and each rule
 # directory, with any mount inside it, resolves to the same filesystem and path
@@ -48,24 +50,27 @@ runs_scanner() {
   ' "$1"
 }
 
-# Prints each rule udev would run that calls either tool. Returns 1, after
-# naming it, when a rule, a rule directory, or a directory above one cannot be
-# read, so an unreadable path is never taken for a missing one.
+# Prints each rule udev would run that calls either tool. Names every rule, rule
+# directory, or directory above one that cannot be read, so an unreadable path
+# is never taken for a missing one, keeps going, and then returns 3.
 active_rules() {
-  local dir parent rule name status
+  local dir parent rule name status unreadable=0 blocked
   local -A seen=()
   for dir in "${dirs[@]}"; do
-    parent="$dir"
+    parent="$dir" blocked=0
     while parent="${parent%/*}"; [[ -n "$parent" ]]; do
       if [[ -d "$parent" && ! -x "$parent" ]]; then
         echo "Cannot read $parent; rerun as root." >&2
-        return 1
+        unreadable=1 blocked=1
+        break
       fi
     done
+    (( blocked == 0 )) || continue
     [[ -d "$dir" ]] || continue
     if [[ ! -r "$dir" || ! -x "$dir" ]]; then
       echo "Cannot read $dir; rerun as root." >&2
-      return 1
+      unreadable=1
+      continue
     fi
     for rule in "$dir"/*.rules; do
       # A symlink whose target cannot be checked counts as unreadable below.
@@ -78,10 +83,11 @@ active_rules() {
       case "$status" in
         0) printf '%s\n' "$rule" ;;
         1) ;;
-        *) echo "Cannot read $rule; rerun as root." >&2; return 1 ;;
+        *) echo "Cannot read $rule; rerun as root." >&2; unreadable=1 ;;
       esac
     done
   done
+  (( unreadable == 0 )) || return 3
 }
 
 # For each rule directory, the filesystem (major:minor) and the normalized path
@@ -135,15 +141,19 @@ if ! same_rules_as_udevd; then
   exit 3
 fi
 
-listing="$(active_rules)" || exit 1
+scan_rc=0
+listing="$(active_rules)" || scan_rc=$?
 mapfile -t rules <<<"$listing"
 [[ -n "$listing" ]] || rules=()
 if [[ "${1:-}" == --check ]]; then
-  (( ${#rules[@]} == 0 )) && exit 0
-  echo "udev runs pvscan or mdadm on new block devices through:" >&2
-  printf '%s\n' "${rules[@]}" >&2
-  exit 1
+  if (( ${#rules[@]} > 0 )); then
+    echo "udev runs pvscan or mdadm on new block devices through:" >&2
+    printf '%s\n' "${rules[@]}" >&2
+    exit 1
+  fi
+  exit "$scan_rc"
 fi
+(( scan_rc == 0 )) || exit "$scan_rc"
 
 [[ "$EUID" -eq 0 ]] || { echo "Run as root to mask the rules, or pass --check." >&2; exit 1; }
 inventory="$(lsblk -n -P -o NAME,TYPE,FSTYPE)" \

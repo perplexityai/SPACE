@@ -361,7 +361,8 @@ kind_bench_preflight
 # (bench_env). Inside a container it accepts SPACE_KIND_HOST_UDEV_CHECKED=1 as
 # the shared bring-up does.
 host_udev_rc=0
-bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || host_udev_rc=$?
+# As root (benches need passwordless sudo anyway), so root-only rules are read.
+sudo -n bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || host_udev_rc=$?
 case "$host_udev_rc:${SPACE_KIND_HOST_UDEV_CHECKED:-}" in
   0:* | 3:1) ;;
   *) die "mask the host's LVM and md RAID udev rules first: sudo bash infra/space/kind/scripts/host-udev-mask.sh (docs/installation.md)" ;;
