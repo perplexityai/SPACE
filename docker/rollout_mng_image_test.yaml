@@ -21,3 +21,11 @@ fileExistenceTests:
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
+
+fileContentTests:
+  - name: "space_rollout_mng uses shell bootstrap without system python3"
+    path: "/opt/space/bin/space_rollout_mng"
+    expectedContents:
+      - "^#!/usr/bin/env bash"
+    excludedContents:
+      - "#!/usr/bin/env python"

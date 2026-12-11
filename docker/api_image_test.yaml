@@ -58,3 +58,11 @@ fileExistenceTests:
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+
+fileContentTests:
+  - name: "space_cluster_smoke uses shell bootstrap without system python3"
+    path: "/space/smoke/bin/space_cluster_smoke"
+    expectedContents:
+      - "^#!/usr/bin/env bash"
+    excludedContents:
+      - "#!/usr/bin/env python"

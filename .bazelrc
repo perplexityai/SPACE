@@ -5,6 +5,11 @@ common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
 
+# Use rules_python's shell bootstrap so py_binary launchers (including those
+# packaged into minimal Debian OCI images) exec the bundled hermetic Python
+# runtime directly instead of requiring a system python3 on PATH.
+common --@rules_python//python/config_settings:bootstrap_impl=script
+
 # Default shadow CI test filter: exclude tests requiring external services
 # (Postgres/Redis), host privilege, or external host tools, while keeping
 # every target visible to `bazel build //...` without `manual` tags.
