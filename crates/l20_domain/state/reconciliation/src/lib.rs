@@ -93,6 +93,8 @@ pub enum ApplyDecisionKind {
     Apply,
     Repair,
     Conflict,
+    /// The sandbox's gateway cannot enforce the policy's egress forward rules.
+    Unsupported,
 }
 
 impl ApplyDecisionKind {
@@ -102,6 +104,7 @@ impl ApplyDecisionKind {
             Self::Apply => "apply",
             Self::Repair => "repair",
             Self::Conflict => "conflict",
+            Self::Unsupported => "unsupported",
         }
     }
 }

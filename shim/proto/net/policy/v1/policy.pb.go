@@ -222,6 +222,9 @@ const (
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_APPLY       NetworkPolicyApplyDecision = 2
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_REPAIR      NetworkPolicyApplyDecision = 3
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_CONFLICT    NetworkPolicyApplyDecision = 4
+	// The sandbox's gateway cannot enforce the policy's egress forward rules,
+	// so it was not delivered and the sandbox's traffic stays closed.
+	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED NetworkPolicyApplyDecision = 5
 )
 
 // Enum value maps for NetworkPolicyApplyDecision.
@@ -232,6 +235,7 @@ var (
 		2: "NETWORK_POLICY_APPLY_DECISION_APPLY",
 		3: "NETWORK_POLICY_APPLY_DECISION_REPAIR",
 		4: "NETWORK_POLICY_APPLY_DECISION_CONFLICT",
+		5: "NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED",
 	}
 	NetworkPolicyApplyDecision_value = map[string]int32{
 		"NETWORK_POLICY_APPLY_DECISION_UNSPECIFIED": 0,
@@ -239,6 +243,7 @@ var (
 		"NETWORK_POLICY_APPLY_DECISION_APPLY":       2,
 		"NETWORK_POLICY_APPLY_DECISION_REPAIR":      3,
 		"NETWORK_POLICY_APPLY_DECISION_CONFLICT":    4,
+		"NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED": 5,
 	}
 )
 
@@ -976,13 +981,14 @@ const file_net_policy_v1_policy_proto_rawDesc = "" +
 	"\x0fPolicyAuthority\x12 \n" +
 	"\x1cPOLICY_AUTHORITY_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18POLICY_AUTHORITY_CLUSTER\x10\x01\x12\x1a\n" +
-	"\x16POLICY_AUTHORITY_LOCAL\x10\x02*\xf2\x01\n" +
+	"\x16POLICY_AUTHORITY_LOCAL\x10\x02*\xa1\x02\n" +
 	"\x1aNetworkPolicyApplyDecision\x12-\n" +
 	")NETWORK_POLICY_APPLY_DECISION_UNSPECIFIED\x10\x00\x12&\n" +
 	"\"NETWORK_POLICY_APPLY_DECISION_SKIP\x10\x01\x12'\n" +
 	"#NETWORK_POLICY_APPLY_DECISION_APPLY\x10\x02\x12(\n" +
 	"$NETWORK_POLICY_APPLY_DECISION_REPAIR\x10\x03\x12*\n" +
-	"&NETWORK_POLICY_APPLY_DECISION_CONFLICT\x10\x04*f\n" +
+	"&NETWORK_POLICY_APPLY_DECISION_CONFLICT\x10\x04\x12-\n" +
+	")NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED\x10\x05*f\n" +
 	"\x0fTlsInterception\x12 \n" +
 	"\x1cTLS_INTERCEPTION_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14TLS_INTERCEPTION_OFF\x10\x01\x12\x17\n" +
