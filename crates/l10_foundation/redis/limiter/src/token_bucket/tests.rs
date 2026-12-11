@@ -55,6 +55,15 @@ async fn redis_consume_records_client_span_on_error() {
         ("db.system", "redis"),
         ("db.operation", "EVALSHA"),
         ("db.operation.name", "EVALSHA"),
+        ("resource.name", "EVALSHA token_bucket.consume"),
+        (
+            "db.query.text",
+            format!(
+                "EVALSHA {} 1 test:trace 6 60 1",
+                TOKEN_BUCKET_SCRIPT.get_hash()
+            )
+            .as_str(),
+        ),
         ("server.address", "127.0.0.1"),
         ("server.port", "1"),
         ("network.transport", "tcp"),
