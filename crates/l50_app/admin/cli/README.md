@@ -43,6 +43,7 @@ space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
+space-admin-cli runtime upgrade campaign --to <environment> [--from <environment>...] [--canary-size 0|1] [--wave-size N] [--failure-budget N] [--retry-failed] [--pause-at-canary] [--dry-run] [--state-file FILE] [--json]
 space-admin-cli runtime upgrade retire-warm-pools --to <environment> [--from <environment>...] [--allow-twinless-disable] [--skip-drain-gate] [--dry-run] [--state-file FILE] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
@@ -150,6 +151,23 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
 
+`runtime upgrade campaign` drives template twin campaigns
+onto `--to` after `--to` is promoted as the cluster default. When `--from` is
+omitted, it discovers populated non-blocked sources (mapping legacy unbound
+releases onto the catalog's initial environment) ordered active/baseline default
+first and `allowed` before `deprecated`, attaches to any unfinished `(from, to)`
+template campaign, records pre-campaign baselines and campaign IDs in the `0600`
+rollback state file without overwriting `baseline_policy` (keep the newer CLI
+and existing rollback state file when rolling back, as older binaries reject
+unknown fields rather than dropping them), resumes each canary
+once an item finishes (`--pause-at-canary` stops there and refuses attachments
+already past the canary gate), fails closed on holds,
+zero-item scans (`--max-zero-scan-polls`), or paused failure budgets
+(`--retry-failed` retries once), and records target twin release/warm-pool IDs
+when a pre-campaign baseline exists (if prior or concurrent campaign activity
+targeted `--to` with no saved baseline, baseline capture is skipped and no twin
+release or warm-pool IDs are recorded, so campaign completion does not guarantee
+rollback inventory exists and `retire-warm-pools` refuses unverified source pools).
 `runtime upgrade retire-warm-pools` checks that each enabled pre-upgrade manual
 warm-pool config has an enabled, ready target twin (`--allow-twinless-disable`
 overrides missing, zero-capacity, or unready twins on verified source pools),
