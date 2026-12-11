@@ -138,13 +138,15 @@ async fn degraded_observations_are_fenced_on_placement() -> TestDbResult<()> {
         stored(pool, rowless).await?,
         Some((placement.publisher, None, false))
     );
-    let rowless_observed_at: time::OffsetDateTime = sqlx::query_scalar(sql!(
-        "SELECT observed_at FROM sandbox_observed_states WHERE sandbox_id = $1"
+    let rowless_observed_fresh: bool = sqlx::query_scalar(sql!(
+        "SELECT observed_at > NOW() - INTERVAL '1 minute' AND observed_at <= NOW()
+           FROM sandbox_observed_states
+          WHERE sandbox_id = $1"
     ))
     .bind(rowless)
     .fetch_one(pool)
     .await?;
-    assert!(rowless_observed_at > time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(365));
+    assert!(rowless_observed_fresh);
     assert_eq!(stored(pool, placement.elsewhere).await?, None);
     assert_eq!(stored(pool, placement.routed_away).await?, None);
 

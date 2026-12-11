@@ -489,7 +489,9 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             };
             async move { write_degraded_observed_states(pool, worker, &[deg]).await }
         };
-        for status in [None, Some("paused"), Some("stopped")] {
+        pub_obs("stopped", generation, uid).await?;
+        assert_eq!(check().await?, Halted);
+        for status in [Some("paused"), Some("stopped"), None] {
             deg_obs(status).await?;
             assert_eq!(check().await?, Unverified);
         }

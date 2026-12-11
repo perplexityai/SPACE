@@ -233,7 +233,8 @@ pub async fn write_published_observed_states(
                     input.disk_usage_bytes,
                     input.auto_lifecycle_authority,
                     input.execution_generation,
-                    NULLIF(BTRIM(input.pod_uid), '') AS pod_uid
+                    NULLIF(BTRIM(input.pod_uid), '') AS pod_uid,
+                    input.is_terminal_status
              FROM UNNEST(
                  $2::UUID[],
                  $3::TEXT[],
@@ -262,7 +263,8 @@ pub async fn write_published_observed_states(
                  $26::BIGINT[],
                  $27::TEXT[],
                  $28::BIGINT[],
-                 $29::TEXT[]
+                 $29::TEXT[],
+                 $34::BOOLEAN[]
              ) AS input(
                  sandbox_id,
                  status,
@@ -291,7 +293,8 @@ pub async fn write_published_observed_states(
                  disk_usage_bytes,
                  auto_lifecycle_authority,
                  execution_generation,
-                 pod_uid
+                 pod_uid,
+                 is_terminal_status
              )
          ),
          publishable AS (
@@ -299,9 +302,9 @@ pub async fn write_published_observed_states(
                     s.id IS NOT NULL AS assigned_to_node,
                     CASE WHEN s.id IS NOT NULL
                               AND input.status IS NOT NULL
-                              AND (input.status IN ('stopped', 'failed', 'deleted') OR {0})
+                              AND (input.is_terminal_status OR {0})
                               AND (s.managed_by <> $30
-                                  OR (cur.id IS NULL AND input.status IN ('stopped', 'failed', 'deleted'))
+                                  OR (cur.id IS NULL AND input.is_terminal_status)
                                   OR (cur.id IS NOT NULL AND cur.terminated_at IS NULL
                                       AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL
                                       AND input.execution_generation = cur.generation
@@ -330,7 +333,7 @@ pub async fn write_published_observed_states(
                 OR (COALESCE(direct_route.current_node_id, s.active_node_id) = $1
                     AND NOT (s.managed_by = $30 AND (
                         (cur.id IS NULL AND (input.execution_generation IS NOT NULL OR input.pod_uid IS NOT NULL)
-                         AND input.status IS DISTINCT FROM 'stopped' AND input.status IS DISTINCT FROM 'failed' AND input.status IS DISTINCT FROM 'deleted')
+                         AND NOT input.is_terminal_status)
                         OR (cur.id IS NOT NULL AND (
                             (input.execution_generation IS NOT NULL AND cur.generation <> input.execution_generation)
                             OR (input.pod_uid IS NOT NULL AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL AND cur.pod_uid <> input.pod_uid)
@@ -613,6 +616,18 @@ pub async fn write_published_observed_states(
         .bind(CONFIRMATION_REFRESH.as_secs_f64())
         .bind(FACET_SANDBOX_INVENTORY)
         .bind(SANDBOX_GUEST_EXECUTION_KEY)
+        .bind(
+            rows.iter()
+                .map(|row| {
+                    row.status.is_some_and(|status| {
+                        let status = status.trim();
+                        status.eq_ignore_ascii_case("stopped")
+                            || status.eq_ignore_ascii_case("failed")
+                            || status.eq_ignore_ascii_case("deleted")
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
         .fetch_all(executor.into_sqlx())
         .await?)
 }

@@ -1769,10 +1769,14 @@ pub(super) async fn publish_sandbox_states_with_census(
     }
 
     let mut quarantined_sandboxes = Vec::new();
-    if !quarantine_inputs.is_empty() {
-        let quarantine_sql_inputs = quarantine_inputs
+    let accepted_quarantine_inputs = quarantine_inputs
+        .iter()
+        .filter(|input| accepted_id_set.contains(&input.sandbox_id))
+        .collect::<Vec<_>>();
+    if !accepted_quarantine_inputs.is_empty() {
+        let quarantine_sql_inputs = accepted_quarantine_inputs
             .iter()
-            .map(QuarantineProjectionInput::sql_input)
+            .map(|input| input.sql_input())
             .collect::<Vec<_>>();
         let quarantine_rows_json = serde_json::to_value(&quarantine_sql_inputs)
             .map_err(|err| Status::internal(format!("serialize quarantine input: {err}")))?;
