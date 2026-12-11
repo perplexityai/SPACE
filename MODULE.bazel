@@ -15,6 +15,7 @@ bazel_dep(name = "rules_pkg", version = "1.2.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
+bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
@@ -310,4 +311,12 @@ use_repo(
     "org_golang_google_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_sys",
+)
+
+# Register windows_x86_64 after @platforms//host so cross-compiling Windows test
+# targets resolves @bazel_tools//tools/test:default_test_toolchain_type without
+# overriding Linux RBE (--extra_execution_platforms) or local host execution.
+register_execution_platforms(
+    "@platforms//host",
+    "//platforms:windows_x86_64",
 )

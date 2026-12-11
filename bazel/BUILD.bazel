@@ -3,6 +3,12 @@
 # gazelle:ignore
 
 load("//bazel:protoc.bzl", "protoc_include_dir")
+load(
+    "//bazel:windows_guest.bzl",
+    "windows_guest_clippy",
+    "windows_guest_filegroup",
+    "windows_guest_genrule",
+)
 
 alias(
     name = "protoc",
@@ -19,5 +25,59 @@ alias(
 protoc_include_dir(
     name = "protoc_include_dir",
     srcs = ["@protoc_linux_x86_64//:includes"],
+    visibility = ["//visibility:public"],
+)
+
+_WINDOWS_GUEST_TARGETS = [
+    "//crates/l10_foundation/windows/vsock:lib",
+    "//crates/l10_foundation/windows/vsock:unit_test",
+    "//crates/l40_api/spaced/guest/server:integration_it",
+    "//crates/l40_api/spaced/guest/server:integration_worker_subprocess",
+    "//crates/l40_api/spaced/guest/server:integration_worker_telemetry",
+    "//crates/l40_api/spaced/guest/server:lib",
+    "//crates/l40_api/spaced/guest/server:unit_test",
+    "//crates/l40_api/spaced/guest/update:lib",
+    "//crates/l40_api/spaced/guest/update:unit_test",
+    "//crates/l50_app/spaced/guest/cli:spaced",
+    "//crates/l50_app/spaced/guest/cli:spaced_test",
+    "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    "//crates/l50_app/spaced/guest/svc:spaced-svc_test",
+]
+
+windows_guest_filegroup(
+    name = "windows_guest_all",
+    testonly = True,
+    srcs = _WINDOWS_GUEST_TARGETS,
+    visibility = ["//visibility:public"],
+)
+
+windows_guest_clippy(
+    name = "windows_guest_clippy",
+    testonly = True,
+    visibility = ["//visibility:public"],
+    deps = _WINDOWS_GUEST_TARGETS,
+)
+
+windows_guest_genrule(
+    name = "windows_guest_tests",
+    testonly = True,
+    srcs = [
+        "//crates/l10_foundation/windows/vsock:unit_test",
+        "//crates/l40_api/spaced/guest/server:unit_test",
+        "//crates/l40_api/spaced/guest/update:unit_test",
+        "//crates/l50_app/spaced/guest/cli:spaced_test",
+    ],
+    outs = [
+        "windows-guest-tests/spaced-cli-test.exe",
+        "windows-guest-tests/spaced-guest-server-unit-test.exe",
+        "windows-guest-tests/spaced-guest-update-unit-test.exe",
+        "windows-guest-tests/windows-vsock-unit-test.exe",
+    ],
+    cmd = "\n".join([
+        "cp $(execpath //crates/l40_api/spaced/guest/server:unit_test) $(execpath windows-guest-tests/spaced-guest-server-unit-test.exe)",
+        "cp $(execpath //crates/l10_foundation/windows/vsock:unit_test) $(execpath windows-guest-tests/windows-vsock-unit-test.exe)",
+        "cp $(execpath //crates/l40_api/spaced/guest/update:unit_test) $(execpath windows-guest-tests/spaced-guest-update-unit-test.exe)",
+        "cp $(execpath //crates/l50_app/spaced/guest/cli:spaced_test) $(execpath windows-guest-tests/spaced-cli-test.exe)",
+    ]),
     visibility = ["//visibility:public"],
 )

@@ -22,13 +22,18 @@ platform(
         constraint_values = [
             "@platforms//cpu:" + cpu,
             "@platforms//os:" + os,
-        ],
+        ] + extra,
     )
-    for name, cpu, os in [
-        ("linux_x86_64", "x86_64", "linux"),
-        ("linux_aarch64", "aarch64", "linux"),
-        ("macos_x86_64", "x86_64", "osx"),
-        ("macos_aarch64", "aarch64", "osx"),
-        ("windows_x86_64", "x86_64", "windows"),
+    for name, cpu, os, extra in [
+        ("linux_x86_64", "x86_64", "linux", []),
+        ("linux_aarch64", "aarch64", "linux", []),
+        ("macos_x86_64", "x86_64", "osx", []),
+        ("macos_aarch64", "aarch64", "osx", []),
+        (
+            "windows_x86_64",
+            "x86_64",
+            "windows",
+            ["@llvm//constraints/windows/abi:msvc"],
+        ),
     ]
 ]
