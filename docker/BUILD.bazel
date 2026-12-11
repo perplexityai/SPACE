@@ -1,10 +1,10 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
-load("@rules_oci//oci:defs.bzl", "oci_image")
+load("@container_structure_test//:defs.bzl", "container_structure_test")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:oci.bzl", "guest_update_catalog_dir")
-load("//bazel:python_oci.bzl", "python_runtime_files", "python_site_packages_files")
 
 _LINUX_AMD64_ONLY = [
     "@platforms//os:linux",
@@ -106,21 +106,10 @@ pkg_tar(
     strip_prefix = "/",
 )
 
-python_runtime_files(
-    name = "api_smoke_python_runtime_files",
-    prefix = "/space/smoke/venv",
-)
-
-pkg_tar(
-    name = "api_smoke_python_runtime_layer",
-    srcs = [":api_smoke_python_runtime_files"],
-    symlinks = {
-        "/usr/local/bin/python3": "/space/smoke/venv/bin/python3",
-    },
-)
-
-python_site_packages_files(
-    name = "api_smoke_site_packages_files",
+py_binary(
+    name = "space_cluster_smoke",
+    srcs = ["//scripts:space-cluster-smoke.py"],
+    main = "//scripts:space-cluster-smoke.py",
     deps = [
         "@pip//boto3",
         "@pip//e2b",
@@ -138,16 +127,17 @@ python_site_packages_files(
 )
 
 pkg_tar(
-    name = "api_smoke_site_packages_layer",
-    srcs = [":api_smoke_site_packages_files"],
-    package_dir = "/space/smoke/venv/lib/python3.11/site-packages",
+    name = "api_smoke_runner_layer",
+    srcs = [":space_cluster_smoke"],
+    include_runfiles = True,
+    package_dir = "/space/smoke/bin",
 )
 
 oci_image(
     name = "api_image",
     base = "@oci_debian_bookworm_slim",
     env = {
-        "PATH": "/space/smoke/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": "/space/smoke/bin:/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     },
     exposed_ports = ["8080/tcp"],
     labels = ":api_image_labels",
@@ -155,8 +145,7 @@ oci_image(
     tars = [
         ":api_bins_layer",
         ":api_scripts_layer",
-        ":api_smoke_python_runtime_layer",
-        ":api_smoke_site_packages_layer",
+        ":api_smoke_runner_layer",
         ":api_smoke_suites_layer",
         ":ca_certificates_layer",
         ":etc_build_git_sha_layer",
@@ -438,10 +427,20 @@ oci_image(
 # 6. space-rollout-mng
 # ---------------------------------------------------------------------------
 
-pkg_tar(
-    name = "rollout_mng_script_layer",
+py_binary(
+    name = "space_rollout_mng",
     srcs = ["//scripts:space-rollout-mng.py"],
-    mode = "0755",
+    main = "//scripts:space-rollout-mng.py",
+    deps = [
+        "@pip//boto3",
+        "@pip//requests",
+    ],
+)
+
+pkg_tar(
+    name = "rollout_mng_py_layer",
+    srcs = [":space_rollout_mng"],
+    include_runfiles = True,
     package_dir = "/opt/space/bin",
 )
 
@@ -452,30 +451,10 @@ pkg_tar(
     package_dir = "/usr/local/bin",
 )
 
-python_site_packages_files(
-    name = "rollout_mng_python_deps_files",
-    deps = [
-        "@pip//boto3",
-        "@pip//requests",
-    ],
-)
-
-pkg_tar(
-    name = "rollout_mng_python_deps_layer",
-    srcs = [":rollout_mng_python_deps_files"],
-    package_dir = "/opt/space/python/site-packages",
-)
-
 oci_image(
     name = "rollout_mng_image",
     base = "@oci_python_3_14_slim",
-    entrypoint = [
-        "python3",
-        "/opt/space/bin/space-rollout-mng.py",
-    ],
-    env = {
-        "PYTHONPATH": "/opt/space/python/site-packages",
-    },
+    entrypoint = ["/opt/space/bin/space_rollout_mng"],
     labels = {
         "org.opencontainers.image.description": "Two-MNG node rollout orchestrator for SPACE EKS clusters.",
         "org.opencontainers.image.title": "space-rollout-mng",
@@ -483,9 +462,8 @@ oci_image(
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
         ":ca_certificates_layer",
-        ":rollout_mng_script_layer",
+        ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
-        ":rollout_mng_python_deps_layer",
     ],
     user = "955:955",
     visibility = ["//visibility:public"],
@@ -493,7 +471,7 @@ oci_image(
 )
 
 # ---------------------------------------------------------------------------
-# Aggregate bundle target + structure verification test
+# Aggregate bundle target + container_structure_test targets (driver = "tar")
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -509,41 +487,38 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-py_test(
-    name = "image_structure_test",
-    size = "small",
-    srcs = ["image_structure_test.py"],
-    args = [
-        "--shim-bin",
-        "$(rootpath //shim:containerd-shim-space-v2)",
-        "--shim-sha256",
-        "$(rootpath //shim:containerd-shim-space-v2_sha256)",
-        "--api-image",
-        "$(rootpath :api_image)",
-        "--data-plane-image",
-        "$(rootpath :data_plane_image)",
-        "--cluster-controller-image",
-        "$(rootpath :cluster_controller_image)",
-        "--builder-bundle-image",
-        "$(rootpath :builder_bundle_image)",
-        "--builder-bundle-arch",
-    ] + select({
-        "@platforms//cpu:aarch64": ["arm64"],
-        "//conditions:default": ["amd64"],
-    }) + [
-        "--worker-image",
-        "$(rootpath :worker_image)",
-        "--rollout-mng-image",
-        "$(rootpath :rollout_mng_image)",
-    ],
-    data = [
-        ":api_image",
-        ":builder_bundle_image",
-        ":cluster_controller_image",
-        ":data_plane_image",
-        ":rollout_mng_image",
-        ":worker_image",
-        "//shim:containerd-shim-space-v2",
-        "//shim:containerd-shim-space-v2_sha256",
-    ],
-)
+[
+    (
+        oci_load(
+            name = name + "_load",
+            image = ":" + name,
+            repo_tags = ["space/{}:test".format(name)],
+        ),
+        filegroup(
+            name = name + "_tarball",
+            srcs = [":" + name + "_load"],
+            output_group = "tarball",
+        ),
+        container_structure_test(
+            name = name + "_test",
+            configs = [name + "_test.yaml"] + (select({
+                ":stamped": ["worker_image_release_test.yaml"],
+                "//conditions:default": [],
+            }) if name == "worker_image" else []),
+            driver = "tar",
+            image = ":" + name + "_tarball",
+            platform = select({
+                "@platforms//cpu:aarch64": "linux/arm64",
+                "//conditions:default": "linux/amd64",
+            }) if name == "builder_bundle_image" else "linux/amd64",
+        ),
+    )
+    for name in [
+        "api_image",
+        "builder_bundle_image",
+        "cluster_controller_image",
+        "data_plane_image",
+        "rollout_mng_image",
+        "worker_image",
+    ]
+]

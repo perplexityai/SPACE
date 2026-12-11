@@ -1,0 +1,54 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space"
+  user: "952:952"
+  exposedPorts: ["8080"]
+  envVars:
+    - key: "PATH"
+      value: "^/space/smoke/bin:"
+      isRegex: true
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-api"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space-api-svc"
+    path: "/space/bin/space-api-svc"
+    shouldExist: true
+  - name: "space-db-migrator"
+    path: "/space/bin/space-db-migrator"
+    shouldExist: true
+  - name: "space-template-publish"
+    path: "/space/bin/space-template-publish"
+    shouldExist: true
+  - name: "space-db-migrate.sh"
+    path: "/space/bin/space-db-migrate.sh"
+    shouldExist: true
+  - name: "space-db-bootstrap-roles.sh"
+    path: "/space/bin/space-db-bootstrap-roles.sh"
+    shouldExist: true
+  - name: "space-db-provision.sh"
+    path: "/space/bin/space-db-provision.sh"
+    shouldExist: true
+  - name: "space_cluster_smoke"
+    path: "/space/smoke/bin/space_cluster_smoke"
+    shouldExist: true
+  - name: "smoke pyproject.toml"
+    path: "/space/smoke/suites/pyproject.toml"
+    shouldExist: true
+  - name: "smoke script"
+    path: "/space/smoke/suites/scripts/space-cluster-smoke.py"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

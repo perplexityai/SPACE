@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("@rules_python//python:defs.bzl", "py_test")
 
 # gazelle:prefix github.com/perplexityai/SPACE/shim
 # gazelle:proto disable_global
@@ -141,6 +142,22 @@ genrule(
     cmd = "digest=$$($(COREUTILS_BIN) sha256sum $< | $(COREUTILS_BIN) cut -d ' ' -f1) && $(COREUTILS_BIN) printf '%s  %s\\n' \"$$digest\" containerd-shim-space-v2 > $@",
     toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
     visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "shim_elf_test",
+    size = "small",
+    srcs = ["shim_elf_test.py"],
+    args = [
+        "--shim-bin",
+        "$(rootpath :containerd-shim-space-v2)",
+        "--shim-sha256",
+        "$(rootpath :containerd-shim-space-v2_sha256)",
+    ],
+    data = [
+        ":containerd-shim-space-v2",
+        ":containerd-shim-space-v2_sha256",
+    ],
 )
 
 go_test(

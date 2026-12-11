@@ -1,0 +1,26 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-buildmgr-bundle"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space-buildmgr"
+    path: "/bundle/space/bin/space-buildmgr"
+    shouldExist: true
+  - name: "space-tmplmgr"
+    path: "/bundle/space/bin/space-tmplmgr"
+    shouldExist: true
+  - name: "space-db-migrator"
+    path: "/bundle/space/bin/space-db-migrator"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/bundle/space/etc/build-git-sha"
+    shouldExist: true
