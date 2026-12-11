@@ -1,0 +1,71 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/files.rs",
+        "src/lib.rs",
+        "src/stage.rs",
+        "src/windows.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/spaced/update:lib": "pplx_space_spaced_update",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_update",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/spaced/update:lib",
+        "@crates//:aws-lc-rs-1.18.1",
+        "@crates//:libc-0.2.189",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:windows": ["@crates//:windows-sys-0.61.2"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/files.rs",
+        "src/lib.rs",
+        "src/stage.rs",
+        "src/stage/tests.rs",
+        "src/tests.rs",
+        "src/windows.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
+        "//crates/l20_domain/spaced/update:lib": "pplx_space_spaced_update",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_update",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/cpu/arch:lib",
+        "//crates/l20_domain/spaced/update:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:aws-lc-rs-1.18.1",
+        "@crates//:libc-0.2.189",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:windows": ["@crates//:windows-sys-0.61.2"],
+        "//conditions:default": [],
+    }),
+)

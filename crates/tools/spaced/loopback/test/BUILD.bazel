@@ -1,0 +1,48 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "spaced-loopback-test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+    },
+    crate_name = "spaced_loopback_test",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/l40_api/spaced/guest/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:nix-0.31.3",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+        "@crates//:tracing-subscriber-0.3.23",
+    ],
+)
+
+rust_test(
+    name = "spaced-loopback-test_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+    },
+    crate_name = "spaced_loopback_test",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/l40_api/spaced/guest/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:nix-0.31.3",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+        "@crates//:tracing-subscriber-0.3.23",
+    ],
+)

@@ -1,17 +1,68 @@
-load("@gazelle//:def.bzl", "gazelle")
+load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
 
 # gazelle:exclude .cache
+# gazelle:exclude .venv
+# gazelle:exclude fuzz
+# gazelle:exclude infra
+# gazelle:exclude scripts
 # gazelle:exclude target
-# gazelle:exclude ui
-# gazelle:exclude docs
+# gazelle:exclude ui/node_modules
+# gazelle:rust_edition 2024
+# gazelle:rust_crate_catalog bazel/crates_catalog.json
+# gazelle:rust_visibility //visibility:public
+# gazelle:resolve rs windows_sys @crates//:windows-sys-0.61.2
+
+gazelle_binary(
+    name = "gazelle_bin",
+    languages = [
+        "@gazelle//language/go",
+        "@gazelle_rs//rs",
+    ],
+)
 
 gazelle(
     name = "gazelle",
-    args = ["shim"],
+    gazelle = ":gazelle_bin",
 )
 
 exports_files([
+    "ARCHITECTURE.toml",
     "Cargo.lock",
     "Cargo.toml",
+    "architecture-baseline.toml",
+    "infra/space/identity/node-identities.sh",
     "rust-toolchain.toml",
+    "scripts/bootstrap-templates.sh",
+    "scripts/build/agent-bundle.py",
+    "templates/firecracker/seed/rootfs-builder.sh",
 ])
+
+filegroup(
+    name = "bundled_recipes",
+    srcs = glob(["templates/*/recipes/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "db_inputs",
+    srcs = glob(["db/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "firecracker_recipes",
+    srcs = glob(["templates/firecracker/recipes/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "nftables_inputs",
+    srcs = glob(["docker/space/nftables/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "proto_inputs",
+    srcs = glob(["proto/**"]),
+    visibility = ["//visibility:public"],
+)

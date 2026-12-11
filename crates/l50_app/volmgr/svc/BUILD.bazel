@@ -1,0 +1,112 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-volmgr-svc",
+    srcs = [
+        "src/credential_probe.rs",
+        "src/main.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/client:lib": "pplx_space_credmgr_client",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_volmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/credmgr/client:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/volmgr/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+rust_test(
+    name = "space-volmgr-svc_test",
+    srcs = [
+        "src/credential_probe.rs",
+        "src/credential_probe/tests.rs",
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/client:lib": "pplx_space_credmgr_client",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_volmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/credmgr/client:lib",
+        "//crates/l40_api/service/host:lib",
+        "//crates/l40_api/volmgr/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+rust_test(
+    name = "integration_startup_config",
+    srcs = ["tests/startup_config.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/client:lib": "pplx_space_credmgr_client",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+        "//crates/l40_api/volmgr/server:lib": "pplx_space_volmgr",
+    },
+    compile_data = [":space-volmgr-svc"],
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "startup_config",
+    crate_root = "tests/startup_config.rs",
+    data = [":space-volmgr-svc"],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_BIN_EXE_space-volmgr-svc": "$(rootpath :space-volmgr-svc)",
+    },
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+)

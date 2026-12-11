@@ -1,0 +1,68 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-internal-api-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/internal/api/server:lib": "pplx_space_internal_api_server",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "k8s",
+        "otel",
+    ],
+    crate_name = "space_internal_api_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/internal/api/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "space-internal-api-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/internal/api/server:lib": "pplx_space_internal_api_server",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "k8s",
+        "otel",
+    ],
+    crate_name = "space_internal_api_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/internal/api/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
+)

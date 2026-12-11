@@ -1,0 +1,61 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/process_signals.rs",
+        "src/spawn.rs",
+        "src/spawn/linux.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_host_command",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:rustix-1.1.6",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/process_signals.rs",
+        "src/process_signals/tests.rs",
+        "src/spawn.rs",
+        "src/spawn/linux.rs",
+        "src/tests.rs",
+    ],
+    args = ["--test-threads=1"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_host_command",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:rustix-1.1.6",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
+)

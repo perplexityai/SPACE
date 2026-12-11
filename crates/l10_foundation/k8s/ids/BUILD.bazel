@@ -1,0 +1,56 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/label.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_k8s_ids",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/codec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/label.rs",
+        "src/label/tests.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_k8s_ids",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/codec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

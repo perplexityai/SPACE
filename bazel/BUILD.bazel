@@ -1,0 +1,19 @@
+load("//bazel:protoc.bzl", "protoc_include_dir")
+
+alias(
+    name = "protoc",
+    actual = "@protoc_linux_x86_64//:bin/protoc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_includes",
+    actual = "@protoc_linux_x86_64//:includes",
+    visibility = ["//visibility:public"],
+)
+
+protoc_include_dir(
+    name = "protoc_include_dir",
+    srcs = ["@protoc_linux_x86_64//:includes"],
+    visibility = ["//visibility:public"],
+)

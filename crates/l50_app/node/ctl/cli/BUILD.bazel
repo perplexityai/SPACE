@@ -1,0 +1,60 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-nodectl",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+    },
+    crate_name = "space_nodectl",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l20_domain/host/layout:lib",  # keep
+        "//crates/l40_api/node/api/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:jiff-0.2.37",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+rust_test(
+    name = "space-nodectl_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+    },
+    crate_name = "space_nodectl",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l20_domain/host/layout:lib",  # keep
+        "//crates/l40_api/node/api/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:jiff-0.2.37",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)

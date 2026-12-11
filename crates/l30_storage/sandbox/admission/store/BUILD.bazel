@@ -1,0 +1,88 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/activation.rs",
+        "src/concurrency.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/live_pending.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/sandbox/admission/model:lib": "pplx_space_sandbox_admission_model",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    compile_data = ["src/live_pending.lua"],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_sandbox_admission_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/redis/limiter:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/sandbox/admission/model:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:deadpool-redis-0.23.1",
+        "@crates//:redis-1.7.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/activation.rs",
+        "src/concurrency.rs",
+        "src/concurrency/tests.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/live_pending.rs",
+        "src/live_pending/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/sandbox/admission/model:lib": "pplx_space_sandbox_admission_model",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    compile_data = ["src/live_pending.lua"],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_sandbox_admission_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = [
+        "service-postgres",
+        "service-redis",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/redis/limiter:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/sandbox/admission/model:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:deadpool-redis-0.23.1",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:redis-1.7.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)

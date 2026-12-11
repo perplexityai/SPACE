@@ -1,0 +1,101 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-buildmgr",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
+        "//crates/l40_api/build/mgr/engine:lib": "pplx_space_build_mgr",
+    },
+    crate_name = "space_buildmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l40_api/build/mgr/client:lib",
+        "//crates/l40_api/build/mgr/engine:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+    ],
+)
+
+rust_test(
+    name = "space-buildmgr_test",
+    srcs = [
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
+        "//crates/l40_api/build/mgr/engine:lib": "pplx_space_build_mgr",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+    },
+    crate_name = "space_buildmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l40_api/build/mgr/client:lib",
+        "//crates/l40_api/build/mgr/engine:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+    ],
+)
+
+rust_test(
+    name = "integration_system_publication",
+    srcs = ["tests/system_publication.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
+        "//crates/l40_api/build/mgr/engine:lib": "pplx_space_build_mgr",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+    },
+    compile_data = [":space-buildmgr"],
+    crate_name = "system_publication",
+    crate_root = "tests/system_publication.rs",
+    data = [":space-buildmgr"],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_BIN_EXE_space-buildmgr": "$(rootpath :space-buildmgr)",
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    tags = ["external"],
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l40_api/build/mgr/client:lib",
+        "//crates/l40_api/node/api/client:lib",
+        "@crates//:axum-0.8.9",
+        "@crates//:http-body-util-0.1.5",
+        "@crates//:hyper-1.11.1",
+        "@crates//:prost-0.14.4",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+    ],
+)

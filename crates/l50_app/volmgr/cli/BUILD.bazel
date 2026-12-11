@@ -1,0 +1,44 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-volmgr",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
+    },
+    crate_name = "space_volmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l40_api/volmgr/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+rust_test(
+    name = "space-volmgr_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
+    },
+    crate_name = "space_volmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l40_api/volmgr/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)

@@ -1,0 +1,42 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/lease.rs",
+        "src/lib.rs",
+        "src/operator.rs",
+        "src/outcome.rs",
+        "src/phase.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_rollout_queue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:uuid-1.26.1"],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lease.rs",
+        "src/lease/tests.rs",
+        "src/lib.rs",
+        "src/operator.rs",
+        "src/operator/tests.rs",
+        "src/outcome.rs",
+        "src/phase.rs",
+        "src/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_rollout_queue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)

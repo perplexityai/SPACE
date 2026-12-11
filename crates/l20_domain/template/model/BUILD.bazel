@@ -1,0 +1,120 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/build.rs",
+        "src/cache_partition.rs",
+        "src/desired_state.rs",
+        "src/digest.rs",
+        "src/identity.rs",
+        "src/lib.rs",
+        "src/received_uuid.rs",
+        "src/reference.rs",
+        "src/system.rs",
+        "src/visibility.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_template_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/build.rs",
+        "src/build/tests.rs",
+        "src/cache_partition.rs",
+        "src/cache_partition/tests.rs",
+        "src/desired_state.rs",
+        "src/digest.rs",
+        "src/digest/tests.rs",
+        "src/identity.rs",
+        "src/identity/tests.rs",
+        "src/lib.rs",
+        "src/received_uuid.rs",
+        "src/received_uuid/tests.rs",
+        "src/reference.rs",
+        "src/reference/tests.rs",
+        "src/system.rs",
+        "src/system/tests.rs",
+        "src/visibility.rs",
+        "src/visibility/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_template_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+rust_binary(
+    name = "example_sample_template_registry",
+    srcs = ["examples/sample_template_registry.rs"],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "sample_template_registry",
+    crate_root = "examples/sample_template_registry.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/execution/spec:lib",
+    ],
+)

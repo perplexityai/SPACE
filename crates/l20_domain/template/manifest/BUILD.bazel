@@ -1,0 +1,71 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/manifest.rs",
+        "src/metadata.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_manifest",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/execution/spec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/manifest.rs",
+        "src/manifest/tests.rs",
+        "src/metadata.rs",
+        "src/metadata/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_manifest",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/cpu/arch:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "integration_template_manifest_api",
+    srcs = ["tests/template_manifest_api.rs"],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+    },
+    crate_features = ["default"],
+    crate_name = "template_manifest_api",
+    crate_root = "tests/template_manifest_api.rs",
+    edition = "2024",
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+    deps = [":lib"],
+)

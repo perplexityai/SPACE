@@ -1,0 +1,125 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/guest/protocol",
+        "CARGO_WORKSPACE_DIR": "../../../../../",
+        "PROTOC": "$(execpath //bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_protocol_build_script",
+    data = [
+        "Cargo.toml",
+        "//:proto_inputs",
+        "//bazel:protoc_include_dir",
+        "//bazel:protoc_includes",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    tools = ["//bazel:protoc"],
+    version = "0.8.2",
+    deps = [
+        "//crates/l10_foundation/common/proto/build:lib",
+        "//crates/l10_foundation/spaced/build:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/admission_queue.rs",
+        "src/filesystem_limits.rs",
+        "src/lib.rs",
+        "src/platform.rs",
+        "src/process_limits.rs",
+        "src/update.rs",
+        "src/validate.rs",
+        "src/wire.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/spaced/update:lib": "pplx_space_spaced_update",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/pii:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/spaced/update:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
+        "@crates//:semver-1.0.28",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+        "@crates//:zeroize-1.9.0",  # keep
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/admission_queue.rs",
+        "src/filesystem_limits.rs",
+        "src/lib.rs",
+        "src/platform.rs",
+        "src/platform/tests.rs",
+        "src/process_limits.rs",
+        "src/tests.rs",
+        "src/update.rs",
+        "src/validate.rs",
+        "src/validate/tests.rs",
+        "src/wire.rs",
+        "src/wire/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/spaced/update:lib": "pplx_space_spaced_update",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/guest/protocol",
+    },
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.8.2",
+    },
+    version = "0.8.2",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l10_foundation/pii:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/spaced/update:lib",
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:prost-types-0.14.4",  # keep
+        "@crates//:semver-1.0.28",
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+        "@crates//:zeroize-1.9.0",  # keep
+    ],
+)

@@ -1,0 +1,45 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_rpc_status",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_rpc_status",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:tonic-0.14.6",
+    ],
+)

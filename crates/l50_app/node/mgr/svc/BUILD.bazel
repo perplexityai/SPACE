@@ -1,0 +1,60 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-nodemgr-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_nodemgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/node/mgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)
+
+rust_test(
+    name = "space-nodemgr-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_nodemgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l40_api/node/mgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)

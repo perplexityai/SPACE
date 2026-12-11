@@ -1,0 +1,75 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/baselines.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/migration/checksums:lib": "pplx_space_migration_checksums",
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sqlite",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/l10_foundation/sqlite",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/migration/checksums:lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "@crates//:hex-0.4.3",  # keep
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/baselines.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/migration/checksums:lib": "pplx_space_migration_checksums",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sqlite",
+    crate_root = "src/lib.rs",
+    data = ["//:db_inputs"],
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l10_foundation/sqlite",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/l10_foundation/sqlite",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/migration/checksums:lib",
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:hex-0.4.3",  # keep
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:tracing-subscriber-0.3.23",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix-0.31.3"],
+        "//conditions:default": [],
+    }),
+)

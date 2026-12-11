@@ -1,0 +1,62 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/s3.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/s3/http/client:lib": "pplx_space_s3_http_client",
+        "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
+    },
+    compile_data = ["README.md"],
+    crate_features = [
+        "default",
+        "s3",
+    ],
+    crate_name = "pplx_space_snapshot_storage",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/s3/http/client:lib",
+        "//crates/l20_domain/artifact/model:lib",
+        "@crates//:aws-sdk-s3-1.146.1",
+        "@crates//:aws-smithy-types-1.6.3",
+        "@crates//:aws-types-1.6.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/s3.rs",
+        "src/s3/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/s3/http/client:lib": "pplx_space_s3_http_client",
+        "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
+    },
+    compile_data = ["README.md"],
+    crate_features = [
+        "default",
+        "s3",
+    ],
+    crate_name = "pplx_space_snapshot_storage",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/s3/http/client:lib",
+        "//crates/l20_domain/artifact/model:lib",
+        "@crates//:aws-sdk-s3-1.146.1",
+        "@crates//:aws-smithy-types-1.6.3",
+        "@crates//:aws-types-1.6.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+    ],
+)

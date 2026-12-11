@@ -1,0 +1,63 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/transparent/proxy/socket:lib": "pplx_space_transparent_proxy_socket",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/gateway/protocol:lib": "pplx_space_net_gateway_protocol",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_net_gateway_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/transparent/proxy/socket:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/gateway/protocol:lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/transparent/proxy/socket:lib": "pplx_space_transparent_proxy_socket",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+        "//crates/l20_domain/net/gateway/protocol:lib": "pplx_space_net_gateway_protocol",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_net_gateway_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["no-remote-exec"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/transparent/proxy/socket:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l20_domain/net/common:lib",
+        "//crates/l20_domain/net/gateway/protocol:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)

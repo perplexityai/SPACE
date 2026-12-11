@@ -1,0 +1,44 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_runtime",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/guest/process:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_template_runtime",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/guest/process:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)

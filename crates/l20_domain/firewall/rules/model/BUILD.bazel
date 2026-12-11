@@ -1,0 +1,55 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/diff.rs",
+        "src/enrollment.rs",
+        "src/lib.rs",
+        "src/model.rs",
+        "src/shape.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_firewall_rules_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/diff.rs",
+        "src/diff/tests.rs",
+        "src/enrollment.rs",
+        "src/lib.rs",
+        "src/model.rs",
+        "src/model/tests.rs",
+        "src/shape.rs",
+        "src/test_fixtures.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_firewall_rules_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
+    ],
+)

@@ -1,0 +1,73 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/auth.rs",
+        "src/client_id.rs",
+        "src/federated_identity.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/job/id:lib": "pplx_space_job_id",
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l10_foundation/uuid/id:lib": "pplx_space_uuid_id",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_accounts",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/job/id:lib",
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l10_foundation/uuid/id:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/auth.rs",
+        "src/auth/tests.rs",
+        "src/client_id.rs",
+        "src/client_id/tests.rs",
+        "src/federated_identity.rs",
+        "src/federated_identity/tests.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/job/id:lib": "pplx_space_job_id",
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l10_foundation/uuid/id:lib": "pplx_space_uuid_id",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_accounts",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/job/id:lib",
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l10_foundation/uuid/id:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

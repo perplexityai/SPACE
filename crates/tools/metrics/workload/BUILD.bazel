@@ -1,0 +1,58 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "metrics_workload",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
+        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
+        "//crates/l40_api/sandbox/metrics:lib": "pplx_space_sandbox_metrics",
+        "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
+    },
+    crate_features = ["otlp-metrics"],
+    crate_name = "metrics_workload",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l20_domain/cluster/id:lib",
+        "//crates/l40_api/api:lib",
+        "//crates/l40_api/node/mgr/server:lib",
+        "//crates/l40_api/sandbox/metrics:lib",
+        "//crates/l40_api/sbx/mgr/server:lib",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "metrics_workload_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
+        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
+        "//crates/l40_api/sandbox/metrics:lib": "pplx_space_sandbox_metrics",
+        "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
+    },
+    crate_features = ["otlp-metrics"],
+    crate_name = "metrics_workload",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l20_domain/cluster/id:lib",
+        "//crates/l40_api/api:lib",
+        "//crates/l40_api/node/mgr/server:lib",
+        "//crates/l40_api/sandbox/metrics:lib",
+        "//crates/l40_api/sbx/mgr/server:lib",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

@@ -1,0 +1,69 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/archive.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    compile_data = [
+        "src/archive/INTEGRATION.md",
+        "src/archive/fixtures/SHA256SUMS",
+        "src/archive/fixtures/manifest-v1.bin",
+        "src/archive/fixtures/reconstruction.json",
+    ],
+    crate_name = "pplx_space_archive_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:aws-lc-rs-1.18.1",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/archive.rs",
+        "src/archive/tests.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    compile_data = [
+        "src/archive/INTEGRATION.md",
+        "src/archive/fixtures/SHA256SUMS",
+        "src/archive/fixtures/manifest-v1.bin",
+        "src/archive/fixtures/reconstruction.json",
+    ],
+    crate_name = "pplx_space_archive_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:aws-lc-rs-1.18.1",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)

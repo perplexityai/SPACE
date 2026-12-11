@@ -1,0 +1,46 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/heartbeat.rs",
+        "src/lib.rs",
+        "src/shutdown.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_service_lifecycle",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/heartbeat.rs",
+        "src/heartbeat/tests.rs",
+        "src/lib.rs",
+        "src/shutdown.rs",
+        "src/shutdown/tests.rs",
+        "src/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_service_lifecycle",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+    ],
+)

@@ -1,0 +1,64 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "spaced-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+        "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "spaced_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l40_api/spaced/guest/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": ["//crates/l40_api/spaced/guest/update:lib"],
+        "@platforms//os:windows": [
+            "//crates/l40_api/spaced/guest/update:lib",
+            "@crates//:tracing-subscriber-0.3.23",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "spaced-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+        "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "spaced_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l40_api/spaced/guest/server:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": ["//crates/l40_api/spaced/guest/update:lib"],
+        "@platforms//os:windows": [
+            "//crates/l40_api/spaced/guest/update:lib",
+            "@crates//:tracing-subscriber-0.3.23",
+        ],
+        "//conditions:default": [],
+    }),
+)

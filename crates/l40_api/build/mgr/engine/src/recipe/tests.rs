@@ -73,9 +73,11 @@ const KERNEL_DIGEST: &str =
 
 #[fixture]
 fn oci_python_smoke_recipe() -> TomlRecipe {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../..")
-        .join("templates/firecracker/recipes/oci-python-smoke.toml");
+    let path = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
+    )
+    .join("../../../../..")
+    .join("templates/firecracker/recipes/oci-python-smoke.toml");
     TomlRecipe::from_file(path.to_str().expect("UTF-8 recipe path"))
         .expect("OCI Python smoke recipe should parse")
 }
@@ -170,9 +172,11 @@ release = "questing"
 /// inventory before a template built from it can cold-boot.
 #[test]
 fn ordinary_seed_recipe_pins_the_bpf_guest_kernel() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../..")
-        .join("templates/firecracker/recipes/seed.toml");
+    let path = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
+    )
+    .join("../../../../..")
+    .join("templates/firecracker/recipes/seed.toml");
     let recipe = TomlRecipe::from_file(path.to_str().expect("UTF-8 recipe path"))
         .expect("seed recipe should parse")
         .try_into_proto(None, &mut |_index, _source| {
@@ -707,10 +711,12 @@ fn step_key_guard_reports_an_unusable_type() {
 
 #[test]
 fn bundled_recipe_steps_use_only_known_keys() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../..")
-        .canonicalize()
-        .expect("repo root should resolve");
+    let repo_root = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
+    )
+    .join("../../../../..")
+    .canonicalize()
+    .expect("repo root should resolve");
     let mut unknown = Vec::new();
     let mut checked = 0usize;
     for path in bundled_recipe_paths(&repo_root) {
@@ -753,10 +759,12 @@ fn bundled_recipe_steps_use_only_known_keys() {
 /// someone remembers to extend it. Every guard reads this so a change to what
 /// counts as a recipe cannot make one of them diverge from the others.
 fn bundled_recipes() -> Vec<(std::path::PathBuf, TomlRecipe)> {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../..")
-        .canonicalize()
-        .expect("repo root should resolve");
+    let repo_root = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set"),
+    )
+    .join("../../../../..")
+    .canonicalize()
+    .expect("repo root should resolve");
     let mut recipes: Vec<_> = bundled_recipe_paths(&repo_root)
         .into_iter()
         .map(|path| {

@@ -1,0 +1,38 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = [
+        "default",
+        "postgres",
+        "sqlite",
+    ],
+    crate_name = "pplx_space_sql_codec",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:sqlx-0.9.0",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = ["src/lib.rs"],
+    crate_features = [
+        "default",
+        "postgres",
+        "sqlite",
+    ],
+    crate_name = "pplx_space_sql_codec",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:sqlx-0.9.0",
+    ],
+)

@@ -1,0 +1,71 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/certifications.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_runtime_environment_catalog_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/certifications.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l30_storage/node/test/fixtures:lib": "pplx_space_node_test_fixtures",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_runtime_environment_catalog_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l30_storage/node/test/fixtures:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+    ],
+)

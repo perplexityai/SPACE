@@ -1,0 +1,72 @@
+load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/net/gateway/protocol",
+        "CARGO_WORKSPACE_DIR": "../../../../../",
+        "PROTOC": "$(execpath //bazel:protoc)",
+        "PROTOC_INCLUDE": "$(execpath //bazel:protoc_include_dir)",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_net_gateway_protocol_build_script",
+    data = [
+        "Cargo.toml",
+        "//:proto_inputs",
+        "//bazel:protoc_include_dir",
+        "//bazel:protoc_includes",
+    ],
+    edition = "2024",
+    tools = ["//bazel:protoc"],
+    deps = [
+        "//crates/l10_foundation/common/proto/build:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_net_gateway_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l20_domain/net/common:lib",  # keep
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_net_gateway_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l20_domain/net/gateway/protocol",
+    },
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",  # keep
+        "//crates/l20_domain/net/common:lib",  # keep
+        "@crates//:prost-0.14.4",  # keep
+        "@crates//:tonic-0.14.6",  # keep
+        "@crates//:tonic-prost-0.14.6",  # keep
+    ],
+)

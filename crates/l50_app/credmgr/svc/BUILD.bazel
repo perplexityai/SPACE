@@ -1,0 +1,92 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_binary(
+    name = "space-credmgr-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/server:lib": "pplx_space_credmgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_credmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/credmgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)
+
+rust_test(
+    name = "space-credmgr-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/server:lib": "pplx_space_credmgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "space_credmgr_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/credmgr/server:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+    ],
+)
+
+rust_test(
+    name = "integration_peer_check_mode_gate",
+    srcs = ["tests/peer_check_mode_gate.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l10_foundation/tokio/runtime:lib": "pplx_space_tokio_runtime",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/credmgr/server:lib": "pplx_space_credmgr",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    compile_data = [":space-credmgr-svc"],
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "otel",
+    ],
+    crate_name = "peer_check_mode_gate",
+    crate_root = "tests/peer_check_mode_gate.rs",
+    data = [":space-credmgr-svc"],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_BIN_EXE_space-credmgr-svc": "$(rootpath :space-credmgr-svc)",
+    },
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+)

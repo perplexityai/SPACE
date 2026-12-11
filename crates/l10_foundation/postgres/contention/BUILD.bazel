@@ -1,0 +1,37 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_postgres_contention",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:sqlx-0.9.0"],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_postgres_contention",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)

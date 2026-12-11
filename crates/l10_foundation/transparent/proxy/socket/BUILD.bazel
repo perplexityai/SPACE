@@ -1,0 +1,43 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/other.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_transparent_proxy_socket",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix-0.31.3"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/linux.rs",
+        "src/linux/tests.rs",
+        "src/other.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_transparent_proxy_socket",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:nix-0.31.3"],
+        "//conditions:default": [],
+    }),
+)

@@ -1,0 +1,72 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/error.rs",
+        "src/json.rs",
+        "src/lib.rs",
+        "src/metrics.rs",
+        "src/request_id.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l10_foundation/request/id:lib": "pplx_space_request_id",
+        "//crates/l20_domain/public/api:lib": "pplx_space_public_api",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_public_api_http",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l10_foundation/request/id:lib",
+        "//crates/l20_domain/public/api:lib",
+        "@crates//:axum-0.8.9",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:serde_path_to_error-0.1.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/error.rs",
+        "src/error/tests.rs",
+        "src/json.rs",
+        "src/json/tests.rs",
+        "src/lib.rs",
+        "src/metrics.rs",
+        "src/request_id.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l10_foundation/request/id:lib": "pplx_space_request_id",
+        "//crates/l20_domain/public/api:lib": "pplx_space_public_api",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_public_api_http",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l10_foundation/request/id:lib",
+        "//crates/l20_domain/public/api:lib",
+        "@crates//:axum-0.8.9",
+        "@crates//:http-body-util-0.1.5",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:serde_path_to_error-0.1.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tower-0.5.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)

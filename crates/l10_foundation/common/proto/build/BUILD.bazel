@@ -1,0 +1,34 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_common_proto_build",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:prost-0.14.4",
+        "@crates//:prost-types-0.14.4",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = ["src/lib.rs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_common_proto_build",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:prost-0.14.4",
+        "@crates//:prost-types-0.14.4",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-prost-build-0.14.6",
+    ],
+)

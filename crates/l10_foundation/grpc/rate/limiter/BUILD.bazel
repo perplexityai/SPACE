@@ -1,0 +1,60 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/grpc/metrics:lib": "pplx_space_grpc_metrics",
+        "//crates/l10_foundation/uds/peer/auth:lib": "pplx_space_uds_peer_auth",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_grpc_rate_limiter",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/grpc/metrics:lib",
+        "//crates/l10_foundation/uds/peer/auth:lib",
+        "@crates//:bytes-1.12.1",
+        "@crates//:http-1.5.0",
+        "@crates//:http-body-1.1.0",
+        "@crates//:pin-project-lite-0.2.17",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/grpc/metrics:lib": "pplx_space_grpc_metrics",
+        "//crates/l10_foundation/uds/peer/auth:lib": "pplx_space_uds_peer_auth",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_grpc_rate_limiter",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/grpc/metrics:lib",
+        "//crates/l10_foundation/uds/peer/auth:lib",
+        "@crates//:bytes-1.12.1",
+        "@crates//:http-1.5.0",
+        "@crates//:http-body-1.1.0",
+        "@crates//:pin-project-lite-0.2.17",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

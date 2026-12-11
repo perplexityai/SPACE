@@ -1,0 +1,63 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = [
+        "src/exe.rs",
+        "src/lib.rs",
+        "src/metrics.rs",
+        "src/os/linux.rs",
+        "src/os/mod.rs",
+        "src/os/other.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_uds_peer_auth",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "@crates//:http-1.5.0",
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/exe.rs",
+        "src/exe/tests.rs",
+        "src/lib.rs",
+        "src/metrics.rs",
+        "src/os/linux.rs",
+        "src/os/linux/tests.rs",
+        "src/os/mod.rs",
+        "src/os/other.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_uds_peer_auth",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "@crates//:http-1.5.0",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tracing-0.1.44",
+        "@crates//:tracing-subscriber-0.3.23",
+    ],
+)

@@ -1,0 +1,104 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
+        "//crates/l10_foundation/systemd/watchdog:lib": "pplx_space_systemd_watchdog",
+        "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
+        "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
+    },
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "pplx_space_service_host",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
+        "//crates/l10_foundation/systemd/watchdog:lib",
+        "//crates/l20_domain/cluster/id:lib",
+        "//crates/l40_api/grpc/server:lib",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
+        "//crates/l10_foundation/systemd/watchdog:lib": "pplx_space_systemd_watchdog",
+        "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
+        "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
+    },
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "pplx_space_service_host",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
+        "//crates/l10_foundation/systemd/watchdog:lib",
+        "//crates/l20_domain/cluster/id:lib",
+        "//crates/l40_api/grpc/server:lib",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+rust_test(
+    name = "integration_logging_process",
+    srcs = ["tests/logging_process.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
+        "//crates/l10_foundation/systemd/watchdog:lib": "pplx_space_systemd_watchdog",
+        "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
+        "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
+    },
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
+    crate_name = "logging_process",
+    crate_root = "tests/logging_process.rs",
+    edition = "2024",
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/observability:lib",
+        "//crates/l40_api/grpc/server:lib",
+        "@crates//:jiff-0.2.37",
+        "@crates//:log-0.4.34",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tracing-0.1.44",
+        "@crates//:tracing-subscriber-0.3.23",
+    ],
+)
