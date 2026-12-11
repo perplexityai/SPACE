@@ -1604,6 +1604,17 @@ impl SubstrateAdapter for Substrate {
             Inner::Kubernetes(substrate) => substrate.list_inventory_nodes(role_filter).await,
         }
     }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(s) => s.observe_or_fence_runtime_upgrade(req).await,
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(s) => s.observe_or_fence_runtime_upgrade(req).await,
+        }
+    }
 }
 
 /// `RuntimeClient::call`'s tests, which run it against a Direct `Substrate`.

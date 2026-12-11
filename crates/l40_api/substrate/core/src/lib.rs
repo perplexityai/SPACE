@@ -68,6 +68,7 @@ pub mod node_api_client;
 mod pool_claims;
 mod recovery_charge;
 pub mod runtime_upgrade;
+pub mod runtime_upgrade_dispatch;
 mod sandbox_state_probe;
 mod slot_headroom;
 mod unscheduled_backlog;
@@ -77,6 +78,7 @@ pub use local_artifact::*;
 pub use node_api_client::*;
 pub use pool_claims::*;
 pub use recovery_charge::*;
+pub use runtime_upgrade_dispatch::{ObserveRuntimeUpgradeRequest, WorkerRuntimeUpgradeObservation};
 pub use sandbox_state_probe::*;
 pub use slot_headroom::*;
 pub use unscheduled_backlog::*;
@@ -1758,6 +1760,13 @@ pub trait SubstrateAdapter: Send + Sync {
         &self,
         role_filter: Option<&str>,
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError>;
+
+    /// Observe or fence a persisted runtime upgrade dispatch on its pinned
+    /// worker after the execution's pod disappeared from the substrate.
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        request: runtime_upgrade_dispatch::ObserveRuntimeUpgradeRequest,
+    ) -> Result<runtime_upgrade_dispatch::WorkerRuntimeUpgradeObservation, SubstrateError>;
 }
 
 pub async fn delete_observed_execution_via_node_api<A>(

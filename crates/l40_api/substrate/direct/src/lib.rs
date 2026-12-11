@@ -112,6 +112,7 @@
 //! | Kubernetes-only state loops (drain, orphan, failed-row repair, node sync and others, listed in the cluster controller's `reconcilers.rs` module doc) | Not started on Direct (below) | ac-pplx | Those loops running for both substrates through the adapter |
 //! | Booting a create's required environment | [`SubstrateCapabilities::boots_required_environment`] is false: a Direct create names no environment, so its worker boots the legacy partition's build, so creates, placement and pools keep the release a tag or digest names rather than a twin | the-gigi-pplx | A Direct create that carries the required environment (`CreateRequest.required_environment`), with direct pools preferring the resolved release's partition |
 //! | Runtime-environment memory retirement (`memory_retired` / activation runtime upgrade) | [`SubstrateError::Unsupported`] from `DirectSubstrate::check_environment_memory_retirement`: `DirectSubstrate` doesn't run activation runtime-upgrade planning or restore-time memory drop, so `PUT /runtime-environments/{environment_ref}/memory` (`action: "retire"`) answers 501; `unretire` still clears an existing flag | the-gigi-pplx | Activation runtime-upgrade planning and restore-time memory drop in the core for both substrates |
+//! | Runtime upgrades (`observe_or_fence_runtime_upgrade`) | [`SubstrateError::Unsupported`] from `observe_or_fence_runtime_upgrade`: Direct does not yet dispatch activation runtime upgrades, record `sandbox_runtime_upgrade_dispatches`, or call `GetRuntimeUpgrade`/`AbandonRuntimeUpgrade` on workers | the-gigi-pplx | Direct activation runtime-upgrade dispatch and worker observation/abandonment over `node_direct.node_api_endpoint` |
 //! | Network-slot headroom (`Substrate::network_slot_headroom`) | Reads `Unknown(Unsupported)`, so the activation limiter's slot check (`SPACE_CLUSTER_ACTIVATION_ADMISSION_SLOT_CHECK_ENABLED`) admits every Direct cold create | ac-pplx | Slot capacity of registered nodes, read by an admission check that runs for both substrates |
 //! | Unscheduled-pod backlog (`Substrate::unscheduled_pod_backlog`) | Reads `Unknown(Unsupported)`: Direct launches VMs directly on registered nodes with no pod or `kube-scheduler` queue, so `SPACE_CLUSTER_ACTIVATION_ADMISSION_MAX_UNSCHEDULED_PODS` admits every Direct cold create (`backlog:unsupported`) | the-gigi-pplx | Core placement backlog accounting if Direct gains queued placement, or retiring the pod-queue check once pod-less hosting replaces per-sandbox pods |
 //! | Runtime upgrade of a stopped sandbox without starting it (`upgrade_stopped_runtime`) | `Unsupported`. Direct decides no runtime upgrades at all: its starts and restores run as recorded | the-gigi-pplx | The runtime-upgrade decision running for Direct, and a boot of the upgrade on the node holding the disk |
@@ -5108,6 +5109,16 @@ impl SubstrateAdapter for DirectSubstrate {
         // database is the source of truth, so the route should fall back to
         // its SQL query.
         Ok(None)
+    }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _req: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        let msg = "runtime-upgrade worker observation/fencing unsupported on direct substrate";
+        Err(SubstrateError::Unsupported {
+            message: msg.into(),
+        })
     }
 }
 
