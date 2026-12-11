@@ -2,8 +2,16 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
+load(
+    "//bazel:rust_suites.bzl",
+    "POSTGRES_BACKED_RUST_TESTS",
+    "PRIVILEGED_RUST_TESTS",
+    "REDIS_BACKED_RUST_TESTS",
+)
 load(
     "//bazel:windows_guest.bzl",
     "windows_guest_clippy",
@@ -12,8 +20,12 @@ load(
 )
 
 exports_files([
+    "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
+    "rust_suites.bzl",
+    "verify_kind_artifacts.py",
+    "verify_suite_parity.py",
 ])
 
 alias(
@@ -99,4 +111,122 @@ windows_guest_genrule(
         "cp $(execpath //crates/l50_app/spaced/guest/cli:spaced_test) $(execpath windows-guest-tests/spaced-cli-test.exe)",
     ]),
     visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Gateway traffic runner & wiring verification (`common-ci.yml` Gateway traffic)
+# ---------------------------------------------------------------------------
+
+sh_binary(
+    name = "gateway_traffic",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--gateway",
+        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rootpath //docker:build_git_sha)",
+    ],
+    data = [
+        "//:nftables_inputs",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "gateway_traffic_wiring_test",
+    size = "small",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--check-wiring",
+        "--gateway",
+        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rootpath //docker:build_git_sha)",
+        "--python",
+        "$(PYTHON3)",
+    ],
+    data = [
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+        "@rules_python//python:current_py_toolchain",
+    ],
+    toolchains = ["@rules_python//python:current_py_toolchain"],
+)
+
+sh_test(
+    name = "gateway_traffic_test",
+    size = "enormous",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--gateway",
+        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rootpath //docker:build_git_sha)",
+    ],
+    data = [
+        "//:nftables_inputs",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+    ],
+    tags = [
+        "local",
+        "no-remote",
+        "privileged",
+        "requires-network",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Service-backed and privileged Rust suites (`.config/nextest.toml` parity)
+# ---------------------------------------------------------------------------
+
+test_suite(
+    name = "postgres_backed_rust_tests",
+    tests = POSTGRES_BACKED_RUST_TESTS,
+)
+
+test_suite(
+    name = "redis_backed_rust_tests",
+    tests = REDIS_BACKED_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_rust_tests",
+    tests = PRIVILEGED_RUST_TESTS,
+)
+
+_PARITY_CARGO_TOMLS = sorted({
+    label.split(":", 1)[0] + ":Cargo.toml": None
+    for label in PRIVILEGED_RUST_TESTS + REDIS_BACKED_RUST_TESTS
+})
+
+py_test(
+    name = "suite_parity_test",
+    size = "small",
+    srcs = ["verify_suite_parity.py"],
+    args = [
+        "--nextest-toml",
+        "$(rootpath //:.config/nextest.toml)",
+        "--rust-suites-bzl",
+        "$(rootpath :rust_suites.bzl)",
+    ],
+    data = [
+        ":rust_suites.bzl",
+        "//:.config/nextest.toml",
+    ] + _PARITY_CARGO_TOMLS,
+    main = "verify_suite_parity.py",
 )

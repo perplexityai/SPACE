@@ -22,6 +22,7 @@
 exports_files(
     [
         ".cargo/config.toml",
+        ".config/nextest.toml",
         ".dockerignore",
         ".github/workflows/artifact-ci.yml",
         ".github/workflows/common-ci.yml",

@@ -4,6 +4,7 @@ load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary")
 
 exports_files(
@@ -53,6 +54,7 @@ expand_template(
         "{STABLE_GIT_SHA}",
         "",
     ],
+    visibility = ["//visibility:public"],
 )
 
 [
@@ -552,3 +554,89 @@ filegroup(
         "worker_image",
     ]
 ]
+
+# ---------------------------------------------------------------------------
+# Kind shared Rust artifacts producer (`docker/Dockerfile.rust-build-kind`)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "kind_rust_artifacts_layer",
+    srcs = [
+        "//crates/l50_app/api/svc:space-api-svc",
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
+        "//crates/l50_app/cluster/controller/svc:space-cluster-controller",
+        "//crates/l50_app/credmgr/svc:space-credmgr-svc",
+        "//crates/l50_app/data/plane/svc:space-data-plane-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/internal/api/svc:space-internal-api-svc",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/l50_app/node/api/svc:space-node-api-svc",
+        "//crates/l50_app/node/ctl/cli:space-nodectl",
+        "//crates/l50_app/node/ctl/svc:space-nodectl-svc",
+        "//crates/l50_app/node/mgr/svc:space-nodemgr-svc",
+        "//crates/l50_app/node/runtime/manager/cli:space-rtmgr",
+        "//crates/l50_app/node/runtime/manager/svc:space-rtmgr-svc",
+        "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+        "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
+        "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+        "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
+        "//crates/l50_app/template/publish:space-template-publish",
+        "//crates/l50_app/volmgr/cli:space-volmgr",
+        "//crates/l50_app/volmgr/svc:space-volmgr-svc",
+        "//crates/test_support/mock/branching/key/provider/svc:space-mock-branching-key-provider-svc",
+    ] + select({
+        "@platforms//cpu:aarch64": ["@grpc_health_probe_linux_arm64//file"],
+        "@platforms//cpu:x86_64": ["@grpc_health_probe_linux_amd64//file"],
+    }),
+    mode = "0755",
+    package_dir = "/artifacts/bin",
+)
+
+pkg_tar(
+    name = "kind_rust_artifacts_etc_layer",
+    srcs = [":runtime_supervisor_compatibility"],
+    mode = "0644",
+    package_dir = "/artifacts/etc",
+)
+
+oci_image(
+    name = "kind_rust_artifacts_image",
+    architecture = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "@platforms//cpu:x86_64": "amd64",
+    }),
+    labels = {
+        "org.opencontainers.image.description": "SPACE Rust build artifacts for the local kind stack: the union of every production artifact set from one build.",
+        "org.opencontainers.image.title": "space-rust-build-kind",
+        "space.pplx.net/kind-rust-build": "release",
+    },
+    os = "linux",
+    target_compatible_with = ["@platforms//os:linux"],
+    tars = [
+        ":kind_rust_artifacts_layer",
+        ":kind_rust_artifacts_etc_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+_py_test(
+    name = "kind_artifacts_test",
+    size = "small",
+    srcs = ["//bazel:verify_kind_artifacts.py"],
+    args = [
+        "--image",
+        "$(rootpath :kind_rust_artifacts_image)",
+        "--arch",
+    ] + select({
+        "@platforms//cpu:aarch64": ["arm64"],
+        "@platforms//cpu:x86_64": ["amd64"],
+    }),
+    data = [":kind_rust_artifacts_image"],
+    main = "//bazel:verify_kind_artifacts.py",
+    target_compatible_with = ["@platforms//os:linux"],
+)
