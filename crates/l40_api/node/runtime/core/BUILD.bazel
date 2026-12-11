@@ -1,5 +1,10 @@
 load("//bazel:rust.bzl", "space_cargo_build_script", "space_rust_library", "space_rust_test")
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],

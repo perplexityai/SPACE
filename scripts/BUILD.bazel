@@ -53,6 +53,18 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+filegroup(
+    name = "netgtw_traffic_srcs",
+    srcs = glob(
+        ["netgtw/**"],
+        exclude = [
+            "**/__pycache__/**",
+            "**/*.pyc",
+        ],
+    ),
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_binary(
     name = "env_contract_generator",
     srcs = ["generate-env-contract.rs"],

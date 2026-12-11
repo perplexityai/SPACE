@@ -1,6 +1,11 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+exports_files(
     ["src/service/template_apps/observe.sh"],
     visibility = ["//crates/l40_api/build/mgr/engine:__pkg__"],
 )

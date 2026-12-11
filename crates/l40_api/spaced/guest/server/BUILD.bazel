@@ -1,5 +1,10 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [
@@ -569,6 +574,7 @@ space_rust_test(
         "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    args = ["--include-ignored"],
     crate_features = [
         "datadog",
         "datadog-otel",

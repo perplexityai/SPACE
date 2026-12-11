@@ -1,5 +1,10 @@
 load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_binary(
     name = "spaced-filesystem-worker",
     srcs = ["src/main.rs"],

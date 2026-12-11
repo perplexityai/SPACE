@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="run"
+gateway=""
+control=""
+build_git_sha_file=""
+python_bin="python3"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check-wiring)
+      mode="check"
+      shift
+      ;;
+    --gateway)
+      gateway="$2"
+      shift 2
+      ;;
+    --control)
+      control="$2"
+      shift 2
+      ;;
+    --build-git-sha)
+      build_git_sha_file="$2"
+      shift 2
+      ;;
+    --python)
+      python_bin="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
+[[ -n "$control" && -x "$control" ]] || { echo "Missing control binary: $control" >&2; exit 1; }
+
+if [[ "$python_bin" == external/* && ! -x "$python_bin" && -x "../${python_bin#external/}" ]]; then
+  python_bin="../${python_bin#external/}"
+fi
+
+gateway_abs="$(realpath "$gateway")"
+control_abs="$(realpath "$control")"
+if [[ "$python_bin" == */* ]]; then
+  python_bin="$(realpath "$python_bin")"
+fi
+
+build_git_sha="unknown"
+if [[ -n "$build_git_sha_file" && -r "$build_git_sha_file" ]]; then
+  sha_val="$(tr -d '[:space:]' < "$build_git_sha_file")"
+  if [[ -n "$sha_val" ]]; then
+    build_git_sha="$sha_val"
+  fi
+fi
+
+# When invoked via `bazel test` from a runfiles tree (outside a Git checkout),
+# scripts/netgtw/traffic/run.sh invokes `sudo` (which resets PATH via
+# secure_path), writes artifacts under `$REPO_ROOT/target/gateway-traffic`, and
+# scripts/netgtw/traffic/run.py runs `git rev-parse HEAD` and
+# `git status --porcelain` while assembling its run manifest.
+#
+# When already inside a real Git checkout (e.g. `bazel run`), use it directly.
+# Otherwise, stage a writable work tree with a real minimal `.git` repository
+# so system `git` continues to work across `sudo` PATH resets; fall back to a
+# PATH `git` shim only if `git` is not installed.
+runner_tmp=""
+cleanup_tmp() {
+  if [[ -n "${runner_tmp}" ]]; then
+    rm -rf "${runner_tmp}" 2>/dev/null || true
+  fi
+}
+
+setup_git_shim() {
+  local shim_dir="$1"
+  mkdir -p "$shim_dir"
+  cat > "${shim_dir}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "rev-parse" && "\${2:-}" == "HEAD" && \$# -eq 2 ]]; then
+  printf '%s\n' '${build_git_sha}'
+  exit 0
+fi
+if [[ "\${1:-}" == "status" && "\${2:-}" == "--porcelain" && \$# -eq 2 ]]; then
+  exit 0
+fi
+exit 127
+EOF
+  chmod +x "${shim_dir}/git"
+  export PATH="${shim_dir}:${PATH}"
+}
+
+prepare_work_root() {
+  local src_root="$1"
+  if git -C "$src_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    cd "$src_root"
+    return 0
+  fi
+
+  local base_dir
+  if [[ -n "${TEST_TMPDIR:-}" ]]; then
+    base_dir="${TEST_TMPDIR}/gateway-traffic-work"
+    rm -rf "$base_dir"
+    mkdir -p "$base_dir"
+  else
+    runner_tmp="$(mktemp -d)"
+    trap cleanup_tmp EXIT
+    base_dir="$runner_tmp"
+  fi
+
+  if ! command -v git >/dev/null 2>&1; then
+    setup_git_shim "${base_dir}/git-shim"
+    cd "$src_root"
+    return 0
+  fi
+
+  local work_root="${base_dir}/repo"
+  mkdir -p "$work_root"
+  if [[ -d "${src_root}/scripts" ]]; then
+    cp -rL "${src_root}/scripts" "${work_root}/scripts"
+  fi
+  if [[ -d "${src_root}/docker" ]]; then
+    cp -rL "${src_root}/docker" "${work_root}/docker"
+  fi
+  cat > "${work_root}/.gitignore" <<'EOF'
+/target/
+EOF
+
+  git -C "$work_root" init -q
+  git -C "$work_root" add -A
+  git -C "$work_root" \
+    -c user.name="Bazel Test" \
+    -c user.email="bazel@localhost" \
+    commit -q --allow-empty -m "gateway traffic test (${build_git_sha})"
+
+  cd "$work_root"
+}
+
+repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
+prepare_work_root "$repo_root"
+
+if [[ "$mode" == "check" ]]; then
+  [[ -n "$(git rev-parse HEAD)" ]] || { echo "git rev-parse HEAD returned empty output" >&2; exit 1; }
+  [[ -z "$(git status --porcelain)" ]] || { echo "git status --porcelain was not clean" >&2; exit 1; }
+  "$python_bin" scripts/netgtw/traffic/run.py --list >/dev/null
+  echo "Verified gateway traffic binaries, git work tree, and scenario manifest."
+  exit 0
+fi
+
+export NETGTW_TRAFFIC_SKIP_BUILD=1
+export NETGTW_TRAFFIC_GATEWAY="$gateway_abs"
+export NETGTW_TRAFFIC_CONTROL="$control_abs"
+
+bash scripts/netgtw/traffic/run.sh "$@"
+
+for arg in "$@"; do
+  case "$arg" in
+    --list|--help|-h)
+      exit 0
+      ;;
+  esac
+done
+
+"$python_bin" scripts/netgtw/traffic/tls-authority/run.py
