@@ -20,11 +20,13 @@ load(
 )
 
 exports_files([
+    "BUILD.bazel",
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
     "rust_suites.bzl",
     "verify_kind_artifacts.py",
+    "verify_main_ci_artifacts.py",
     "verify_suite_parity.py",
 ])
 
@@ -229,4 +231,51 @@ py_test(
         "//:.config/nextest.toml",
     ] + _PARITY_CARGO_TOMLS,
     main = "verify_suite_parity.py",
+)
+
+# ---------------------------------------------------------------------------
+# Main CI artifact parity (`.github/workflows/artifact-ci.yml`)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "main_ci_artifacts",
+    srcs = [
+        "//docker:bundle_images",
+        "//shim:containerd-shim-space-v2",
+        "//shim:containerd-shim-space-v2_sha256",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "main_ci_artifact_tests",
+    tests = [
+        "//docker:api_image_test",
+        "//docker:builder_bundle_image_test",
+        "//docker:cluster_controller_image_test",
+        "//docker:data_plane_image_test",
+        "//docker:rollout_mng_image_test",
+        "//docker:worker_image_test",
+        "//shim:shim_elf_test",
+    ],
+)
+
+py_test(
+    name = "main_ci_artifact_parity_test",
+    size = "small",
+    srcs = ["verify_main_ci_artifacts.py"],
+    args = [
+        "--artifact-ci-yml",
+        "$(rootpath //:.github/workflows/artifact-ci.yml)",
+        "--docker-build",
+        "$(rootpath //docker:BUILD.bazel)",
+        "--bazel-build",
+        "$(rootpath :BUILD.bazel)",
+    ],
+    data = [
+        ":BUILD.bazel",
+        "//:.github/workflows/artifact-ci.yml",
+        "//docker:BUILD.bazel",
+    ],
+    main = "verify_main_ci_artifacts.py",
 )
