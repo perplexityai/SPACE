@@ -1,0 +1,6 @@
+# gazelle:ignore
+
+exports_files(
+    ["rootfs-builder.sh"],
+    visibility = ["//visibility:public"],
+)

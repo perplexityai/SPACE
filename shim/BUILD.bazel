@@ -12,8 +12,8 @@ exports_files([
 genrule(
     name = "generated_env_contract",
     outs = ["env_contract_bazel_generated.go"],
-    cmd = "$(execpath //:env_contract_generator) > $@",
-    tools = ["//:env_contract_generator"],
+    cmd = "$(execpath //scripts:env_contract_generator) > $@",
+    tools = ["//scripts:env_contract_generator"],
 )
 
 filegroup(

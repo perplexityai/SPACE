@@ -68,7 +68,7 @@ space_rust_library(
         "src/runtime/install.sh",
         "src/runtime/read.sh",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
@@ -241,7 +241,7 @@ space_rust_test(
         "src/runtime/install.sh",
         "src/runtime/read.sh",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
@@ -267,8 +267,8 @@ space_rust_test(
         "//:Cargo.toml",
         "//:bundled_recipes",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     edition = "2024",
     env = {
@@ -414,7 +414,7 @@ space_rust_test(
         "src/runtime/install.sh",
         "src/runtime/read.sh",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [
@@ -440,8 +440,8 @@ space_rust_test(
         "//:Cargo.toml",
         "//:bundled_recipes",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     edition = "2024",
     env = {
@@ -523,7 +523,7 @@ space_rust_binary(
         "src/runtime/install.sh",
         "src/runtime/read.sh",
         "//:proto_inputs",
-        "//:templates/firecracker/seed/rootfs-builder.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
     ],
     crate_features = [

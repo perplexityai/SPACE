@@ -1,0 +1,31 @@
+# gazelle:ignore
+
+load("//bazel:rust.bzl", "space_rust_binary")
+
+exports_files(
+    [
+        "bootstrap-templates.sh",
+        "build/agent-bundle.py",
+        "build/install-agent-bundle.py",
+        "generate-env-contract.rs",
+        "k8s/node-manager-init.sh",
+        "k8s/node-manager-runtime-supervisor.sh",
+        "k8s/sandbox-manager-start.sh",
+        "k8s/stage-guest-kernel.sh",
+        "space-db-bootstrap-roles-eks.sh",
+        "space-db-bootstrap-roles.sh",
+        "space-db-migrate.sh",
+        "space-db-provision.sh",
+        "space-sbx-db-migrate.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+space_rust_binary(
+    name = "env_contract_generator",
+    srcs = ["generate-env-contract.rs"],
+    compile_data = ["//crates/l10_foundation/env/map:src/contract.rs"],
+    crate_root = "generate-env-contract.rs",
+    edition = "2024",
+    visibility = ["//shim:__pkg__"],
+)

@@ -38,7 +38,7 @@ space_rust_test(
     data = [
         "src/digest_original.sql",
         "src/spelling_original.sql",
-    ] + ["//:scripts/bootstrap-templates.sh"],
+    ] + ["//scripts:bootstrap-templates.sh"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",

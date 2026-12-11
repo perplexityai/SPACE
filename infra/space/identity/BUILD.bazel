@@ -1,0 +1,6 @@
+# gazelle:ignore
+
+exports_files(
+    ["node-identities.sh"],
+    visibility = ["//visibility:public"],
+)
