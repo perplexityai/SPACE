@@ -18,9 +18,9 @@ pub const GUEST_STORAGE_FULL: &str = "guest-storage-full";
 pub const GUEST_PATH_NOT_FOUND: &str = "guest-path-not-found";
 
 /// [`ERROR_REASON_METADATA_KEY`] value of a FAILED_PRECONDITION that is the
-/// guest filesystem refusing to read the requested path for what it is (a
-/// FIFO, a terminal or a socket), as opposed to a hop finding the sandbox
-/// unable to take the call.
+/// guest filesystem refusing the requested path for what it is (a directory,
+/// a path component that is a file, a FIFO, a terminal or a socket), as
+/// opposed to a hop finding the sandbox unable to take the call.
 pub const GUEST_PATH_REFUSED: &str = "guest-path-refused";
 
 /// [`ERROR_REASON_METADATA_KEY`] value of a FAILED_PRECONDITION that is
