@@ -288,8 +288,11 @@ pub(super) fn record_saved_warm_pools(
                 }
             }
             Some(existing) => {
-                if existing.replacement_twin_pool_id.is_none()
-                    && item.replacement_twin_pool_id.is_some()
+                if (!existing.retired
+                    && existing.replacement_twin_pool_id != item.replacement_twin_pool_id)
+                    || (existing.retired
+                        && existing.replacement_twin_pool_id.is_none()
+                        && item.replacement_twin_pool_id.is_some())
                 {
                     existing.replacement_twin_pool_id = item.replacement_twin_pool_id;
                     changed = true;

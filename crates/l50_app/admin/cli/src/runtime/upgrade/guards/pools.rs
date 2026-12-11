@@ -113,12 +113,12 @@ pub(super) async fn capture_snapshot(
                     {
                         None => state.saved_warm_pools.push(saved),
                         Some(existing) if !existing.retired && existing.pending_retirement => {
-                            if saved.enabled {
-                                saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
-                                *existing = saved;
-                            } else if existing.enabled {
+                            if !saved.enabled && saved.target_ready_slots == 0 && existing.enabled {
                                 existing.retired = true;
                                 existing.pending_retirement = false;
+                            } else {
+                                saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
+                                *existing = saved;
                             }
                         }
                         Some(_) => {}

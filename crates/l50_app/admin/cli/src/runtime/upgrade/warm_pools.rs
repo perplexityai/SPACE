@@ -567,7 +567,7 @@ impl AdminClient {
                 .collect();
             let srcs = source_environments.clone();
             state = store.update_for_target(args.to, lock.as_ref(), |st| {
-                let s_changed = st.campaign.record_sources(srcs);
+                let s_changed = st.campaign.baseline.is_none() && st.campaign.record_sources(srcs);
                 let t_changed = extend_unique(&mut st.created_warm_pool_ids, twin_ids);
                 let r_changed = record_saved_warm_pools(&mut st.saved_warm_pools, saved);
                 let m_changed = mark_warm_pools_retired(&mut st.saved_warm_pools, &already_retired);
@@ -583,7 +583,15 @@ impl AdminClient {
                 self.post_retire_warm_pool(row.id, dl).await
             };
             if let Err(err) = step.await {
-                if matches!(err, CliError::Unsupported(_)) || report.retired_pool_ids.is_empty() {
+                if matches!(err, CliError::Unsupported(_)) {
+                    let _ = store.update_for_target(args.to, lock.as_ref(), |st| {
+                        let before = st.saved_warm_pools.len();
+                        st.saved_warm_pools
+                            .retain(|s| !(s.id == row.id && !s.retired && s.pending_retirement));
+                        st.saved_warm_pools.len() != before
+                    });
+                }
+                if report.retired_pool_ids.is_empty() {
                     return Err(err);
                 }
                 let summary = format!("failed to retire warm pool {}: {err}", row.id);
@@ -596,9 +604,23 @@ impl AdminClient {
             }
             report.retired_pools.push(to_retired_entry(row, *twin_id));
             report.retired_pool_ids.push(row.id);
-            state = store.update_for_target(args.to, lock.as_ref(), |st| {
+            state = match store.update_for_target(args.to, lock.as_ref(), |st| {
                 mark_warm_pools_retired(&mut st.saved_warm_pools, &[row.id])
-            })?;
+            }) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    let summary = format!(
+                        "retired warm pool {} but failed to persist confirmation: {err}",
+                        row.id
+                    );
+                    report.open_retired_slots = None;
+                    report.gate_failures.push(summary.clone());
+                    return Err(CliError::Upgrade {
+                        output: render_output(&report, args.json, render_retire_report)?,
+                        summary,
+                    });
+                }
+            };
         }
 
         if !args.skip_drain_gate {
@@ -673,7 +695,18 @@ impl AdminClient {
                 .await
             {
                 Ok(Ok(rows)) => rows,
-                Ok(Err(err)) => return Err(err),
+                Ok(Err(err)) => {
+                    if report.retired_pool_ids.is_empty() {
+                        return Err(err);
+                    }
+                    let summary = format!("failed to poll warm-pool drain gate: {err}");
+                    report.open_retired_slots = None;
+                    report.gate_failures.push(summary.clone());
+                    return Err(CliError::Upgrade {
+                        output: render_output(report, json, render_retire_report)?,
+                        summary,
+                    });
+                }
                 Err(_) => {
                     let summary = format!("warm-pool drain gate timed out after {}s", dl.secs());
                     last_issues.insert(0, summary.clone());
@@ -960,7 +993,13 @@ fn render_retire_report(report: &RetireWarmPoolsReport) -> String {
         (false, false) => "not verified",
     };
     let slots = report.open_retired_slots.map_or_else(
-        || "not checked (--skip-drain-gate)".into(),
+        || {
+            if report.completed {
+                "not checked (--skip-drain-gate)".into()
+            } else {
+                "not checked (error before drain poll)".into()
+            }
+        },
         |n| n.to_string(),
     );
     let mut out = format!(

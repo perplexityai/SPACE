@@ -611,7 +611,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
         assert_eq!(td["preserved_twin_pool_ids"], json!([]));
     }
 
-    // HTTP 405 from `:retire` surfaces as `CliError::Unsupported` and preserves pre-retirement snapshot.
+    // HTTP 405 from `:retire` surfaces as `CliError::Unsupported` and clears pending retirement.
     {
         let mut g = mock.lock().await;
         g.pools = vec![src_manual.clone(), ready_twin.clone(), post_manual.clone()];
@@ -620,9 +620,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
     let unsup = ctx.err("retire-warm-pools").await;
     assert!(matches!(unsup, CliError::Unsupported(_)));
     assert!(mock.lock().await.delete_calls.is_empty());
-    let s0 = &ctx.read_state()["saved_warm_pools"][0];
-    assert_eq!(s0["target_ready_slots"], 4);
-    assert!(!s0["retired"].as_bool().unwrap_or(false));
+    assert!(ctx.read_state().get("saved_warm_pools").is_none());
 
     // Concurrent ABA toggle (`updated_at` bump with `enabled` still true) keeps untagged post-cutover unverified.
     let base_pools = vec![src_manual.clone(), ready_twin.clone(), post_manual.clone()];
@@ -704,7 +702,7 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
     mock.lock().await.population["environments"][0]["template_releases_in_use"] = json!(0);
     mock.lock().await.pools = vec![drained, disabled_twin, post_manual];
     for flag in ["", " --allow-twinless-disable"] {
-        let t_cmd = format!("retire-warm-pools{flag} --poll-interval 0.05s --timeout 0.15s");
+        let t_cmd = format!("retire-warm-pools{flag} --poll-interval 0.02s --timeout 0.5s");
         let (_, out) = ctx.upgrade_err(&t_cmd, "drain gate timed out").await;
         assert!(out.contains("lost readiness"), "{out}");
     }
@@ -715,23 +713,30 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
 async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     let (mock, _dir, ctx, _server) = spawn_seeded_mock().await;
 
-    // Failed `:retire` writes a pending entry at pre-resize sizing (4 slots).
+    // Definitive 405 refusal clears pending_retirement.
     mock.lock().await.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
     assert!(matches!(
         ctx.err("retire-warm-pools").await,
         CliError::Unsupported(_)
     ));
+    assert!(ctx.read_state().get("saved_warm_pools").is_none());
+
+    // Ambiguous failure leaves a pending entry at pre-resize sizing (4 slots).
+    mock.lock().await.retire_status = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = ctx.err("retire-warm-pools").await;
     let pending = &ctx.read_state()["saved_warm_pools"][0];
     assert_eq!(pending["target_ready_slots"], 4);
     assert_eq!(pending["pending_retirement"], true);
 
-    // Operator resizes source pool (4 -> 7) and runs `guards snapshot` -> `guards restore-pools`.
-    mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
+    // Manual disabled PUT with nonzero target (7 slots) is not proof of `:retire` (which zeros target).
+    mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, false, (7, 0, 0));
     let sp = ctx.state_path.to_str().unwrap();
     let snap = upgrade_cmd_with_state(&format!("guards snapshot --state-file {sp}"), None);
     ctx.client.runtime_command(snap).await.unwrap();
     let snapped = &ctx.read_state()["saved_warm_pools"][0];
+    assert_eq!(snapped["enabled"], false);
     assert_eq!(snapped["target_ready_slots"], 7);
+    assert!(snapped.get("retired").is_none());
     assert!(snapped.get("pending_retirement").is_none());
     assert_eq!(snapped["replacement_twin_pool_id"], P_TWIN);
 
@@ -742,9 +747,11 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
         .iter()
         .find(|p| p["template_release_id"] == R_SRC)
         .unwrap();
+    assert_eq!(src_put["enabled"], false);
     assert_eq!(src_put["target_ready_slots"], 7);
 
     // Live `--skip-drain-gate` omits stale pre-retirement `open_retired_slots` from report output.
+    mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
     mock.lock().await.retire_status = None;
     let skipped = ctx.json("retire-warm-pools --skip-drain-gate").await;
     assert!(skipped.get("open_retired_slots").is_none());
