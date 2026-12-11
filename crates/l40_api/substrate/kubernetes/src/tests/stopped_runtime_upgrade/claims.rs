@@ -267,9 +267,12 @@ async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Resul
         .await?
         .expect("the upgrade's execution");
     assert!(live, "an unresolved abandon dropped its reservation");
-    assert!(
-        s.upgrade().await.is_err(),
-        "retry took over in-flight abandon"
-    );
+    match s.upgrade().await {
+        Err(SubstrateError::Unavailable { message }) => assert!(
+            message.contains("in flight"),
+            "retry was refused for another reason: {message}"
+        ),
+        other => panic!("retry took over an in-flight abandon: {other:?}"),
+    }
     Ok(())
 }
