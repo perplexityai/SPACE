@@ -54,10 +54,11 @@
 #                            host paths the cluster bind-mounts; see
 #                            infra/space/kind/scripts/lib/kind-host-paths.sh
 #   SPACE_KIND_HOST_UDEV_CHECKED
-#                            1 inside a container or with a remote Docker
-#                            daemon, once the host whose kernel runs the cluster
-#                            passes host-udev-mask.sh --check; see
-#                            docs/installation.md
+#                            1 inside a container, with a remote Docker
+#                            daemon, or without passwordless sudo to read
+#                            root-only rules, once the host whose kernel runs
+#                            the cluster passes a root host-udev-mask.sh
+#                            --check; see docs/installation.md
 set -euo pipefail
 set +x
 

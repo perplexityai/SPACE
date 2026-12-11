@@ -18,9 +18,10 @@
 #   bash infra/space/kind/scripts/host-udev-mask.sh --check
 #
 # --check changes nothing: it lists each matching rule udev would run and
-# exits 1 if there is one. Otherwise it exits 3 when a rule, a rule directory
-# or a directory above one is unreadable, as root-only netplan rules are to
-# other users; rerun it as root to check those.
+# exits 1 if there is one it can read. Otherwise it exits 4 when a rule, a rule
+# directory or a directory above one is unreadable, as root-only netplan rules
+# are to other users; an unreadable directory hides every lower one, masks
+# included. Rerun it as root to check those.
 #
 # Both modes exit 3 unless a udev daemon is visible here and each rule
 # directory, with any mount inside it, resolves to the same filesystem and path
@@ -30,8 +31,12 @@
 # runs SPACE.
 set -euo pipefail
 
+# Test hook: with --check, read the rule directories under this scratch root
+# and skip the udev daemon check, which reads the real /proc.
+root="${HOST_UDEV_MASK_ROOT:-}"
+
 # udev reads each rule name from the first of these directories that has it.
-dirs=(/etc/udev/rules.d /run/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d)
+dirs=("$root/etc/udev/rules.d" "$root/run/udev/rules.d" "$root/usr/local/lib/udev/rules.d" "$root/usr/lib/udev/rules.d" "$root/lib/udev/rules.d")
 
 # Exits 0 when a rule runs pvscan or mdadm, 1 when none does, and 2 when the
 # file cannot be read. As udev reads a rules file, comment lines are dropped
@@ -50,9 +55,11 @@ runs_scanner() {
   ' "$1"
 }
 
-# Prints each rule udev would run that calls either tool. Names every rule, rule
+# Prints each rule udev would run that calls either tool. Names a rule, rule
 # directory, or directory above one that cannot be read, so an unreadable path
-# is never taken for a missing one, keeps going, and then returns 3.
+# is never taken for a missing one, and then returns 4. It keeps going past an
+# unreadable rule but stops at an unreadable directory, which could hold masks
+# for every rule below it.
 active_rules() {
   local dir parent rule name status unreadable=0 blocked
   local -A seen=()
@@ -65,12 +72,12 @@ active_rules() {
         break
       fi
     done
-    (( blocked == 0 )) || continue
+    (( blocked == 0 )) || break
     [[ -d "$dir" ]] || continue
     if [[ ! -r "$dir" || ! -x "$dir" ]]; then
       echo "Cannot read $dir; rerun as root." >&2
       unreadable=1
-      continue
+      break
     fi
     for rule in "$dir"/*.rules; do
       # A symlink whose target cannot be checked counts as unreadable below.
@@ -87,7 +94,7 @@ active_rules() {
       esac
     done
   done
-  (( unreadable == 0 )) || return 3
+  (( unreadable == 0 )) || return 4
 }
 
 # For each rule directory, the filesystem (major:minor) and the normalized path
@@ -136,7 +143,11 @@ case "${1:-}" in
     ;;
 esac
 
-if ! same_rules_as_udevd; then
+if [[ -n "$root" && "${1:-}" != --check ]]; then
+  echo "HOST_UDEV_MASK_ROOT is a test hook for --check only." >&2
+  exit 2
+fi
+if [[ -z "$root" ]] && ! same_rules_as_udevd; then
   echo "No udev daemon reading these rule directories is visible here, so the rules that apply are another host's or mount namespace's; run this on the host whose kernel runs SPACE." >&2
   exit 3
 fi
