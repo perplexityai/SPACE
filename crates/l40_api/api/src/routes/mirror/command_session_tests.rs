@@ -7,6 +7,7 @@ use pplx_space_data_plane_session_store::direct::SessionRoute;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_public_api::{DataPlaneSessionId, PublicSandboxId};
+use pplx_space_public_operation_store as operation_store;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -157,15 +158,20 @@ async fn command_session_runs_under_sandbox_org_for_cross_org_caller() -> TestRe
     assert_eq!(session_org, owner_org);
     assert_ne!(session_org, managing_org);
 
-    // The session is recorded under the sandbox's org and attributed to
+    // The operation is recorded under the sandbox's org and attributed to
     // the operator who issued the command.
-    let stored = pplx_space_data_plane_session_store::test_support::stored_sessions(&db.pool)
-        .await?
-        .into_iter()
-        .find(|row| row.session_id == command.session_id.to_string())
-        .ok_or("the command session is stored")?;
-    assert_eq!(stored.org_id, OrgId::from_uuid(owner_org));
-    assert_eq!(stored.actor_user_id, Some(UserId::from_uuid(managing_admin)));
+    let op_actor = operations_on(
+        &db.pool,
+        Some(OrgId::from_uuid(owner_org)),
+        command.session_id,
+    )
+    .await?
+    .first()
+    .ok_or("the command has an operation")?
+    .operation
+    .actor_user_id
+    .map(UserId::as_uuid);
+    assert_eq!(op_actor, Some(managing_admin));
 
     Ok(())
 }
@@ -239,4 +245,24 @@ async fn session_route(pool: &PgPool, session_id: DataPlaneSessionId) -> TestRes
         .await?
         .ok_or("the session is stored and live")?,
     )
+}
+
+/// Every operation whose target is the session, in `org_id` when one is given.
+async fn operations_on(
+    pool: &PgPool,
+    org_id: Option<OrgId>,
+    session_id: DataPlaneSessionId,
+) -> TestResult<Vec<operation_store::operations::AdminPublicOperationRow>> {
+    Ok(operation_store::operations::list_admin(
+        pool,
+        operation_store::operations::AdminOperationFilter {
+            org_id,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: Some(vec![session_id.to_string()]),
+            limit: i64::MAX,
+        },
+    )
+    .await?)
 }

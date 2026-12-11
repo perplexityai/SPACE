@@ -3,6 +3,7 @@ use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organization
 use pplx_space_data_plane_session_store::direct::SessionRoute;
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_public_api::PublicOperationEventType;
 use pplx_space_public_operation_test_fixtures::aged;
 use pplx_space_sql_locator::sql;
 
@@ -131,10 +132,41 @@ async fn create_terminal_session_persists_scoped_token_and_operation() -> TestRe
     );
 
     let route = session_route(&db.pool, session.id).await?;
-    let token_hash = route.token_hash.ok_or("the session keeps its token hash")?;
-    assert_ne!(token_hash, attach.token);
-    assert_eq!(route.scopes, vec!["terminal:connect".to_string()]);
-    assert!(operations_on(&db.pool, None, session.id).await?.is_empty());
+    let stored: (String, Vec<String>, i64) = (
+        route.token_hash.ok_or("the session keeps its token hash")?,
+        route.scopes,
+        i64::try_from(operations_on(&db.pool, None, session.id).await?.len())?,
+    );
+    assert_ne!(stored.0, attach.token);
+    assert_eq!(stored.1, vec!["terminal:connect".to_string()]);
+    assert_eq!(stored.2, 1);
+
+    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), session.id)
+        .await?
+        .first()
+        .ok_or("the session has an operation")?
+        .operation
+        .operation_id;
+    let operation =
+        pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+            db.pool.clone(),
+        )
+        .fetch_operation(
+            OrgId::from_uuid(org_id),
+            pplx_space_public_api::OperationId::from_uuid(operation_id),
+        )
+        .await?
+        .expect("session operation should be tenant-visible");
+    assert_eq!(
+        operation.result,
+        Some(PublicOperationResult::Session(
+            PublicSessionOperationResult {
+                session_id: session.id,
+                sandbox_id: public_sandbox_id,
+                kind: SessionKind::Terminal,
+            }
+        ))
+    );
 
     let fetched = store
         .fetch_session(OrgId::from_uuid(org_id), public_sandbox_id, session.id)
@@ -377,11 +409,11 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
         },
     };
 
-    // Lock, lookup (discarding an expired record), session, idempotency record,
-    // commit. Skipping the synchronous public_operations + events insert drops
-    // both create and replay to five statements.
+    // Lock, lookup (discarding an expired record), session, operation with
+    // its event, idempotency record, commit. This was nine before the
+    // expired-record delete, the event, and the session re-read were folded.
     let (first, statements) = create_statements(&store, input.clone()).await?;
-    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_eq!(statements.len(), 6, "{statements:#?}");
     assert_eq!(statements.last().map(String::as_str), Some("COMMIT"));
     assert_eq!(first.kind, SessionKind::Process);
     assert_eq!(first.state, SessionState::Pending);
@@ -393,25 +425,51 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
     assert_eq!(fetched.created_at, first.created_at);
     assert_eq!(fetched.updated_at, first.updated_at);
     assert_eq!(fetched.expires_at, first.expires_at);
-    assert!(
-        operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
-            .await?
-            .is_empty()
+
+    // The folded event is still the operation's first and only one.
+    let operation_id = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
+        .await?
+        .first()
+        .ok_or("the session has an operation")?
+        .operation
+        .operation_id;
+    let events = pplx_space_public_operation_engine::public_operations::PublicOperationStore::new(
+        db.pool.clone(),
+    )
+    .fetch_operation_events(
+        OrgId::from_uuid(org_id),
+        pplx_space_public_api::OperationId::from_uuid(operation_id),
+        None,
+        10,
+    )
+    .await?
+    .expect("session operation should be tenant-visible");
+    assert_eq!(events.len(), 1, "{events:#?}");
+    let event = events.first().expect("one event");
+    assert_eq!(event.sequence, 1);
+    assert_eq!(event.event_type, PublicOperationEventType::Completed);
+    assert_eq!(
+        event.event.pointer("/state"),
+        Some(&serde_json::json!("succeeded"))
+    );
+    assert_eq!(
+        event.event.pointer("/result/session_id"),
+        Some(&serde_json::json!(first.id.to_string()))
     );
 
-    // A replay reads the session id directly from the idempotency record.
+    // A replay reads the session the record points to; it is unchanged.
     let (replayed, statements) = create_statements(&store, input.clone()).await?;
     assert_eq!(replayed.id, first.id);
-    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_eq!(statements.len(), 6, "{statements:#?}");
 
-    // Past retention the key starts a new session in the same five, and its
+    // Past retention the key starts a new session in the same six, and its
     // record replaces the expired one rather than colliding with it.
     aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
     let (renewed, statements) = create_statements(&store, input).await?;
     assert_ne!(renewed.id, first.id);
-    assert_eq!(statements.len(), 5, "{statements:#?}");
-    let records: Vec<(Option<String>, bool)> = sqlx::query_as(sql!(
-        "SELECT r.response_json->>'session_id', r.expires_at > NOW()
+    assert_eq!(statements.len(), 6, "{statements:#?}");
+    let records: Vec<(Uuid, bool)> = sqlx::query_as(sql!(
+        "SELECT r.operation_id, r.expires_at > NOW()
          FROM public_idempotency_records r
          WHERE r.org_id = $1 AND r.idempotency_key = $2"
     ))
@@ -420,11 +478,7 @@ async fn create_session_sends_one_statement_per_write() -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(records.len(), 1, "{records:#?}");
-    let renewed_id = renewed.id.to_string();
-    assert_eq!(
-        records.first().and_then(|r| r.0.as_deref()),
-        Some(renewed_id.as_str())
-    );
+    assert_ne!(records.first().map(|r| r.0), Some(operation_id));
     assert_eq!(records.first().map(|r| r.1), Some(true));
     Ok(())
 }
@@ -497,7 +551,7 @@ async fn concurrent_idempotent_create_replays_one_session() -> TestResult {
     let operation_count = operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first_id)
         .await?
         .len();
-    assert_eq!(operation_count, 0);
+    assert_eq!(operation_count, 1);
     Ok(())
 }
 
@@ -1196,6 +1250,117 @@ async fn replay_of_a_revoked_session_is_refused_after_its_row_is_swept() -> Test
     assert!(
         matches!(replay, PublicSessionStoreError::SessionEnded),
         "{replay:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn response_only_idempotency_skips_operation_writes_and_replays() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = seed_org(&db.pool).await?;
+    let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        UserId::from_uuid(actor_id),
+    )
+    .await?;
+    let public_sandbox_id = PublicSandboxId::from_uuid(sandbox_id);
+    let request = serde_json::json!({"command": ["echo", "hello"]});
+    let fingerprint = session_fingerprint_payload(
+        public_sandbox_id,
+        SessionKind::Process,
+        None,
+        None,
+        None,
+        &request,
+    );
+    let key = IdempotencyKey::parse("response-only-session-1")?;
+    let store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "")
+        .with_response_only_idempotency(true);
+    let input = CreatePublicSession {
+        org_id: OrgId::from_uuid(org_id),
+        actor_user_id: Some(UserId::from_uuid(actor_id)),
+        sandbox_id: public_sandbox_id,
+        kind: SessionKind::Process,
+        target_port: None,
+        target_protocol: None,
+        target_path: None,
+        adapter_state: request,
+        fingerprint_payload: &fingerprint,
+        idempotency: CreatePublicSessionIdempotency {
+            method: HttpOperationMethod::Post,
+            path_template: OperationPathTemplate::new("/v1/sandboxes/{sandbox_id}/commands"),
+            key: &key,
+        },
+    };
+
+    // Lock, lookup, session insert, response-only idempotency record, commit.
+    let (first, statements) = create_statements(&store, input.clone()).await?;
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_eq!(statements.last().map(String::as_str), Some("COMMIT"));
+    assert!(
+        operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
+            .await?
+            .is_empty()
+    );
+
+    // Replay resolves session_id directly from response_json without querying
+    // public_operations.
+    let (replayed, statements) = create_statements(&store, input.clone()).await?;
+    assert_eq!(replayed.id, first.id);
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_ne!(
+        first.attach.as_ref().expect("first token").token,
+        replayed.attach.as_ref().expect("replayed token").token,
+    );
+
+    // A default store (with response_only_idempotency = false) can also replay
+    // a response-only record cleanly.
+    let default_store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "")
+        .with_response_only_idempotency(false);
+    let cross_replayed = create_unrefused(&default_store, input.clone()).await?;
+    assert_eq!(cross_replayed.id, first.id);
+
+    // Past retention the key starts a new session in five statements.
+    aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
+    let (renewed, statements) = create_statements(&store, input).await?;
+    assert_ne!(renewed.id, first.id);
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_only_store_replays_legacy_operation_linked_record() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let mut create = ReplayableCreate::seed(&db.pool, "legacy-to-response-only").await?;
+    create.store = create.store.with_response_only_idempotency(false);
+    let first = create.create().await?;
+
+    // Verify the legacy writer populated operation_id with response_json NULL.
+    let (op_id, response_json): (Option<Uuid>, Option<serde_json::Value>) = sqlx::query_as(sql!(
+        "SELECT operation_id, response_json
+         FROM public_idempotency_records
+         WHERE org_id = $1 AND idempotency_key = $2"
+    ))
+    .bind(create.org_id.as_uuid())
+    .bind(create.key.as_str())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(op_id.is_some());
+    assert!(response_json.is_none());
+
+    // A store with response-only writes enabled still replays the legacy record.
+    create.store = create.store.with_response_only_idempotency(true);
+    let replayed = create.create().await?;
+    assert_eq!(replayed.id, first.id);
+    assert_ne!(
+        first.attach.as_ref().expect("first token").token,
+        replayed.attach.as_ref().expect("replayed token").token,
     );
     Ok(())
 }

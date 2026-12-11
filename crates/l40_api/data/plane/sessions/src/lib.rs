@@ -15,9 +15,9 @@ use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::{
     DataPlaneAttachInfo, DataPlaneScope, DataPlaneSessionId, DataPlaneTokenTransport,
-    OperationKind, OperationState, OperationTargetType, PublicSandboxId, PublicSession,
-    RequestFingerprint, SessionKind, SessionState, SessionTargetProtocol,
-    data_plane_session_events_path,
+    OperationKind, OperationState, OperationTargetType, PublicOperationResult, PublicSandboxId,
+    PublicSession, PublicSessionOperationResult, RequestFingerprint, SessionKind, SessionState,
+    SessionTargetProtocol, data_plane_session_events_path,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -33,16 +33,28 @@ mod public_api_error;
 const API_PRODUCT_NATIVE: ApiProduct = ApiProduct::Native;
 /// How long a session create's idempotency record replays it.
 const IDEMPOTENCY_TTL_HOURS: i64 = 24;
+const SESSION_OPERATION_PROGRESS: &str = "session created";
 const DEFAULT_ATTACH_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_ATTACH_DEADLINE: Duration = Duration::from_secs(60);
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DATA_PLANE_TOKEN_PREFIX: &str = "dpt_";
 const DEFAULT_DATA_PLANE_BASE_URL: &str = "";
 const DATA_PLANE_BASE_URL_ENV: &str = "SPACE_DATA_PLANE_PUBLIC_URL";
+const RESPONSE_ONLY_IDEMPOTENCY_ENV: &str = "SPACE_SESSION_IDEMPOTENCY_RESPONSE_ONLY";
 
 pub fn data_plane_base_url_from_env() -> String {
     std::env::var(DATA_PLANE_BASE_URL_ENV)
         .unwrap_or_else(|_| DEFAULT_DATA_PLANE_BASE_URL.to_string())
+}
+
+pub fn response_only_idempotency_from_env() -> bool {
+    matches!(
+        std::env::var(RESPONSE_ONLY_IDEMPOTENCY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +102,7 @@ impl From<InvalidStoredEnum> for PublicSessionStoreError {
 pub struct PublicSessionStore {
     db: Db,
     data_plane_base_url: String,
+    response_only_idempotency: bool,
 }
 
 impl PublicSessionStore {
@@ -104,7 +117,13 @@ impl PublicSessionStore {
         Self {
             db: db.into(),
             data_plane_base_url: data_plane_base_url.into(),
+            response_only_idempotency: response_only_idempotency_from_env(),
         }
+    }
+
+    pub fn with_response_only_idempotency(mut self, enabled: bool) -> Self {
+        self.response_only_idempotency = enabled;
+        self
     }
 
     /// Create a session, or replay the one this idempotency key created;
@@ -189,14 +208,36 @@ impl PublicSessionStore {
         )
         .await?;
 
-        insert_idempotency_record_tx(
-            &mut tx,
-            input.org_id,
-            input.idempotency,
-            &fingerprint,
-            session_id,
-        )
-        .await?;
+        if self.response_only_idempotency {
+            insert_response_idempotency_record_tx(
+                &mut tx,
+                input.org_id,
+                input.idempotency,
+                &fingerprint,
+                session_id,
+            )
+            .await?;
+        } else {
+            let operation_id = Uuid::now_v7();
+            insert_completed_session_operation_tx(
+                &mut tx,
+                operation_id,
+                input.org_id,
+                input.actor_user_id,
+                session_id,
+                input.sandbox_id,
+                input.kind,
+            )
+            .await?;
+            insert_operation_idempotency_record_tx(
+                &mut tx,
+                input.org_id,
+                input.idempotency,
+                &fingerprint,
+                operation_id,
+            )
+            .await?;
+        }
         tx.commit().await?;
 
         pplx_space_public_operation_engine::metrics::operations::created(
@@ -547,7 +588,68 @@ async fn fetch_session_tx(
         .await
 }
 
-async fn insert_idempotency_record_tx(
+async fn insert_completed_session_operation_tx(
+    tx: &mut Tx<'_>,
+    operation_id: Uuid,
+    org_id: OrgId,
+    actor_user_id: Option<UserId>,
+    session_id: DataPlaneSessionId,
+    sandbox_id: PublicSandboxId,
+    kind: SessionKind,
+) -> Result<(), DbError> {
+    let result = PublicOperationResult::Session(PublicSessionOperationResult {
+        session_id,
+        sandbox_id,
+        kind,
+    });
+    let result_json = serde_json::to_value(&result).expect("public session result serializes");
+
+    // The operation is new, so its completion is its first event: sequence 1
+    // is what `operation_store::events::append` would compute.
+    pplx_space_public_operation_store::operations::insert_completed_session_create(
+        &mut *tx,
+        pplx_space_public_operation_store::operations::CompletedSessionCreate {
+            operation_id,
+            org_id,
+            actor_user_id,
+            api_product: API_PRODUCT_NATIVE.as_str(),
+            session_id: session_id.to_string(),
+            progress_message: SESSION_OPERATION_PROGRESS,
+            result_json: result_json.clone(),
+            event_json: serde_json::json!({
+                "state": OperationState::Succeeded.as_str(),
+                "result": result_json,
+            }),
+        },
+    )
+    .await
+}
+
+async fn insert_operation_idempotency_record_tx(
+    tx: &mut Tx<'_>,
+    org_id: OrgId,
+    idempotency: CreatePublicSessionIdempotency<'_>,
+    request_fingerprint: &RequestFingerprint,
+    operation_id: Uuid,
+) -> Result<(), DbError> {
+    pplx_space_public_operation_store::idempotency::insert_for_operation(
+        &mut *tx,
+        Uuid::now_v7(),
+        API_PRODUCT_NATIVE.as_str(),
+        pplx_space_public_operation_store::idempotency::IdempotencyKeyRef {
+            org_id,
+            method: idempotency.method.as_str(),
+            path_template: idempotency.path_template.as_str(),
+            idempotency_key: idempotency.key.as_str(),
+        },
+        request_fingerprint.as_str(),
+        operation_id,
+        IDEMPOTENCY_TTL_HOURS,
+    )
+    .await
+}
+
+async fn insert_response_idempotency_record_tx(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     idempotency: CreatePublicSessionIdempotency<'_>,
