@@ -232,8 +232,9 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    artifact_has_durable_copy, latest_full_snapshot_ready, restore_retry_source_snapshot_exists,
-    sandbox_attached_anywhere, sandbox_attached_to_node, snapshot_durable_for_source_release,
+    artifact_has_durable_copy, capture_rank, capture_registered_at, latest_full_snapshot_ready,
+    restore_retry_source_snapshot_exists, sandbox_attached_anywhere, sandbox_attached_to_node,
+    snapshot_durable_for_source_release,
 };
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
@@ -691,7 +692,8 @@ pub async fn any_undescribed_artifact_owner(
 /// the marker-aware test the node-drain source release uses
 /// ([`snapshot_durable_for_source_release`]) and the newest-snapshot test
 /// ([`latest_full_snapshot_ready`]): a sandbox marked to a local artifact
-/// needs that artifact's ready backup, an evacuation-marked one a ready newest
+/// needs that artifact's ready backup with no newer full suspend upload in
+/// flight, an evacuation-marked one a ready newest
 /// full snapshot, and any other unmarked one a ready full snapshot fresher
 /// than its last placement change with no newer full row in any state. That
 /// last rule is stricter than the user restore selector, which would still
@@ -707,12 +709,39 @@ pub async fn durably_restorable(
         let durable = snapshot_durable_for_source_release("s");
         let newest_ready = latest_full_snapshot_ready("s");
         let retry_source = restore_retry_source_snapshot_exists("s");
+        let (pinned_rank, inflight_rank) = (capture_rank("pinned"), capture_rank("inflight"));
+        let (pinned_reg, inflight_reg) = (
+            capture_registered_at("pinned"),
+            capture_registered_at("inflight"),
+        );
+        let newer_inflight = format!(
+            "s.current_local_artifact_id IS NOT NULL AND EXISTS (\
+            SELECT 1 FROM snapshots inflight \
+            CROSS JOIN LATERAL (SELECT {inflight_rank} AS r, {inflight_reg} AS reg) ir \
+            WHERE inflight.sandbox_id = s.id \
+              AND inflight.type = 'full' \
+              AND inflight.state = 'creating' \
+              AND COALESCE(inflight.artifact_origin, 'suspend') = 'suspend' \
+              AND inflight.local_artifact_id IS DISTINCT FROM s.current_local_artifact_id \
+              AND NOT EXISTS (\
+                  SELECT 1 FROM snapshots pinned \
+                  JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = pinned.id \
+                  CROSS JOIN LATERAL (SELECT {pinned_rank} AS r) pr \
+                  WHERE pinned.sandbox_id = s.id \
+                    AND ssl.orphaned_at IS NULL \
+                    AND pinned.local_artifact_id = s.current_local_artifact_id \
+                    AND pinned.artifact_kind = s.current_local_artifact_kind \
+                    AND pinned.type = 'full' \
+                    AND pinned.state = 'ready' \
+                    AND ((pr.r IS NOT NULL AND ir.r IS NOT NULL AND pr.r > ir.r) \
+                         OR ((pr.r IS NULL OR ir.r IS NULL OR pr.r = ir.r) AND {pinned_reg} > ir.reg))))"
+        );
         sql!(
             format!(
                 "SELECT COALESCE((
                      SELECT CASE
                                 WHEN s.lifecycle = 'restoring' THEN {retry_source}
-                                ELSE ({durable}) AND ({newest_ready})
+                                ELSE ({durable}) AND ({newest_ready}) AND NOT ({newer_inflight})
                             END
                        FROM sandboxes s
                       WHERE s.id = $1

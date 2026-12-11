@@ -744,7 +744,7 @@ pub fn no_newer_full_snapshot_ignoring_failed_retry(
                 AND NOT (\n\
                     {snapshot_alias}.local_artifact_id IS NOT NULL\n\
                     AND newer.state = 'failed'\n\
-                    AND newer.local_artifact_id = {snapshot_alias}.local_artifact_id\n\
+                    AND newer.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id\n\
                     AND newer.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind\n\
                     AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                         COALESCE({snapshot_alias}.artifact_origin, '{suspend}')\n\
@@ -897,7 +897,7 @@ pub fn restore_retry_source_snapshot_is_current(
                 AND NOT (\n\
                     {snapshot_alias}.local_artifact_id IS NOT NULL\n\
                     AND newer.state = 'failed'\n\
-                    AND newer.local_artifact_id = {snapshot_alias}.local_artifact_id\n\
+                    AND newer.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id\n\
                     AND newer.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind\n\
                     AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                         COALESCE({snapshot_alias}.artifact_origin, '{suspend}')\n\
@@ -1004,6 +1004,31 @@ pub fn current_suspend_snapshot_ready(sandbox_alias: &str) -> String {
          )"
     );
     artifact_identity_or_legacy(sandbox_alias, &exact, &legacy)
+}
+
+/// Timestamp-ordered counterpart of [`pinned_capture_is_restore_source`]:
+/// unpinning `sandbox_alias` leaves `suspend_restore_storage_uri` loading a
+/// backup of the pinned suspend artifact.
+pub fn pinned_snapshot_is_restore_source(sandbox_alias: &str) -> String {
+    let pinned = snapshot_is_current_local_artifact(sandbox_alias, "me");
+    let newest = no_newer_full_snapshot(sandbox_alias, "me");
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    format!(
+        "({sandbox_alias}.current_local_artifact_id IS NULL OR EXISTS (\
+             SELECT 1 FROM snapshots me \
+              JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = me.id AND ssl.orphaned_at IS NULL \
+             WHERE me.sandbox_id = {sandbox_alias}.id \
+               AND me.type = 'full' AND me.state = 'ready' \
+               AND COALESCE(me.artifact_origin, '{suspend}') = '{suspend}' \
+               AND {pinned} AND {newest} \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM snapshots tie \
+                    JOIN snapshot_storage_locations tie_ssl ON tie_ssl.snapshot_id = tie.id AND tie_ssl.orphaned_at IS NULL \
+                   WHERE tie.sandbox_id = {sandbox_alias}.id AND tie.type = 'full' AND tie.state = 'ready' \
+                     AND tie.id <> me.id AND tie.timestamp = me.timestamp \
+                     AND NOT (tie.local_artifact_id IS NOT DISTINCT FROM me.local_artifact_id \
+                              AND tie.artifact_kind IS NOT DISTINCT FROM me.artifact_kind))))"
+    )
 }
 
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
@@ -1365,7 +1390,7 @@ pub fn newest_full_snapshot_unambiguous(sandbox_alias: &str) -> String {
                        AND tied.id <> source.id\n\
                        AND NOT (\n\
                            source.local_artifact_id IS NOT NULL\n\
-                           AND tied.local_artifact_id = source.local_artifact_id\n\
+                           AND tied.local_artifact_id IS NOT DISTINCT FROM source.local_artifact_id\n\
                            AND tied.artifact_kind IS NOT DISTINCT FROM source.artifact_kind\n\
                        )\n\
                 )\n\

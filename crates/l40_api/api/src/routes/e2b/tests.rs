@@ -296,6 +296,8 @@ struct ConnectSuspendRaceFixture {
 struct MissingPodSuspendFixture {
     app: axum::Router,
     sandbox_id: SandboxId,
+    current_snapshot_id: SnapshotId,
+    current_artifact_id: Uuid,
     storage_uri: &'static str,
     app_state: KubernetesAppStateFixture,
 }
@@ -640,6 +642,8 @@ async fn missing_pod_suspend_fixture(
     Ok(MissingPodSuspendFixture {
         app,
         sandbox_id,
+        current_snapshot_id,
+        current_artifact_id,
         storage_uri,
         app_state,
     })
@@ -4862,24 +4866,36 @@ async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() 
 
 #[cfg(feature = "kubernetes")]
 #[rstest]
+#[case::same_artifact_retry(true)]
+#[case::distinct_newer_capture(false)]
 #[tokio::test(flavor = "current_thread")]
 async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attempt(
+    #[case] same_artifact: bool,
     #[future] missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
+    use pplx_space_snapshot_test_fixtures::{DbTime, aged::date_snapshot};
 
     // Arrange.
     let fixture = missing_pod_suspend_fixture.await?;
-    // A later upload attempt, which failed.
+    let t = DbTime::Ago(Duration::from_secs(5));
+    date_snapshot(&fixture.app_state.pool, fixture.current_snapshot_id, t).await?;
+    // A failed retry of the suspend's own capture is ignored, whereas a newer
+    // distinct failed capture blocks remote fallback in the pre-claim window.
     let failed_attempt = SnapshotId::new();
+    let failed_artifact = if same_artifact {
+        fixture.current_artifact_id
+    } else {
+        Uuid::now_v7()
+    };
     insert_suspend_snapshot(
         &fixture.app_state.pool,
         fixture.sandbox_id,
         failed_attempt,
         pplx_space_snapshot_model::SnapshotState::Creating,
-        (Some(fixture.app_state.worker_node_id), Uuid::now_v7()),
+        (Some(fixture.app_state.worker_node_id), failed_artifact),
         "s3://space-test/suspend-snapshots/failed-attempt?region=us-east-1",
     )
     .await?;
@@ -4892,12 +4908,6 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
     )
     .await?
     .ok_or("the upload attempt is open")?;
-    // Time passing: the attempt came a second after the ready snapshot.
-    pplx_space_snapshot_test_fixtures::aged::date_snapshot_a_second_ahead(
-        &fixture.app_state.pool,
-        failed_attempt,
-    )
-    .await?;
 
     // Act.
     let response = fixture
@@ -4936,8 +4946,10 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
                     .get(SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION)
                     .and_then(serde_json::Value::as_str)
             }),
-        Some(fixture.storage_uri)
+        same_artifact.then_some(fixture.storage_uri)
     );
+    let src_key = pplx_space_sandbox_pod::SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION;
+    assert!(pod_creates[0]["metadata"]["annotations"][src_key].is_string());
 
     Ok(())
 }
