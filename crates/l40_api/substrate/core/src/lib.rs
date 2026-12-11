@@ -601,6 +601,15 @@ pub enum SubstrateError {
     /// rolls back and strips every retry hint from its error.
     #[error("{message}")]
     Unschedulable { message: String },
+    /// A Kueue-gated GPU sandbox pod remained scheduling-gated past the
+    /// configured Kueue admission timeout, so the pod was cleaned up and the
+    /// request is rejected as capacity-unavailable.
+    ///
+    /// Distinct from [`Self::Unschedulable`] (kube-scheduler verdict on an
+    /// ungated pod) and generic runtime/5xx failures; surfaces as a 503 with a
+    /// header-only capacity `Retry-After` (not a converging-operation timeout).
+    #[error("{message}")]
+    GpuCapacityUnavailable { message: String },
     #[error("{message}")]
     Conflict { message: String },
     /// The node refused the activation because a node drain sealed it
@@ -971,7 +980,8 @@ impl From<SubstrateError> for ControllerError {
             }
             // Slots free as sandboxes stop, which nothing here can predict, so
             // this spreads the retries rather than sizing the wait.
-            SubstrateError::Unschedulable { message } => {
+            SubstrateError::Unschedulable { message }
+            | SubstrateError::GpuCapacityUnavailable { message } => {
                 ControllerError::service_unavailable(message)
                     .with_retry_after_header(crate::retry_after::capacity_retry_after())
             }

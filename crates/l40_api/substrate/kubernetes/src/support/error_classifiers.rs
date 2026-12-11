@@ -90,7 +90,9 @@ pub(crate) fn kube_api_unavailable(
 pub(crate) fn delete_can_skip_runtime_cleanup(err: &SubstrateError) -> bool {
     matches!(
         err,
-        SubstrateError::Unschedulable { .. } | SubstrateError::Unavailable { .. }
+        SubstrateError::Unschedulable { .. }
+            | SubstrateError::GpuCapacityUnavailable { .. }
+            | SubstrateError::Unavailable { .. }
     )
 }
 

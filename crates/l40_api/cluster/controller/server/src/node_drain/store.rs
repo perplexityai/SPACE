@@ -3519,6 +3519,7 @@ impl NodeDrainSink for SubstrateSink {
                 | SubstrateError::KubeApiUnavailable { message }
                 | SubstrateError::SandboxNoPod { message }
                 | SubstrateError::Unschedulable { message }
+                | SubstrateError::GpuCapacityUnavailable { message }
                 | SubstrateError::NotFound { message }
                 | SubstrateError::InvalidRequest { message }
                 | SubstrateError::Conflict { message }

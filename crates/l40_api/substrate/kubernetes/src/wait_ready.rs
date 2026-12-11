@@ -11,6 +11,7 @@ pub(crate) use fallback_gate::{ReadinessFallbackGate, ReadinessFallbackPermit};
 
 use super::pod_ops::{
     LiveExecutionSnapshot, ReadinessFallback, ReadinessPersistedState, ResolutionGetKind,
+    retry_kube_throttling,
 };
 use super::store::{ExpectedExecutionPod, ExpectedPodFence, PlacementRetryDisposition};
 use super::support::*;
@@ -53,6 +54,11 @@ fn pod_version(p: &SandboxPodView) -> PodVersion {
 }
 pub(super) fn is_terminal_or_deleting(pod: &SandboxPodView) -> bool {
     terminal_pod_phase(pod).is_some() || pod.is_deleting()
+}
+fn is_scheduling_gated_unbound(pod: &SandboxPodView) -> bool {
+    pod.has_scheduling_gates()
+        && assigned_pod_node_name(pod).is_none()
+        && assigned_pod_ip(pod).ok().flatten().is_none()
 }
 fn check_pod_schedulable(pod: &SandboxPodView) -> Result<(), SubstrateError> {
     let Some(msg) = unbound_unschedulable_message(pod) else {
@@ -258,6 +264,7 @@ impl KubernetesSubstrate {
         let mut next_fallback_at: Option<Instant> = None;
         let mut snapshot: Option<LiveExecutionSnapshot> = None;
         let mut skipped_cached: Option<(PodVersion, Instant)> = None;
+        let mut gated_since: Option<Instant> = None;
 
         while Instant::now() < deadline {
             let mut unverified_terminal_or_absent = false;
@@ -266,11 +273,29 @@ impl KubernetesSubstrate {
                     seen_in_store = true;
                     missing_checked_alive = false;
                     if is_terminal_or_deleting(&pod) {
+                        gated_since = None;
                         skipped_cached = None;
                         unverified_terminal_or_absent =
                             !verified_terminal_or_absent && !same_term(&checked_terminal, &pod);
                     } else if !is_skipped_cached_pod(skipped_cached.as_ref(), &pod, Instant::now())
                     {
+                        if is_scheduling_gated_unbound(&pod) {
+                            if let Some(kueue_timeout) = self.k8s.kueue_admission_timeout {
+                                let since = *gated_since.get_or_insert_with(Instant::now);
+                                if Instant::now() >= since + kueue_timeout {
+                                    return Err(self
+                                        .cleanup_kueue_admission_timed_out_pod(
+                                            sandbox_id,
+                                            pod_name,
+                                            &pod,
+                                            kueue_timeout,
+                                        )
+                                        .await);
+                                }
+                            }
+                        } else {
+                            gated_since = None;
+                        }
                         verified_terminal_or_absent = false;
                         checked_terminal = None;
                         terminal_retry_at = None;
@@ -297,14 +322,21 @@ impl KubernetesSubstrate {
                         }
                     }
                 }
-                Some(_) => skipped_cached = None,
+                Some(_) => {
+                    gated_since = None;
+                    skipped_cached = None;
+                }
                 None if seen_in_store => {
+                    gated_since = None;
                     skipped_cached = None;
                     checked_terminal = None;
                     unverified_terminal_or_absent =
                         !verified_terminal_or_absent && !missing_checked_alive;
                 }
-                None => skipped_cached = None,
+                None => {
+                    gated_since = None;
+                    skipped_cached = None;
+                }
             }
 
             let now = Instant::now();
@@ -312,6 +344,10 @@ impl KubernetesSubstrate {
                 break;
             }
             let skip_due = skipped_cached.as_ref().map(|(_, due)| *due);
+            let kueue_due = self
+                .k8s
+                .kueue_admission_timeout
+                .and_then(|timeout| gated_since.map(|since| since + timeout));
             let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
             if unverified_terminal_or_absent {
                 next_fallback_at = Some(deadline.min(terminal_retry_at.unwrap_or(now)));
@@ -336,7 +372,10 @@ impl KubernetesSubstrate {
             }
             next_fallback_at = next_fallback_at.into_iter().chain(skip_due).min();
 
-            let wait_until = next_fallback_at.map_or(deadline, |due| deadline.min(due));
+            let wait_until = next_fallback_at
+                .into_iter()
+                .chain(kueue_due)
+                .fold(deadline, Instant::min);
             if channel_closed {
                 tokio::time::sleep_until(wait_until).await;
             } else if Instant::now() < wait_until
@@ -349,6 +388,22 @@ impl KubernetesSubstrate {
             }
 
             let now = Instant::now();
+            if let (Some(kueue_timeout), Some(due)) = (self.k8s.kueue_admission_timeout, kueue_due)
+                && now >= due
+                && let Some(pod) = self
+                    .lookup_sandbox_pod(pod_name)
+                    .filter(|pod| target.names(pod) && !is_terminal_or_deleting(pod))
+                && is_scheduling_gated_unbound(&pod)
+            {
+                return Err(self
+                    .cleanup_kueue_admission_timed_out_pod(
+                        sandbox_id,
+                        pod_name,
+                        &pod,
+                        kueue_timeout,
+                    )
+                    .await);
+            }
             if now >= deadline {
                 break;
             }
@@ -480,6 +535,58 @@ impl KubernetesSubstrate {
         }
 
         Ok(None)
+    }
+
+    async fn cleanup_kueue_admission_timed_out_pod(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        pod: &SandboxPodView,
+        timeout: Duration,
+    ) -> SubstrateError {
+        let delete_result = match (
+            pod_name.parse::<PodName>(),
+            pod.uid().and_then(|u| u.parse::<PodUid>().ok()),
+        ) {
+            (Ok(parsed_name), Some(parsed_uid)) => {
+                retry_kube_throttling("kueue_admission_timeout_delete", || {
+                    delete_sandbox_pod_fenced(&self.k8s, &parsed_name, &parsed_uid, None)
+                })
+                .await
+                .map(|outcome| {
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        sandbox_id = %sandbox_id,
+                        pod_name,
+                        pod_uid = %parsed_uid,
+                        ?outcome,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "deleted Kueue scheduling-gated pod after admission timeout"
+                    );
+                })
+            }
+            _ => {
+                retry_kube_throttling("kueue_admission_timeout_delete", || {
+                    delete_sandbox_pod(&self.k8s, pod_name)
+                })
+                .await
+            }
+        };
+        if let Err(err) = delete_result {
+            tracing::warn!(
+                target: LOG_TARGET,
+                sandbox_id = %sandbox_id,
+                pod_name,
+                error = %err,
+                timeout_ms = timeout.as_millis() as u64,
+                "failed to delete Kueue scheduling-gated pod after admission timeout"
+            );
+        }
+        SubstrateError::GpuCapacityUnavailable {
+            message: format!(
+                "GPU capacity unavailable: sandbox pod {pod_name} remained Kueue scheduling-gated after {timeout:?}"
+            ),
+        }
     }
 
     async fn step_cached_wait_pod(
