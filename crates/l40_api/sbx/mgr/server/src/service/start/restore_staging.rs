@@ -324,15 +324,22 @@ where
         return Ok(());
     }
 
-    let remote_stage_reason = match decide_suspend_restore(
-        restore_placement,
-        selected_uri.is_some(),
-        local_snapshot_unusable,
-        local_artifact_id,
-        expected_local_artifact_id,
-    ) {
-        SuspendRestoreDecision::UseLocal => None,
-        SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+    let restage_incomplete = crate::snapshot_restore::in_place_restage_incomplete(
+        &canonical_suspend_snapshot_dir(&cache_dir.join(sandbox_id)),
+    );
+    let remote_stage_reason = if restage_incomplete {
+        Some(RestoreSourceSelection::IncompleteRestage)
+    } else {
+        match decide_suspend_restore(
+            restore_placement,
+            selected_uri.is_some(),
+            local_snapshot_unusable,
+            local_artifact_id,
+            expected_local_artifact_id,
+        ) {
+            SuspendRestoreDecision::UseLocal => None,
+            SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+        }
     };
 
     if let Some(remote_stage_reason) = remote_stage_reason {
