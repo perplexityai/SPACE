@@ -115,6 +115,7 @@ const VOLUME_MANAGER_RESTART_RETRY_POLICY: GrpcRetryPolicy = GrpcRetryPolicy {
 
 pub const VOLMGR_SOCKET: &str = pplx_space_host_layout::paths::VOLUME_MANAGER_SOCKET;
 pub const RESTORE_PRIORITY: i32 = 100;
+pub const FOREGROUND_PUSH_PRIORITY: i32 = 100;
 pub const VERIFIED_REPLICA_PROVENANCE_VERSION: u32 = 1;
 const ENSURE_FILE_REPLICA_RETRY_POLICY: GrpcRetryPolicy = GrpcRetryPolicy {
     max_retries: usize::MAX,

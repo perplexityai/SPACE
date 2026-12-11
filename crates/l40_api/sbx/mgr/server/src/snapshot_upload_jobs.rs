@@ -62,6 +62,7 @@ pub(crate) use crate::db::snapshot_upload_jobs::{
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
+const FOREGROUND_CONCURRENCY: usize = 4;
 const JOB_TIMEOUT: Duration = Duration::from_secs(7200);
 const MAX_ATTEMPTS: i32 = 5;
 const TRANSFER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,6 +71,16 @@ const TRANSFER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn worker_config() -> WorkerConfig {
     WorkerConfig::new(DEFAULT_CONCURRENCY, JOB_TIMEOUT, MAX_ATTEMPTS)
         .with_kind_concurrency(SNAPSHOT_UPLOAD_JOB_KIND, DEFAULT_CONCURRENCY)
+        .with_kind_priority_bands(
+            SNAPSHOT_UPLOAD_JOB_KIND,
+            [crate::db::jobs::PriorityBand::new(
+                crate::db::jobs::JobPriority::new(
+                    pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                ),
+                FOREGROUND_CONCURRENCY,
+                FOREGROUND_CONCURRENCY,
+            )],
+        )
         .with_recovery_job_kind(SNAPSHOT_UPLOAD_JOB_KIND)
 }
 
@@ -145,6 +156,7 @@ impl JobExecutor for SnapshotUploadExecutor {
         }
 
         let mut payload: SnapshotUploadJobs = job.payload_as()?;
+        payload.push_priority = payload.push_priority.max(job.priority.get());
         if !payload.includes_metadata_job {
             let error = JobError::permanent("snapshot upload requires staged metadata");
             converge_failed_upload(&payload, "unstaged_metadata", error.message()).await;

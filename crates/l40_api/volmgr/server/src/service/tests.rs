@@ -164,6 +164,7 @@ fn service_over_migrated_db(temp: &tempfile::TempDir) -> VolumeManagerService {
         temp.path().join("staging"),
         VolumeManagerServiceConfig {
             push_concurrency: 1,
+            push_priority_bands: Vec::new(),
             pull_concurrency: 1,
             pull_priority_bands: Vec::new(),
             transfer_timeout: Duration::from_secs(1),
@@ -208,6 +209,7 @@ async fn btrfs_resubmission_reuses_live_or_completed_jobs_but_restages_terminal_
             source_id: uuid::Uuid::now_v7().to_string(),
             artifact_dir: temp.path().join("artifact").to_string_lossy().into_owned(),
             s3_uri: "s3://bucket/snapshot/rootfs.btrfs-send".into(),
+            priority: 0,
         };
         let mut staged = Vec::new();
         // Exercise real submission and SQLite ownership, replacing only the
@@ -1643,6 +1645,162 @@ async fn protected_priority_pull_is_admitted_when_default_band_is_full() {
         worker.get_job(&reserved).unwrap().unwrap().priority.get(),
         100
     );
+}
+
+#[tokio::test]
+async fn foreground_push_and_btrfs_push_jump_ahead_of_queued_background_pushes() {
+    use pplx_space_volmgr_store::jobs::{JobError, JobExecutor, JobPriority};
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Clone)]
+    struct BlockingPushExecutor {
+        started: mpsc::UnboundedSender<String>,
+        release: Arc<Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl JobExecutor for BlockingPushExecutor {
+        async fn execute(
+            &self,
+            job: &pplx_space_volmgr_store::jobs::Job,
+            _cancellation: tokio_util::sync::CancellationToken,
+        ) -> Result<i64, JobError> {
+            let _ = self.started.send(format!("{}:{}", job.kind, job.job_id));
+            self.release.notified().await;
+            Ok(0)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join(TEST_DB);
+    pplx_space_volmgr_store::database::migrate(&db_path)
+        .await
+        .unwrap();
+    let conn = crate::db::open(db_path.to_str().unwrap()).unwrap();
+    let db = SharedConnection::new(conn);
+    let staging = StagingDir::ensure(temp.path().join("staging")).unwrap();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let worker = db.background_worker(
+        BlockingPushExecutor {
+            started: started_tx,
+            release: Arc::clone(&release),
+        },
+        WorkerConfig::new(1, Duration::from_secs(60), 1)
+            .with_kind_concurrency(PUSH_KIND, 1)
+            .with_kind_priority_bands(PUSH_KIND, [PriorityBand::new(JobPriority::new(100), 1, 1)])
+            .with_kind_concurrency(crate::btrfs_push::KIND, 1)
+            .with_kind_priority_bands(
+                crate::btrfs_push::KIND,
+                [PriorityBand::new(JobPriority::new(100), 1, 1)],
+            ),
+    );
+
+    let src1 = temp.path().join("bg1.bin");
+    let src2 = temp.path().join("bg2.bin");
+    let src3 = temp.path().join("fg.bin");
+    std::fs::write(&src1, b"bg1").unwrap();
+    std::fs::write(&src2, b"bg2").unwrap();
+    std::fs::write(&src3, b"fg").unwrap();
+
+    let push_req = |path: &Path, key: &str, priority: i32| PushFileRequest {
+        subject_id: "sandbox:019d84bd-280d-7331-99c6-b63377f3a3a2".to_string(),
+        local_path: path.to_string_lossy().into_owned(),
+        s3_uri: format!("s3://bucket/{key}?region=us-east-2"),
+        priority,
+    };
+
+    // Saturate the single default push slot with a background upload, then queue a second.
+    let bg1 = super::transfers::submit_push(&worker, &staging, &push_req(&src1, "bg1", 0))
+        .await
+        .unwrap();
+    assert_eq!(started_rx.recv().await.unwrap(), format!("push:{bg1}"));
+    let bg2 = super::transfers::submit_push(&worker, &staging, &push_req(&src2, "bg2", 0))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), started_rx.recv())
+            .await
+            .is_err(),
+        "second background push must wait while default push slot is saturated"
+    );
+
+    // Foreground push starts immediately on the reserved band slot.
+    let fg = super::transfers::submit_push(
+        &worker,
+        &staging,
+        &push_req(
+            &src3,
+            "fg",
+            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await
+            .expect("foreground push must jump ahead of queued background pushes")
+            .unwrap(),
+        format!("push:{fg}")
+    );
+    assert_eq!(worker.get_job(&bg2).unwrap().unwrap().priority.get(), 0);
+    assert_eq!(
+        worker.get_job(&fg).unwrap().unwrap().priority.get(),
+        pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+    );
+
+    // Same proof for `push_btrfs_send`: saturate default slot, queue background,
+    // verify foreground btrfs push runs immediately.
+    let btrfs_bg1 = worker
+        .submit_with_priority_and_duplicate_policy(
+            crate::btrfs_push::KIND,
+            "{}",
+            Some("sandbox:bg1"),
+            Some("btrfs-bg1"),
+            JobPriority::new(0),
+            pplx_space_volmgr_store::jobs::DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    assert_eq!(
+        started_rx.recv().await.unwrap(),
+        format!("push_btrfs_send:{btrfs_bg1}")
+    );
+    let _btrfs_bg2 = worker
+        .submit_with_priority_and_duplicate_policy(
+            crate::btrfs_push::KIND,
+            "{}",
+            Some("sandbox:bg2"),
+            Some("btrfs-bg2"),
+            JobPriority::new(0),
+            pplx_space_volmgr_store::jobs::DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), started_rx.recv())
+            .await
+            .is_err(),
+        "second background btrfs push must wait"
+    );
+    let btrfs_fg = worker
+        .submit_with_priority_and_duplicate_policy(
+            crate::btrfs_push::KIND,
+            "{}",
+            Some("sandbox:fg"),
+            Some("btrfs-fg"),
+            JobPriority::new(pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY),
+            pplx_space_volmgr_store::jobs::DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await
+            .expect("foreground btrfs push must jump ahead of queued background pushes")
+            .unwrap(),
+        format!("push_btrfs_send:{btrfs_fg}")
+    );
+
+    release.notify_waiters();
 }
 
 #[test]

@@ -1368,15 +1368,34 @@ impl SandboxManagerService {
         }
         let submission = async {
             match joined {
-                Some(job_id) => Ok(job_id),
+                Some(job_id) => {
+                    if let Err(error) = self.snapshot_upload_worker.promote_pending_job(
+                        crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                        &job_id,
+                        crate::db::jobs::JobPriority::new(
+                            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        ),
+                    ) {
+                        tracing::warn!(
+                            sandbox_id = %sandbox.id,
+                            job_id = %job_id,
+                            %error,
+                            "failed to promote joined teardown snapshot upload job"
+                        );
+                    }
+                    Ok(job_id)
+                }
                 None => match self
                     .enqueue_suspend_artifact_backup(
                         sandbox,
-                        backup.artifact.local_artifact_id,
-                        &backup.artifact.local_path,
-                        backup.format,
-                        backup.registration_generation(),
-                        earlier_upload_vouches,
+                        super::backup_submission::SuspendArtifactBackup {
+                            local_artifact_id: backup.artifact.local_artifact_id,
+                            snapshot_dir: &backup.artifact.local_path,
+                            format: backup.format,
+                            registration_generation: backup.registration_generation(),
+                            capture_vouched: earlier_upload_vouches,
+                            push_priority: pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        },
                     )
                     .await
                     .map_err(|error| {

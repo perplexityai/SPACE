@@ -91,6 +91,7 @@ pub struct VolumeManagerService {
 
 pub struct VolumeManagerServiceConfig {
     pub push_concurrency: usize,
+    pub push_priority_bands: Vec<PriorityBand>,
     pub pull_concurrency: usize,
     pub pull_priority_bands: Vec<PriorityBand>,
     pub transfer_timeout: Duration,
@@ -109,8 +110,10 @@ impl VolumeManagerService {
         let staging = StagingDir::ensure(staging_dir)?;
         let worker_config = WorkerConfig::new(1, config.transfer_timeout, config.max_attempts)
             .with_kind_concurrency(PUSH_KIND, config.push_concurrency)
+            .with_kind_priority_bands(PUSH_KIND, config.push_priority_bands.clone())
             .with_kind_concurrency(crate::executor::copy::KIND, config.push_concurrency)
             .with_kind_concurrency(crate::btrfs_push::KIND, config.push_concurrency)
+            .with_kind_priority_bands(crate::btrfs_push::KIND, config.push_priority_bands)
             .with_kind_concurrency(PULL_KIND, config.pull_concurrency)
             .with_kind_active_job_limit(PULL_KIND, config.pull_concurrency)
             .with_kind_priority_bands(PULL_KIND, config.pull_priority_bands);

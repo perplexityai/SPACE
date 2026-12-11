@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use pplx_space_node_mgr_client::proto as node;
-use pplx_space_volmgr_store::jobs::{JobError, JobStatus};
+use pplx_space_volmgr_store::jobs::{JobError, JobPriority, JobStatus};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
@@ -84,6 +84,7 @@ impl crate::service::VolumeManagerService {
             .into_owned();
         let dedup = format!("{sandbox_id}:{source_id}:{}", req.s3_uri);
         let _submission = self.btrfs_submission.lock().await;
+        let priority = JobPriority::new(req.priority);
         // Match ReuseExistingOrCompleted before staging: a failed/cancelled
         // job's lease may already be gone, so resubmission needs a fresh lease.
         if let Some(job) = self
@@ -99,6 +100,11 @@ impl crate::service::VolumeManagerService {
                 )
             })
         {
+            if job.status.parse::<JobStatus>() == Ok(JobStatus::Pending) && priority > job.priority
+            {
+                self.worker
+                    .promote_pending_job(KIND, &job.job_id, priority)?;
+            }
             return Ok(crate::proto::SubmitTransferResponse {
                 job_id: job.job_id.to_string(),
             });
@@ -132,11 +138,12 @@ impl crate::service::VolumeManagerService {
         };
         let serialized =
             serde_json::to_string(&payload).map_err(|error| Status::internal(error.to_string()))?;
-        let submitted = self.worker.submit_with_duplicate_policy(
+        let submitted = self.worker.submit_with_priority_and_duplicate_policy(
             KIND,
             &serialized,
             Some(&subject_id),
             Some(&dedup),
+            priority,
             pplx_space_volmgr_store::jobs::DuplicatePolicy::ReuseExistingOrCompleted,
         );
         match submitted {

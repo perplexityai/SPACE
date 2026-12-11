@@ -297,6 +297,7 @@ async fn main() -> anyhow::Result<()> {
                     subject_id: subject,
                     local_path,
                     s3_uri,
+                    priority: 0,
                 })
                 .await?
                 .into_inner();
@@ -335,6 +336,7 @@ async fn main() -> anyhow::Result<()> {
                     subject_id: subject,
                     local_path,
                     s3_uri,
+                    priority: 0,
                 })
                 .await?
                 .into_inner();

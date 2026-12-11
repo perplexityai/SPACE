@@ -733,6 +733,70 @@ async fn multiple_priority_bands_protect_each_band() {
 }
 
 #[tokio::test]
+async fn priority_bands_without_active_job_limit_queue_background_and_run_foreground_immediately() {
+    let conn = Connection::open_in_memory().unwrap();
+    init_test_schema(&conn);
+    let executor = TestExecutor::blocking();
+    let worker = BackgroundWorker::new(
+        Arc::new(Mutex::new(conn)),
+        executor.clone(),
+        WorkerConfig::new(1, Duration::from_secs(60), 1)
+            .with_kind_concurrency("push", 1)
+            .with_kind_priority_bands("push", [PriorityBand::new(JobPriority::new(100), 1, 1)]),
+    );
+
+    worker
+        .submit_with_priority_and_duplicate_policy(
+            "push",
+            "bg-1",
+            Some("sandbox:bg-1"),
+            Some("bg-1"),
+            JobPriority::new(0),
+            DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    executor.wait_started(1).await;
+
+    // A second background job queues in SQLite without hitting RESOURCE_EXHAUSTED,
+    // and stays queued while the default slot is saturated.
+    let bg_second = worker
+        .submit_with_priority_and_duplicate_policy(
+            "push",
+            "bg-2",
+            Some("sandbox:bg-2"),
+            Some("bg-2"),
+            JobPriority::new(0),
+            DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        executor.started.load(Ordering::SeqCst),
+        1,
+        "second background job must not consume the foreground priority band"
+    );
+
+    // Foreground push starts immediately on the reserved band slot ahead of bg_second.
+    let fg = worker
+        .submit_with_priority_and_duplicate_policy(
+            "push",
+            "fg-1",
+            Some("sandbox:fg-1"),
+            Some("fg-1"),
+            JobPriority::new(100),
+            DuplicatePolicy::ReuseExistingOrCompleted,
+        )
+        .unwrap();
+    executor.wait_started(2).await;
+    assert_eq!(
+        worker.get_job(&bg_second).unwrap().unwrap().status,
+        "pending"
+    );
+    assert_eq!(worker.get_job(&fg).unwrap().unwrap().status, "running");
+    executor.release();
+}
+
+#[tokio::test]
 async fn dedup_promotion_during_backoff_changes_retry_scheduling_priority() {
     let conn = Connection::open_in_memory().unwrap();
     init_test_schema(&conn);

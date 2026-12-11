@@ -882,6 +882,7 @@ async fn node_local_handoff(
             artifact_id,
             snapshot_dir.to_str().unwrap(),
             Some(SuspendSnapshotFormat::Full),
+            0,
         )
         .await
         .map_err(|error| super::artifact_backup_fence_status(error.to_string()));

@@ -199,6 +199,7 @@ pub(super) struct SuspendSnapshotPublicationContext {
     started_at: std::time::Instant,
     publish_node_state: bool,
     durability: SuspendDurability,
+    push_priority: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -241,6 +242,16 @@ impl SuspendRequestContext {
             GuestSnapshotPreparationBudget::AutoLifecycle
         } else {
             GuestSnapshotPreparationBudget::Standard
+        }
+    }
+
+    pub(super) fn push_priority(&self) -> i32 {
+        if self.durability.is_remote_before_teardown() {
+            return pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY;
+        }
+        match self.event_trigger {
+            Some(SandboxEventTrigger::AutoLifecycle | SandboxEventTrigger::System) => 0,
+            _ => pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
         }
     }
 
@@ -327,6 +338,10 @@ struct ArtifactBackupSubmission<'a> {
     /// upload of the same bytes recorded it so. Without that, the capture's
     /// own record can still show it (see `submit_artifact_backup`).
     capture_vouched: bool,
+    /// Upload priority forwarded to volume-manager and the durable
+    /// `snapshot_upload` worker (`0` = background, `FOREGROUND_PUSH_PRIORITY`
+    /// = explicit API pause/fork/backup).
+    push_priority: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
