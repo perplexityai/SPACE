@@ -96,6 +96,8 @@ pub(super) fn network_pool_status_response(
         sandbox_guest_memory_max_mib: sandbox_cgroup_config.guest_memory_max_mib(),
         sandbox_memory_headroom_mib: crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
         sandbox_cgroup_total_memory_mib: sandbox_cgroup_config.total_memory_mib(config.max_slots),
+        vcpu_admission_max_configured_vcpus: 0,
+        vcpu_admission_configured_vcpus: 0,
     }
 }
 

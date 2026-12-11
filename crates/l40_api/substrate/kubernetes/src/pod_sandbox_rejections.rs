@@ -32,7 +32,7 @@ use kube::{
     api::{ListParams, WatchEvent, WatchParams},
     runtime::{utils::Backoff, watcher::DefaultBackoff},
 };
-use pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX;
+use pplx_space_node_mgr_client::{MEMORY_ADMISSION_REFUSAL_PREFIX, VCPU_ADMISSION_REFUSAL_PREFIX};
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::{
@@ -111,11 +111,19 @@ fn parse_refusal(event_message: &str) -> Option<ParsedRefusal> {
     }
     let (_, reason) = event_message.split_once(RESOURCE_EXHAUSTED_MARKER)?;
     // ResourceExhausted also covers transient queue/slot pressure. The
-    // allocation path's explicit prefix distinguishes memory admission.
-    let (_, reason) = reason.split_once(MEMORY_ADMISSION_REFUSAL_PREFIX)?;
-    Some(ParsedRefusal::MemoryAdmission(
-        format!("{MEMORY_ADMISSION_REFUSAL_PREFIX} {}", reason.trim()).into_boxed_str(),
-    ))
+    // allocation path's explicit prefixes distinguish node admission, and the
+    // configured-vCPU bound is retried like memory admission.
+    [
+        MEMORY_ADMISSION_REFUSAL_PREFIX,
+        VCPU_ADMISSION_REFUSAL_PREFIX,
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        let (_, reason) = reason.split_once(prefix)?;
+        Some(ParsedRefusal::MemoryAdmission(
+            format!("{prefix} {}", reason.trim()).into_boxed_str(),
+        ))
+    })
 }
 
 /// The refusals the process's Events watch has seen, and the waits for them.

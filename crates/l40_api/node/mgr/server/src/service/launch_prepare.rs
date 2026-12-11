@@ -463,6 +463,12 @@ impl NodeManagerService {
                     .enforce_launch_adoption(&client, req.snapshot_restore)
                     .await?;
             }
+            self.record_launched_vcpus(
+                sandbox_id,
+                req.vcpu_count
+                    .unwrap_or_else(|| self.default_sandbox_vcpus()),
+            )
+            .await;
             return Ok(Response::new(LaunchSandboxResponse {
                 pid: pid.get().get(),
                 api_socket_path: control_socket.display().to_string(),
@@ -723,6 +729,12 @@ impl NodeManagerService {
                 .await?;
         }
         let launched = self.launch_admitted_runtime(&lease, request).await?;
+        self.record_launched_vcpus(
+            sandbox_id,
+            req.vcpu_count
+                .unwrap_or_else(|| self.default_sandbox_vcpus()),
+        )
+        .await;
         let fc_pid = launched.pid;
         if let Err(error) = self.pool.set_pid(sandbox_id, fc_pid) {
             tracing::error!(

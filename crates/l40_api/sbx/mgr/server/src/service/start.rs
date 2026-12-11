@@ -2430,6 +2430,9 @@ impl SandboxManagerService {
             );
         }
 
+        let vcpu_default = template_defaults.vcpu.unwrap_or(2);
+        let vcpu = optional_positive_or_default("vcpu", req_vcpu, vcpu_default)
+            .map_err(|error| activation_cleanup.failure(error))?;
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")
         })?;
@@ -2453,6 +2456,7 @@ impl SandboxManagerService {
                 sandbox_id: id.clone(),
                 netns_path,
                 sandbox_cgroup_memory_mib: memory_policy.cgroup_memory_mib,
+                vcpu_count: Some(vcpu),
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.start.node.allocate_network",
@@ -2521,9 +2525,6 @@ impl SandboxManagerService {
         .map_err(|error| activation_cleanup.failure(error))?;
 
         // The runtime adapter owns device names and configuration syntax.
-        let vcpu_default = template_defaults.vcpu.unwrap_or(2);
-        let vcpu = optional_positive_or_default("vcpu", req_vcpu, vcpu_default)
-            .map_err(|error| activation_cleanup.failure(error))?;
         let is_builder = sandbox.user.kind() == SandboxOwnerKind::Builder;
         let guest_cid = alloc.slot.checked_add(3).ok_or_else(|| {
             activation_cleanup.failure(Status::internal("allocated guest CID overflows"))

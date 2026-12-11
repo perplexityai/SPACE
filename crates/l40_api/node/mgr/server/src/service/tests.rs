@@ -571,8 +571,8 @@ pub(super) mod service_tests {
         let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
 
         let (first, second) = tokio::join!(
-            service.allocate_new_lease(first_id, None, 8320),
-            service.allocate_new_lease(second_id, None, 8320)
+            service.allocate_new_lease(first_id, None, 8320, 2),
+            service.allocate_new_lease(second_id, None, 8320, 2)
         );
 
         let outcomes = [first, second];
@@ -593,6 +593,170 @@ pub(super) mod service_tests {
             ))
         )));
         assert_eq!(service.pool.active_memory_reservations().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_lease_admission_bounds_configured_vcpus() {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       1073741824 kB\nMemAvailable:   1073741824 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(4));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        service = service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+            max_configured_vcpus: 20,
+        });
+        let ids = [
+            "019d84bd-280d-7331-99c6-b63377f3a3a2",
+            "019d84bd-280d-7331-99c6-b63377f3b4b5",
+            "019d84bd-280d-7331-99c6-b63377f3c5c6",
+        ]
+        .map(|id| SandboxId::from_str(id).unwrap());
+
+        let (first, second) = tokio::join!(
+            service.allocate_new_lease(ids[0], None, 1024, 16),
+            service.allocate_new_lease(ids[1], None, 1024, 8)
+        );
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+            1,
+            "concurrent allocations must not both pass the bound: {outcomes:?}"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, Err(AllocateNewLeaseError::VcpuAdmission(_))))
+        );
+        let (admitted, refused) = if outcomes[0].is_ok() {
+            (ids[0], ids[1])
+        } else {
+            (ids[1], ids[0])
+        };
+        let room = if admitted == ids[0] { 4 } else { 12 };
+        service
+            .allocate_new_lease(ids[2], None, 1024, room)
+            .await
+            .expect("exactly at the bound admits");
+        let mut status_request = Request::new(crate::proto::NetworkPoolStatusRequest {});
+        status_request.extensions_mut().insert(PeerIdentity::new(
+            users::SPACE_NODECTL.uid,
+            users::SPACE_NODECTL.primary_group.gid,
+            None,
+        ));
+        let status = service
+            .get_network_pool_status(status_request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.vcpu_admission_max_configured_vcpus, 20);
+        assert_eq!(status.vcpu_admission_configured_vcpus, 20);
+        assert!(matches!(
+            service.allocate_new_lease(refused, None, 1024, 1).await,
+            Err(AllocateNewLeaseError::VcpuAdmission(
+                crate::vcpu_admission::VcpuAdmissionError::BoundExceeded {
+                    configured_vcpus: 20,
+                    sandbox_vcpus: 1,
+                    max_configured_vcpus: 20,
+                }
+            ))
+        ));
+
+        service
+            .pool
+            .release(&admitted.to_string())
+            .unwrap()
+            .unwrap();
+        service
+            .allocate_new_lease(refused, None, 1024, 20 - room)
+            .await
+            .expect("a released lease frees its vCPUs");
+    }
+
+    #[tokio::test]
+    async fn launch_recharges_a_lease_its_vm_cgroup_vcpus() {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       1073741824 kB\nMemAvailable:   1073741824 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(4));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_sources =
+            MemoryAdmissionSources::new(meminfo_path, cgroup_base.clone());
+        service = service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+            max_configured_vcpus: 20,
+        });
+        let launched = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let next = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        let default_vcpus = service.default_sandbox_vcpus();
+
+        service
+            .allocate_new_lease(launched, None, 1024, default_vcpus)
+            .await
+            .unwrap();
+        service
+            .record_launched_vcpus(&launched.to_string(), 4)
+            .await;
+        assert_eq!(
+            service.configured_vcpus_for_status().await,
+            Some(u64::from(default_vcpus.max(4))),
+            "an unreadable cgroup charges the larger of the charge and the request"
+        );
+        // The VM runs with 8 vCPUs whatever the launch request resolved, as
+        // when a launch adopts an already running VM.
+        let vm_cgroup = cgroup_base.join(launched.to_string());
+        std::fs::create_dir(&vm_cgroup).unwrap();
+        std::fs::write(vm_cgroup.join("cpu.max"), "800000 100000\n").unwrap();
+        service
+            .record_launched_vcpus(&launched.to_string(), default_vcpus)
+            .await;
+        assert_eq!(service.configured_vcpus_for_status().await, Some(8));
+        std::fs::write(vm_cgroup.join("cpu.max"), "1000000 100000\n").unwrap();
+        let admission = service.memory_admission_lock.lock().await;
+        let launched_id = launched.to_string();
+        let mut recharge = Box::pin(service.record_launched_vcpus(&launched_id, default_vcpus));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), recharge.as_mut())
+                .await
+                .is_err(),
+            "a recharge waits for an admission decision in progress"
+        );
+        assert_eq!(service.configured_vcpus_for_status().await, Some(8));
+        drop(admission);
+        recharge.await;
+        assert_eq!(service.configured_vcpus_for_status().await, Some(10));
+        std::fs::write(vm_cgroup.join("cpu.max"), "800000 100000\n").unwrap();
+        service
+            .record_launched_vcpus(&launched.to_string(), default_vcpus)
+            .await;
+        assert_eq!(
+            service.configured_vcpus_for_status().await,
+            Some(10),
+            "a throttled VM keeps its charge"
+        );
+        assert!(matches!(
+            service.allocate_new_lease(next, None, 1024, 11).await,
+            Err(AllocateNewLeaseError::VcpuAdmission(_))
+        ));
+        service
+            .allocate_new_lease(next, None, 1024, 10)
+            .await
+            .expect("exactly at the bound admits");
     }
 
     pub(in crate::service) fn bind_test_execution(
@@ -730,6 +894,8 @@ pub(super) mod service_tests {
                 vacant.join("firecracker-cgroups"),
             ),
             memory_admission_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            vcpu_admission_config: Default::default(),
+            vcpu_ledger: Default::default(),
             sandbox_cgroup_gate_locks: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

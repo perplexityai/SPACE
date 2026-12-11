@@ -720,6 +720,10 @@ message AllocateRequest {
   // Required (non-zero) when the request creates a new lease.
   uint64 sandbox_cgroup_memory_mib = 3;
   ExecutionFence execution_fence = 4;
+  // Configured vCPUs of the new VM, charged against the node's
+  // configured-vCPU bound. Unset charges the node's sandbox_cgroup.vcpu_count,
+  // the count LaunchSandbox applies when its vcpu_count is unset.
+  optional uint32 vcpu_count = 5;
 }
 
 message AllocateResponse {
@@ -844,6 +848,12 @@ message NetworkPoolStatusResponse {
   uint64 sandbox_guest_memory_max_mib = 17;
   uint64 sandbox_memory_headroom_mib = 18;
   uint64 sandbox_cgroup_total_memory_mib = 19;
+  // The node's bound on the summed configured vCPUs of its active leases.
+  // 0 when unbounded.
+  uint32 vcpu_admission_max_configured_vcpus = 22;
+  // Configured vCPUs charged to the node's active leases. 0 when unbounded
+  // or when active leases cannot be read.
+  uint64 vcpu_admission_configured_vcpus = 23;
 }
 
 message ListNetworkLeasesRequest {}

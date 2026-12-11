@@ -23,6 +23,7 @@ pub mod runtime_paths;
 mod runtime_supervisor_client;
 pub mod service;
 pub mod slot_pool;
+pub mod vcpu_admission;
 
 pub use run::{DEFAULT_NODE_CONFIG_PATH, NodeMgrRunConfig, RunNodeMgrError, SERVICE_NAME, run};
 

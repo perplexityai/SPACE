@@ -51,6 +51,10 @@ impl Default for MemoryAdmissionSources {
 }
 
 impl MemoryAdmissionSources {
+    pub(crate) fn firecracker_cgroup_base(&self) -> &Path {
+        &self.firecracker_cgroup_base
+    }
+
     #[cfg(test)]
     pub(crate) fn new(meminfo_path: PathBuf, firecracker_cgroup_base: PathBuf) -> Self {
         Self {

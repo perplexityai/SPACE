@@ -7,6 +7,7 @@ use pplx_space_host_layout::paths;
 use pplx_space_linux_ids::LinuxPid;
 use pplx_space_sandbox_model::SandboxId;
 
+use crate::metrics::node_cpu::{vcpu_admission_configured_vcpus, vcpu_admission_decision};
 use crate::metrics::node_memory::{
     MemoryAdmissionOutcome, admission_booked_growth, admission_decision,
 };
@@ -116,6 +117,8 @@ pub(super) enum AllocateNewLeaseError {
     #[error(transparent)]
     MemoryAdmission(#[from] MemoryAdmissionEvaluationError),
     #[error(transparent)]
+    VcpuAdmission(#[from] crate::vcpu_admission::VcpuAdmissionError),
+    #[error(transparent)]
     Slot(#[from] AllocateSlotError),
 }
 
@@ -146,11 +149,65 @@ fn record_memory_admission_error(error: &MemoryAdmissionEvaluationError) {
 }
 
 impl NodeManagerService {
+    pub(crate) fn with_vcpu_admission_config(
+        mut self,
+        config: crate::vcpu_admission::VcpuAdmissionConfig,
+    ) -> Self {
+        self.vcpu_admission_config = config;
+        self
+    }
+
+    /// The vCPUs a lease is charged when its request names none: the count
+    /// LaunchSandbox applies to a launch that names none.
+    pub(super) fn default_sandbox_vcpus(&self) -> u32 {
+        self.sandbox_cgroup_config
+            .vcpu_count
+            .unwrap_or(crate::cgroup::DEFAULT_VCPU_COUNT)
+    }
+
+    /// Raises a launched sandbox's charge to its VM cgroup `cpu.max`, or to
+    /// `requested_vcpus` when the cgroup cannot be read; see
+    /// [`VcpuLedger::charge_launch`](crate::vcpu_admission::VcpuLedger::charge_launch).
+    /// The cgroup is read without the admission lock and the charge is written
+    /// under it, so an admission decision sees the charge either before or
+    /// after. The charge is never refused.
+    pub(super) async fn record_launched_vcpus(&self, sandbox_id: &str, requested_vcpus: u32) {
+        if self.vcpu_admission_config.bound().is_none() {
+            return;
+        }
+        let Ok(sandbox_id) = sandbox_id.parse::<SandboxId>() else {
+            return;
+        };
+        let cgroup_vcpus =
+            crate::vcpu_admission::vm_cgroup_vcpus(&self.memory_admission_sources, sandbox_id)
+                .await;
+        let _guard = self.memory_admission_lock.lock().await;
+        self.vcpu_ledger
+            .charge_launch(sandbox_id, cgroup_vcpus, requested_vcpus);
+    }
+
+    /// Configured vCPUs of the node's active leases, or `None` when the
+    /// configured-vCPU bound is unset or active leases cannot be read.
+    pub(super) async fn configured_vcpus_for_status(&self) -> Option<u64> {
+        self.vcpu_admission_config.bound()?;
+        let active_leases = self.pool.active_memory_reservations().ok()?;
+        Some(
+            self.vcpu_ledger
+                .configured_vcpus(
+                    &active_leases,
+                    &self.memory_admission_sources,
+                    self.default_sandbox_vcpus(),
+                )
+                .await,
+        )
+    }
+
     pub(super) async fn allocate_new_lease(
         &self,
         sandbox_id: SandboxId,
         pod_netns: Option<&str>,
         sandbox_cgroup_memory_mib: u64,
+        sandbox_vcpus: u32,
     ) -> Result<SlotInfo, AllocateNewLeaseError> {
         let observed_active_leases = self.pool.active_memory_reservations().inspect_err(|_| {
             admission_decision(MemoryAdmissionOutcome::ReservationsUnobservable)
@@ -178,13 +235,35 @@ impl NodeManagerService {
                 .inspect_err(record_memory_admission_error)?;
             admission_decision(MemoryAdmissionOutcome::Accepted);
             admission_booked_growth("host", measurement.existing_growth_reserve_mib);
-            self.pool.claim_allocation(
+            let vcpu_bounded = self.vcpu_admission_config.bound().is_some();
+            if vcpu_bounded {
+                self.vcpu_ledger.retain_active(&active_leases_at_commit);
+                let configured_vcpus = self
+                    .vcpu_ledger
+                    .configured_vcpus(
+                        &active_leases_at_commit,
+                        &self.memory_admission_sources,
+                        self.default_sandbox_vcpus(),
+                    )
+                    .await;
+                vcpu_admission_configured_vcpus(configured_vcpus);
+                let decision = self
+                    .vcpu_admission_config
+                    .check_new_allocation(configured_vcpus, sandbox_vcpus);
+                vcpu_admission_decision(decision.is_ok());
+                decision?;
+            }
+            let allocation = self.pool.claim_allocation(
                 &sandbox_id.to_string(),
                 pod_netns,
                 Some(NewLeaseMemoryReservation {
                     memory_reservation_mib: sandbox_cgroup_memory_mib,
                 }),
-            )?
+            )?;
+            if vcpu_bounded {
+                self.vcpu_ledger.record(sandbox_id, sandbox_vcpus);
+            }
+            allocation
         };
         self.pool
             .finish_allocation(allocation)
@@ -276,10 +355,16 @@ impl NodeManagerService {
             let sandbox_cgroup_memory_mib = self
                 .sandbox_cgroup_config
                 .allocation_memory_mib(req.sandbox_cgroup_memory_mib)?;
+            let sandbox_vcpus = match req.vcpu_count {
+                Some(0) => return Err(Status::invalid_argument("vcpu_count must be positive")),
+                Some(vcpus) => vcpus,
+                None => self.default_sandbox_vcpus(),
+            };
             self.allocate_new_lease(
                 typed_sandbox_id,
                 pod_netns.as_deref(),
                 sandbox_cgroup_memory_mib,
+                sandbox_vcpus,
             )
             .await
         } else {
@@ -393,6 +478,35 @@ impl NodeManagerService {
                 return Err(Status::resource_exhausted(format!(
                     "{} {error}",
                     pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX
+                )));
+            }
+            Err(AllocateNewLeaseError::VcpuAdmission(error)) => {
+                let crate::vcpu_admission::VcpuAdmissionError::BoundExceeded {
+                    configured_vcpus,
+                    sandbox_vcpus,
+                    max_configured_vcpus,
+                } = &error;
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    configured_vcpus,
+                    sandbox_vcpus,
+                    max_configured_vcpus,
+                    "rejecting new sandbox allocation because configured vCPUs would exceed the node bound"
+                );
+                SandboxEvent::new(
+                    typed_sandbox_id,
+                    SandboxEventType::NetworkAllocationFailed,
+                    SandboxEventSource::NodeManager,
+                )
+                .emit_with(
+                    SandboxEventDetails::default()
+                        .reason("vcpu_admission_resource_exhausted")
+                        .error(error.to_string())
+                        .routine(),
+                );
+                return Err(Status::resource_exhausted(format!(
+                    "{} {error}",
+                    pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX
                 )));
             }
             Err(AllocateNewLeaseError::Slot(error)) => {
@@ -1010,12 +1124,14 @@ impl NodeManagerService {
         let counts = self.pool.counts().map_err(slot_store_status)?;
         let draining = self.pool.is_draining().map_err(slot_store_status)?;
         let config = self.pool.config();
-        Ok(Response::new(network_pool_status_response(
-            &counts,
-            draining,
-            &config,
-            self.sandbox_cgroup_config,
-        )))
+        let mut response =
+            network_pool_status_response(&counts, draining, &config, self.sandbox_cgroup_config);
+        response.vcpu_admission_max_configured_vcpus =
+            self.vcpu_admission_config.bound().unwrap_or(0);
+        if let Some(configured_vcpus) = self.configured_vcpus_for_status().await {
+            response.vcpu_admission_configured_vcpus = configured_vcpus;
+        }
+        Ok(Response::new(response))
     }
 
     pub(super) async fn list_network_leases(

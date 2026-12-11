@@ -46,6 +46,7 @@ fn memory_cli_config(memory_mib: Option<u64>) -> NodeMgrRunConfig {
         sandbox_cgroup_vcpu_count: None,
         sandbox_cgroup_parent_memory_reserve_mib: None,
         memory_admission_reserve_mib: None,
+        vcpu_admission_max_configured_vcpus: None,
     }
 }
 
@@ -134,6 +135,7 @@ fn configuration_precedence_and_owned_sections() {
         "network_pool",
         "sandbox_cgroup",
         "memory_admission",
+        "vcpu_admission",
         "disk_io_reservation",
     ] {
         toml::from_str::<NodeConfig>(&format!("[{section}]\nmisspelled = 1")).unwrap_err();
@@ -148,6 +150,25 @@ fn configuration_precedence_and_owned_sections() {
     assert_eq!(config.sandbox_cgroup.parent_memory_reserve_mib, Some(4096));
     toml::from_str::<NodeConfig>("[network_pool]\nmax_slots = -1").unwrap_err();
     toml::from_str::<NodeConfig>("[network_pool]\ntarget = 1\ntarget_ready_slots = 2").unwrap_err();
+}
+
+#[rstest::rstest]
+#[case(Some(48), "[vcpu_admission]\nmax_configured_vcpus = 96", 48)]
+#[case(None, "[vcpu_admission]\nmax_configured_vcpus = 96", 96)]
+#[case(Some(0), "[vcpu_admission]\nmax_configured_vcpus = 96", 0)]
+#[case(None, "", 0)]
+fn vcpu_admission_bound_precedence(
+    #[case] cli: Option<u32>,
+    #[case] file: &str,
+    #[case] expected: u32,
+) {
+    let mut cli_config = memory_cli_config(None);
+    cli_config.vcpu_admission_max_configured_vcpus = cli;
+    let file: NodeConfig = toml::from_str(file).unwrap();
+    let config = resolve_vcpu_admission_config(&cli_config, &file.vcpu_admission);
+    assert_eq!(config.max_configured_vcpus, expected);
+    assert_eq!(config.bound().is_some(), expected > 0);
+    toml::from_str::<NodeConfig>("[vcpu_admission]\nmax_configured_vcpus = -1").unwrap_err();
 }
 
 // Invoked in a separate test process by the handoff test; ordinary suite

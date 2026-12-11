@@ -665,6 +665,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     sandbox_id: sandbox_id.clone(),
                     netns_path: None,
                     sandbox_cgroup_memory_mib: sandbox_cgroup_memory_mib.get(),
+                    vcpu_count: None,
                 })
                 .await
                 .map_err(|e| format!("ERROR: {e}"))?

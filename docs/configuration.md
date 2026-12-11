@@ -175,6 +175,42 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_SUSPEND_DEFAULT_FORMAT` | `btrfs-send` | Set `full` to roll the suspend codec default back. |
 | `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED` | on | Kill switch. On, the cluster controller contends for its leader Lease when it runs in a Kubernetes pod (`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` both set) or uses the Kubernetes substrate, and otherwise runs the reconcilers without a lease. Off runs them without a lease everywhere. Running without a lease is only safe with one replica. |
 
+Node-manager can bound the summed configured vCPUs of a node's sandboxes with
+`[vcpu_admission].max_configured_vcpus` in its TOML file, or
+`--vcpu-admission-max-configured-vcpus`, which takes precedence. Unset or `0`
+is unbounded, the default. With a bound, `Allocate` refuses a new sandbox when
+the configured vCPUs of the node's active leases plus its own (`AllocateRequest.vcpu_count`,
+or `[sandbox_cgroup].vcpu_count` when unset) would exceed it. The refusal is
+`RESOURCE_EXHAUSTED` prefixed `node vcpu admission refused:`, handled like a
+memory admission refusal, and is counted by `node_cpu.vcpu_admission.decisions`.
+The bound is enforced only at `Allocate`. A successful `LaunchSandbox`, including
+one that adopts a running VM, raises the lease's charge to its VM cgroup
+`cpu.max`, or to the launch request's vCPUs when `cpu.max` cannot be read. A
+launch never lowers a charge, so a VM throttled below its launch count keeps its
+charge, and a lease whose `Allocate` charge exceeds what its VM got stays
+overcharged until it is released. For an adopted VM whose cgroup was unreadable
+both when its charge was recovered and at launch, the charge can be below the
+running quota until the lease is released or a later launch reads its cgroup.
+A launch only corrects the charge and never refuses. A lease allocated without
+`AllocateRequest.vcpu_count`, as an older sandbox-manager sends it, is charged
+`[sandbox_cgroup].vcpu_count`. When its VM launches with more vCPUs, the node
+can sit above the bound until that lease is released.
+Node-manager keeps charges in memory. After a restart, each active lease is
+charged its VM cgroup `cpu.max`, or `[sandbox_cgroup].vcpu_count` when the VM has
+not launched or the quota cannot be read. That is the VM's quota at that point,
+which is not necessarily its launch budget. `UpdateCgroup` never raises a quota
+above the launch budget, and it never changes the charge. So a lease whose quota
+was lowered before the restart is undercharged until it is released, and raising
+the quota back can take the node above the bound. The bound counts
+configuration, not CPU use, and the scheduler does not see it.
+
+Rollout: with the bound unset, node-manager, sandbox-manager and the Kubernetes
+substrate deploy in any order. Releases that predate the setting ignore the
+`[vcpu_admission]` TOML section but reject the flag, so set the bound in the
+TOML file. Turn the bound on only after every sandbox-manager that allocates on
+the node sends `AllocateRequest.vcpu_count`, and after the leases allocated
+without it have been released.
+
 A node-local cleanup that owns a sandbox is not a lifecycle state. Sandbox
 manager publishes it as `cleanup.state` (`REQUIRED` or `FAILED`) on `State`,
 `List` and `ListBuildReferencingSandboxes`, beside the lifecycle the cleanup is
