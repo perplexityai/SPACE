@@ -1,5 +1,21 @@
 """Hermetic Bazel rules for SPACE OCI images and release artifacts."""
 
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@with_cfg.bzl", "with_cfg")
+
+# Build py_binary targets with rules_python's shell bootstrap so launchers
+# packaged into minimal Debian OCI images exec the bundled hermetic Python
+# runtime directly instead of requiring a system python3 on PATH, without
+# altering the top-level build configuration for the rest of the workspace.
+oci_py_binary, _oci_py_binary_internal = (
+    with_cfg(py_binary)
+        .set(
+        Label("@rules_python//python/config_settings:bootstrap_impl"),
+        "script",
+    )
+        .build()
+)
+
 def _guest_update_catalog_dir_impl(ctx):
     out_dir = ctx.actions.declare_directory(ctx.label.name)
     args = ctx.actions.args()
