@@ -41,28 +41,6 @@ _PYTHON_SH_TESTS = {
     "test-list-rollback-unsafe-migrations.sh": True,
 }
 
-# Shell tests that inspect real files (not Bazel runfiles symlinks) via pathlib.is_symlink().
-_DEREF_SH_TESTS = {
-    "test-kind-rust-artifacts-prebuilt.sh": [
-        ".cargo",
-        "crates",
-        "db",
-        "docker",
-        "proto",
-        "scripts",
-        "templates",
-    ],
-    "test-kind-rust-input-key.sh": [
-        ".cargo",
-        "crates",
-        "db",
-        "docker",
-        "proto",
-        "scripts",
-        "templates",
-    ],
-}
-
 # Shell tests that inspect host /proc or process trees incompatible with linux-sandbox PID isolation.
 _NO_SANDBOX_SH_TESTS = {
     "test-kind-localhost-ports.sh": True,
@@ -72,14 +50,6 @@ _NO_SANDBOX_SH_TESTS = {
 _MODERATE_SH_TESTS = {
     "test-check-sqlite-migrations-rollback.sh": True,
     "test-kind-stale-tilt-recovery.sh": True,
-}
-
-# Scripts checked in without +x; invoked via `bash` instead of direct sh_test symlink.
-_NON_EXEC_SH_TESTS = {
-    "test-kind-build-cache.sh": True,
-    "test-kind-build-seed-lock.sh": True,
-    "test-seed-node-containerd.sh": True,
-    "test-stage-guest-kernel-ownership.sh": True,
 }
 
 # Shell tests requiring external host binaries (aws CLI, mksquashfs), network/uv cache,
@@ -97,8 +67,13 @@ _EXTERNAL_SH_TESTS = {
         timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
         src = src,
         data = ["//:repo_test_inputs"],
-        deref_subdirs = _DEREF_SH_TESTS.get(src),
-        non_executable = src in _NON_EXEC_SH_TESTS,
+        system_tools = (
+            ["//bazel/system_tools:jq"] if src in _JQ_SH_TESTS else []
+        ) + (
+            ["//bazel/system_tools:zstd"] if src in _ZSTD_SH_TESTS else []
+        ) + (
+            ["//bazel/system_tools:python3"] if src in _PYTHON_SH_TESTS else []
+        ),
         tags = (
             [
                 "external",
@@ -111,24 +86,9 @@ _EXTERNAL_SH_TESTS = {
                 ] if src in _NO_SANDBOX_SH_TESTS else []
             )
         ),
-        tool_aliases = {"zstd": "@zstd//:zstd_cli"} if src in _ZSTD_SH_TESTS else None,
-        tools = ["@jq_linux_x86_64//file:jq"] if src in _JQ_SH_TESTS else None,
-        use_python_toolchain = src in _PYTHON_SH_TESTS,
     )
     for src in sorted(glob(["test-*.sh"]))
 ]
-
-space_sh_test(
-    name = "migration_versions_test",
-    src = "//scripts:check-migration-versions.sh",
-    data = [
-        "//:db_inputs",
-        "//scripts:lib/migration-base.sh",
-    ],
-    # Invoke via `bash scripts/check-migration-versions.sh` so $0 resolves one
-    # level below the repo root rather than two levels down under scripts/tests/.
-    non_executable = True,
-)
 
 filegroup(
     name = "srcs",
@@ -225,13 +185,8 @@ space_py_test(
     name = "test_cluster_chart_validate_test",
     timeout = "moderate",
     srcs = ["test_cluster_chart_validate.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -320,13 +275,8 @@ space_py_test(
     name = "test_kind_control_plane_ha_test",
     timeout = "moderate",
     srcs = ["test_kind_control_plane_ha.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
 
@@ -334,13 +284,8 @@ space_py_test(
     name = "test_kind_data_plane_native_files_test",
     timeout = "moderate",
     srcs = ["test_kind_data_plane_native_files.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -351,13 +296,8 @@ space_py_test(
     name = "test_kind_datadog_backend_test",
     timeout = "moderate",
     srcs = ["test_kind_datadog_backend.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     tags = [
         "external",
         "local",
@@ -374,13 +314,8 @@ space_py_test(
     name = "test_kind_datadog_evidence_test",
     timeout = "moderate",
     srcs = ["test_kind_datadog_evidence.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -405,13 +340,8 @@ space_py_test(
     name = "test_kind_known_egress_chart_test",
     timeout = "moderate",
     srcs = ["test_kind_known_egress_chart.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
 
@@ -426,13 +356,8 @@ space_py_test(
     name = "test_kind_node_service_env_test",
     timeout = "moderate",
     srcs = ["test_kind_node_service_env.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -463,7 +388,6 @@ space_py_test(
     name = "test_kind_registry_cache_test",
     srcs = ["test_kind_registry_cache.py"],
     data = ["//:repo_test_inputs"],
-    env = {"BAZEL_SHORT_PYTHON_EXECUTABLE": "1"},
 )
 
 space_py_test(
@@ -477,13 +401,8 @@ space_py_test(
     name = "test_kind_sandbox_namespace_rbac_test",
     timeout = "moderate",
     srcs = ["test_kind_sandbox_namespace_rbac.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
 
@@ -491,13 +410,8 @@ space_py_test(
     name = "test_kind_telemetry_config_test",
     timeout = "moderate",
     srcs = ["test_kind_telemetry_config.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -508,21 +422,8 @@ space_py_test(
     name = "test_move_crates_test",
     timeout = "moderate",
     srcs = ["test_move_crates.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-        "@rules_rust//rust/toolchain:current_rustc_lib_files",
-        "@rules_rust//rust/toolchain:current_rustfmt_files",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": ":".join([
-            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
-        ]),
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
         "@pip//pytest",
@@ -621,21 +522,8 @@ space_py_test(
     name = "test_rust_artifact_inputs_test",
     timeout = "moderate",
     srcs = ["test_rust_artifact_inputs.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-        "@rules_rust//rust/toolchain:current_rustc_lib_files",
-        "@rules_rust//rust/toolchain:current_rustfmt_files",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": ":".join([
-            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
-        ]),
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
         "@pip//pytest",
@@ -687,14 +575,8 @@ space_py_test(
     name = "test_space_observability_chart_test",
     timeout = "moderate",
     srcs = ["test_space_observability_chart.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-        "BAZEL_WRITABLE_SUBDIRS": "infra:scripts",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         "@pip//pytest",
         "@pip//pyyaml",
@@ -705,14 +587,8 @@ space_py_test(
     name = "test_space_observability_node_wiring_test",
     timeout = "moderate",
     srcs = ["test_space_observability_node_wiring.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@helm_linux_x86_64//:helm",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": "$(rootpath @helm_linux_x86_64//:helm)",
-        "BAZEL_WRITABLE_SUBDIRS": "infra:scripts",
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:helm"],
     deps = [
         "@pip//pytest",
         "@pip//pyyaml",
@@ -723,21 +599,8 @@ space_py_test(
     name = "test_split_rust_module_test",
     timeout = "moderate",
     srcs = ["test_split_rust_module.py"],
-    data = [
-        "//:repo_test_inputs",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-        "@rules_rust//rust/toolchain:current_rustc_lib_files",
-        "@rules_rust//rust/toolchain:current_rustfmt_files",
-    ],
-    env = {
-        "BAZEL_TEST_TOOL_BINS": ":".join([
-            "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-            "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_files)",
-        ]),
-    },
+    data = ["//:repo_test_inputs"],
+    system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
         "@pip//pytest",

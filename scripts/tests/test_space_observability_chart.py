@@ -7,6 +7,7 @@ data arriving in the backends) is verified separately on a disposable cluster.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -20,13 +21,19 @@ NAMESPACE = "space-observability"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def vendored_dependencies() -> None:
+def vendored_dependencies(tmp_path_factory: pytest.TempPathFactory) -> None:
     """Vendor the library chart into each signal chart, then the umbrella.
 
     Helm does not resolve nested file:// dependencies, so each signal chart's
     own `common` dependency must be in its charts/ before it is packaged into
-    the umbrella's.
+    the umbrella's. Stage charts in a writable temp copy so read-only runfiles
+    and developer worktrees are not mutated.
     """
+    global CHARTS, UMBRELLA
+    staged = tmp_path_factory.mktemp("obs-charts") / "charts"
+    shutil.copytree(ROOT / "infra/space/observability/charts", staged, symlinks=False)
+    CHARTS = staged
+    UMBRELLA = staged / "space-observability"
     for chart in ("metrics", "logs", "traces", "grafana", "space-observability"):
         result = subprocess.run(
             ["helm", "dependency", "build", str(CHARTS / chart)],
@@ -38,9 +45,10 @@ def vendored_dependencies() -> None:
             pytest.fail(f"helm dependency build {chart} failed:\n{result.stderr}")
 
 
-def render(*args: str, chart: Path = UMBRELLA, namespace: str = NAMESPACE) -> subprocess.CompletedProcess:
+def render(*args: str, chart: Path | None = None, namespace: str = NAMESPACE) -> subprocess.CompletedProcess:
+    target = chart if chart is not None else UMBRELLA
     return subprocess.run(
-        ["helm", "template", "so", str(chart), "--namespace", namespace, *args],
+        ["helm", "template", "so", str(target), "--namespace", namespace, *args],
         capture_output=True,
         text=True,
         check=False,

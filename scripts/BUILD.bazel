@@ -1,4 +1,5 @@
 load("//bazel:rust.bzl", "space_rust_binary")
+load("//bazel:sh_test.bzl", "space_sh_test")
 
 exports_files(
     [
@@ -46,4 +47,13 @@ space_rust_binary(
     crate_root = "generate-env-contract.rs",
     edition = "2024",
     visibility = ["//shim:__pkg__"],
+)
+
+space_sh_test(
+    name = "migration_versions_test",
+    src = "check-migration-versions.sh",
+    data = [
+        "lib/migration-base.sh",
+        "//:db_inputs",
+    ],
 )

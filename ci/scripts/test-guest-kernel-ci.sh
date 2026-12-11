@@ -18,6 +18,20 @@ SCRIPT="${KERNEL_DIR}/ci.sh"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
+if ! git -C "${KERNEL_DIR}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    ORIG_ROOT="$(cd "${KERNEL_DIR}/../../.." && pwd)"
+    mkdir -p "${WORK_DIR}/fixture-repo/templates/firecracker"
+    cp -RL "${KERNEL_DIR}" "${WORK_DIR}/fixture-repo/templates/firecracker/kernel"
+    ln -s "${ORIG_ROOT}/ci" "${WORK_DIR}/fixture-repo/ci"
+    git -C "${WORK_DIR}/fixture-repo" init -q -b main
+    git -C "${WORK_DIR}/fixture-repo" config user.name "SPACE Test"
+    git -C "${WORK_DIR}/fixture-repo" config user.email "test@example.invalid"
+    git -C "${WORK_DIR}/fixture-repo" add -A templates/firecracker/kernel
+    git -C "${WORK_DIR}/fixture-repo" commit -q -m "fixture"
+    KERNEL_DIR="${WORK_DIR}/fixture-repo/templates/firecracker/kernel"
+    SCRIPT="${KERNEL_DIR}/ci.sh"
+fi
+
 REPOSITORY="registry.example/space-guest-kernel-ci"
 BASE="ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc"
 MIRROR="ghcr.io/example/mirror@sha256:$(printf 'b%.0s' {1..64})"
@@ -155,7 +169,7 @@ for dir in "${path_dirs[@]}"; do
     for command in "${dir}"/*; do
         name="${command##*/}"
         case "${name}" in timeout | gtimeout) continue ;; esac
-        if [ -x "${command}" ] && [ ! -e "${WORK_DIR}/no-timeout/${name}" ]; then
+        if [ -x "${command}" ] && [ ! -e "${WORK_DIR}/no-timeout/${name}" ] && [ ! -L "${WORK_DIR}/no-timeout/${name}" ]; then
             ln -s "${command}" "${WORK_DIR}/no-timeout/${name}"
         fi
     done

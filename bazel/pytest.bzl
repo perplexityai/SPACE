@@ -1,6 +1,7 @@
 """Thin Bazel-native py_test macro for pytest suites."""
 
 load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/system_tools:defs.bzl", "system_tools_env")
 
 def space_py_test(
         name,
@@ -9,6 +10,7 @@ def space_py_test(
         explicit_deps = None,
         data = None,
         env = None,
+        system_tools = None,
         args = None,
         tags = None,
         timeout = "short",
@@ -22,6 +24,7 @@ def space_py_test(
       explicit_deps: Additional Python dependencies not visible from static imports.
       data: Additional runtime data targets.
       env: Additional environment variables.
+      system_tools: Labels of //bazel/system_tools:* targets to prepend to PATH.
       args: Additional pytest CLI arguments.
       tags: Bazel test tags.
       timeout: Bazel test timeout.
@@ -36,6 +39,7 @@ def space_py_test(
     if not test_paths:
         return
 
+    st = system_tools_env(system_tools, env = env, data = data)
     merged_deps = ["@pip//pytest"]
     for dep in list(deps or []) + list(explicit_deps or []):
         if dep not in merged_deps:
@@ -47,8 +51,8 @@ def space_py_test(
         main = "//bazel:pytest_main.py",
         precompile = "disabled",
         args = test_paths + list(args or []),
-        data = list(data or []),
-        env = env,
+        data = st.data,
+        env = st.env or None,
         tags = list(tags or []),
         timeout = timeout,
         deps = merged_deps,

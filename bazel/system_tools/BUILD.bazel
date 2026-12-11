@@ -1,0 +1,46 @@
+load(
+    ":defs.bzl",
+    "system_tools_python",
+    "system_tools_rust",
+    "system_tools_tree",
+)
+
+exports_files(
+    ["system_tools.sh"],
+    visibility = ["//visibility:public"],
+)
+
+system_tools_tree(
+    name = "helm",
+    tools = {"helm": "@helm_linux_x86_64//:helm"},
+    visibility = ["//visibility:public"],
+)
+
+system_tools_tree(
+    name = "jq",
+    tools = {"jq": "@jq_linux_x86_64//file:jq"},
+    visibility = ["//visibility:public"],
+)
+
+system_tools_tree(
+    name = "zstd",
+    tools = {"zstd": "@zstd//:zstd_cli"},
+    visibility = ["//visibility:public"],
+)
+
+system_tools_python(
+    name = "python3",
+    visibility = ["//visibility:public"],
+)
+
+system_tools_rust(
+    name = "rust",
+    cargo = "@rules_rust//rust/toolchain:current_cargo_files",
+    data = [
+        "@rules_rust//rust/toolchain:current_rust_stdlib_files",
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+    ],
+    rustc = "@rules_rust//rust/toolchain:current_rustc_files",
+    rustfmt = "@rules_rust//rust/toolchain:current_rustfmt_files",
+    visibility = ["//visibility:public"],
+)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,13 @@ class RegistryCacheTests(unittest.TestCase):
             calls_file = directory / "calls.jsonl"
             docker = directory / "docker"
             docker.write_text(
-                f"#!{sys.executable}\n"
+                "#!/bin/sh\n"
+                f"exec {shlex.quote(sys.executable)} - \"$@\" <<'PY'\n"
                 "import json, os, sys\n"
                 "with open(os.environ['DOCKER_CALLS'], 'a') as calls:\n"
                 "    calls.write(json.dumps(sys.argv[1:]) + '\\n')\n"
                 "sys.exit(7 if os.environ.get('FAIL_BUILD') in sys.argv else 0)\n"
+                "PY\n"
             )
             docker.chmod(0o755)
             environment = {
