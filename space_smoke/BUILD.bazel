@@ -7,23 +7,9 @@ _py_test(
     name = "inventory_test",
     srcs = ["inventory.py"],
     args = ["--check"],
-    data = ["//:repo_test_inputs"],
+    data = ["scenarios/README.md"],
     main = "inventory.py",
     deps = [":space_smoke"],
-)
-
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-        ],
-    ) + ["//space_smoke/tests:srcs"],
-    visibility = ["//visibility:public"],
 )
 
 py_library(

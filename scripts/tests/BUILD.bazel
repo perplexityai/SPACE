@@ -19,6 +19,240 @@ load("//bazel:pytest.bzl", "space_py_test")
 
 load("//bazel:sh_test.bzl", "space_sh_test")
 
+_BOOTSTRAP_KIND_STACK_DATA = [
+    "lib/bootstrap-kind-stack.sh",
+    "//:infra/space/kind/kind-cluster.yaml.tmpl",
+    "//:infra/space/kind/lib/cluster-name.sh",
+    "//:infra/space/kind/lib/port-forward-supervisors.sh",
+    "//:infra/space/kind/lib/release.sh",
+    "//:infra/space/kind/lib/rust-build.sh",
+    "//:infra/space/kind/lib/storage-credentials.sh",
+    "//:infra/space/kind/lib/substrate.sh",
+    "//:infra/space/kind/scripts/check-kind-node-image.sh",
+    "//:infra/space/kind/scripts/check-node-layout.sh",
+    "//:infra/space/kind/scripts/check-node-vendor.sh",
+    "//:infra/space/kind/scripts/check-object-store-transition.sh",
+    "//:infra/space/kind/scripts/check-postgres-data.sh",
+    "//:infra/space/kind/scripts/host-udev-mask.sh",
+    "//:infra/space/kind/scripts/install-fc-vendor.sh",
+    "//:infra/space/kind/scripts/kind-node-image.sh",
+    "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+    "//:kind_node_files",
+    "//ci:mirrored-images.txt",
+    "//ci/scripts:lib/test-deps.sh",
+    "//ci/scripts:mirror-images.sh",
+    "//infra/space/identity:node-identities.sh",
+    "//scripts:lib/space-loop-devices.sh",
+    "//scripts:lib/space-smoke-prereqs.sh",
+]
+
+_KIND_RUST_FIXTURE_DATA = [
+    "lib/kind-rust-fixture.py",
+    "//:.cargo/config.toml",
+    "//:.dockerignore",
+    "//:Cargo.lock",
+    "//:Cargo.toml",
+    "//:db_inputs",
+    "//:docker/Dockerfile.rust-artifacts-host",
+    "//:docker/Dockerfile.rust-build-common",
+    "//:docker/Dockerfile.rust-build-kind",
+    "//:docker/run-cargo-with-sccache.sh",
+    "//:firecracker_recipes",
+    "//:infra/space/kind/lib/build-cache.sh",
+    "//:infra/space/kind/lib/rust-build.sh",
+    "//:infra/space/kind/lib/shared-build-inputs.sh",
+    "//:infra/space/kind/scripts/build-rust-artifacts.sh",
+    "//:infra/space/kind/scripts/test-hook-features.sh",
+    "//:proto_inputs",
+    "//:rust-toolchain.toml",
+    "//:workspace_crate_sources",
+    "//ci:mirrored-images.txt",
+    "//infra/space/identity:node-identities.sh",
+    "//scripts:build-runtime-supervisor.sh",
+    "//templates/firecracker/seed:rootfs-builder.sh",
+]
+
+_SH_TEST_DATA = {
+    "test-check-migration-versions.sh": [
+        "//scripts:check-migration-versions.sh",
+        "//scripts:lib/migration-base.sh",
+    ],
+    "test-check-postgres-migrations-isolated.sh": [
+        "//ci/scripts:ensure-uv.sh",
+        "//ci/scripts:lib/uv-run.sh",
+        "//scripts:check-postgres-migrations-isolated.sh",
+        "//scripts:check_postgres_partial_indexes.py",
+        "//scripts:lib/migration-base.sh",
+    ],
+    "test-check-postgres-migrations-squawk.sh": [
+        "test_check_postgres_partial_indexes.py",
+        "//ci/scripts:ensure-uv.sh",
+        "//ci/scripts:lib/uv-run.sh",
+        "//ci/scripts:run-python-tests.sh",
+        "//scripts:check-postgres-migrations-squawk.sh",
+        "//scripts:check_postgres_partial_indexes.py",
+        "//scripts:lib/migration-base.sh",
+    ] + glob(["fixtures/postgres-partial-index/**"]),
+    "test-check-sqlite-migrations-rollback.sh": [
+        "//ci/scripts:check-sqlite-migrations-rollback-per-commit.sh",
+        "//ci/scripts:resolve-migration-base.sh",
+        "//scripts:check-sqlite-migrations-rollback.sh",
+        "//scripts:check_sqlite_migrations_rollback.py",
+        "//scripts:lib/migration-base.sh",
+    ],
+    "test-firecracker-kernel-build.sh": [
+        "//:firecracker_kernel",
+    ],
+    "test-kind-build-cache.sh": [
+        "//:Cargo.toml",
+        "//:docker/Dockerfile.api",
+        "//:docker/Dockerfile.cluster-controller",
+        "//:docker/Dockerfile.data-plane",
+        "//:docker/Dockerfile.kind-fake-ec2",
+        "//:docker/Dockerfile.kind-key-broker",
+        "//:docker/Dockerfile.kind-sts-bridge",
+        "//:docker/Dockerfile.seed-publish",
+        "//:docker/Dockerfile.ui",
+        "//:docker/Dockerfile.worker",
+        "//:firecracker_recipes",
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/rust-build.sh",
+        "//:infra/space/kind/lib/shared-build-inputs.sh",
+        "//:infra/space/kind/scripts/build-seed.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//:infra/space/kind/scripts/runtime-image-cache.sh",
+        "//ci:mirrored-images.txt",
+        "//ci/scripts:lib/test-deps.sh",
+        "//ci/scripts:mirror-images.sh",
+        "//templates/firecracker/seed:Dockerfile",
+        "//templates/firecracker/seed:rootfs-builder.sh",
+    ],
+    "test-kind-build-seed-lock.sh": [
+        "//:Cargo.toml",
+        "//:firecracker_recipes",
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/shared-build-inputs.sh",
+        "//:infra/space/kind/scripts/build-seed.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//ci:mirrored-images.txt",
+        "//ci/scripts:lib/test-deps.sh",
+        "//ci/scripts:mirror-images.sh",
+        "//templates/firecracker/seed:Dockerfile",
+        "//templates/firecracker/seed:rootfs-builder.sh",
+    ],
+    "test-kind-disk-headroom.sh": [
+        "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/scripts/check-disk-headroom.sh",
+    ],
+    "test-kind-host-udev.sh": _BOOTSTRAP_KIND_STACK_DATA,
+    "test-kind-localhost-ports.sh": [
+        "//:Tiltfile",
+    ] + _BOOTSTRAP_KIND_STACK_DATA + glob(["smoke-kind-*.sh"]),
+    "test-kind-node-image.sh": [
+        "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/scripts/check-kind-node-image.sh",
+        "//:infra/space/kind/scripts/kind-node-image.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//:kind_node_files",
+        "//ci:mirrored-images.txt",
+        "//ci/scripts:lib/test-deps.sh",
+        "//ci/scripts:mirror-images.sh",
+        "//infra/space/identity:node-identities.sh",
+        "//scripts:lib/space-loop-devices.sh",
+    ],
+    "test-kind-node-layout.sh": [
+        "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/scripts/check-node-layout.sh",
+        "//:infra/space/kind/scripts/teardown.sh",
+        "//:infra/space/kind/scripts/up.sh",
+    ],
+    "test-kind-pull-base-images.sh": [
+        "//:infra/space/kind/scripts/pull-base-images.sh",
+    ],
+    "test-kind-rust-artifacts-mode.sh": [
+        "//:docker/Dockerfile.rust-artifacts-host",
+        "//:docker/Dockerfile.rust-build-kind",
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/rust-build.sh",
+        "//:infra/space/kind/lib/shared-build-inputs.sh",
+        "//:infra/space/kind/scripts/build-rust-artifacts.sh",
+    ],
+    "test-kind-rust-artifacts-prebuilt.sh": _KIND_RUST_FIXTURE_DATA,
+    "test-kind-rust-artifacts-reuse.sh": _KIND_RUST_FIXTURE_DATA + [
+        "//:infra/space/kind/scripts/sync-rust-sources.py",
+    ],
+    "test-kind-rust-input-key.sh": _KIND_RUST_FIXTURE_DATA,
+    "test-kind-rust-source-sync.sh": [
+        "//:Cargo.toml",
+        "//:infra/space/kind/scripts/sync-rust-sources.py",
+    ],
+    "test-kind-rust-state-cache.sh": [
+        "//:.cargo/config.toml",
+        "//:Cargo.lock",
+        "//:docker/Dockerfile.rust-build-common",
+        "//:docker/Dockerfile.rust-build-kind",
+        "//:docker/run-cargo-with-sccache.sh",
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/rust-build.sh",
+        "//:infra/space/kind/scripts/build-rust-artifacts.sh",
+        "//:infra/space/kind/scripts/rust-state-cache.sh",
+        "//:infra/space/kind/scripts/sync-rust-sources.py",
+        "//:rust-toolchain.toml",
+        "//ci:mirrored-images.txt",
+    ],
+    "test-kind-stale-tilt-recovery.sh": [
+        "//:Tiltfile",
+        "//:infra/space/kind/scripts/teardown.sh",
+        "//:infra/space/kind/scripts/wait-node-publication.sh",
+    ] + _BOOTSTRAP_KIND_STACK_DATA,
+    "test-kind-tombstone-sweep.sh": _BOOTSTRAP_KIND_STACK_DATA,
+    "test-kind-up-restart.sh": [
+        "//:Tiltfile",
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/shared-build-inputs.sh",
+        "//:infra/space/kind/scripts/build-rust-artifacts.sh",
+        "//:infra/space/kind/scripts/check-disk-headroom.sh",
+        "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/teardown.sh",
+        "//:infra/space/kind/scripts/telemetry_config.py",
+        "//:infra/space/kind/scripts/up.sh",
+    ] + _BOOTSTRAP_KIND_STACK_DATA,
+    "test-list-rollback-unsafe-migrations.sh": [
+        "//scripts:check_sqlite_migrations_rollback.py",
+        "//scripts:list-rollback-unsafe-migrations.sh",
+    ],
+    "test-runtime-supervisor-build-identity.sh": [
+        "//scripts:build-runtime-supervisor.sh",
+    ],
+    "test-seed-api-key.sh": [
+        "//scripts:seed-api-key.sh",
+    ],
+    "test-seed-build-metadata.sh": [
+        "//:Cargo.toml",
+        "//crates/l40_api/build/mgr/engine:scripts/build-seed.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
+    ],
+    "test-seed-download-verification.sh": [
+        "//templates/firecracker/seed:rootfs-builder.sh",
+    ],
+    "test-seed-node-containerd.sh": [
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//:infra/space/kind/scripts/lib/seed-containerd-dir.sh",
+        "//:infra/space/kind/scripts/seed-node-containerd.sh",
+        "//ci/scripts:lib/test-deps.sh",
+    ],
+    "test-stage-guest-kernel-ownership.sh": [
+        "//scripts:k8s/stage-guest-kernel.sh",
+    ],
+    "test-volmgr-owned-migrations.sh": [
+        "//:kind_charts",
+        "//scripts:k8s/node-manager-init.sh",
+        "//scripts:k8s/node-manager-runtime-supervisor.sh",
+        "//scripts:k8s/sandbox-manager-start.sh",
+        "//scripts:k8s/stage-guest-kernel.sh",
+    ],
+}
+
 _JQ_SH_TESTS = {
     "test-kind-node-image.sh": True,
     "test-kind-up-restart.sh": True,
@@ -66,7 +300,7 @@ _EXTERNAL_SH_TESTS = {
         name = src.removesuffix(".sh").replace("-", "_"),
         timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
         src = src,
-        data = ["//:repo_test_inputs"],
+        data = _SH_TEST_DATA[src],
         system_tools = (
             ["//bazel/system_tools:jq"] if src in _JQ_SH_TESTS else []
         ) + (
@@ -89,20 +323,6 @@ _EXTERNAL_SH_TESTS = {
     )
     for src in sorted(glob(["test-*.sh"]))
 ]
-
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-        ],
-    ),
-    visibility = ["//visibility:public"],
-)
 
 py_library(
     name = "firewall_rules_postgres",
@@ -137,47 +357,63 @@ space_py_test(
     name = "test_bench_sbx_balloon_test",
     timeout = "moderate",
     srcs = ["test_bench_sbx_balloon.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//scripts:benchmarks/bench-sbx-balloon.py",
+        "//scripts:benchmarks/bench-sbx-balloon.sh",
+        "//scripts:benchmarks/bench-sbx-balloon-summary.py",
+        "//scripts:benchmarks/sbx_bench_common.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_bench_sbx_xnode_test",
     srcs = ["test_bench_sbx_xnode.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//scripts:benchmarks/bench-sbx-xnode.py",
+        "//scripts:benchmarks/bench-sbx-xnode-summary.py",
+        "//scripts:benchmarks/sbx_bench_common.py",
+    ],
 )
 
 space_py_test(
     name = "test_bump_plugin_version_test",
     srcs = ["test_bump_plugin_version.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//scripts:bump_plugin_version.py"],
     explicit_deps = ["@pip//pyyaml"],
 )
 
 space_py_test(
     name = "test_bundle_image_publishing_test",
     srcs = ["test_bundle_image_publishing.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:.github/workflows/artifact-ci.yml",
+        "//ci/scripts:run-space-bundle-builds.py",
+    ],
     deps = ["@pip//pyyaml"],
 )
 
 space_py_test(
     name = "test_check_kind_exclusions_test",
     srcs = ["test_check_kind_exclusions.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//ci:kind-pull-paths.txt",
+        "//ci/scripts:check-kind-exclusions.py",
+        "//ci/scripts:run-rust-checks.sh",
+    ],
 )
 
 space_py_test(
     name = "test_check_postgres_partial_indexes_test",
     srcs = ["test_check_postgres_partial_indexes.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//scripts:check_postgres_partial_indexes.py"] + glob(["fixtures/postgres-partial-index/**"]),
     explicit_deps = ["@pip//pglast"],
 )
 
 space_py_test(
     name = "test_check_test_durations_test",
     srcs = ["test_check_test_durations.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//ci/scripts:check-test-durations.py"],
     deps = ["@pip//pytest"],
 )
 
@@ -185,7 +421,10 @@ space_py_test(
     name = "test_cluster_chart_validate_test",
     timeout = "moderate",
     srcs = ["test_cluster_chart_validate.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:cluster_chart",
+        "//:infra/space/cluster/README.md",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -197,19 +436,23 @@ space_py_test(
 space_py_test(
     name = "test_ecw_reconnect_restore_smoke_test",
     srcs = ["test_ecw_reconnect_restore_smoke.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["smoke-ecw-reconnect-restore.py"],
 )
 
 space_py_test(
     name = "test_ecw_smoke_runtime_test",
     srcs = ["test_ecw_smoke_runtime.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//ci/scripts:tfswitch-lite.sh"],
 )
 
 space_py_test(
     name = "test_env_test_hook_boundary_test",
     srcs = ["test_env_test_hook_boundary.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:Cargo.toml",
+        "//:workspace_crate_sources",
+        "//scripts:source_guards/env_test_hook_boundary.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
@@ -217,7 +460,7 @@ space_py_test(
     name = "test_firewall_rules_pending_round_bound_test",
     timeout = "moderate",
     srcs = ["test_firewall_rules_pending_round_bound.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:db_inputs"],
     tags = [
         "external",
         "local",
@@ -234,7 +477,7 @@ space_py_test(
     name = "test_firewall_rules_pending_round_generation_test",
     timeout = "moderate",
     srcs = ["test_firewall_rules_pending_round_generation.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:db_inputs"],
     tags = [
         "external",
         "local",
@@ -251,7 +494,7 @@ space_py_test(
     name = "test_firewall_rules_rollout_slot_test",
     timeout = "moderate",
     srcs = ["test_firewall_rules_rollout_slot.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:db_inputs"],
     tags = [
         "external",
         "local",
@@ -268,14 +511,14 @@ space_py_test(
 space_py_test(
     name = "test_first_sandbox_example_test",
     srcs = ["test_first_sandbox_example.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:examples/first_sandbox.py"],
 )
 
 space_py_test(
     name = "test_kind_control_plane_ha_test",
     timeout = "moderate",
     srcs = ["test_kind_control_plane_ha.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:kind_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
@@ -284,7 +527,7 @@ space_py_test(
     name = "test_kind_data_plane_native_files_test",
     timeout = "moderate",
     srcs = ["test_kind_data_plane_native_files.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:kind_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -296,7 +539,11 @@ space_py_test(
     name = "test_kind_datadog_backend_test",
     timeout = "moderate",
     srcs = ["test_kind_datadog_backend.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/up.sh",
+        "//:kind_charts",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     tags = [
         "external",
@@ -314,7 +561,11 @@ space_py_test(
     name = "test_kind_datadog_evidence_test",
     timeout = "moderate",
     srcs = ["test_kind_datadog_evidence.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "observability/datadog_evidence.py",
+        "observability/datadog_trace_chunks.py",
+        "//:kind_charts",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -325,14 +576,20 @@ space_py_test(
 space_py_test(
     name = "test_kind_host_paths_test",
     srcs = ["test_kind_host_paths.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "lib/bootstrap-kind-stack.sh",
+        "test-credmgr-dek.py",
+        "//:infra/space/kind/scripts/install-fc-vendor.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//:infra/space/kind/scripts/render-cluster-config.sh",
+    ],
     deps = ["@pip//pyyaml"],
 )
 
 space_py_test(
     name = "test_kind_image_provenance_test",
     srcs = ["test_kind_image_provenance.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:infra/space/kind/scripts/image-provenance.py"],
     deps = ["@pip//pytest"],
 )
 
@@ -340,7 +597,7 @@ space_py_test(
     name = "test_kind_known_egress_chart_test",
     timeout = "moderate",
     srcs = ["test_kind_known_egress_chart.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:kind_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
@@ -348,7 +605,7 @@ space_py_test(
 space_py_test(
     name = "test_kind_load_image_test",
     srcs = ["test_kind_load_image.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:infra/space/kind/scripts/kind-load-image.py"],
     deps = ["@pip//pytest"],
 )
 
@@ -356,7 +613,7 @@ space_py_test(
     name = "test_kind_node_service_env_test",
     timeout = "moderate",
     srcs = ["test_kind_node_service_env.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:kind_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -367,33 +624,37 @@ space_py_test(
 space_py_test(
     name = "test_kind_observability_helpers_test",
     srcs = ["test_kind_observability_helpers.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:infra/space/kind/scripts/install-observability.sh"],
 )
 
 space_py_test(
     name = "test_kind_parallel_report_test",
     srcs = ["test_kind_parallel_report.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["lib/kind_parallel_report.py"],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_kind_prune_superseded_images_test",
     srcs = ["test_kind_prune_superseded_images.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:infra/space/kind/scripts/prune-superseded-images.py"],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_kind_registry_cache_test",
     srcs = ["test_kind_registry_cache.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:infra/space/kind/lib/build-cache.sh",
+        "//:infra/space/kind/lib/rust-build.sh",
+        "//:infra/space/kind/scripts/build-rust-artifacts.sh",
+    ],
 )
 
 space_py_test(
     name = "test_kind_rust_artifact_handoff_test",
     srcs = ["test_kind_rust_artifact_handoff.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:infra/space/kind/scripts/rust-artifact-handoff.py"],
     deps = ["@pip//pytest"],
 )
 
@@ -401,7 +662,7 @@ space_py_test(
     name = "test_kind_sandbox_namespace_rbac_test",
     timeout = "moderate",
     srcs = ["test_kind_sandbox_namespace_rbac.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:kind_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )
@@ -410,7 +671,11 @@ space_py_test(
     name = "test_kind_telemetry_config_test",
     timeout = "moderate",
     srcs = ["test_kind_telemetry_config.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:infra/space/kind/scripts/telemetry_config.py",
+        "//:infra/space/kind/scripts/up.sh",
+        "//:kind_charts",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         ":kind_chart_render",
@@ -422,7 +687,10 @@ space_py_test(
     name = "test_move_crates_test",
     timeout = "moderate",
     srcs = ["test_move_crates.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:rust-toolchain.toml",
+        "//scripts:move_crates.py",
+    ],
     system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
@@ -433,40 +701,65 @@ space_py_test(
 space_py_test(
     name = "test_netgtw_reply_rule_audit_test",
     srcs = ["test_netgtw_reply_rule_audit.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//crates/l40_api/node/mgr/server:src/fixtures/live_inbound_reply_chain.json",
+        "//scripts:netgtw/audit-reply-rules.py",
+    ],
 )
 
 space_py_test(
     name = "test_node_manager_runtime_supervisor_test",
     srcs = ["test_node_manager_runtime_supervisor.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:docker/Dockerfile.worker",
+        "//scripts:k8s/node-manager-runtime-supervisor.sh",
+    ],
 )
 
 space_py_test(
     name = "test_node_selector_extras_smoke_test",
     srcs = ["test_node_selector_extras_smoke.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:Cargo.toml",
+        "//:workspace_crate_sources",
+        "//scripts:source_guards/node_selector_extras_smoke.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_observability_vendor_boundary_test",
     srcs = ["test_observability_vendor_boundary.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:Cargo.toml",
+        "//:workspace_crate_sources",
+        "//scripts:source_guards/observability_vendor_boundary.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_package_cache_test",
     srcs = ["test_package_cache.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:Cargo.lock",
+        "//:pyproject.toml",
+        "//:uv.lock",
+        "//ci:Dockerfile.ci",
+        "//ci/scripts:package-cache.py",
+        "//ci/scripts:run-python-tests.sh",
+        "//scripts:netgtw/traffic/requirements.txt",
+    ],
 )
 
 space_py_test(
     name = "test_prune_cluster_artifacts_test",
     timeout = "moderate",
     srcs = ["test_prune_cluster_artifacts.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//ci/scripts:run-python-tests.sh",
+        "//scripts:admin/prune_cluster_artifacts.py",
+    ],
     explicit_deps = ["@pip//psycopg"],
     tags = [
         "external",
@@ -480,20 +773,24 @@ space_py_test(
 space_py_test(
     name = "test_pull_ci_reuse_test",
     srcs = ["test_pull_ci_reuse.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:.github/workflows/main-ci.yml",
+        "//:.github/workflows/pull-ci.yml",
+        "//ci/scripts:pull-ci-reuse.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_reclaim_backed_btrfs_send_streams_test",
     srcs = ["test_reclaim_backed_btrfs_send_streams.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//scripts:disk-usage/reclaim-backed-btrfs-send-streams.py"],
 )
 
 space_py_test(
     name = "test_rollout_mng_test",
     srcs = ["test_rollout_mng.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//scripts:space-rollout-mng.py"],
     explicit_deps = [
         "@pip//boto3",
         "@pip//requests",
@@ -505,7 +802,7 @@ space_py_test(
     name = "test_runtime_environment_states_memory_retired_test",
     timeout = "moderate",
     srcs = ["test_runtime_environment_states_memory_retired.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:db_inputs"],
     tags = [
         "external",
         "local",
@@ -522,7 +819,13 @@ space_py_test(
     name = "test_rust_artifact_inputs_test",
     timeout = "moderate",
     srcs = ["test_rust_artifact_inputs.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:.cargo/config.toml",
+        "//:Cargo.lock",
+        "//:Cargo.toml",
+        "//:workspace_crate_sources",
+        "//ci/scripts:run-space-bundle-builds.py",
+    ],
     system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
@@ -534,7 +837,7 @@ space_py_test(
     name = "test_sandbox_runtime_upgrade_dispatches_test",
     timeout = "moderate",
     srcs = ["test_sandbox_runtime_upgrade_dispatches.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:db_inputs"],
     tags = [
         "external",
         "local",
@@ -550,13 +853,16 @@ space_py_test(
 space_py_test(
     name = "test_sccache_snapshot_test",
     srcs = ["test_sccache_snapshot.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//ci/scripts:sccache-snapshot.py"],
 )
 
 space_py_test(
     name = "test_space_cluster_smoke_test",
     srcs = ["test_space_cluster_smoke.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "test-sandbox-egress-isolation.py",
+        "//scripts:space-cluster-smoke.py",
+    ],
     explicit_deps = [
         "@pip//grpcio",
         "@pip//opentelemetry_api",
@@ -575,7 +881,7 @@ space_py_test(
     name = "test_space_observability_chart_test",
     timeout = "moderate",
     srcs = ["test_space_observability_chart.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//:observability_charts"],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         "@pip//pytest",
@@ -587,7 +893,12 @@ space_py_test(
     name = "test_space_observability_node_wiring_test",
     timeout = "moderate",
     srcs = ["test_space_observability_node_wiring.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:cluster_chart",
+        "//:observability_charts",
+        "//crates/l10_foundation/observability:src/identity.rs",
+        "//shim:identity.go",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [
         "@pip//pytest",
@@ -599,7 +910,7 @@ space_py_test(
     name = "test_split_rust_module_test",
     timeout = "moderate",
     srcs = ["test_split_rust_module.py"],
-    data = ["//:repo_test_inputs"],
+    data = ["//scripts:split_rust_module.py"],
     system_tools = ["//bazel/system_tools:rust"],
     deps = [
         ":required_test_deps",
@@ -610,12 +921,18 @@ space_py_test(
 space_py_test(
     name = "test_template_recipe_build_smoke_test",
     srcs = ["test_template_recipe_build_smoke.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:firecracker_recipes",
+        "//scripts:template_recipe_build_smoke.py",
+    ],
     deps = ["@pip//pytest"],
 )
 
 space_py_test(
     name = "test_trace_parity_test",
     srcs = ["test_trace_parity.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//scripts:trace_fixture.py",
+        "//scripts:trace_parity.py",
+    ],
 )

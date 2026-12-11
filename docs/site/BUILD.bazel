@@ -4,19 +4,6 @@ load("//bazel:pytest.bzl", "space_py_test")
 # gazelle:python_generation_mode package
 # gazelle:python_root
 
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            "**/__pycache__/**",
-            "**/*.pyc",
-        ],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 py_library(
     name = "site",
     srcs = [
@@ -29,7 +16,6 @@ py_library(
 space_py_test(
     name = "site_test",
     srcs = ["test_build.py"],
-    data = ["//:repo_test_inputs"],
     deps = [":site"],
 )
 

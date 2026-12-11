@@ -22,16 +22,9 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-filegroup(
-    name = "sources",
-    srcs = glob([
-        "**/*.go",
-        "testdata/**",
-    ]) + [
-        "go.mod",
-        "go.sum",
-    ],
-    visibility = ["//visibility:public"],
+exports_files(
+    ["identity.go"],
+    visibility = ["//scripts/tests:__pkg__"],
 )
 
 go_library(

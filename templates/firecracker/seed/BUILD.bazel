@@ -1,17 +1,7 @@
 exports_files(
-    ["rootfs-builder.sh"],
-    visibility = ["//visibility:public"],
-)
-
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            ".cache/**",
-            "output/**",
-        ],
-    ),
+    [
+        "Dockerfile",
+        "rootfs-builder.sh",
+    ],
     visibility = ["//visibility:public"],
 )

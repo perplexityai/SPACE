@@ -1,30 +1,18 @@
 exports_files(
-    ["guest-update-required-since"],
+    [
+        "Dockerfile.ci",
+        "check-scopes/rust.skip",
+        "guest-update-required-since",
+        "kind-console-paths.txt",
+        "kind-placement-paths.txt",
+        "kind-pull-paths.txt",
+        "mirrored-images.txt",
+    ],
     visibility = ["//visibility:public"],
 )
 
 filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-            "**/.env",
-            "**/.env.*",
-            "**/*.env",
-            "**/*.local.*",
-            "bin/helm",
-            "bin/kubectl",
-            "bin/sccache",
-            "bin/tfswitch",
-            "bin/uv",
-            "bin/uvx",
-            "bin/wild",
-            "helm/plugins/**",
-        ],
-    ),
-    visibility = ["//visibility:public"],
+    name = "check_scopes",
+    srcs = glob(["check-scopes/**"]),
+    visibility = ["//ci/scripts:__pkg__"],
 )

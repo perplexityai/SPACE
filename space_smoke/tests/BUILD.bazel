@@ -2,20 +2,6 @@ load("//bazel:pytest.bzl", "space_py_test")
 
 # gazelle:python_generation_mode file
 
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-        ],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 space_py_test(
     name = "test_browser_scenarios_test",
     srcs = ["test_browser_scenarios.py"],
@@ -40,7 +26,10 @@ space_py_test(
 space_py_test(
     name = "test_cross_node_restore_scenario_test",
     srcs = ["test_cross_node_restore_scenario.py"],
-    data = ["//:repo_test_inputs"],
+    data = [
+        "//:infra/space/kind/charts/space-node-service/templates/_helpers.tpl",
+        "//:infra/space/kind/charts/space-sandbox-manager-local/templates/daemonset.yaml",
+    ],
     deps = ["//space_smoke"],
 )
 
@@ -346,7 +335,6 @@ space_py_test(
 space_py_test(
     name = "test_suite_test",
     srcs = ["test_suite.py"],
-    data = ["//:repo_test_inputs"],
     deps = ["//space_smoke"],
 )
 

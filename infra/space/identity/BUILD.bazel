@@ -2,12 +2,3 @@ exports_files(
     ["node-identities.sh"],
     visibility = ["//visibility:public"],
 )
-
-filegroup(
-    name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = ["BUILD.bazel"],
-    ),
-    visibility = ["//visibility:public"],
-)

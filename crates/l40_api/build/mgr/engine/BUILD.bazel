@@ -551,5 +551,5 @@ space_rust_binary(
 
 exports_files(
     ["scripts/build-seed.sh"],
-    visibility = ["//:__pkg__"],
+    visibility = ["//scripts/tests:__pkg__"],
 )
