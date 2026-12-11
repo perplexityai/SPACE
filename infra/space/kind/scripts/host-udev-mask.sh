@@ -100,15 +100,15 @@ active_rules() {
     fi
     for rule in "$dir"/*.rules; do
       [[ -e "$rule" || -L "$rule" ]] || continue
-      # A dangling link reads as missing and does not hide a rule of the same
-      # name below it; a link whose target cannot be checked counts as
-      # unreadable below.
-      status=0
-      resolve "$rule" || status=$?
-      (( status != 1 )) || continue
       name="${rule##*/}"
       [[ -z "${seen[$name]:-}" ]] || continue
       seen[$name]=1
+      # udev lets a dangling link override a rule of the same name below it
+      # and reads nothing from it, so it runs nothing, as a mask does. A link
+      # whose target cannot be checked counts as unreadable below.
+      status=0
+      resolve "$rule" || status=$?
+      (( status != 1 )) || continue
       status=0
       runs_scanner "$rule" 2>/dev/null || status=$?
       case "$status" in

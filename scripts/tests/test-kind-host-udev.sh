@@ -77,7 +77,7 @@ expect 0 "$root" "masked vendor rule beside a dangling rule link"
 root="$(tree dangling-rule-same-name)"
 printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
 ln -s "$root/absent.rules" "$root/etc/udev/rules.d/69-lvm.rules"
-expect 1 "$root" "active vendor rule below a dangling link of the same name"
+expect 0 "$root" "vendor rule overridden by a dangling link of the same name, as udev does"
 rc=0
 bash "$script" --test-root "$root" >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 2 ]] || fail "--test-root without --check: exited $rc, want 2 (usage)"
