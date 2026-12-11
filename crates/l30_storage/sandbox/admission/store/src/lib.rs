@@ -23,6 +23,8 @@ mod live_pending;
 pub use activation::{ActivationBucket, TokenOutcome};
 pub use concurrency::{ConcurrencyBucket, ConcurrencySlots, SlotKey, SlotOutcome, slot_key};
 pub use error::AdmissionStoreError;
-pub use live_pending::{LivePendingSet, PendingOwners, PendingRead, ReserveVerdict};
+pub use live_pending::{
+    LivePendingSet, MemoryCapCheck, MemoryCapScope, PendingOwners, PendingRead, ReserveVerdict,
+};
 pub use pplx_space_sandbox_admission_model::CountedIds;
 pub use pplx_space_sandbox_admission_model::pending::{Member, PendingTiming};

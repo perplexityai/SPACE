@@ -1164,6 +1164,26 @@ impl KubernetesSubstrate {
         )
     }
 
+    /// Count `ids`'s live sandboxes and sum their declared memory (in MiB)
+    /// from the sandbox-pod reflector.
+    pub fn live_sandbox_usage_for_client(
+        &self,
+        ids: &pplx_space_substrate::CountedIds,
+        activating: Option<SandboxId>,
+        already_pending: &std::collections::HashSet<SandboxId>,
+        fallback_memory_mib: u64,
+    ) -> pplx_space_substrate::LiveSandboxUsage {
+        self.pod_client_index.count_usage(
+            ids,
+            &pplx_space_substrate::LiveCountExclusions {
+                activating,
+                already_pending,
+            },
+            fallback_memory_mib,
+            self.pod_reflector_ready.is_ready(),
+        )
+    }
+
     /// Shorten the follower-join poll pacing for a test that needs a join to
     /// notice a published outcome promptly. Production never calls this and
     /// keeps [`Default`](execution::RecoveryJoinBackoffPolicy::default).

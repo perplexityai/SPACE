@@ -25,6 +25,8 @@ fn config(per_client: Option<NonZeroU64>, unknown: Option<NonZeroU64>) -> Client
     ClientLiveCapConfig {
         per_client,
         unknown,
+        per_client_memory_mib: None,
+        unknown_memory_mib: None,
         known_clients: BTreeSet::from(["alpha".to_string()]),
         concurrency_overrides_active: true,
         redis_url: None,
@@ -67,7 +69,9 @@ mod kubernetes_substrate {
     use axum::http::{Request, Response};
     use k8s_openapi::api::core::v1::Pod;
     use kube::client::{Body, ClientBuilder};
-    use pplx_space_sandbox_pod::{SANDBOX_CLIENT_ID_LABEL, SANDBOX_ID_ANNOTATION};
+    use pplx_space_sandbox_pod::{
+        SANDBOX_CLIENT_ID_LABEL, SANDBOX_ID_ANNOTATION, SANDBOX_MEMORY_MIB_ANNOTATION,
+    };
 
     use super::*;
     use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
@@ -76,12 +80,33 @@ mod kubernetes_substrate {
 
     /// A running sandbox pod for `sandbox`, labeled with `client`.
     pub(super) fn labeled_pod(sandbox: SandboxId, client: &str) -> Pod {
+        labeled_pod_with_memory(sandbox, client, None)
+    }
+
+    /// A running sandbox pod for `sandbox`, labeled with `client` and optional
+    /// declared memory in MiB.
+    pub(super) fn labeled_pod_with_memory(
+        sandbox: SandboxId,
+        client: &str,
+        memory_mib: Option<u64>,
+    ) -> Pod {
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(
+            SANDBOX_ID_ANNOTATION.to_string(),
+            serde_json::Value::String(sandbox.to_string()),
+        );
+        if let Some(memory_mib) = memory_mib {
+            annotations.insert(
+                SANDBOX_MEMORY_MIB_ANNOTATION.to_string(),
+                serde_json::Value::String(memory_mib.to_string()),
+            );
+        }
         serde_json::from_value(serde_json::json!({
             "metadata": {
                 "name": format!("sandbox-{sandbox}"),
                 "namespace": "space",
                 "labels": { SANDBOX_CLIENT_ID_LABEL: client },
-                "annotations": { SANDBOX_ID_ANNOTATION: sandbox.to_string() },
+                "annotations": annotations,
             },
             "spec": { "containers": [] },
             "status": { "phase": "Running" },
@@ -104,7 +129,7 @@ mod kubernetes_substrate {
 }
 
 #[cfg(feature = "kubernetes")]
-use kubernetes_substrate::{labeled_pod, substrate as kubernetes};
+use kubernetes_substrate::{labeled_pod, labeled_pod_with_memory, substrate as kubernetes};
 
 #[cfg(feature = "kubernetes")]
 /// Wait for a dropped reservation's background release to land: `client`
@@ -565,5 +590,274 @@ async fn a_kept_entry_lapses_on_its_own_while_another_owner_renews() -> TestResu
     })
     .await;
     assert!(freed.is_ok(), "the kept entry lapsed on its own TTL");
+    Ok(())
+}
+
+/// The optional memory cap admits at the limit, refuses over the limit with a
+/// message naming the memory cap and the same retry floor, sums mixed visible
+/// and pending sizes including the incoming create's own size, and charges the
+/// documented fallback when memory is omitted.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn memory_cap_sums_mixed_sizes_admits_at_limit_and_refuses_over() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let visible_large = SandboxId::new();
+    let visible_unannotated = SandboxId::new();
+    let seen_and_pending = SandboxId::new();
+    let pods = vec![
+        labeled_pod_with_memory(visible_large, "alpha", Some(2048)),
+        // Unannotated pod falls back to DEFAULT_LIVE_CAP_MEMORY_MIB (1024 MiB).
+        labeled_pod(visible_unannotated, "alpha"),
+        // Also reserved below: must not be double-counted.
+        labeled_pod_with_memory(seen_and_pending, "alpha", Some(512)),
+    ];
+    let cfg = ClientLiveCapConfig {
+        per_client_memory_mib: cap(6144),
+        ..config(None, None)
+    };
+    let cap = live_cap(kubernetes(pods), &url, cfg, TIMING);
+    let alpha = id("alpha");
+
+    // Visible total without `seen_and_pending`: 2048 + 1024 = 3072 MiB.
+    // Reserve `seen_and_pending` (512 MiB): total = 3584 MiB <= 6144.
+    let _seen = cap
+        .reserve_with_memory(&alpha, seen_and_pending, Some(512))
+        .await?
+        .expect("visible + pending sandbox admitted");
+
+    // Pending-only 1536 MiB: total = 3584 + 1536 = 5120 MiB <= 6144.
+    let _pending = cap
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(1536))
+        .await?
+        .expect("pending mixed-size sandbox admitted");
+
+    // Incoming 1025 MiB: 5120 + 1025 = 6145 > 6144 -> refused.
+    let refusal = cap
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(1025))
+        .await
+        .expect_err("over memory cap must refuse");
+    assert!(
+        refusal.message.contains("memory cap") && refusal.message.contains("6144 MiB"),
+        "unexpected refusal message: {}",
+        refusal.message
+    );
+    assert!(refusal.retry_after >= Duration::from_secs(5));
+
+    // Precheck also includes the incoming create's size.
+    cap.precheck_with_memory(&alpha, SandboxId::new(), Some(1024))
+        .await
+        .expect("exact limit passes precheck");
+    let precheck_refusal = cap
+        .precheck_with_memory(&alpha, SandboxId::new(), Some(1025))
+        .await
+        .expect_err("over limit fails precheck");
+    assert!(
+        precheck_refusal.message.contains("memory cap"),
+        "{}",
+        precheck_refusal.message
+    );
+
+    // Incoming omitted memory charges DEFAULT_LIVE_CAP_MEMORY_MIB (1024 MiB):
+    // 5120 + 1024 = 6144 == 6144 -> admitted at exact limit.
+    let _at_limit = cap
+        .reserve_with_memory(&alpha, SandboxId::new(), None)
+        .await?
+        .expect("exact limit with omitted memory must admit");
+
+    // Any further sandbox (even 1 MiB) is now over the limit.
+    cap.reserve_with_memory(&alpha, SandboxId::new(), Some(1))
+        .await
+        .expect_err("over limit after filling to exact cap");
+    Ok(())
+}
+
+/// When the memory cap is unset, only the count cap applies regardless of
+/// declared memory sizes; when both are set, whichever limit is reached first
+/// refuses.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn unset_memory_cap_uses_count_only_and_combined_caps_enforce_both() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let alpha = id("alpha");
+
+    // Memory cap unset: huge declared memory sizes still admit up to count cap.
+    let count_only = live_cap(kubernetes(Vec::new()), &url, config(cap(2), None), TIMING);
+    let _a = count_only
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(65536))
+        .await?
+        .expect("first admitted");
+    let _b = count_only
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(65536))
+        .await?
+        .expect("second admitted");
+    let count_refusal = count_only
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(512))
+        .await
+        .expect_err("third hits count cap");
+    assert!(
+        !count_refusal.message.contains("memory cap"),
+        "expected count-cap message, got: {}",
+        count_refusal.message
+    );
+
+    // Both caps set (count=4, memory=4096 MiB): two 2048 MiB sandboxes hit the
+    // memory cap before the count cap.
+    let both_cfg = ClientLiveCapConfig {
+        per_client_memory_mib: cap(4096),
+        ..config(cap(4), None)
+    };
+    let both = live_cap(kubernetes(Vec::new()), &url, both_cfg, TIMING);
+    let _m1 = both
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(2048))
+        .await?
+        .expect("first 2048 MiB admitted");
+    let _m2 = both
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(2048))
+        .await?
+        .expect("second 2048 MiB admitted at exact memory cap");
+    let mem_refusal = both
+        .reserve_with_memory(&alpha, SandboxId::new(), Some(512))
+        .await
+        .expect_err("third hits memory cap before count cap");
+    assert!(
+        mem_refusal.message.contains("memory cap"),
+        "{}",
+        mem_refusal.message
+    );
+    Ok(())
+}
+
+/// Swapping a planned sandbox id to an adopted warm-pool sandbox preserves its
+/// declared memory weight in the pending set.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn swap_preserves_pending_memory_weight() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let cfg = ClientLiveCapConfig {
+        per_client_memory_mib: cap(4096),
+        ..config(None, None)
+    };
+    let cap = live_cap(kubernetes(Vec::new()), &url, cfg, TIMING);
+    let alpha = id("alpha");
+    let planned = SandboxId::new();
+    let adopted = SandboxId::new();
+
+    let mut reservation = cap
+        .reserve_with_memory(&alpha, planned, Some(3072))
+        .await?
+        .expect("3072 MiB admitted");
+    reservation.swap(adopted).await;
+
+    // 3072 + 1025 = 4097 > 4096 -> must still refuse (if swap had lost the
+    // memory weight, fallback 1024 + 1025 = 2049 would have admitted).
+    cap.precheck_with_memory(&alpha, SandboxId::new(), Some(1025))
+        .await
+        .expect_err("swapped sandbox must retain its 3072 MiB weight");
+    cap.precheck_with_memory(&alpha, SandboxId::new(), Some(1024))
+        .await
+        .expect("3072 + 1024 == 4096 fits");
+    Ok(())
+}
+
+/// When count and memory resolve to different client buckets (for example,
+/// `unknown` count cap 2 + per-client memory cap with `live_memory_mib.beta`,
+/// or the reverse), `reserve_with_memory` and `precheck_with_memory` enforce
+/// both scopes independently.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn separate_count_and_memory_scopes_enforce_both_caps() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let quotas = pplx_space_feature_flags::SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG.key();
+    let flags = FeatureFlagClient::fixed_json([(
+        quotas,
+        serde_json::json!({
+            "live": { "beta": 5 },
+            "live_memory_mib": { "beta": 4096 },
+        }),
+    )]);
+
+    // Direction 1: unknown count cap 2 + per-client memory cap (no per-client
+    // count cap). `beta` has its own 4096 MiB memory cap, and still shares the
+    // `unknown` count cap of 2 with `gamma`.
+    let cap_count_unknown = ClientLiveCap::with_config(
+        kubernetes(Vec::new()),
+        ClientLiveCapConfig {
+            per_client: None,
+            unknown: cap(2),
+            per_client_memory_mib: cap(8192),
+            unknown_memory_mib: None,
+            known_clients: BTreeSet::new(),
+            concurrency_overrides_active: true,
+            redis_url: Some(url.clone()),
+        },
+        flags.clone(),
+    )
+    .isolated(&uuid::Uuid::now_v7().simple().to_string(), TIMING);
+
+    let beta = id("beta");
+    let gamma = id("gamma");
+    let _g1 = cap_count_unknown
+        .reserve_with_memory(&gamma, SandboxId::new(), Some(512))
+        .await?
+        .expect("gamma 1 admitted (unknown count 1/2)");
+    let _b1 = cap_count_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await?
+        .expect("beta 1 admitted (unknown count 2/2, beta mem 512/4096)");
+    // Third sandbox for `beta` fits its 4096 MiB memory cap, but hits the
+    // shared `unknown` count cap of 2.
+    cap_count_unknown
+        .precheck_with_memory(&beta, SandboxId::new(), Some(512))
+        .await
+        .expect_err("beta must still be held to the shared unknown count cap of 2");
+    cap_count_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await
+        .expect_err("beta reserve must still be refused by the shared unknown count cap of 2");
+
+    // Direction 2 (reverse): per-client count cap + unknown memory cap (no
+    // per-client memory cap). `beta` has its own count cap of 5, and still
+    // shares the `unknown` memory cap of 2048 MiB with `gamma`.
+    let cap_mem_unknown = ClientLiveCap::with_config(
+        kubernetes(Vec::new()),
+        ClientLiveCapConfig {
+            per_client: cap(10),
+            unknown: None,
+            per_client_memory_mib: None,
+            unknown_memory_mib: cap(2048),
+            known_clients: BTreeSet::new(),
+            concurrency_overrides_active: true,
+            redis_url: Some(url),
+        },
+        flags,
+    )
+    .isolated(&uuid::Uuid::now_v7().simple().to_string(), TIMING);
+
+    let _g_mem = cap_mem_unknown
+        .reserve_with_memory(&gamma, SandboxId::new(), Some(1536))
+        .await?
+        .expect("gamma 1536 MiB admitted (unknown mem 1536/2048)");
+    // `beta` is well under its own count cap of 5, but 1536 + 1024 > 2048 MiB
+    // in the shared `unknown` memory bucket.
+    cap_mem_unknown
+        .precheck_with_memory(&beta, SandboxId::new(), Some(1024))
+        .await
+        .expect_err("beta must still be held to the shared unknown memory cap of 2048 MiB");
+    cap_mem_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(1024))
+        .await
+        .expect_err("beta reserve must be refused by the shared unknown memory cap");
+    let _b_fits = cap_mem_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await?
+        .expect("1536 + 512 == 2048 MiB fits");
     Ok(())
 }

@@ -98,13 +98,43 @@ pub trait ActivationAdmission: Send + Sync {
     /// Hold the reservation until the activation ends.
     fn reserve_live(&self, client: ClientId, sandbox: SandboxId) -> LiveCapFuture<'_>;
 
+    /// Same as [`Self::reserve_live`], passing the activation's declared
+    /// memory in MiB when known.
+    fn reserve_live_with_memory(
+        &self,
+        client: ClientId,
+        sandbox: SandboxId,
+        _memory_mib: Option<u64>,
+    ) -> LiveCapFuture<'_> {
+        self.reserve_live(client, sandbox)
+    }
+
     /// Refuse when `client` is already at its live cap, reserving nothing:
     /// the pre-check before a deferred charge.
     fn precheck_live(&self, client: ClientId, sandbox: SandboxId) -> ActivationAdmissionFuture<'_>;
 
+    /// Same as [`Self::precheck_live`], passing the activation's declared
+    /// memory in MiB when known.
+    fn precheck_live_with_memory(
+        &self,
+        client: ClientId,
+        sandbox: SandboxId,
+        _memory_mib: Option<u64>,
+    ) -> ActivationAdmissionFuture<'_> {
+        self.precheck_live(client, sandbox)
+    }
+
     /// Whether any live cap is configured, so callers can skip the work they
     /// do only to feed a check (a pod-store scan, a record read).
     fn live_cap_configured(&self) -> bool;
+
+    /// Whether a live memory cap applies to `client`'s bucket, so callers with
+    /// an already resolved count-only client key can skip reading the sandbox
+    /// row for `memory_mib`.
+    fn live_memory_cap_applies(&self, client: &ClientId) -> bool {
+        let _ = client;
+        false
+    }
 }
 
 /// The kind of client an activation is for (RFC "Per-client admission
@@ -420,6 +450,19 @@ impl RecoveryCharge {
         sandbox: SandboxId,
         record: Option<&ClientId>,
     ) -> Result<Option<LiveReservation>, SubstrateError> {
+        self.reserve_live_cap_with_memory(sandbox, record, None)
+            .await
+    }
+
+    /// Same as [`Self::reserve_live_cap`], passing the activation's declared
+    /// memory in MiB when known.
+    #[cfg(any(test, feature = "kubernetes"))]
+    pub async fn reserve_live_cap_with_memory(
+        &self,
+        sandbox: SandboxId,
+        record: Option<&ClientId>,
+        memory_mib: Option<u64>,
+    ) -> Result<Option<LiveReservation>, SubstrateError> {
         let Some(admission) = self.admission.as_ref() else {
             return Ok(None);
         };
@@ -427,7 +470,7 @@ impl RecoveryCharge {
             return Ok(None);
         };
         admission
-            .reserve_live(client, sandbox)
+            .reserve_live_with_memory(client, sandbox, memory_mib)
             .await
             .map_err(live_cap_rejection)
     }
@@ -441,12 +484,39 @@ impl RecoveryCharge {
             .is_some_and(|admission| admission.live_cap_configured())
     }
 
+    /// Whether a live memory cap applies to this charge's resolved client
+    /// bucket (or could apply when the client key is still unresolved).
+    #[cfg(feature = "kubernetes")]
+    pub fn live_memory_cap_applies(&self) -> bool {
+        let Some(admission) = self.admission.as_ref() else {
+            return false;
+        };
+        match self.attribution.key() {
+            KeyResolution::Resolved(Some(client)) => admission.live_memory_cap_applies(client),
+            KeyResolution::Resolved(None) => false,
+            KeyResolution::Unresolved => true,
+        }
+    }
+
     /// The read-only pre-check of this activation's live cap.
     #[cfg(feature = "kubernetes")]
     pub async fn precheck_live_cap(
         &self,
         sandbox: SandboxId,
         record: Option<&ClientId>,
+    ) -> Result<(), SubstrateError> {
+        self.precheck_live_cap_with_memory(sandbox, record, None)
+            .await
+    }
+
+    /// Same as [`Self::precheck_live_cap`], passing the activation's declared
+    /// memory in MiB when known.
+    #[cfg(feature = "kubernetes")]
+    pub async fn precheck_live_cap_with_memory(
+        &self,
+        sandbox: SandboxId,
+        record: Option<&ClientId>,
+        memory_mib: Option<u64>,
     ) -> Result<(), SubstrateError> {
         let Some(admission) = self.admission.as_ref() else {
             return Ok(());
@@ -455,7 +525,7 @@ impl RecoveryCharge {
             return Ok(());
         };
         admission
-            .precheck_live(client, sandbox)
+            .precheck_live_with_memory(client, sandbox, memory_mib)
             .await
             .map_err(live_cap_rejection)
     }

@@ -34,13 +34,19 @@
     "space-api-client-concurrency-quotas": {
       "state": "ENABLED",
       "defaultVariant": "env",
-      "_comment": "An empty object leaves every cap at its env/Helm value. Both fields are optional; an entry under `overrides` also allowlists that client id. The subject is the constant `space-cluster` and `cluster_id` is supplied as an attribute, so a rule matching `cluster_id` can give one cluster its own caps while the others fall through to the default. A process with no valid SPACE_CLUSTER_ID, or one running a version that predates the attribute, sends none, and a negated rule (`!=`) still matches it, so match clusters positively with `==` or `in` against an array.",
+      "_comment": "An empty object leaves every cap at its env/Helm value. All fields (`unspecified`, `overrides`, `live`, `live_memory_mib`) are optional; an entry under `overrides`, `live`, or `live_memory_mib` also allowlists that client id while its matching env cap is enabled. The subject is the constant `space-cluster` and `cluster_id` is supplied as an attribute, so a rule matching `cluster_id` can give one cluster its own caps while the others fall through to the default. A process with no valid SPACE_CLUSTER_ID, or one running a version that predates the attribute, sends none, and a negated rule (`!=`) still matches it, so match clusters positively with `==` or `in` against an array.",
       "variants": {
         "env": {},
         "example": {
           "unspecified": 8,
           "overrides": {
             "example-client": 32
+          },
+          "live": {
+            "example-client": 200
+          },
+          "live_memory_mib": {
+            "example-client": 262144
           }
         }
       },

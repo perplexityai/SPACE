@@ -840,6 +840,32 @@ impl Substrate {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "kubernetes"),
+        expect(
+            unused_variables,
+            reason = "Direct keeps no pod inventory; only the Kubernetes arm reads the parameters"
+        )
+    )]
+    pub fn live_sandbox_usage_for_client(
+        &self,
+        ids: &CountedIds,
+        activating: Option<SandboxId>,
+        already_pending: &std::collections::HashSet<SandboxId>,
+        fallback_memory_mib: u64,
+    ) -> LiveSandboxUsage {
+        match &self.inner {
+            Inner::Direct(_) => LiveSandboxUsage::Unknown(LiveSandboxCountUnknown::Unsupported),
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.live_sandbox_usage_for_client(
+                ids,
+                activating,
+                already_pending,
+                fallback_memory_mib,
+            ),
+        }
+    }
+
     /// Count worker nodes that can accept a new sandbox start before
     /// request-specific template/runtime constraints are applied.
     ///
@@ -957,6 +983,22 @@ impl pplx_space_sandbox_admission::AdmissionSignals for Substrate {
         already_pending: &std::collections::HashSet<SandboxId>,
     ) -> LiveSandboxCount {
         Substrate::live_sandboxes_for_client(self, ids, activating, already_pending)
+    }
+
+    fn live_sandbox_usage_for_client(
+        &self,
+        ids: &CountedIds,
+        activating: Option<SandboxId>,
+        already_pending: &std::collections::HashSet<SandboxId>,
+        fallback_memory_mib: u64,
+    ) -> LiveSandboxUsage {
+        Substrate::live_sandbox_usage_for_client(
+            self,
+            ids,
+            activating,
+            already_pending,
+            fallback_memory_mib,
+        )
     }
 
     fn eligible_start_node_count(

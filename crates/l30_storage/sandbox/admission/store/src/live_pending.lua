@@ -7,6 +7,7 @@
 --                                      (the registry an `unknown` check reads)
 --   P .. ':members:' .. id       ZSET  `sandbox|owner` -> expiry
 --   P .. ':clients:' .. sandbox  SET   client ids holding an entry for it
+--   P .. ':memory'               HASH  `sandbox|owner` -> memory_mib (optional)
 --
 -- Each reservation is its own entry, keyed by its sandbox and its owner
 -- token, with its own expiry: renewing, keeping, releasing or forgetting one
@@ -29,6 +30,7 @@ local now = tonumber(now_parts[1]) + tonumber(now_parts[2]) / 1000000.0
 local function ids_key() return prefix .. ':ids' end
 local function members_key(id) return prefix .. ':members:' .. id end
 local function clients_key(sandbox) return prefix .. ':clients:' .. sandbox end
+local function memory_key() return prefix .. ':memory' end
 
 local function entry(sandbox, owner) return sandbox .. '|' .. owner end
 local function entry_sandbox(e) return string.match(e, '^([^|]*)|') end
@@ -70,6 +72,7 @@ local function drop_entries(id, entries)
   local touched = {}
   for _, e in ipairs(entries) do
     redis.call('ZREM', members_key(id), e)
+    redis.call('HDEL', memory_key(), e)
     touched[entry_sandbox(e)] = true
   end
   for sandbox in pairs(touched) do
@@ -97,8 +100,9 @@ local function prune_registry(horizon)
 end
 
 -- Set `owner`'s entry for `sandbox` in `id`'s set to expire at `expiry`.
-local function add_member(id, sandbox, owner, expiry, ttl, grace)
-  redis.call('ZADD', members_key(id), expiry, entry(sandbox, owner))
+local function add_member(id, sandbox, owner, expiry, ttl, grace, memory_mib)
+  local e = entry(sandbox, owner)
+  redis.call('ZADD', members_key(id), expiry, e)
   redis.call('SADD', clients_key(sandbox), id)
   local registered = tonumber(redis.call('ZSCORE', ids_key(), id))
   if not registered or registered < expiry then
@@ -107,6 +111,10 @@ local function add_member(id, sandbox, owner, expiry, ttl, grace)
   touch(members_key(id), ttl, grace)
   touch(clients_key(sandbox), ttl, grace)
   touch(ids_key(), ttl, grace)
+  if memory_mib and memory_mib > 0 then
+    redis.call('HSET', memory_key(), e, tostring(memory_mib))
+    touch(memory_key(), ttl, grace)
+  end
 end
 
 -- Whether `owner`'s entry for `sandbox` is still live. A lapsed entry stays
@@ -143,72 +151,144 @@ local function selected_ids(mode, listed, cutoff)
   return out
 end
 
+-- Largest memory weight recorded across a sandbox's live `sandbox|owner`
+-- entries. Keying `:memory` by `sandbox|owner` isolates concurrent owners of
+-- the same sandbox and ensures a field left behind by an older replica for a
+-- dead owner is never read for a later reservation.
+local function live_memory_mib(live_entries)
+  if not live_entries then return nil end
+  local best = nil
+  for e in pairs(live_entries) do
+    local raw = redis.call('HGET', memory_key(), e)
+    if raw then
+      local mib = tonumber(raw)
+      if mib and (not best or mib > best) then
+        best = mib
+      end
+    end
+  end
+  return best
+end
+
 -- The distinct sandboxes the selected ids hold members for that are live at
--- `cutoff`, other than `skip`.
+-- `cutoff`, other than `skip`, along with each sandbox's live `sandbox|owner`
+-- entries.
 local function pending_members(ids, cutoff, skip)
   local seen = {}
+  local entries = {}
   local out = {}
   for _, id in ipairs(ids) do
     for _, e in ipairs(redis.call('ZRANGEBYSCORE', members_key(id), '(' .. cutoff, '+inf')) do
       local sandbox = entry_sandbox(e)
-      if sandbox ~= skip and not seen[sandbox] then
-        seen[sandbox] = true
-        table.insert(out, sandbox)
+      if sandbox ~= skip then
+        if not seen[sandbox] then
+          seen[sandbox] = true
+          entries[sandbox] = {}
+          table.insert(out, sandbox)
+        end
+        entries[sandbox][e] = true
       end
     end
   end
-  return out
+  return out, entries
 end
 
 local function fmt(t) return string.format('%.6f', t) end
 
 if op == 'read' then
-  -- ARGV: mode, listed ids (','-joined). Returns { cutoff, sandbox... }.
+  -- ARGV: mode, listed ids (','-joined), optional 'memory'.
+  -- Returns { cutoff, sandbox... } or { cutoff, sandbox, memory_mib... }.
   local ids = selected_ids(ARGV[2], split(ARGV[3]), now)
+  local with_memory = ARGV[4] == 'memory'
   local out = { fmt(now) }
-  for _, sandbox in ipairs(pending_members(ids, now, '')) do
+  local pending, entries = pending_members(ids, now, '')
+  for _, sandbox in ipairs(pending) do
     table.insert(out, sandbox)
+    if with_memory then
+      local mem = live_memory_mib(entries[sandbox])
+      table.insert(out, mem and tostring(mem) or '')
+    end
   end
   return out
 end
 
 if op == 'reserve' then
-  -- ARGV: mode, listed ids, cutoff, client id, sandbox, owner, cap,
-  -- visible count, ttl, grace, the sandboxes the read returned (','-joined).
-  -- Returns { verdict, total }: 'admitted', 'renewed', 'refused', 'retry'
-  -- (the read missed members that would decide a refusal) or 'stale' (the
-  -- cutoff is older than the grace).
+  -- ARGV: mode, listed ids, cutoff, client id, sandbox, owner, cap (0 = unset),
+  -- visible count, ttl, grace, the sandboxes the read returned (','-joined),
+  -- optional memory_cap_mib (0 = unset), visible_memory_mib,
+  -- incoming_memory_mib, fallback_memory_mib, and optional separate memory
+  -- scope mem_mode, mem_listed, mem_read (when count and memory use different
+  -- client buckets).
+  -- Returns { verdict, total }: 'admitted', 'renewed', 'refused',
+  -- 'refused_memory', 'retry' (the read missed members that would decide a
+  -- refusal) or 'stale' (the cutoff is older than the grace).
   local mode, listed = ARGV[2], split(ARGV[3])
   local cutoff = tonumber(ARGV[4])
   local client, sandbox, owner = ARGV[5], ARGV[6], ARGV[7]
-  local cap, visible = tonumber(ARGV[8]), tonumber(ARGV[9])
+  local cap, visible = tonumber(ARGV[8]) or 0, tonumber(ARGV[9]) or 0
   local ttl, grace = tonumber(ARGV[10]), tonumber(ARGV[11])
+  local memory_cap = tonumber(ARGV[13]) or 0
+  local visible_mem = tonumber(ARGV[14]) or 0
+  local incoming_mem = tonumber(ARGV[15]) or 0
+  local fallback_mem = tonumber(ARGV[16]) or 0
+  local mem_mode = ARGV[17]
+  local separate_mem_scope = mem_mode ~= nil and mem_mode ~= ''
   if now - cutoff > grace then
     return { 'stale', 0 }
   end
   prune(client, now - grace)
   prune_registry(now - grace)
+  local stored_mem = memory_cap > 0 and incoming_mem or nil
   -- Join a sandbox that already counts: another attempt's entry for it is
   -- still live now. One that lapsed after the read may have freed the slot a
   -- sibling has since taken, so it rechecks the cap.
   if holds_any(client, sandbox, now) then
-    add_member(client, sandbox, owner, now + ttl, ttl, grace)
+    add_member(client, sandbox, owner, now + ttl, ttl, grace, stored_mem)
     return { 'renewed', 0 }
   end
-  local pending = pending_members(selected_ids(mode, listed, cutoff), cutoff, sandbox)
+  local pending, pending_entries = pending_members(selected_ids(mode, listed, cutoff), cutoff, sandbox)
   local total = visible + #pending
-  if total < cap then
-    add_member(client, sandbox, owner, now + ttl, ttl, grace)
+  local count_refused = cap > 0 and total >= cap
+  local memory_refused = false
+  local total_mem = visible_mem + incoming_mem
+  local mem_pending, mem_entries = pending, pending_entries
+  if memory_cap > 0 then
+    if separate_mem_scope then
+      mem_pending, mem_entries = pending_members(
+        selected_ids(mem_mode, split(ARGV[18]), cutoff),
+        cutoff,
+        sandbox
+      )
+    end
+    for _, member in ipairs(mem_pending) do
+      local mem = live_memory_mib(mem_entries[member]) or fallback_mem
+      total_mem = total_mem + mem
+    end
+    memory_refused = total_mem > memory_cap
+  end
+  if not count_refused and not memory_refused then
+    add_member(client, sandbox, owner, now + ttl, ttl, grace, stored_mem)
     return { 'admitted', total + 1 }
   end
-  local read = {}
-  for _, member in ipairs(split(ARGV[12])) do read[member] = true end
-  for _, member in ipairs(pending) do
-    if not read[member] then
+  if count_refused then
+    local read = {}
+    for _, member in ipairs(split(ARGV[12])) do read[member] = true end
+    for _, member in ipairs(pending) do
+      if not read[member] then
+        return { 'retry', total }
+      end
+    end
+    return { 'refused', total }
+  end
+  local mem_read_arg = separate_mem_scope and ARGV[19] or ARGV[12]
+  local mem_read = {}
+  for _, member in ipairs(split(mem_read_arg)) do mem_read[member] = true end
+  for _, member in ipairs(mem_pending) do
+    if not mem_read[member] then
       return { 'retry', total }
     end
   end
-  return { 'refused', total }
+  return { 'refused_memory', total_mem }
 end
 
 if op == 'renew' then
@@ -220,7 +300,10 @@ if op == 'renew' then
   if not holds_live(client, sandbox, owner) then
     return 0
   end
-  add_member(client, sandbox, owner, now + ttl, ttl, grace)
+  add_member(client, sandbox, owner, now + ttl, ttl, grace, nil)
+  if redis.call('HEXISTS', memory_key(), entry(sandbox, owner)) == 1 then
+    touch(memory_key(), ttl, grace)
+  end
   return 1
 end
 
@@ -238,8 +321,9 @@ if op == 'swap' then
   if not holds_live(client, from, owner) then
     return 0
   end
+  local mem = tonumber(redis.call('HGET', memory_key(), entry(from, owner)))
   release(client, from, owner)
-  add_member(client, to, owner, now + ttl, ttl, grace)
+  add_member(client, to, owner, now + ttl, ttl, grace, mem)
   return 1
 end
 

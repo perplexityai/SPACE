@@ -475,18 +475,36 @@ impl ActivationAdmission for ClusterSandboxAdmission {
     }
 
     fn reserve_live(&self, client: ClientId, sandbox: SandboxId) -> LiveCapFuture<'_> {
+        self.reserve_live_with_memory(client, sandbox, None)
+    }
+
+    fn reserve_live_with_memory(
+        &self,
+        client: ClientId,
+        sandbox: SandboxId,
+        memory_mib: Option<u64>,
+    ) -> LiveCapFuture<'_> {
         Box::pin(async move {
             self.live_cap
-                .reserve(&client, sandbox)
+                .reserve_with_memory(&client, sandbox, memory_mib)
                 .await
                 .map_err(live_cap_rejection)
         })
     }
 
     fn precheck_live(&self, client: ClientId, sandbox: SandboxId) -> ActivationAdmissionFuture<'_> {
+        self.precheck_live_with_memory(client, sandbox, None)
+    }
+
+    fn precheck_live_with_memory(
+        &self,
+        client: ClientId,
+        sandbox: SandboxId,
+        memory_mib: Option<u64>,
+    ) -> ActivationAdmissionFuture<'_> {
         Box::pin(async move {
             self.live_cap
-                .precheck(&client, sandbox)
+                .precheck_with_memory(&client, sandbox, memory_mib)
                 .await
                 .map_err(live_cap_rejection)
         })
@@ -494,6 +512,10 @@ impl ActivationAdmission for ClusterSandboxAdmission {
 
     fn live_cap_configured(&self) -> bool {
         self.live_cap.is_configured()
+    }
+
+    fn live_memory_cap_applies(&self, client: &ClientId) -> bool {
+        self.live_cap.has_memory_cap_for(client)
     }
 }
 

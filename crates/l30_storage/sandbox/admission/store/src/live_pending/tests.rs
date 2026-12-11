@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "0d8a66f4da6af8a5ededc24eb71f401814878db0";
+const SCRIPT_SHA1: &str = "06eee2e3a8d2f1375f9239b38d09becb68ec26be";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -256,6 +256,7 @@ async fn reserve_sends_the_read_it_counts_at() -> TestResult {
     let read = PendingRead {
         cutoff: "1700000000.250000".into(),
         members: HashSet::from([sandbox(ADOPTED)]),
+        memory_mib: HashMap::new(),
     };
     let member = Member {
         client: &alpha,
@@ -502,6 +503,7 @@ async fn each_verb_answers_for_its_state() -> TestResult {
     let old = PendingRead {
         cutoff: "1.000000".into(),
         members: HashSet::new(),
+        memory_mib: HashMap::new(),
     };
     let verdict = set
         .reserve(&ids, &old, &member(second, "c"), 9, 0, LONG)
@@ -642,5 +644,292 @@ async fn a_lapsed_member_is_never_revived_past_the_cap() -> TestResult {
         .reserve(&ids, &read, &member(lapsing, "retry"), 1, 0, short)
         .await?;
     assert_eq!(verdict, ReserveVerdict::Refused);
+    Ok(())
+}
+
+/// Mixed-version Redis safety:
+/// 1) A pending entry written without a `:memory` hash field (as an older
+///    replica does) is counted at `fallback_memory_mib` by a newer replica.
+/// 2) A leftover `:memory` hash field whose member was removed from the
+///    pending sorted set (as when an older replica drops an entry a newer
+///    replica wrote) is ignored by both `read_with_memory` and
+///    `reserve_with_memory`.
+#[tokio::test]
+async fn mixed_version_legacy_entry_uses_fallback_and_stale_memory_hash_is_ignored() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, key) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+
+    // Simulate an older replica writing a pending entry (count-only reserve
+    // writes no `:memory` hash entry).
+    let legacy = SandboxId::new();
+    let read = set.read(&ids).await?;
+    assert_eq!(
+        set.reserve(&ids, &read, &member(legacy, "old"), 10, 0, LONG)
+            .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Simulate a leftover `:memory` hash field from a sandbox that an older
+    // replica already removed from `members` without `HDEL`ing `:memory`.
+    let orphan = SandboxId::new();
+    let mut conn = redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let _: () = redis::cmd("HSET")
+        .arg(format!("{key}:memory"))
+        .arg(orphan.to_string())
+        .arg(8192u64)
+        .query_async(&mut conn)
+        .await?;
+
+    // `read_with_memory` returns only the live member (no `:memory` entry yet)
+    // and ignores the orphaned hash field.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.members(), &HashSet::from([legacy]));
+    assert_eq!(read.memory_mib(&legacy), None);
+    assert_eq!(read.memory_mib(&orphan), None);
+
+    // At 1024 (legacy fallback) + 1024 (incoming) == 2048 cap -> admitted.
+    let at_cap = SandboxId::new();
+    let check_fit = MemoryCapCheck {
+        cap_mib: 2048,
+        visible_mib: 0,
+        incoming_mib: 1024,
+        fallback_mib: 1024,
+        scope: None,
+    };
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(at_cap, "new-1"),
+            None,
+            0,
+            Some(check_fit),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // One more 512 MiB sandbox would reach 2560 > 2048 -> refused by memory cap.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&at_cap), Some(1024));
+    let check_over = MemoryCapCheck {
+        cap_mib: 2048,
+        visible_mib: 0,
+        incoming_mib: 512,
+        fallback_mib: 1024,
+        scope: None,
+    };
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "new-2"),
+            None,
+            0,
+            Some(check_over),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::RefusedMemory
+    );
+    Ok(())
+}
+
+/// Mixed-version rolling upgrade: an older replica removes a weighted pending
+/// reservation without clearing `:memory`, then later re-reserves the same
+/// sandbox ID with a new owner token. A weighted replica must ignore the stale
+/// weight from the previous owner and use `fallback_mib` instead.
+#[tokio::test]
+async fn stale_memory_field_is_ignored_when_id_becomes_pending_again() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, key) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let reused = SandboxId::new();
+
+    // New replica reserves `reused` at 4096 MiB under owner "old-weighted".
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(reused, "old-weighted"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 8192,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&reused), Some(4096));
+
+    // Simulate an older replica removing the member without clearing `:memory`,
+    // then later re-reserving the same sandbox ID under a new owner without
+    // writing `:memory`.
+    let mut conn = redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let _: () = redis::cmd("ZREM")
+        .arg(format!("{key}:members:alpha"))
+        .arg(format!("{reused}|old-weighted"))
+        .query_async(&mut conn)
+        .await?;
+    let read = set.read(&ids).await?;
+    assert_eq!(
+        set.reserve(
+            &ids,
+            &read,
+            &member(reused, "legacy-re-reserve"),
+            10,
+            0,
+            LONG
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Weighted replica ignores the stale 4096|old-weighted field:
+    // read_with_memory reports None, and reserve charges fallback_mib (1024),
+    // admitting a 2048 MiB sibling under a 3072 MiB cap (1024 + 2048 == 3072).
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.members(), &HashSet::from([reused]));
+    assert_eq!(read.memory_mib(&reused), None);
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "sibling"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 3072,
+                visible_mib: 0,
+                incoming_mib: 2048,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+    Ok(())
+}
+
+/// Two concurrent reservations for the same sandbox each keep their own
+/// `:memory` weight under `sandbox|owner`: releasing the second owner must not
+/// drop or invalidate the first owner's weight.
+#[tokio::test]
+async fn releasing_second_owner_keeps_first_owners_memory_weight() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, _) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let shared = SandboxId::new();
+
+    // First owner reserves `shared` at 4096 MiB.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-1"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Second owner joins the same sandbox at 4096 MiB (renewed).
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-2"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Renewed
+    );
+
+    // Release the second owner; the first owner's 4096 MiB weight must remain.
+    set.release_in_redis(&member(shared, "owner-2")).await?;
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&shared), Some(4096));
+
+    // A 3072 MiB sibling must be refused under a 6144 MiB cap (4096 + 3072 > 6144);
+    // falling back to 1024 MiB would have wrongly admitted it (1024 + 3072 <= 6144).
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "sibling"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 3072,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::RefusedMemory
+    );
     Ok(())
 }

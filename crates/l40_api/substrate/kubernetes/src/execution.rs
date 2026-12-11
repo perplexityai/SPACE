@@ -273,11 +273,12 @@ impl KubernetesSubstrate {
     /// takeover of a lapsed `restoring` lease can reuse the pod an earlier
     /// attempt built, so it becomes `Check` and is decided where a pod would be
     /// created. Any other policy passes through.
-    async fn decide_restore_claim_cap(
+    pub(super) async fn decide_restore_claim_cap(
         &self,
         charge: &RecoveryCharge,
         sandbox_id: SandboxId,
         claim: RestoreClaim,
+        sandbox: Option<&Sandbox>,
     ) -> Result<
         (
             RecoveryCharge,
@@ -290,36 +291,54 @@ impl KubernetesSubstrate {
         }
         match claim {
             RestoreClaim::FreshFromSuspended { .. } | RestoreClaim::FreshFromStopped => {
-                let record = self.unresolved_record(charge, sandbox_id).await?;
-                let live = charge.reserve_live_cap(sandbox_id, record.as_ref()).await?;
+                if !charge.live_cap_configured() {
+                    return Ok((charge.with_cap(CapPolicy::Reserved), None));
+                }
+                let (record, memory_mib) = self
+                    .live_cap_sandbox_fields(charge, sandbox_id, sandbox)
+                    .await?;
+                let live = charge
+                    .reserve_live_cap_with_memory(sandbox_id, record.as_ref(), memory_mib)
+                    .await?;
                 Ok((charge.with_cap(CapPolicy::Reserved), live))
             }
             RestoreClaim::RedroveRestoring { .. } => {
                 let checked = charge.with_cap(CapPolicy::Check);
-                self.precheck_live_cap_before_takeover_charge(&checked, sandbox_id)
+                self.precheck_live_cap_before_takeover_charge(&checked, sandbox_id, sandbox)
                     .await?;
                 Ok((checked, None))
             }
         }
     }
 
-    /// The sandbox's record, for a charge that didn't resolve its client at
-    /// entry; every lease-claiming caller resolved it, so this reads nothing
-    /// for them.
-    async fn unresolved_record(
+    /// The sandbox's activating client (when the charge left it unresolved) and
+    /// declared memory in MiB, reusing a row the caller already loaded or
+    /// reading it once from the store.
+    async fn live_cap_sandbox_fields(
         &self,
         charge: &RecoveryCharge,
         sandbox_id: SandboxId,
-    ) -> Result<Option<pplx_space_accounts::ClientId>, SubstrateError> {
-        Ok(match charge.attribution().key() {
-            KeyResolution::Unresolved => {
-                self.store
-                    .require_sandbox(sandbox_id)
-                    .await?
-                    .activating_client_id
-            }
-            KeyResolution::Resolved(_) => None,
-        })
+        sandbox: Option<&Sandbox>,
+    ) -> Result<(Option<pplx_space_accounts::ClientId>, Option<u64>), SubstrateError> {
+        let needs_record = matches!(charge.attribution().key(), KeyResolution::Unresolved);
+        let needs_memory = charge.live_memory_cap_applies();
+        let extract = |row: &Sandbox| {
+            let record = if needs_record {
+                row.activating_client_id.clone()
+            } else {
+                None
+            };
+            let memory_mib = row.memory_mib.and_then(|mib| u64::try_from(mib).ok());
+            (record, memory_mib)
+        };
+        if let Some(row) = sandbox {
+            return Ok(extract(row));
+        }
+        if !needs_record && !needs_memory {
+            return Ok((None, None));
+        }
+        let row = self.store.require_sandbox(sandbox_id).await?;
+        Ok(extract(&row))
     }
 
     /// Before a lease takeover's charge: the takeover's cap is decided where
@@ -332,6 +351,7 @@ impl KubernetesSubstrate {
         &self,
         charge: &RecoveryCharge,
         sandbox_id: SandboxId,
+        sandbox: Option<&Sandbox>,
     ) -> Result<(), SubstrateError> {
         // With no cap configured, skip the pod-store scan and the record
         // read: they only feed the check.
@@ -342,8 +362,12 @@ impl KubernetesSubstrate {
         {
             return Ok(());
         }
-        let record = self.unresolved_record(charge, sandbox_id).await?;
-        charge.precheck_live_cap(sandbox_id, record.as_ref()).await
+        let (record, memory_mib) = self
+            .live_cap_sandbox_fields(charge, sandbox_id, sandbox)
+            .await?;
+        charge
+            .precheck_live_cap_with_memory(sandbox_id, record.as_ref(), memory_mib)
+            .await
     }
 
     /// Before a deferred cold charge that runs ahead of
@@ -365,7 +389,11 @@ impl KubernetesSubstrate {
             return Ok(());
         }
         charge
-            .precheck_live_cap(sandbox.id, sandbox.activating_client_id.as_ref())
+            .precheck_live_cap_with_memory(
+                sandbox.id,
+                sandbox.activating_client_id.as_ref(),
+                sandbox.memory_mib.and_then(|mib| u64::try_from(mib).ok()),
+            )
             .await
     }
 
@@ -1095,7 +1123,7 @@ impl KubernetesSubstrate {
             _ => charge,
         };
         let charged = match self
-            .precheck_live_cap_before_takeover_charge(&charge, sandbox_id)
+            .precheck_live_cap_before_takeover_charge(&charge, sandbox_id, None)
             .await
         {
             Ok(()) => charge.charge_restore_claim().await,
@@ -1642,7 +1670,7 @@ impl KubernetesSubstrate {
         // The live cap runs before the charge, so a client at its cap is
         // refused before it spends a cluster token.
         let (charge, live) = match self
-            .decide_restore_claim_cap(&intent.charge, sandbox_id, restore_claim)
+            .decide_restore_claim_cap(&intent.charge, sandbox_id, restore_claim, None)
             .await
         {
             Ok(decided) => decided,
@@ -2062,7 +2090,12 @@ impl KubernetesSubstrate {
             && let Some(won_claim) = prepared.restore_claim
         {
             let charged = match self
-                .decide_restore_claim_cap(&intent.charge, sandbox_id, won_claim)
+                .decide_restore_claim_cap(
+                    &intent.charge,
+                    sandbox_id,
+                    won_claim,
+                    Some(&prepared.sandbox),
+                )
                 .await
             {
                 Ok((decided, reservation)) => {

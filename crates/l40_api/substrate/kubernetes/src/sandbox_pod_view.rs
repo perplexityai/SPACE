@@ -31,8 +31,9 @@ use pplx_space_sandbox_pod::{
     NODE_NAME_MATCH_FIELD, SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_CLIENT_ID_LABEL,
     SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
     SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL,
-    SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
-    SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
+    SANDBOX_MEMORY_MIB_ANNOTATION, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY,
+    SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_SLOT_ID_KEY,
+    SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_MEMORY_LOSS_ANNOTATION,
@@ -93,6 +94,7 @@ sandbox_pod_keys! {
     Environment => SANDBOX_ENVIRONMENT_ANNOTATION,
     EnvironmentRequired => SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
     ClientId => SANDBOX_CLIENT_ID_LABEL,
+    MemoryMib => SANDBOX_MEMORY_MIB_ANNOTATION,
 }
 
 impl SandboxPodKey {
@@ -249,6 +251,14 @@ impl SandboxPodView {
     pub fn client_id(&self) -> Option<pplx_space_accounts::ClientId> {
         self.label(SandboxPodKey::ClientId)
             .and_then(|value| pplx_space_accounts::ClientId::parse(value).ok())
+    }
+
+    /// Declared sandbox guest memory in MiB, from the `space.pplx.net/memory-mib`
+    /// annotation; `None` when absent, non-numeric, or zero.
+    pub fn memory_mib(&self) -> Option<u64> {
+        self.annotation(SandboxPodKey::MemoryMib)
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&mib| mib > 0)
     }
 
     /// The annotation, falling back to the same-keyed label. The shared pod

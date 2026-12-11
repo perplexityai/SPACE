@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 use futures_util::future::BoxFuture;
-use pplx_space_sandbox_admission_model::{CountedIds, LiveSandboxCount};
+use pplx_space_sandbox_admission_model::{CountedIds, LiveSandboxCount, LiveSandboxUsage};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_substrate::{
     ActivationClientAttribution, NetworkSlotHeadroom, SubstrateError, UnscheduledPodBacklog,
@@ -25,6 +25,26 @@ pub trait AdmissionSignals: Send + Sync + 'static {
         activating: Option<SandboxId>,
         already_pending: &HashSet<SandboxId>,
     ) -> LiveSandboxCount;
+
+    /// Count and declared memory (in MiB) of `ids`' live sandboxes, not
+    /// counting `activating` or any of `already_pending`, charging
+    /// `fallback_memory_mib` for any live sandbox whose pod omits declared
+    /// memory. A cache read at most: it makes no apiserver or database call.
+    fn live_sandbox_usage_for_client(
+        &self,
+        ids: &CountedIds,
+        activating: Option<SandboxId>,
+        already_pending: &HashSet<SandboxId>,
+        fallback_memory_mib: u64,
+    ) -> LiveSandboxUsage {
+        match self.live_sandboxes_for_client(ids, activating, already_pending) {
+            LiveSandboxCount::Known(count) => LiveSandboxUsage::Known {
+                count,
+                memory_mib: count.saturating_mul(fallback_memory_mib),
+            },
+            LiveSandboxCount::Unknown(reason) => LiveSandboxUsage::Unknown(reason),
+        }
+    }
 
     /// The worker nodes that can accept a new sandbox start. `Ok(None)` when
     /// the count can't be known, so admission's empty-cluster guard fails

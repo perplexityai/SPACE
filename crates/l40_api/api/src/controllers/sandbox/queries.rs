@@ -786,6 +786,71 @@ async fn resolve_cold_create_resources(
     ))
 }
 
+type ResolvedColdCreateShape = (SandboxResources, DiskIoLimits, Option<CreateShapeSource>);
+
+fn max_memory_mib(pool_max_mib: Option<u64>, cold_mib: Option<u64>) -> Option<u64> {
+    match (pool_max_mib, cold_mib) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Resolve the memory weight charged at live-cap admission. Count-only callers
+/// (`!memory_cap_active`) take no DB query. Unshaped pool-eligible creates
+/// charge the larger of the largest enabled pool config for
+/// `(template_release_id, volume_encryption)`, any admitted pool slot, and the
+/// cold-fallback shape, and return the resolved cold shape so cold fallback
+/// does not resolve it twice.
+async fn resolve_create_admission_memory(
+    db: &Db,
+    input: ColdCreateShapeInput<'_>,
+    memory_cap_active: bool,
+    placement_requested: bool,
+    volume_encryption: bool,
+    admitted_pool_slot_id: Option<Uuid>,
+) -> Result<(Option<u64>, Option<ResolvedColdCreateShape>), ControllerError> {
+    if let Some(mib) = input.requested.memory_mib {
+        return Ok((Some(u64::from(mib)), None));
+    }
+    if !memory_cap_active || input.restoring {
+        return Ok((None, None));
+    }
+    let pool_eligible = input.capabilities.resolves_cold_create_shape
+        && input.runtime == RuntimeKind::Firecracker
+        && !placement_requested
+        && matches!(
+            input.boot_mode,
+            CreateBootMode::Pool | CreateBootMode::Fallthrough
+        );
+    let mut pool_max_mib = if pool_eligible {
+        WarmPoolStore::new(db.clone())
+            .max_enabled_memory_mib(input.template_release_id, volume_encryption)
+            .await
+            .map_err(|err| pool_store_error("failed to load warm-pool max memory", &err))?
+    } else {
+        None
+    };
+    if let Some(pool_slot_id) = admitted_pool_slot_id {
+        let admitted_mib = WarmPoolStore::new(db.clone())
+            .slot_memory_mib(pool_slot_id)
+            .await
+            .map_err(|err| {
+                pool_store_error("failed to load admitted warm-pool slot memory", &err)
+            })?;
+        pool_max_mib = max_memory_mib(pool_max_mib, admitted_mib);
+    }
+    let prefetched_cold = if input.boot_mode != CreateBootMode::Pool {
+        Some(resolve_cold_create_resources(db, input).await?)
+    } else {
+        None
+    };
+    let cold_mib = prefetched_cold
+        .as_ref()
+        .and_then(|(resources, _, _)| resources.memory_mib)
+        .map(u64::from);
+    Ok((max_memory_mib(pool_max_mib, cold_mib), prefetched_cold))
+}
+
 fn validate_inherited_pool_disk(disk_mib: Option<u32>) -> Result<(), ControllerError> {
     if let Some(disk_mib) = disk_mib {
         pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(disk_mib).map_err(|error| {
@@ -1493,6 +1558,37 @@ impl SandboxController {
                 "node_pool placement is incompatible with boot_mode=pool",
             ));
         }
+        let memory_cap_active =
+            self.lifecycle
+                .cluster_admission
+                .as_ref()
+                .is_some_and(|admission| {
+                    admission
+                        .live_cap()
+                        .has_memory_cap_for_attribution(&attribution)
+                });
+        let (incoming_memory_mib, prefetched_cold_shape) = resolve_create_admission_memory(
+            db,
+            ColdCreateShapeInput {
+                capabilities: self.lifecycle.substrate.capabilities(),
+                runtime,
+                boot_mode,
+                template: &template_name,
+                content_hash: &resolved_content_hash,
+                template_release_id: resolved_template_release_id,
+                requested: SandboxResources {
+                    vcpu: requested_resources.vcpu,
+                    memory_mib: requested_resources.memory_mib,
+                    disk_mib: requested_resources.disk_mib,
+                },
+                restoring: restore_from.is_some(),
+            },
+            memory_cap_active,
+            placement_requested,
+            volume_encryption,
+            admitted_pool_claim.map(|claim| claim.pool_slot_id),
+        )
+        .await?;
         // The live cap runs before the create branches between an admitted
         // claim, a pool bypass and a pool attempt, so forks and pinned creates
         // are capped too and a warm pod isn't claimed only to be refused. A
@@ -1501,6 +1597,7 @@ impl SandboxController {
             self.lifecycle.cluster_admission.as_ref(),
             sandbox_uuid,
             &attribution,
+            incoming_memory_mib,
         )
         .await?
         .map(tokio::sync::Mutex::new);
@@ -1601,20 +1698,25 @@ impl SandboxController {
                 "boot_mode=pool requested but no warm-pool sandbox is available",
             ));
         }
-        let (resources, disk_io_limits, shape_source) = resolve_cold_create_resources(
-            db,
-            ColdCreateShapeInput {
-                capabilities: self.lifecycle.substrate.capabilities(),
-                runtime,
-                boot_mode,
-                template: &template_name,
-                content_hash: &resolved_content_hash,
-                template_release_id: resolved_template_release_id,
-                requested: requested_resources,
-                restoring: restore_from.is_some(),
-            },
-        )
-        .await?;
+        let (resources, disk_io_limits, shape_source) = match prefetched_cold_shape {
+            Some(resolved) => resolved,
+            None => {
+                resolve_cold_create_resources(
+                    db,
+                    ColdCreateShapeInput {
+                        capabilities: self.lifecycle.substrate.capabilities(),
+                        runtime,
+                        boot_mode,
+                        template: &template_name,
+                        content_hash: &resolved_content_hash,
+                        template_release_id: resolved_template_release_id,
+                        requested: requested_resources,
+                        restoring: restore_from.is_some(),
+                    },
+                )
+                .await?
+            }
+        };
 
         // A warm-pool hit returned above, so this create builds a new pod.
         let admission = self.admit_cluster_cold_create().await;

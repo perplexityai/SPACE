@@ -250,7 +250,7 @@ async fn no_configured_cap_skips_the_takeover_precheck() {
         pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
     substrate
-        .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new())
+        .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new(), None)
         .await
         .expect("no cap configured: nothing is read or checked");
     assert_eq!(*admission.0.lock().expect("count mutex poisoned"), 0);
@@ -264,7 +264,7 @@ async fn no_configured_cap_skips_the_takeover_precheck() {
         pplx_space_substrate::ActivationAttribution::inherit_unresolved(),
     );
     substrate
-        .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new())
+        .precheck_live_cap_before_takeover_charge(&charge, SandboxId::new(), None)
         .await
         .expect_err("a configured cap reads the record first");
 }
@@ -606,5 +606,212 @@ async fn a_redrive_checks_the_cap_only_for_a_pod_still_unschedulable(
         assert!(result.is_ok_and(|live| live.is_none()));
         assert_eq!(checks, 0, "a bound pod isn't checked");
     }
+    Ok(())
+}
+
+/// Refuses any activation whose declared memory (or the 1024 MiB fallback when
+/// omitted) exceeds `cap_mib`, recording every memory value observed.
+struct MemoryCappedAdmission {
+    cap_mib: u64,
+    seen_memory_mib: Mutex<Vec<Option<u64>>>,
+}
+
+impl MemoryCappedAdmission {
+    fn new(cap_mib: u64) -> Self {
+        Self {
+            cap_mib,
+            seen_memory_mib: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn check(
+        &self,
+        memory_mib: Option<u64>,
+    ) -> Result<(), pplx_space_substrate::ActivationAdmissionRejection> {
+        self.seen_memory_mib
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(memory_mib);
+        if memory_mib.unwrap_or(1024) > self.cap_mib {
+            Err(at_cap())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl pplx_space_substrate::ActivationAdmission for MemoryCappedAdmission {
+    fn admit(
+        &self,
+        _class: pplx_space_substrate::ActivationAdmissionClass,
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reserve_live(
+        &self,
+        _client: ClientId,
+        _sandbox: SandboxId,
+    ) -> pplx_space_substrate::LiveCapFuture<'_> {
+        let result = self.check(None).map(|()| None);
+        Box::pin(async move { result })
+    }
+
+    fn reserve_live_with_memory(
+        &self,
+        _client: ClientId,
+        _sandbox: SandboxId,
+        memory_mib: Option<u64>,
+    ) -> pplx_space_substrate::LiveCapFuture<'_> {
+        let result = self.check(memory_mib).map(|()| None);
+        Box::pin(async move { result })
+    }
+
+    fn precheck_live(
+        &self,
+        _client: ClientId,
+        _sandbox: SandboxId,
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
+        let result = self.check(None);
+        Box::pin(async move { result })
+    }
+
+    fn precheck_live_with_memory(
+        &self,
+        _client: ClientId,
+        _sandbox: SandboxId,
+        memory_mib: Option<u64>,
+    ) -> pplx_space_substrate::ActivationAdmissionFuture<'_> {
+        let result = self.check(memory_mib);
+        Box::pin(async move { result })
+    }
+
+    fn live_cap_configured(&self) -> bool {
+        true
+    }
+}
+
+/// Waking a suspended or restoring sandbox above the 1024 MiB fallback forwards
+/// `sandbox.memory_mib` to both `decide_restore_claim_cap` (`FreshFromSuspended`)
+/// and `precheck_live_cap_before_takeover_charge` (`RedroveRestoring`), so a
+/// client's memory cap refuses an oversized wake instead of charging 1024 MiB.
+#[rstest::rstest]
+#[case::fresh_from_suspended(
+    crate::store::RestoreClaim::FreshFromSuspended { restore_lease_token: None },
+    4096,
+    false
+)]
+#[case::fresh_from_suspended_under_cap(
+    crate::store::RestoreClaim::FreshFromSuspended { restore_lease_token: None },
+    1024,
+    true
+)]
+#[case::redrove_restoring_takeover(
+    crate::store::RestoreClaim::RedroveRestoring { restore_lease_token: None },
+    4096,
+    false
+)]
+#[case::redrove_restoring_takeover_under_cap(
+    crate::store::RestoreClaim::RedroveRestoring { restore_lease_token: None },
+    1024,
+    true
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn waking_a_large_suspended_sandbox_charges_its_declared_memory_mib(
+    #[case] claim: crate::store::RestoreClaim,
+    #[case] memory_mib: i32,
+    #[case] admitted: bool,
+) -> TestResult {
+    let substrate = substrate_with_unreachable_store();
+    let admission = Arc::new(MemoryCappedAdmission::new(2048));
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
+        Some(&admission),
+        pplx_space_substrate::CapPolicy::ReserveAtClaim,
+        pplx_space_substrate::ActivationAttribution::client(ClientId::parse("alpha")?),
+    );
+    let mut sandbox = test_sandbox_with_lifecycle("suspended");
+    sandbox.memory_mib = Some(memory_mib);
+
+    let result = substrate
+        .decide_restore_claim_cap(&charge, sandbox.id, claim, Some(&sandbox))
+        .await;
+
+    if admitted {
+        let (decided, _) = result.expect("sandbox under the memory cap should be admitted");
+        let expected_cap = match claim {
+            crate::store::RestoreClaim::FreshFromSuspended { .. }
+            | crate::store::RestoreClaim::FreshFromStopped => {
+                pplx_space_substrate::CapPolicy::Reserved
+            }
+            crate::store::RestoreClaim::RedroveRestoring { .. } => {
+                pplx_space_substrate::CapPolicy::Check
+            }
+        };
+        assert_eq!(decided.cap(), expected_cap);
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(SubstrateError::AdmissionRejected { live_cap: true, .. })
+            ),
+            "expected live-cap refusal for {memory_mib} MiB under 2048 MiB cap, got {result:?}"
+        );
+    }
+    assert_eq!(
+        *admission
+            .seen_memory_mib
+            .lock()
+            .expect("seen mutex poisoned"),
+        vec![Some(
+            u64::try_from(memory_mib).expect("positive memory_mib")
+        )],
+    );
+    Ok(())
+}
+
+/// Count-only deployments (`live_memory_cap_configured() == false`) with an
+/// already-resolved client key must not perform an extra sandbox-row read on
+/// restore claim or takeover when no row was passed in, so an unreachable
+/// store cannot abort the activation after the claim.
+#[rstest::rstest]
+#[case::fresh_from_suspended(crate::store::RestoreClaim::FreshFromSuspended {
+    restore_lease_token: None,
+})]
+#[case::redrove_restoring_takeover(crate::store::RestoreClaim::RedroveRestoring {
+    restore_lease_token: None,
+})]
+#[tokio::test(flavor = "current_thread")]
+async fn count_only_restore_claim_cap_skips_sandbox_store_read(
+    #[case] claim: crate::store::RestoreClaim,
+) -> TestResult {
+    let substrate = substrate_with_unreachable_store();
+    // `MemoryCappedAdmission` inherits the default `live_memory_cap_configured() == false`,
+    // matching a count-only deployment.
+    let admission = Arc::new(MemoryCappedAdmission::new(2048));
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
+        Some(&admission),
+        pplx_space_substrate::CapPolicy::ReserveAtClaim,
+        pplx_space_substrate::ActivationAttribution::client(ClientId::parse("alpha")?),
+    );
+
+    let (decided, _) = substrate
+        .decide_restore_claim_cap(&charge, SandboxId::new(), claim, None)
+        .await
+        .expect("count-only restore must not read from the unreachable sandbox store");
+    let expected_cap = match claim {
+        crate::store::RestoreClaim::FreshFromSuspended { .. }
+        | crate::store::RestoreClaim::FreshFromStopped => pplx_space_substrate::CapPolicy::Reserved,
+        crate::store::RestoreClaim::RedroveRestoring { .. } => {
+            pplx_space_substrate::CapPolicy::Check
+        }
+    };
+    assert_eq!(decided.cap(), expected_cap);
+    assert_eq!(
+        *admission
+            .seen_memory_mib
+            .lock()
+            .expect("seen mutex poisoned"),
+        vec![None],
+    );
     Ok(())
 }

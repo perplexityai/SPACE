@@ -1746,6 +1746,42 @@ impl WarmPoolStore {
         row.map(pool_assignment_from_shape_row).transpose()
     }
 
+    /// Largest configured `memory_mib` across enabled warm-pool configurations
+    /// that an unshaped ready-slot claim for `(template_release_id, encryptable)`
+    /// can select.
+    pub async fn max_enabled_memory_mib(
+        &self,
+        template_release_id: Uuid,
+        encryptable: bool,
+    ) -> Result<Option<u64>> {
+        let max: Option<i32> = sqlx::query_scalar(sql!(
+            "SELECT MAX(memory_mib)
+             FROM kubernetes_pool_configs
+             WHERE template_release_id = $1
+               AND enabled
+               AND encryptable = $2"
+        ))
+        .bind(template_release_id)
+        .bind(encryptable)
+        .fetch_one((&self.pool).into_sqlx())
+        .await?;
+        Ok(max.and_then(|mib| u64::try_from(mib).ok()))
+    }
+
+    /// Declared `memory_mib` of a single pool slot by ID, regardless of whether
+    /// its pool configuration is still enabled.
+    pub async fn slot_memory_mib(&self, pool_slot_id: Uuid) -> Result<Option<u64>> {
+        let memory_mib: Option<i32> = sqlx::query_scalar(sql!(
+            "SELECT memory_mib
+             FROM kubernetes_pool_slots
+             WHERE id = $1"
+        ))
+        .bind(pool_slot_id)
+        .fetch_optional((&self.pool).into_sqlx())
+        .await?;
+        Ok(memory_mib.and_then(|mib| u64::try_from(mib).ok()))
+    }
+
     /// Preferred enabled Firecracker policy assignment for a template. This
     /// is the fallback shape for every cold create when no release-specific
     /// pool config has been materialized, including releases outside the
