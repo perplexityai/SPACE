@@ -266,24 +266,32 @@ impl AdminClient {
                     camp.id, args.to, camp.items.in_flight
                 )));
             }
-            let in_scope = sources.contains(&camp.from_environment_ref);
-            if camp.phase.is_finished() || !in_scope {
-                if (in_scope || saved_srcs.contains(&camp.from_environment_ref))
-                    && camp.phase.is_finished()
-                    && camp.to_environment_ref == args.to
+            let (id, from, to, ph) = (
+                camp.id,
+                camp.from_environment_ref,
+                camp.to_environment_ref,
+                camp.phase,
+            );
+            let (in_scope, saved) = (sources.contains(&from), saved_srcs.contains(&from));
+            if !in_scope && saved && !ph.is_finished() && to == args.to {
+                return Err(CliError::Argument(format!(
+                    "previously recorded source {from} still has unfinished template campaign {id} targeting {} (phase={ph}); include --from {from} or omit --from",
+                    args.to
+                )));
+            }
+            if ph.is_finished() || !in_scope {
+                if (in_scope || saved)
+                    && ph.is_finished()
+                    && to == args.to
                     && camp.items.total() > 0
                 {
-                    extend_unique(&mut reconciled_ids, [camp.id]);
+                    extend_unique(&mut reconciled_ids, [id]);
                 }
                 continue;
             }
-            if camp.to_environment_ref != args.to {
+            if to != args.to {
                 return Err(CliError::Argument(format!(
-                    "source {} already has unfinished template campaign {} targeting {} (phase={}); wait for it or abort it before targeting {}",
-                    camp.from_environment_ref,
-                    camp.id,
-                    camp.to_environment_ref,
-                    camp.phase,
+                    "source {from} already has unfinished template campaign {id} targeting {to} (phase={ph}); wait for it or abort it before targeting {}",
                     args.to
                 )));
             }
@@ -435,45 +443,65 @@ impl AdminClient {
             let recovering = failure.is_some() || fatal_err.is_some();
             let cap = dl.capped(Duration::from_secs(5));
             let sync_dl = if recovering { cap } else { dl };
-            if ambiguous_start
-                && let Ok(found) = sync_dl
-                    .run(
-                        "reconciling campaign start",
-                        self.fetch_template_campaigns(false),
-                    )
-                    .await
-            {
-                let ids: Vec<_> = found
-                    .into_iter()
-                    .filter(|c| {
-                        c.to_environment_ref == args.to && sources.contains(&c.from_environment_ref)
-                    })
-                    .map(|c| c.id)
-                    .collect();
-                extend_unique(&mut campaign_ids, ids.iter().copied());
-                let upd = store.update_for_target(args.to, lock.as_ref(), |st| {
-                    extend_unique(&mut st.campaign_ids, ids)
-                });
-                if let Err(e) = upd {
-                    warnings.push(format!("failed to persist reconciled campaign IDs: {e}"));
-                }
-            }
+            let mut rec_msgs = Vec::new();
             match self
                 .sync_campaign_twins(&cluster, &store, lock.as_ref(), args.to, sync_dl)
                 .await
             {
                 Ok(()) => {}
                 Err(err) if recovering => {
-                    let msg =
-                        format!("failed to sync campaign twins after campaign failure: {err}");
-                    if let Some(orig) = fatal_err.take() {
-                        failure = Some(format!("{orig}; {msg}"));
-                    }
-                    warnings.push(msg);
+                    rec_msgs.push(format!(
+                        "failed to sync campaign twins after campaign failure: {err}"
+                    ));
                 }
                 Err(CliError::Argument(msg)) => failure = Some(msg),
                 Err(CliError::StateFile(err)) => return Err(CliError::StateFile(err)),
                 Err(err) => failure = Some(format!("failed to synchronize campaign twins: {err}")),
+            }
+            if ambiguous_start {
+                let rec_dl = dl.capped(Duration::from_secs(5));
+                let lookup = rec_dl
+                    .run("reconciling campaign start", async {
+                        let found = self.fetch_template_campaigns(false).await?;
+                        self.confirm_same_cluster(&cluster, store.path()).await?;
+                        Ok(found)
+                    })
+                    .await;
+                match lookup {
+                    Ok(found) => {
+                        let ids: Vec<_> = found
+                            .into_iter()
+                            .filter(|c| {
+                                c.to_environment_ref == args.to
+                                    && sources.contains(&c.from_environment_ref)
+                            })
+                            .map(|c| c.id)
+                            .collect();
+                        extend_unique(&mut campaign_ids, ids.iter().copied());
+                        let upd = store.update_for_target(args.to, lock.as_ref(), |st| {
+                            extend_unique(&mut st.campaign_ids, ids)
+                        });
+                        if let Err(e) = upd {
+                            rec_msgs.push(format!(
+                                "failed to persist reconciled campaign IDs ({e}); run `runtime campaign list` before retrying"
+                            ));
+                        }
+                    }
+                    Err(e) => rec_msgs.push(format!(
+                        "failed to reconcile campaign ID after ambiguous start ({e}); run `runtime campaign list` before retrying"
+                    )),
+                }
+            }
+            for msg in rec_msgs {
+                if let Some(orig) = fatal_err.take() {
+                    failure = Some(format!("{orig}; {msg}"));
+                } else if let Some(prev) = failure.as_mut() {
+                    prev.push_str("; ");
+                    prev.push_str(&msg);
+                } else {
+                    failure = Some(msg.clone());
+                }
+                warnings.push(msg);
             }
         }
         drop(lock);
@@ -936,34 +964,15 @@ fn render_campaign_report(report: &CampaignRunReport) -> String {
     if !report.campaigns.is_empty() {
         let mut table = Table::new();
         table.load_style(UTF8_FULL_CONDENSED);
-        let hdr = [
-            "SOURCE",
-            "CAMPAIGN",
-            "PHASE",
-            "PENDING",
-            "IN FLIGHT",
-            "DONE",
-            "FAILED",
-            "SKIPPED",
-        ];
-        table.set_header(hdr);
+        table.set_header("SOURCE,CAMPAIGN,PHASE,PENDING,IN FLIGHT,DONE,FAILED,SKIPPED".split(','));
         for entry in &report.campaigns {
             match entry {
                 CampaignSummaryEntry::Planned {
                     from_environment_ref,
                 } => {
                     let src = short_ref(&from_environment_ref.to_string());
-                    let row = [
-                        src.as_str(),
-                        "(dry-run)",
-                        "planned",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                    ];
-                    table.add_row(row);
+                    let head = [src.as_str(), "(dry-run)", "planned"];
+                    table.add_row(head.into_iter().chain(["-"; 5]));
                 }
                 CampaignSummaryEntry::Observed { campaign: c, .. } => {
                     let i = c.items;
@@ -971,17 +980,8 @@ fn render_campaign_report(report: &CampaignRunReport) -> String {
                     let failed = format!("{}/{}", i.failed, c.failure_budget);
                     let [p, inf, d, sk] =
                         [i.pending, i.in_flight, i.done, i.skipped].map(|n| n.to_string());
-                    let row = [
-                        src,
-                        c.id.to_string(),
-                        c.phase.to_string(),
-                        p,
-                        inf,
-                        d,
-                        failed,
-                        sk,
-                    ];
-                    table.add_row(row);
+                    let head = [src, c.id.to_string(), c.phase.to_string()];
+                    table.add_row(head.into_iter().chain([p, inf, d, failed, sk]));
                 }
             }
         }
