@@ -304,6 +304,8 @@ struct ClaimedQuarantineProjection {
     reason_code: SandboxQuarantineReasonCode,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -315,6 +317,8 @@ struct ClaimedQuarantineSqlProjection<'a> {
     reason_code: &'a str,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: &'a Option<String>,
 }
 
 impl ClaimedQuarantineProjection {
@@ -327,6 +331,8 @@ impl ClaimedQuarantineProjection {
             reason_code: self.reason_code.as_str(),
             quarantine_id: self.quarantine_id,
             history_id: self.history_id,
+            execution_generation: self.execution_generation,
+            pod_uid: &self.pod_uid,
         }
     }
 }
@@ -1808,6 +1814,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                      reason_code,
                      quarantine_id,
                      history_id,
+                     execution_generation,
+                     pod_uid,
                  }|
                  -> Result<_, Status> {
                     Ok(ClaimedQuarantineProjection {
@@ -1824,6 +1832,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                         })?,
                         quarantine_id,
                         history_id,
+                        execution_generation,
+                        pod_uid,
                     })
                 },
             )

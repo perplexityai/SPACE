@@ -22,6 +22,8 @@ pub struct PublishedQuarantineCandidate {
     pub reason_code: String,
     pub quarantine_id: Uuid,
     pub history_id: Uuid,
+    pub execution_generation: Option<i64>,
+    pub pod_uid: Option<String>,
 }
 
 /// The reports in `inputs` (a JSON array of `{sandbox_id, failure_reason,
@@ -46,7 +48,9 @@ pub async fn list(
                      input.source,
                      input.reason_code,
                      input.quarantine_id,
-                     input.history_id
+                     input.history_id,
+                     input.execution_generation,
+                     input.pod_uid
                  FROM sandboxes s
                  JOIN jsonb_to_recordset($2::jsonb) AS input(
                      sandbox_id UUID,
