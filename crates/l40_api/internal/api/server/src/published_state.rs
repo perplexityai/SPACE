@@ -264,6 +264,8 @@ struct QuarantineProjectionInput {
     reason_code: SandboxQuarantineReasonCode,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -274,6 +276,8 @@ struct QuarantineProjectionSqlInput<'a> {
     reason_code: &'static str,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: &'a Option<String>,
 }
 
 impl QuarantineProjectionInput {
@@ -285,6 +289,8 @@ impl QuarantineProjectionInput {
             reason_code: self.reason_code.as_str(),
             quarantine_id: self.quarantine_id,
             history_id: self.history_id,
+            execution_generation: self.execution_generation,
+            pod_uid: &self.pod_uid,
         }
     }
 }
@@ -1264,6 +1270,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                     reason_code,
                     quarantine_id: Uuid::now_v7(),
                     history_id: Uuid::now_v7(),
+                    execution_generation: state.execution_generation,
+                    pod_uid: optional_trimmed(state.pod_uid.as_deref()),
                 });
             }
 
@@ -1769,14 +1777,10 @@ pub(super) async fn publish_sandbox_states_with_census(
     }
 
     let mut quarantined_sandboxes = Vec::new();
-    let accepted_quarantine_inputs = quarantine_inputs
-        .iter()
-        .filter(|input| accepted_id_set.contains(&input.sandbox_id))
-        .collect::<Vec<_>>();
-    if !accepted_quarantine_inputs.is_empty() {
-        let quarantine_sql_inputs = accepted_quarantine_inputs
+    if !quarantine_inputs.is_empty() {
+        let quarantine_sql_inputs = quarantine_inputs
             .iter()
-            .map(|input| input.sql_input())
+            .map(QuarantineProjectionInput::sql_input)
             .collect::<Vec<_>>();
         let quarantine_rows_json = serde_json::to_value(&quarantine_sql_inputs)
             .map_err(|err| Status::internal(format!("serialize quarantine input: {err}")))?;
