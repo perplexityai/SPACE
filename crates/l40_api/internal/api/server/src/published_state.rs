@@ -43,7 +43,7 @@ use pplx_space_state_reconciliation::{
 use pplx_space_template_mgr_client::proto::SnapshotInfo;
 
 use crate::proto::{PublishedSandboxState, PublishedTemplateState};
-use pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate;
+use pplx_space_sandbox_store::ingest::SuspendedCaptureFinalizationCandidate;
 use pplx_space_sandbox_store::published_quarantine_candidates::{
     self, PublishedQuarantineCandidate,
 };
@@ -1991,11 +1991,12 @@ async fn project_node_published_suspended_sandboxes(
     }
     let finalization_candidates = candidates
         .iter()
-        .map(|candidate| SuspendedFinalizationCandidate {
+        .map(|candidate| SuspendedCaptureFinalizationCandidate {
             sandbox_id: candidate.sandbox_id,
             clear_marker: candidate.clear_marker,
             published_artifact: candidate.published_artifact.clone(),
             published_execution_identity: candidate.published_execution_identity.clone(),
+            captured_artifact: None,
         })
         .collect::<Vec<_>>();
     let rows = apply_suspended_k8s_finalization(conn, &finalization_candidates).await?;
@@ -2045,11 +2046,12 @@ pub(crate) async fn project_ready_suspend_snapshot(
 
     let projected = apply_suspended_k8s_finalization(
         conn,
-        &[SuspendedFinalizationCandidate {
+        &[SuspendedCaptureFinalizationCandidate {
             sandbox_id,
             clear_marker,
             published_artifact: None,
             published_execution_identity: None,
+            captured_artifact: candidate.captured_artifact,
         }],
     )
     .await?;
@@ -2065,14 +2067,17 @@ pub(crate) async fn project_ready_suspend_snapshot(
 
 async fn apply_suspended_k8s_finalization(
     conn: &mut Tx<'_>,
-    candidates: &[SuspendedFinalizationCandidate],
+    candidates: &[SuspendedCaptureFinalizationCandidate],
 ) -> Result<Vec<(SandboxId, bool)>, Status> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let projected = pplx_space_sandbox_store::ingest::finalize_suspended(&mut *conn, candidates)
-        .await
-        .map_err(|err| Status::internal(format!("finalize suspended sandbox lifecycle: {err}")))?;
+    let projected =
+        pplx_space_sandbox_store::ingest::finalize_suspended_with_captures(&mut *conn, candidates)
+            .await
+            .map_err(|err| {
+                Status::internal(format!("finalize suspended sandbox lifecycle: {err}"))
+            })?;
 
     // A committed suspend finalization means the claimed pod was already torn
     // down, so the finalized sandbox's warm-pool slot row (if any) is only a

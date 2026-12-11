@@ -12,8 +12,8 @@ use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::{
-    failed_repair_revert_eligibility, newest_full_snapshot_unambiguous,
-    pod_less_drain_revert_loses_no_newer_bytes,
+    failed_repair_capture_revert_eligibility, newest_full_capture_unambiguous,
+    newest_suspend_activity_capture_agreed, pod_less_drain_revert_loses_no_newer_bytes,
 };
 use pplx_space_sql_locator::sql;
 
@@ -37,9 +37,10 @@ pub struct PodLessGuards {
     /// [`failed_repair_revert_eligibility`].
     pub restorable: bool,
     /// Reverting now loses nothing newer and restores the snapshot the
-    /// eligibility proved current:
-    /// [`pod_less_drain_revert_loses_no_newer_bytes`] and
-    /// [`newest_full_snapshot_unambiguous`] hold.
+    /// eligibility proved current across mixed readers:
+    /// [`pod_less_drain_revert_loses_no_newer_bytes`],
+    /// [`newest_full_capture_unambiguous`], and (when markerless after revert)
+    /// [`newest_suspend_activity_capture_agreed`] hold.
     pub revert_safe: bool,
     /// The sandbox's newest execution generation; `None` without an
     /// execution row.
@@ -65,6 +66,9 @@ pub struct PodLessGuardsQuery {
 /// `$4` = staleness window in seconds, `$5` = substrate, `$6` = drain phase,
 /// `$7` = drain mode.
 static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
+    let eligibility = failed_repair_capture_revert_eligibility("s");
+    let clear_marker = eligibility.clear_marker;
+    let k8s_agreed = newest_suspend_activity_capture_agreed("s");
     sql!(format!(
         "SELECT COALESCE((
                     s.lifecycle = $3
@@ -102,7 +106,7 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                        AND e.updated_at > NOW() - make_interval(secs => $4::BIGINT)
                 ) AS recent_progress,
                 COALESCE({eligible}, FALSE) AS restorable,
-                COALESCE({loses_no_newer_bytes} AND {unambiguous}, FALSE) AS revert_safe,
+                COALESCE({loses_no_newer_bytes} AND {unambiguous} AND (NOT ({clear_marker} OR s.current_local_artifact_id IS NULL) OR {k8s_agreed}), FALSE) AS revert_safe,
                 (
                     SELECT MAX(e.generation)
                       FROM sandbox_k8s_executions e
@@ -110,9 +114,9 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                 ) AS max_generation
            FROM sandboxes s
           WHERE s.id = $1",
-        eligible = failed_repair_revert_eligibility("s").eligible,
+        eligible = eligibility.eligible,
         loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),
-        unambiguous = newest_full_snapshot_unambiguous("s"),
+        unambiguous = newest_full_capture_unambiguous("s"),
     ))
 });
 

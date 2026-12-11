@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    pre_quarantine_suspend_capture_current, quarantine_recovery_suspend_capture_current,
+    pre_quarantine_suspend_capture_agreed, quarantine_recovery_suspend_capture_current,
 };
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use time::OffsetDateTime;
@@ -34,6 +34,7 @@ pub async fn exact_artifact_snapshot(
     local_artifact_id: LocalArtifactId,
 ) -> Result<Option<RecoverySnapshot>, DbError> {
     static EXACT_ARTIFACT_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
+        let full = ArtifactKind::Full.as_str();
         let current = quarantine_recovery_suspend_capture_current("current_sandbox", "snapshot");
         sql!(format!(
             "SELECT snapshot.id AS snapshot_id,
@@ -43,10 +44,13 @@ pub async fn exact_artifact_snapshot(
            FROM snapshots snapshot
            JOIN snapshot_storage_locations location
              ON location.snapshot_id = snapshot.id
+            AND location.orphaned_at IS NULL
            JOIN sandboxes current_sandbox
              ON current_sandbox.id = snapshot.sandbox_id
           WHERE current_sandbox.id = $1
-            AND snapshot.local_artifact_id = $2 AND {current}
+            AND snapshot.local_artifact_id = $2
+            AND snapshot.artifact_kind = '{full}'
+            AND {current}
           ORDER BY snapshot.timestamp DESC
           LIMIT 1"
         ))
@@ -69,7 +73,7 @@ pub async fn pre_quarantine_snapshot(
     quarantine_entered_at: OffsetDateTime,
 ) -> Result<Option<RecoverySnapshot>, DbError> {
     static PRE_QUARANTINE_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
-        let current = pre_quarantine_suspend_capture_current("current_sandbox", "snapshot", "$2");
+        let current = pre_quarantine_suspend_capture_agreed("current_sandbox", "snapshot", "$2");
         sql!(format!(
             "SELECT snapshot.id AS snapshot_id,
                 snapshot.local_artifact_id,
@@ -78,9 +82,11 @@ pub async fn pre_quarantine_snapshot(
            FROM snapshots snapshot
            JOIN snapshot_storage_locations location
              ON location.snapshot_id = snapshot.id
+            AND location.orphaned_at IS NULL
            JOIN sandboxes current_sandbox
              ON current_sandbox.id = snapshot.sandbox_id
           WHERE current_sandbox.id = $1
+            AND current_sandbox.current_local_artifact_id IS NULL
             AND {current}
           ORDER BY snapshot.timestamp DESC
           LIMIT 1"
