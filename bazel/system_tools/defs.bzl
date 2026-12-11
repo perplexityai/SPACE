@@ -31,12 +31,10 @@ system_tools_tree = rule(
     },
 )
 
-def _system_tools_python_impl(ctx):
-    py_runtime = ctx.toolchains["@rules_python//python:toolchain_type"].py3_runtime
-    wrapper = ctx.actions.declare_file("{}/bin/python3".format(ctx.label.name))
-    rel_target = _rel_up(wrapper.short_path) + py_runtime.interpreter.short_path
+def _write_rel_wrapper(ctx, out, target_file):
+    rel_target = _rel_up(out.short_path) + target_file.short_path
     ctx.actions.write(
-        output = wrapper,
+        output = out,
         content = "\n".join([
             "#!/bin/sh",
             "set -eu",
@@ -46,6 +44,11 @@ def _system_tools_python_impl(ctx):
         ]),
         is_executable = True,
     )
+
+def _system_tools_python_impl(ctx):
+    py_runtime = ctx.toolchains["@rules_python//python:toolchain_type"].py3_runtime
+    wrapper = ctx.actions.declare_file("{}/bin/python3".format(ctx.label.name))
+    _write_rel_wrapper(ctx, wrapper, py_runtime.interpreter)
     runfiles = ctx.runfiles(
         files = [wrapper, py_runtime.interpreter],
         transitive_files = py_runtime.files,
@@ -62,11 +65,14 @@ def _system_tools_rust_impl(ctx):
     rustc_file = ctx.attr.rustc.files.to_list()[0]
     rustfmt_file = ctx.attr.rustfmt.files.to_list()[0]
 
+    # Wrap cargo and rustfmt via relative runfiles exec so their ELF
+    # $ORIGIN/../lib RUNPATH resolves against the toolchain tree on RBE
+    # (where ctx.actions.symlink materializes as a standalone file copy).
     cargo_out = ctx.actions.declare_file("{}/bin/cargo".format(ctx.label.name))
-    ctx.actions.symlink(output = cargo_out, target_file = cargo_file, is_executable = True)
+    _write_rel_wrapper(ctx, cargo_out, cargo_file)
 
     rustfmt_out = ctx.actions.declare_file("{}/bin/rustfmt".format(ctx.label.name))
-    ctx.actions.symlink(output = rustfmt_out, target_file = rustfmt_file, is_executable = True)
+    _write_rel_wrapper(ctx, rustfmt_out, rustfmt_file)
 
     # Linux rustc resolves /proc/self/exe out of Bazel's runfiles tree, so wrap
     # it with an explicit --sysroot pointing at the runfiles sysroot.
@@ -105,7 +111,7 @@ def _system_tools_rust_impl(ctx):
 
     outs = [cargo_out, rustc_out, rustfmt_out]
     runfiles_deps = [ctx.attr.cargo, ctx.attr.rustc, ctx.attr.rustfmt] + list(ctx.attr.data)
-    runfiles = ctx.runfiles(files = outs + ctx.files.data)
+    runfiles = ctx.runfiles(files = outs + [cargo_file, rustc_file, rustfmt_file] + ctx.files.data)
     for dep in runfiles_deps:
         runfiles = runfiles.merge(dep[DefaultInfo].default_runfiles)
     return [DefaultInfo(files = depset(outs), runfiles = runfiles)]
