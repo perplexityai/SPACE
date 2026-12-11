@@ -2328,6 +2328,28 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
         tx.commit().await?;
         assert_eq!(sandbox_lifecycle(&db.pool, started_id).await?, expected);
     }
+
+    let quarantined_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, quarantined_id, node_id, "started").await?;
+    insert_k8s_execution(&db.pool, quarantined_id, 2, "running", Some("100.64.0.33")).await?;
+    let mut quarantined = quarantined_sandbox_state(quarantined_id);
+    quarantined.quarantine_reason_code = Some(SandboxQuarantineReasonCode::PauseFailed.to_string());
+    quarantined.execution_generation = Some(2);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
+    assert_eq!(
+        sandbox_lifecycle(&db.pool, quarantined_id).await?,
+        "quarantined"
+    );
+    for (generation, expected) in [(1, "quarantined"), (2, "started")] {
+        let mut report = published_sandbox_state(quarantined_id, "started");
+        report.execution_generation = Some(generation);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[report]).await?;
+        tx.commit().await?;
+        assert_eq!(sandbox_lifecycle(&db.pool, quarantined_id).await?, expected);
+    }
     Ok(())
 }
 

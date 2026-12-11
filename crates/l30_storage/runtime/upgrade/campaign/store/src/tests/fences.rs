@@ -548,6 +548,50 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             assert_eq!(check().await?, Halted);
             let del_exec = sql!("DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1");
             exec_id(del_exec, sbx).await?;
+
+            // Complete-census pruning clears `guest_execution` while preserving unrelated
+            // payload keys, so a later degraded terminal publish does not reuse stale
+            // confirmation to return `Halted`.
+            pub_obs("stopped", None, None).await?;
+            assert_eq!(check().await?, Halted);
+            sqlx::query(sql!(
+                "UPDATE node_facet_observed_status
+                    SET observed_payload = observed_payload || jsonb_build_object('keep', 'yes')
+                  WHERE node_id = $1 AND facet = 'sandbox-inventory' AND element = $2"
+            ))
+            .bind(worker)
+            .bind(sbx.to_string())
+            .execute(pool)
+            .await?;
+            let mut tx = pool.begin().await?;
+            pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes(
+                &mut *tx,
+                worker,
+                &[sbx_id],
+                "network-policy",
+            )
+            .await?;
+            tx.commit().await?;
+            let payload: Option<serde_json::Value> = sqlx::query_scalar(sql!(
+                "SELECT observed_payload
+                   FROM node_facet_observed_status
+                  WHERE node_id = $1 AND facet = 'sandbox-inventory' AND element = $2"
+            ))
+            .bind(worker)
+            .bind(sbx.to_string())
+            .fetch_optional(pool)
+            .await?;
+            assert_eq!(payload, Some(serde_json::json!({ "keep": "yes" })));
+            write_degraded_observed_states(
+                pool,
+                worker,
+                &[DegradedObservedState {
+                    sandbox_id: sbx_id,
+                    status: Some("stopped".into()),
+                }],
+            )
+            .await?;
+            assert_eq!(check().await?, Unverified);
         }
 
         exec_id(del_obs, sbx).await?;

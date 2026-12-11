@@ -25,8 +25,9 @@ pub(crate) use self::fences::{EXTERNAL_ACTIVATION_SINCE_SQL, EXTERNAL_STOP_SINCE
 pub use self::fences::{
     ExternalOperation, LIVE_CENSUS_MAX_AGE, LIVE_PLACEMENT_SETTLE, LiveExecutionEvidence,
     StoppedExecutionOwnership, external_activation_since, external_stop_since,
-    live_execution_evidence, stopped_execution_ownership,
+    stopped_execution_ownership,
 };
+pub use crate::direct::live_execution_evidence;
 use crate::{CampaignId, ItemPhase, SubjectKind};
 
 pub(super) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {

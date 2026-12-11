@@ -1889,7 +1889,8 @@ pub(super) async fn publish_sandbox_states_with_census(
         );
     }
 
-    post_commit_events.extend(recover_pause_failed_sandboxes(conn, node_id, &rows).await?);
+    post_commit_events
+        .extend(recover_pause_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
 
     queue_policy_reconcile_refs_for_new_inventory(
         conn,
@@ -2319,7 +2320,7 @@ async fn apply_activation_receipts(
 async fn recover_pause_failed_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<PostCommitSandboxEvent>, Status> {
     let healthy_rows = rows
         .iter()
@@ -2327,7 +2328,7 @@ async fn recover_pause_failed_sandboxes(
             row.reports_lifecycle(SandboxLifecycle::Started)
                 || row.reports_lifecycle(SandboxLifecycle::Paused)
         })
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     let pause_failed_recoveries = if healthy_rows.is_empty() {
         Vec::new()

@@ -1016,6 +1016,16 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                AND nfos.facet = $3
                AND nfos.element = removed_elements.element
          ),
+         cleared_guest_execution AS (
+             UPDATE node_facet_observed_status nfos
+                SET observed_payload = nfos.observed_payload - $6::TEXT,
+                    updated_at = NOW()
+               FROM removed
+              WHERE nfos.node_id = $1
+                AND nfos.facet = $5
+                AND nfos.element = removed.sandbox_id::TEXT
+                AND nfos.observed_payload ? $6::TEXT
+         ),
          deleted_conditions AS (
              DELETE FROM node_facet_conditions nfc
              USING removed_elements
@@ -1080,6 +1090,8 @@ where
     .bind(locked_candidate_ids)
     .bind(network_policy_facet)
     .bind(SubstrateKind::Space)
+    .bind(pplx_space_sandbox_teardown::observed_states::FACET_SANDBOX_INVENTORY)
+    .bind(pplx_space_sandbox_teardown::observed_states::SANDBOX_GUEST_EXECUTION_KEY)
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
