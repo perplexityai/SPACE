@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use jiff::{SignedDuration, Timestamp};
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_node_model::NodeRole;
+use pplx_space_node_model::{NodeAddress, NodeRole};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub(crate) mod block;
+pub(crate) mod evacuate;
 pub(crate) mod guards;
 mod lagging;
 mod records;
@@ -155,6 +156,14 @@ struct NodeStatusTiming {
 #[derive(Clone, Debug, Deserialize)]
 struct NodeInventoryEntry {
     id: Uuid,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    k8s_node_name: Option<String>,
+    #[serde(default)]
+    address: Option<NodeAddress>,
+    #[serde(default)]
+    instance_id: Option<String>,
     role: NodeRole,
     #[serde(default)]
     managed_by: Option<String>,
@@ -167,7 +176,22 @@ struct NodeInventoryEntry {
     #[serde(default)]
     drain_engine: Option<String>,
     #[serde(default)]
+    drain_started_at: Option<String>,
+    #[serde(default)]
+    terminate_decrement_capacity: bool,
+    #[serde(default)]
     drain: Option<pplx_space_admin_protocol::AdminNodeDrain>,
+}
+
+impl NodeInventoryEntry {
+    fn display_name(&self) -> String {
+        // Explicit `name` wins over substrate `k8s_node_name`, matching `UpgradeNodeStatus`.
+        self.name
+            .as_deref()
+            .or(self.k8s_node_name.as_deref())
+            .unwrap_or("-")
+            .to_string()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -468,6 +492,7 @@ impl AdminClient {
             }
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
             RuntimeUpgradeCommands::Block(args) => self.upgrade_block_command(args).await,
+            RuntimeUpgradeCommands::Evacuate(args) => self.upgrade_evacuate_command(args).await,
             RuntimeUpgradeCommands::WatchPopulation(args) => {
                 self.upgrade_watch_population_command(args).await
             }
@@ -1197,6 +1222,8 @@ fn render_preflight_report(report: &PreflightReport) -> String {
 
 #[cfg(test)]
 mod block_watch_tests;
+#[cfg(test)]
+mod evacuate_tests;
 #[cfg(test)]
 mod guards_tests;
 #[cfg(test)]

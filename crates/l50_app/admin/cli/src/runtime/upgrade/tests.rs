@@ -895,6 +895,12 @@ fn block_and_watch_cli_parsing_and_duration_bounds() {
         parse_positive_duration("0s").is_err()
             && parse_positive_duration("10ms").unwrap() == Duration::from_millis(10)
     );
+    evacuate::plan::parse_hold_duration("500ms").unwrap_err();
+    evacuate::plan::parse_hold_duration("8761h").unwrap_err();
+    assert_eq!(
+        evacuate::plan::parse_hold_duration("0s").unwrap(),
+        Duration::ZERO
+    );
     for (raw, ok) in [
         (format!("block --environment {E0} --reason 0-day"), true),
         (
@@ -908,6 +914,11 @@ fn block_and_watch_cli_parsing_and_duration_bounds() {
             format!("block --environment {E0} --poll-interval 0s --reason x"),
             false,
         ),
+        ("evacuate --all-workers --dry-run".into(), true),
+        (format!("evacuate --all-workers --node {WORKER_A}"), false),
+        ("evacuate --all-workers --lagging-nodes".into(), false),
+        ("evacuate --all-workers --gentle --hold 0s".into(), false),
+        ("evacuate --all-workers --hold 500ms".into(), false),
         (
             format!(
                 "watch-population --environment {E0} --until zero-runnable --include-unattributed --timeout 0s"
