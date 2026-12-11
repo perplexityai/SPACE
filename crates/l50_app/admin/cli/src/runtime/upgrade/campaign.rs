@@ -195,7 +195,7 @@ impl AdminClient {
                 "--reason must be 1..=980 characters with no NUL".into(),
             ));
         }
-        let dl = UpgradeDeadline::new(args.timeout.as_duration());
+        let dl = UpgradeDeadline::new(args.timeout.as_duration())?;
         let (
             opened,
             policy,

@@ -558,12 +558,18 @@ impl UpgradeDeadline {
     }
 
     pub(super) fn recovery() -> Self {
-        Self::new(Duration::from_secs(5))
+        let budget = Duration::from_secs(5);
+        Self {
+            at: Instant::now() + budget,
+            budget,
+        }
     }
 
     pub(super) fn capped(self, max: Duration) -> Self {
-        let cap = Self::new(max);
-        if self.at <= cap.at { self } else { cap }
+        match Instant::now().checked_add(max) {
+            Some(at) if at < self.at => Self { at, budget: max },
+            _ => self,
+        }
     }
 
     pub(super) fn expired(self) -> bool {
