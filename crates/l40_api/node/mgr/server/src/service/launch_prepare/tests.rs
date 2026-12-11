@@ -29,8 +29,7 @@ fn oversized_rootfs_resize_is_rejected_before_touching_disk() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ext4_rootfs_grows_without_a_block_device() {
-    if !pplx_space_test_env::unprivileged_or_skip("grow a rootfs without attaching a loop device")
-    {
+    if !pplx_space_test_env::unprivileged_or_skip("grow a rootfs without attaching a loop device") {
         return;
     }
     const MIB: u64 = 1024 * 1024;
@@ -59,7 +58,9 @@ fn ext4_rootfs_grows_without_a_block_device() {
 
     assert_eq!(std::fs::metadata(&rootfs).unwrap().len(), 128 * MIB);
     let (_, superblock) = pplx_space_test_env::run_command(
-        std::process::Command::new("dumpe2fs").arg("-h").arg(&rootfs),
+        std::process::Command::new("dumpe2fs")
+            .arg("-h")
+            .arg(&rootfs),
         timeout,
     )
     .unwrap();
