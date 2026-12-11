@@ -228,7 +228,8 @@ versions accept the key as ordinary metadata and do not apply its sizing;
 `get_info()` then reports the default sizing instead of the requested values.
 A version that supports the extension but not named sizes rejects `size` as an
 unknown field with HTTP 400, so deploy named-size support before callers send
-`size`, and have them stop sending it before rolling back to such a version.
+`size`, and have them stop sending it before rolling back to any version
+without named-size support.
 `get_info()` reports the requested `memory_mb`, not the memory the node gave the
 guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example
