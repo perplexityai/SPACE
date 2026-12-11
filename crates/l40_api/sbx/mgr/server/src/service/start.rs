@@ -490,6 +490,9 @@ fn snapshot_artifacts_materialized(
 fn local_suspend_snapshot_materialized(cache_dir: &std::path::Path, sandbox_id: &str) -> bool {
     let sandbox_dir = cache_dir.join(sandbox_id);
     let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    if crate::snapshot_restore::in_place_restage_incomplete(&snapshot_dir) {
+        return false;
+    }
     let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
 
     let plaintext_snapshot =
@@ -1694,6 +1697,7 @@ impl SandboxManagerService {
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if expected_suspended_artifact.is_none()
             && sandbox.current_local_artifact_id.is_none()
+            && !crate::snapshot_restore::in_place_restage_incomplete(&local_snapshot_dir)
             && local_vmstate.exists()
         {
             let local_artifact_id = LocalArtifactId::new();
@@ -1750,6 +1754,10 @@ impl SandboxManagerService {
                     .repin_staged_suspended(&sandbox.id, repin_artifact_id, &local_snapshot_path)
                     .map_err(|err| {
                         Status::internal(format!("db staged artifact repin failed: {err}"))
+                    })?;
+                crate::snapshot_restore::clear_in_place_restage_incomplete(&local_snapshot_dir)
+                    .map_err(|err| {
+                        Status::internal(format!("clear in-place restage marker failed: {err}"))
                     })?;
                 sandbox = self.lookup_sandbox(&sandbox.id)?;
             }
@@ -2232,6 +2240,31 @@ impl SandboxManagerService {
                 return Err(Status::failed_precondition(
                     "restore retry targets a different execution",
                 ));
+            }
+            if start_ctx
+                .restore_target
+                .expected_suspended_artifact()
+                .is_some()
+            {
+                let execution_matches = start_ctx
+                    .space_api_route_identity
+                    .execution_generation
+                    .is_some()
+                    && start_ctx.space_api_route_identity.execution_generation
+                        == sandbox.space_api_route_identity.execution_generation;
+                let attempt_matches = match (
+                    start_ctx.space_api_route_identity.activation_attempt_id,
+                    sandbox.space_api_route_identity.activation_attempt_id,
+                ) {
+                    (Some(req_id), Some(existing_id)) => req_id == existing_id,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !execution_matches || !attempt_matches {
+                    return Err(Status::failed_precondition(
+                        "pinned restore retry does not match the started runtime's restore execution identity",
+                    ));
+                }
             }
             tracing::info!(
                 sandbox_id = %sandbox.id,

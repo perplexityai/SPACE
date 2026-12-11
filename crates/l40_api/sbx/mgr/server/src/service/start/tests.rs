@@ -432,6 +432,32 @@ fn local_suspend_snapshot_materialized_accepts_cross_node_encrypted_snapshot() {
     assert!(materialized);
 }
 
+#[test]
+fn local_suspend_snapshot_materialized_rejects_incomplete_in_place_restage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox_id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    write_suspend_snapshot_files(
+        tmp.path(),
+        sandbox_id,
+        LOCAL_SNAPSHOT_DIR,
+        crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+    );
+    let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
+    write_suspend_snapshot_files(
+        tmp.path(),
+        sandbox_id,
+        LOCAL_INSTANCE_DIR,
+        &encrypted_artifacts,
+    );
+    let snapshot_dir = tmp.path().join(sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    std::fs::write(snapshot_dir.join(".restage-in-progress"), b"in-progress\n").unwrap();
+
+    assert!(!local_suspend_snapshot_materialized(tmp.path(), sandbox_id));
+
+    crate::snapshot_restore::clear_in_place_restage_incomplete(&snapshot_dir).unwrap();
+    assert!(local_suspend_snapshot_materialized(tmp.path(), sandbox_id));
+}
+
 #[tokio::test]
 async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_staged() {
     let tmp = tempfile::tempdir().unwrap();

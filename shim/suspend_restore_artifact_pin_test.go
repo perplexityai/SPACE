@@ -111,6 +111,14 @@ func TestSuspendRestoreArtifactPinCapabilityNegotiation(t *testing.T) {
 			wantCode:        codes.OK,
 		},
 		{
+			name:            "malformed_artifact_id_rejected_before_probe",
+			checkpoint:      "suspend",
+			annotationValue: "not-a-uuid",
+			healthErr:       status.Error(codes.NotFound, "unknown service"),
+			wantProbes:      0,
+			wantCode:        codes.InvalidArgument,
+		},
+		{
 			name:            "stopped_checkpoint_skips_probe_and_omits_pin",
 			checkpoint:      "stopped",
 			annotationValue: artifactID,

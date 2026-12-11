@@ -2107,24 +2107,6 @@ where
     // a rename rather than opening it for writing. In-place restores also
     // publish the validated sidecar into `<sandbox>/snapshot/` here.
     if let Some((_, scoped_dir)) = scoped_metadata_dir {
-        // Durably clear the old SQLite pin and remove stale runtime checkpoint
-        // files (`vmstate`, `memory`, `snapshot.luks`) before overwriting
-        // `<sandbox>/snapshot/snapshot.json`, so an interrupted or failed
-        // rootfs pull cannot leave mixed-generation files eligible for an
-        // unpinned or rolled-back local restore.
-        before_in_place_overwrite()?;
-        remove_stale_checkpoint_runtime_files(&snapshot_dir).await?;
-        let instance_encrypted_snapshot = instance_dir.join("snapshot.luks");
-        match tokio::fs::remove_file(&instance_encrypted_snapshot).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(RestoreError::RemoveFile {
-                    path: instance_encrypted_snapshot,
-                    source,
-                });
-            }
-        }
         create_restore_root(
             &sandbox_dir,
             destination,
@@ -2144,6 +2126,16 @@ where
                 source,
             }
         })?;
+        // Mark the canonical checkpoint incomplete before clearing the SQLite
+        // pin or mutating `<sandbox>/snapshot/`, and clear the marker only
+        // after the rootfs commits and SQLite repins. This prevents an
+        // interrupted restage from being reused or adopted by a later unpinned
+        // restore even if `vmstate`/`memory` finished, canonical `rootfs.ext4`
+        // remained, or `instance/snapshot.luks` stayed in `02710` `instance/`
+        // (which unprivileged sbx-mgr cannot unlink directly).
+        mark_in_place_restage_incomplete(&snapshot_dir)?;
+        before_in_place_overwrite()?;
+        remove_stale_checkpoint_runtime_files(&snapshot_dir).await?;
         let meta_path = snapshot_dir.join("snapshot.json");
         let dir = snapshot_dir.clone();
         if let Some(guard) = scoped_metadata_guard.as_mut() {
@@ -2314,6 +2306,36 @@ pub async fn restore_pull_rootfs(
         handle_restore_stage_failure(stage, target, e, node_manager).await;
     }
     stage_result
+}
+
+const IN_PLACE_RESTAGE_INCOMPLETE_MARKER: &str = ".restage-in-progress";
+
+/// Whether an in-place remote restage started overwriting `<sandbox>/snapshot/`
+/// and has not yet committed its rootfs and SQLite pin.
+pub(crate) fn in_place_restage_incomplete(snapshot_dir: &Path) -> bool {
+    snapshot_dir
+        .join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER)
+        .exists()
+}
+
+fn mark_in_place_restage_incomplete(snapshot_dir: &Path) -> Result<(), RestoreError> {
+    let marker = snapshot_dir.join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER);
+    std::fs::write(&marker, b"in-progress\n")
+        .map_err(|e| RestoreError::Other(format!("write {}: {e}", marker.display())))
+}
+
+/// Clear the incomplete-restage marker once an in-place remote restage has
+/// committed both its rootfs and its SQLite artifact pin.
+pub(crate) fn clear_in_place_restage_incomplete(snapshot_dir: &Path) -> Result<(), RestoreError> {
+    let marker = snapshot_dir.join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER);
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RestoreError::RemoveFile {
+            path: marker,
+            source,
+        }),
+    }
 }
 
 /// Remove leftover VM runtime checkpoint files (`vmstate`, `memory`,

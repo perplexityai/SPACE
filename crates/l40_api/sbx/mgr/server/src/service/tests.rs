@@ -19462,6 +19462,66 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn pinned_checkpoint_start_reattach_requires_matching_execution_identity() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        let attempt_id = SandboxActivationAttemptId::new();
+        insert_started_test_sandbox(&conn, &sandbox_id);
+        crate::db::update_runtime_fields(
+            &conn,
+            sandbox_id.parse().unwrap(),
+            test_runtime(pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                execution_generation: Some(
+                    pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
+                ),
+                activation_attempt_id: Some(attempt_id),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let service = service_with_runtime_probe(conn, true);
+        let pin = LocalArtifactId::new().to_string();
+
+        // Matching execution_generation + activation_attempt_id reattaches.
+        let mut matching = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
+        matching.expected_local_artifact_id = Some(pin.clone());
+        matching.route_identity = Some(crate::proto::SpaceApiRouteIdentity {
+            execution_generation: Some(7),
+            activation_attempt_id: Some(attempt_id.to_string()),
+            ..Default::default()
+        });
+        let response = service
+            .start_sandbox(matching, false)
+            .await
+            .expect("pinned restore retry for the same execution should reattach")
+            .into_inner();
+        assert_eq!(response.sandbox_id, sandbox_id);
+
+        // Mismatched execution_generation is refused.
+        let mut mismatched = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
+        mismatched.expected_local_artifact_id = Some(pin.clone());
+        mismatched.route_identity = Some(crate::proto::SpaceApiRouteIdentity {
+            execution_generation: Some(8),
+            activation_attempt_id: Some(attempt_id.to_string()),
+            ..Default::default()
+        });
+        let err = service
+            .start_sandbox(mismatched, false)
+            .await
+            .expect_err("pinned restore targeting a different execution must not reattach");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Missing route identity fails closed when pinned.
+        let mut unverified = checkpoint_start_request(sandbox_id.clone(), "suspend", None);
+        unverified.expected_local_artifact_id = Some(pin);
+        let err = service
+            .start_sandbox(unverified, false)
+            .await
+            .expect_err("pinned restore without execution identity must fail closed");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
     async fn restore_artifact_as_new_start_reattaches_existing_started_runtime() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
