@@ -1,12 +1,10 @@
-use pplx_space_execution_spec::EnvironmentReference;
-use serde::Serialize;
-use uuid::Uuid;
-
 use super::{
     BlockEnvironmentOutcome, BlockNodesSummary, PolicyEnvironmentState, PopulationSummary,
     UpgradePopulation, append_titled_list, describe_legacy, new_condensed_table, opt_env,
 };
-
+use pplx_space_execution_spec::EnvironmentReference;
+use serde::Serialize;
+use uuid::Uuid;
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct UnattributedPopulationSummary {
     pub(super) unbound: PopulationSummary,
@@ -75,7 +73,6 @@ pub(super) struct BlockReport {
     pub(super) warnings: Vec<String>,
     pub(super) gate_failures: Vec<String>,
 }
-
 pub(super) fn render_block_report(report: &BlockReport) -> String {
     let heading = match (report.dry_run, report.contained) {
         (true, true) => "Runtime upgrade 0-day block (dry run): READY",
