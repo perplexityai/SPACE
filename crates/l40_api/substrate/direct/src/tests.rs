@@ -587,16 +587,19 @@ fn wake_retries_with_identity_when_activation_succeeds_without_a_receipt() {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Restore as i32,
         route_identity: None,
+        effective_shape: None,
     }));
     assert!(wake_response_requires_activation_identity(&WakeResponse {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Start as i32,
         route_identity: None,
+        effective_shape: None,
     }));
     assert!(!wake_response_requires_activation_identity(&WakeResponse {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Noop as i32,
         route_identity: None,
+        effective_shape: None,
     }));
 }
 
@@ -3675,6 +3678,7 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
                 sandbox_id: sandbox_id.to_string(),
                 transition: pplx_space_sbx_mgr_client::proto::WakeTransition::Noop as i32,
                 route_identity: None,
+                effective_shape: None,
             },
             ReceiptRecord::Unchanged,
             false,

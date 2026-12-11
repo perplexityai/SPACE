@@ -886,10 +886,17 @@ impl SandboxManagerService {
         };
 
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
+        let effective_shape =
+            if sandbox.state.is_unowned(SandboxState::Started) && sandbox.pid.is_some() {
+                super::create_support::effective_shape_from_sandbox(self.cache_root(), &sandbox)
+            } else {
+                None
+            };
         Ok(Response::new(WakeResponse {
             sandbox_id,
             transition: transition as i32,
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+            effective_shape,
         }))
     }
 

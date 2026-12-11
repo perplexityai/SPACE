@@ -408,6 +408,7 @@ async fn restore_within(
             RecoveryCharge::exempt_for_tests(),
         )
         .await
+        .map(|outcome| outcome.completion)
 }
 
 #[tokio::test(flavor = "current_thread")]

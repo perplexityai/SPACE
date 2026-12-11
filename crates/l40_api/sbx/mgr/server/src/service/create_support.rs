@@ -8,6 +8,7 @@ use super::validation::{
     template_runtime_defaults,
 };
 use super::*;
+use crate::proto::SandboxEffectiveShape;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, SandboxRestoreProvenance,
     emit_sandbox_event,
@@ -222,6 +223,7 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) namespace: &'a str,
     pub(super) vcpu: Option<u32>,
     pub(super) memory_mib: u32,
+    pub(super) effective_shape: Option<SandboxEffectiveShape>,
     pub(super) has_netns_path: bool,
     pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     pub(super) execution_generation: Option<i64>,
@@ -281,6 +283,9 @@ pub(super) fn emit_runtime_activated_event(event: RuntimeActivatedEvent<'_>) {
     }
     if let Some(vcpu) = event.vcpu {
         details = details.vcpu(vcpu.to_string());
+    }
+    if let Some(shape) = event.effective_shape {
+        details = details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
     }
     if let Some(execution_generation) = event.execution_generation {
         details = details.execution_generation(execution_generation.to_string());
@@ -604,6 +609,41 @@ pub(super) fn update_existing_sandbox_create_auto_lifecycle(
 pub(super) const GUEST_IP: &str = pplx_space_net_common::guest_link::IPV4_ADDR;
 pub(super) const GUEST_GATEWAY: &str = pplx_space_net_common::guest_link::GATEWAY_IPV4_ADDR;
 
+pub(super) fn effective_shape_opt(
+    vcpu: Option<u32>,
+    memory_mib: Option<u32>,
+    disk_mib: Option<u32>,
+) -> Option<SandboxEffectiveShape> {
+    if vcpu.is_none() && memory_mib.is_none() && disk_mib.is_none() {
+        return None;
+    }
+    Some(SandboxEffectiveShape {
+        vcpu,
+        memory_mib,
+        disk_mib,
+    })
+}
+
+pub(super) fn effective_shape_from_sandbox(
+    cache_dir: &std::path::Path,
+    sandbox: &crate::db::SandboxRow,
+) -> Option<SandboxEffectiveShape> {
+    let metadata = super::tail_support::sandbox_artifact_metadata_in(cache_dir, &sandbox.id)
+        .ok()
+        .flatten();
+    let vcpu = metadata
+        .as_ref()
+        .and_then(|meta| meta.cpu_budget)
+        .map(|count| count.get().get());
+    let memory_mib = metadata
+        .as_ref()
+        .and_then(|meta| meta.guest_memory)
+        .and_then(|mem| u32::try_from(mem.as_mib_floor()).ok())
+        .filter(|mib| *mib > 0);
+    let disk_mib = super::cache_cleanup::rootfs_size_mb(cache_dir, &sandbox.id);
+    effective_shape_opt(vcpu, memory_mib, disk_mib)
+}
+
 pub(super) fn create_response_for_existing_sandbox(
     existing: &crate::db::SandboxRow,
     effective_mode: BootMode,
@@ -623,6 +663,9 @@ pub(super) fn create_response_for_existing_sandbox(
         reused_existing: true,
         route_identity: has_process
             .then(|| space_api_route_identity_to_wire(&existing.space_api_route_identity))
+            .flatten(),
+        effective_shape: has_process
+            .then(|| effective_shape_from_sandbox(std::path::Path::new(CACHE_DIR), existing))
             .flatten(),
     }
 }
@@ -670,6 +713,7 @@ pub(super) fn checkpoint_start_response_for_live_runtime(
         log_path: format!("{RUN_DIR}/{}/fc.log", existing.id),
         vsock_uds_path,
         route_identity: space_api_route_identity_to_wire(&existing.space_api_route_identity),
+        effective_shape: effective_shape_from_sandbox(std::path::Path::new(CACHE_DIR), existing),
     })
 }
 

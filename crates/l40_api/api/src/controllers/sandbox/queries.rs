@@ -2118,7 +2118,11 @@ impl SandboxController {
             .lifecycle_state(&sandbox.lifecycle)
             .placement(&sandbox.placement);
         let (create_event, details) = if outcome.command_ready {
-            let details = with_shape_source(details, shape_source, &backend, template);
+            let mut details = with_shape_source(details, shape_source, &backend, template);
+            if let Some(shape) = outcome.effective_shape {
+                details =
+                    details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
+            }
             (SandboxEventType::CreateCompleted, details)
         } else {
             (SandboxEventType::CreatePending, details)
@@ -2493,160 +2497,161 @@ impl SandboxController {
                 pool_slot_claimed_event_details(&claim, &create_event_context),
             );
 
-            let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
-                substrate,
-                input.metric_identity,
-                &claim_request,
-                &claim,
-                input.db,
-                input.req.wait_until_ready,
-                prepare_attempt,
-            )
-            .await
-            {
-                Ok(attempts) => attempts,
-                Err(PooledPrepareAttemptError {
-                    error,
-                    attempts: in_place_prepare_attempts,
-                }) => {
-                    // The failed claim is not resumable by the caller, so drop
-                    // the "converging, retry this resource" marker here. This
-                    // only covers the arms below where the rollback succeeds;
-                    // where it fails the claim may still be live, and those two
-                    // arms demote further — stripping the marker leaves `kind`
-                    // set, which is enough for a translator to rebuild a
-                    // retryable answer.
-                    let error = error.without_retry_after();
-                    let reason = pooled_prepare_failure_reason(&error);
-                    let num_retries = in_place_prepare_attempts.saturating_sub(1);
-                    crate::metrics::sandbox::api::create_step_error(
-                        claim.sandbox_id,
-                        input.metric_identity,
-                        "fc",
-                        Some(input.template),
-                        "warm_pool_prepare",
-                        "prepare_failed",
-                        None,
-                    );
-                    emit_create_sandbox_event(
-                        sandbox_uuid,
-                        SandboxEventType::CreateFailed,
-                        create_event_details()
-                            .error(error.to_string())
-                            .logged_by_caller(),
-                    );
-                    let rollback_result = Self::rollback_failed_pooled_create_with_substrate(
-                        substrate, input.db, &claim,
-                    )
-                    .await;
-                    match (
-                        pooled_prepare_failure_action(input.boot_mode, &error, prepare_attempt),
-                        rollback_result,
-                    ) {
-                        (PooledPrepareFailureAction::ReclaimPool, Ok(_)) => {
-                            tracing::warn!(
-                                sandbox_id = %claim.sandbox_id,
-                                claim_id = %claim.claim_id,
-                                reason,
-                                num_retries,
-                                max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
-                                reclaim_attempt = prepare_attempt,
-                                max_reclaim_attempts = MAX_POOLED_PREPARE_RECLAIM_ATTEMPTS,
-                                error = %error,
-                                error_debug = ?error,
-                                "warm pool claim failed, retrying"
-                            );
-                            prepare_attempt += 1;
-                            continue;
-                        }
-                        (PooledPrepareFailureAction::FallbackToOnDemand, Ok(_)) => {
-                            tracing::warn!(
-                                sandbox_id = %claim.sandbox_id,
-                                claim_id = %claim.claim_id,
-                                reason,
-                                num_retries,
-                                max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
-                                reclaim_attempts = prepare_attempt,
-                                terminal_action = "fallback_to_on_demand",
-                                retryable_prepare_error = pooled_prepare_error_is_reclaimable(&error),
-                                error = %error,
-                                error_debug = ?error,
-                                "warm pool claim failed terminally"
-                            );
-                            return Ok(PoolCreateResult::cold(
-                                PoolCreateObservation::after_pool_recovery_failure(),
-                            ));
-                        }
-                        (
-                            action @ (PooledPrepareFailureAction::ReclaimPool
-                            | PooledPrepareFailureAction::FallbackToOnDemand),
-                            Err(rollback_error),
-                        ) => {
-                            let terminal_action = match action {
-                                PooledPrepareFailureAction::ReclaimPool => {
-                                    "reclaim_rollback_failed"
-                                }
-                                PooledPrepareFailureAction::FallbackToOnDemand => {
-                                    "fallback_rollback_failed"
-                                }
-                                PooledPrepareFailureAction::Propagate => unreachable!(),
-                            };
-                            tracing::warn!(
-                                sandbox_id = %claim.sandbox_id,
-                                claim_id = %claim.claim_id,
-                                reason,
-                                num_retries,
-                                max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
-                                reclaim_attempts = prepare_attempt,
-                                terminal_action,
-                                error = %error,
-                                error_debug = ?error,
-                                rollback_error = %rollback_error,
-                                "warm pool claim failed terminally"
-                            );
-                            return Err(pooled_create_terminal_error(error, false));
-                        }
-                        (PooledPrepareFailureAction::Propagate, Ok(cleanup)) => {
-                            tracing::warn!(
-                                sandbox_id = %claim.sandbox_id,
-                                claim_id = %claim.claim_id,
-                                reason,
-                                num_retries,
-                                max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
-                                reclaim_attempts = prepare_attempt,
-                                terminal_action = "propagate",
-                                error = %error,
-                                error_debug = ?error,
-                                "warm pool claim failed terminally"
-                            );
-                            // Only a `FinalizeSandboxDbDelete` cleanup is a
-                            // release. The Kubernetes override defers to the
-                            // reconciler and leaves the `paused` row, so its
-                            // `Ok` is not grounds to advertise a retry.
-                            return Err(pooled_create_terminal_error(
-                                error,
-                                cleanup == PooledPrepareFailureCleanup::FinalizeSandboxDbDelete,
-                            ));
-                        }
-                        (PooledPrepareFailureAction::Propagate, Err(rollback_error)) => {
-                            tracing::warn!(
-                                sandbox_id = %claim.sandbox_id,
-                                claim_id = %claim.claim_id,
-                                reason,
-                                num_retries,
-                                max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
-                                reclaim_attempts = prepare_attempt,
-                                terminal_action = "propagate_rollback_failed",
-                                error = %error,
-                                error_debug = ?error,
-                                rollback_error = %rollback_error,
-                                "warm pool claim failed terminally"
-                            );
-                            return Err(pooled_create_terminal_error(error, false));
+            let (in_place_prepare_attempts, effective_shape) =
+                match Self::prepare_pooled_execution_with_retries(
+                    substrate,
+                    input.metric_identity,
+                    &claim_request,
+                    &claim,
+                    input.db,
+                    input.req.wait_until_ready,
+                    prepare_attempt,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(PooledPrepareAttemptError {
+                        error,
+                        attempts: in_place_prepare_attempts,
+                    }) => {
+                        // The failed claim is not resumable by the caller, so drop
+                        // the "converging, retry this resource" marker here. This
+                        // only covers the arms below where the rollback succeeds;
+                        // where it fails the claim may still be live, and those two
+                        // arms demote further — stripping the marker leaves `kind`
+                        // set, which is enough for a translator to rebuild a
+                        // retryable answer.
+                        let error = error.without_retry_after();
+                        let reason = pooled_prepare_failure_reason(&error);
+                        let num_retries = in_place_prepare_attempts.saturating_sub(1);
+                        crate::metrics::sandbox::api::create_step_error(
+                            claim.sandbox_id,
+                            input.metric_identity,
+                            "fc",
+                            Some(input.template),
+                            "warm_pool_prepare",
+                            "prepare_failed",
+                            None,
+                        );
+                        emit_create_sandbox_event(
+                            sandbox_uuid,
+                            SandboxEventType::CreateFailed,
+                            create_event_details()
+                                .error(error.to_string())
+                                .logged_by_caller(),
+                        );
+                        let rollback_result = Self::rollback_failed_pooled_create_with_substrate(
+                            substrate, input.db, &claim,
+                        )
+                        .await;
+                        match (
+                            pooled_prepare_failure_action(input.boot_mode, &error, prepare_attempt),
+                            rollback_result,
+                        ) {
+                            (PooledPrepareFailureAction::ReclaimPool, Ok(_)) => {
+                                tracing::warn!(
+                                    sandbox_id = %claim.sandbox_id,
+                                    claim_id = %claim.claim_id,
+                                    reason,
+                                    num_retries,
+                                    max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
+                                    reclaim_attempt = prepare_attempt,
+                                    max_reclaim_attempts = MAX_POOLED_PREPARE_RECLAIM_ATTEMPTS,
+                                    error = %error,
+                                    error_debug = ?error,
+                                    "warm pool claim failed, retrying"
+                                );
+                                prepare_attempt += 1;
+                                continue;
+                            }
+                            (PooledPrepareFailureAction::FallbackToOnDemand, Ok(_)) => {
+                                tracing::warn!(
+                                    sandbox_id = %claim.sandbox_id,
+                                    claim_id = %claim.claim_id,
+                                    reason,
+                                    num_retries,
+                                    max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
+                                    reclaim_attempts = prepare_attempt,
+                                    terminal_action = "fallback_to_on_demand",
+                                    retryable_prepare_error = pooled_prepare_error_is_reclaimable(&error),
+                                    error = %error,
+                                    error_debug = ?error,
+                                    "warm pool claim failed terminally"
+                                );
+                                return Ok(PoolCreateResult::cold(
+                                    PoolCreateObservation::after_pool_recovery_failure(),
+                                ));
+                            }
+                            (
+                                action @ (PooledPrepareFailureAction::ReclaimPool
+                                | PooledPrepareFailureAction::FallbackToOnDemand),
+                                Err(rollback_error),
+                            ) => {
+                                let terminal_action = match action {
+                                    PooledPrepareFailureAction::ReclaimPool => {
+                                        "reclaim_rollback_failed"
+                                    }
+                                    PooledPrepareFailureAction::FallbackToOnDemand => {
+                                        "fallback_rollback_failed"
+                                    }
+                                    PooledPrepareFailureAction::Propagate => unreachable!(),
+                                };
+                                tracing::warn!(
+                                    sandbox_id = %claim.sandbox_id,
+                                    claim_id = %claim.claim_id,
+                                    reason,
+                                    num_retries,
+                                    max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
+                                    reclaim_attempts = prepare_attempt,
+                                    terminal_action,
+                                    error = %error,
+                                    error_debug = ?error,
+                                    rollback_error = %rollback_error,
+                                    "warm pool claim failed terminally"
+                                );
+                                return Err(pooled_create_terminal_error(error, false));
+                            }
+                            (PooledPrepareFailureAction::Propagate, Ok(cleanup)) => {
+                                tracing::warn!(
+                                    sandbox_id = %claim.sandbox_id,
+                                    claim_id = %claim.claim_id,
+                                    reason,
+                                    num_retries,
+                                    max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
+                                    reclaim_attempts = prepare_attempt,
+                                    terminal_action = "propagate",
+                                    error = %error,
+                                    error_debug = ?error,
+                                    "warm pool claim failed terminally"
+                                );
+                                // Only a `FinalizeSandboxDbDelete` cleanup is a
+                                // release. The Kubernetes override defers to the
+                                // reconciler and leaves the `paused` row, so its
+                                // `Ok` is not grounds to advertise a retry.
+                                return Err(pooled_create_terminal_error(
+                                    error,
+                                    cleanup == PooledPrepareFailureCleanup::FinalizeSandboxDbDelete,
+                                ));
+                            }
+                            (PooledPrepareFailureAction::Propagate, Err(rollback_error)) => {
+                                tracing::warn!(
+                                    sandbox_id = %claim.sandbox_id,
+                                    claim_id = %claim.claim_id,
+                                    reason,
+                                    num_retries,
+                                    max_retries = MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS - 1,
+                                    reclaim_attempts = prepare_attempt,
+                                    terminal_action = "propagate_rollback_failed",
+                                    error = %error,
+                                    error_debug = ?error,
+                                    rollback_error = %rollback_error,
+                                    "warm pool claim failed terminally"
+                                );
+                                return Err(pooled_create_terminal_error(error, false));
+                            }
                         }
                     }
-                }
-            };
+                };
 
             if in_place_prepare_attempts > 1 {
                 tracing::info!(
@@ -2673,17 +2678,25 @@ impl SandboxController {
                         internal_error("pooled sandbox created but DB fetch failed", err)
                     })?
             };
+            let mut completed_details = with_shape_source(
+                create_event_details()
+                    .lifecycle_state(&sandbox.lifecycle)
+                    .placement(&sandbox.placement),
+                Some(CreateShapeSource::PoolConfig),
+                input.backend,
+                input.template,
+            );
+            if let Some(shape) = effective_shape {
+                completed_details = completed_details.with_effective_shape(
+                    shape.vcpu,
+                    shape.memory_mib,
+                    shape.disk_mib,
+                );
+            }
             emit_create_sandbox_event(
                 sandbox.id,
                 SandboxEventType::CreateCompleted,
-                with_shape_source(
-                    create_event_details()
-                        .lifecycle_state(&sandbox.lifecycle)
-                        .placement(&sandbox.placement),
-                    Some(CreateShapeSource::PoolConfig),
-                    input.backend,
-                    input.template,
-                ),
+                completed_details,
             );
             requested_size_metrics::record_pool_claim(
                 input.metric_identity.surface,
@@ -2919,72 +2932,82 @@ impl SandboxController {
             pool_slot_claimed_event_details(&claim, &create_event_context),
         );
 
-        let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
-            substrate,
-            input.metric_identity,
-            &claim_request,
-            &claim,
-            input.db,
-            true,
-            1,
-        )
-        .await
-        {
-            Ok(attempts) => attempts,
-            Err(PooledPrepareAttemptError { error, attempts }) => {
-                let error = error.without_retry_after();
-                crate::metrics::sandbox::api::create_step_error(
-                    claim.sandbox_id,
-                    input.metric_identity,
-                    "fc",
-                    Some(input.template),
-                    "warm_pool_prepare",
-                    "prepare_failed",
-                    None,
-                );
-                emit_create_sandbox_event(
-                    sandbox_uuid,
-                    SandboxEventType::CreateFailed,
-                    create_event_details()
-                        .error(error.to_string())
-                        .logged_by_caller(),
-                );
-                let rollback =
-                    Self::rollback_failed_pooled_create_with_substrate(substrate, input.db, &claim)
-                        .await;
-                tracing::warn!(
-                    sandbox_id = %claim.sandbox_id,
-                    claim_id = %claim.claim_id,
-                    attempts,
-                    error = %error,
-                    rollback_ok = rollback.is_ok(),
-                    "admitted warm-pool slot failed to prepare"
-                );
-                // A completed rollback either removed the sandbox row or left
-                // it to the pool's cleanup, which removes it; both end with
-                // no slot under this ID, so the retry builds cold. A failed
-                // rollback may leave the claim live, so stop here.
-                return match rollback {
-                    Ok(_) => Err(admitted_pool_slot_release_pending()),
-                    Err(_) => Err(pooled_create_terminal_error(error, false)),
-                };
-            }
-        };
+        let (in_place_prepare_attempts, effective_shape) =
+            match Self::prepare_pooled_execution_with_retries(
+                substrate,
+                input.metric_identity,
+                &claim_request,
+                &claim,
+                input.db,
+                true,
+                1,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(PooledPrepareAttemptError { error, attempts }) => {
+                    let error = error.without_retry_after();
+                    crate::metrics::sandbox::api::create_step_error(
+                        claim.sandbox_id,
+                        input.metric_identity,
+                        "fc",
+                        Some(input.template),
+                        "warm_pool_prepare",
+                        "prepare_failed",
+                        None,
+                    );
+                    emit_create_sandbox_event(
+                        sandbox_uuid,
+                        SandboxEventType::CreateFailed,
+                        create_event_details()
+                            .error(error.to_string())
+                            .logged_by_caller(),
+                    );
+                    let rollback = Self::rollback_failed_pooled_create_with_substrate(
+                        substrate, input.db, &claim,
+                    )
+                    .await;
+                    tracing::warn!(
+                        sandbox_id = %claim.sandbox_id,
+                        claim_id = %claim.claim_id,
+                        attempts,
+                        error = %error,
+                        rollback_ok = rollback.is_ok(),
+                        "admitted warm-pool slot failed to prepare"
+                    );
+                    // A completed rollback either removed the sandbox row or left
+                    // it to the pool's cleanup, which removes it; both end with
+                    // no slot under this ID, so the retry builds cold. A failed
+                    // rollback may leave the claim live, so stop here.
+                    return match rollback {
+                        Ok(_) => Err(admitted_pool_slot_release_pending()),
+                        Err(_) => Err(pooled_create_terminal_error(error, false)),
+                    };
+                }
+            };
 
         let sandbox =
             update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
                 .await?;
+        let mut completed_details = with_shape_source(
+            create_event_details()
+                .lifecycle_state(&sandbox.lifecycle)
+                .placement(&sandbox.placement),
+            Some(CreateShapeSource::PoolConfig),
+            input.backend,
+            input.template,
+        );
+        if let Some(shape) = effective_shape {
+            completed_details = completed_details.with_effective_shape(
+                shape.vcpu,
+                shape.memory_mib,
+                shape.disk_mib,
+            );
+        }
         emit_create_sandbox_event(
             sandbox.id,
             SandboxEventType::CreateCompleted,
-            with_shape_source(
-                create_event_details()
-                    .lifecycle_state(&sandbox.lifecycle)
-                    .placement(&sandbox.placement),
-                Some(CreateShapeSource::PoolConfig),
-                input.backend,
-                input.template,
-            ),
+            completed_details,
         );
         requested_size_metrics::record_pool_claim(
             input.metric_identity.surface,
@@ -3015,7 +3038,10 @@ impl SandboxController {
         db: &Db,
         wait_until_ready: bool,
         reclaim_attempt: usize,
-    ) -> Result<usize, PooledPrepareAttemptError> {
+    ) -> Result<
+        (usize, Option<pplx_space_substrate::EffectiveSandboxShape>),
+        PooledPrepareAttemptError,
+    > {
         let mut in_place_attempt = 1;
         loop {
             let prepare = async {
@@ -3043,7 +3069,7 @@ impl SandboxController {
                     .await
             };
             match prepare.await {
-                Ok(()) => return Ok(in_place_attempt),
+                Ok(effective_shape) => return Ok((in_place_attempt, effective_shape)),
                 Err(error)
                     if in_place_attempt < MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS
                         && pooled_prepare_error_is_reclaimable(&error) =>

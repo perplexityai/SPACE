@@ -1615,6 +1615,7 @@ pub mod pooled_adoption {
                     activation_attempt_id: claim.pool_slot_id.map(|id| id.to_string()),
                     substrate_kind: sbx::SandboxSubstrateKind::Kubernetes as i32,
                 }),
+                effective_shape: None,
             })
         }
 
@@ -1749,6 +1750,7 @@ pub mod pooled_adoption {
                 PREPARE_TIMEOUT,
             )
             .await
+            .map(|_| ())
     }
 
     /// A substrate that reaches the worker on `worker_port` as the claimed pod

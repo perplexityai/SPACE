@@ -423,6 +423,7 @@ impl WorkerApiInternal for ScriptedNode {
                     identity.current_node_id = Some(self.0.publisher.1.to_string());
                     identity
                 }),
+            effective_shape: None,
         }))
     }
 }

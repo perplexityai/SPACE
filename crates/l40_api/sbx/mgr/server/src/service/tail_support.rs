@@ -37,7 +37,7 @@ pub(super) fn host_architecture() -> Result<pplx_space_cpu_arch::Arch, RuntimeAr
         })
 }
 
-fn sandbox_artifact_metadata_in(
+pub(super) fn sandbox_artifact_metadata_in(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
 ) -> Result<Option<pplx_space_artifact_model::SandboxArtifactMetadata>, RuntimeArtifactReadError> {

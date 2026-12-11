@@ -43,6 +43,10 @@ pub(crate) fn sweep_truncated() {
     counter("sandbox.cgroup.memory.sweep_truncated", 1, &[]);
 }
 
+pub(crate) fn guest_memory_clamped() {
+    counter("sandbox.guest_memory.clamped", 1, &[]);
+}
+
 metric_vocabulary! {
     AgeBucket {
         Under1m => "lt_1m",

@@ -934,6 +934,7 @@ pub(crate) mod service_tests {
             hex::encode(
                 ResumeResponse {
                     route_identity: Some(route_identity.clone()),
+                    ..Default::default()
                 }
                 .encode_to_vec()
             )
@@ -6567,6 +6568,7 @@ pub(crate) mod service_tests {
             namespace: "test-netns",
             vcpu: Some(1),
             memory_mib: 512,
+            effective_shape: None,
             has_netns_path: true,
             execution: &execution,
             execution_generation: Some(1),
@@ -6609,6 +6611,285 @@ pub(crate) mod service_tests {
                 .all(|value| !value.contains(credential_marker)),
             "sandbox events must not expose exact restore URI credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn clamped_memory_policy_produces_requested_not_equal_effective_on_event() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let service = SandboxManagerService::new_with_options(
+            crate::db::test_conn(),
+            SandboxManagerServiceOptions::for_test(),
+        );
+        let requested_memory_mib = 8192;
+        let node_memory_policy = super::start::NodeSandboxMemoryPolicy {
+            cgroup_memory_mib: 4096,
+            guest_memory_max_mib: 3968,
+            headroom_mib: 128,
+        };
+        let memory_policy =
+            service.resolve_sandbox_memory_policy(requested_memory_mib, node_memory_policy);
+        assert_eq!(memory_policy.requested_memory_mib, 8192);
+        assert_eq!(memory_policy.effective_memory_mib, 3968);
+        assert!(memory_policy.effective_memory_mib < memory_policy.requested_memory_mib);
+
+        let effective_shape = super::create_support::effective_shape_opt(
+            Some(4),
+            Some(memory_policy.effective_memory_mib),
+            Some(10240),
+        );
+
+        let capture = SandboxEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let sandbox_id = SandboxId::new().to_string();
+        let execution = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::Aarch64,
+            vec![],
+        );
+
+        emit_runtime_activated_event(RuntimeActivatedEvent {
+            sandbox_id: &sandbox_id,
+            boot_type: "fresh",
+            pid: 1,
+            spaced_host_pid: Some(2),
+            net_gateway_pid: 3,
+            sandbox_uid: 10_000,
+            network_slot: 1,
+            guest_cid: 4,
+            guest_ip: "192.0.2.2",
+            guest_gateway: "192.0.2.1",
+            namespace: "test-netns",
+            vcpu: Some(4),
+            memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
+            effective_shape,
+            has_netns_path: true,
+            execution: &execution,
+            execution_generation: Some(1),
+            restored_snapshot_storage_uri: None,
+            restored_snapshot_local_artifact_id: None,
+            local_artifact_id: None,
+            volume_encryption: false,
+        });
+        drop(guard);
+
+        let events = capture.events.lock().unwrap();
+        let activated = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("event_type")
+                    .is_some_and(|value| value == "runtime_activated")
+            })
+            .expect("runtime_activated event");
+        assert_eq!(
+            activated.get("memory_mib").map(String::as_str),
+            Some("4096")
+        );
+        assert_eq!(
+            activated.get("effective_vcpu").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            activated.get("effective_memory_mib").map(String::as_str),
+            Some("3968")
+        );
+        assert_eq!(
+            activated.get("effective_disk_mib").map(String::as_str),
+            Some("10240")
+        );
+    }
+
+    #[test]
+    fn effective_shape_from_sandbox_uses_measured_disk_and_omits_when_unmeasured() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+        crate::db::insert_sandbox(
+            &conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &uuid8,
+                state: SandboxState::Started.into(),
+                template: "base",
+                template_hash: Some("sha256:test"),
+                user: &TEMPLATE_MANAGER_SANDBOX_OWNER,
+                runtime: RuntimeKind::Firecracker.as_str(),
+                snapshots_enabled: false,
+                rootfs_size_mb: Some(4096),
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+        )
+        .unwrap();
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+
+        // No backing rootfs.ext4 on disk: effective_disk_mib must be omitted
+        // rather than falling back to the requested rootfs_size_mb.
+        assert_eq!(
+            super::create_support::effective_shape_from_sandbox(dir.path(), &sandbox),
+            None
+        );
+
+        // Backing rootfs.ext4 present: effective_disk_mib reports measured size.
+        let instance_dir = dir.path().join(&id).join("instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let rootfs = instance_dir.join("rootfs.ext4");
+        let file = std::fs::File::create(&rootfs).unwrap();
+        file.set_len(6 * 1024 * 1024).unwrap();
+        let shape = super::create_support::effective_shape_from_sandbox(dir.path(), &sandbox)
+            .expect("measured disk size should produce an effective shape");
+        assert_eq!(shape.disk_mib, Some(6));
+        assert_eq!(shape.vcpu, None);
+        assert_eq!(shape.memory_mib, None);
+    }
+
+    fn seed_effective_shape_artifacts(
+        cache_root: &std::path::Path,
+        sandbox: &crate::db::SandboxRow,
+        vcpu: u32,
+        memory_mib: u64,
+        disk_mib: u64,
+    ) {
+        let sandbox_dir = cache_root.join(&sandbox.id);
+        let instance_dir = sandbox_dir.join("instance");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        let mut metadata_sandbox = sandbox.clone();
+        metadata_sandbox.template_hash = None;
+        let metadata_json = super::tail_support::activation_metadata_json(
+            &metadata_sandbox,
+            Some(pplx_space_execution_spec::VcpuCount::new(
+                std::num::NonZeroU32::new(vcpu).unwrap(),
+            )),
+            Some(pplx_space_byte_size::MemorySize::mib(memory_mib).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(sandbox_dir.join("metadata.json"), metadata_json).unwrap();
+        let rootfs = instance_dir.join("rootfs.ext4");
+        let file = std::fs::File::create(&rootfs).unwrap();
+        file.set_len(disk_mib * 1024 * 1024).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nonblocking_wake_in_starting_state_omits_effective_shape() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
+        crate::db::insert_sandbox(
+            &conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &uuid8,
+                state: SandboxState::Starting.into(),
+                template: "base",
+                template_hash: Some("sha256:test"),
+                user: &TEMPLATE_MANAGER_SANDBOX_OWNER,
+                runtime: RuntimeKind::Firecracker.as_str(),
+                snapshots_enabled: false,
+                rootfs_size_mb: Some(10240),
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: crate::db::PolicyAuthority::Cluster,
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+            },
+        )
+        .unwrap();
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        seed_effective_shape_artifacts(cache.path(), &sandbox, 4, 3968, 6);
+        let mut service = service_for_teardown_test(conn);
+        service.create_cache_dir = Some(cache.path().to_owned());
+        let response = service
+            .wake_with_start_config(id.clone(), None, WakeStartConfig::default(), false, None)
+            .await
+            .expect("nonblocking wake on Starting sandbox should succeed");
+        assert_eq!(response.into_inner().effective_shape, None);
+    }
+
+    #[tokio::test]
+    async fn wake_in_started_state_with_pid_reports_effective_shape() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+        let sandbox = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        seed_effective_shape_artifacts(cache.path(), &sandbox, 4, 3968, 6);
+        let mut service = service_for_teardown_test(conn);
+        service.create_cache_dir = Some(cache.path().to_owned());
+        let response = service
+            .wake_with_start_config(id.clone(), None, WakeStartConfig::default(), false, None)
+            .await
+            .expect("wake on unowned Started sandbox with PID should succeed");
+        assert_eq!(
+            response.into_inner().effective_shape,
+            Some(crate::proto::SandboxEffectiveShape {
+                vcpu: Some(4),
+                memory_mib: Some(3968),
+                disk_mib: Some(6),
+            })
+        );
+    }
+
+    #[test]
+    fn effective_shape_proto_backward_and_forward_compatibility() {
+        use prost::Message as _;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyStartResponse {
+            #[prost(string, tag = "1")]
+            sandbox_id: String,
+            #[prost(uint32, tag = "2")]
+            pid: u32,
+        }
+
+        let sandbox_id = SandboxId::new().to_string();
+        // Old peer payload (no effective_shape) decodes cleanly as None.
+        let legacy_bytes = LegacyStartResponse {
+            sandbox_id: sandbox_id.clone(),
+            pid: 42,
+        }
+        .encode_to_vec();
+        let decoded_from_legacy = StartResponse::decode(legacy_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_from_legacy.sandbox_id, sandbox_id);
+        assert_eq!(decoded_from_legacy.pid, 42);
+        assert_eq!(decoded_from_legacy.effective_shape, None);
+
+        // New peer payload round-trips effective_shape and is safely decoded by an old peer.
+        let shape = crate::proto::SandboxEffectiveShape {
+            vcpu: Some(4),
+            memory_mib: Some(3968),
+            disk_mib: Some(10240),
+        };
+        let new_bytes = StartResponse {
+            sandbox_id: sandbox_id.clone(),
+            pid: 42,
+            effective_shape: Some(shape),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded_new = StartResponse::decode(new_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_new.effective_shape, Some(shape));
+
+        let decoded_by_legacy = LegacyStartResponse::decode(new_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_by_legacy.sandbox_id, sandbox_id);
+        assert_eq!(decoded_by_legacy.pid, 42);
     }
 
     #[test]

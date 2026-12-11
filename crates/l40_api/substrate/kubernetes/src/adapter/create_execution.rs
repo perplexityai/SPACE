@@ -201,6 +201,7 @@ impl KubernetesSubstrate {
                     initial_lifecycle: "started",
                     initial_placement: "on_node",
                     active_node_id: Some(active_node_id),
+                    effective_shape: None,
                 });
             }
             Err(error) => return Err(error),
@@ -624,6 +625,7 @@ impl KubernetesSubstrate {
                         initial_lifecycle: "started",
                         initial_placement: "on_node",
                         active_node_id: Some(node_id),
+                        effective_shape: None,
                         command_ready: false,
                     });
                 }
@@ -786,6 +788,7 @@ impl KubernetesSubstrate {
             initial_lifecycle,
             initial_placement,
             active_node_id,
+            effective_shape: None,
             command_ready: true,
         })
     }

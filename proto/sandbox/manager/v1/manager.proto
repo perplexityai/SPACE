@@ -543,6 +543,14 @@ message CreateRequest {
   optional string required_environment = 31;
 }
 
+// Effective runtime shape the node provisioned for a sandbox.
+// Each field is optional so unknown dimensions are omitted rather than zeroed.
+message SandboxEffectiveShape {
+  optional uint32 vcpu = 1;
+  optional uint32 memory_mib = 2;
+  optional uint32 disk_mib = 3;
+}
+
 message CreateResponse {
   // Exact template binding admitted and retained in the sandbox metadata.
   optional string environment = 10;
@@ -556,6 +564,8 @@ message CreateResponse {
   bool reused_existing = 8;
   // Present when create also activated or returned an already-active runtime.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 9;
+  // Effective runtime shape when create activated or observed a runtime.
+  optional SandboxEffectiveShape effective_shape = 11;
 }
 
 message StartRequest {
@@ -630,6 +640,8 @@ message StartResponse {
   // Authoritative normalized identity installed for this activation. Absent
   // when the activation installed no route identity.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 8;
+  // Effective runtime shape provisioned by this activation.
+  optional SandboxEffectiveShape effective_shape = 9;
 }
 
 message StopRequest {
@@ -1043,6 +1055,7 @@ message ResumeRequest {
 }
 message ResumeResponse {
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 1;
+  optional SandboxEffectiveShape effective_shape = 2;
 }
 message WakeRequest {
   string sandbox_id = 1;
@@ -1130,6 +1143,7 @@ message WakeResponse {
   string sandbox_id = 1;
   WakeTransition transition = 2;
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 3;
+  optional SandboxEffectiveShape effective_shape = 4;
 }
 
 enum SnapshotType {

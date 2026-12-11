@@ -1214,7 +1214,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         _sandbox_id: SandboxId,
         _options: ActivationOptions,
         _charge: crate::controllers::substrate::RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::ActivationCompletion, SubstrateError> {
+    ) -> Result<crate::controllers::substrate::RestoreExecutionOutcome, SubstrateError> {
         panic!("unused")
     }
 
@@ -1452,7 +1452,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::EffectiveSandboxShape>, ControllerError> {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         self.prepare_wait_until_ready
             .lock()
@@ -1466,7 +1466,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             .pop_front()
             .expect("missing test prepare result");
         if succeeds {
-            Ok(())
+            Ok(None)
         } else {
             if let Some(policy) = &self.policy_after_prepare_failure {
                 pplx_space_sandbox_store::set_auto_lifecycle_policy(
@@ -1579,7 +1579,7 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         _sandbox_id: SandboxId,
         _options: ActivationOptions,
         _charge: crate::controllers::substrate::RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::ActivationCompletion, SubstrateError> {
+    ) -> Result<crate::controllers::substrate::RestoreExecutionOutcome, SubstrateError> {
         panic!("unused")
     }
 
@@ -1749,12 +1749,12 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         _policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::EffectiveSandboxShape>, ControllerError> {
         self.prepared
             .lock()
             .unwrap()
             .push((claim.sandbox_id, wait_until_ready));
-        Ok(())
+        Ok(None)
     }
 
     async fn observe_or_fence_runtime_upgrade(

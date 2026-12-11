@@ -2419,6 +2419,7 @@ impl SandboxManagerService {
             activation_cleanup.failure(Status::failed_precondition(error.to_string()))
         })?;
         if mem_mib < requested_memory_mib {
+            crate::metrics::sandbox::cgroup_memory::guest_memory_clamped();
             tracing::info!(
                 sandbox_id = %id,
                 requested_memory_mib,
@@ -3047,6 +3048,13 @@ impl SandboxManagerService {
         }
         drop(activation_fence);
         drop(activation_lock_owner);
+        let effective_disk_mib =
+            super::cache_cleanup::rootfs_size_mb(std::path::Path::new(CACHE_DIR), id);
+        let effective_shape = super::create_support::effective_shape_opt(
+            Some(vcpu),
+            Some(mem_mib),
+            effective_disk_mib,
+        );
         emit_runtime_activated_event(RuntimeActivatedEvent {
             sandbox_id: id,
             boot_type: "fresh",
@@ -3061,6 +3069,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
+            effective_shape,
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,
             execution_generation: start_ctx.execution_generation.map(|value| value.get()),
@@ -3139,6 +3148,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
+            effective_shape,
         }))
     }
 }

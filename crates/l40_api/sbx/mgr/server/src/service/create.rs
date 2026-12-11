@@ -656,6 +656,7 @@ impl SandboxManagerService {
                 boot_mode_used: effective_mode.into(),
                 reused_existing: false,
                 route_identity: r.route_identity,
+                effective_shape: r.effective_shape,
             }));
         }
 
@@ -1469,6 +1470,13 @@ impl SandboxManagerService {
         )?;
         drop(activation_fence);
         drop(activation_lock_owner);
+        let effective_disk_mib =
+            super::cache_cleanup::rootfs_size_mb(std::path::Path::new(CACHE_DIR), id);
+        let effective_shape = super::create_support::effective_shape_opt(
+            cpu_budget.map(|count| count.get().get()),
+            snapshot_memory_mib,
+            effective_disk_mib,
+        );
         emit_runtime_activated_event(RuntimeActivatedEvent {
             sandbox_id: id,
             boot_type: "snapshot",
@@ -1483,6 +1491,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
+            effective_shape,
             has_netns_path,
             execution: &resolved_execution_metadata,
             execution_generation: execution_generation.map(|value| value.get()),
@@ -1551,6 +1560,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
+            effective_shape,
         }))
     }
 }

@@ -149,6 +149,12 @@ context. Keep event names domain-level: prefer `pause_requested` or
   cleanup into `cleanup_required`/`cleanup_failed` in the state fields, so
   queries spanning those releases must accept both representations. The
   event type names are unchanged.
+- Running-transition events (`runtime_activated`, `create_completed`,
+  `start_completed`, `resume_completed`, `restore_completed`, `wake_completed`)
+  record the node-provisioned shape in optional `effective_vcpu`,
+  `effective_memory_mib`, and `effective_disk_mib` fields beside the existing
+  requested/cgroup shape fields (`vcpu`, `memory_mib`, `disk_mib`,
+  `shape_source`). Unknown dimensions are omitted.
 - Add new event types only when they describe a domain transition or durable
   handoff that helps reconstruct sandbox state. Put implementation details in
   `source`, `reason`, or other detail fields.
