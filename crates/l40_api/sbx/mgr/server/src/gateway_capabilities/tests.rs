@@ -195,3 +195,124 @@ async fn health_service_follows_the_probe() {
         tonic_health::pb::health_check_response::ServingStatus::Serving as i32
     );
 }
+
+/// Run the gate with fakes; return its decision and how often it asked the
+/// installed binary, asked the running gateway, and replaced the gateway.
+async fn run_gate(
+    has_rules: bool,
+    installed: bool,
+    running: &[bool],
+    replaced: bool,
+) -> (ForwardRulesGate, [usize; 3]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let installed_calls = AtomicUsize::new(0);
+    let running_calls = AtomicUsize::new(0);
+    let replace_calls = AtomicUsize::new(0);
+    let gate = gate_forward_rules(
+        has_rules,
+        || {
+            installed_calls.fetch_add(1, Ordering::SeqCst);
+            installed
+        },
+        || {
+            let answer = running
+                .get(running_calls.fetch_add(1, Ordering::SeqCst))
+                .copied()
+                .unwrap_or(false);
+            async move { answer }
+        },
+        || {
+            replace_calls.fetch_add(1, Ordering::SeqCst);
+            async move { replaced }
+        },
+    )
+    .await;
+    (
+        gate,
+        [
+            installed_calls.into_inner(),
+            running_calls.into_inner(),
+            replace_calls.into_inner(),
+        ],
+    )
+}
+
+/// (case, has rules, installed supports, running answers, replace ok,
+/// decision, [installed, running, replace] calls)
+type GateCase = (
+    &'static str,
+    bool,
+    bool,
+    &'static [bool],
+    bool,
+    ForwardRulesGate,
+    [usize; 3],
+);
+
+#[tokio::test]
+async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
+    use ForwardRulesGate::{Deliver, Unsupported};
+    let cases: [GateCase; 6] = [
+        (
+            "rule-free asks nothing",
+            false,
+            true,
+            &[],
+            true,
+            Deliver,
+            [0, 0, 0],
+        ),
+        (
+            "running gateway enforces",
+            true,
+            false,
+            &[true],
+            true,
+            Deliver,
+            [0, 1, 0],
+        ),
+        (
+            "installed binary lacks it",
+            true,
+            false,
+            &[false],
+            true,
+            Unsupported,
+            [1, 1, 0],
+        ),
+        (
+            "replacement enforces",
+            true,
+            true,
+            &[false, true],
+            true,
+            Deliver,
+            [1, 2, 1],
+        ),
+        (
+            "replacement still lacks it",
+            true,
+            true,
+            &[false, false],
+            true,
+            Unsupported,
+            [1, 2, 1],
+        ),
+        (
+            "replacement fails",
+            true,
+            true,
+            &[false, true],
+            false,
+            Unsupported,
+            [1, 1, 1],
+        ),
+    ];
+    for (case, has_rules, installed, running, replaced, decision, calls) in cases {
+        assert_eq!(
+            run_gate(has_rules, installed, running, replaced).await,
+            (decision, calls),
+            "{case}"
+        );
+    }
+}

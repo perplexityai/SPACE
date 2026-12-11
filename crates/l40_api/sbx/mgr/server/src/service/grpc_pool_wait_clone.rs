@@ -476,6 +476,17 @@ impl SandboxManagerService {
                 let adopted = self.lookup_sandbox(&id)?;
                 if Self::sandbox_has_live_net_gateway(&adopted) {
                     let effective_policy = self.effective_network_policy(&adopted).await?;
+                    // Roll the adoption back rather than hand forward rules
+                    // to a gateway that cannot enforce them.
+                    if effective_policy.policy.has_egress_forward_rules()
+                        && self.forward_rules_gate(&adopted, true).await
+                            == crate::gateway_capabilities::ForwardRulesGate::Unsupported
+                    {
+                        return Err(Status::failed_precondition(
+                            crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                        )
+                        .into());
+                    }
                     let effective_policy_ref =
                         effective_network_policy_ref(&adopted, &effective_policy)?;
                     let route_verification_bundle =

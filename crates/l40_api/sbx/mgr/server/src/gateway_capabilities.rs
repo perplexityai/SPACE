@@ -202,5 +202,45 @@ pub(crate) async fn run_advertiser(
     }
 }
 
+/// Why a policy with forward rules was not delivered to a sandbox.
+pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
+    "the sandbox's net-gateway cannot enforce egress forward rules";
+
+/// Whether a policy may reach one sandbox's gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardRulesGate {
+    Deliver,
+    /// The gateway cannot enforce the policy's forward rules, so the policy
+    /// must not reach it.
+    Unsupported,
+}
+
+/// Decide whether a policy may reach a sandbox's gateway. A rule-free policy
+/// always may, without asking anything. A policy with forward rules needs a
+/// running gateway that enforces them. When only the installed binary does,
+/// the gateway is replaced once and the replacement asked; there is never a
+/// second replacement.
+pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
+    has_rules: bool,
+    installed_supports: I,
+    running_supports: R,
+    replace: P,
+) -> ForwardRulesGate
+where
+    I: FnOnce() -> bool,
+    R: Fn() -> RFut,
+    RFut: Future<Output = bool>,
+    P: FnOnce() -> PFut,
+    PFut: Future<Output = bool>,
+{
+    if !has_rules || running_supports().await {
+        return ForwardRulesGate::Deliver;
+    }
+    if installed_supports() && replace().await && running_supports().await {
+        return ForwardRulesGate::Deliver;
+    }
+    ForwardRulesGate::Unsupported
+}
+
 #[cfg(test)]
 mod tests;
