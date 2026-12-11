@@ -558,6 +558,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_prune_cluster_artifacts.py"],
     data = ["//:repo_test_inputs"],
+    explicit_deps = ["@pip//psycopg"],
     tags = [
         "external",
         "local",

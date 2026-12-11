@@ -283,5 +283,8 @@ py_binary(
     srcs = ["__main__.py"],
     main = "__main__.py",
     visibility = ["//visibility:public"],
-    deps = [":space_smoke"],
+    deps = [
+        ":space_smoke",
+        "@pip//e2b",  # keep
+    ],
 )

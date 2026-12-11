@@ -40,6 +40,7 @@ space_py_test(
 space_py_test(
     name = "test_cross_node_restore_scenario_test",
     srcs = ["test_cross_node_restore_scenario.py"],
+    data = ["//:repo_test_inputs"],
     deps = ["//space_smoke"],
 )
 
@@ -345,6 +346,7 @@ space_py_test(
 space_py_test(
     name = "test_suite_test",
     srcs = ["test_suite.py"],
+    data = ["//:repo_test_inputs"],
     deps = ["//space_smoke"],
 )
 
