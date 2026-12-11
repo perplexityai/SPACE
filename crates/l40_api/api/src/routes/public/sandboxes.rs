@@ -67,6 +67,7 @@ use crate::{
         metrics::RouteTemplateName,
         mirror::{idempotency_key, parse_rollback_body},
     },
+    sandbox_sizes::{SandboxSizeCatalog, SandboxSizeError},
 };
 
 use super::{
@@ -115,12 +116,19 @@ pub async fn create_sandbox(
             controller: &state.sandbox_controller,
             inline: inline_create::InlineCreate::from_env(&state),
         });
+    // The size catalog is read only for a create that names a size.
+    let sizes = if request.size.is_some() {
+        SandboxSizeCatalog::from_flags(&state.feature_flags)
+    } else {
+        Default::default()
+    };
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
         actor.id,
         &idempotency_key,
         request,
+        &sizes,
         federated_create,
         pool_claims,
         state
@@ -243,12 +251,13 @@ pub(crate) async fn create_native_sandbox_operation(
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
-    let (request, mut fingerprint) = prepare_native_create_request(request)?;
+    let (mut request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -259,11 +268,49 @@ pub(crate) async fn create_native_sandbox_operation(
             "request": fingerprint, "egress_profiles": profiles,
         }))?;
     }
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    // A size the catalog no longer resolves still lets a retry of the create
+    // it once recorded replay, or conflict, as any other retry does; only a
+    // new create needs the size to resolve now. The lookup takes the key's
+    // lock, so a same-key create still in flight commits before it is read.
+    let replay = match resolve_native_create_size(&mut request, sizes) {
+        Ok(()) => None,
+        Err(refusal) => {
+            let admission = store
+                .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+                .await?;
+            let replay = match *admission.observation() {
+                ObservePublicOperationIdempotency::Missing => None,
+                ObservePublicOperationIdempotency::Existing(operation_id) => {
+                    Some(CreatePublicOperationResult::Existing(operation_id))
+                }
+                ObservePublicOperationIdempotency::Conflict {
+                    operation_id,
+                    ref expected_fingerprint,
+                } => Some(CreatePublicOperationResult::IdempotencyConflict {
+                    operation_id,
+                    expected_fingerprint: expected_fingerprint.clone(),
+                }),
+            };
+            admission.finish().await?;
+            Some(replay.ok_or(refusal)?)
+        }
+    };
     let cold_inline = inline;
     let inline = pool_claims
         .as_ref()
         .and_then(|claims| claims.inline.clone());
-    let plan = match pool_claims.as_ref().map(|claims| claims.controller) {
+    let plan = match pool_claims
+        .as_ref()
+        .map(|claims| claims.controller)
+        .filter(|_| replay.is_none())
+    {
         None => NativeCreatePoolPlan::Unclaimed(AdmissionClaimOutcome::Disabled),
         Some(controller) => {
             let controller_request = controller_create_request(request.clone(), None);
@@ -292,13 +339,6 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(db.clone());
-    let idempotency = CreatePublicOperationIdempotency {
-        method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
-        key: idempotency_key,
-        request_fingerprint: &fingerprint,
-    };
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -330,8 +370,9 @@ pub(crate) async fn create_native_sandbox_operation(
 
     // A create recorded claimed, committed and running inline.
     let mut inline_start = None;
-    let (sandbox_id, outcome, result) = match plan {
-        NativeCreatePoolPlan::Unclaimed(outcome) => {
+    let (sandbox_id, outcome, result) = match (replay, plan) {
+        (Some(result), _) => (fresh_sandbox_id, AdmissionClaimOutcome::Disabled, result),
+        (None, NativeCreatePoolPlan::Unclaimed(outcome)) => {
             let sandbox_id_string = fresh_sandbox_id.to_string();
             let result = create_unclaimed_operation(
                 &store,
@@ -343,10 +384,13 @@ pub(crate) async fn create_native_sandbox_operation(
             .await?;
             (fresh_sandbox_id, outcome, result)
         }
-        NativeCreatePoolPlan::Claim {
-            controller,
-            template_release_id,
-        } => {
+        (
+            None,
+            NativeCreatePoolPlan::Claim {
+                controller,
+                template_release_id,
+            },
+        ) => {
             // Take the idempotency lock before touching the pool: a retry or
             // a conflicting reuse of the key answers without claiming, and a
             // concurrent same-key request waits here until this one commits.
@@ -674,6 +718,33 @@ fn prepare_native_create_request(
         request.idle_action = None;
     }
     Ok((with_native_create_defaults(request), fingerprint))
+}
+
+/// Replace a named `size` with the resources it stands for, so the recorded
+/// request carries an ordinary declared shape and no `size`.
+fn resolve_native_create_size(
+    request: &mut CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
+) -> Result<(), PublicApiError> {
+    let Some(size) = request.size.take() else {
+        return Ok(());
+    };
+    if request.resources.as_ref().is_some_and(|resources| {
+        resources.vcpu.is_some() || resources.memory_mib.is_some() || resources.disk_mib.is_some()
+    }) {
+        return Err(PublicApiError::bad_request(
+            "size cannot be combined with resources.vcpu, resources.memory_mib or resources.disk_mib",
+        ));
+    }
+    let resources = sizes.resolve(&size).map_err(|error| {
+        let message = match error {
+            SandboxSizeError::Disabled => format!("size: {error}"),
+            SandboxSizeError::Unknown { .. } => format!("size {error}"),
+        };
+        PublicApiError::bad_request(message)
+    })?;
+    request.resources = Some(resources);
+    Ok(())
 }
 
 fn with_native_create_defaults(mut request: CreateSandboxRequest) -> CreateSandboxRequest {

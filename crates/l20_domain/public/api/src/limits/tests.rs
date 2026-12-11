@@ -8,6 +8,7 @@ fn create_request() -> CreateSandboxRequest {
         env: BTreeMap::new(),
         metadata: PublicSandboxMetadata::new(),
         resources: None,
+        size: None,
         network_policy: None,
         auto_lifecycle: None,
         idle_timeout: None,

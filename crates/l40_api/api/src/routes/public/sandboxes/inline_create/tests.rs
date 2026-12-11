@@ -1160,6 +1160,7 @@ mod postgres {
             &pplx_space_guest_process::IdempotencyKey::parse(idempotency_key)
                 .expect("test key parses"),
             fixture.request(),
+            &crate::sandbox_sizes::SandboxSizeCatalog::default(),
             None,
             None,
             quota,

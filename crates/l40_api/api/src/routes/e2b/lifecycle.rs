@@ -364,9 +364,17 @@ pub(super) async fn create_sandbox(
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let federated_service_grant = request_federated_service_grant(&headers, federated_owner)?;
     let CreateSandboxTranslation {
-        native: request,
+        native: mut request,
         template_id,
+        size,
     } = translate_create_request(req)?;
+    if let Some(size) = size {
+        resolve_create_size(
+            &mut request,
+            &size,
+            &crate::sandbox_sizes::SandboxSizeCatalog::from_flags(&state.feature_flags),
+        )?;
+    }
     let template_name = request
         .template
         .as_ref()

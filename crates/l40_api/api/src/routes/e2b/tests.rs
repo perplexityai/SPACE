@@ -43,9 +43,9 @@ use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_template_model::{DEFAULT_TEMPLATE_TAG, TemplateVisibility};
 
 use super::{
-    ConnectTouchRecovery, ECW_DEFAULT_CREATE_TIMEOUT_SECS, ECW_DEFAULT_TEMPLATE_ID,
-    ECW_RESPONSE_DEFAULT_TIMEOUT_SECS, ECW_SANDBOX_API_LOG_EVENT, EcwHostConfig,
-    LiveKeepaliveTouchOutcome, build_detail_sandbox, build_metadata_filter_jsonb,
+    ConnectTouchRecovery, CreateSandboxTranslation, E2bApiError, ECW_DEFAULT_CREATE_TIMEOUT_SECS,
+    ECW_DEFAULT_TEMPLATE_ID, ECW_RESPONSE_DEFAULT_TIMEOUT_SECS, ECW_SANDBOX_API_LOG_EVENT,
+    EcwHostConfig, LiveKeepaliveTouchOutcome, build_detail_sandbox, build_metadata_filter_jsonb,
     build_sandbox_response, can_retry_unreachable_connect_touch, classify_touch,
     connect_touch_recovery, decode_list_cursor, dedicated_host_router_with_ecw_hosts,
     e2b_api_routes, e2b_auto_lifecycle_policy, e2b_lifecycle_config_from_policy,
@@ -53,10 +53,10 @@ use super::{
     e2b_policy_for_resume_update, ecw_template_selector_metric_labels, encode_list_cursor,
     file_upload_capability_org, file_upload_signing_secret, mint_file_upload_query,
     parse_metadata_query, parse_state_filter, path_root_router_with_ecw_hosts, request_client_id,
-    sandbox_metadata, sandbox_template_id, should_ensure_usable_pod_on_connect,
-    should_touch_on_connect, should_wake_on_connect, teardown_lifecycle_connect_error,
-    terminal_sandbox_error, translate_create_request, translate_sandbox_state,
-    validate_connect_request, validate_list_query, validate_pause_request,
+    resolve_create_size, sandbox_metadata, sandbox_template_id,
+    should_ensure_usable_pod_on_connect, should_touch_on_connect, should_wake_on_connect,
+    teardown_lifecycle_connect_error, terminal_sandbox_error, translate_create_request,
+    translate_sandbox_state, validate_connect_request, validate_list_query, validate_pause_request,
     validate_refresh_request, validate_resume_request,
 };
 use crate::{
@@ -2135,6 +2135,108 @@ fn create_translation_rejects_invalid_resource_overrides() {
             "{raw}"
         );
     }
+}
+
+fn draft_size_catalog() -> std::sync::Arc<crate::sandbox_sizes::SandboxSizeCatalog> {
+    crate::sandbox_sizes::SandboxSizeCatalog::from_flags(&size_catalog_flags())
+}
+
+fn size_catalog_flags() -> pplx_space_feature_flags::FeatureFlagClient {
+    pplx_space_feature_flags::FeatureFlagClient::fixed_json([(
+        pplx_space_feature_flags::SPACE_API_SANDBOX_SIZES_FLAG.key(),
+        json!({
+            "s": { "vcpu": 2, "memory_mib": 8192 },
+            "m": { "vcpu": 4, "memory_mib": 16384 },
+            "l": { "vcpu": 8, "memory_mib": 32768 },
+            "xl": { "vcpu": 16, "memory_mib": 65536 },
+        }),
+    )])
+}
+
+fn translate_resources(raw: &str) -> Result<CreateSandboxTranslation, E2bApiError> {
+    let mut request = base_create_request();
+    request
+        .metadata
+        .insert("space.resources".into(), raw.into());
+    translate_create_request(request)
+}
+
+#[test]
+fn a_create_size_resolves_to_the_shape_a_caller_could_have_sent() {
+    let mut sized = translate_resources(r#"{"size":"m"}"#).unwrap();
+    assert_eq!(sized.size.as_deref(), Some("m"));
+    assert_eq!(
+        (
+            sized.native.vcpu,
+            sized.native.memory_mib,
+            sized.native.disk_mib
+        ),
+        (None, None, None)
+    );
+    assert!(!sized.native.metadata.contains_key("space.resources"));
+    resolve_create_size(&mut sized.native, "m", &draft_size_catalog()).unwrap();
+
+    let raw = translate_resources(r#"{"vcpu":4,"memory_mib":16384}"#).unwrap();
+    assert_eq!(raw.size, None);
+    assert_eq!(
+        (
+            sized.native.vcpu,
+            sized.native.memory_mib,
+            sized.native.disk_mib
+        ),
+        (raw.native.vcpu, raw.native.memory_mib, raw.native.disk_mib)
+    );
+    assert_eq!(
+        (raw.native.vcpu, raw.native.memory_mib, raw.native.disk_mib),
+        (Some(4), Some(16384), None)
+    );
+}
+
+#[test]
+fn a_create_size_is_refused_with_raw_resources_or_when_it_cannot_resolve() {
+    for raw in [
+        r#"{"size":"m","vcpu":4}"#,
+        r#"{"size":"m","memory_mib":16384}"#,
+        r#"{"size":"m","disk_mib":20480}"#,
+    ] {
+        let error = translate_resources(raw).err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{raw}");
+        assert_eq!(
+            error.message,
+            "space.resources.size cannot be combined with vcpu, memory_mib or disk_mib",
+            "{raw}"
+        );
+    }
+    for raw in [r#"{"size":4}"#, r#"{"size":null,"extra":1}"#] {
+        assert_eq!(
+            translate_resources(raw).err().unwrap().status,
+            StatusCode::BAD_REQUEST,
+            "{raw}"
+        );
+    }
+
+    let mut native = translate_resources(r#"{"size":"xxl"}"#).unwrap().native;
+    let error = resolve_create_size(&mut native, "xxl", &draft_size_catalog()).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        "space.resources.size is not a known sandbox size; known sizes: l, m, s, xl"
+    );
+    let error = resolve_create_size(
+        &mut native,
+        "m",
+        &crate::sandbox_sizes::SandboxSizeCatalog::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error.message,
+        "space.resources.size: named sandbox sizes are not enabled"
+    );
+    assert_eq!(
+        (native.vcpu, native.memory_mib, native.disk_mib),
+        (None, None, None)
+    );
 }
 
 #[test]
@@ -7741,6 +7843,91 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
             .or(newest(pplx_space_node_model::SubstrateKind::Kubernetes).await?)
             .is_none(),
         "a refused create wrote a sandbox row"
+    );
+    Ok(())
+}
+
+/// A create naming a `space.resources` size the catalog cannot resolve is a
+/// 400 answered before the create reaches the substrate.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn ecw_create_refuses_a_size_it_cannot_resolve_up_front() -> TestResult {
+    let db = pg_test_db().await?;
+    seed_ecw_create_template(&db.pool).await?;
+    let pod_creates = Arc::new(Mutex::new(Vec::new()));
+    let kubernetes =
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
+            db.pool.clone(),
+            crate::controllers::substrate::kubernetes::test_fixtures::mock_kubernetes_client(
+                Arc::clone(&pod_creates),
+            ),
+        );
+    let (_, actor) = seed_ecw_caller(&db.pool).await?;
+    const NOT_ENABLED: &str = "space.resources.size: named sandbox sizes are not enabled";
+
+    for (flags, resources, message) in [
+        (
+            size_catalog_flags(),
+            json!({ "size": "xxl" }),
+            "space.resources.size is not a known sandbox size; known sizes: l, m, s, xl",
+        ),
+        (
+            size_catalog_flags(),
+            json!({ "size": "m", "vcpu": 4 }),
+            "space.resources.size cannot be combined with vcpu, memory_mib or disk_mib",
+        ),
+        (
+            pplx_space_feature_flags::FeatureFlagClient::disabled(),
+            json!({ "size": "m" }),
+            NOT_ENABLED,
+        ),
+        (
+            pplx_space_feature_flags::FeatureFlagClient::fixed_json([(
+                pplx_space_feature_flags::SPACE_API_SANDBOX_SIZES_FLAG.key(),
+                json!({}),
+            )]),
+            json!({ "size": "m" }),
+            NOT_ENABLED,
+        ),
+    ] {
+        let mut state = AppState::from_pool(db.pool.clone()).await?;
+        state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
+            crate::controllers::substrate::Substrate::from_kubernetes(kubernetes.clone()),
+        );
+        state.feature_flags = flags;
+        let app = e2b_api_routes()
+            .layer(Extension(AuthEcwActor(Some(actor.clone()))))
+            .layer(Extension(test_ecw_host_config()))
+            .with_state(state);
+        let body = json!({
+            "templateID": "seed",
+            "metadata": { "space.resources": resources.to_string() },
+        });
+        // Bounds a create that reaches the substrate, whose readiness wait
+        // the mock apiserver may not end.
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sandboxes")
+                    .header(header::HOST, TEST_ECW_API_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))?,
+            ),
+        )
+        .await
+        .map_err(|_| format!("{resources}: the create was not refused up front"))??;
+
+        let status = response.status();
+        let error: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resources}: {error}");
+        assert_eq!(error["message"], message, "{resources}");
+    }
+    assert!(
+        pod_creates.lock().unwrap().is_empty(),
+        "a refused create requested a pod"
     );
     Ok(())
 }

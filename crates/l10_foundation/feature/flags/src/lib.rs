@@ -219,6 +219,16 @@ pub const SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG: BoolFlag =
 pub const SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG: JsonFlag =
     JsonFlag::new("space-api-client-concurrency-quotas");
 
+/// JSON-typed flag carrying the named sandbox sizes a create can ask for
+/// instead of raw resources. Shape: an object mapping each size name to
+/// `{"vcpu": <u32>, "memory_mib": <u32>, "disk_mib": <u32>}` with `disk_mib`
+/// optional, for example `{"m": {"vcpu": 4, "memory_mib": 16384}}`. Read by
+/// space-api on the constant cluster subject, with the process's cluster id as
+/// the `cluster_id` attribute, only for a create that names a size. Nothing resolved, or a value that is not an object, is an empty
+/// catalog, which refuses every create naming a size; an entry that fails the
+/// raw-resource bounds is ignored and logged.
+pub const SPACE_API_SANDBOX_SIZES_FLAG: JsonFlag = JsonFlag::new("space-api-sandbox-sizes");
+
 /// Exact domain names whose failed DNS or TCP connections should emit an error
 /// from net-gateway. Evaluated by sandbox-manager with the sandbox ID as the
 /// stable subject and passed when the gateway process starts. Existing gateways

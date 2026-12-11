@@ -48,6 +48,18 @@ Every request that requires an `Idempotency-Key` header takes 1 to 1024 printabl
 
 A sandbox list page holds at most `limit` sandboxes, and ends early once it reaches 8 MiB of JSON. Follow `next_cursor` until it is null rather than treating a short page as the last one.
 
+## Named sizes
+
+A deployment can offer named sandbox sizes. A create may then set the top-level `size` field instead of `resources`, for example `{"template": "seed:latest", "size": "m"}`. The API replaces the name with that size's `vcpu`, `memory_mib` and, if the size declares one, `disk_mib`, and treats the create exactly as one that sent those `resources`; the sandbox's `resources` report them. An idempotent retry must resend `size`, not the shape it stands for; it replays the recorded create even if the deployment has since stopped offering that size.
+
+Each of these returns `invalid_request` (400) before anything is created:
+
+- `size` together with any of `resources.vcpu`, `resources.memory_mib` or `resources.disk_mib`.
+- A name the deployment does not offer. The message lists the names it does offer.
+- Any `size` when the deployment offers no sizes, which is the default.
+
+Operators define the sizes in the `space-api-sandbox-sizes` feature flag; see the [feature flags reference](../../crates/l10_foundation/feature/flags/README.md).
+
 ## Retry safely
 
 Error samples are illustrative, not exhaustive. Messages can change, and the same HTTP status can have different codes or retryability. Follow the returned `retryable` flag and `Retry-After`, not the sample.

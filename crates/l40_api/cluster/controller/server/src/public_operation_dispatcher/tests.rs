@@ -1700,6 +1700,7 @@ fn public_create_request() -> pplx_space_public_api::CreateSandboxRequest {
             memory_mib: Some(1024),
             disk_mib: None,
         }),
+        size: None,
         network_policy: None,
         auto_lifecycle: None,
         idle_timeout: None,

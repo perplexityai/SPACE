@@ -84,6 +84,7 @@ fn create_request() -> TestResult<CreateSandboxRequest> {
         env: Default::default(),
         metadata: Default::default(),
         resources: None,
+        size: None,
         network_policy: None,
         auto_lifecycle: None,
         idle_timeout: None,

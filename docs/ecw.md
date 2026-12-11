@@ -209,6 +209,15 @@ fields, and invalid values return HTTP 400. Omitted fields retain the normal
 create defaults. ECW consumes `space.resources`, so it does not appear in the
 sandbox's stored metadata; other metadata is preserved.
 
+If the deployment offers named sizes (see the API reference's
+["Named sizes" section](api/index.md)),
+`space.resources` may instead carry `size`, for example
+`{"size": "m"}`, and the create gets that size's shape as if its `vcpu`,
+`memory_mib` and, if the size declares one, `disk_mib` had been sent; a size
+without a `disk_mib` leaves the normal disk default. `size` with any of those
+fields, a name the deployment does not offer, or any `size` when it offers none
+returns HTTP 400 before anything is created.
+
 An explicit CPU, memory, or disk override selects a cold boot, bypassing
 warm-pool and base-snapshot creation. The extension does not resize an existing
 sandbox, change a template, or alter fork, connect, or resume behavior. Requests
@@ -217,6 +226,10 @@ without the extension retain their existing behavior.
 Deploy an API version supporting this extension before enabling callers. Older
 versions accept the key as ordinary metadata and do not apply its sizing;
 `get_info()` then reports the default sizing instead of the requested values.
+A version that supports the extension but not named sizes rejects `size` as an
+unknown field with HTTP 400, so deploy named-size support before callers send
+`size`, and have them stop sending it before rolling back to any version
+without named-size support.
 `get_info()` reports the requested `memory_mb`, not the memory the node gave the
 guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example

@@ -25,6 +25,7 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db, pg_test_db_with_max_connections,
 };
 
+mod sizes;
 mod substrate_scope;
 
 const INTERNAL_FAILURE_REASON: &str = "guest health probe timed out: internal socket detail";
@@ -405,6 +406,7 @@ fn create_request_with_auto_lifecycle(
         env: Default::default(),
         metadata: Default::default(),
         resources: None,
+        size: None,
         network_policy: None,
         auto_lifecycle,
         idle_timeout: None,
@@ -611,6 +613,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
             UserId::from_uuid(SEED_USER_ID),
             &IdempotencyKey::parse("native-create-attribution-switch-unset")?,
             create_request_with_auto_lifecycle(None),
+            &crate::sandbox_sizes::SandboxSizeCatalog::default(),
             None,
             None,
             None,
@@ -659,6 +662,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                 UserId::from_uuid(SEED_USER_ID),
                 &idempotency_key,
                 create_request_with_auto_lifecycle(None),
+                &crate::sandbox_sizes::SandboxSizeCatalog::default(),
                 Some(admitted),
                 None,
                 None,
@@ -678,6 +682,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                     UserId::from_uuid(SEED_USER_ID),
                     &idempotency_key,
                     create_request_with_auto_lifecycle(None),
+                    &crate::sandbox_sizes::SandboxSizeCatalog::default(),
                     Some(retried),
                     None,
                     None,
@@ -754,6 +759,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
                 user_id,
                 &IdempotencyKey::parse(key).expect("test key parses"),
                 create_request_with_auto_lifecycle(None),
+                &crate::sandbox_sizes::SandboxSizeCatalog::default(),
                 None,
                 None,
                 quota,
@@ -865,6 +871,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
         user_id,
         &IdempotencyKey::parse("quota-contended").expect("test key parses"),
         create_request_with_auto_lifecycle(None),
+        &crate::sandbox_sizes::SandboxSizeCatalog::default(),
         None,
         None,
         Some(SandboxQuota {
@@ -954,9 +961,8 @@ async fn hold_org_quota_lock(
     Ok(admission)
 }
 
-/// Wait until some backend waits on an advisory lock, as a create queued
-/// on a held quota lock does.
-#[cfg(feature = "kubernetes")]
+/// Wait until some backend waits on an advisory lock, such as a quota or
+/// idempotency-key lock another transaction holds.
 async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestDbResult<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -974,7 +980,7 @@ async fn wait_for_advisory_lock_waiter(pool: &PgPool) -> TestDbResult<()> {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err("no create waited on the quota lock".into());
+            return Err("no backend waited on an advisory lock".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -1326,6 +1332,7 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("queued-native-create")?,
         create_request_with_auto_lifecycle(None),
+        &crate::sandbox_sizes::SandboxSizeCatalog::default(),
         None,
         None,
         None,
@@ -2390,12 +2397,14 @@ mod admission_pool_claim {
         let holder = hold_org_quota_lock(&fixture.db.pool, fixture.org_id).await?;
         let capped_key = IdempotencyKey::parse("quota-claim-capped").expect("test key parses");
         let pool_db = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone());
+        let sizes = crate::sandbox_sizes::SandboxSizeCatalog::default();
         let capped = create_native_sandbox_operation(
             &pool_db,
             fixture.org_id,
             fixture.user_id,
             &capped_key,
             fixture.request(),
+            &sizes,
             None,
             Some(NativeCreatePoolClaims {
                 controller: &controller,
@@ -3015,6 +3024,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("native-create-admission")?,
         create_request_with_auto_lifecycle(None),
+        &crate::sandbox_sizes::SandboxSizeCatalog::default(),
         None,
         None,
         None,
