@@ -3087,17 +3087,20 @@ type StartRequest struct {
 	// Callers must check activation-policy capability before sending this field.
 	// Omission preserves the existing policy.
 	ActivationAutoLifecycle *AutoLifecyclePolicy `protobuf:"bytes,19,opt,name=activation_auto_lifecycle,json=activationAutoLifecycle,proto3,oneof" json:"activation_auto_lifecycle,omitempty"`
-	// Required with `target_state = STOPPED`: the local artifact id that
-	// `suspend_restore_storage_uri` identifies. The caller has it — the cluster
-	// hands back `local_artifact_id` and `storage_uri` in the same
-	// `GetArtifactBackupLocation` reply — and naming it lets the node tell "this
-	// row already is that artifact" from "this row is residue from an earlier
-	// life on this node" by comparing ids locally. Without it the two are
-	// indistinguishable: a sandbox stopped here earlier whose disk was then
-	// published for backup leaves the same `stopped` row with the same
-	// `disk`/`stop` pin an evacuation does, so reporting
-	// convergence on the lifecycle alone would answer for older bytes and let
-	// the source be retired. Same shape as
+	// Required with `target_state = STOPPED`, and optional with
+	// `checkpoint = "suspend"`: the local artifact id that
+	// `suspend_restore_storage_uri` (or the authoritative suspended pin)
+	// identifies. The caller has it — the cluster hands back `local_artifact_id`
+	// and `storage_uri` in the same `GetArtifactBackupLocation` reply, or stores
+	// it on the sandbox row — and naming it lets the node tell "this row already
+	// is that artifact" from "this row is residue from an earlier life on this
+	// node" by comparing ids locally. Without it the two are indistinguishable: a
+	// sandbox stopped here earlier whose disk was then published for backup leaves
+	// the same `stopped` row with the same `disk`/`stop` pin an evacuation does,
+	// and a node-held suspended checkpoint can still carry `vmstate` after the
+	// cluster replaced its durable checkpoint with a disk-only copy, so reporting
+	// convergence or resuming from local/peer bytes on the lifecycle alone would
+	// answer for older bytes. Same shape as
 	// `RestoreArtifactAsNewContext.artifact_snapshot_id`, which the fork
 	// transport already checks against its URI locally.
 	ExpectedLocalArtifactId *string `protobuf:"bytes,20,opt,name=expected_local_artifact_id,json=expectedLocalArtifactId,proto3,oneof" json:"expected_local_artifact_id,omitempty"`
@@ -5794,8 +5797,9 @@ type WakeStartContext struct {
 	// Resident-resume fence only; never authority for a fresh activation.
 	// Requires activation_auto_lifecycle. Absent matches only a legacy resident.
 	ExpectedExecutionGeneration *int64 `protobuf:"varint,13,opt,name=expected_execution_generation,json=expectedExecutionGeneration,proto3,oneof" json:"expected_execution_generation,omitempty"`
-	// Required with `target_state = STOPPED`; see
-	// `StartRequest.expected_local_artifact_id`, which this is forwarded to.
+	// Required with `target_state = STOPPED` and optional with
+	// `checkpoint = "suspend"`; see `StartRequest.expected_local_artifact_id`,
+	// which this is forwarded to.
 	ExpectedLocalArtifactId *string `protobuf:"bytes,14,opt,name=expected_local_artifact_id,json=expectedLocalArtifactId,proto3,oneof" json:"expected_local_artifact_id,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache

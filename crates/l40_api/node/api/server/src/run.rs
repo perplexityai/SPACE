@@ -701,6 +701,12 @@ pub async fn run(
                         ReporterServingStatus::NotServing,
                     )
                     .await;
+                health_reporter
+                    .set_service_status(
+                        pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
+                        ReporterServingStatus::NotServing,
+                    )
+                    .await;
                 let activation_policy_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
                     health_reporter.clone(),
@@ -709,10 +715,17 @@ pub async fn run(
                 );
                 let operation_receipt_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                    health_reporter,
+                    health_reporter.clone(),
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
                 );
+                let suspend_restore_artifact_pin_capability_task =
+                    spawn_sandbox_manager_capability_bridge(
+                        pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
+                        health_reporter,
+                        PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
+                        shutdown_token.clone(),
+                    );
                 let resource_status_reader = crate::NodeResourceStatusReader::new();
                 let open_stream_drain_token =
                     open_stream_drain_token(&shutdown_token, config.open_stream_drain_grace);
@@ -760,6 +773,7 @@ pub async fn run(
                     .await;
                 shutdown_token.cancel();
                 let _ = operation_receipt_capability_task.await;
+                let _ = suspend_restore_artifact_pin_capability_task.await;
                 if let Err(error) = activation_policy_capability_task.await {
                     tracing::warn!(%error, "activation policy capability bridge failed");
                 }
