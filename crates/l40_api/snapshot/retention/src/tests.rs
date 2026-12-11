@@ -3313,4 +3313,176 @@ mod postgres {
         );
         Ok(())
     }
+
+    /// Capture-order retention shielding: markerless latest captures, unordered
+    /// histories, failed newer generations, and first-registration anchors stay
+    /// protected from pruning both at discovery and at claim time even when
+    /// later re-uploads fill the `keep_n` recency floor.
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_order_restore_sources_are_shielded_from_later_re_uploads() -> TestResult {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let pool = &db.pool;
+        let store = SnapshotRetentionDbStore::new(Db::from(pool.clone()));
+
+        let insert_capture = |sb: SandboxId,
+                              artifact: Option<LocalArtifactId>,
+                              generation: Option<i64>,
+                              state: &'static str,
+                              age_secs: i64| async move {
+            let id = SnapshotId::new();
+            let art = match artifact {
+                Some(local_id) => Some(SnapshotArtifact::new(
+                    Some(local_id),
+                    "full".parse()?,
+                    "suspend".parse()?,
+                    None,
+                )?),
+                None => None,
+            };
+            insert_snapshot_as(pool, sb, id, "full", state, age_secs, art).await?;
+            if let Some(generation) = generation {
+                sqlx::query("UPDATE snapshots SET generation = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(generation)
+                    .execute(pool)
+                    .await?;
+            }
+            TestResult::Ok(id)
+        };
+
+        struct ShieldCase {
+            label: &'static str,
+            lifecycle: &'static str,
+            entries: [(Option<i64>, &'static str, i64); 2],
+            prunable: [bool; 2],
+        }
+        // Two re-uploads of an older capture (gen 3) at ages 200s and 100s fill keep_n = 2.
+        let cases = [
+            ShieldCase {
+                label: "latest capture gen 5 kept over gen 4 when suspended",
+                lifecycle: "suspended",
+                entries: [(Some(4), "ready", 500), (Some(5), "ready", 400)],
+                prunable: [true, false],
+            },
+            ShieldCase {
+                label: "latest capture gen 5 kept over gen 4 when started",
+                lifecycle: "started",
+                entries: [(Some(4), "ready", 500), (Some(5), "ready", 400)],
+                prunable: [true, false],
+            },
+            ShieldCase {
+                label: "unordered unstamped capture after gen 5 shields both",
+                lifecycle: "suspended",
+                entries: [(Some(5), "ready", 500), (None, "ready", 400)],
+                prunable: [false, false],
+            },
+            ShieldCase {
+                label: "failed gen 6 still shields latest ready gen 5",
+                lifecycle: "suspended",
+                entries: [(Some(5), "ready", 500), (Some(6), "failed", 400)],
+                prunable: [false, false],
+            },
+        ];
+
+        for ShieldCase {
+            label,
+            lifecycle,
+            entries,
+            prunable: [first_prunable, second_prunable],
+        } in cases
+        {
+            let sb = insert_sandbox(pool).await?;
+            sqlx::query("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1")
+                .bind(sb)
+                .bind(lifecycle)
+                .execute(pool)
+                .await?;
+            let a_old = LocalArtifactId::new();
+            let first = insert_capture(
+                sb,
+                Some(LocalArtifactId::new()),
+                entries[0].0,
+                entries[0].1,
+                entries[0].2,
+            )
+            .await?;
+            let second = insert_capture(
+                sb,
+                Some(LocalArtifactId::new()),
+                entries[1].0,
+                entries[1].1,
+                entries[1].2,
+            )
+            .await?;
+            let _reup1 = insert_capture(sb, Some(a_old), Some(3), "ready", 200).await?;
+            let _reup2 = insert_capture(sb, Some(a_old), Some(3), "ready", 100).await?;
+
+            let candidates: Vec<_> = store
+                .list_candidates(2, 50, None, None)
+                .await?
+                .candidates
+                .into_iter()
+                .filter(|c| c.sandbox_id == sb)
+                .map(|c| c.snapshot_id)
+                .collect();
+            assert_eq!(
+                candidates.contains(&first),
+                first_prunable,
+                "{label} (first)"
+            );
+            assert_eq!(
+                candidates.contains(&second),
+                second_prunable,
+                "{label} (second)"
+            );
+
+            for (snap, expected_prunable, idx, which) in [
+                (first, first_prunable, 0, "first"),
+                (second, second_prunable, 1, "second"),
+            ] {
+                if !expected_prunable && entries[idx].1 == "ready" {
+                    assert_eq!(
+                        store.claim_prune(snap, 2).await?,
+                        ClaimOutcome::Refused(ClaimRefusalReason::ProtectedRestoreSource),
+                        "{label} ({which} claim)"
+                    );
+                }
+            }
+        }
+
+        // No generation anywhere: two re-uploads of capture A registered after
+        // capture B fill keep_n = 2, yet restore selects B by first registration,
+        // so both B and A's first backup (which anchors A's first registration) stay shielded.
+        let sb = insert_sandbox(pool).await?;
+        let (a_art, b_art) = (LocalArtifactId::new(), LocalArtifactId::new());
+        let a_first = insert_capture(sb, Some(a_art), None, "ready", 500).await?;
+        let b_snap = insert_capture(sb, Some(b_art), None, "ready", 400).await?;
+        let _a_reup1 = insert_capture(sb, Some(a_art), None, "ready", 200).await?;
+        let _a_reup2 = insert_capture(sb, Some(a_art), None, "ready", 100).await?;
+        let candidates: Vec<_> = store
+            .list_candidates(2, 50, None, None)
+            .await?
+            .candidates
+            .into_iter()
+            .filter(|c| c.sandbox_id == sb)
+            .map(|c| c.snapshot_id)
+            .collect();
+        assert!(
+            !candidates.contains(&a_first),
+            "A's first anchor must stay shielded: {candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&b_snap),
+            "B must stay shielded: {candidates:?}"
+        );
+        for snap in [a_first, b_snap] {
+            assert_eq!(
+                store.claim_prune(snap, 2).await?,
+                ClaimOutcome::Refused(ClaimRefusalReason::ProtectedRestoreSource),
+            );
+        }
+        Ok(())
+    }
 }
