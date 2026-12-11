@@ -25,7 +25,9 @@ use pplx_space_node_status_store::environment_refusal;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    no_newer_full_snapshot, restore_retry_source_snapshot_is_current, sandbox_pins_stop_disk,
+    no_newer_full_snapshot, registered_before_restore_claim, restore_pin_predates_claim,
+    restore_retry_source_snapshot_is_current, sandbox_pins_stop_disk,
+    snapshot_is_current_local_artifact,
 };
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
@@ -176,9 +178,12 @@ static SOURCE_FRESH: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The source-node statement of a restore retry: the pre-claim source
-/// snapshot.
+/// snapshot, preferring a proven pre-claim full pin when one exists.
 static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
     let source_snapshot = restore_retry_source_snapshot_is_current("s", "sn");
+    let pin_pre_claim = restore_pin_predates_claim("s");
+    let pinned = snapshot_is_current_local_artifact("s", "sn");
+    let pre_claim = registered_before_restore_claim("s", "sn");
     sql!(format!(
         "WITH latest_snapshot AS (
                  SELECT sn.runtime,
@@ -192,7 +197,10 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
                  JOIN snapshots sn ON sn.sandbox_id = s.id
                  WHERE s.id = $1
                    AND sn.type = 'full'
-                   AND {source_snapshot}
+                   AND CASE
+                       WHEN {pin_pre_claim} THEN ({pinned} AND {pre_claim})
+                       ELSE {source_snapshot}
+                   END
                  ORDER BY sn.timestamp DESC, sn.id DESC
                  LIMIT 1
              )

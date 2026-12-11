@@ -313,6 +313,29 @@ async fn artifact_pins_and_stop_disk_filter_source_and_remote_candidates() -> Te
     assert_eq!(remote.len(), 1);
     assert_eq!(remote[0].expected_local_artifact_id, Some(snap_artifact));
 
+    // When the pinned full artifact also has a pre-claim snapshot row, retry
+    // source selection preserves that proven pre-claim pin even if another
+    // artifact has a newer timestamp in the pre-claim window.
+    let pinned_snap =
+        insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -4_000).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = $2,
+                artifact_kind = 'full',
+                artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(pinned_snap)
+    .bind(pinned_artifact)
+    .execute(pool)
+    .await?;
+    let retry_source_pinned = source_candidates(pool, id, true, false).await?;
+    assert_eq!(retry_source_pinned.len(), 1);
+    assert_eq!(
+        retry_source_pinned[0].expected_local_artifact_id,
+        Some(pinned_artifact)
+    );
+
     // Once repinned to a `(disk, stop)` artifact, neither the holding node nor
     // the retained full snapshot is selected as a full-restore candidate.
     sqlx::query(sql!(
