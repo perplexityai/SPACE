@@ -8230,6 +8230,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "pplx-space-env-vars",
  "rstest",
  "serde_json",
  "thiserror 2.0.20",

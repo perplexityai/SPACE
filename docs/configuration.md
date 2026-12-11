@@ -1014,6 +1014,7 @@ cohort constraints and the separate permission for historical unbound work.
 | `SPACE_TRACE_FILTER` | follows `RUST_LOG` | Span filter, independent of the log filter. |
 | `SPACE_GIT_SHA` | build identity file | Overrides the build git SHA reported in telemetry. |
 | `SPACE_METRICS_SINK`, `SPACE_TRACE_EXPORTER` | auto | `datadog` when compiled in, else `otlp` when an endpoint is set, else off. |
+| `SPACE_DOGSTATSD_AGGREGATION` | off | `on` aggregates DogStatsD metrics in process and packs them into fewer datagrams; see [observability](observability.md#dogstatsd-aggregation). |
 | `SPACE_FLAGD_ENABLED` | off | |
 
 Identity precedence and the full telemetry contract are in
