@@ -52,17 +52,10 @@ fn sidecar() -> serde_json::Value {
     })
 }
 
-/// A sandbox directory in a temporary directory reached through no symlink,
-/// which the disk checks refuse to follow: on macOS `$TMPDIR` is under the
-/// `/var` link to `/private/var`.
-fn sandbox_dir() -> tempfile::TempDir {
-    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
-}
-
 /// A sandbox directory holding the requested staged checkpoint, with this
 /// COW, or none.
 fn staged_checkpoint_with(cow: Option<&[u8]>) -> tempfile::TempDir {
-    let root = sandbox_dir();
+    let root = crate::test_dirs::tempdir();
     fs::create_dir(root.path().join("snapshot")).unwrap();
     write_sidecar(root.path(), sidecar());
     if let Some(cow) = cow {
@@ -175,7 +168,7 @@ fn an_empty_or_linked_instance_cow_is_replaced_by_the_checkpoints() {
 fn a_checkpoint_without_a_usable_cow_is_refused() {
     let empty = staged_checkpoint(b"");
     let none = staged_checkpoint_with(None);
-    let unstaged = sandbox_dir();
+    let unstaged = crate::test_dirs::tempdir();
 
     for root in [&empty, &none, &unstaged] {
         let error =

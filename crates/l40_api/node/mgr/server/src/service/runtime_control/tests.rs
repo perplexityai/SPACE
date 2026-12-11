@@ -6,7 +6,7 @@ use pplx_space_template_model::TemplateName;
 
 #[test]
 fn runtime_dispatch_preserves_absence_and_refuses_corrupt_or_foreign_metadata() {
-    let cache = tempfile::tempdir().unwrap();
+    let cache = crate::test_dirs::tempdir();
     let id = SandboxId::new();
     let directory = cache.path().join(id.to_string());
     std::fs::create_dir(&directory).unwrap();
@@ -61,13 +61,13 @@ fn runtime_dispatch_preserves_absence_and_refuses_corrupt_or_foreign_metadata() 
 #[test]
 fn gateway_network_intent_does_not_require_a_retained_environment_catalog_entry() {
     use pplx_space_execution_spec::guest_image::GuestNetwork;
-    let directory = tempfile::tempdir().unwrap();
-    let cache = directory.path().canonicalize().unwrap();
+    let directory = crate::test_dirs::tempdir();
+    let cache = directory.path();
     let id = SandboxId::new();
     let dir = cache.join(id.to_string());
     std::fs::create_dir(&dir).unwrap();
     assert_eq!(
-        recorded_guest_network_in(&cache, &id.to_string()).unwrap(),
+        recorded_guest_network_in(cache, &id.to_string()).unwrap(),
         GuestNetwork::KernelSlotIpv4V1
     );
     let metadata = SandboxArtifactMetadata::new(
@@ -85,7 +85,7 @@ fn gateway_network_intent_does_not_require_a_retained_environment_catalog_entry(
         serde_json::to_vec(&document).unwrap(),
     )
     .unwrap();
-    let parsed = recorded_artifact_in(&cache, &id.to_string())
+    let parsed = recorded_artifact_in(cache, &id.to_string())
         .unwrap()
         .unwrap();
     pplx_space_node_runtime_core::boot::GuestProfile::resolve(
@@ -94,7 +94,7 @@ fn gateway_network_intent_does_not_require_a_retained_environment_catalog_entry(
     )
     .unwrap_err();
     assert_eq!(
-        recorded_guest_network_in(&cache, &id.to_string()).unwrap(),
+        recorded_guest_network_in(cache, &id.to_string()).unwrap(),
         GuestNetwork::KernelSlotIpv4V1
     );
     document["sandbox_id"] = serde_json::json!(SandboxId::new());
@@ -103,7 +103,7 @@ fn gateway_network_intent_does_not_require_a_retained_environment_catalog_entry(
         serde_json::to_vec(&document).unwrap(),
     )
     .unwrap();
-    recorded_guest_network_in(&cache, &id.to_string()).unwrap_err();
+    recorded_guest_network_in(cache, &id.to_string()).unwrap_err();
     std::fs::write(dir.join("metadata.json"), b"{").unwrap();
-    recorded_guest_network_in(&cache, &id.to_string()).unwrap_err();
+    recorded_guest_network_in(cache, &id.to_string()).unwrap_err();
 }

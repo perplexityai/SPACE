@@ -79,7 +79,7 @@ async fn bind_slots(
 
 /// As [`bind_slots`] leaves them, before the binding.
 async fn unbound(fault: Option<Fault>, accepted: Option<u64>, states: &[SlotState]) -> Bound {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     if let Some(generation) = accepted {
         let document = document(generation);
@@ -412,7 +412,7 @@ async fn refused_deliveries_neither_write_nor_apply() {
 // failing the binding open, or one a later delivery doesn't read again.
 #[tokio::test]
 async fn an_unreadable_record_refuses_deliveries_until_reread() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let path = dir.path().join("assignment.json");
     std::fs::write(&path, br#"{"format_version":2}"#).unwrap();
     let (slots, host) = (BoundSlots::One(SLOT), FakeHost::new(None));

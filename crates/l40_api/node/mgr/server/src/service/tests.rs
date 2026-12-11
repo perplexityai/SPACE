@@ -833,7 +833,7 @@ pub(super) mod service_tests {
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_dirs::tempdir();
         let vendor = root.path().join("vendor");
         let assets = root.path().join("assets");
         let kernels = root.path().join("kernels");
