@@ -1435,6 +1435,9 @@ impl SandboxManagerService {
         .await
         .map_err(|error| match error {
             crate::snapshot_restore::RestoreError::AdmissionRejected(status) => status,
+            error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..) => {
+                pplx_space_sbx_mgr_client::restore_source_unordered_status(error.to_string())
+            }
             error @ crate::snapshot_restore::RestoreError::RootfsPolicy(..) => {
                 Status::failed_precondition(error.to_string())
             }

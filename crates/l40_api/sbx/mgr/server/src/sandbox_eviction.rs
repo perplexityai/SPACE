@@ -344,6 +344,7 @@ impl SkipReason {
                 | Self::UnrecordedSnapshot
                 | Self::LocalReadError
                 | Self::RpcError
+                | Self::NoBackedCopy
         )
     }
 

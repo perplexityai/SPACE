@@ -218,6 +218,7 @@ fn skip_reason_scan_policy_is_exhaustive() {
         (SkipReason::LocalReadError, true, false),
         (SkipReason::RpcError, true, false),
         (SkipReason::RpcTransportError, false, true),
+        (SkipReason::NoBackedCopy, true, false),
     ] {
         assert_eq!(reason.should_back_off(), should_back_off, "{reason:?}");
         assert_eq!(reason.halts_scan(), halts_scan, "{reason:?}");
