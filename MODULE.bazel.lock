@@ -325,7 +325,7 @@
     "//bazel:npm.bzl%npm_lock": {
       "general": {
         "bzlTransitiveDigest": "0iJjtofi1/xxHtq1X3vz39kcRijVOnFtzxYBuMxcDYc=",
-        "usagesDigest": "4WmVPKnue7e4spRt6jVSPBlacB8e1Pb66U5R+Pwromg=",
+        "usagesDigest": "821JsnAV1NoWuqnAaNYOS5Rsblfemg7WBiFg6lqxIWQ=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "npm_ui": {

@@ -2,6 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
+load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:windows_guest.bzl",
@@ -37,6 +38,12 @@ protoc_vars(
     name = "protoc_vars",
     include_dir = ":protoc_include_dir",
     protoc = ":protoc",
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "guest_update_catalog",
+    srcs = ["guest_update_catalog.py"],
     visibility = ["//visibility:public"],
 )
 
