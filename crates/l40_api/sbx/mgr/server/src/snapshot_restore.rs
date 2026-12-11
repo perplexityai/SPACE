@@ -2881,9 +2881,20 @@ async fn run_btrfs_staging<'a>(
     receive
 }
 
-/// Ensure `(template_name, content_hash)` is locally cached by asking
-/// tmplmgr — same RPC the sandbox-create path uses. Returns the local
-/// directory the template lives at.
+/// Ensure the build a `btrfs-send-v1` stream's parent lives in is locally
+/// cached by asking tmplmgr — same RPC the sandbox-create path uses. Returns
+/// the local directory the build lives at.
+///
+/// Receive needs the build in the exact cache partition the stream was
+/// encoded against. For a sandbox in the legacy layout (no environment, or
+/// the initial one), node-manager only looks in the legacy build directory,
+/// because each partition's copy has its own deterministic `received_uuid`.
+/// A plain lookup accepts any partition's build of the digest, so a node that
+/// holds only another environment's twin answers with the twin and pulls
+/// nothing, and receive then fails on every retry. When that happens, ask
+/// again requiring the initial environment's build, which pulls it into the
+/// legacy partition. The first lookup stays plain so a legacy-directory build
+/// bound to another environment, which receive accepts, keeps working.
 async fn ensure_local_template(
     templates: &dyn crate::template_resolver::TemplateResolver,
     sandbox_id: &str,
@@ -2891,6 +2902,76 @@ async fn ensure_local_template(
     template_name: &str,
     content_hash: &str,
     environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> Result<String, RestoreError> {
+    let template_dir = lookup_local_template(
+        templates,
+        sandbox_id,
+        owner,
+        template_name,
+        content_hash,
+        environment,
+        false,
+    )
+    .await?;
+    let partition = pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
+    if partition != pplx_space_template_model::TemplateCachePartition::Legacy
+        || is_legacy_build_dir(&template_dir, content_hash)
+    {
+        return Ok(template_dir);
+    }
+    tracing::warn!(
+        sandbox_id,
+        template = template_name,
+        content_hash,
+        template_dir = %template_dir,
+        "template lookup answered with another partition's build; requiring the legacy build \
+         the btrfs-send stream's parent lives in"
+    );
+    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
+    let template_dir = lookup_local_template(
+        templates,
+        sandbox_id,
+        owner,
+        template_name,
+        content_hash,
+        Some(initial),
+        true,
+    )
+    .await?;
+    if !is_legacy_build_dir(&template_dir, content_hash) {
+        return Err(RestoreError::Other(format!(
+            "tmplmgr answered a lookup requiring the legacy build of \
+             {template_name}@{content_hash} with {template_dir}, outside the legacy partition"
+        )));
+    }
+    Ok(template_dir)
+}
+
+/// Whether `template_dir` is `content_hash`'s build in the legacy cache
+/// partition: the directory node-manager resolves a legacy-layout receive
+/// against.
+fn is_legacy_build_dir(template_dir: &str, content_hash: &str) -> bool {
+    Path::new(template_dir)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(pplx_space_template_model::TemplateCachePartition::parse_build_dir_name)
+        .is_some_and(|(hash, partition)| {
+            hash == content_hash
+                && partition == pplx_space_template_model::TemplateCachePartition::Legacy
+        })
+}
+
+/// One tmplmgr `GetTemplate` for a restore's parent build. With
+/// `environment_required`, only a build bound to `environment`'s partition
+/// answers, and a miss pulls it.
+async fn lookup_local_template(
+    templates: &dyn crate::template_resolver::TemplateResolver,
+    sandbox_id: &str,
+    owner: &pplx_space_accounts::SandboxOwner,
+    template_name: &str,
+    content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    environment_required: bool,
 ) -> Result<String, RestoreError> {
     use crate::template_resolver::TemplateLookupError;
     async {
@@ -2906,7 +2987,7 @@ async fn ensure_local_template(
                 }),
                 vcpu: None,
                 memory_mib: None,
-                environment_required: false,
+                environment_required,
             });
         let scope = crate::service::template_lookup_scope(owner, Some(sandbox_id))
             .map_err(|error| RestoreError::Other(error.to_string()))?;
@@ -2939,6 +3020,7 @@ async fn ensure_local_template(
         stage = "restore.snapshot.ensure_template",
         otel.name = "restore.snapshot.ensure_template",
         template = template_name,
+        environment_required,
         codec = RestoreCodec::BtrfsSendV1.as_str(),
     ))
     .await

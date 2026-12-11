@@ -1835,6 +1835,147 @@ async fn restore_template_lookup_uses_validated_owner(
     );
 }
 
+fn template_dir_answer(
+    template_dir: String,
+) -> Result<
+    tonic::Response<pplx_space_template_mgr_client::proto::GetTemplateResponse>,
+    crate::template_resolver::TemplateLookupError,
+> {
+    Ok(tonic::Response::new(
+        pplx_space_template_mgr_client::proto::GetTemplateResponse {
+            template_dir,
+            ..Default::default()
+        },
+    ))
+}
+
+fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
+    pplx_space_execution_spec::EnvironmentReference::new(pplx_space_content_digest::Digest::sha256(
+        [2; 32],
+    ))
+}
+
+// A node holding only another environment's twin of a legacy-layout
+// snapshot's parent answers a plain lookup with the twin, whose
+// `received_uuid` receive can't use. The restore then requires the initial
+// environment's build, which pulls it into the legacy partition.
+#[rstest::rstest]
+#[case::unbound(None)]
+#[case::initial(Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()))]
+#[tokio::test]
+async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) {
+    use pplx_space_template_model::TemplateCachePartition;
+    let hash = "sha256:cached";
+    let twin = format!(
+        "/t/base/{}",
+        TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
+    );
+    let legacy = format!("/t/base/{hash}");
+    let templates = {
+        let (twin, legacy) = (twin.clone(), legacy.clone());
+        crate::template_resolver::fake::FakeTemplateResolver::answering(move |request| {
+            template_dir_answer(if request.environment_required {
+                legacy.clone()
+            } else {
+                twin.clone()
+            })
+        })
+    };
+
+    let path = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        hash,
+        environment,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(path, legacy);
+    let requests = templates.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].environment_required);
+    assert!(requests[1].environment_required);
+    let required = requests[1].template.as_ref().unwrap();
+    assert_eq!(
+        required.environment,
+        Some(pplx_space_node_runtime_core::catalog::initial_environment_reference().to_string())
+    );
+    assert_eq!(required.content_hash.as_deref(), Some(hash));
+}
+
+// A plain lookup that already answers with the legacy build, including a
+// legacy-directory build bound to another environment, is used as is; a
+// snapshot bound to another environment takes whatever its partition
+// preference returns, because node-manager also searches that digest's other
+// partitions for it.
+#[rstest::rstest]
+#[case::legacy_build(None, "/t/base/sha256:cached")]
+#[case::bound_elsewhere(Some(other_environment()), "/t/base/anything")]
+#[tokio::test]
+async fn restore_template_lookup_keeps_a_usable_first_answer(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    #[case] answer: &'static str,
+) {
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+        template_dir_answer(answer.to_string())
+    });
+
+    let path = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        "sha256:cached",
+        environment,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(path, answer);
+    assert_eq!(templates.requests().len(), 1);
+}
+
+// A template-manager that ignores `environment_required` answers the second
+// lookup with the twin again; receive would fail against it, so the restore
+// fails here with the reason instead.
+#[tokio::test]
+async fn restore_template_lookup_refuses_a_twin_for_a_required_legacy_build() {
+    use pplx_space_template_model::TemplateCachePartition;
+    let hash = "sha256:cached";
+    let twin = format!(
+        "/t/base/{}",
+        TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
+    );
+    let templates = {
+        let twin = twin.clone();
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            template_dir_answer(twin.clone())
+        })
+    };
+
+    let error = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        hash,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("outside the legacy partition"),
+        "{error}"
+    );
+    assert_eq!(templates.requests().len(), 2);
+}
+
 // A stopped materialization refused because the staged artifact isn't the
 // evacuated disk the caller named is evidence disagreeing with itself, the
 // same class as the other identity mismatches, not a filesystem or database
