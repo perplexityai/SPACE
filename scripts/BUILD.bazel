@@ -53,19 +53,6 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
-filegroup(
-    name = "tests_srcs",
-    srcs = glob(
-        ["tests/**"],
-        exclude = [
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-        ],
-    ),
-    visibility = ["//visibility:public"],
-)
-
 space_rust_binary(
     name = "env_contract_generator",
     srcs = ["generate-env-contract.rs"],

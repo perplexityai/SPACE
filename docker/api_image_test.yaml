@@ -46,6 +46,12 @@ fileExistenceTests:
   - name: "smoke script"
     path: "/space/smoke/suites/scripts/space-cluster-smoke.py"
     shouldExist: true
+  - name: "smoke egress test"
+    path: "/space/smoke/suites/scripts/tests/test-sandbox-egress-isolation.py"
+    shouldExist: true
+  - name: "space_smoke entrypoint"
+    path: "/space/smoke/suites/space_smoke/__main__.py"
+    shouldExist: true
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true

@@ -123,23 +123,6 @@ exports_files(
 )
 
 filegroup(
-    name = "api_smoke_suite_srcs",
-    srcs = glob(
-        ["space_smoke/**"],
-        exclude = [
-            "**/__pycache__/**",
-            "**/*.pyc",
-            "**/.pytest_cache/**",
-        ],
-    ) + [
-        "pyproject.toml",
-        "//scripts:space-cluster-smoke.py",
-        "//scripts:tests_srcs",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-filegroup(
     name = "bundled_recipes",
     srcs = glob(["templates/*/recipes/**"]) + ["//templates/firecracker/recipes:srcs"],
     visibility = ["//visibility:public"],

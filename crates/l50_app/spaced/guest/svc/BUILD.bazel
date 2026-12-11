@@ -16,10 +16,6 @@ space_rust_binary(
     crate_name = "spaced_svc",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",  # keep
-    },
-    version = "0.8.2",  # keep
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l40_api/spaced/guest/server:lib",
@@ -51,10 +47,6 @@ space_rust_test(
     crate_name = "spaced_svc",
     crate_root = "src/main.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",  # keep
-    },
-    version = "0.8.2",  # keep
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l40_api/spaced/guest/server:lib",
