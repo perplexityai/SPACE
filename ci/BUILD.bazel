@@ -2,3 +2,29 @@ exports_files(
     ["guest-update-required-since"],
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+            "**/.env",
+            "**/.env.*",
+            "**/*.env",
+            "**/*.local.*",
+            "bin/helm",
+            "bin/kubectl",
+            "bin/sccache",
+            "bin/tfswitch",
+            "bin/uv",
+            "bin/uvx",
+            "bin/wild",
+            "helm/plugins/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)

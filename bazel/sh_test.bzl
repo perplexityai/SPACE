@@ -24,11 +24,8 @@ def _sh_test_launcher_impl(ctx):
     ]
 
     for tool_file in ctx.files.tools:
-        path = tool_file.short_path
-        if path.startswith("../"):
-            path = path
         lines.append('ln -sf "$(cd "$(dirname {p})" && pwd)/$(basename {p})" "${{alias_dir}}/$(basename {p})"'.format(
-            p = _shell_quote(path),
+            p = _shell_quote(tool_file.short_path),
         ))
 
     for alias_name, tool_target in ctx.attr.tool_aliases.items():

@@ -120,10 +120,10 @@ _EXTERNAL_SH_TESTS = {
 
 space_sh_test(
     name = "migration_versions_test",
-    src = "//:scripts/check-migration-versions.sh",
+    src = "//scripts:check-migration-versions.sh",
     data = [
         "//:db_inputs",
-        "//:scripts/lib/migration-base.sh",
+        "//scripts:lib/migration-base.sh",
     ],
     # Invoke via `bash scripts/check-migration-versions.sh` so $0 resolves one
     # level below the repo root rather than two levels down under scripts/tests/.

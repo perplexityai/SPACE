@@ -5,17 +5,37 @@ exports_files(
         "bootstrap-templates.sh",
         "build/agent-bundle.py",
         "build/install-agent-bundle.py",
+        "check-migration-versions.sh",
         "generate-env-contract.rs",
         "k8s/node-manager-init.sh",
         "k8s/node-manager-runtime-supervisor.sh",
         "k8s/sandbox-manager-start.sh",
         "k8s/stage-guest-kernel.sh",
+        "lib/migration-base.sh",
         "space-db-bootstrap-roles-eks.sh",
         "space-db-bootstrap-roles.sh",
         "space-db-migrate.sh",
         "space-db-provision.sh",
         "space-sbx-db-migrate.sh",
     ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "**/.pytest_cache/**",
+            "**/.env",
+            "**/.env.*",
+            "**/*.env",
+            "**/*.local.*",
+        ],
+    ),
     visibility = ["//visibility:public"],
 )
 

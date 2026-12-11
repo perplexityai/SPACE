@@ -36,10 +36,6 @@ def space_py_test(
     if not test_paths:
         return
 
-    merged_env = {"SPACE_TEST_DEPS_REQUIRED": "0"}
-    if env:
-        merged_env.update(env)
-
     merged_deps = ["@pip//pytest"]
     for dep in list(deps or []) + list(explicit_deps or []):
         if dep not in merged_deps:
@@ -52,7 +48,7 @@ def space_py_test(
         precompile = "disabled",
         args = test_paths + list(args or []),
         data = list(data or []),
-        env = merged_env,
+        env = env,
         tags = list(tags or []),
         timeout = timeout,
         deps = merged_deps,
