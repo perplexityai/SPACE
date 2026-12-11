@@ -29,6 +29,7 @@
 use pplx_space_accounts::OrgId;
 
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use pplx_space_host_layout::paths;
 use pplx_space_sandbox_model::SandboxId;
@@ -50,6 +51,9 @@ const ROOTFS_ORIGIN_FILE: &str = "rootfs.ext4";
 
 /// Per-sandbox encrypted rootfs COW backing file inside `instance/`.
 pub(super) const ROOTFS_COW_FILE: &str = "cow.luks";
+
+const DEK_PLACEMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const DEK_PLACEMENT_MAX_ATTEMPTS: usize = 10;
 
 /// Upper bound on `volume_name`. The name lands in a dm mapper name
 /// (`sbxvol-<uuid>-<name>`, kernel limit 127 chars) and in derived paths, so
@@ -594,9 +598,10 @@ fn stage_ciphertext(root: &Path, src: &Path, dst: &Path, reader_gid: u32) -> Res
 
 /// Resolve the sandbox's single volume DEK from credmgr. The plaintext lives
 /// in [`Zeroizing`] so it scrubs on drop; keep the binding short-lived.
-/// Connect failures surface as `Unavailable` (retryable by the orchestrator);
-/// credmgr's own status code passes through otherwise, preserving its
-/// permanent-vs-transient taxonomy.
+/// Connect failures surface as `Unavailable` (retryable by the orchestrator).
+/// A `NotFound` is retried with at most nine 100-ms delays: kubelet can start
+/// the shim before the control plane has recorded its scheduled node. Other
+/// statuses, and the final `NotFound`, pass through unchanged.
 ///
 /// `expected_org` makes credmgr verify the sandbox's resolved owner before
 /// issuing or unwrapping anything — callers that assert ownership (the
@@ -625,7 +630,7 @@ async fn fetch_sandbox_volume_key(
 
     byok::dek_fetch_attempted();
     let started = std::time::Instant::now();
-    let mut client = pplx_space_credmgr_client::connect_from_env()
+    let client = pplx_space_credmgr_client::connect_from_env()
         .await
         .map_err(|e| {
             // Never reached credmgr at all: the node-local socket is missing or
@@ -634,19 +639,25 @@ async fn fetch_sandbox_volume_key(
             byok::dek_fetch_failed(byok::DEK_UNREACHABLE);
             Status::unavailable(format!("credmgr connect: {e}"))
         })?;
-    let mut resp = client
-        .get_or_issue_sandbox_volume_dek(
-            pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
-                sandbox_id: sandbox_id.to_string(),
-                expected_org_id: expected_org.map(|org| org.to_string()).unwrap_or_default(),
-            },
-        )
-        .await
-        .map_err(|status| {
-            byok::dek_fetch_failed(dek_failure_reason(status.code()));
-            credmgr_status_with_context(status)
-        })?
-        .into_inner();
+    let request = pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
+        sandbox_id: sandbox_id.to_string(),
+        expected_org_id: expected_org.map(|org| org.to_string()).unwrap_or_default(),
+    };
+    let mut resp = retry_dek_fetch_on_placement_race(|| {
+        let mut client = client.clone();
+        let request = request.clone();
+        async move {
+            client
+                .get_or_issue_sandbox_volume_dek(request)
+                .await
+                .map(Response::into_inner)
+        }
+    })
+    .await
+    .map_err(|status| {
+        byok::dek_fetch_failed(dek_failure_reason(status.code()));
+        credmgr_status_with_context(status)
+    })?;
     byok::dek_fetch_duration(started);
     let org_id = (!resp.org_id.is_empty())
         .then(|| resp.org_id.parse::<OrgId>())
@@ -658,6 +669,26 @@ async fn fetch_sandbox_volume_key(
         plaintext_dek: Zeroizing::new(std::mem::take(&mut resp.plaintext_dek)),
         org_id,
     })
+}
+
+async fn retry_dek_fetch_on_placement_race<T, F, Fut>(mut fetch: F) -> Result<T, Status>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Status>>,
+{
+    let mut attempt = 1;
+    loop {
+        match fetch().await {
+            Err(status)
+                if status.code() == tonic::Code::NotFound
+                    && attempt < DEK_PLACEMENT_MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(DEK_PLACEMENT_RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn credmgr_status_with_context(status: Status) -> Status {
