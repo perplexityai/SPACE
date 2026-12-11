@@ -26,6 +26,8 @@ jobs:
     outputs:
       windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
+      space_db_migrator_uploaded: ${{ steps.upload-space-db-migrator.outcome == 'success' }}
+      space_db_migrator_artifact: space-db-migrator-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -77,6 +79,21 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
+      - name: Stage space-db-migrator binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel build --remote_download_toplevel //crates/l50_app/db/migrator:space-db-migrator
+          mkdir -p space-db-migrator-bin
+          MIGRATOR_BIN="$(bazel cquery --output=files //crates/l50_app/db/migrator:space-db-migrator | head -n1)"
+          cp "${MIGRATOR_BIN}" space-db-migrator-bin/space-db-migrator
+      - name: Upload space-db-migrator binary
+        id: upload-space-db-migrator
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: space-db-migrator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: space-db-migrator-bin/
+          retention-days: 1
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -115,3 +132,77 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  main-artifacts:
+    name: Bazel shadow Main CI artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Non-blocking during the Bazel shadow CI rollout while verifying Main CI
+    # artifact parity; remove once Bazel replaces artifact-ci.yml builds.
+    continue-on-error: true
+    env:
+      BB_READ_ONLY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Build and verify stamped Main CI OCI images and shim artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --config=ci --config=release --build_tests_only=false --test_output=errors \
+            //bazel:main_ci_artifact_tests \
+            //bazel:main_ci_artifact_parity_test
+          bazel build --config=release //bazel:main_ci_artifacts
+
+  postgres-migration-guard:
+    name: Bazel shadow live Postgres migration guard
+    needs: bazel
+    if: ${{ needs.bazel.outputs.space_db_migrator_uploaded == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Non-blocking during the Bazel shadow CI rollout while verifying live
+    # Postgres migration parity; remove once Bazel replaces legacy CI.
+    continue-on-error: true
+    env:
+      SPACE_CI_PG_GUARD_CONTAINER: bazel-pg-guard-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download Bazel-built space-db-migrator binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.bazel.outputs.space_db_migrator_artifact }}
+          path: space-db-migrator-bin
+      - name: Run live Postgres migration up/status/down/up and guard checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x space-db-migrator-bin/space-db-migrator
+          source ci/scripts/lib/test-deps.sh
+          space_pull_docker_image "$(space_test_dependency_postgres_image)"
+          space_start_test_postgres \
+            --name "${SPACE_CI_PG_GUARD_CONTAINER}" \
+            --publish 127.0.0.1:5432:5432 >/dev/null
+          space_wait_for_test_postgres "${SPACE_CI_PG_GUARD_CONTAINER}"
+
+          export POSTGRES_CONNECTION_STRING="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable"
+          export SPACE_DB_MIGRATOR_BIN="${PWD}/space-db-migrator-bin/space-db-migrator"
+
+          bash scripts/space-db-migrate.sh up
+          bash scripts/space-db-migrate.sh status
+          bash scripts/space-db-migrate.sh down
+          bash scripts/space-db-migrate.sh up
+
+          migration_base="$(bash ci/scripts/resolve-migration-base.sh "${{ github.event.pull_request.base.sha || github.event.before || '' }}" "${{ github.event.pull_request.head.sha || github.sha }}")"
+          export MIGRATION_VERSION_GUARD_BASE_REF="${migration_base}"
+          export MIGRATION_ISOLATION_BASE_REF="${migration_base}"
+          bash scripts/check-migration-versions.sh
+          bash scripts/check-postgres-migrations-isolated.sh
+      - name: Stop live Postgres container
+        if: always()
+        shell: bash
+        run: docker rm -f "${SPACE_CI_PG_GUARD_CONTAINER}" >/dev/null 2>&1 || true
