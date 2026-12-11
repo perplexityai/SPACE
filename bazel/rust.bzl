@@ -8,6 +8,10 @@ load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
+# Matches [workspace.package].version in Cargo.toml and version in MODULE.bazel
+# so targets without an explicit version attribute still receive CARGO_PKG_VERSION.
+_WORKSPACE_VERSION = "0.8.2"
+
 _LIBRARY_ROOTS = (
     "crates/l10_foundation/",
     "crates/l20_domain/",
@@ -113,6 +117,20 @@ rust_error_policy_test = rule(
     },
 )
 
+def _register_crate_sources():
+    if native.package_name().startswith("crates/") and not native.existing_rule("crate_sources"):
+        native.filegroup(
+            name = "crate_sources",
+            srcs = ["Cargo.toml"] + native.glob(
+                [
+                    "**/*.rs",
+                    "**/*.sql",
+                ],
+                allow_empty = True,
+            ),
+            visibility = ["//:__pkg__"],
+        )
+
 def _emit_error_policy_test(name, visibility, srcs):
     rust_error_policy_test(
         name = name + "_error_policy_test",
@@ -162,48 +180,66 @@ def _test_impl(name, visibility, **kwargs):
         **_with_manifest_dir(kwargs, "rustc_env")
     )
 
-space_rust_library = macro(
+_space_rust_library = macro(
     inherit_attrs = _rust_library,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
         "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
+        "version": attr.string(default = _WORKSPACE_VERSION),
     },
     implementation = _library_impl,
 )
 
-space_rust_binary = macro(
+_space_rust_binary = macro(
     inherit_attrs = _rust_binary,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
         "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
+        "version": attr.string(default = _WORKSPACE_VERSION),
     },
     implementation = _binary_impl,
 )
 
-space_rust_test = macro(
+_space_rust_test = macro(
     inherit_attrs = _rust_test,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
+        "version": attr.string(default = _WORKSPACE_VERSION),
     },
     implementation = _test_impl,
 )
 
+def space_rust_library(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_library(name = name, **kwargs)
+
+def space_rust_binary(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_binary(name = name, **kwargs)
+
+def space_rust_test(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_test(name = name, **kwargs)
+
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
 # rule, so it cannot supply inherit_attrs to a symbolic macro.
-def space_rust_proc_macro(name, srcs, visibility = None, **kwargs):
+def space_rust_proc_macro(name, srcs, visibility = None, version = _WORKSPACE_VERSION, **kwargs):
+    _register_crate_sources()
     _emit_error_policy_test(name, visibility, srcs)
     _rust_proc_macro(
         name = name,
         srcs = srcs,
+        version = version,
         visibility = visibility,
         **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 # @rules_rs//rs:cargo_build_script.bzl exports a Starlark wrapper function
 # rather than a rule, so it cannot supply inherit_attrs to a symbolic macro.
-def space_cargo_build_script(name, visibility = None, **kwargs):
+def space_cargo_build_script(name, visibility = None, version = _WORKSPACE_VERSION, **kwargs):
     _cargo_build_script(
         name = name,
+        version = version,
         visibility = visibility,
         **_with_manifest_dir(kwargs, "build_script_env")
     )

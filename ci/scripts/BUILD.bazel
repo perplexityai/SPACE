@@ -1,0 +1,161 @@
+# gazelle:ignore
+
+load("//bazel:sh_test.bzl", "space_sh_test")
+
+exports_files(
+    [
+        "check-kind-exclusions.py",
+        "check-sqlite-migrations-rollback-per-commit.sh",
+        "check-test-durations.py",
+        "ensure-uv.sh",
+        "install-tools.py",
+        "lib/test-deps.sh",
+        "lib/uv-run.sh",
+        "mirror-images.sh",
+        "package-cache.py",
+        "pull-ci-reuse.py",
+        "resolve-migration-base.sh",
+        "run-python-tests.sh",
+        "run-rust-checks.sh",
+        "run-space-bundle-builds.py",
+        "sccache-snapshot.py",
+        "tfswitch-lite.sh",
+    ],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+_SH_TEST_DATA = {
+    "test-background-step.sh": [
+        "background-step.sh",
+    ],
+    "test-check-migration-isolation-per-commit.sh": [
+        "check-migration-isolation-per-commit.sh",
+        "//scripts:check-postgres-migrations-isolated.sh",
+        "//scripts:lib/migration-base.sh",
+    ],
+    "test-check-needed.sh": [
+        "check-needed.sh",
+        "//:.github/workflows/common-ci.yml",
+        "//:.github/workflows/pull-ci.yml",
+        "//ci:check_scopes",
+    ],
+    "test-check-release-build-features.sh": [
+        "check-release-build-features.sh",
+        "//:rust-toolchain.toml",
+    ],
+    "test-ensure-uv.sh": [
+        "ensure-uv.sh",
+    ],
+    "test-fetch-release-asset.sh": [
+        "fetch-release-asset.sh",
+    ],
+    "test-guest-kernel-ci.sh": [
+        "lib/test-deps.sh",
+        "mirror-images.sh",
+        "//:firecracker_kernel",
+        "//ci:mirrored-images.txt",
+    ],
+    "test-guest-kernel-publish.sh": [
+        "run-guest-kernel-publish.sh",
+    ],
+    "test-kind-pull-needed.sh": [
+        "kind-pull-needed.sh",
+        "//ci:kind-console-paths.txt",
+        "//ci:kind-placement-paths.txt",
+        "//ci:kind-pull-paths.txt",
+    ],
+    "test-mirror-images.sh": [
+        "lib/test-deps.sh",
+        "mirror-images.sh",
+    ],
+    "test-order-archcheck-findings.sh": [
+        "order-archcheck-findings.sh",
+    ],
+    "test-resolve-migration-base.sh": [
+        "resolve-migration-base.sh",
+    ],
+    "test-run-rust-checks-cleanup.sh": [
+        "lib/rust-affected-crates.sh",
+        "lib/rust-side-checks.sh",
+        "lib/test-deps.sh",
+        "run-rust-checks.sh",
+    ],
+    "test-run-shell-tests.sh": [
+        "run-shell-tests.sh",
+    ],
+    "test-rust-affected-crates.sh": [
+        "lib/rust-affected-crates.sh",
+        "//ci:check-scopes/rust.skip",
+    ],
+    "test-rust-target-cache.sh": [
+        "rust-target-cache.sh",
+    ],
+    "test-rustc-parallel-front-end.sh": [
+        "rustc-parallel-front-end.sh",
+    ],
+    "test-setup-nextest-postgres.sh": [
+        "setup-nextest-postgres.sh",
+    ],
+    "test-shim-build-publish-targets.sh": [
+        "run-shim-build.sh",
+    ],
+    "test-uv-run.sh": [
+        "lib/uv-run.sh",
+    ],
+}
+
+_RUST_SH_TESTS = {
+    "test-check-release-build-features.sh": True,
+    "test-rust-affected-crates.sh": True,
+}
+
+_JQ_SH_TESTS = {
+    "test-guest-kernel-ci.sh": True,
+    "test-guest-kernel-publish.sh": True,
+    "test-mirror-images.sh": True,
+    "test-order-archcheck-findings.sh": True,
+}
+
+_ZSTD_SH_TESTS = {
+    "test-rust-target-cache.sh": True,
+}
+
+_PYTHON_SH_TESTS = {
+    "test-check-needed.sh": True,
+    "test-guest-kernel-publish.sh": True,
+    "test-rust-affected-crates.sh": True,
+    "test-uv-run.sh": True,
+}
+
+_MODERATE_SH_TESTS = {
+    "test-guest-kernel-ci.sh": True,
+    "test-setup-nextest-postgres.sh": True,
+}
+
+_EXTERNAL_SH_TESTS = {
+    "test-guest-kernel-publish.sh": True,
+}
+
+[
+    space_sh_test(
+        name = src.removesuffix(".sh").replace("-", "_"),
+        timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
+        src = src,
+        data = _SH_TEST_DATA[src],
+        system_tools = (
+            ["//bazel/system_tools:rust"] if src in _RUST_SH_TESTS else []
+        ) + (
+            ["//bazel/system_tools:jq"] if src in _JQ_SH_TESTS else []
+        ) + (
+            ["//bazel/system_tools:zstd"] if src in _ZSTD_SH_TESTS else []
+        ) + (
+            ["//bazel/system_tools:python3"] if src in _PYTHON_SH_TESTS else []
+        ),
+        tags = [
+            "external",
+            "local",
+            "no-remote",
+        ] if src in _EXTERNAL_SH_TESTS else [],
+    )
+    for src in sorted(glob(["test-*.sh"]))
+]

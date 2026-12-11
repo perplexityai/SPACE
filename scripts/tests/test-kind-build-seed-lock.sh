@@ -173,7 +173,7 @@ for dir in "${path_dirs[@]}"; do
     [[ -d "$dir" ]] || continue
     for entry in "$dir"/*; do
         name="${entry##*/}"
-        [[ "$name" != flock && -x "$entry" && ! -e "$tools/$name" ]] || continue
+        [[ "$name" != flock && -x "$entry" && ! -e "$tools/$name" && ! -L "$tools/$name" ]] || continue
         ln -s "$entry" "$tools/$name"
     done
 done

@@ -1,4 +1,7 @@
 exports_files(
-    ["rootfs-builder.sh"],
+    [
+        "Dockerfile",
+        "rootfs-builder.sh",
+    ],
     visibility = ["//visibility:public"],
 )

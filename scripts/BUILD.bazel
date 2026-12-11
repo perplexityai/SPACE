@@ -1,20 +1,54 @@
 load("//bazel:rust.bzl", "space_rust_binary")
+load("//bazel:sh_test.bzl", "space_sh_test")
 
 exports_files(
     [
+        "admin/prune_cluster_artifacts.py",
+        "benchmarks/bench-sbx-balloon-summary.py",
+        "benchmarks/bench-sbx-balloon.py",
+        "benchmarks/bench-sbx-balloon.sh",
+        "benchmarks/bench-sbx-xnode-summary.py",
+        "benchmarks/bench-sbx-xnode.py",
+        "benchmarks/sbx_bench_common.py",
         "bootstrap-templates.sh",
+        "build-runtime-supervisor.sh",
         "build/agent-bundle.py",
         "build/install-agent-bundle.py",
+        "bump_plugin_version.py",
+        "check-migration-versions.sh",
+        "check-postgres-migrations-isolated.sh",
+        "check-postgres-migrations-squawk.sh",
+        "check-sqlite-migrations-rollback.sh",
+        "check_postgres_partial_indexes.py",
+        "check_sqlite_migrations_rollback.py",
+        "disk-usage/reclaim-backed-btrfs-send-streams.py",
         "generate-env-contract.rs",
         "k8s/node-manager-init.sh",
         "k8s/node-manager-runtime-supervisor.sh",
         "k8s/sandbox-manager-start.sh",
         "k8s/stage-guest-kernel.sh",
+        "lib/migration-base.sh",
+        "lib/space-loop-devices.sh",
+        "lib/space-smoke-prereqs.sh",
+        "list-rollback-unsafe-migrations.sh",
+        "move_crates.py",
+        "netgtw/audit-reply-rules.py",
+        "netgtw/traffic/requirements.txt",
+        "seed-api-key.sh",
+        "source_guards/env_test_hook_boundary.py",
+        "source_guards/node_selector_extras_smoke.py",
+        "source_guards/observability_vendor_boundary.py",
+        "space-cluster-smoke.py",
         "space-db-bootstrap-roles-eks.sh",
         "space-db-bootstrap-roles.sh",
         "space-db-migrate.sh",
         "space-db-provision.sh",
+        "space-rollout-mng.py",
         "space-sbx-db-migrate.sh",
+        "split_rust_module.py",
+        "template_recipe_build_smoke.py",
+        "trace_fixture.py",
+        "trace_parity.py",
     ],
     visibility = ["//visibility:public"],
 )
@@ -26,4 +60,13 @@ space_rust_binary(
     crate_root = "generate-env-contract.rs",
     edition = "2024",
     visibility = ["//shim:__pkg__"],
+)
+
+space_sh_test(
+    name = "migration_versions_test",
+    src = "check-migration-versions.sh",
+    data = [
+        "lib/migration-base.sh",
+        "//:db_inputs",
+    ],
 )

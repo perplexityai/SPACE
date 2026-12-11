@@ -10,6 +10,11 @@ load(
     "windows_guest_genrule",
 )
 
+exports_files([
+    "pytest_main.py",
+    "requirements_test.txt",
+])
+
 alias(
     name = "protoc",
     actual = "@protoc_linux_x86_64//:bin/protoc",

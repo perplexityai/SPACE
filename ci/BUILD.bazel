@@ -1,4 +1,21 @@
 exports_files(
-    ["guest-update-required-since"],
+    [
+        "Dockerfile.ci",
+        "check-scopes/rust.skip",
+        "guest-update-required-since",
+        "kind-console-paths.txt",
+        "kind-direct-known-failures.txt",
+        "kind-placement-paths.txt",
+        "kind-pull-paths.txt",
+        "mirrored-images.txt",
+        "runtime-capabilities.json",
+        "space-helm-release-images.json",
+    ],
     visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "check_scopes",
+    srcs = glob(["check-scopes/**"]),
+    visibility = ["//ci/scripts:__pkg__"],
 )

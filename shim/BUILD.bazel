@@ -22,6 +22,11 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+exports_files(
+    ["identity.go"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
 go_library(
     name = "shim_lib",
     srcs = [

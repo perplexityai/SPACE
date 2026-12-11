@@ -548,3 +548,8 @@ space_rust_binary(
         "@crates//:tar-0.4.46",
     ],
 )
+
+exports_files(
+    ["scripts/build-seed.sh"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
