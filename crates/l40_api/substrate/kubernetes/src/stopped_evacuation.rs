@@ -19,8 +19,30 @@ use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodName;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
+use pplx_space_sandbox_store::k8s_executions::stopped_evacuation::StoppedEvacuationUpgradeGuard;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_substrate::SubstrateError;
+
+#[derive(Debug)]
+pub enum LeftoverPodRemoval {
+    Gone,
+    PodDeleting,
+    Skipped,
+    Failed {
+        error: SubstrateError,
+        in_flight: bool,
+    },
+}
+
+impl LeftoverPodRemoval {
+    fn into_result(self) -> Result<bool, SubstrateError> {
+        match self {
+            Self::Gone => Ok(true),
+            Self::PodDeleting | Self::Skipped => Ok(false),
+            Self::Failed { error, .. } => Err(error),
+        }
+    }
+}
 
 /// Open, or resume, a stopped evacuation unless a stay-stopped runtime
 /// upgrade still holds a live lease on the sandbox's execution
@@ -49,6 +71,16 @@ pub async fn leftover_stopped_upgrade(
     sandbox_id: SandboxId,
 ) -> Result<Option<LeftoverStoppedUpgrade>, SubstrateError> {
     K8sStore::leftover_stopped_upgrade_in(pool, sandbox_id).await
+}
+
+/// Re-verify and renew `leftover`'s live reservation under the sandbox lock.
+pub async fn refresh_stopped_upgrade_reservation(
+    pool: &Db,
+    sandbox_id: SandboxId,
+    drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+    leftover: &LeftoverStoppedUpgrade,
+) -> Result<bool, SubstrateError> {
+    K8sStore::refresh_stopped_upgrade_reservation_in(pool, sandbox_id, drain_guard, leftover).await
 }
 
 impl KubernetesSubstrate {
@@ -94,17 +126,25 @@ impl KubernetesSubstrate {
             lease_live: true,
             ..leftover
         };
-        let settled = self
-            .remove_leftover_upgrade_pod(sandbox_id, &reserved_leftover)
+        let removal = self
+            .remove_leftover_upgrade_pod_for_drain(sandbox_id, &reserved_leftover, None)
             .await;
-        self.store
-            .expire_activation_attempt_best_effort(
-                sandbox_id,
-                reserved_leftover.generation,
-                reserved,
-            )
-            .await;
-        settled
+        if !matches!(
+            removal,
+            LeftoverPodRemoval::Failed {
+                in_flight: true,
+                ..
+            }
+        ) {
+            self.store
+                .expire_activation_attempt_best_effort(
+                    sandbox_id,
+                    reserved_leftover.generation,
+                    reserved,
+                )
+                .await;
+        }
+        removal.into_result()
     }
 
     /// Delete the pod `leftover`'s upgrade placed, and answer whether it's
@@ -128,6 +168,46 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         leftover: &LeftoverStoppedUpgrade,
     ) -> Result<bool, SubstrateError> {
+        self.remove_leftover_upgrade_pod_for_drain(sandbox_id, leftover, None)
+            .await
+            .into_result()
+    }
+
+    pub async fn remove_leftover_upgrade_pod_for_drain(
+        &self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+    ) -> LeftoverPodRemoval {
+        self.remove_leftover_upgrade_pod_inner(sandbox_id, leftover, drain_guard, false)
+            .await
+            .unwrap_or_else(|error| LeftoverPodRemoval::Failed {
+                error,
+                in_flight: false,
+            })
+    }
+
+    /// Test-only entry point for `tests/leftover_upgrade_pod.rs`, which scripts
+    /// only the Kubernetes API against a lazy, unbacked Postgres pool; the DB
+    /// reservation refresh path is covered in `tests/stopped_runtime_upgrade/claims.rs`.
+    #[cfg(test)]
+    pub(crate) async fn remove_leftover_upgrade_pod_without_refresh(
+        &self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+    ) -> Result<bool, SubstrateError> {
+        self.remove_leftover_upgrade_pod_inner(sandbox_id, leftover, None, true)
+            .await?
+            .into_result()
+    }
+
+    async fn remove_leftover_upgrade_pod_inner(
+        &self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+        skip_refresh: bool,
+    ) -> Result<LeftoverPodRemoval, SubstrateError> {
         let name = PodName::parse(&leftover.pod_name).map_err(|error| SubstrateError::Failed {
             message: format!(
                 "the runtime upgrade's execution names an invalid pod {:?} ({error})",
@@ -153,27 +233,54 @@ impl KubernetesSubstrate {
                 })?,
         };
         let Some(pod) = pod.filter(|pod| is_upgrades(pod)) else {
-            return self.abandon_leftover_upgrade(sandbox_id, leftover).await;
+            return self
+                .abandon_leftover_upgrade(sandbox_id, leftover, drain_guard)
+                .await;
         };
         if !pod.is_deleting()
             && let Some(uid) = pod.pod_uid()
         {
-            match delete_sandbox_pod_fenced(&self.k8s, &name, &uid, None).await {
-                Ok(
+            if !skip_refresh
+                && !self
+                    .refresh_reservation(sandbox_id, leftover, drain_guard)
+                    .await?
+            {
+                return Ok(LeftoverPodRemoval::Skipped);
+            }
+            match tokio::time::timeout(
+                POD_DELETE_TIMEOUT,
+                delete_sandbox_pod_fenced(&self.k8s, &name, &uid, None),
+            )
+            .await
+            {
+                Ok(Ok(
                     FencedPodDeleteOutcome::Deleted
                     | FencedPodDeleteOutcome::NotFound
                     | FencedPodDeleteOutcome::PreconditionFailed,
-                ) => {}
-                Err(error) => {
-                    return Err(SubstrateError::Unavailable {
-                        message: format!(
-                            "failed to delete the runtime upgrade's pod {name}: {error}; retry"
-                        ),
+                )) => {}
+                Ok(Err(error)) => {
+                    return Ok(LeftoverPodRemoval::Failed {
+                        error: SubstrateError::Unavailable {
+                            message: format!(
+                                "failed to delete the runtime upgrade's pod {name}: {error}; retry"
+                            ),
+                        },
+                        in_flight: true,
+                    });
+                }
+                Err(_elapsed) => {
+                    return Ok(LeftoverPodRemoval::Failed {
+                        error: SubstrateError::Unavailable {
+                            message: format!(
+                                "deleting the runtime upgrade's pod {name} timed out after {POD_DELETE_TIMEOUT:?}; retry"
+                            ),
+                        },
+                        in_flight: true,
                     });
                 }
             }
         }
-        Ok(false)
+        Ok(LeftoverPodRemoval::PodDeleting)
     }
 
     /// Abandon `leftover`'s operation on the node its pod runs its create on,
@@ -193,21 +300,20 @@ impl KubernetesSubstrate {
     /// Nothing here remembers the refusal: every call asks the node again,
     /// so after a repair the next activation or drain re-placement that
     /// enqueues the owed backup goes through. A caller that remembers it asks
-    /// again only by its own rules. The cluster controller's node drain asks
-    /// once per sandbox and operation for the life of its process
-    /// (`refused_upgrade_abandon` in
+    /// again only by its own rules. The cluster controller's node drain caches
+    /// a refusal per sandbox and operation (`stopped_upgrade_waits` in
     /// `crates/l40_api/cluster/controller/server/src/node_drain/store.rs`),
-    /// so a repair reaches the drain only after the controller's process
-    /// restarts (a replica that loses its leadership lease exits, so a
-    /// leadership change is one) or a new operation on the sandbox, and the
-    /// sandbox holds the node until then. Deleting the sandbox releases the node once the delete
+    /// expiring entries left idle for an hour; while the drain keeps checking
+    /// the resident, a repair reaches it on a controller restart or a new
+    /// operation. Deleting the sandbox releases the node once the delete
     /// completes: a `deleting` row still counts as resident
     /// (`NON_RESIDENT_LIFECYCLES` in `crates/l30_storage/sandbox/residency/src/lib.rs`).
     async fn abandon_leftover_upgrade(
         &self,
         sandbox_id: SandboxId,
         leftover: &LeftoverStoppedUpgrade,
-    ) -> Result<bool, SubstrateError> {
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+    ) -> Result<LeftoverPodRemoval, SubstrateError> {
         let unavailable = |reason: String| SubstrateError::Unavailable {
             message: format!(
                 "sandbox {sandbox_id}'s runtime upgrade {} isn't abandoned on its node: \
@@ -224,6 +330,12 @@ impl KubernetesSubstrate {
             .node_worker_client(node_name)
             .await
             .map_err(unavailable)?;
+        if !self
+            .refresh_reservation(sandbox_id, leftover, drain_guard)
+            .await?
+        {
+            return Ok(LeftoverPodRemoval::Skipped);
+        }
         let request = pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest {
             sandbox_id: sandbox_id.to_string(),
             operation_id: leftover.operation_id.to_string(),
@@ -234,7 +346,7 @@ impl KubernetesSubstrate {
         )
         .await
         {
-            Ok(Ok(_)) => Ok(true),
+            Ok(Ok(_)) => Ok(LeftoverPodRemoval::Gone),
             // Sandbox-manager answers `InvalidArgument` for an operation it
             // records for another sandbox, or a request whose ids don't
             // parse. No retry changes either, so retrying would hold the
@@ -250,14 +362,35 @@ impl KubernetesSubstrate {
                     ),
                 })
             }
-            Ok(Err(status)) => Err(unavailable(format!("node-api at {addr} answered {status}"))),
-            Err(_elapsed) => Err(unavailable(format!(
-                "node-api at {addr} didn't answer within {ABANDON_TIMEOUT:?}"
-            ))),
+            Ok(Err(status)) => Ok(LeftoverPodRemoval::Failed {
+                error: unavailable(format!("node-api at {addr} answered {status}")),
+                in_flight: true,
+            }),
+            Err(_elapsed) => Ok(LeftoverPodRemoval::Failed {
+                error: unavailable(format!(
+                    "node-api at {addr} didn't answer within {ABANDON_TIMEOUT:?}"
+                )),
+                in_flight: true,
+            }),
         }
+    }
+
+    async fn refresh_reservation(
+        &self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+    ) -> Result<bool, SubstrateError> {
+        self.store
+            .refresh_stopped_upgrade_reservation(sandbox_id, drain_guard, leftover)
+            .await
     }
 }
 
-/// How long [`KubernetesSubstrate::abandon_leftover_upgrade`] waits for the
-/// node: past sandbox-manager's own wait for the sandbox's upgrade lock.
-const ABANDON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bounds on the Kubernetes delete and node abandon inside a refreshed 300 s lease.
+const POD_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ABANDON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+const _: () = assert!(
+    pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()
+        > POD_DELETE_TIMEOUT.as_secs() + ABANDON_TIMEOUT.as_secs()
+);

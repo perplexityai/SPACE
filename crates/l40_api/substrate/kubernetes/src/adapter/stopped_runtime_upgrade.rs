@@ -432,6 +432,7 @@ impl KubernetesSubstrate {
                 leftover.operation_id == recorded.operation_id
                     && leftover.generation == generation
                     && leftover.activation_attempt_id == reserved
+                    && leftover.lease_live
             })
             .ok_or_else(|| SubstrateError::Unavailable {
                 message: reason(

@@ -57,6 +57,7 @@ pplx-space-bearer-token = { workspace = true }
 pplx-space-byte-size = { workspace = true }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
+pplx-space-durations = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
@@ -118,7 +119,6 @@ pplx-space-content-digest = { workspace = true }
 pplx-space-cpu-arch = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
-pplx-space-durations = { workspace = true }
 pplx-space-internal-api-server = { workspace = true }
 pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
 pplx-space-node-api-sim = { workspace = true }

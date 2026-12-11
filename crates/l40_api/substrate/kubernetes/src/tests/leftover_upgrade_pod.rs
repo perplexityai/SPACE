@@ -1,4 +1,4 @@
-//! [`KubernetesSubstrate::remove_leftover_upgrade_pod`] against a scripted
+//! [`KubernetesSubstrate::remove_leftover_upgrade_pod_without_refresh`] against a scripted
 //! Kubernetes API: which pod at the execution's name is the upgrade's, when
 //! it's deleted, and when it counts as gone.
 
@@ -154,7 +154,7 @@ async fn a_leftover_upgrade_pod_is_deleted_and_gone_only_when_its_the_upgrades(
     });
 
     let removed = substrate
-        .remove_leftover_upgrade_pod(SandboxId::new(), &leftover(recorded))
+        .remove_leftover_upgrade_pod_without_refresh(SandboxId::new(), &leftover(recorded))
         .await;
 
     match (expect, &removed) {
@@ -188,7 +188,7 @@ async fn a_leftover_upgrade_pod_is_read_from_the_reflector_or_else_the_api() {
     );
     assert!(
         !cached
-            .remove_leftover_upgrade_pod(SandboxId::new(), &leftover(true))
+            .remove_leftover_upgrade_pod_without_refresh(SandboxId::new(), &leftover(true))
             .await
             .unwrap(),
         "the cached pod isn't gone"
@@ -203,7 +203,7 @@ async fn a_leftover_upgrade_pod_is_read_from_the_reflector_or_else_the_api() {
     );
     assert!(
         !uncached
-            .remove_leftover_upgrade_pod(SandboxId::new(), &leftover(true))
+            .remove_leftover_upgrade_pod_without_refresh(SandboxId::new(), &leftover(true))
             .await
             .unwrap(),
         "a pod only the API has isn't gone"
@@ -220,7 +220,7 @@ async fn a_leftover_upgrade_pod_is_read_from_the_reflector_or_else_the_api() {
     );
     assert!(
         !stale_cache
-            .remove_leftover_upgrade_pod(SandboxId::new(), &leftover(true))
+            .remove_leftover_upgrade_pod_without_refresh(SandboxId::new(), &leftover(true))
             .await
             .unwrap()
     );

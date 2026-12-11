@@ -1580,8 +1580,8 @@ use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
 pub use stopped_evacuation::{
-    LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
-    open_stopped_evacuation,
+    LeftoverPodRemoval, LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
+    open_stopped_evacuation, refresh_stopped_upgrade_reservation,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{

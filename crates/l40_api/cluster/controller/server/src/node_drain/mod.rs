@@ -4016,6 +4016,25 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                      user's work"
                 );
             }
+            Ok(StoppedEvacuationOutcome::UpgradeAbandonRefused {
+                operation_id,
+                reason,
+                newly_refused,
+            }) => {
+                node_drain_metrics::stopped_evacuation(&node_label, "upgrade_abandon_refused");
+                if newly_refused {
+                    tracing::warn!(
+                        %node_id, %sandbox_id, %operation_id, %reason,
+                        "node_drain: node refused to abandon unfinished runtime upgrade; \
+                         node stays held until repaired + controller restarted, or sandbox reaches `deleted`"
+                    );
+                } else {
+                    tracing::debug!(
+                        %node_id, %sandbox_id, %operation_id,
+                        "node_drain: cached upgrade-abandon refusal still holding node"
+                    );
+                }
+            }
             Ok(StoppedEvacuationOutcome::Deferred { reason }) => {
                 node_drain_metrics::stopped_evacuation(&node_label, "deferred");
                 // `debug`, like the refusal: some deferrals repeat every tick
