@@ -109,9 +109,15 @@ CUSTOM_HARNESS_RUST_TESTS = [
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
 ]
 
-# Per-target extra CLI args for custom-harness test binaries (matching their
-# `args = [...]` in BUILD.bazel).
+# Per-target extra CLI args for staged Rust test binaries.
 RUST_TEST_EXTRA_ARGS = {
+    "//crates/l40_api/spaced/guest/execution:unit_test": [
+        # `StalledPlacement` tests intentionally block a forked child between
+        # fork() and exec(), so running tests concurrently inside one libtest
+        # process lets that child inherit sibling tests' O_CLOEXEC pipe FDs and
+        # suppress POLLHUP in `slow_output_delivery_preserves_descendant_with_closed_output`.
+        "--test-threads=1",
+    ],
     "//crates/l40_api/spaced/guest/server:integration_worker_telemetry": [
         "--include-ignored",
     ],

@@ -271,7 +271,11 @@ def run_one_test(
         argv.extend(extra_args)
     else:
         argv.append("--include-ignored")
-        if test_threads is not None:
+        has_explicit_test_threads = any(
+            arg == "--test-threads" or arg.startswith("--test-threads=")
+            for arg in extra_args
+        )
+        if test_threads is not None and not has_explicit_test_threads:
             argv.append(f"--test-threads={test_threads}")
         if selected_cases is not None:
             argv.append("--exact")
