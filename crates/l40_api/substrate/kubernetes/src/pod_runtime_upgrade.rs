@@ -868,18 +868,23 @@ impl KubernetesSubstrate {
             .await_pod_runtime_upgrade(sandbox_id, pod_name, wait, upgrade, deadline)
             .await
             .map_err(PodUpgradeFailure::MayStillRun)?;
+        // Only start-target upgrades write activation dispatch rows; stay-stopped
+        // upgrades never touch the dispatch ledger.
         // For a restore, keep `PodRefused` unsettled until node reconciliation
         // publishes `'stopped'` on the worker that now holds the upgraded disk;
         // a stopped start's disk is already bound to that node so its retry
         // places a new pod there. Carried upgrades read from pod annotations
         // don't populate `checkpoint_id`, so confirm from the persisted row.
-        let keep_unsettled = if matches!(outcome, PodUpgradeOutcome::PodRefused { .. }) {
+        let uses_dispatch_ledger = upgrade.target_state == PodRuntimeUpgradeTargetState::Started;
+        let keep_unsettled = if uses_dispatch_ledger
+            && matches!(outcome, PodUpgradeOutcome::PodRefused { .. })
+        {
             if upgrade.checkpoint_id.is_some() || upgrade.checkpoint_local_artifact_id.is_some() {
                 true
             } else {
                 self.dispatch_row(sandbox_id)
                     .await
-                    .map_err(PodUpgradeFailure::MayStillRun)?
+                    .map_err(PodUpgradeFailure::LedgerSettlementFailed)?
                     .is_some_and(|row| {
                         row.operation_id == upgrade.operation_id && row.checkpoint_id.is_some()
                     })
@@ -887,7 +892,8 @@ impl KubernetesSubstrate {
         } else {
             false
         };
-        if !keep_unsettled
+        if uses_dispatch_ledger
+            && !keep_unsettled
             && let Some(uid) = observed_attempt_uid.as_deref()
             && let Ok(id) =
                 pplx_space_sandbox_store::runtime_upgrade_dispatches::RuntimeUpgradeAttemptId::new(

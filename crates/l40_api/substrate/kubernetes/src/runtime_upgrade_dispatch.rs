@@ -256,10 +256,21 @@ impl KubernetesSubstrate {
         Ok(obs.unwrap_or_else(Obs::Unknown))
     }
 
-    pub(super) async fn fence_dispatched_runtime_upgrade_for_delete(&self, sbx: Id) -> SubRes<()> {
+    pub(super) async fn fence_dispatched_runtime_upgrade_for_delete(
+        &self,
+        sbx: Id,
+        fenced_generation: Option<i64>,
+    ) -> SubRes<()> {
         let Some(row) = self.dispatch_row(sbx).await?.filter(|r| !r.is_settled()) else {
             return Ok(());
         };
+        if let Some(expected) = fenced_generation
+            && row.execution_generation.map(i64::from) != Some(expected)
+        {
+            return Err(not_admitted(format!(
+                "sandbox {sbx} upgrade dispatch belongs to another generation"
+            )));
+        }
         let op_id = row.operation_id;
         if let Some(name) = self.worker_k8s_name(row.node_id).await? {
             let b = &self.budgets;
@@ -293,8 +304,12 @@ impl KubernetesSubstrate {
         }
         let bump = Fence::bump_for(&row);
         let ok = self.settle_dispatch(sbx, op_id, bump).await?;
-        let cur = self.dispatch_row(sbx).await?;
-        if !ok && cur.is_some_and(|c| !c.is_settled()) {
+        if !ok
+            && self
+                .dispatch_row(sbx)
+                .await?
+                .is_some_and(|c| !c.is_settled())
+        {
             return Err(not_admitted(format!("sandbox {sbx} upgrade changed")));
         }
         Ok(())

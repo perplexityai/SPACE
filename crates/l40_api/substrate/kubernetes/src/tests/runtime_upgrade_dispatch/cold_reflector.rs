@@ -200,6 +200,22 @@ async fn portable_upgrade_pins_worker_and_delete_fences() -> TestRes {
     );
     sqlx::query(q).bind(sbx).execute(&db.pool).await?;
 
+    let mismatched = sub
+        .fence_dispatched_runtime_upgrade_for_delete(sbx, Some(99))
+        .await;
+    assert!(matches!(
+        mismatched,
+        Err(SubErr::NodeDeleteNotAdmitted { .. })
+    ));
+    assert!(
+        cluster.node.abandon_calls.lock().unwrap().is_empty()
+            && cluster
+                .worker
+                .received("WorkerApi/DeleteSandbox")
+                .is_empty()
+            && !row_of(&db.pool, sbx).await?.is_settled()
+    );
+
     *cluster.node.abandon_error.lock().unwrap() = Some(tonic::Code::Unavailable);
     let del_err = sub.delete_execution(sbx).await;
     assert!(matches!(del_err, Err(SubErr::NodeDeleteNotAdmitted { .. })));

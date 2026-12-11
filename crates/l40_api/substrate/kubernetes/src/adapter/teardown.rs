@@ -1037,8 +1037,11 @@ impl KubernetesSubstrate {
         }
 
         if mode.sends_sandbox_delete() {
-            self.fence_dispatched_runtime_upgrade_for_delete(sandbox_id)
-                .await?;
+            self.fence_dispatched_runtime_upgrade_for_delete(
+                sandbox_id,
+                fenced.as_ref().map(|f| f.generation),
+            )
+            .await?;
         }
 
         let placement_clock = if mode.preserves_placement_freshness() {
