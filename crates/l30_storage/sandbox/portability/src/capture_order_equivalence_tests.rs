@@ -208,30 +208,36 @@ async fn capture_order_new_predicates_decide_representative_histories() -> TestR
     let fr = super::failed_repair_capture_revert_eligibility("s");
     let rpr = super::restore_retry_pinnable_revert_snapshot_exists("s");
     let rsr = super::restore_retry_suspended_revert_capture_exists("s");
+    let rpp = super::restore_pinnable_pre_claim_capture_exists("s");
+    let csc = super::current_suspend_capture_is_restore_source("s");
+    let fwa = super::restore_revert_forfeits_window_agreed("s", false);
+    let fwr = super::restore_revert_forfeits_window_agreed("s", true);
     let sb_cs: &[(&str, String, &str)] = &[
-        sb_c!(pre_claim_restore_order_unordered, "000110000111000"),
-        sb_c!(restore_retry_source_capture_exists, "010011011000000"),
-        sb_c!(restore_pinnable_pre_claim_capture_exists, "000100000111000"),
-        sb_c!(restoring_row_accepts_operator_pin, "000100000000000"),
-        ("ret_pin_rev", rpr, "000100000100000"),
-        ("ret_sus_rev", rsr, "010001010000000"),
-        sb_c!(restore_revert_forfeits_source_window, "000010001011000"),
-        sb_c!(current_suspend_capture_is_restore_source, "111001110011111"),
-        sb_c!(pinned_capture_is_restore_source, "101111111111111"),
-        sb_c!(fresh_ready_capture_exists, "110001110011111"),
-        sb_c!(latest_full_capture_ready, "111001110011111"),
-        sb_c!(newest_full_capture_unambiguous, "110001110011111"),
-        sb_c!(newest_suspend_capture_activity_current, "010001100011101"),
-        sb_c!(newest_suspend_capture_current, "010000100011101"),
-        sb_c!(exact_marker_capture_backup_current, "000001000000100"),
-        ("fin_eligible", fin.eligible, "010000101011101"),
-        ("fin_clear", fin.clear_marker, "010001010000000"),
-        ("started_revert", st.eligible, "010000100011101"),
-        ("started_clear", st.clear_marker, "010001010000000"),
-        ("missing_pod", mp.eligible, "110000100011111"),
-        ("missing_clear", mp.clear_marker, "010001010000000"),
-        ("orphan_revert", orp.eligible, "010001100011101"),
-        ("failed_repair", fr.eligible, "010001100011101"),
+        sb_c!(pre_claim_restore_order_unordered, "0001100001110000"),
+        sb_c!(restore_retry_source_capture_exists, "0100110110000000"),
+        ("ret_pin_pre", rpp, "0001000001110000"),
+        sb_c!(restoring_row_accepts_operator_pin, "0001000000000000"),
+        ("ret_pin_rev", rpr, "0001000001000000"),
+        ("ret_sus_rev", rsr, "0100010100000000"),
+        sb_c!(restore_revert_forfeits_source_window, "0000100010110000"),
+        ("fwa", fwa, "1111100011110001"),
+        ("fwr", fwr, "1111100011110001"),
+        ("cur_sus_src", csc, "1110011100111111"),
+        sb_c!(pinned_capture_is_restore_source, "1011111111111111"),
+        sb_c!(fresh_ready_capture_exists, "1100011100111110"),
+        sb_c!(latest_full_capture_ready, "1110011100111111"),
+        sb_c!(newest_full_capture_unambiguous, "1100011100111110"),
+        sb_c!(newest_suspend_capture_activity_current, "0100011000111010"),
+        sb_c!(newest_suspend_capture_current, "0100001000111010"),
+        sb_c!(exact_marker_capture_backup_current, "0000010000001000"),
+        ("fin_eligible", fin.eligible, "0100001010111010"),
+        ("fin_clear", fin.clear_marker, "0100010100000000"),
+        ("started_revert", st.eligible, "0100001000111010"),
+        ("started_clear", st.clear_marker, "0100010100000000"),
+        ("missing_pod", mp.eligible, "1100001000111110"),
+        ("missing_clear", mp.clear_marker, "0100010100000000"),
+        ("orphan_revert", orp.eligible, "0100011000111010"),
+        ("failed_repair", fr.eligible, "0100011000111010"),
     ];
     let sb_t = format!("s.network_policy_generation) FROM {SB_FROM}");
     assert_bits(pool, &sb_t, sb_cs, &sb).await?;
@@ -244,13 +250,13 @@ async fn capture_order_new_predicates_decide_representative_histories() -> TestR
     let ps = super::pinnable_suspend_capture("s", "sn");
     let sl = super::snapshot_is_live_capture_restore_source("s", "sn");
     let sn_cs: &[BitCase<'_>] = &[
-        ("susp_cur", ss, "00000100000000000000000000000000000100001"),
-        ("node_held", nh, "01000100000000010110100000100001000110101"),
-        ("pin_sus", ps, "01000111110001010111111000100001000110101"),
-        ("pin_pre", pp, "00001000111101000101011001000010000000000"),
-        ("live_src", sl, "01001001111111011111111100111001101110101"),
-        ("quar_rec", qr, "00000100010001010000100000100001000100001"),
-        ("pre_quar", pq, "00000100000001010000000000100001000100001"),
+        ("sus", ss, "0000010000000000000000000000000000010000110"),
+        ("nhd", nh, "0100010000000001011010000010000100011010110"),
+        ("pin_sus", ps, "0100011111000101011111100010000100011010110"),
+        ("pin_pre", pp, "0000100011110100010101100100001000000000000"),
+        ("lvs", sl, "0100100111111101111111110011100110111010110"),
+        ("qrc", qr, "0000010001000101000010000010000100010000100"),
+        ("pqr", pq, "0000010000000101000000000010000100010000100"),
     ];
     assert_bits(pool, &format!("sn.size_bytes) FROM {SN_FROM}"), sn_cs, &sb).await
 }
@@ -341,11 +347,11 @@ async fn insert_decision_cases(pool: &PgPool) -> TestResult<Vec<Uuid>> {
            (4, space_uuid_v7(), 'restoring', FALSE, -20, -10, NULL, FALSE), (5, space_uuid_v7(), 'restoring', TRUE, -15, -10, NULL, FALSE), (6, space_uuid_v7(), 'restoring', FALSE, -20, -10, NULL, TRUE), \
            (7, space_uuid_v7(), 'suspended', TRUE, -30, -25, NULL, FALSE), (8, space_uuid_v7(), 'started', TRUE, -30, -15, -12, TRUE), (9, space_uuid_v7(), 'started', TRUE, -30, -15, NULL, FALSE), (10, space_uuid_v7(), 'suspended', TRUE, -30, -5, NULL, FALSE), \
            (11, space_uuid_v7(), 'suspended', TRUE, -30, -20, NULL, FALSE), (12, space_uuid_v7(), 'suspended', TRUE, -30, -20, NULL, FALSE), (13, space_uuid_v7(), 'started', TRUE, -30, -15, -12, TRUE), \
-           (14, space_uuid_v7(), 'started', TRUE, -30, -15, -14, FALSE), (15, space_uuid_v7(), 'started', TRUE, -30, -15, -14, FALSE)), \
+           (14, space_uuid_v7(), 'started', TRUE, -30, -15, -14, FALSE), (15, space_uuid_v7(), 'started', TRUE, -30, -15, -14, FALSE), (16, space_uuid_v7(), 'suspended', TRUE, -8, -15, -9, FALSE)), \
          ins_sb AS (INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, active_node_id, target_node_id, placement_changed_at, lifecycle_changed_at, last_command_at, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, network_policy_generation) \
            SELECT s.id, $2, $3, s.lc, 'unplaced', 'k8s', CASE WHEN s.on_node THEN $1::UUID END, $1::UUID, NOW() + s.pm * INTERVAL '1 minute', NOW() + s.lcm * INTERVAL '1 minute', CASE WHEN s.cmdm IS NOT NULL THEN NOW() + s.cmdm * INTERVAL '1 minute' END, CASE WHEN s.pin_a1 THEN arts.arr[1] END, CASE WHEN s.pin_a1 THEN 'full' END, CASE WHEN s.pin_a1 THEN 'suspend' END, s.k FROM sb_spec s CROSS JOIN arts RETURNING id), \
          sn_spec(slot, k, sid, st, m, g, art_ix, orig, has_loc) AS (VALUES \
-           (1::BIGINT, 1::BIGINT, space_uuid_v7(), 'ready', -12, 2::BIGINT, 1, 'suspend', TRUE), (2, 1, space_uuid_v7(), 'ready', -10, 2, 2, 'suspend', TRUE), (3, 1, space_uuid_v7(), 'ready', -5, NULL::BIGINT, 3, 'snapshot', TRUE), \
+           (1::BIGINT, 1::BIGINT, space_uuid_v7(), 'ready', -12, 2::BIGINT, 1::INT, 'suspend', TRUE), (2, 1, space_uuid_v7(), 'ready', -10, 2, 2, 'suspend', TRUE), (3, 1, space_uuid_v7(), 'ready', -5, NULL::BIGINT, 3, 'snapshot', TRUE), \
            (4, 1, space_uuid_v7(), 'ready', -4, 1, 4, 'suspend', TRUE), (5, 2, space_uuid_v7(), 'ready', -25, 1, 1, 'suspend', TRUE), (6, 2, space_uuid_v7(), 'ready', -10, 2, 2, 'suspend', TRUE), \
            (7, 3, space_uuid_v7(), 'ready', -10, 2, 1, 'suspend', TRUE), (8, 3, space_uuid_v7(), 'ready', -10, 2, 2, 'suspend', TRUE), (9, 4, space_uuid_v7(), 'ready', -18, 1, 1, 'suspend', TRUE), \
            (10, 4, space_uuid_v7(), 'ready', -14, NULL, 2, 'suspend', TRUE), (11, 5, space_uuid_v7(), 'ready', -18, NULL, 1, 'suspend', TRUE), (12, 5, space_uuid_v7(), 'ready', -12, 2, 2, 'suspend', TRUE), \
@@ -358,12 +364,13 @@ async fn insert_decision_cases(pool: &PgPool) -> TestResult<Vec<Uuid>> {
            (30, 12, space_uuid_v7(), 'failed', -28, 1, 1, 'suspend', FALSE), (31, 12, space_uuid_v7(), 'ready', -24, NULL, 2, 'suspend', TRUE), (32, 12, space_uuid_v7(), 'ready', -18, 3, 3, 'suspend', TRUE), \
            (33, 12, space_uuid_v7(), 'failed', -14, 2, 4, 'suspend', FALSE), (34, 12, space_uuid_v7(), 'ready', -12, NULL, 4, 'suspend', TRUE), (35, 12, space_uuid_v7(), 'ready', -11, NULL, 4, 'suspend', TRUE), \
            (36, 13, space_uuid_v7(), 'ready', -10, 1, 1, 'suspend', TRUE), (37, 14, space_uuid_v7(), 'ready', -12, 1, 1, 'suspend', TRUE), (38, 14, space_uuid_v7(), 'ready', -10, NULL, 2, 'snapshot', TRUE), \
-           (39, 14, space_uuid_v7(), 'ready', -5, 1, 1, 'suspend', TRUE), (40, 15, space_uuid_v7(), 'ready', -12, NULL, 2, 'snapshot', TRUE), (41, 15, space_uuid_v7(), 'ready', -10, 1, 1, 'suspend', TRUE)), \
+           (39, 14, space_uuid_v7(), 'ready', -5, 1, 1, 'suspend', TRUE), (40, 15, space_uuid_v7(), 'ready', -12, NULL, 2, 'snapshot', TRUE), (41, 15, space_uuid_v7(), 'ready', -10, 1, 1, 'suspend', TRUE), \
+           (42, 16, space_uuid_v7(), 'ready', -10, 2, 1, 'suspend', TRUE), (43, 16, space_uuid_v7(), 'ready', -10, 2, NULL::INT, 'fork', TRUE)), \
          ins_sn AS (INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, generation, local_artifact_id, artifact_kind, artifact_origin, artifact_snapshot_name, source_node_id, size_bytes) \
-           SELECT sn.sid, sb.id, 'full', sn.st, NOW() + sn.m * INTERVAL '1 minute', sn.g, arts.arr[sn.art_ix], 'full', sn.orig, CASE WHEN sn.orig = 'snapshot' THEN 'named' END, $1::UUID, sn.slot FROM sn_spec sn JOIN sb_spec sb ON sb.k = sn.k CROSS JOIN arts), \
+           SELECT sn.sid, sb.id, 'full', sn.st, NOW() + sn.m * INTERVAL '1 minute', sn.g, arts.arr[sn.art_ix], CASE WHEN sn.orig IS NOT NULL THEN 'full' END, sn.orig, CASE WHEN sn.orig = 'snapshot' THEN 'named' END, $1::UUID, sn.slot FROM sn_spec sn JOIN sb_spec sb ON sb.k = sn.k CROSS JOIN arts), \
          ins_loc AS (INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string) SELECT space_uuid_v7(), sid, 's3://space-test/durable' FROM sn_spec WHERE has_loc), \
          ins_ex AS (INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip, created_at) \
-           SELECT sb.id, ex.g, 'decision-' || space_uuid_v7(), 'default', ex.act, ex.ip, NOW() + ex.cm * INTERVAL '1 minute' FROM sb_spec sb JOIN (VALUES (1::BIGINT, 2::BIGINT, TRUE, NULL::INET, -16), (2, 2, TRUE, NULL::INET, -16), (3, 2, TRUE, NULL::INET, -16), (4, 1, FALSE, NULL::INET, -25), (5, 2, TRUE, '10.0.0.2'::INET, -25), (7, 2, FALSE, NULL::INET, -25), (8, 1, TRUE, NULL::INET, -15), (9, 1, TRUE, NULL::INET, -25), (10, 1, FALSE, NULL::INET, -25), (10, 3, FALSE, NULL::INET, -12), (11, 1, FALSE, NULL::INET, -30), (11, 2, FALSE, NULL::INET, -22), (11, 3, FALSE, NULL::INET, -26), (12, 1, FALSE, NULL::INET, -30), (12, 2, FALSE, NULL::INET, -22), (12, 3, FALSE, NULL::INET, -26), (13, 1, TRUE, NULL::INET, -16), (14, 1, TRUE, NULL::INET, -16), (15, 1, TRUE, NULL::INET, -16)) AS ex(k, g, act, ip, cm) ON ex.k = sb.k) \
+           SELECT sb.id, ex.g, 'decision-' || space_uuid_v7(), 'default', ex.act, ex.ip, NOW() + ex.cm * INTERVAL '1 minute' FROM sb_spec sb JOIN (VALUES (1::BIGINT, 2::BIGINT, TRUE, NULL::INET, -16), (2, 2, TRUE, NULL::INET, -16), (3, 2, TRUE, NULL::INET, -16), (4, 1, FALSE, NULL::INET, -25), (5, 2, TRUE, '10.0.0.2'::INET, -25), (7, 2, FALSE, NULL::INET, -25), (8, 1, TRUE, NULL::INET, -15), (9, 1, TRUE, NULL::INET, -25), (10, 1, FALSE, NULL::INET, -25), (10, 3, FALSE, NULL::INET, -12), (11, 1, FALSE, NULL::INET, -30), (11, 2, FALSE, NULL::INET, -22), (11, 3, FALSE, NULL::INET, -26), (12, 1, FALSE, NULL::INET, -30), (12, 2, FALSE, NULL::INET, -22), (12, 3, FALSE, NULL::INET, -26), (13, 1, TRUE, NULL::INET, -16), (14, 1, TRUE, NULL::INET, -16), (15, 1, TRUE, NULL::INET, -16), (16, 2, TRUE, NULL::INET, -16)) AS ex(k, g, act, ip, cm) ON ex.k = sb.k) \
          SELECT id FROM ins_sb"
     ))
     .bind(node_id)

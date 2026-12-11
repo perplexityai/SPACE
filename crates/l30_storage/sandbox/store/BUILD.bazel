@@ -307,6 +307,7 @@ space_rust_test(
         "src/repair.rs",
         "src/restore_dispatch_fence.rs",
         "src/restore_lease.rs",
+        "src/restore_lease/tests.rs",
         "src/restore_pin.rs",
         "src/restore_pin/tests.rs",
         "src/restore_pod_owners.rs",

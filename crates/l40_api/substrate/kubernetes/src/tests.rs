@@ -2136,12 +2136,16 @@ mod kubernetes_tests {
         pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
         set_test_node_drain(pool, node_id, false).await?;
         expect_lifecycle(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-        insert_ready_full_snapshot_relative_to_lifecycle(
+        // Stamp at NOW() (`>=` suspend's `lifecycle_changed_at`, `<` the immediate restore claim)
+        // instead of `+1s`, which would fall after the claim's `lifecycle_changed_at`.
+        insert_suspend_snapshot(
             pool,
             sandbox_id,
+            SnapshotId::new(),
             "s3://space-test/suspend-snapshots/paused?region=us-east-1",
-            1,
             Uuid::now_v7(),
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            None,
         )
         .await?;
         let initial_pod = Pod {
