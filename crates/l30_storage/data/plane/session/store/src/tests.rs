@@ -460,6 +460,14 @@ async fn only_the_bound_process_exiting_closes_a_live_session() -> TestResult {
     let sandbox_id =
         insert_suspended_sandbox(&db.pool, org_id, UserId::from_uuid(SEED_USER_ID)).await?;
     insert(&db.pool, "dps_closes", sandbox_id, "process").await?;
+    let populated_adapter_state = serde_json::json!({"command": ["sleep", "1"]});
+    sqlx::query(sql!(
+        "UPDATE data_plane_sessions SET adapter_state = $2 WHERE session_id = $1"
+    ))
+    .bind("dps_closes")
+    .bind(&populated_adapter_state)
+    .execute(&db.pool)
+    .await?;
     insert(&db.pool, "dps_revoked", sandbox_id, "process").await?;
     bind_session_process(&db.pool, "dps_closes", None, "proc-1", true).await?;
     bind_session_process(&db.pool, "dps_revoked", None, "proc-2", true).await?;
@@ -468,10 +476,24 @@ async fn only_the_bound_process_exiting_closes_a_live_session() -> TestResult {
     let before = writable_columns(&db.pool, "dps_closes").await?;
     assert!(!close_exited_process_session(&db.pool, "dps_closes", None, "proc-other").await?);
     assert_eq!(writable_columns(&db.pool, "dps_closes").await?, before);
+    let adapter_state_before: serde_json::Value = sqlx::query_scalar(sql!(
+        "SELECT adapter_state FROM data_plane_sessions WHERE session_id = $1"
+    ))
+    .bind("dps_closes")
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(adapter_state_before, populated_adapter_state);
 
     assert!(close_exited_process_session(&db.pool, "dps_closes", None, "proc-1").await?);
     let closed = writable_columns(&db.pool, "dps_closes").await?;
     assert_eq!(closed.state, "closed");
+    let adapter_state: serde_json::Value = sqlx::query_scalar(sql!(
+        "SELECT adapter_state FROM data_plane_sessions WHERE session_id = $1"
+    ))
+    .bind("dps_closes")
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(adapter_state, serde_json::json!({}));
     assert!(!close_exited_process_session(&db.pool, "dps_closes", None, "proc-1").await?);
     assert_eq!(writable_columns(&db.pool, "dps_closes").await?, closed);
 

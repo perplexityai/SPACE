@@ -1253,3 +1253,114 @@ async fn replay_of_a_revoked_session_is_refused_after_its_row_is_swept() -> Test
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn response_only_idempotency_skips_operation_writes_and_replays() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = seed_org(&db.pool).await?;
+    let actor_id = seed_user(&db.pool, OrgId::from_uuid(org_id)).await?;
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        OrgId::from_uuid(org_id),
+        UserId::from_uuid(actor_id),
+    )
+    .await?;
+    let public_sandbox_id = PublicSandboxId::from_uuid(sandbox_id);
+    let request = serde_json::json!({"command": ["echo", "hello"]});
+    let fingerprint = session_fingerprint_payload(
+        public_sandbox_id,
+        SessionKind::Process,
+        None,
+        None,
+        None,
+        &request,
+    );
+    let key = IdempotencyKey::parse("response-only-session-1")?;
+    let store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "")
+        .with_response_only_idempotency(true);
+    let input = CreatePublicSession {
+        org_id: OrgId::from_uuid(org_id),
+        actor_user_id: Some(UserId::from_uuid(actor_id)),
+        sandbox_id: public_sandbox_id,
+        kind: SessionKind::Process,
+        target_port: None,
+        target_protocol: None,
+        target_path: None,
+        adapter_state: request,
+        fingerprint_payload: &fingerprint,
+        idempotency: CreatePublicSessionIdempotency {
+            method: HttpOperationMethod::Post,
+            path_template: OperationPathTemplate::new("/v1/sandboxes/{sandbox_id}/commands"),
+            key: &key,
+        },
+    };
+
+    // Lock, lookup, session insert, response-only idempotency record, commit.
+    let (first, statements) = create_statements(&store, input.clone()).await?;
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_eq!(statements.last().map(String::as_str), Some("COMMIT"));
+    assert!(
+        operations_on(&db.pool, Some(OrgId::from_uuid(org_id)), first.id)
+            .await?
+            .is_empty()
+    );
+
+    // Replay resolves session_id directly from response_json without querying
+    // public_operations.
+    let (replayed, statements) = create_statements(&store, input.clone()).await?;
+    assert_eq!(replayed.id, first.id);
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    assert_ne!(
+        first.attach.as_ref().expect("first token").token,
+        replayed.attach.as_ref().expect("replayed token").token,
+    );
+
+    // A default store (with response_only_idempotency = false) can also replay
+    // a response-only record cleanly.
+    let default_store = PublicSessionStore::with_data_plane_base_url(db.pool.clone(), "")
+        .with_response_only_idempotency(false);
+    let cross_replayed = create_unrefused(&default_store, input.clone()).await?;
+    assert_eq!(cross_replayed.id, first.id);
+
+    // Past retention the key starts a new session in five statements.
+    aged::idempotency_record_expired(&db.pool, OrgId::from_uuid(org_id), key.as_str()).await?;
+    let (renewed, statements) = create_statements(&store, input).await?;
+    assert_ne!(renewed.id, first.id);
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_only_store_replays_legacy_operation_linked_record() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let mut create = ReplayableCreate::seed(&db.pool, "legacy-to-response-only").await?;
+    create.store = create.store.with_response_only_idempotency(false);
+    let first = create.create().await?;
+
+    // Verify the legacy writer populated operation_id with response_json NULL.
+    let (op_id, response_json): (Option<Uuid>, Option<serde_json::Value>) = sqlx::query_as(sql!(
+        "SELECT operation_id, response_json
+         FROM public_idempotency_records
+         WHERE org_id = $1 AND idempotency_key = $2"
+    ))
+    .bind(create.org_id.as_uuid())
+    .bind(create.key.as_str())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(op_id.is_some());
+    assert!(response_json.is_none());
+
+    // A store with response-only writes enabled still replays the legacy record.
+    create.store = create.store.with_response_only_idempotency(true);
+    let replayed = create.create().await?;
+    assert_eq!(replayed.id, first.id);
+    assert_ne!(
+        first.attach.as_ref().expect("first token").token,
+        replayed.attach.as_ref().expect("replayed token").token,
+    );
+    Ok(())
+}

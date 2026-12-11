@@ -196,6 +196,48 @@ pub async fn insert_for_operation(
     Ok(())
 }
 
+/// Record `response_json` under `api_product`'s `key` as record `id`, expiring
+/// `ttl_hours` after now by the database clock, without creating an operation.
+pub async fn insert_for_response_with_ttl<T: Serialize + Sync>(
+    executor: impl Executor<'_>,
+    id: Uuid,
+    api_product: &str,
+    key: IdempotencyKeyRef<'_>,
+    request_fingerprint: &str,
+    response_json: &T,
+    ttl_hours: i64,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "INSERT INTO public_idempotency_records (
+             id,
+             org_id,
+             api_product,
+             method,
+             path_template,
+             idempotency_key,
+             request_fingerprint,
+             response_json,
+             expires_at
+         )
+         VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8,
+             NOW() + ($9::TEXT || ' hours')::INTERVAL
+         )"
+    ))
+    .bind(id)
+    .bind(key.org_id)
+    .bind(api_product)
+    .bind(key.method)
+    .bind(key.path_template)
+    .bind(key.idempotency_key)
+    .bind(request_fingerprint)
+    .bind(Json(response_json))
+    .bind(ttl_hours.to_string())
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Delete the records of the operations `operation_ids`, returning the ids
 /// of the records deleted.
 pub async fn delete_for_operations(
@@ -277,6 +319,22 @@ where
     .await?)
 }
 
+/// A live idempotency record's recorded target: either `response_json` directly
+/// or a legacy `operation_id`, plus the request fingerprint.
+#[derive(Debug)]
+pub struct LiveKeyRow {
+    pub operation_id: Option<Uuid>,
+    pub response_json: Option<serde_json::Value>,
+    pub request_fingerprint: String,
+}
+
+#[derive(FromRow)]
+struct LiveKeyRowRaw {
+    operation_id: Option<Uuid>,
+    response_json: Option<Json<serde_json::Value>>,
+    request_fingerprint: String,
+}
+
 /// Delete the record under `api_product`'s `key` if it has expired by the
 /// database clock, and lock the live one, if any, until the caller's
 /// transaction ends. The key is unique, so the two never coexist: the
@@ -287,11 +345,11 @@ pub async fn delete_expired_and_lock_live<C>(
     conn: &mut C,
     api_product: &str,
     key: IdempotencyKeyRef<'_>,
-) -> Result<Option<OperationKeyRow>, DbError>
+) -> Result<Option<LiveKeyRow>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, OperationKeyRow>(sql!(
+    let row = sqlx::query_as::<_, LiveKeyRowRaw>(sql!(
         "WITH expired AS (
              DELETE FROM public_idempotency_records
              WHERE org_id = $1
@@ -301,7 +359,7 @@ where
                AND idempotency_key = $5
                AND expires_at <= NOW()
          )
-         SELECT operation_id, request_fingerprint
+         SELECT operation_id, response_json, request_fingerprint
          FROM public_idempotency_records
          WHERE org_id = $1
            AND api_product = $2
@@ -317,7 +375,13 @@ where
     .bind(key.path_template)
     .bind(key.idempotency_key)
     .fetch_optional(conn.into_sqlx())
-    .await?)
+    .await?;
+
+    Ok(row.map(|record| LiveKeyRow {
+        operation_id: record.operation_id,
+        response_json: record.response_json.map(|json| json.0),
+        request_fingerprint: record.request_fingerprint,
+    }))
 }
 
 /// Delete the record under `api_product`'s `key` if it has expired by the
