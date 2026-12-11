@@ -232,6 +232,76 @@ fn adopt_suspended_local_artifact_impl(
     Ok(changed != 0)
 }
 
+/// Replace an already-`suspended` row's local suspend pin after in-place remote
+/// staging overwrote `{id}/snapshot`. `None` clears the stale pin and artifact
+/// row when the staged legacy snapshot carries no `local_artifact_id`.
+pub fn repin_staged_suspended_local_artifact(
+    conn: &Connection,
+    id: &str,
+    local_artifact_id: Option<LocalArtifactId>,
+    local_path: &str,
+) -> Result<()> {
+    let tx = immediate_transaction(conn)?;
+    let ts = now()?;
+    match local_artifact_id {
+        Some(local_artifact_id) => {
+            let changed = tx.execute(
+                "UPDATE sandboxes
+                 SET current_local_artifact_id = ?1,
+                     current_local_artifact_kind = ?2,
+                     current_local_artifact_origin = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5
+                   AND unowned_state = 'suspended'",
+                params![
+                    local_artifact_id.to_string(),
+                    ArtifactKind::Full.as_str(),
+                    ArtifactOrigin::Suspend.as_str(),
+                    ts,
+                    id,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(Error::no_rows());
+            }
+            tx.execute(
+                "DELETE FROM local_artifacts
+                 WHERE sandbox_id = ?1
+                   AND ((local_path = ?2 AND local_artifact_id != ?3)
+                        OR (local_artifact_id = ?3
+                            AND (artifact_origin != 'suspend'
+                                 OR artifact_kind != 'full'
+                                 OR snapshot_name IS NOT NULL)))",
+                params![id, local_path, local_artifact_id.to_string()],
+            )?;
+            upsert_suspend_local_artifact(&tx, id, local_artifact_id, local_path)?;
+        }
+        None => {
+            let changed = tx.execute(
+                "UPDATE sandboxes
+                 SET current_local_artifact_id = NULL,
+                     current_local_artifact_kind = NULL,
+                     current_local_artifact_origin = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2
+                   AND unowned_state = 'suspended'",
+                params![ts, id],
+            )?;
+            if changed != 1 {
+                return Err(Error::no_rows());
+            }
+            tx.execute(
+                "DELETE FROM local_artifacts
+                 WHERE sandbox_id = ?1
+                   AND (artifact_origin = 'suspend' OR local_path = ?2)",
+                params![id, local_path],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn publish_restored_suspended_artifact(
     conn: &Connection,
     id: &str,

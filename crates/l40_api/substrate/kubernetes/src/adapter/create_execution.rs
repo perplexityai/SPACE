@@ -325,6 +325,7 @@ impl KubernetesSubstrate {
                     runtime,
                     suspend_restore_storage_uri: Some(storage_uri),
                     suspend_restore_source_node: None,
+                    suspend_restore_artifact_id: None,
                     fork_disk_restore: Some(Box::new(ForkDiskRestorePodContext {
                         source_sandbox_id: &restore_source_sandbox_id,
                         artifact_snapshot_id: restore.snapshot_id,

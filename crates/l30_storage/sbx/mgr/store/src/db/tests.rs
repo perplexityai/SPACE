@@ -10379,3 +10379,4 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+mod repin_staged_suspend;

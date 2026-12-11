@@ -172,6 +172,10 @@ pub const CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.create-required-environment.v1";
 pub const OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.operation-activation-receipt.v1";
+/// Start and Wake accept `expected_local_artifact_id` on `checkpoint = "suspend"`
+/// and verify the restored or staged checkpoint's local artifact pin against it.
+pub const SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.suspend-restore-artifact-pin.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))

@@ -369,13 +369,6 @@ impl StartSandboxContext {
             .map_err(|error| {
                 Status::invalid_argument(format!("invalid expected_local_artifact_id: {error}"))
             })?;
-        if target_state != SandboxState::Stopped && expected_local_artifact_id.is_some() {
-            // The id is evidence only a stopped materialization compares;
-            // accepting it elsewhere would read like a check that never runs.
-            return Err(Status::invalid_argument(
-                "expected_local_artifact_id requires the stopped target state",
-            ));
-        }
         if target_state == SandboxState::Stopped {
             // Materializing an evacuated stopped sandbox is a data placement,
             // and the inputs that describe one are a suspend checkpoint, the
@@ -396,6 +389,11 @@ impl StartSandboxContext {
             // cannot reach here. A second check would read like the one that
             // closes it and would never run.
         }
+        if expected_local_artifact_id.is_some() && checkpoint != SUSPEND_CHECKPOINT {
+            return Err(Status::invalid_argument(
+                "expected_local_artifact_id requires the suspend checkpoint",
+            ));
+        }
         let restore_target = match (target_state, expected_local_artifact_id) {
             (SandboxState::Stopped, Some(expected)) => {
                 CrossNodeRestoreTarget::StoppedDiskArtifact { expected }
@@ -405,7 +403,7 @@ impl StartSandboxContext {
                     "stopped target state requires expected_local_artifact_id",
                 ));
             }
-            _ => CrossNodeRestoreTarget::SuspendedCheckpoint,
+            (_, expected) => CrossNodeRestoreTarget::SuspendedCheckpoint { expected },
         };
 
         Ok(Self {
@@ -581,6 +579,7 @@ async fn prepare_suspend_restore_dir(
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    expected_local_artifact_id: Option<LocalArtifactId>,
 ) -> Result<crate::snapshot_restore::RestorePrepared, crate::snapshot_restore::RestoreError> {
     let retire_scope = |
         transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
@@ -663,6 +662,7 @@ async fn prepare_suspend_restore_dir(
                 execution_fence,
                 storage_uri,
                 transfer_scope_id,
+                expected_local_artifact_id,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -674,6 +674,7 @@ async fn prepare_suspend_restore_dir(
                 owner,
                 execution_fence,
                 transfer_scope_id,
+                expected_local_artifact_id,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -702,14 +703,26 @@ async fn prepare_suspend_restore_dir(
     Ok(prepared)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedSuspendRestore {
+    local_artifact_id: Option<LocalArtifactId>,
+    artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "suspend-restore staging decision takes placement, URI, local and expected artifact pins, provenance, and stage closure"
+)]
 async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
     cache_dir: &std::path::Path,
     restore_placement: SuspendRestorePlacement,
     selected_uri: Option<&str>,
+    local_artifact_id: Option<LocalArtifactId>,
+    expected_local_artifact_id: Option<LocalArtifactId>,
     restored_snapshot: &mut RestoredSnapshotProvenance,
     stage: F,
-) -> Result<(), Status>
+) -> Result<Option<StagedSuspendRestore>, Status>
 where
     F: FnOnce(String, Option<String>) -> Fut,
     Fut: std::future::Future<
@@ -721,6 +734,9 @@ where
 {
     let local_snapshot_missing = !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
     if !local_snapshot_missing
+        && expected_local_artifact_id.is_none_or(|expected| {
+            restored_snapshot.local_artifact_id.as_deref() == Some(&expected.to_string())
+        })
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
@@ -730,13 +746,15 @@ where
             storage_uri = staged_uri,
             "restore: selected suspend snapshot was already staged earlier in this request"
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let remote_stage_reason = match decide_suspend_restore(
         restore_placement,
         selected_uri.is_some(),
         local_snapshot_missing,
+        local_artifact_id,
+        expected_local_artifact_id,
     ) {
         SuspendRestoreDecision::UseLocal => None,
         SuspendRestoreDecision::StageRemote(reason) => Some(reason),
@@ -747,7 +765,7 @@ where
             .join(sandbox_id)
             .join(LOCAL_INSTANCE_DIR)
             .join("rootfs.ext4");
-        if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing
+        if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing
             && local_instance_rootfs.exists()
         {
             return Err(Status::failed_precondition(format!(
@@ -761,18 +779,22 @@ where
         let prepared = stage(sandbox_id.to_string(), selected_uri.map(ToOwned::to_owned)).await;
         match prepared {
             Ok(prepared) => {
+                let staged_artifact_id = prepared.local_artifact_id;
                 restored_snapshot.storage_uri = Some(prepared.storage_uri);
-                restored_snapshot.local_artifact_id =
-                    prepared.local_artifact_id.map(|id| id.to_string());
+                restored_snapshot.local_artifact_id = staged_artifact_id.map(|id| id.to_string());
                 tracing::info!(
                     sandbox_id,
                     reason = %remote_stage_reason,
                     storage_uri = restored_snapshot.storage_uri.as_deref(),
                     "restore: staged suspend snapshot from S3"
                 );
+                return Ok(Some(StagedSuspendRestore {
+                    local_artifact_id: staged_artifact_id,
+                    artifact_kind: prepared.artifact_kind,
+                }));
             }
             Err(RestoreError::SnapshotNotRegistered(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
+                if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing =>
             {
                 return Err(Status::failed_precondition(format!(
                     "sandbox {sandbox_id} is Suspended but local snapshot files are \
@@ -780,7 +802,7 @@ where
                 )));
             }
             Err(RestoreError::ClusterApiUnconfigured(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
+                if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing =>
             {
                 return Err(Status::failed_precondition(format!(
                     "sandbox {sandbox_id} is Suspended but local snapshot files are \
@@ -798,6 +820,9 @@ where
             Err(error @ RestoreError::RootfsPolicy(..)) => {
                 return Err(Status::failed_precondition(error.to_string()));
             }
+            Err(error) if error.is_artifact_pin_refusal() => {
+                return Err(Status::failed_precondition(error.to_string()));
+            }
             Err(reason) => {
                 return Err(Status::unavailable(format!(
                     "suspend snapshot stage-in failed: {reason}"
@@ -806,7 +831,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 impl SandboxManagerService {
@@ -1256,7 +1281,7 @@ impl SandboxManagerService {
                 // it re-stage the metadata on every attempt, forever. Everything
                 // else here is a transfer or control-plane failure, which is
                 // retryable.
-                Err(if error.is_stopped_materialization_refusal() {
+                Err(if error.is_artifact_pin_refusal() {
                     Status::failed_precondition(error.to_string())
                 } else {
                     Status::unavailable(format!("cross-node restore stage-in failed: {error}"))
@@ -1425,7 +1450,7 @@ impl SandboxManagerService {
             // A caller that named the wrong artifact cannot be helped by
             // retrying: `UNAVAILABLE` would have it retry the same refused
             // restore on every attempt, forever.
-            error if error.is_stopped_materialization_refusal() => {
+            error if error.is_artifact_pin_refusal() => {
                 Status::failed_precondition(error.to_string())
             }
             other => Status::unavailable(format!(
@@ -1646,10 +1671,14 @@ impl SandboxManagerService {
         )
         .await?;
 
+        let expected_suspended_artifact = ctx.restore_target.expected_suspended_artifact();
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
-        if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+        if expected_suspended_artifact.is_none()
+            && sandbox.current_local_artifact_id.is_none()
+            && local_vmstate.exists()
+        {
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
             self.local_artifacts
@@ -1666,7 +1695,7 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
-            start_stage(
+            let staged_artifact = start_stage(
                 "restore.remote_suspend_stage",
                 &sandbox.id,
                 stage_remote_suspend_restore_if_needed(
@@ -1674,6 +1703,8 @@ impl SandboxManagerService {
                     self.cache_root(),
                     ctx.restore_placement,
                     ctx.suspend_restore_storage_uri.as_deref(),
+                    sandbox.current_local_artifact_id,
+                    expected_suspended_artifact,
                     &mut restored_snapshot,
                     |sandbox_id, storage_uri| {
                         prepare_suspend_restore_dir(
@@ -1683,11 +1714,37 @@ impl SandboxManagerService {
                             storage_uri,
                             ctx.execution_generation,
                             ctx.space_api_route_identity.activation_attempt_id,
+                            expected_suspended_artifact,
                         )
                     },
                 ),
             )
             .await?;
+            if let Some(staged) = staged_artifact {
+                let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
+                let repin_artifact_id = if staged.artifact_kind
+                    == Some(pplx_space_snapshot_model::ArtifactKind::Disk)
+                {
+                    None
+                } else {
+                    staged.local_artifact_id
+                };
+                if staged.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Disk)
+                    || sandbox.current_local_artifact_kind
+                        != Some(pplx_space_snapshot_model::ArtifactKind::Disk)
+                {
+                    self.local_artifacts
+                        .repin_staged_suspended(
+                            &sandbox.id,
+                            repin_artifact_id,
+                            &local_snapshot_path,
+                        )
+                        .map_err(|err| {
+                            Status::internal(format!("db staged artifact repin failed: {err}"))
+                        })?;
+                    sandbox = self.lookup_sandbox(&sandbox.id)?;
+                }
+            }
             drop(staging_guard);
         }
 

@@ -458,6 +458,23 @@ impl LocalArtifacts {
         )
     }
 
+    /// Replace an already-`Suspended` row's local suspend pin after in-place
+    /// remote staging overwrote `{id}/snapshot`.
+    pub fn repin_staged_suspended(
+        &self,
+        sandbox_id: &str,
+        local_artifact_id: Option<LocalArtifactId>,
+        local_path: &str,
+    ) -> crate::db::Result<()> {
+        let conn = self.db_conn()?;
+        crate::db::repin_staged_suspended_local_artifact(
+            &conn,
+            sandbox_id,
+            local_artifact_id,
+            local_path,
+        )
+    }
+
     /// Atomically CAS `state = 'ready' → 'restoring'` on the named
     /// row. Returns a [`RestoreLease`] on success; the artifact is
     /// held in `Restoring` until the lease is released or dropped.

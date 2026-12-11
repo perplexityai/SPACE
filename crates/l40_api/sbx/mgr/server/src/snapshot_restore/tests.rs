@@ -1863,7 +1863,7 @@ fn a_refused_stopped_materialization_is_a_source_mismatch_stage_failure() {
 // retry can't help, so they're the only ones the `Start` paths report as
 // `FailedPrecondition`. A sibling source-mismatch variant stays retryable.
 #[test]
-fn only_the_stopped_refusals_are_classified_as_permanent() {
+fn only_the_artifact_pin_refusals_are_classified_as_permanent() {
     let unsuitable = RestoreError::StoppedMaterializationArtifactUnsuitable {
         kind: None,
         origin: None,
@@ -1873,9 +1873,14 @@ fn only_the_stopped_refusals_are_classified_as_permanent() {
         expected: LocalArtifactId::new(),
         staged: LocalArtifactId::new(),
     };
-    assert!(unsuitable.is_stopped_materialization_refusal());
-    assert!(mismatch.is_stopped_materialization_refusal());
-    assert!(!RestoreError::MissingSandboxOwnershipMetadata.is_stopped_materialization_refusal());
+    let suspend_mismatch = RestoreError::SuspendedRestoreArtifactMismatch {
+        expected: LocalArtifactId::new(),
+        staged: None,
+    };
+    assert!(unsuitable.is_artifact_pin_refusal());
+    assert!(mismatch.is_artifact_pin_refusal());
+    assert!(suspend_mismatch.is_artifact_pin_refusal());
+    assert!(!RestoreError::MissingSandboxOwnershipMetadata.is_artifact_pin_refusal());
 }
 
 /// A Full-codec restore accepts a plain `instance/` directory only when the
@@ -2077,6 +2082,84 @@ fn volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache
                     && stdout.contains(&format!("verified restore staging stage {stage}")),
                 "{stage} (existing: {existing:?}): {stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_pull_rootfs_removes_stale_checkpoint_runtime_files_only_for_disk_artifacts() {
+    let storage_uri = build_storage_uri_for_tests(
+        "019e31d9-79a6-7132-b90f-007f1c62ddea",
+        "019253ab-cdef-7000-8123-000000000001",
+        "test-bucket",
+        "us-east-1",
+        "",
+    );
+    let owner: pplx_space_accounts::SandboxOwner =
+        "019e31d9-79a6-7132-b90f-007f1c62ddea".parse().unwrap();
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(|| {
+        Err(crate::template_resolver::TemplateLookupError::Rpc(
+            tonic::Status::not_found("unused"),
+        ))
+    });
+    let node_manager = crate::node_manager_transport::fake::unbound_in_absent_dir();
+
+    for (artifact_kind, expect_runtime_files_removed) in
+        [(ArtifactKind::Full, false), (ArtifactKind::Disk, true)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox_dir = tmp.path().join("sbx");
+        let snapshot_dir = sandbox_dir.join("snapshot");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        for name in ["vmstate", "memory", "snapshot.luks"] {
+            std::fs::write(snapshot_dir.join(name), b"stale-checkpoint").unwrap();
+        }
+        let mut meta = meta_with_diff_format(Some("btrfs-send-v1"));
+        meta.artifact_kind = Some(artifact_kind);
+        std::fs::write(
+            snapshot_dir.join("snapshot.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let stage = RestoreMetadataStaged {
+            sandbox_dir,
+            snapshot_dir: snapshot_dir.clone(),
+            instance_dir: tmp.path().join("sbx/instance"),
+            config: SnapshotUploadConfig::from_uri(&storage_uri).unwrap(),
+            storage_uri: storage_uri.clone(),
+            meta,
+            codec: RestoreCodec::BtrfsSendV1,
+            transfer_scope_id: None,
+            credential_subject_id: "019e31d9-79a6-7132-b90f-007f1c62ddea".to_string(),
+            filesystem_scope_id: None,
+        };
+        let fence = pplx_space_node_mgr_client::execution_fence::ExecutionFence::new(
+            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            None,
+        );
+
+        let err = restore_pull_rootfs(
+            &stage,
+            &owner,
+            fence,
+            &node_manager,
+            &templates,
+            InstanceRequirement::Bootable,
+        )
+        .await
+        .expect_err("missing content_hash stops after runtime-file cleanup check");
+        assert!(
+            err.to_string().contains("has no source.content_hash"),
+            "unexpected error for {artifact_kind:?}: {err}"
+        );
+        assert!(snapshot_dir.join("snapshot.json").exists());
+        for name in ["vmstate", "memory", "snapshot.luks"] {
+            assert_eq!(
+                !snapshot_dir.join(name).exists(),
+                expect_runtime_files_removed,
+                "{artifact_kind:?}: unexpected existence of {name}"
             );
         }
     }
