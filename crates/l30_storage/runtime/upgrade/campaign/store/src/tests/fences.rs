@@ -478,6 +478,10 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
         pub_obs("paused", generation, uid).await?;
         exec_at(sql!("UPDATE node_facet_observed_status SET observed_at = $2, updated_at = $2 WHERE facet = 'sandbox-inventory' AND element = $1::text"), sbx, stopped_8d).await?;
         assert_eq!(check().await?, Unverified);
+        // Unchanged healthy publish refreshes stale guest confirmation (`updated = false`).
+        let refreshed = pub_obs("paused", generation, uid).await?;
+        assert!(!refreshed[0].updated);
+        assert_eq!(check().await?, VerifiedLive);
         let deg_obs = |status: Option<&str>| {
             let deg = DegradedObservedState {
                 sandbox_id: sbx_id,
@@ -485,16 +489,10 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             };
             async move { write_degraded_observed_states(pool, worker, &[deg]).await }
         };
-        for status in [None, Some("paused")] {
+        for status in [None, Some("paused"), Some("stopped")] {
             deg_obs(status).await?;
             assert_eq!(check().await?, Unverified);
         }
-        // Unchanged healthy publish refreshes stale guest confirmation (`updated = false`).
-        let refreshed = pub_obs("paused", generation, uid).await?;
-        assert!(!refreshed[0].updated);
-        assert_eq!(check().await?, VerifiedLive);
-        deg_obs(Some("stopped")).await?;
-        assert_eq!(check().await?, Unverified);
         pub_obs("paused", generation, uid).await?;
         assert_eq!(check().await?, VerifiedLive);
         exec_id(sql!("UPDATE sandboxes SET placement_changed_at = NOW() + INTERVAL '5 seconds' WHERE id = $1"), sbx).await?;
