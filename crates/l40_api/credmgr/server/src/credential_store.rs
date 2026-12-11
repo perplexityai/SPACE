@@ -1,7 +1,8 @@
-//! Sandbox-owner resolution, read through `pplx-space-sandbox-store`. Runs as
-//! the read-only `space_credmgr` role.
+//! Sandbox-owner resolution, read through `pplx-space-sandbox-store` on the
+//! credential-manager database connection.
 
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::SandboxId;
 
@@ -23,15 +24,24 @@ pub enum CredentialStoreError {
     Query(#[from] DbError),
 }
 
+/// The authenticated authority used when resolving a sandbox's volume key.
+/// Only the local root operator may perform an unrestricted lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxOwnerScope {
+    AuthorityOperator,
+    KubernetesNode { name: K8sNodeName, uid: K8sNodeUid },
+}
+
 /// Sandbox-owner lookup. A trait so the handlers can be exercised without a
 /// live Postgres.
 #[tonic::async_trait]
 pub trait CredentialStore: Send + Sync + 'static {
     /// Resolve the sandbox's owner, or `None` when the sandbox does not
-    /// exist.
+    /// exist or is outside the authenticated caller's recorded work.
     async fn sandbox_owner(
         &self,
         sandbox_id: SandboxId,
+        scope: SandboxOwnerScope,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError>;
 }
 
@@ -50,8 +60,19 @@ impl CredentialStore for PgCredentialStore {
     async fn sandbox_owner(
         &self,
         sandbox_id: SandboxId,
+        scope: SandboxOwnerScope,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError> {
-        let row = pplx_space_sandbox_store::row_reads::owner(&self.pool, sandbox_id).await?;
+        let row = match scope {
+            SandboxOwnerScope::AuthorityOperator => {
+                pplx_space_sandbox_store::row_reads::owner(&self.pool, sandbox_id).await?
+            }
+            SandboxOwnerScope::KubernetesNode { name, uid } => {
+                pplx_space_sandbox_store::k8s_node_attribution::volume_key_owner_for_k8s_node(
+                    &self.pool, sandbox_id, &name, &uid,
+                )
+                .await?
+            }
+        };
         Ok(row.map(|row| SandboxOwner {
             user_id: row.user_id,
             org_id: row.org_id,

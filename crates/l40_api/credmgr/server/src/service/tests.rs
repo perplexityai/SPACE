@@ -444,6 +444,7 @@ impl CredentialStore for TestCredentialStore {
     async fn sandbox_owner(
         &self,
         _sandbox_id: SandboxId,
+        _scope: SandboxOwnerScope,
     ) -> Result<
         Option<crate::credential_store::SandboxOwner>,
         crate::credential_store::CredentialStoreError,
@@ -582,6 +583,97 @@ async fn volume_dek_is_one_stable_key_per_sandbox() {
         1,
         "exactly one wrap row per sandbox"
     );
+}
+
+#[tokio::test]
+async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_accounts_store::organizations::{OrganizationPatch, update_organization};
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_test_fixtures::register_k8s_node_fixture;
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sandbox_test_fixtures::{Placement, SandboxSeed, seed_sandbox};
+
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let assigned =
+        register_k8s_node_fixture(&db.pool, "assigned-worker", NodeRole::Worker, "127.0.0.1")
+            .await?;
+    register_k8s_node_fixture(&db.pool, "unrelated-worker", NodeRole::Worker, "127.0.0.2").await?;
+    // Placement must authorize the worker before its first execution exists.
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            lifecycle: SandboxLifecycle::Started.into(),
+            placement: Placement::OnNode,
+            active_node_id: Some(assigned),
+            ..Default::default()
+        },
+    )
+    .await?;
+    update_organization(
+        &db.pool,
+        org,
+        OrganizationPatch {
+            name: None,
+            slug: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+            snapshot_base_object_storage_uri: None,
+            byok_enabled: Some(true),
+        },
+    )
+    .await?;
+
+    let wraps = Arc::new(TestVolumeWrapStore::default());
+    let service = volume_service(
+        org,
+        None,
+        HashMap::from([kek_row(org, false)]),
+        wraps.clone(),
+    )
+    .with_credential_store(Arc::new(crate::credential_store::PgCredentialStore::new(
+        db.pool.clone().into(),
+    )));
+    let request = |node: &str| {
+        let identity = crate::auth::K8sIdentity::from_token_review(
+            ClientService::NodeManager,
+            "volume-client",
+            "volume-client-uid",
+            node,
+            &format!("{node}-uid"),
+        )
+        .expect("synthetic projected identity");
+        let mut request = Request::new(GetOrIssueSandboxVolumeDekRequest {
+            sandbox_id: sandbox_id.to_string(),
+            expected_org_id: org.to_string(),
+        });
+        request
+            .extensions_mut()
+            .insert(crate::tcp_auth::TcpCallerIdentity::K8sJwt(identity));
+        request
+    };
+    for issued in [false, true] {
+        if issued {
+            let key = service
+                .get_or_issue_sandbox_volume_dek(request("assigned-worker"))
+                .await?
+                .into_inner()
+                .take_plaintext_dek();
+            assert_eq!(key.len(), 32);
+        }
+        let error = service
+            .get_or_issue_sandbox_volume_dek(request("unrelated-worker"))
+            .await
+            .map(|response| drop(response.into_inner().take_plaintext_dek()))
+            .expect_err("an unrelated worker received the volume key");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(wraps.rows.lock().unwrap().len(), usize::from(issued));
+    }
+    Ok(())
 }
 
 #[tokio::test]
