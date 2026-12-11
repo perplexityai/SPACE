@@ -29,6 +29,8 @@ from space_smoke.adapters import (
 from space_smoke.capabilities import EcwSandboxBusy, EcwSandboxDeleteRetryable
 from space_smoke.fixtures import (
     SANDBOX_CLEANUP_ATTEMPTS,
+    SANDBOX_CLEANUP_BUSY_ATTEMPTS,
+    SANDBOX_CLEANUP_BUSY_MAX_RETRY_SECONDS,
     retry_sandbox_delete,
     snapshot_reap_residue,
 )
@@ -187,6 +189,57 @@ class SharedCleanupRetryPolicy(unittest.TestCase):
         ):
             retry_sandbox_delete(mock.Mock(side_effect=RuntimeError("HTTP 500")))
         sleep.assert_not_called()
+
+    def test_busy_delete_backs_off_beyond_transient_window_and_succeeds(self) -> None:
+        busy_count = SANDBOX_CLEANUP_ATTEMPTS + 2
+        calls = 0
+
+        def delete() -> None:
+            nonlocal calls
+            calls += 1
+            if calls <= busy_count:
+                raise EcwSandboxBusy(
+                    f"409: sandbox has a suspend-snapshot upload in flight (attempt {calls})"
+                )
+
+        with mock.patch("space_smoke.fixtures.time.sleep") as sleep:
+            self.assertEqual(retry_sandbox_delete(delete), busy_count + 1)
+
+        delays = [call.args[0] for call in sleep.call_args_list]
+        self.assertEqual(
+            delays,
+            [1.0, 2.0, 4.0] + [SANDBOX_CLEANUP_BUSY_MAX_RETRY_SECONDS] * (busy_count - 3),
+        )
+
+    def test_busy_delete_exhaustion_is_bounded_and_raises_last_busy(self) -> None:
+        calls = 0
+
+        def delete() -> None:
+            nonlocal calls
+            calls += 1
+            raise EcwSandboxBusy(f"409 busy attempt {calls}")
+
+        with (
+            mock.patch("space_smoke.fixtures.time.sleep") as sleep,
+            self.assertRaisesRegex(EcwSandboxBusy, f"attempt {SANDBOX_CLEANUP_BUSY_ATTEMPTS}$"),
+        ):
+            retry_sandbox_delete(delete)
+
+        self.assertEqual(calls, SANDBOX_CLEANUP_BUSY_ATTEMPTS)
+        self.assertEqual(sleep.call_count, SANDBOX_CLEANUP_BUSY_ATTEMPTS - 1)
+        total_sleep = sum(call.args[0] for call in sleep.call_args_list)
+        self.assertGreaterEqual(total_sleep, 60.0)
+
+    def test_busy_delete_stops_when_cleanup_deadline_cannot_fit_backoff(self) -> None:
+        for remaining in (0.0, 0.5):
+            with self.subTest(remaining=remaining):
+                with (
+                    mock.patch("space_smoke.fixtures.cleanup_seconds_left", return_value=remaining),
+                    mock.patch("space_smoke.fixtures.time.sleep") as sleep,
+                    self.assertRaisesRegex(EcwSandboxBusy, "upload in flight"),
+                ):
+                    retry_sandbox_delete(mock.Mock(side_effect=EcwSandboxBusy("upload in flight")))
+                sleep.assert_not_called()
 
 
 class SnapshotReapResidue(unittest.TestCase):
