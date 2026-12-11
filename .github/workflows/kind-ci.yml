@@ -475,6 +475,7 @@ jobs:
           INSTALL_DIR="${HOME}/.local/bin" \
             bash infra/space/kind/scripts/install-prereqs.sh
           echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          sudo bash infra/space/kind/scripts/host-udev-mask.sh
 
       # The UI needs no Rust, but Tilt holds its image build until space-api
       # and the console's provisioning are ready, and the Next.js build was

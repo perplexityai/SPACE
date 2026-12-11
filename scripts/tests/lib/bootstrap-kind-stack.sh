@@ -132,7 +132,38 @@ kind_stack_assert_smoke_prereqs() {
         echo "       'bash infra/space/kind/scripts/install-prereqs.sh'." >&2
         exit 1
     fi
+    kind_stack_assert_host_udev
     return 0
+}
+
+# Kind nodes share the Docker host's kernel, so its udev rules also see the
+# loop and device-mapper devices SPACE creates for sandbox disks. Inside a
+# container, or with a Docker daemon reached other than through a local socket,
+# that host's rules cannot be read from here; SPACE_KIND_HOST_UDEV_CHECKED=1
+# records that they were checked there. This catches a forgotten mask; it reads
+# only the rules visible here, so it is not proof about the kernel host.
+kind_stack_assert_host_udev() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    local rc=0 endpoint="${DOCKER_HOST:-}"
+    [[ -n "$endpoint" ]] \
+        || endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" \
+        || endpoint=""
+    if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
+        echo "Docker is reached at $endpoint, so the cluster runs on that host's kernel." >&2
+        rc=3
+    else
+        bash "$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh" --check || rc=$?
+    fi
+    if (( rc == 3 )) && [[ "${SPACE_KIND_HOST_UDEV_CHECKED:-}" == 1 ]]; then
+        return 0
+    fi
+    if (( rc != 0 )); then
+        echo "ERROR: the kind bring-up needs the host's LVM and md RAID udev rules masked:" >&2
+        echo "       run 'sudo bash infra/space/kind/scripts/host-udev-mask.sh' on the host whose" >&2
+        echo "       kernel runs the cluster (docs/installation.md); inside a container or with a" >&2
+        echo "       remote Docker daemon, set SPACE_KIND_HOST_UDEV_CHECKED=1 once that host passes --check." >&2
+        exit 1
+    fi
 }
 
 bootstrap_kind_stack__api_reachable() {

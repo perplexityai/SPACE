@@ -1763,6 +1763,15 @@ back: the seed publisher between publishes, or the worker image while a builder
 or debug pod on that node is restarting. The next pod that needs one fails with
 `ImagePullBackOff` until the image is rebuilt and loaded.
 
+Before it creates or reuses a cluster, the bring-up (`up.sh`,
+`prepare-cluster.sh` and the smoke suites) refuses on Linux while the host's
+udev rules run `pvscan` or `mdadm`; `docs/installation.md` shows how to mask
+them. Inside a container, or with a Docker daemon not reached through a local
+socket, it cannot read the rules of the host whose kernel runs the cluster, and
+refuses unless `SPACE_KIND_HOST_UDEV_CHECKED=1` records that the host passes
+`host-udev-mask.sh --check`. The check is best effort: it reads only the rules
+visible where it runs and cannot prove what the kernel host's udev daemon reads.
+
 Before it creates anything, `up.sh` warns, without refusing, when the
 Docker data root or `$SPACE_KIND_DATA_ROOT` has less than
 `SPACE_KIND_MIN_FREE_GIB` GiB free, and names the cleanups that cannot remove

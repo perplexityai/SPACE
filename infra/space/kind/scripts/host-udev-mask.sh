@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# host-udev-mask.sh — mask the host's udev rules that run LVM's pvscan or md
+# RAID's mdadm on new block devices.
+#
+# SPACE presents sandbox disks to the host as loop and device-mapper devices
+# and uses neither LVM nor md RAID. Kind nodes share the host's kernel, so the
+# host's udev rules see those devices too. Each matching rule is masked with a
+# /dev/null link of the same name in /etc/udev/rules.d, then udev reloads.
+#
+# Refuses, changing nothing, when the host has any LVM or md RAID device or
+# member, which the mask would stop activating automatically, or when a rule in
+# /etc/udev/rules.d itself runs either tool. Run it before SPACE creates
+# sandbox disks, which can carry those signatures too. Rerunning changes
+# nothing.
+#
+# Usage:
+#   sudo bash infra/space/kind/scripts/host-udev-mask.sh
+#   bash infra/space/kind/scripts/host-udev-mask.sh --check
+#
+# --check changes nothing: it lists each matching rule udev would run and
+# exits 1 if there is one or a rule it needs to read is unreadable.
+#
+# Both modes exit 3 unless a udev daemon is visible here and each rule
+# directory, with any mount inside it, resolves to the same filesystem and path
+# in its mount table as in this process's, which does not hold inside most
+# containers: the rules that apply are then another host's or another mount
+# namespace's, which this cannot read. Run the script on the host whose kernel
+# runs SPACE.
+set -euo pipefail
+
+# udev reads each rule name from the first of these directories that has it.
+dirs=(/etc/udev/rules.d /run/udev/rules.d /usr/local/lib/udev/rules.d /usr/lib/udev/rules.d /lib/udev/rules.d)
+
+# Exits 0 when a rule runs pvscan or mdadm, 1 when none does, and 2 when the
+# file cannot be read. As udev reads a rules file, comment lines are dropped
+# first, even inside a continuation, then a line ending in a backslash is
+# joined with the next.
+runs_scanner() {
+  awk '
+    function check() {
+      if (line ~ /pvscan|mdadm/) found = 1
+      line = ""
+    }
+    { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+    /^#/ { next }
+    { if (sub(/\\$/, "")) { line = line $0; next } line = line $0; check() }
+    END { check(); exit !found }
+  ' "$1"
+}
+
+# Prints each rule udev would run that calls either tool. Returns 1, after
+# naming it, when a rule, a rule directory, or a directory above one cannot be
+# read, so an unreadable path is never taken for a missing one.
+active_rules() {
+  local dir parent rule name status
+  local -A seen=()
+  for dir in "${dirs[@]}"; do
+    parent="$dir"
+    while parent="${parent%/*}"; [[ -n "$parent" ]]; do
+      if [[ -d "$parent" && ! -x "$parent" ]]; then
+        echo "Cannot read $parent; rerun as root." >&2
+        return 1
+      fi
+    done
+    [[ -d "$dir" ]] || continue
+    if [[ ! -r "$dir" || ! -x "$dir" ]]; then
+      echo "Cannot read $dir; rerun as root." >&2
+      return 1
+    fi
+    for rule in "$dir"/*.rules; do
+      # A symlink whose target cannot be checked counts as unreadable below.
+      [[ -e "$rule" || -L "$rule" ]] || continue
+      name="${rule##*/}"
+      [[ -z "${seen[$name]:-}" ]] || continue
+      seen[$name]=1
+      status=0
+      runs_scanner "$rule" 2>/dev/null || status=$?
+      case "$status" in
+        0) printf '%s\n' "$rule" ;;
+        1) ;;
+        *) echo "Cannot read $rule; rerun as root." >&2; return 1 ;;
+      esac
+    done
+  done
+}
+
+# For each rule directory, the filesystem (major:minor) and the normalized path
+# within it that a mount table on stdin resolves it to (the topmost, longest
+# mount wins), plus every mount inside it, such as a bind over one rule file.
+rule_tree() {
+  awk -v dirs="${dirs[*]}" '
+    function norm(p) { gsub(/\/+/, "/", p); if (p != "/") sub(/\/$/, "", p); return p }
+    { mp[NR] = $5; dev[NR] = $3; root[NR] = $4 }
+    END {
+      n = split(dirs, d, " ")
+      for (i = 1; i <= n; i++) {
+        best = 0; bestlen = -1
+        for (j = 1; j <= NR; j++) {
+          prefix = (mp[j] == "/") ? "/" : mp[j] "/"
+          if ((d[i] == mp[j] || index(d[i], prefix) == 1) && length(mp[j]) >= bestlen) {
+            best = j; bestlen = length(mp[j])
+          }
+          if (index(mp[j], d[i] "/") == 1) print d[i], substr(mp[j], length(d[i]) + 1), dev[j], norm(root[j])
+        }
+        print d[i], "-", dev[best], norm(root[best] "/" substr(d[i], bestlen + 1))
+      }
+    }' | sort
+}
+
+# Exits 0 when a visible udev daemon resolves every rule directory as this
+# process does. Others, such as a container's own udevd or a worker that has
+# just exited, are skipped rather than taken for the host's.
+same_rules_as_udevd() {
+  local comm pid ours
+  ours="$(rule_tree </proc/self/mountinfo)"
+  for comm in /proc/[0-9]*/comm; do
+    grep -q -s -x -E 'systemd-udevd|udevd' "$comm" || continue
+    pid="${comm#/proc/}"; pid="${pid%/comm}"
+    [[ -r "/proc/$pid/mountinfo" ]] || continue
+    [[ "$(rule_tree <"/proc/$pid/mountinfo")" == "$ours" ]] && return 0
+  done
+  return 1
+}
+
+case "${1:-}" in
+  "" | --check) ;;
+  *)
+    printf 'usage: %s [--check]\n' "${0##*/}" >&2
+    exit 2
+    ;;
+esac
+
+if ! same_rules_as_udevd; then
+  echo "No udev daemon reading these rule directories is visible here, so the rules that apply are another host's or mount namespace's; run this on the host whose kernel runs SPACE." >&2
+  exit 3
+fi
+
+listing="$(active_rules)" || exit 1
+mapfile -t rules <<<"$listing"
+[[ -n "$listing" ]] || rules=()
+if [[ "${1:-}" == --check ]]; then
+  (( ${#rules[@]} == 0 )) && exit 0
+  echo "udev runs pvscan or mdadm on new block devices through:" >&2
+  printf '%s\n' "${rules[@]}" >&2
+  exit 1
+fi
+
+[[ "$EUID" -eq 0 ]] || { echo "Run as root to mask the rules, or pass --check." >&2; exit 1; }
+inventory="$(lsblk -n -P -o NAME,TYPE,FSTYPE)" \
+  || { echo "lsblk failed, so this cannot tell whether the host uses LVM or md RAID." >&2; exit 1; }
+storage="$(awk '
+  { split($0, f, "\"") }
+  (f[4] ~ /^(lvm|linear|md|raid[0-9]+)$/ || f[6] ~ /^(LVM2_member|linux_raid_member)$/) && !seen[f[2]]++ { printf "%s ", f[2] }
+' <<<"$inventory")"
+if [[ -n "$storage" ]]; then
+  echo "This host has LVM or md RAID devices or members: ${storage% }. Run SPACE in a dedicated VM instead, or, if they are SPACE sandbox disks, rerun once they are gone." >&2
+  exit 1
+fi
+
+for rule in "${rules[@]}"; do
+  if [[ "$rule" == /etc/udev/rules.d/* ]]; then
+    echo "$rule is a local rule that runs pvscan or mdadm; remove or change it, then rerun." >&2
+    exit 1
+  fi
+done
+for rule in "${rules[@]}"; do
+  ln -s /dev/null "/etc/udev/rules.d/${rule##*/}"
+done
+udevadm control --reload

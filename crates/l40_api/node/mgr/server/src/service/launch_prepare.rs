@@ -1190,16 +1190,21 @@ fn resize_guest_disk(
         return Ok(());
     }
     // These tools must see the pinned inode too, not a cache pathname which
-    // could be replaced after set_len. The loop detaches when this scope ends.
-    let device = crate::device_backing::LoopDevice::attach(&backing, false)
-        .map_err(super::artifact_fs::error)?;
+    // could be replaced after set_len, so they open it through this process's
+    // descriptor. They work on the image file directly, which keeps guest
+    // images off host block devices and needs no loop device.
+    let pinned = std::path::PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        std::os::fd::AsRawFd::as_raw_fd(&backing.file)
+    ));
 
     let mut fsck = crate::host_command::Command::new("e2fsck");
-    fsck.arg("-fy").arg(device.path());
+    fsck.arg("-fy").arg(&pinned);
     run_rootfs_resize_command("e2fsck", &mut fsck, |code| code == Some(1))?;
 
     let mut resize = crate::host_command::Command::new("resize2fs");
-    resize.arg(device.path());
+    resize.arg(&pinned);
     run_rootfs_resize_command("resize2fs", &mut resize, |_| false)
 }
 
