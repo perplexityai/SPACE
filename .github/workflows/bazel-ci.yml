@@ -46,7 +46,8 @@ jobs:
             --experimental_profile_additional_tasks=remote_cache_check
           )
           bazel run //bazel/gazelle:gazelle -- -mode=diff
-          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
+          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors -- //... -//bazel:cargo_deny_test
+          bazel test --config=ci --cache_test_results=no --test_output=errors //bazel:cargo_deny_test
           bazel build --remote_download_toplevel \
             //crates/tools/archcheck:archcheck \
             @rules_rust//rust/toolchain:current_cargo_files \
