@@ -290,7 +290,6 @@ jobs:
               bazel test \
                 --config=privileged-rust-tests \
                 --local_test_jobs=4 \
-                --test_arg=--test-threads=1 \
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
                 //bazel:privileged_rust_tests

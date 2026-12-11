@@ -173,6 +173,10 @@ space_rust_test(
         "//crates/l40_api/spaced/guest/rpc/status:lib": "pplx_space_spaced_guest_rpc_status",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    # `slow_output_delivery_preserves_descendant_with_closed_output` forks a
+    # descendant before exec and can inherit open pipe FDs from concurrent
+    # libtest threads; serialize this binary like nextest's process-per-test.
+    args = ["--test-threads=1"],
     crate_features = [
         "datadog",
         "default",
