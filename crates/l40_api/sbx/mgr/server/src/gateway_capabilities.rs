@@ -2,9 +2,11 @@
 //! with `--print-capabilities`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use tokio::io::AsyncReadExt;
 
@@ -60,6 +62,144 @@ pub(crate) async fn probe_capabilities(program: &Path) -> Option<BTreeSet<String
         return None;
     }
     parse_capabilities_line(&output)
+}
+
+/// How often the installed binary is checked for a change.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the node's installed gateway binary supports, shared by the
+/// advertiser and the per-sandbox delivery check. A node has one installed
+/// binary, so the cache is process-wide.
+pub(crate) static INSTALLED_GATEWAY: LazyLock<GatewayCapabilityCache> =
+    LazyLock::new(GatewayCapabilityCache::default);
+
+/// The installed binary as of a check: a change means a new build to probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryIdentity {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
+    let path = std::fs::canonicalize(program).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    Some(BinaryIdentity {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        path,
+    })
+}
+
+/// The last probe answer, kept until the installed binary changes.
+#[derive(Default)]
+pub(crate) struct GatewayCapabilityCache {
+    last: Mutex<Option<(Option<BinaryIdentity>, bool)>>,
+}
+
+impl GatewayCapabilityCache {
+    /// Whether the installed binary, as of the last refresh, enforces egress
+    /// forward rules. False before the first refresh.
+    pub(crate) fn installed_supports_forward_rules(&self) -> bool {
+        self.last
+            .lock()
+            .ok()
+            .and_then(|last| last.as_ref().map(|(_, supports)| *supports))
+            .unwrap_or(false)
+    }
+
+    /// Re-probe `program` with `probe` only if it changed since the last
+    /// refresh, and return whether it enforces egress forward rules. A
+    /// missing binary is not probed.
+    pub(crate) async fn refresh<F, Fut>(&self, program: &Path, probe: F) -> bool
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: Future<Output = Option<BTreeSet<String>>>,
+    {
+        let identity = binary_identity(program);
+        if let Ok(last) = self.last.lock()
+            && let Some((last_identity, supports)) = last.as_ref()
+            && *last_identity == identity
+        {
+            return *supports;
+        }
+        let supports = match &identity {
+            None => {
+                tracing::warn!(program = %program.display(), "net-gateway binary is missing; advertising no capabilities");
+                crate::metrics::reconcile::gateway_capability_probe("failed");
+                false
+            }
+            Some(_) => match probe(program.to_path_buf()).await {
+                Some(capabilities) => {
+                    let supports = capabilities
+                        .contains(pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY);
+                    crate::metrics::reconcile::gateway_capability_probe(if supports {
+                        "supported"
+                    } else {
+                        "unsupported"
+                    });
+                    supports
+                }
+                None => {
+                    tracing::warn!(program = %program.display(), "net-gateway capability probe failed; advertising no capabilities");
+                    crate::metrics::reconcile::gateway_capability_probe("failed");
+                    false
+                }
+            },
+        };
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some((identity, supports));
+        }
+        supports
+    }
+}
+
+/// Refresh `cache` and publish the answer as the egress-forward-rules health
+/// service.
+pub(crate) async fn advertise<F, Fut>(
+    cache: &GatewayCapabilityCache,
+    program: &Path,
+    probe: F,
+    reporter: &tonic_health::server::HealthReporter,
+) -> bool
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Option<BTreeSet<String>>>,
+{
+    let supports = cache.refresh(program, probe).await;
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            if supports {
+                tonic_health::ServingStatus::Serving
+            } else {
+                tonic_health::ServingStatus::NotServing
+            },
+        )
+        .await;
+    supports
+}
+
+/// Probe the installed gateway at startup and whenever it changes, checking
+/// every [`RECHECK_INTERVAL`], until `shutdown` fires.
+pub(crate) async fn run_advertiser(
+    reporter: tonic_health::server::HealthReporter,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let program = Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN);
+    loop {
+        advertise(
+            &INSTALLED_GATEWAY,
+            program,
+            |path| async move { probe_capabilities(&path).await },
+            &reporter,
+        )
+        .await;
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(RECHECK_INTERVAL) => {}
+        }
+    }
 }
 
 #[cfg(test)]
