@@ -712,6 +712,29 @@ impl AdminClient {
                     &releases,
                     &protected,
                 );
+                let unrecovered_templates: BTreeSet<_> = failed_digests
+                    .difference(&recovered)
+                    .map(|(tpl, _)| tpl)
+                    .collect();
+                for entry in &mut report.warm_pool_policies {
+                    if entry.saved.enabled
+                        && entry.upsert.is_some()
+                        && unrecovered_templates.contains(&entry.saved.template_name)
+                    {
+                        entry.upsert = None;
+                        entry.outcome = RollbackOutcome::Blocked;
+                        let msg = format!(
+                            "warm-pool policy {} ({}vcpu/{}MiB) retention restore (retain_releases={}) is blocked because a concurrent tag move (412) invalidated the release snapshot; re-run rollback after tags settle",
+                            entry.saved.template_name,
+                            entry.saved.vcpu,
+                            entry.saved.memory_mib,
+                            entry.saved.retain_releases,
+                        );
+                        if !report.warnings.contains(&msg) {
+                            report.warnings.push(msg);
+                        }
+                    }
+                }
             }
         }
         self.apply_warm_pool_policies(&mut report.warm_pool_policies, false)

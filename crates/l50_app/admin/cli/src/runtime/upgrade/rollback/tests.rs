@@ -69,6 +69,7 @@ struct RollbackMock {
     retire_405: (bool, bool),
     probe_posts: usize,
     missing_temp_tag_404: bool,
+    stale_tag_refresh_412: bool,
     fail_first_retire: bool,
     require_early_policy_disabled: bool,
     reenable_pool_on_abort: Option<&'static str>,
@@ -279,6 +280,14 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                 .iter()
                 .find(|r| r.1 == tpl && r.3.contains(&tag))
                 .map(|r| r.0.as_str());
+            if g.stale_tag_refresh_412
+                && body
+                    .get("expected_current_release_id")
+                    .and_then(Value::as_str)
+                    == Some(id)
+            {
+                return err_resp(StatusCode::PRECONDITION_FAILED, "concurrent tag move");
+            }
             if let Some(exp) = body.get("expected_current_release_id")
                 && exp.as_str() != cur
             {
@@ -782,4 +791,55 @@ fn rollback_pools_guards_and_policy_only_warning() {
     };
     warn_policy_only_untagged_pools(&new_state(), cs, &sc, &rels, &live, &mut w);
     assert!(w.len() == 1 && w[0].contains("policy-only capture"));
+}
+
+#[tokio::test]
+async fn rollback_blocks_retention_shrink_after_tag_refresh_412() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("state.json");
+    let fstr = f.to_str().unwrap();
+    let mut mock = base_mock();
+    mock.default_env = Some(E0.into());
+    mock.envs = BTreeMap::from([
+        (E0.into(), ("allowed".into(), false)),
+        (E1.into(), ("blocked".into(), false)),
+    ]);
+    mock.stale_tag_refresh_412 = true;
+    // Candidate (`REL_ORIG`, lower UUID) is untagged and ranks behind incumbent (`REL_E1`, higher UUID)
+    // in the stale release scan; only the 412 conflict guard prevents the unsafe retention shrink.
+    mock.releases = vec![
+        (REL_ORIG.into(), "seed", HASH_ORIG.into(), vec![]),
+        (REL_E1.into(), "seed", HASH_E1.into(), vec!["latest".into()]),
+    ];
+    mock.pool_policies = vec![policy_row(2, 2048, 1, 4, 2, false)];
+    let shared = Arc::new(Mutex::new(mock));
+    let mut st = new_state();
+    st.rebuilt_release_ids = vec![uid(REL_ORIG)];
+    let mut pol = saved_policy(2, 2048, 1, 4);
+    pol.retain_releases = 1;
+    st.saved_warm_pool_policies = vec![pol];
+    save_state(&f, &st);
+    with_server(
+        Router::new()
+            .fallback(handle_admin)
+            .with_state(shared.clone()),
+        |cli| async move {
+            let cmd = format!("rollback --target {E1} --reason r --json");
+            let args = sf(&cmd, fstr);
+            let CliError::Preflight { output, .. } = run_err(&cli, &args).await else {
+                panic!("expected incomplete rollback preflight error");
+            };
+            let rep: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(rep["complete"], false);
+            assert_eq!(rep["retention_tag_touches"][0]["outcome"], "conflict");
+            assert_eq!(rep["warm_pool_policies"][0]["outcome"], "blocked");
+            assert!(rep["warnings"].as_array().unwrap().iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("concurrent tag move (412)"))
+            }));
+            let muts = &shared.lock().await.mutations;
+            assert!(!muts.iter().any(|(m, _)| m == "PUT /warm-pool-policies"));
+        },
+    )
+    .await;
 }
