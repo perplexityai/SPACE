@@ -1,9 +1,11 @@
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("//bazel:sh_test.bzl", "space_sh_test")
 
-# Hermetically computes the exact 16-character SHA-256 input hash used by
+# Computes the exact 16-character SHA-256 input hash used by
 # templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
 # executable bit, and format: v1) without requiring git or network access.
+# local = True preserves real POSIX executable bits (Bazel REAPI marks all
+# remote-execution inputs executable, which would alter the hash on RBE).
 genrule(
     name = "input_hash",
     srcs = ["//:guest_kernel_inputs"],
@@ -18,6 +20,7 @@ set -euo pipefail
     echo "format: v1"
 } | sha256sum | cut -c1-16 > "$@"
 """,
+    local = True,
     visibility = ["//visibility:public"],
 )
 
