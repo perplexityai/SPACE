@@ -538,6 +538,7 @@ impl SandboxManagerService {
                 )?,
                 vcpu: start_context.vcpu,
                 memory_mib: start_context.memory_mib,
+                memory_declared: start_context.memory_declared,
                 network_context: WakeNetworkContext::for_wake_start_context(start_context),
                 target_state,
                 suspend_restore_storage_uri: start_context.suspend_restore_storage_uri.clone(),

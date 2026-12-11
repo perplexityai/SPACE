@@ -1772,6 +1772,7 @@ impl SandboxController {
                 actor: &actor_ref,
                 template_ref: &template_ref,
                 resources: &resources,
+                memory_declared: req.memory_mib.is_some() && restore_from.is_none(),
                 disk_io_limits,
                 env: &env,
                 auto_lifecycle: &auto_lifecycle,

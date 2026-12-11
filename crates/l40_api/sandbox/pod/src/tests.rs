@@ -513,6 +513,7 @@ fn test_runtime<'a>(
         network_policy_authority: PolicyAuthority::Cluster,
         vcpu: None,
         memory_mib: None,
+        memory_declared: false,
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
@@ -2719,6 +2720,7 @@ fn placement_test_runtime<'a>(
         network_policy_authority: PolicyAuthority::Cluster,
         vcpu: None,
         memory_mib: None,
+        memory_declared: false,
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
@@ -4171,4 +4173,57 @@ fn an_environment_write_round_trips_and_stays_outside_the_template_write_prefix(
         ),
         None
     );
+}
+
+#[test]
+fn memory_declared_annotation_distinguishes_explicit_from_inherited_shape() {
+    let config = test_pod_config();
+    let owner = SandboxOwner::parse("user-1").unwrap();
+    let env = BTreeMap::new();
+    let base_runtime = test_runtime(&owner, "{}", "{}");
+    let build = |memory_mib, memory_declared| {
+        build_sandbox_pod(
+            &config,
+            SandboxPodRequest::OnDemand {
+                common: test_common("space-sbx-mem", TEST_SANDBOX_ID, 1, &env),
+                runtime: SandboxRuntimePodMetadata {
+                    memory_mib,
+                    memory_declared,
+                    ..base_runtime
+                },
+                node_pool: None,
+                node_group_placement: None,
+            },
+        )
+    };
+
+    let inherited = build(Some(8192), false);
+    let inherited_ann = inherited.metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        inherited_ann
+            .get(SANDBOX_MEMORY_MIB_ANNOTATION)
+            .map(String::as_str),
+        Some("8192")
+    );
+    assert!(!inherited_ann.contains_key(SANDBOX_MEMORY_DECLARED_ANNOTATION));
+
+    let explicit = build(Some(8192), true);
+    let explicit_ann = explicit.metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        explicit_ann
+            .get(SANDBOX_MEMORY_MIB_ANNOTATION)
+            .map(String::as_str),
+        Some("8192")
+    );
+    assert_eq!(
+        explicit_ann
+            .get(SANDBOX_MEMORY_DECLARED_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
+    );
+
+    let omitted = build(None, true);
+    let omitted_ann = omitted.metadata.annotations.as_ref().unwrap();
+    assert!(!omitted_ann.contains_key(SANDBOX_MEMORY_MIB_ANNOTATION));
+    assert!(!omitted_ann.contains_key(SANDBOX_MEMORY_DECLARED_ANNOTATION));
 }

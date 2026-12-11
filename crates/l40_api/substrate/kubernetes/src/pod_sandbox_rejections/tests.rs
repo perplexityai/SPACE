@@ -1054,3 +1054,59 @@ async fn a_sealed_refusal_reaches_only_the_sealed_wait() {
     assert!(unsealed.recorded_sealed().is_none());
     assert!(unsealed.recorded(true).is_none());
 }
+
+/// A memory-policy refusal from sandbox-manager surfaces promptly as
+/// `SubstrateError::FailedPrecondition` (HTTP 412) on the create wait—whether
+/// observed before or after registration and regardless of the transient
+/// memory-admission fail-fast setting—without firing the drain-sealed wait.
+#[tokio::test(flavor = "current_thread")]
+async fn a_memory_policy_refusal_reaches_the_create_wait_as_failed_precondition() {
+    let rejections = PodSandboxRejections::default();
+    let status = pplx_space_sbx_mgr_client::memory_policy_refusal_status(1024, 512);
+    let event_message = format!(
+        "Failed to create pod sandbox: rpc error: code = FailedPrecondition desc = \
+         sbx-manager Start [space-err=FailedPrecondition]: {}",
+        status.message()
+    );
+
+    observed(&rejections, "pod-early", &event_message);
+    let early = rejections.register("pod-early");
+    assert!(early.recorded_sealed().is_none());
+    for fail_fast in [false, true] {
+        let error = early
+            .recorded(fail_fast)
+            .expect("memory-policy refusal must surface regardless of fail_fast");
+        assert!(
+            matches!(
+                &error,
+                SubstrateError::FailedPrecondition { message }
+                    if message == status.message()
+            ),
+            "unexpected refusal for fail_fast={fail_fast}: {error:?}"
+        );
+        let controller_error = pplx_space_substrate::ControllerError::from(error);
+        assert_eq!(
+            controller_error.status(),
+            axum::http::StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    let later = rejections.register("pod-later");
+    let refused = later.refused(false);
+    tokio::pin!(refused);
+    tokio::time::timeout(Duration::from_millis(20), &mut refused)
+        .await
+        .expect_err("no refusal is recorded for the pod yet");
+    observed(&rejections, "pod-later", &event_message);
+    let error = tokio::time::timeout(Duration::from_millis(100), refused)
+        .await
+        .expect("a memory-policy refusal recorded after registration wakes the create wait");
+    assert!(
+        matches!(
+            &error,
+            SubstrateError::FailedPrecondition { message } if message == status.message()
+        ),
+        "unexpected woken refusal: {error:?}"
+    );
+    assert!(later.recorded_sealed().is_none());
+}

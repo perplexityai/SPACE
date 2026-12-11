@@ -509,6 +509,7 @@ fn evacuation_runtime(_sandbox_owner: &SandboxOwner) -> SandboxRuntimePodMetadat
         volume_encryption: false,
         vcpu: None,
         memory_mib: None,
+        memory_declared: false,
         disk_mib: None,
         disk_io_limits: Default::default(),
         client_id: None,

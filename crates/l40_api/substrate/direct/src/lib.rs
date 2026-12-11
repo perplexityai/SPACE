@@ -1057,7 +1057,9 @@ fn cached_worker_failure_from_create_status(status: &tonic::Status) -> Option<Ca
 }
 
 fn direct_status_error(status: tonic::Status, message: String) -> SubstrateError {
-    if pplx_space_credmgr_client::status_is_invalid_key_reference(&status) {
+    if pplx_space_credmgr_client::status_is_invalid_key_reference(&status)
+        || pplx_space_sbx_mgr_client::is_memory_policy_refusal(&status)
+    {
         return SubstrateError::FailedPrecondition { message };
     }
     SubstrateError::Failed { message }
@@ -4528,6 +4530,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 sandbox_id: sandbox_id.to_string(),
                 vcpu: request.resources.vcpu,
                 memory_mib: request.resources.memory_mib,
+                memory_declared: request.memory_declared,
                 checkpoint: None,
                 from_warm,
                 blocking: request.wait_until_ready,
@@ -4550,12 +4553,19 @@ impl SubstrateAdapter for DirectSubstrate {
                         discard_retained_filesystem_reason: None,
                     })
                     .await
+                    && !is_idempotent_pool_rollback_delete(&delete_err)
                 {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         error = %delete_err,
                         "best-effort sandbox delete RPC failed after start failure"
                     );
+                    let _ = pplx_space_sandbox_store::create::record_created_placement_if_unplaced_creating(
+                        &self.pool,
+                        sandbox_id,
+                        node_id,
+                    )
+                    .await;
                 }
                 return Err(direct_create_start_status_error(err));
             }
@@ -4684,6 +4694,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 sandbox_id: sandbox_id.to_string(),
                 vcpu,
                 memory_mib: None,
+                memory_declared: false,
                 checkpoint: None,
                 from_warm: false,
                 blocking: options.blocking,

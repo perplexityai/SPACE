@@ -94,6 +94,11 @@ fn local_create_and_start_delegate_direct_identity_to_sandbox_manager() {
     assert_eq!(create.route_identity, None);
     assert_eq!(start.route_identity, None);
     assert_eq!(start.memory_mib, Some(4096));
+    assert!(start.memory_declared);
+
+    let omitted = local_start_request("sandbox-id".to_string(), None, None, false, true, None);
+    assert_eq!(omitted.memory_mib, None);
+    assert!(!omitted.memory_declared);
 }
 
 #[test]

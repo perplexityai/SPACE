@@ -1406,6 +1406,7 @@ impl KubernetesSubstrate {
                                         .map(|id| id.to_string()),
                                     vcpu: sandbox_vcpu_option(sandbox),
                                     memory_mib: sandbox_memory_mib_option(sandbox),
+                                    memory_declared: false,
                                     netns_path: None,
                                     suspend_restore_storage_uri: None,
                                     suspend_restore_source_node: None,
@@ -2728,6 +2729,7 @@ impl KubernetesSubstrate {
                                         .map(|id| id.to_string()),
                                     vcpu: sandbox_vcpu_option(&sandbox),
                                     memory_mib: sandbox_memory_mib_option(&sandbox),
+                                    memory_declared: false,
                                     netns_path: None,
                                     suspend_restore_storage_uri: restore_plan
                                         .as_ref()

@@ -52,6 +52,7 @@ fn assert_cold_matches_adoption(
         actor: &actor,
         template_ref: &template_ref,
         resources: &resources,
+        memory_declared: false,
         env: &env,
         auto_lifecycle,
         network_policy_override,

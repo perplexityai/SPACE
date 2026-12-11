@@ -113,6 +113,7 @@ struct StartSandboxContext {
     restore_target: CrossNodeRestoreTarget,
     req_vcpu: Option<u32>,
     req_memory_mib: Option<u32>,
+    req_memory_declared: bool,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     space_api_route_identity: pplx_space_sandbox_model::SpaceApiRouteIdentity,
     route_identity_provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
@@ -429,6 +430,7 @@ impl StartSandboxContext {
             restore_target,
             req_vcpu: req.vcpu,
             req_memory_mib: req.memory_mib,
+            req_memory_declared: req.memory_declared,
             execution_generation: space_api_route_identity.execution_generation,
             space_api_route_identity,
             route_identity_provenance,
@@ -896,6 +898,22 @@ impl SandboxManagerService {
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
             memory_headroom_mib: node_memory_policy.headroom_mib,
         }
+    }
+
+    fn reject_oversized_cold_start_memory(&self, sandbox_id: &str) -> bool {
+        let attributes = pplx_space_cluster_id::process_cluster_id()
+            .map(|cluster_id| {
+                pplx_space_feature_flags::Attributes::from([(
+                    "cluster_id".to_owned(),
+                    cluster_id.as_str().to_owned().into(),
+                )])
+            })
+            .unwrap_or_default();
+        self.feature_flags.bool_value_with_attributes(
+            pplx_space_feature_flags::SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG,
+            sandbox_id,
+            attributes,
+        )
     }
 
     pub(super) async fn resolve_sandbox_memory_policy_for_request(
@@ -2017,6 +2035,7 @@ impl SandboxManagerService {
         start_ctx.expected_node_execution = expected_node_execution;
         let req_vcpu = start_ctx.req_vcpu;
         let req_memory_mib = start_ctx.req_memory_mib;
+        let req_memory_declared = start_ctx.req_memory_declared;
         let checkpoint = start_ctx.checkpoint.clone();
         let netns_path = start_ctx.netns_path.clone();
         let ready_timeout_secs = start_ctx.ready_timeout_secs;
@@ -2404,6 +2423,30 @@ impl SandboxManagerService {
         let memory_policy =
             self.resolve_sandbox_memory_policy(requested_memory_mib, node_memory_policy);
         let mem_mib = memory_policy.effective_memory_mib;
+        // Explicitly declared cold-start memory must be honored when the rollout
+        // flag is on; inherited template/pool shapes and callers that omit
+        // `memory_declared` keep clamping.
+        if req_memory_mib.is_some()
+            && req_memory_declared
+            && mem_mib < requested_memory_mib
+            && self.reject_oversized_cold_start_memory(id)
+        {
+            tracing::info!(
+                sandbox_id = %id,
+                requested_memory_mib,
+                effective_memory_mib = mem_mib,
+                sandbox_config_max_memory_mib = ?self.config.max_memory_mib,
+                node_guest_memory_max_mib = memory_policy.guest_memory_max_mib,
+                node_cgroup_memory_mib = memory_policy.cgroup_memory_max_mib,
+                "refused oversized sandbox guest memory"
+            );
+            return Err(activation_cleanup.failure(
+                pplx_space_sbx_mgr_client::memory_policy_refusal_status(
+                    requested_memory_mib,
+                    mem_mib,
+                ),
+            ));
+        }
         // Like boot args, the balloon device exists only from a cold boot:
         // snapshots carry the device state they were taken with.
         let balloon = template_defaults

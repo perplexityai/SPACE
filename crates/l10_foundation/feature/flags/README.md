@@ -149,6 +149,7 @@ can match on beyond the subject.
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
 | `space-idle-delete-enabled` | boolean | cluster id | none | off |
 | `space-template-sparse-aware-reads` | boolean | template name | none | on |
+| `space-sbx-mgr-reject-oversized-memory` | boolean | sandbox id | `cluster_id` | off |
 
 Each fallback is chosen so that losing the flag backend cannot turn a
 guardrail off: the limiters fall back **on**, and the flags
@@ -211,6 +212,16 @@ is how a deployment closes every org the flag opened without touching the flag
 source. Orgs listed in `SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS` stay open either
 way. Its subject is SPACE's own org id: for a federated owner, the org SPACE
 materialized for it, not the upstream org id the integrator sends.
+
+`space-sbx-mgr-reject-oversized-memory` gates whether `sandbox-manager` rejects
+cold starts whose declared `memory_mib` exceeds the selected node's effective
+guest memory policy (`FailedPrecondition`, HTTP 412) instead of silently
+clamping it. It is evaluated with the sandbox id as subject and the process's
+`SPACE_CLUSTER_ID` (when set) as the `cluster_id` attribute. It defaults **off**
+so deployments without a provider or assignment preserve clamping; flipping it
+back to `false` restores clamping for new starts. Omitted memory (including
+inherited template or warm-pool shapes) and callers that do not send
+`memory_declared` keep clamping regardless of this flag.
 
 Sandbox-fork admission is controlled solely by `SPACE_SANDBOX_FORK_ENABLED`,
 which defaults to `true`. Set it to `false` on the API service and redeploy to

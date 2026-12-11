@@ -1135,3 +1135,120 @@ async fn explicit_e1_selection_admits_custom_kernel_template_without_stock_kerne
         created.shutdown().await;
     }
 }
+
+/// An explicitly declared cold-start shape must fit both node and service
+/// memory policy when the rollout flag is on. When the flag is off (the
+/// default), memory is omitted, or `memory_declared` is false (inherited
+/// template/pool shape or older caller), cold starts keep the existing
+/// clamping path.
+#[tokio::test]
+async fn cold_start_refuses_oversized_memory_before_allocation() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use pplx_space_feature_flags::{FeatureFlagClient, SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG};
+    use pplx_space_node_mgr_client::proto::{
+        AllocateRequest, AllocateResponse, CleanupSandboxRequest, CleanupSandboxResponse,
+    };
+    for (flag_enabled, requested, memory_declared, service_cap, rejected) in [
+        (false, Some(513), true, None, false),
+        (false, Some(257), true, Some(256), false),
+        (true, Some(513), true, None, true),
+        (true, Some(513), false, None, false),
+        (true, Some(512), true, None, false),
+        (true, Some(257), true, Some(256), true),
+        (true, Some(257), false, Some(256), false),
+        (true, Some(256), true, Some(256), false),
+        (true, Some(128), true, Some(256), false),
+        (true, None, false, None, false),
+        (true, None, true, None, false),
+        (true, Some(0), true, None, false),
+    ] {
+        let build = bound_template(&bound(&definition("e0")));
+        let node = node_manager(&definition("e0"), Node::Executes)
+            .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
+                Ok(NetworkPoolStatusResponse {
+                    sandbox_cgroup_memory_mib: 640,
+                    sandbox_guest_memory_max_mib: 512,
+                    sandbox_memory_headroom_mib: 128,
+                    ..Default::default()
+                })
+            })
+            .unary("Allocate", |_: AllocateRequest| {
+                Err::<AllocateResponse, _>(Status::aborted("allocation sentinel"))
+            })
+            .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
+                Ok(CleanupSandboxResponse::default())
+            });
+        let mut created = Created::new(crate::db::test_conn(), build.resolver(BUILD), node);
+        created.fixture.service.config.max_memory_mib = service_cap;
+        created.fixture.service.feature_flags = if flag_enabled {
+            FeatureFlagClient::fixed_bools([(
+                SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG.key(),
+                true,
+            )])
+        } else {
+            FeatureFlagClient::disabled()
+        };
+        let sandbox_id = created
+            .fixture
+            .create(cold_request(CLUSTER_OWNED.1, None))
+            .await
+            .unwrap()
+            .sandbox_id;
+        let error = tokio::time::timeout(
+            CREATE_WAIT,
+            created.fixture.service.start_sandbox(
+                crate::proto::StartRequest {
+                    sandbox_id: sandbox_id.clone(),
+                    memory_mib: requested,
+                    memory_declared,
+                    ..Default::default()
+                },
+                false,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let expected_code = if rejected {
+            tonic::Code::FailedPrecondition
+        } else if requested == Some(0) {
+            tonic::Code::InvalidArgument
+        } else {
+            tonic::Code::Aborted
+        };
+        assert_eq!(
+            error.code(),
+            expected_code,
+            "flag={flag_enabled} request={requested:?} cap={service_cap:?}: {error}"
+        );
+        assert_eq!(
+            pplx_space_sbx_mgr_client::is_memory_policy_refusal(&error),
+            rejected,
+            "flag={flag_enabled} request={requested:?} cap={service_cap:?}: {error}"
+        );
+        let calls = created.fixture.node_manager.calls();
+        assert_eq!(
+            calls.iter().any(|call| call == "Allocate"),
+            !rejected && requested != Some(0)
+        );
+        assert!(!calls.iter().any(|call| call == "Launch"));
+        tokio::time::timeout(CREATE_WAIT, async {
+            while created
+                .fixture
+                .service
+                .activation_admission_limiter
+                .in_flight()
+                != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed activation must release its admission permit");
+        let row = created.fixture.row(&sandbox_id).unwrap();
+        assert_ne!(row.state, SandboxStatus::from(SandboxState::Starting));
+        created.shutdown().await;
+    }
+}

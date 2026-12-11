@@ -257,6 +257,7 @@ fn local_start_request(
         sandbox_id,
         vcpu: None,
         memory_mib: memory,
+        memory_declared: memory.is_some(),
         checkpoint,
         from_warm,
         blocking,

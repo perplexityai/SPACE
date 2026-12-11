@@ -150,6 +150,16 @@
         "off": false
       },
       "targeting": {}
+    },
+    "space-sbx-mgr-reject-oversized-memory": {
+      "state": "ENABLED",
+      "defaultVariant": "off",
+      "_comment": "Evaluated by sandbox-manager on cold starts with an explicit memory_mib that exceeds the node policy, with the sandbox id as subject and cluster_id as attribute. On, sandbox-manager refuses the start with FailedPrecondition instead of clamping.",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "targeting": {}
     }
   }
 }

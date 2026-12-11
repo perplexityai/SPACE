@@ -398,6 +398,7 @@ impl KubernetesSubstrate {
             network_policy_authority: PolicyAuthority::Cluster,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
+            memory_declared: false,
             disk_mib: sandbox_disk_mib_option(sandbox),
             disk_io_limits,
             volume_encryption: sandbox.volume_encryption,

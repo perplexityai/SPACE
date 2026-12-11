@@ -183,6 +183,28 @@ fn direct_create_stages_terminalize_invalid_key_precondition() {
 }
 
 #[test]
+fn direct_memory_policy_refusal_preserves_the_client_error() {
+    let status = pplx_space_sbx_mgr_client::memory_policy_refusal_status(1024, 512);
+    // Exercise the metadata boundary used by the node-api forwarder.
+    let mut trailers = tonic::codegen::http::HeaderMap::new();
+    status.add_header(&mut trailers).unwrap();
+    let decoded = tonic::Status::from_header_map(&trailers).unwrap();
+    let error = ControllerError::from(direct_create_start_status_error(decoded));
+    assert_eq!(error.status(), axum::http::StatusCode::PRECONDITION_FAILED);
+    assert!(
+        error
+            .to_string()
+            .contains("requested memory_mib 1024 exceeds this node's allowed 512 MiB")
+    );
+    assert!(matches!(
+        direct_create_start_status_error(tonic::Status::failed_precondition(
+            "worker-local failure"
+        )),
+        SubstrateError::Failed { .. }
+    ));
+}
+
+#[test]
 fn template_policy_dependency_does_not_change_worker_health() {
     for (code, expected_worker_failure) in [
         (Code::Unavailable, CachedWorkerFailure::Unavailable),
@@ -969,6 +991,7 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             env: &env,
             auto_lifecycle: &auto_lifecycle,
             network_policy_override: None,
@@ -3153,6 +3176,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             env: &env,
             auto_lifecycle: &auto_lifecycle,
             network_policy_override: None,
@@ -3233,6 +3257,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             env: &env,
             auto_lifecycle: &auto_lifecycle,
             network_policy_override: None,
@@ -3309,6 +3334,7 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             env: &env,
             auto_lifecycle: &auto_lifecycle,
             network_policy_override: None,
@@ -4866,6 +4892,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             env: &env,
             auto_lifecycle: &auto_lifecycle,
             network_policy_override: None,
@@ -5309,6 +5336,126 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     assert!(matches!(c1, Err(SubstrateError::Conflict { .. })));
     assert!(matches!(c2, Err(SubstrateError::Conflict { .. })) && prov.is_none());
     drop((probe_nodes, server));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_create_start_refusal_records_placement_when_delete_fails() -> TestResult {
+    use pplx_space_node_api_sim::scripted_worker::{
+        self as sw, ScriptedReply as SR, ScriptedWorkerConfig as SWC,
+    };
+    use pplx_space_sbx_mgr_client::proto::{BootMode, CreateResponse, DeleteResponse};
+
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.pool;
+    let actor = pplx_space_substrate::ActorRef::new(
+        UserId::new(),
+        OrgId::new(),
+        Email::parse("direct-refusal@example.com".to_string())?,
+    );
+    let template = TemplateName::parse("seed")?;
+    let template_ref = pplx_space_substrate::TemplateRef {
+        template: &template,
+        content_hash: Some("hash-seed"),
+        boot_mode: CreateBootMode::Cold,
+        runtime: "fc",
+    };
+    let resources = pplx_space_substrate::SandboxResources {
+        vcpu: None,
+        memory_mib: Some(8192),
+        disk_mib: None,
+    };
+    let env = std::collections::BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::disabled();
+    let network_policy = NetworkPolicyV1::deny_all();
+    let refusal = pplx_space_sbx_mgr_client::memory_policy_refusal_status(8192, 4096);
+
+    for (delete_reply, expect_placed) in [
+        (
+            SR::Status(tonic::Status::unavailable("worker unreachable")),
+            true,
+        ),
+        (SR::message(&DeleteResponse::default()), false),
+    ] {
+        let sandbox_id = SandboxId::new();
+        let node_id = NodeId::new();
+        let cfg = SWC::new([
+            (
+                "WorkerApi/CreateSandbox",
+                SR::message(&CreateResponse {
+                    sandbox_id: sandbox_id.to_string(),
+                    boot_mode_used: BootMode::Cold as i32,
+                    ..Default::default()
+                }),
+            ),
+            ("WorkerApi/StartSandbox", SR::Status(refusal.clone())),
+            ("WorkerApi/DeleteSandbox", delete_reply),
+        ]);
+        let worker = sw::start_scripted_worker(cfg).await?;
+        insert_ready_worker(
+            pool,
+            node_id,
+            &format!("http://127.0.0.1:{}", worker.port),
+            "9.0.0",
+        )
+        .await?;
+        insert_template_inventory(pool, node_id, "seed", "hash-seed", "9.0.0").await?;
+        insert_creating_sandbox(pool, sandbox_id, SubstrateKind::Space, None).await?;
+
+        let Err(err) = fixture
+            .substrate
+            .create_execution(CreateExecutionRequest {
+                metric_identity:
+                    pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
+                        "create",
+                    ),
+                sandbox_id,
+                actor: &actor,
+                template_ref: &template_ref,
+                resources: &resources,
+                memory_declared: true,
+                env: &env,
+                auto_lifecycle: &auto_lifecycle,
+                network_policy_override: None,
+                network_policy_generation: 1,
+                template_network_policy: &network_policy,
+                template_network_policy_generation: 1,
+                disk_io_limits: Default::default(),
+                restore_from: None,
+                wait_until_ready: true,
+                command_ready_wait: None,
+                volume_encryption: false,
+                node_pool: None,
+                client_id: None,
+            })
+            .await
+        else {
+            panic!("oversized memory start refusal must fail create_execution");
+        };
+        assert!(
+            matches!(err, SubstrateError::FailedPrecondition { .. }),
+            "expected FailedPrecondition, got {err:?}"
+        );
+        let row = pplx_space_sandbox_store::get(pool, sandbox_id)
+            .await?
+            .expect("sandbox row");
+        assert_eq!(
+            row.active_node_id,
+            expect_placed.then_some(node_id),
+            "failed compensating delete must record active_node_id; confirmed delete must leave it None"
+        );
+        sqlx::query("DELETE FROM nodes WHERE id = $1")
+            .bind(node_id)
+            .execute(pool)
+            .await?;
+        drop(worker);
+    }
+
     Ok(())
 }
 

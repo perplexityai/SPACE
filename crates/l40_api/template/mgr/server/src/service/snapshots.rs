@@ -34,6 +34,7 @@ fn base_snapshot_start_request(
         sandbox_id,
         vcpu: Some(vcpu),
         memory_mib: Some(memory_mib),
+        memory_declared: false,
         checkpoint: None,
         from_warm: false,
         blocking: true,

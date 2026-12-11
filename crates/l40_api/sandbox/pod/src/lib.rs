@@ -66,6 +66,9 @@ pub const SANDBOX_CONTENT_HASH_ANNOTATION: &str = "space.pplx.net/content-hash";
 pub const SANDBOX_CHECKPOINT_ANNOTATION: &str = "space.pplx.net/checkpoint";
 pub const SANDBOX_VCPU_ANNOTATION: &str = "space.pplx.net/vcpu";
 pub const SANDBOX_MEMORY_MIB_ANNOTATION: &str = "space.pplx.net/memory-mib";
+/// Marks `SANDBOX_MEMORY_MIB_ANNOTATION` as an explicit caller request rather
+/// than an inherited template or warm-pool shape. Absent means not declared.
+pub const SANDBOX_MEMORY_DECLARED_ANNOTATION: &str = "space.pplx.net/memory-declared";
 pub const SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-storage-uri";
 pub const SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION: &str =
@@ -528,6 +531,9 @@ pub struct SandboxRuntimePodMetadata<'a> {
     pub network_policy_authority: PolicyAuthority,
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,
+    /// Render [`SANDBOX_MEMORY_DECLARED_ANNOTATION`] when `memory_mib` is `Some`
+    /// and came from an explicit caller request rather than an inherited shape.
+    pub memory_declared: bool,
     pub disk_mib: Option<u32>,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     /// BYOK: render the [`SANDBOX_VOLUME_ENCRYPTION_ANNOTATION`] so the shim
@@ -1085,6 +1091,12 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 SANDBOX_MEMORY_MIB_ANNOTATION.to_string(),
                 memory_mib.to_string(),
             );
+            if runtime.memory_declared {
+                annotations.insert(
+                    SANDBOX_MEMORY_DECLARED_ANNOTATION.to_string(),
+                    "true".to_string(),
+                );
+            }
         }
         if let Some(disk_mib) = runtime.disk_mib {
             annotations.insert(

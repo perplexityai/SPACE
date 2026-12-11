@@ -13,7 +13,7 @@ use pplx_space_feature_flags::{
     SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG, SPACE_CLUSTER_API_CLIENT_SIDE_BALANCING_FLAG,
     SPACE_CLUSTER_RATE_LIMITER_FLAG, SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG,
     SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, SPACE_NATIVE_INLINE_OPERATIONS_FLAG,
-    SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG,
+    SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG, SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG,
 };
 
 const REFERENCE: &str = include_str!("../reference/flagd-space-flags.json");
@@ -65,7 +65,7 @@ enum Shape {
 }
 
 /// Every flag SPACE reads, with the shape its reader expects.
-const FLAGS_READ_BY_SPACE: [(&str, Shape); 11] = [
+const FLAGS_READ_BY_SPACE: [(&str, Shape); 12] = [
     (SPACE_CLUSTER_RATE_LIMITER_FLAG.key(), Shape::Bool),
     (SPACE_API_CLIENT_CONCURRENCY_LIMITER_FLAG.key(), Shape::Bool),
     (SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG.key(), Shape::Bool),
@@ -86,6 +86,10 @@ const FLAGS_READ_BY_SPACE: [(&str, Shape); 11] = [
     ),
     (RETENTION_CONFIG_FLAG, Shape::Object),
     (IDLE_DELETE_ENABLED_FLAG, Shape::Bool),
+    (
+        SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG.key(),
+        Shape::Bool,
+    ),
 ];
 
 fn flag_keys_read_by_space() -> BTreeSet<&'static str> {

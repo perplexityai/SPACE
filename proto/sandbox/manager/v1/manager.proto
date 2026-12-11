@@ -617,6 +617,10 @@ message StartRequest {
   // `RestoreArtifactAsNewContext.artifact_snapshot_id`, which the fork
   // transport already checks against its URI locally.
   optional string expected_local_artifact_id = 20;
+  // True when `memory_mib` came from an explicit caller request rather than an
+  // inherited template or warm-pool shape. Absent / false keeps clamping so
+  // omitted-memory creates and older callers or shims remain unaffected.
+  bool memory_declared = 21;
 }
 
 message StartResponse {
@@ -1125,6 +1129,8 @@ message WakeStartContext {
   // Required with `target_state = STOPPED`; see
   // `StartRequest.expected_local_artifact_id`, which this is forwarded to.
   optional string expected_local_artifact_id = 14;
+  // Forwarded to `StartRequest.memory_declared`.
+  bool memory_declared = 15;
 }
 message WakeResponse {
   string sandbox_id = 1;

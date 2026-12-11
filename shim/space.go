@@ -71,6 +71,7 @@ const (
 	sandboxCheckpointAnnotation                  = "space.pplx.net/checkpoint"
 	sandboxVCPUAnnotation                        = "space.pplx.net/vcpu"
 	sandboxMemoryMiBAnnotation                   = "space.pplx.net/memory-mib"
+	sandboxMemoryDeclaredAnnotation              = "space.pplx.net/memory-declared"
 	sandboxExecutionGenerationAnnotation         = "space.pplx.net/execution-generation"
 	sandboxActivationAttemptIDAnnotation         = "space.pplx.net/activation-attempt-id"
 	sandboxRouteGenerationAnnotation             = "space.pplx.net/route-generation"
@@ -420,6 +421,11 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_memory_mib", "parse_memory_mib", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox memory: %v", err)
 	}
+	sandboxMemoryDeclared, err := spec.sandboxMemoryDeclared()
+	if err != nil {
+		emitShimStepError("create", "parse_memory_declared", "parse_memory_declared", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox memory declared: %v", err)
+	}
 	sandboxDiskIOMaxOperationsPerSec, err := spec.positiveUint64Annotation(sandboxDiskIOMaxOperationsPerSecAnnotation)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox disk IOPS: %v", err)
@@ -539,6 +545,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			SandboxId:                sbxID,
 			Vcpu:                     sandboxVCPU,
 			MemoryMib:                sandboxMemoryMiB,
+			MemoryDeclared:           sandboxMemoryDeclared,
 			Checkpoint:               sandboxCheckpoint,
 			Blocking:                 false,
 			NetnsPath:                ptr(netnsPath),
@@ -769,9 +776,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		SandboxId: sbxID,
 		Blocking:  false,
 		StartContext: &pb.WakeStartContext{
-			Vcpu:      sandboxVCPU,
-			MemoryMib: sandboxMemoryMiB,
-			NetnsPath: ptr(netnsPath),
+			Vcpu:           sandboxVCPU,
+			MemoryMib:      sandboxMemoryMiB,
+			MemoryDeclared: sandboxMemoryDeclared,
+			NetnsPath:      ptr(netnsPath),
 			RouteIdentity: routeIdentity(
 				sandboxRouteGeneration,
 				sandboxCurrentNodeID,
@@ -3255,6 +3263,18 @@ func (s *ociSpec) sandboxMemoryMiB() (*uint32, error) {
 		return ptr(uint32((limitBytes + 1024*1024 - 1) / (1024 * 1024))), nil
 	}
 	return nil, nil
+}
+
+func (s *ociSpec) sandboxMemoryDeclared() (bool, error) {
+	value := strings.TrimSpace(s.Annotations[sandboxMemoryDeclaredAnnotation])
+	switch value {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be \"true\" or \"false\", got %q", sandboxMemoryDeclaredAnnotation, value)
+	}
 }
 
 func (s *ociSpec) positiveUint32Annotation(annotation string) (*uint32, error) {

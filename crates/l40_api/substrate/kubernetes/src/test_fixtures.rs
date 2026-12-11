@@ -2186,6 +2186,7 @@ pub mod adapter_characterization_tests {
                 actor: &self.actor,
                 template_ref,
                 resources: &self.resources,
+                memory_declared: false,
                 disk_io_limits: Default::default(),
                 env: &self.env,
                 auto_lifecycle: &self.auto_lifecycle,

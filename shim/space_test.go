@@ -432,6 +432,40 @@ func TestSandboxResourceAnnotationsOverrideOCIResources(t *testing.T) {
 	}
 }
 
+func TestSandboxMemoryDeclaredAnnotation(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        bool
+		wantErr     bool
+	}{
+		{name: "absent", annotations: map[string]string{}, want: false},
+		{name: "empty", annotations: map[string]string{sandboxMemoryDeclaredAnnotation: "  "}, want: false},
+		{name: "false", annotations: map[string]string{sandboxMemoryDeclaredAnnotation: "false"}, want: false},
+		{name: "true", annotations: map[string]string{sandboxMemoryDeclaredAnnotation: "true"}, want: true},
+		{name: "invalid", annotations: map[string]string{sandboxMemoryDeclaredAnnotation: "yes"}, wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			spec := &ociSpec{Annotations: test.annotations}
+			got, err := spec.sandboxMemoryDeclared()
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("sandboxMemoryDeclared() error = nil, want non-nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sandboxMemoryDeclared() error = %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("sandboxMemoryDeclared() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestSandboxResourceAnnotationsRejectInvalidValues(t *testing.T) {
 	tests := []struct {
 		name       string
