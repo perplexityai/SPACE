@@ -1,0 +1,43 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//bazel:sh_test.bzl", "space_sh_test")
+
+# Hermetically computes the exact 16-character SHA-256 input hash used by
+# templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
+# executable bit, and format: v1) without requiring git or network access.
+genrule(
+    name = "input_hash",
+    srcs = ["//:guest_kernel_inputs"],
+    outs = ["input_hash.txt"],
+    cmd = """
+set -euo pipefail
+{
+    printf '%s\\n' $(SRCS) | LC_ALL=C sort -u | while IFS= read -r input; do
+        if [ -x "$${input}" ]; then mode=executable; else mode=regular; fi
+        printf '%s %s\\n' "$$(sha256sum "$${input}")" "$${mode}"
+    done
+    echo "format: v1"
+} | sha256sum | cut -c1-16 > "$@"
+""",
+    visibility = ["//visibility:public"],
+)
+
+space_sh_test(
+    name = "guest_kernel_test",
+    src = "guest_kernel_test.sh",
+    args = ["$(rootpath :input_hash)"],
+    data = [
+        ":input_hash",
+        "//:guest_kernel_inputs",
+    ],
+)
+
+sh_binary(
+    name = "guest_kernel_smoke",
+    srcs = ["guest_kernel_smoke.sh"],
+    args = ["$(rootpath :input_hash)"],
+    data = [
+        ":input_hash",
+        "//:guest_kernel_inputs",
+    ],
+    visibility = ["//visibility:public"],
+)

@@ -101,6 +101,15 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+filegroup(
+    name = "guest_kernel_inputs",
+    srcs = glob(
+        ["templates/firecracker/kernel/**"],
+        exclude = ["templates/firecracker/kernel/output/**"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
 alias(
     name = "firecracker_recipes",
     actual = "//templates/firecracker/recipes:srcs",
