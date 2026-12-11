@@ -56,3 +56,44 @@ async fn a_non_recursive_remove_of_a_non_empty_directory_fails_its_precondition(
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert_eq!(std::fs::read(target.join("entry")).expect("entry"), b"kept");
 }
+
+// An upload to `<file>/child` first creates its parent, `<file>`, with parents
+// and exist_ok. The guest refuses that for the path's kind, and says so with
+// the reason that tells it from a hop's FAILED_PRECONDITION.
+#[tokio::test]
+async fn creating_a_directory_over_a_file_is_a_refused_path() {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .expect("user lookup")
+        .expect("current user");
+    let service = FilesystemWorkerService::new(
+        GuestUserName::parse(user.name).expect("user name"),
+        CancellationToken::new(),
+    );
+    let directory = tempfile::tempdir().expect("directory");
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"kept").expect("file");
+
+    let error = service
+        .mkdir(Request::new(MkdirRequest {
+            path: file.display().to_string(),
+            parents: true,
+            exist_ok: true,
+            user: None,
+        }))
+        .await
+        .expect_err("a file is not a directory");
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error
+            .metadata()
+            .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+            .map(|reason| reason.to_str().unwrap()),
+        Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED),
+    );
+    assert_eq!(
+        error.message(),
+        format!("path exists but is not a directory: {}", file.display()),
+    );
+    assert_eq!(std::fs::read(&file).expect("file"), b"kept");
+}

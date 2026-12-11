@@ -1488,6 +1488,45 @@ fn a_spawn_permission_error_names_no_field() {
     );
 }
 
+// The filesystem marks an ENOTDIR as a refused path, but a failed start's
+// caller needs the field to fix: the working directory or the command.
+#[test]
+fn a_spawn_through_a_file_names_its_field_not_the_refused_path() {
+    use pplx_space_guest_process::status::{PROCESS_START_COMMAND, PROCESS_START_CWD};
+    for (stage, field) in [
+        (SpawnStage::WorkingDir, PROCESS_START_CWD),
+        (SpawnStage::Exec, PROCESS_START_COMMAND),
+    ] {
+        let status = spawn_error_status(io::Error::from_raw_os_error(libc::ENOTDIR), stage);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{stage:?}");
+        assert_eq!(start_reason(&status), Some(field), "{stage:?}");
+    }
+}
+
+// Any other reason the status already names stays: a start reason replaces
+// only the path refusal.
+#[test]
+fn a_start_reason_replaces_only_a_path_refusal() {
+    use pplx_space_guest_process::status::{
+        ERROR_REASON_METADATA_KEY, GUEST_PATH_REFUSED, GUEST_STORAGE_FULL, PROCESS_START_CWD,
+    };
+    let mut full = Status::resource_exhausted("full");
+    full.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static(GUEST_STORAGE_FULL),
+    );
+    let status = with_start_reason(full, PROCESS_START_CWD);
+    assert_eq!(start_reason(&status), Some(GUEST_STORAGE_FULL));
+
+    let mut refused = Status::failed_precondition("refused");
+    refused.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static(GUEST_PATH_REFUSED),
+    );
+    let status = with_start_reason(refused, PROCESS_START_CWD);
+    assert_eq!(start_reason(&status), Some(PROCESS_START_CWD));
+}
+
 // A spawn can stall for seconds under memory or I/O pressure. It must hold up
 // only its own start: another start on the same service is admitted and gets
 // its owner while the first is still inside `spawn`, and the runtime that

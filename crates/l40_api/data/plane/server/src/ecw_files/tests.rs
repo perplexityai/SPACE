@@ -1336,6 +1336,16 @@ struct WriteBackend {
 }
 
 async fn spawn_write_backend(refusals: usize, refusal: fn() -> tonic::Status) -> WriteBackend {
+    spawn_upload_backend(refusals, refusal, None).await
+}
+
+/// [`spawn_write_backend`], whose directory creation answers `mkdir_refusal`
+/// when given.
+async fn spawn_upload_backend(
+    refusals: usize,
+    refusal: fn() -> tonic::Status,
+    mkdir_refusal: Option<fn() -> tonic::Status>,
+) -> WriteBackend {
     fn grpc_ok(message: impl prost::Message) -> axum::response::Response {
         let encoded = message.encode_to_vec();
         let mut frame = vec![0u8];
@@ -1358,7 +1368,12 @@ async fn spawn_write_backend(refusals: usize, refusal: fn() -> tonic::Status) ->
     let backend = axum::Router::new()
         .route(
             "/space.node.api.v1.WorkerApi/SpacedMkdir",
-            axum::routing::post(|| async { grpc_ok(spaced_ops::MkdirResponse::default()) }),
+            axum::routing::post(move || async move {
+                match mkdir_refusal {
+                    Some(refusal) => refusal().into_http::<Body>(),
+                    None => grpc_ok(spaced_ops::MkdirResponse::default()),
+                }
+            }),
         )
         .route(
             "/space.node.api.v1.WorkerApi/SpacedWrite",
@@ -1551,4 +1566,148 @@ fn a_read_of_a_file_the_guest_holds_is_a_conflict() {
     let error = file_read_start_error(in_use);
     assert_eq!(error.status, StatusCode::CONFLICT);
     assert_eq!(error.message, "guest file is in use");
+}
+
+/// A status as the guest sends it for a path it refuses (see
+/// `GUEST_PATH_REFUSED`).
+fn guest_path_refused(message: &str) -> tonic::Status {
+    let mut status = tonic::Status::failed_precondition(message);
+    status.metadata_mut().insert(
+        pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static(
+            pplx_space_guest_process::status::GUEST_PATH_REFUSED,
+        ),
+    );
+    status
+}
+
+fn directory_refusal() -> tonic::Status {
+    guest_path_refused("Is a directory (os error 21)")
+}
+
+fn not_a_directory_refusal() -> tonic::Status {
+    guest_path_refused("Not a directory (os error 20)")
+}
+
+/// The status the guest sends when a parent directory to create exists as a
+/// file: its own message, marked as a refused path.
+fn parent_is_a_file_refusal() -> tonic::Status {
+    guest_path_refused("path exists but is not a directory: /tmp/file")
+}
+
+// A write the guest refuses for its path answers 400, as envd answers an
+// upload to a directory and as a read of one answers: a directory (EISDIR) or
+// a path through a file (ENOTDIR), which the guest marks. Every other refusal
+// keeps its answer: an unmarked FAILED_PRECONDITION, which a hop also sends,
+// and a hop's "sandbox is stopping" read as the sandbox not running.
+#[test]
+fn a_write_refused_for_its_path_is_a_bad_request() {
+    for message in [
+        "Is a directory (os error 21)",
+        "Not a directory (os error 20)",
+    ] {
+        let error = raw_file_write_error(guest_path_refused(message));
+        assert_eq!(
+            (error.status, error.message.as_str()),
+            (StatusCode::BAD_REQUEST, message),
+        );
+    }
+
+    // A guest from before the marker answered an existing non-directory where
+    // it creates a parent directory with this status unmarked, which stays a
+    // 502, as does any unmarked FAILED_PRECONDITION.
+    for unchanged in [
+        raw_file_write_error(tonic::Status::failed_precondition(
+            "Is a directory (os error 21)",
+        )),
+        raw_file_write_error(tonic::Status::failed_precondition(
+            "path exists but is not a directory: /tmp/file",
+        )),
+        raw_file_write_error(tonic::Status::failed_precondition("sandbox is stopping")),
+    ] {
+        assert_eq!(unchanged.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(unchanged.message, "Sandbox is not running");
+    }
+}
+
+/// An upload to a directory is refused once, with the guest's reason, whether
+/// the data plane holds the whole body or stages it.
+#[tokio::test]
+async fn an_upload_to_a_directory_answers_a_bad_request() {
+    if !enter_insecure_internal_rpc_test() {
+        return;
+    }
+    let backend = spawn_write_backend(usize::MAX, directory_refusal).await;
+    let state = crate::tests::test_data_plane_state().await;
+    let route = crate::tests::ecw_resolved_route(SandboxId::new(), 1, backend.endpoint.clone());
+
+    let held = spaced_write_bytes(&state, route.clone(), "/tmp/dir".to_string(), vec![1], None)
+        .await
+        .expect_err("the guest refuses a directory");
+    assert_eq!(
+        (held.status, held.message.as_str()),
+        (StatusCode::BAD_REQUEST, "Is a directory (os error 21)"),
+    );
+
+    let mut spool = SpoolFiles::default();
+    let upload = spool_body_upload(chunked_body(vec![vec![1u8; 16]]), &mut spool)
+        .await
+        .unwrap();
+    let spooled = spaced_write_spooled(&state, route, "/tmp/dir".to_string(), &upload, None)
+        .await
+        .expect_err("the guest refuses a directory");
+    assert_eq!(
+        (spooled.status, spooled.message.as_str()),
+        (StatusCode::BAD_REQUEST, "Is a directory (os error 21)"),
+    );
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 2);
+}
+
+/// The parent directory call an upload makes first maps its failures as the
+/// write does, so a refusal the guest marks there answers 400 without a write.
+#[tokio::test]
+async fn a_marked_refusal_from_the_parent_directory_call_answers_a_bad_request() {
+    if !enter_insecure_internal_rpc_test() {
+        return;
+    }
+    let backend = spawn_upload_backend(0, directory_refusal, Some(not_a_directory_refusal)).await;
+    let state = crate::tests::test_data_plane_state().await;
+    let route = crate::tests::ecw_resolved_route(SandboxId::new(), 1, backend.endpoint.clone());
+
+    let error = spaced_write_bytes(&state, route, "/tmp/dir/child".to_string(), vec![1], None)
+        .await
+        .expect_err("the guest refuses the parent directory");
+
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (StatusCode::BAD_REQUEST, "Not a directory (os error 20)"),
+    );
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+}
+
+/// An upload below a path component that is a file is refused where its
+/// parent directory is created: the guest's mkdir answers that the path exists
+/// but is not a directory. The upload answers 400 with that message and
+/// writes nothing.
+#[tokio::test]
+async fn an_upload_below_a_file_answers_a_bad_request() {
+    if !enter_insecure_internal_rpc_test() {
+        return;
+    }
+    let backend = spawn_upload_backend(0, directory_refusal, Some(parent_is_a_file_refusal)).await;
+    let state = crate::tests::test_data_plane_state().await;
+    let route = crate::tests::ecw_resolved_route(SandboxId::new(), 1, backend.endpoint.clone());
+
+    let error = spaced_write_bytes(&state, route, "/tmp/file/child".to_string(), vec![1], None)
+        .await
+        .expect_err("the guest refuses the parent directory");
+
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            "path exists but is not a directory: /tmp/file",
+        ),
+    );
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
 }

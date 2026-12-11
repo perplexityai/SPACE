@@ -1012,11 +1012,18 @@ fn spawn_error_status(error: io::Error, stage: SpawnStage) -> Status {
 }
 
 /// Tag a failed start with the request field it is about, unless the status
-/// already names a reason of its own (a full disk, say).
+/// already names a reason of its own (a full disk, say). A path refusal is the
+/// exception: the field says more about a failed start than the path's kind
+/// does, and the caller needs it to know what to fix.
 fn with_start_reason(mut status: Status, reason: &'static str) -> Status {
-    let metadata = status.metadata_mut();
-    if !metadata.contains_key(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY) {
-        metadata.insert(
+    let current = status
+        .metadata()
+        .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+        .and_then(|value| value.to_str().ok());
+    let replaceable =
+        current.is_none() || current == Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED);
+    if replaceable {
+        status.metadata_mut().insert(
             pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,
             tonic::metadata::MetadataValue::from_static(reason),
         );

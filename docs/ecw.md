@@ -430,19 +430,20 @@ sandbox to open the read, then up to another 120 seconds for those first bytes
 or that end, so a response can take up to about four minutes. A directory
 answers `400` with the guest's reason, as envd answers it, except on a Windows
 guest, which cannot open a directory as a file and answers `403`. A FIFO and a
-socket also answer `400` with the guest's reason. On a Windows guest, a file
-that another process opened without sharing read access, or locked, answers
-`409` with the guest's reason; a file another process holds open but shares for
-reading is read as usual. Other failures keep their own status, such as `403`
-for a file the user may not read.
+socket also answer `400` with the guest's reason, as does a path that runs
+through a file on a Linux guest. On a Windows guest, a file that another
+process opened without sharing read access, or locked, answers `409` with the
+guest's reason; a file another process holds open but shares for reading is
+read as usual. Other failures keep their own status, such as `403` for a file
+the user may not read.
 
-While a release rolls out, a sandbox from an older template answers a FIFO or
-a socket with another error, and an older Windows template answers a file in
-use `400`. An older data plane answers a newer guest's FIFO or socket refusal
-`502` "Sandbox is not running". When the guest reports the failure on the
-read's stream rather than refusing the read, as it does for a directory and
-for a Windows file in use, an older data plane answers `200` and then aborts
-the body.
+While a release rolls out, a sandbox from an older template answers a FIFO, a
+socket or a path through a file with another error, and an older Windows
+template answers a file in use `400`. An older data plane answers a newer
+guest's FIFO or socket refusal `502` "Sandbox is not running". When the guest
+reports the failure on the read's stream rather than refusing the read, as it
+does for a directory and for a Windows file in use, an older data plane answers
+`200` and then aborts the body.
 
 `POST /files` accepts `multipart/form-data` and `application/octet-stream`
 uploads of up to 256 MiB per request, which the data plane streams to a spool
@@ -462,6 +463,13 @@ for what an interrupted write leaves behind. JSON file writes (`{"path": …, "c
 also used when the request has no `Content-Type`) are capped at 1 MiB of
 request body and return `413` above that; send larger files as multipart or
 octet-stream.
+
+On a Linux guest, an upload whose destination is a directory, or whose path
+runs through a file, answers `400` with the guest's reason, as envd answers an
+upload to a directory. The Windows guest's answer is unchanged. While a release
+rolls out, a sandbox from an older template answers either upload `502` until
+its template is rebuilt, and an older data plane answers a newer guest's
+refusal the same way.
 
 ### Retrying an ambiguous command start
 
