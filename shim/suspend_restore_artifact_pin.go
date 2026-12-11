@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	pb "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -43,6 +44,9 @@ func applySuspendRestoreArtifactPin(
 ) error {
 	if artifactID == "" {
 		return nil
+	}
+	if _, err := uuid.Parse(artifactID); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid suspend-restore artifact id %q: %v", artifactID, err)
 	}
 	supported, err := probeSuspendRestoreArtifactPinSupport(ctx, connection)
 	if err != nil {
