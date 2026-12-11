@@ -536,3 +536,10 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
     ],
 )
+
+exports_files(
+    [
+        "src/lib.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

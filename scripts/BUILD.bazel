@@ -2,7 +2,9 @@ load("//bazel:rust.bzl", "space_rust_binary")
 
 exports_files(
     [
+        "benchmarks/README.md",
         "bootstrap-templates.sh",
+        "build-guide-docs.sh",
         "build/agent-bundle.py",
         "build/install-agent-bundle.py",
         "generate-env-contract.rs",

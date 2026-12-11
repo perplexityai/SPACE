@@ -56,3 +56,10 @@ space_rust_test(
         "@crates//:tokio-1.53.3",
     ],
 )
+
+exports_files(
+    [
+        "src/main.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

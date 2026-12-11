@@ -1,4 +1,128 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load(
+    "//bazel:docs.bzl",
+    "docs_api_reference",
+    "docs_guide",
+    "docs_guide_test",
+    "docs_mermaid_bundle",
+    "docs_site",
+)
+load("//bazel:node.bzl", "node_test")
+
 exports_files([
     "api/package-lock.json",
     "configuration.md",
 ])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            ".env",
+            ".env.*",
+            "**/.env",
+            "**/.env.*",
+            "*.env",
+            "**/*.env",
+            "*.local.*",
+            "**/*.local.*",
+            "**/__pycache__/**",
+            "**/*.pyc",
+            "api/node_modules/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "site_lib",
+    srcs = [
+        "site/build.py",
+        "site/theme_assets.py",
+    ],
+    imports = ["site"],
+)
+
+py_test(
+    name = "site_test",
+    size = "small",
+    srcs = ["site/test_build.py"],
+    main = "site/test_build.py",
+    deps = [":site_lib"],
+)
+
+node_test(
+    name = "theme_test",
+    timeout = "short",
+    srcs = ["site/test_theme.cjs"],
+    data = ["site/theme/system-theme.js"],
+    test_args = [
+        "--test",
+        "docs/site/test_theme.cjs",
+    ],
+)
+
+genrule(
+    name = "openapi_spec",
+    outs = ["m1_openapi.json"],
+    cmd = "$(execpath //crates/l40_api/api:example_m1_openapi) > $@",
+    tools = ["//crates/l40_api/api:example_m1_openapi"],
+    visibility = ["//visibility:public"],
+)
+
+docs_mermaid_bundle(
+    name = "mermaid_bundle",
+    srcs = [
+        "api/package.json",
+        "book/bundle-mermaid.mjs",
+    ],
+    node_modules = "@npm_docs_api//:node_modules.tar",
+    visibility = ["//visibility:public"],
+)
+
+docs_guide(
+    name = "guide",
+    out = "guide.tar",
+    mermaid_bundle = ":mermaid_bundle",
+    node_modules = "@npm_docs_api//:node_modules.tar",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_api_reference(
+    name = "api_reference",
+    out = "api_reference.tar",
+    node_modules = "@npm_docs_api//:node_modules.tar",
+    openapi_spec = ":openapi_spec",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_site(
+    name = "site",
+    out = "site.tar",
+    api_reference = ":api_reference",
+    guide = ":guide",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_guide_test(
+    name = "guide_test",
+    timeout = "short",
+    guide = ":guide",
+    mermaid_bundle = ":mermaid_bundle",
+    node_modules = "@npm_docs_api//:node_modules.tar",
+    repo_inputs = ["//:docs_repo_inputs"],
+)
+
+test_suite(
+    name = "docs_tests",
+    tests = [
+        ":guide_test",
+        ":site_test",
+        ":theme_test",
+    ],
+)

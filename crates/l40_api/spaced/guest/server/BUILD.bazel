@@ -662,3 +662,10 @@ space_rust_test(
         "//conditions:default": [],
     }),
 )
+
+exports_files(
+    [
+        "src/platform/unix/cgroup.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

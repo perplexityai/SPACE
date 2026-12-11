@@ -120,3 +120,10 @@ space_rust_test(
         "@crates//:tonic-0.14.6",  # keep
     ],
 )
+
+exports_files(
+    [
+        "src/environment.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

@@ -1,1 +1,63 @@
-exports_files(["package-lock.json"])
+load("//bazel:node.bzl", "node_test")
+
+exports_files([
+    "README.md",
+    "package-lock.json",
+])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            ".env",
+            ".env.*",
+            "**/.env",
+            "**/.env.*",
+            "*.env",
+            "**/*.env",
+            "*.local.*",
+            "**/*.local.*",
+            "dist/**",
+            "node_modules/**",
+            "out/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+node_test(
+    name = "typecheck_test",
+    timeout = "short",
+    srcs = [":srcs"],
+    command = "tsc",
+    node_modules = "@npm_console_loop//:node_modules.tar",
+    test_args = [
+        "--noEmit",
+        "-p",
+        ".",
+    ],
+    workdir = "scripts/console-loop",
+)
+
+node_test(
+    name = "unit_test",
+    timeout = "short",
+    srcs = [":srcs"],
+    data = ["//ui:src/lib/drain-preview.ts"],
+    node_modules = "@npm_console_loop//:node_modules.tar",
+    test_args = [
+        "--experimental-strip-types",
+        "--test",
+    ] + sorted(glob(["src/*.test.ts"])),
+    workdir = "scripts/console-loop",
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":typecheck_test",
+        ":unit_test",
+    ],
+)
