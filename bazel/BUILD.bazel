@@ -5,6 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:archcheck.bzl", "archcheck_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:rust_suites.bzl",
@@ -232,43 +233,13 @@ py_test(
 )
 
 # ---------------------------------------------------------------------------
-# Rust static checks (`rust-static-ci.yml` parity: rustfmt + archcheck)
+# Repository structure check (`rust-static-ci.yml` archcheck parity)
 # ---------------------------------------------------------------------------
 
-py_test(
-    name = "rustfmt_test",
-    size = "small",
-    srcs = ["rustfmt_test.py"],
-    args = [
-        "--rustfmt",
-        "$(rootpath @rules_rust//rust/toolchain:current_rustfmt_toolchain)",
-        "--edition",
-        "2024",
-        "--root",
-        "crates",
-        "--file",
-        "$(rootpath //scripts:generate-env-contract.rs)",
-    ],
-    data = [
-        "//:workspace_crate_sources",
-        "//scripts:generate-env-contract.rs",
-        "@rules_rust//rust/toolchain:current_rustfmt_toolchain",
-    ],
-    main = "rustfmt_test.py",
-)
-
-py_test(
+archcheck_test(
     name = "repo_structure_test",
     size = "small",
-    srcs = ["repo_structure_test.py"],
-    args = [
-        "--archcheck",
-        "$(rootpath //crates/tools/archcheck:archcheck)",
-        "--cargo",
-        "$(rootpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "--rustc",
-        "$(rootpath @rules_rust//rust/toolchain:current_rustc_files)",
-    ],
+    archcheck = "//crates/tools/archcheck",
     data = [
         "//:ARCHITECTURE.toml",
         "//:Cargo.lock",
@@ -276,9 +247,5 @@ py_test(
         "//:architecture-baseline.toml",
         "//:db_inputs",
         "//:workspace_crate_sources",
-        "//crates/tools/archcheck",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
     ],
-    main = "repo_structure_test.py",
 )
