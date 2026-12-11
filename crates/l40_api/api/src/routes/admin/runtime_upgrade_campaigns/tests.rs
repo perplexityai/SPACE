@@ -161,7 +161,11 @@ async fn a_start_for_a_kind_with_no_driver_is_refused() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
         return Ok(());
     };
-    for kind in ["sandboxes", "sandbox_memory_drops"] {
+    for kind in [
+        "sandboxes",
+        "sandbox_memory_drops",
+        "sandbox_force_restarts",
+    ] {
         let (status, body) = start(&h, start_body(kind, 1)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{kind}: {body}");
         assert_error_contains(&body, "no cluster-controller driver moves");
@@ -172,6 +176,11 @@ async fn a_start_for_a_kind_with_no_driver_is_refused() -> TestResult {
     let (status, body) = start(&h, invalid).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_error_contains(&body, "failure_budget must be at least 1");
+    let mut invalid_force = start_body("sandbox_force_restarts", 1);
+    invalid_force["include_running"] = json!(true);
+    let (status, body) = start(&h, invalid_force).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error_contains(&body, "include_running applies only to sandboxes campaigns");
     let (status, body) = h
         .as_operator(Method::GET, "/runtime-upgrade-campaigns", &[], None)
         .await;
@@ -288,7 +297,8 @@ async fn a_start_is_refused_while_a_campaign_moves_the_same_source() -> TestResu
     let (status, body) = start(&h, start_body("sandboxes", 1)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_error_contains(&body, first["id"].as_str().unwrap());
-    // Another kind or another source is free.
+    // Another kind or another source is free, while a duplicate for the same
+    // kind and source is refused.
     let (status, memory_drops) = start(&h, start_body("sandbox_memory_drops", 1)).await;
     assert_eq!(status, StatusCode::CREATED, "{memory_drops}");
     let drop_id = memory_drops["id"].as_str().unwrap();
@@ -301,6 +311,17 @@ async fn a_start_is_refused_while_a_campaign_moves_the_same_source() -> TestResu
     let (status, duplicate_drop) = start(&h, start_body("sandbox_memory_drops", 1)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{duplicate_drop}");
     assert_error_contains(&duplicate_drop, drop_id);
+    let (status, force) = start(&h, start_body("sandbox_force_restarts", 1)).await;
+    assert_eq!(status, StatusCode::CREATED, "{force}");
+    let fid = force["id"].as_str().unwrap();
+    let path = format!("/runtime-upgrade-campaigns/{fid}");
+    let (gs, gbody) = h.as_operator(Method::GET, &path, &[], None).await;
+    assert_eq!(gs, StatusCode::OK, "{gbody}");
+    assert_eq!(gbody["kind"], "sandbox_force_restarts");
+    assert_eq!(gbody["include_running"], false);
+    let (status, dup) = start(&h, start_body("sandbox_force_restarts", 1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_error_contains(&dup, fid);
     let (status, _) = start(&h, start_body("templates", 1)).await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, _) = start(&h, start_body("sandboxes", 2)).await;
@@ -556,6 +577,20 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
     };
     let mem_drops = insert_campaign(&h.db.pool, mem_seed).await?;
     items(&h, mem_drops, SubjectKind::Sandbox, ItemPhase::Pending, 5).await?;
+    let force_seed = CampaignSeed {
+        from: environment(8),
+        kind: CampaignKind::SandboxForceRestarts,
+        ..CampaignSeed::default()
+    };
+    let uncertified_force = insert_campaign(&h.db.pool, force_seed).await?;
+    items(
+        &h,
+        uncertified_force,
+        SubjectKind::Sandbox,
+        ItemPhase::Pending,
+        4,
+    )
+    .await?;
     let templates = insert_campaign(
         &h.db.pool,
         CampaignSeed {
@@ -581,6 +616,7 @@ async fn a_sandbox_campaign_without_an_edge_reports_its_pending_items_stranded()
     assert_eq!(stranded_of(finished), Some(json!(0)));
     assert_eq!(stranded_of(uncertified), Some(json!(2)));
     assert_eq!(stranded_of(mem_drops), Some(json!(5)));
+    assert_eq!(stranded_of(uncertified_force), Some(json!(4)));
     assert_eq!(stranded_of(templates), Some(Value::Null));
     Ok(())
 }
@@ -930,8 +966,16 @@ fn a_template_campaign_reports_its_workers_hold_after_the_substrates() {
                 expected,
                 "{phase:?} boots={boots} workers_hold={workers_hold}"
             );
-            for kind in [CampaignKind::Sandboxes, CampaignKind::SandboxMemoryDrops] {
-                assert_eq!(held(kind, phase, boots, workers_hold), None, "{phase:?}");
+            for kind in [
+                CampaignKind::Sandboxes,
+                CampaignKind::SandboxMemoryDrops,
+                CampaignKind::SandboxForceRestarts,
+            ] {
+                assert_eq!(
+                    held(kind, phase, boots, workers_hold),
+                    None,
+                    "{kind:?} {phase:?}"
+                );
             }
         }
     }

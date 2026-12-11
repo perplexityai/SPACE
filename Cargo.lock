@@ -8687,6 +8687,7 @@ dependencies = [
  "pplx-space-rollout-queue",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-teardown",
+ "pplx-space-snapshot-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde_json",
