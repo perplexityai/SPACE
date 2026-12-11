@@ -16,7 +16,8 @@ pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 
 /// Run alone, this argument makes `space-netgtw-svc` print the capabilities
 /// of its build as one line of [`capabilities_json`] and exit before parsing
-/// its options or starting telemetry, sockets or policy hydration. It answers
+/// its options or starting the async runtime, telemetry, sockets or policy
+/// hydration. It answers
 /// for the installed binary, which Sandbox Manager asks before a launch; a
 /// running gateway keeps its launch-time binary and answers through
 /// `GetStatsResponse.supports_egress_forward_rules`.
