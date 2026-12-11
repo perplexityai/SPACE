@@ -105,3 +105,15 @@ async fn connect_through_the_fixed_paths() {
         .expect_err("the substituted listener must receive no connection");
     drop(impostor);
 }
+
+#[test]
+fn capabilities_json_renders_one_compact_line() {
+    use super::{EGRESS_FORWARD_RULES_CAPABILITY, SUPPORTED_CAPABILITIES, capabilities_json};
+
+    assert_eq!(capabilities_json(&[]), r#"{"capabilities":[]}"#);
+    assert_eq!(
+        capabilities_json(&["a", "b"]),
+        r#"{"capabilities":["a","b"]}"#
+    );
+    assert!(!SUPPORTED_CAPABILITIES.contains(&EGRESS_FORWARD_RULES_CAPABILITY));
+}

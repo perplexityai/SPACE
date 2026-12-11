@@ -155,6 +155,18 @@ impl Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Answer the capability probe before parsing or setting anything up.
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(
+        pplx_space_net_gateway::PRINT_CAPABILITIES_FLAG,
+    )]) {
+        println!(
+            "{}",
+            pplx_space_net_gateway::capabilities_json(
+                pplx_space_net_gateway::SUPPORTED_CAPABILITIES
+            )
+        );
+        return Ok(());
+    }
     let config = Cli::parse().into_config()?;
     let telemetry = pplx_space_service_host::init_service_with_log_context(
         SERVICE_NAME,

@@ -1,4 +1,7 @@
 pub mod certificates;
+pub use pplx_space_net_gateway_client::{
+    PRINT_CAPABILITIES_FLAG, SUPPORTED_CAPABILITIES, capabilities_json,
+};
 pub mod control;
 pub mod debug;
 pub mod dns;

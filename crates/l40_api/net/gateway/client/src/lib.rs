@@ -14,6 +14,29 @@ pub type NetGatewayControlGrpcClient = proto::net_gateway_control_client::NetGat
 /// Route-identity profile this build of net-gateway advertises.
 pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 
+/// Run alone, this argument makes `space-netgtw-svc` print the capabilities
+/// of its build as one line of [`capabilities_json`] and exit before any
+/// setup, so Sandbox Manager can ask the installed binary what it supports.
+pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
+
+/// The capability of a gateway that enforces egress forward rules.
+pub const EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
+
+/// The capabilities this build of net-gateway implements. The probe and the
+/// gateway's status both report from this list.
+pub const SUPPORTED_CAPABILITIES: &[&str] = &[];
+
+/// One compact JSON line, `{"capabilities":[...]}`. Capability names are fixed
+/// identifiers that need no escaping.
+pub fn capabilities_json(capabilities: &[&str]) -> String {
+    let names = capabilities
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"capabilities\":[{names}]}}")
+}
+
 /// Oldest route-identity profile that supports verification-key updates. Kept
 /// separate from the advertised version so bumping the profile does not
 /// retroactively declare every older gateway unable to take keys.
