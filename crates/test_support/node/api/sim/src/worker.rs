@@ -546,6 +546,18 @@ impl WorkerApi for SimWorkerApiService {
                 "StartSandbox.netns_path is internal-only; use WorkerApiInternal",
             ));
         }
+        let stopped_materialization = req.target_state == sbx::WakeTargetState::Stopped as i32;
+        if !stopped_materialization
+            && !self.state.supports_suspend_restore_artifact_pin()
+            && req.expected_local_artifact_id.is_some()
+        {
+            return Err(Status::invalid_argument(
+                "expected_local_artifact_id applies only to stopped materialization",
+            ));
+        }
+        self.state
+            .record_expected_local_artifact_id(req.expected_local_artifact_id.clone())
+            .await;
         // A Start carrying the suspend checkpoint restores a locally
         // suspended sandbox, as sandbox-manager does.
         let suspend_checkpoint = req.checkpoint.as_deref() == Some("suspend");
@@ -1991,6 +2003,22 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
         request: Request<sbx::WakeRequest>,
     ) -> Result<Response<sbx::WakeResponse>, Status> {
         let req = request.into_inner();
+        let expected_local_artifact_id = req
+            .start_context
+            .as_ref()
+            .and_then(|context| context.expected_local_artifact_id.clone());
+        let stopped_materialization = req.target_state == sbx::WakeTargetState::Stopped as i32;
+        if !stopped_materialization
+            && !self.state.supports_suspend_restore_artifact_pin()
+            && expected_local_artifact_id.is_some()
+        {
+            return Err(Status::invalid_argument(
+                "expected_local_artifact_id applies only to stopped materialization",
+            ));
+        }
+        self.state
+            .record_expected_local_artifact_id(expected_local_artifact_id)
+            .await;
         let activation_policy = req
             .start_context
             .as_ref()

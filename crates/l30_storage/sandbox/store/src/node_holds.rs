@@ -413,7 +413,7 @@ fn holds_query(residency: ResidencyEvidence) -> String {
                           target_node_id, evacuation_restore_target,
                           restore_attempt_count, next_restore_attempt_at,
                           placement_changed_at, current_local_artifact_id,
-                          current_local_artifact_kind
+                          current_local_artifact_kind, current_local_artifact_origin
                      FROM sandboxes WHERE id = c.id OFFSET 0
                ) s"
     ))

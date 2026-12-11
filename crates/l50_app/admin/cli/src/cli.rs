@@ -150,9 +150,10 @@ pub(crate) enum SandboxCommands {
     /// (POST /admin/api/v1/sandboxes/{sandbox}:drop-memory).
     ///
     /// The sandbox stays suspended, repinned to a disk-only copy of its
-    /// suspend snapshot; the full snapshot is retained. Only a Kubernetes
-    /// sandbox suspended off a node that's gone is eligible. Prints the
-    /// enqueued operation; the cluster controller runs it.
+    /// suspend snapshot; the full snapshot is retained. Only an unplaced,
+    /// unencrypted Kubernetes sandbox pinned to its newest durable full
+    /// suspend snapshot is eligible. Prints the enqueued operation; the
+    /// cluster controller runs it.
     #[command(name = "drop-memory")]
     DropMemory {
         /// Sandbox id (sbx_<uuid>, a UUID, or its pod name).

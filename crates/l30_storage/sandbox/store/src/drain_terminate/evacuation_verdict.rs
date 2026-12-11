@@ -551,7 +551,7 @@ async fn read_facts(
                LEFT JOIN LATERAL (
                  SELECT s.id, 'restoring'::TEXT AS lifecycle, NOW() AS lifecycle_changed_at,
                         s.placement_changed_at, s.current_local_artifact_id,
-                        s.current_local_artifact_kind
+                        s.current_local_artifact_kind, s.current_local_artifact_origin
                   WHERE s.id IS NOT NULL
                ) claimed ON TRUE
                {fresh}

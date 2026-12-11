@@ -87,6 +87,7 @@ rust_test(
         "src/tests/restore_lease_completion.rs",
         "src/tests/runtime_evidence.rs",
         "src/tests/substrate_scope.rs",
+        "src/tests/suspend_restore_artifact_pin.rs",
         "src/worker_channels.rs",
         "src/worker_channels/tests.rs",
     ],

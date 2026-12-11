@@ -16,15 +16,24 @@ use crate::{
     no_newer_full_capture, no_newer_full_capture_ignoring_failed_retry,
     registered_before_restore_claim, restore_order_unordered,
     restore_order_unordered_in_retry_window, restore_pin_predates_claim,
-    snapshot_is_current_local_artifact, suspend_revert_eligibility,
+    snapshot_is_current_local_artifact, snapshot_is_pinned_suspend_artifact,
+    suspend_revert_eligibility,
 };
 
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
-/// the sandbox row aliased as `sandbox_alias` has a `state='ready'` full
-/// snapshot of its **current** artifact registered in
-/// `snapshot_storage_locations`.
+/// the sandbox row aliased as `sandbox_alias` has a `state='ready'` snapshot
+/// of its **current** suspend restore artifact registered in
+/// `snapshot_storage_locations`: either a `type='full'` checkpoint when pinned
+/// to `kind='full'`, or a `stop`-origin `type='disk'` snapshot when a
+/// suspended sandbox's memory was dropped offline (`kind='disk', origin='stop'`).
 pub(crate) fn matching_ready_backup_exists(sandbox_alias: &str) -> String {
-    matching_ready_backup_of_type_exists(sandbox_alias, "full")
+    let suspend_checkpoint = snapshot_is_pinned_suspend_artifact(sandbox_alias, "sn");
+    format!(
+        "EXISTS (SELECT 1 FROM snapshots sn \
+         JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id \
+         WHERE sn.sandbox_id = {sandbox_alias}.id AND ssl.orphaned_at IS NULL \
+         AND {suspend_checkpoint} AND sn.state = 'ready')"
+    )
 }
 
 /// The kind-parameterized body behind [`matching_ready_backup_exists`] and

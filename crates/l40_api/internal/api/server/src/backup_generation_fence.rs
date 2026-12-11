@@ -79,3 +79,22 @@ pub(crate) async fn refuse_superseded_backup_execution(
         generation,
     ))
 }
+
+/// Refuse a new backup registration on a row sealed for `:drop-memory` or
+/// already committed to its dropped `(disk, stop)` pin so a delayed or
+/// ungenerationed capture from an earlier node can't register a snapshot that
+/// outranks the retained checkpoint or breaks the seal.
+pub(crate) fn memory_drop_hold_status(
+    sandbox_id: SandboxId,
+    hold: pplx_space_sandbox_store::memory_drop::MemoryDropHold,
+) -> Status {
+    use pplx_space_sandbox_store::memory_drop::MemoryDropHold;
+    let state = match hold {
+        MemoryDropHold::Sealed => "sealed for memory drop",
+        MemoryDropHold::Dropped => "pinned to a memory-dropped disk",
+    };
+    Status::failed_precondition(format!(
+        "sandbox {sandbox_id} is {state}; new artifact backups cannot register while memory drop \
+         holds the row"
+    ))
+}

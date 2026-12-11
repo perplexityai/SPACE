@@ -12,26 +12,27 @@ use uuid::Uuid;
 use std::time::Duration;
 
 use super::{
-    CandidateRead, MemoryDropCandidate, MemoryDropRefusal, candidate, commit, dropped, pin_held,
-    refusal, release, renew, seal,
+    CandidateRead, MemoryDropCandidate, MemoryDropHold, MemoryDropRefusal, candidate, commit,
+    dropped, pin_held, refusal, release, renew, retained_full_snapshot, seal, share_lock_hold,
 };
 
-/// An eligible row: a Kubernetes sandbox suspended off its node, pinned to a
-/// full suspend artifact with one ready snapshot, whose last execution ran on
-/// a node that no longer has a `node_k8s` mapping. The node's name is the
-/// fixture's own, so a test that maps it leaves other fixtures eligible.
+/// An eligible row: a Kubernetes sandbox suspended off its node and pinned to a
+/// full suspend artifact with one ready snapshot. The execution node's name is
+/// the fixture's own, so a test that maps it leaves other fixtures isolated.
 struct Fixture {
     sandbox_id: SandboxId,
+    target_node_id: NodeId,
+    exec_node_name: String,
     artifact_id: LocalArtifactId,
     snapshot_id: SnapshotId,
-    target_node_id: NodeId,
 }
 
 impl Fixture {
     async fn insert(pool: &PgPool) -> TestResult<Self> {
         let sandbox_id = SandboxId::new();
-        let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
         let target_node_id = NodeId::new();
+        let exec_node_name = format!("worker-exec-{sandbox_id}");
+        let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
         sqlx::query(sql!(
             "INSERT INTO sandboxes
                 (id, user_id, org_id, managed_by, lifecycle, placement,
@@ -58,15 +59,16 @@ impl Fixture {
         ))
         .bind(sandbox_id)
         .bind(format!("sbx-{sandbox_id}"))
-        .bind(format!("worker-gone-{sandbox_id}"))
+        .bind(&exec_node_name)
         .execute(pool)
         .await?;
         let snapshot_id = insert_snapshot(pool, sandbox_id, artifact_id, "1 hour").await?;
         Ok(Self {
             sandbox_id,
+            target_node_id,
+            exec_node_name,
             artifact_id,
             snapshot_id,
-            target_node_id,
         })
     }
 
@@ -329,38 +331,6 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
                 'full', 'suspend', org_id
            FROM snapshots WHERE id = $2",
     ),
-    (
-        "live target node",
-        MemoryDropRefusal::NodeNotGone,
-        "WITH node AS (
-             INSERT INTO nodes (id, address, role, managed_by, state)
-             SELECT target_node_id, '10.0.0.40'::INET, 'worker', 'k8s', 'ready'
-               FROM sandboxes WHERE id = $1 AND $2::UUID IS NOT NULL
-             RETURNING id
-         )
-         INSERT INTO node_k8s (node_id, k8s_node_name)
-         SELECT id, 'worker-target' FROM node",
-    ),
-    (
-        "live last execution node",
-        MemoryDropRefusal::NodeNotGone,
-        "WITH node AS (
-             INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES (gen_random_uuid(), '10.0.0.41'::INET, 'worker', 'k8s', 'ready')
-             RETURNING id
-         )
-         INSERT INTO node_k8s (node_id, k8s_node_name)
-         SELECT node.id, ske.k8s_node_name
-           FROM node, sandbox_k8s_executions ske
-          WHERE ske.sandbox_id = $1 AND $2::UUID IS NOT NULL",
-    ),
-    // No node in the history means nothing to prove gone.
-    (
-        "executions name no node",
-        MemoryDropRefusal::NodeNotGone,
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL
-          WHERE sandbox_id = $1 AND $2::UUID IS NOT NULL",
-    ),
 ];
 
 /// The refusal after `refusal` in declaration order, or `None` after the
@@ -380,8 +350,7 @@ fn next_refusal(refusal: MemoryDropRefusal) -> Option<MemoryDropRefusal> {
         Encrypted => Some(NotFullSuspendPin),
         NotFullSuspendPin => Some(NoDurableCopy),
         NoDurableCopy => Some(NewerFullSnapshot),
-        NewerFullSnapshot => Some(NodeNotGone),
-        NodeNotGone => None,
+        NewerFullSnapshot => None,
     }
 }
 
@@ -435,25 +404,39 @@ async fn each_disqualifier_makes_the_row_ineligible() -> TestResult {
 }
 
 #[tokio::test]
-async fn only_the_newest_execution_node_counts() -> TestResult {
+async fn live_target_and_execution_nodes_keep_the_row_eligible_through_commit() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    // An older execution ran on a node that's still up; the newest didn't.
+    insert_node(
+        &db.pool,
+        fixture.target_node_id,
+        &format!("worker-target-{}", fixture.sandbox_id),
+    )
+    .await?;
+    insert_node(&db.pool, NodeId::new(), &fixture.exec_node_name).await?;
+
+    assert_eq!(fixture.refusal(&db.pool).await?, None);
+    let token = Uuid::now_v7();
+    let sealed = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+        .await?
+        .expect("eligible despite registered target and execution nodes");
+    let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
+    assert!(commit(&db.pool, fixture.sandbox_id, token, &sealed, disk).await?);
+    assert!(dropped(&db.pool, fixture.sandbox_id).await?);
+
+    // A suspended row whose execution history names no node is likewise
+    // eligible once node absence isn't required.
+    let nameless = Fixture::insert(&db.pool).await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-             state, active, terminated_at)
-         VALUES ($1, 0, 'sbx-old', 'space-sandboxes', 'worker-live',
-                 'terminated', FALSE, NOW() - INTERVAL '1 day')"
+        "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL WHERE sandbox_id = $1"
     ))
-    .bind(fixture.sandbox_id)
+    .bind(nameless.sandbox_id)
     .execute(&db.pool)
     .await?;
-    insert_node(&db.pool, NodeId::new(), "worker-live").await?;
-
-    assert!(fixture.read(&db.pool).await?.is_some());
+    assert_eq!(nameless.refusal(&db.pool).await?, None);
+    assert!(nameless.read(&db.pool).await?.is_some());
     Ok(())
 }
 
@@ -1141,3 +1124,176 @@ async fn commit_refuses_when_an_active_execution_exists() -> TestResult {
 
 #[path = "restore_tests.rs"]
 mod restore_tests;
+
+#[tokio::test]
+async fn retained_full_snapshot_checks_newer_siblings_and_retried_pins() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let fixture = Fixture::insert(&db.pool).await?;
+    // A `creating` full snapshot for a newer artifact outranks the pinned one
+    // in `retained_full_snapshot`.
+    let newer_artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
+    insert_snapshot_in(
+        &db.pool,
+        fixture.sandbox_id,
+        newer_artifact,
+        "1 minute",
+        "creating",
+    )
+    .await?;
+    assert_eq!(
+        retained_full_snapshot(&db.pool, fixture.sandbox_id, fixture.artifact_id).await?,
+        Err(MemoryDropRefusal::NewerFullSnapshot)
+    );
+
+    // By contrast, a newer ready backup of the *same* pinned artifact keeps
+    // that artifact as the newest full snapshot and reports the newer snapshot id.
+    let same_pin_fixture = Fixture::insert(&db.pool).await?;
+    let newer_same_pin = insert_snapshot_in(
+        &db.pool,
+        same_pin_fixture.sandbox_id,
+        same_pin_fixture.artifact_id,
+        "1 minute",
+        "ready",
+    )
+    .await?;
+    assert_eq!(
+        retained_full_snapshot(
+            &db.pool,
+            same_pin_fixture.sandbox_id,
+            same_pin_fixture.artifact_id
+        )
+        .await?,
+        Ok(newer_same_pin)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_lock_hold_reports_sealed_and_dropped_rows() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let missing = SandboxId::new();
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(share_lock_hold(&mut *tx, missing).await?, None);
+    tx.rollback().await?;
+
+    let fixture = Fixture::insert(&db.pool).await?;
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(share_lock_hold(&mut *tx, fixture.sandbox_id).await?, None);
+    tx.rollback().await?;
+
+    // An expired seal doesn't fence backup registration.
+    let expired = Uuid::now_v7();
+    seal_row(&db.pool, fixture.sandbox_id, expired, Duration::ZERO).await?;
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(share_lock_hold(&mut *tx, fixture.sandbox_id).await?, None);
+    tx.rollback().await?;
+
+    // A live seal reports `Sealed`.
+    let token = Uuid::now_v7();
+    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+        .await?
+        .expect("eligible");
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        share_lock_hold(&mut *tx, fixture.sandbox_id).await?,
+        Some(MemoryDropHold::Sealed)
+    );
+    tx.rollback().await?;
+
+    // Once committed, the row reports `Dropped`.
+    let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
+    assert!(commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        share_lock_hold(&mut *tx, fixture.sandbox_id).await?,
+        Some(MemoryDropHold::Dropped)
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_row_is_durable_for_source_release_only_when_pinned_disk_backup_is_ready()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let fixture = Fixture::insert(&db.pool).await?;
+    insert_node(&db.pool, fixture.target_node_id, &fixture.exec_node_name).await?;
+
+    let durable_sql = sql!(format!(
+        "SELECT ({}) FROM sandboxes s WHERE s.id = $1",
+        pplx_space_sandbox_portability::snapshot_durable_for_source_release("s")
+    ));
+    let durable_before: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(durable_sql.as_str()))
+        .bind(fixture.sandbox_id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(
+        durable_before,
+        "pre-drop row with ready full snapshot is durable"
+    );
+
+    let token = Uuid::now_v7();
+    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+        .await?
+        .expect("eligible on live holding node");
+    let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
+    assert!(commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+
+    // The retained `full` snapshot is still `ready`, but the row is now pinned
+    // to `(disk, stop)` — without a ready `(disk, stop)` backup in
+    // `snapshot_storage_locations`, source release must NOT treat the retained
+    // `full` snapshot as satisfying durability.
+    let durable_without_disk_backup: bool =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(durable_sql.as_str()))
+            .bind(fixture.sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(
+        !durable_without_disk_backup,
+        "retained full snapshot alone must not satisfy source-release durability for a (disk, stop)-pinned row"
+    );
+
+    // Registering the ready `(disk, stop)` snapshot makes the dropped row
+    // durable for source release so draining or terminating the live holding
+    // node neither blocks nor marks the sandbox lost.
+    let disk_snapshot_id = SnapshotId::from_uuid(Uuid::now_v7());
+    sqlx::query(sql!(
+        "INSERT INTO snapshots
+            (id, sandbox_id, type, state, timestamp, local_artifact_id,
+             artifact_kind, artifact_origin, org_id)
+         VALUES ($1, $2, 'disk', 'ready', NOW(), $3, 'disk', 'stop', $4::UUID)"
+    ))
+    .bind(disk_snapshot_id)
+    .bind(fixture.sandbox_id)
+    .bind(disk)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations
+            (snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, $2, $3::UUID)"
+    ))
+    .bind(disk_snapshot_id)
+    .bind(storage_uri(fixture.sandbox_id, disk_snapshot_id))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+
+    let durable_with_disk_backup: bool =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(durable_sql.as_str()))
+            .bind(fixture.sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(
+        durable_with_disk_backup,
+        "ready (disk, stop) backup must satisfy source-release durability on a live holding node"
+    );
+    Ok(())
+}

@@ -61,14 +61,16 @@
 //! it directly. Enumerated rather than counted, because an earlier revision of
 //! this paragraph undercounted them:
 //!
-//! 1. `matching_ready_backup_exists`, in this file.
+//! 1. `matching_ready_backup_exists`, in this file (via
+//!    [`snapshot_is_pinned_suspend_artifact`]).
 //! 2. [`snapshot_is_live_restore_source`], in this file — the deletion guard.
 //! 3. The snapshot-retention store's marked-restore-breach reporting query,
 //!    which composes the fragment directly rather than through (2).
-//! 4. The Kubernetes substrate's marked suspend restore-source selector.
-//! 5. Its disk-only sibling, for an evacuated `stopped` sandbox. That one
-//!    exists because (4) filters `sn.type = 'full'`; both resolve their
-//!    source through this fragment, so one guard covers both.
+//! 4. The marked suspend restore-source selectors (via
+//!    [`snapshot_is_pinned_suspend_artifact`], which admits full checkpoints
+//!    and `stop`-origin disk pins).
+//! 5. Its disk-only sibling, for an evacuated `stopped` sandbox; both resolve
+//!    their source through this fragment, so one guard covers both.
 //!
 //! Narrowing the fragment therefore touches a *reporting* query and a
 //! portability probe, not just the two selectors and the guard.
@@ -197,6 +199,64 @@ pub fn snapshot_is_current_local_artifact(sandbox_alias: &str, snapshot_alias: &
              {sandbox_alias}.current_local_artifact_id IS NOT NULL\n\
              AND {snapshot_alias}.local_artifact_id IS NOT NULL\n\
              AND {matches_marker}\n\
+         )"
+    )
+}
+
+/// Returns a non-NULL boolean SQL fragment evaluating to TRUE iff
+/// `sandbox_alias` currently pins a `stop`-origin `disk` artifact.
+pub fn sandbox_pins_stop_disk(sandbox_alias: &str) -> String {
+    let stop = ArtifactOrigin::Stop.as_str();
+    format!(
+        "(\n\
+             {sandbox_alias}.current_local_artifact_id IS NOT NULL\n\
+             AND {sandbox_alias}.current_local_artifact_kind IS NOT NULL\n\
+             AND {sandbox_alias}.current_local_artifact_kind = 'disk'\n\
+             AND {sandbox_alias}.current_local_artifact_origin IS NOT NULL\n\
+             AND {sandbox_alias}.current_local_artifact_origin = '{stop}'\n\
+         )"
+    )
+}
+
+/// Returns a non-NULL boolean SQL fragment evaluating to TRUE iff
+/// `snapshot_alias` is the exact `stop`-origin `disk` snapshot pinned on
+/// `sandbox_alias` (the pin shape left when a suspended sandbox's memory is
+/// dropped offline, or when a stopped sandbox is evacuated).
+///
+/// NULL-safe under negation: every nullable column is guarded with
+/// `IS NOT NULL` before equality comparison.
+pub fn snapshot_is_pinned_stop_disk(sandbox_alias: &str, snapshot_alias: &str) -> String {
+    let pinned = snapshot_is_current_local_artifact(sandbox_alias, snapshot_alias);
+    let stop = ArtifactOrigin::Stop.as_str();
+    format!(
+        "(\n\
+             {pinned}\n\
+             AND {sandbox_alias}.current_local_artifact_kind = 'disk'\n\
+             AND {sandbox_alias}.current_local_artifact_origin IS NOT NULL\n\
+             AND {sandbox_alias}.current_local_artifact_origin = '{stop}'\n\
+             AND {snapshot_alias}.type = 'disk'\n\
+             AND {snapshot_alias}.artifact_origin IS NOT NULL\n\
+             AND {snapshot_alias}.artifact_origin = '{stop}'\n\
+         )"
+    )
+}
+
+/// Returns a non-NULL boolean SQL fragment evaluating to TRUE iff
+/// `snapshot_alias` is the pinned artifact a suspend restore loads for
+/// `sandbox_alias`: either a `type = 'full'` checkpoint (`kind = 'full'`) or a
+/// `stop`-origin `type = 'disk'` snapshot (`kind = 'disk', origin = 'stop'`).
+pub fn snapshot_is_pinned_suspend_artifact(sandbox_alias: &str, snapshot_alias: &str) -> String {
+    let pins_stop_disk = sandbox_pins_stop_disk(sandbox_alias);
+    let pinned = snapshot_is_current_local_artifact(sandbox_alias, snapshot_alias);
+    let pinned_stop_disk = snapshot_is_pinned_stop_disk(sandbox_alias, snapshot_alias);
+    format!(
+        "(\n\
+             (\n\
+                 NOT {pins_stop_disk}\n\
+                 AND {pinned}\n\
+                 AND {snapshot_alias}.type = 'full'\n\
+             )\n\
+             OR {pinned_stop_disk}\n\
          )"
     )
 }
@@ -1636,7 +1696,7 @@ pub fn recoverable_suspend_snapshot_exists(sandbox_alias: &str) -> String {
 ///   `wake → modify → re-suspend` cycle must not release the source on a stale
 ///   prior-cycle snapshot, and there is no cohort restore to keep in step with.
 pub fn snapshot_durable_for_source_release(sandbox_alias: &str) -> String {
-    let pinned = snapshot_is_current_local_artifact(sandbox_alias, "sn");
+    let pinned_suspend = snapshot_is_pinned_suspend_artifact(sandbox_alias, "sn");
     let no_newer = no_newer_full_snapshot(sandbox_alias, "sn");
     // Keep the sandbox correlation in a single EXISTS so a fleet-wide caller
     // can use a hash semi/anti join. OR-ing complete EXISTS expressions makes
@@ -1647,13 +1707,13 @@ pub fn snapshot_durable_for_source_release(sandbox_alias: &str) -> String {
                FROM snapshots sn
                JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
               WHERE sn.sandbox_id = {sandbox_alias}.id
-                AND sn.type = 'full'
                 AND sn.state = 'ready'
                 AND ssl.orphaned_at IS NULL
                 AND (
-                    {pinned}
+                    {pinned_suspend}
                     OR (
                         {sandbox_alias}.current_local_artifact_id IS NULL
+                        AND sn.type = 'full'
                         AND (
                             ({sandbox_alias}.evacuation_restore_target IS NOT NULL AND {no_newer})
                             OR (

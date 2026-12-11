@@ -19,7 +19,32 @@ use pplx_space_sandbox_portability::{
 use pplx_space_sandbox_teardown::observed_states::publish_carries_execution;
 use pplx_space_sql_locator::sql;
 
-use super::{FULL_SUSPEND_PIN, NODE_GONE, UNPLACED, durable_copy, newest_full_snapshot};
+use super::{FULL_SUSPEND_PIN, UNPLACED, durable_copy, newest_full_snapshot};
+
+/// The node checks: neither the placement's node nor the node of the newest
+/// execution that names one has a `node_k8s` mapping, and an execution names a
+/// node.
+const NODE_GONE: &str = "NOT EXISTS (
+                SELECT 1 FROM node_k8s nk WHERE nk.node_id = s.target_node_id
+            )
+            AND EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions ske
+                 WHERE ske.sandbox_id = s.id
+                   AND ske.k8s_node_name IS NOT NULL
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM node_k8s nk
+                 WHERE nk.k8s_node_name = (
+                     SELECT ske.k8s_node_name
+                       FROM sandbox_k8s_executions ske
+                      WHERE ske.sandbox_id = s.id
+                        AND ske.k8s_node_name IS NOT NULL
+                      ORDER BY ske.generation DESC
+                      LIMIT 1
+                 )
+            )";
 
 /// Which object-store `endpoint=` overrides restore-time memory drop accepts on
 /// `snapshot_storage_locations.storage_connection_string`.

@@ -1166,3 +1166,182 @@ async fn an_unvouched_generation_fences_but_orders_nothing() -> TestResult {
     assert_eq!(ready, Some(false));
     Ok(())
 }
+
+/// Memory drop's seal and committed `(disk, stop)` pin refuse new backup
+/// attempts (with or without `execution_generation`, including verdict-only
+/// probes) without suppressing `superseded_generation` on retired executions,
+/// while idempotent replays of an already-registered attempt and attempts after
+/// an expired seal still succeed.
+#[tokio::test(flavor = "current_thread")]
+async fn memory_drop_seal_and_dropped_pin_fence_new_backup_attempts() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
+    run_execution(pool, sandbox_id, 1).await?;
+
+    // Register an initial checkpoint before sealing so we can verify idempotent
+    // replay of an existing `backup_attempt_id` remains admitted.
+    let retained_artifact = LocalArtifactId::new();
+    let retained_attempt = SnapshotId::new();
+    begin_teardown_backup_of(
+        &fixture.service,
+        source_ip,
+        sandbox_id,
+        retained_artifact,
+        retained_attempt,
+        1,
+    )
+    .await
+    .expect("initial registration succeeds");
+    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
+        .bind(retained_attempt)
+        .execute(pool)
+        .await?;
+
+    // Transition to `suspended` first (moving `lifecycle` fires
+    // `sandboxes_clear_restore_lease`), then stamp the memory-drop seal on the
+    // already-`suspended` row just as `memory_drop::seal` does.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'suspended',
+                placement = 'unplaced',
+                active_node_id = NULL,
+                current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(retained_artifact)
+    .execute(pool)
+    .await?;
+    let seal_token = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_token = $2,
+                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE id = $1
+            AND lifecycle = 'suspended'"
+    ))
+    .bind(sandbox_id)
+    .bind(seal_token)
+    .execute(pool)
+    .await?;
+
+    // 1. Sealed row refuses a new generation-tagged attempt and rolls back the
+    //    insert.
+    let sealed_attempt = SnapshotId::new();
+    let err = begin_teardown_backup(&fixture.service, source_ip, sandbox_id, sealed_attempt, 1)
+        .await
+        .expect_err("sealed row must refuse new backup registration");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert_eq!(
+        backup_execution_superseded_generation(&err),
+        None,
+        "memory-drop hold refusal isn't an execution-supersession verdict"
+    );
+    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM snapshots WHERE id = $1"))
+        .bind(sealed_attempt)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, 0, "refused attempt must roll back its snapshot row");
+
+    // 2. Sealed row also refuses an ungenerationed legacy attempt and a
+    //    `fence_verdict_only` probe.
+    for (execution_generation, fence_verdict_only) in [(None, false), (Some(1), true)] {
+        let attempt = SnapshotId::new();
+        let mut req = teardown_backup_request(sandbox_id, LocalArtifactId::new(), attempt, 1);
+        req.execution_generation = execution_generation;
+        req.execution_generation_names_capture = execution_generation.is_some();
+        req.fence_verdict_only = fence_verdict_only;
+        let err = fixture
+            .service
+            .begin_artifact_backup(request_from_node(req, source_ip))
+            .await
+            .expect_err("sealed row must refuse new attempt");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM snapshots WHERE id = $1"))
+            .bind(attempt)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 0);
+    }
+
+    // 3. Idempotent replay of the pre-existing `retained_attempt` still
+    //    succeeds while sealed.
+    begin_teardown_backup_of(
+        &fixture.service,
+        source_ip,
+        sandbox_id,
+        retained_artifact,
+        retained_attempt,
+        1,
+    )
+    .await
+    .expect("idempotent replay of existing attempt succeeds while sealed");
+
+    // 4. Commit the memory drop (`('suspended', 'unplaced', 'disk', 'stop')`,
+    //    seal cleared): new attempts stay refused, while a retired execution
+    //    still receives `superseded_generation` so the worker evicts its copy.
+    let disk_artifact = LocalArtifactId::new();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop',
+                restore_lease_token = NULL,
+                restore_lease_expires_at = NULL
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(disk_artifact)
+    .execute(pool)
+    .await?;
+
+    let dropped_attempt = SnapshotId::new();
+    let err = begin_teardown_backup(&fixture.service, source_ip, sandbox_id, dropped_attempt, 1)
+        .await
+        .expect_err("dropped row must refuse new backup registration");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert_eq!(backup_execution_superseded_generation(&err), None);
+
+    retire_execution(pool, sandbox_id, 1).await?;
+    let superseded_err = begin_teardown_backup(
+        &fixture.service,
+        source_ip,
+        sandbox_id,
+        SnapshotId::new(),
+        1,
+    )
+    .await
+    .expect_err("retired execution on dropped row must still report supersession");
+    assert_superseded_refusal(&superseded_err, 1);
+
+    // 5. Once woken into a fresh execution (`lifecycle = 'started'`), new
+    //    backups register normally again.
+    run_execution(pool, sandbox_id, 2).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'started',
+                placement = 'placed',
+                current_local_artifact_id = NULL,
+                current_local_artifact_kind = NULL,
+                current_local_artifact_origin = NULL
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    begin_teardown_backup(
+        &fixture.service,
+        source_ip,
+        sandbox_id,
+        SnapshotId::new(),
+        2,
+    )
+    .await
+    .expect("woken sandbox admits new execution's backup");
+    Ok(())
+}

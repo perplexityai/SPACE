@@ -1013,6 +1013,15 @@ impl ClusterApiService {
             .await
             .map_err(|e| Status::internal(format!("begin tx: {e}")))?;
 
+        // Lock the sandbox row `FOR SHARE` first in canonical sandbox ->
+        // snapshots -> executions order so `:drop-memory`'s `FOR UPDATE` seal
+        // and `BeginArtifactBackup` serialize cleanly without blocking
+        // concurrent backup registrations for the same sandbox.
+        let memory_drop_hold =
+            pplx_space_sandbox_store::memory_drop::share_lock_hold(&mut tx, sandbox_id)
+                .await
+                .map_err(|e| Status::internal(format!("memory-drop hold lookup: {e}")))?;
+
         let (persisted, outcome) = snapshot_store::insert(&mut tx, &snapshot)
             .await
             .map_err(snapshot_insert_status)?;
@@ -1058,6 +1067,19 @@ impl ClusterApiService {
             "backup attempt",
         )
         .await?;
+        // Refuse any new attempt on a row sealed for or committed by
+        // `:drop-memory`, after the generation fence (so retired executions
+        // still receive `superseded_generation` and release their local copy)
+        // and after source-node authorization (so unauthorized callers don't
+        // probe sandbox state). Idempotent replays of an existing
+        // `backup_attempt_id` (`InsertOutcome::Existing`) still succeed.
+        if outcome == snapshot_store::InsertOutcome::Created
+            && let Some(hold) = memory_drop_hold
+        {
+            return Err(backup_generation_fence::memory_drop_hold_status(
+                sandbox_id, hold,
+            ));
+        }
         // A verdict-only request has had its answer: roll the insert back, so
         // asking can't leave a row that outranks the sandbox's ready snapshot.
         if req.fence_verdict_only {

@@ -25,8 +25,9 @@ use pplx_space_node_status_store::environment_refusal;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    no_newer_full_snapshot, restore_retry_source_snapshot_is_current,
+    no_newer_full_snapshot, restore_retry_source_snapshot_is_current, sandbox_pins_stop_disk,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub struct RestoreCandidateRow {
     /// from its local artifact.
     pub storage_uri: Option<String>,
     pub source_node_id: Option<NodeId>,
+    pub expected_local_artifact_id: Option<LocalArtifactId>,
     pub environment_refusal: Option<String>,
 }
 
@@ -65,7 +67,12 @@ static SOURCE_FRESH: LazyLock<String> = LazyLock::new(|| {
                         sn.guest_arch,
                         sn.state_format_name,
                         sn.state_format_version,
-                        sn.execution_metadata
+                        sn.execution_metadata,
+                        CASE
+                            WHEN s.current_local_artifact_kind = 'full'
+                                THEN COALESCE(s.current_local_artifact_id, sn.local_artifact_id)
+                            ELSE sn.local_artifact_id
+                        END AS expected_local_artifact_id
                  FROM sandboxes s
                  JOIN snapshots sn ON sn.sandbox_id = s.id
                  WHERE s.id = $1
@@ -78,6 +85,7 @@ static SOURCE_FRESH: LazyLock<String> = LazyLock::new(|| {
                     nd.node_api_endpoint,
                     NULL::TEXT AS storage_uri,
                     COALESCE(s.target_node_id, s.active_node_id) AS source_node_id,
+                    latest_snapshot.expected_local_artifact_id,
                     environment_gate.refusal AS environment_refusal
              FROM sandboxes s
              CROSS JOIN latest_snapshot
@@ -91,6 +99,7 @@ static SOURCE_FRESH: LazyLock<String> = LazyLock::new(|| {
                  SELECT {refusal} AS refusal
              ) environment_gate
              WHERE s.id = $1
+               AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
                AND n.managed_by = $2
                AND n.role = 'worker'
                AND nd.deleted_at IS NULL
@@ -177,7 +186,8 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
                         sn.guest_arch,
                         sn.state_format_name,
                         sn.state_format_version,
-                        sn.execution_metadata
+                        sn.execution_metadata,
+                        sn.local_artifact_id AS expected_local_artifact_id
                  FROM sandboxes s
                  JOIN snapshots sn ON sn.sandbox_id = s.id
                  WHERE s.id = $1
@@ -190,6 +200,7 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
                     nd.node_api_endpoint,
                     NULL::TEXT AS storage_uri,
                     COALESCE(s.target_node_id, s.active_node_id) AS source_node_id,
+                    latest_snapshot.expected_local_artifact_id,
                     environment_gate.refusal AS environment_refusal
              FROM sandboxes s
              CROSS JOIN latest_snapshot
@@ -203,6 +214,7 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
                  SELECT {refusal} AS refusal
              ) environment_gate
              WHERE s.id = $1
+               AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
                AND n.managed_by = $2
                AND n.role = 'worker'
                AND nd.deleted_at IS NULL
@@ -282,11 +294,16 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
 /// it is ready.
 static REMOTE_FRESH: LazyLock<String> = LazyLock::new(|| {
     let remote_source = no_newer_full_snapshot("s", "sn");
+    let pins_stop_disk = sandbox_pins_stop_disk("s");
     sql!(format!(
         "WITH latest_snapshot AS (
                  SELECT sn.id AS snapshot_id,
                         storage.storage_connection_string AS storage_uri,
-                        COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id,
+                        CASE
+                            WHEN s.current_local_artifact_kind = 'disk' THEN NULL
+                            ELSE COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id)
+                        END AS source_node_id,
+                        sn.local_artifact_id AS expected_local_artifact_id,
                         sn.runtime,
                         sn.guest_os,
                         sn.guest_arch,
@@ -303,6 +320,7 @@ static REMOTE_FRESH: LazyLock<String> = LazyLock::new(|| {
                      LIMIT 1
                  ) storage ON TRUE
                  WHERE s.id = $1
+                   AND NOT {pins_stop_disk}
                    AND sn.type = 'full'
                    AND sn.state = 'ready'
                    AND {remote_source}
@@ -313,6 +331,7 @@ static REMOTE_FRESH: LazyLock<String> = LazyLock::new(|| {
                     nd.node_api_endpoint,
                     latest_snapshot.storage_uri,
                     latest_snapshot.source_node_id,
+                    latest_snapshot.expected_local_artifact_id,
                     environment_gate.refusal AS environment_refusal
              FROM latest_snapshot
              JOIN nodes n ON n.id IS DISTINCT FROM latest_snapshot.source_node_id
@@ -412,11 +431,16 @@ static REMOTE_FRESH: LazyLock<String> = LazyLock::new(|| {
 /// when it is ready.
 static REMOTE_RETRY: LazyLock<String> = LazyLock::new(|| {
     let remote_source = restore_retry_source_snapshot_is_current("s", "sn");
+    let pins_stop_disk = sandbox_pins_stop_disk("s");
     sql!(format!(
         "WITH latest_snapshot AS (
                  SELECT sn.id AS snapshot_id,
                         storage.storage_connection_string AS storage_uri,
-                        COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id,
+                        CASE
+                            WHEN s.current_local_artifact_kind = 'disk' THEN NULL
+                            ELSE COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id)
+                        END AS source_node_id,
+                        sn.local_artifact_id AS expected_local_artifact_id,
                         sn.runtime,
                         sn.guest_os,
                         sn.guest_arch,
@@ -433,6 +457,7 @@ static REMOTE_RETRY: LazyLock<String> = LazyLock::new(|| {
                      LIMIT 1
                  ) storage ON TRUE
                  WHERE s.id = $1
+                   AND NOT {pins_stop_disk}
                    AND sn.type = 'full'
                    AND sn.state = 'ready'
                    AND {remote_source}
@@ -443,6 +468,7 @@ static REMOTE_RETRY: LazyLock<String> = LazyLock::new(|| {
                     nd.node_api_endpoint,
                     latest_snapshot.storage_uri,
                     latest_snapshot.source_node_id,
+                    latest_snapshot.expected_local_artifact_id,
                     environment_gate.refusal AS environment_refusal
              FROM latest_snapshot
              JOIN nodes n ON n.id IS DISTINCT FROM latest_snapshot.source_node_id

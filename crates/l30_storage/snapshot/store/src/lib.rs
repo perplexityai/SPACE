@@ -266,8 +266,8 @@ impl NewSnapshot {
         self
     }
 
-    /// Mark a disk artifact the control plane wrote after the sandbox's node
-    /// was gone (`snapshots.written_off_node`). Only the memory drop
+    /// Mark a disk artifact the control plane wrote off-node
+    /// (`snapshots.written_off_node`). Only the memory drop
     /// (`pplx_space_sandbox_store::memory_drop`) sets it: no node holds a
     /// local copy of such a disk, so a restore must fetch it from its URI.
     pub fn written_off_node(mut self) -> Self {
@@ -343,7 +343,7 @@ impl SnapshotRecord {
         self.source_node_id
     }
 
-    /// Whether the memory drop wrote this snapshot after its node was gone
+    /// Whether the memory drop wrote this snapshot off-node
     /// (`snapshots.written_off_node`).
     pub const fn is_written_off_node(&self) -> bool {
         self.written_off_node
