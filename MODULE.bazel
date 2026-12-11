@@ -334,4 +334,5 @@ use_repo(
 register_execution_platforms(
     "@platforms//host",
     "//platforms:windows_x86_64",
+    dev_dependency = True,
 )
