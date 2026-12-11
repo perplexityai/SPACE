@@ -397,13 +397,6 @@ impl StartSandboxContext {
             .map_err(|error| {
                 Status::invalid_argument(format!("invalid expected_local_artifact_id: {error}"))
             })?;
-        if target_state != SandboxState::Stopped && expected_local_artifact_id.is_some() {
-            // The id is evidence only a stopped materialization compares;
-            // accepting it elsewhere would read like a check that never runs.
-            return Err(Status::invalid_argument(
-                "expected_local_artifact_id requires the stopped target state",
-            ));
-        }
         if target_state == SandboxState::Stopped {
             // Materializing an evacuated stopped sandbox is a data placement,
             // and the inputs that describe one are a suspend checkpoint, the
@@ -424,6 +417,11 @@ impl StartSandboxContext {
             // cannot reach here. A second check would read like the one that
             // closes it and would never run.
         }
+        if expected_local_artifact_id.is_some() && checkpoint != SUSPEND_CHECKPOINT {
+            return Err(Status::invalid_argument(
+                "expected_local_artifact_id requires the suspend checkpoint",
+            ));
+        }
         let restore_target = match (target_state, expected_local_artifact_id) {
             (SandboxState::Stopped, Some(expected)) => {
                 CrossNodeRestoreTarget::StoppedDiskArtifact { expected }
@@ -433,7 +431,7 @@ impl StartSandboxContext {
                     "stopped target state requires expected_local_artifact_id",
                 ));
             }
-            _ => CrossNodeRestoreTarget::SuspendedCheckpoint,
+            (_, expected) => CrossNodeRestoreTarget::SuspendedCheckpoint { expected },
         };
 
         Ok(Self {
@@ -573,6 +571,12 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) guest_memory_max_mib: u32,
     pub(super) cgroup_memory_max_mib: u64,
     pub(super) memory_headroom_mib: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedSuspendRestore {
+    local_artifact_id: Option<LocalArtifactId>,
+    artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
 }
 
 impl SandboxManagerService {
@@ -1042,7 +1046,7 @@ impl SandboxManagerService {
                 // it re-stage the metadata on every attempt, forever. Everything
                 // else here is a transfer or control-plane failure, which is
                 // retryable.
-                Err(if error.is_stopped_materialization_refusal() {
+                Err(if error.is_artifact_pin_refusal() {
                     Status::failed_precondition(error.to_string())
                 } else {
                     Status::unavailable(format!("cross-node restore stage-in failed: {error}"))
@@ -1224,7 +1228,7 @@ impl SandboxManagerService {
             // A caller that named the wrong artifact cannot be helped by
             // retrying: `UNAVAILABLE` would have it retry the same refused
             // restore on every attempt, forever.
-            error if error.is_stopped_materialization_refusal() => {
+            error if error.is_artifact_pin_refusal() => {
                 Status::failed_precondition(error.to_string())
             }
             other => Status::unavailable(format!(
@@ -1446,10 +1450,14 @@ impl SandboxManagerService {
         )
         .await?;
 
+        let expected_suspended_artifact = ctx.restore_target.expected_suspended_artifact();
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
-        if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+        if expected_suspended_artifact.is_none()
+            && sandbox.current_local_artifact_id.is_none()
+            && local_vmstate.exists()
+        {
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
             self.local_artifacts
@@ -1501,6 +1509,8 @@ impl SandboxManagerService {
                         self,
                         ctx.restore_placement,
                         ctx.suspend_restore_storage_uri.as_deref(),
+                        sandbox.current_local_artifact_id,
+                        expected_suspended_artifact,
                         &mut restored_snapshot,
                         |sandbox_id, storage_uri| {
                             prepare_suspend_restore_dir(
@@ -1510,6 +1520,7 @@ impl SandboxManagerService {
                                 storage_uri,
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
+                                expected_suspended_artifact,
                                 claim.as_ref(),
                             )
                         },

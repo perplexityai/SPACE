@@ -70,6 +70,11 @@ pub const SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-storage-uri";
 pub const SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-source-node";
+/// The `full` local artifact id a `checkpoint = "suspend"` restore pod's shim
+/// asks sandbox-manager to require when the worker advertises the
+/// suspend-restore artifact-pin capability.
+pub const SANDBOX_SUSPEND_RESTORE_ARTIFACT_ID_ANNOTATION: &str =
+    "space.pplx.net/suspend-restore-artifact-id";
 pub const SANDBOX_FORK_DISK_RESTORE_ANNOTATION: &str = "space.pplx.net/fork-disk-restore";
 /// The local artifact id a stopped re-placement pod's shim asks
 /// sandbox-manager to materialize; see [`STOPPED_MATERIALIZATION_CHECKPOINT`].
@@ -758,6 +763,8 @@ pub enum SandboxPodRequest<'a> {
         suspend_restore_storage_uri: Option<&'a str>,
         /// Node holding the trusted local suspend bytes.
         suspend_restore_source_node: Option<&'a str>,
+        /// Expected `full` checkpoint artifact pin for a `suspend` restore.
+        suspend_restore_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
         fork_disk_restore: Option<Box<ForkDiskRestorePodContext<'a>>>,
         /// Set only on the drain's re-placement of an evacuated `stopped`
         /// sandbox; see [`StoppedMaterialization`].
@@ -959,6 +966,13 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         ),
         SandboxPodRequest::OnDemand { .. } | SandboxPodRequest::Pooled { .. } => (None, None),
     };
+    let suspend_restore_artifact_id = match &request {
+        SandboxPodRequest::Restore {
+            suspend_restore_artifact_id,
+            ..
+        } => *suspend_restore_artifact_id,
+        SandboxPodRequest::OnDemand { .. } | SandboxPodRequest::Pooled { .. } => None,
+    };
     let empty_tolerations: &[PodToleration] = &[];
     let (
         common,
@@ -1010,6 +1024,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             node_group_placement,
             suspend_restore_storage_uri,
             suspend_restore_source_node,
+            suspend_restore_artifact_id: _,
             fork_disk_restore,
             stopped_materialization,
             runtime_upgrade,
@@ -1034,22 +1049,31 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                         && artifact_kind == pplx_space_snapshot_model::ArtifactKind::Full),
                 "cold-boot restore applies only to full suspend checkpoints"
             );
+            debug_assert!(
+                suspend_restore_artifact_id.is_none()
+                    || (artifact_kind == pplx_space_snapshot_model::ArtifactKind::Full
+                        && stopped_materialization.is_none()
+                        && fork_disk_restore.is_none()
+                        && runtime_upgrade.is_none()
+                        && cold_boot_target_environment.is_none()),
+                "a suspend-restore artifact pin applies only to plain full-checkpoint restores"
+            );
             let checkpoint = if runtime_upgrade.is_some() {
-                Some(RUNTIME_UPGRADE_CHECKPOINT)
-            } else if cold_boot_target_environment.is_some() {
-                Some(SUSPEND_COLD_BOOT_CHECKPOINT)
-            } else {
-                fork_disk_restore
-                    .is_none()
-                    .then_some(if stopped_materialization.is_some() {
-                        STOPPED_MATERIALIZATION_CHECKPOINT
-                    } else {
-                        match artifact_kind {
-                            pplx_space_snapshot_model::ArtifactKind::Full => "suspend",
-                            pplx_space_snapshot_model::ArtifactKind::Disk => "stopped",
-                        }
-                    })
-            };
+            Some(RUNTIME_UPGRADE_CHECKPOINT)
+        } else if cold_boot_target_environment.is_some() {
+            Some(SUSPEND_COLD_BOOT_CHECKPOINT)
+        } else {
+            fork_disk_restore
+                .is_none()
+                .then_some(if stopped_materialization.is_some() {
+                    STOPPED_MATERIALIZATION_CHECKPOINT
+                } else {
+                    match artifact_kind {
+                        pplx_space_snapshot_model::ArtifactKind::Full => "suspend",
+                        pplx_space_snapshot_model::ArtifactKind::Disk => "stopped",
+                    }
+                })
+        };
             (
                 common,
                 Some(runtime),
@@ -1236,6 +1260,14 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         annotations.insert(
             SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION.to_string(),
             source_node.to_string(),
+        );
+    }
+    if checkpoint.is_some_and(|cp| cp == "suspend" || cp == "suspend-disk")
+        && let Some(artifact_id) = suspend_restore_artifact_id
+    {
+        annotations.insert(
+            SANDBOX_SUSPEND_RESTORE_ARTIFACT_ID_ANNOTATION.to_string(),
+            artifact_id.to_string(),
         );
     }
     if let Some(materialization) = stopped_materialization {

@@ -44,6 +44,10 @@ pub(super) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "suspend-restore staging takes service, sandbox row, URI, activation identity, optional pin, and claim"
+)]
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
@@ -51,6 +55,7 @@ pub(super) async fn prepare_suspend_restore_dir(
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    expected_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
@@ -125,6 +130,7 @@ pub(super) async fn prepare_suspend_restore_dir(
                 execution_fence,
                 storage_uri,
                 transfer_scope_id,
+                expected_local_artifact_id,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -136,6 +142,7 @@ pub(super) async fn prepare_suspend_restore_dir(
                 owner,
                 execution_fence,
                 transfer_scope_id,
+                expected_local_artifact_id,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -241,11 +248,17 @@ pub(in crate::service) async fn finish_in_place_restore(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "suspend-restore staging decision takes placement, URI, local and expected artifact pins, provenance, and stage closure"
+)]
 pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
     service: &SandboxManagerService,
     restore_placement: SuspendRestorePlacement,
     selected_uri: Option<&str>,
+    local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
+    expected_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
     restored_snapshot: &mut RestoredSnapshotProvenance,
     stage: F,
 ) -> Result<(), Status>
@@ -275,6 +288,9 @@ where
     let local_snapshot_unusable =
         pending || !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
     if !local_snapshot_unusable
+        && expected_local_artifact_id.is_none_or(|expected| {
+            restored_snapshot.local_artifact_id.as_deref() == Some(&expected.to_string())
+        })
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
@@ -291,6 +307,8 @@ where
         restore_placement,
         selected_uri.is_some(),
         local_snapshot_unusable,
+        local_artifact_id,
+        expected_local_artifact_id,
     ) {
         SuspendRestoreDecision::UseLocal => None,
         SuspendRestoreDecision::StageRemote(reason) => Some(reason),
@@ -301,7 +319,7 @@ where
             .join(sandbox_id)
             .join(LOCAL_INSTANCE_DIR)
             .join("rootfs.ext4");
-        if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing
+        if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing
             && local_instance_rootfs.exists()
         {
             return Err(Status::failed_precondition(format!(
@@ -325,7 +343,7 @@ where
             }
             Err(
                 RestoreError::SnapshotNotRegistered(_) | RestoreError::ClusterApiUnconfigured(_),
-            ) if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing => {
+            ) if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing => {
                 return Err(Status::failed_precondition(format!(
                     "sandbox {sandbox_id} is Suspended but has no usable local snapshot \
                      and no S3 snapshot is registered to stage from"
