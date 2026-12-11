@@ -8,7 +8,9 @@
 #   2. As a user other than root: an unreadable rule exits 4 unless a rule it
 #      can read is active (1); an unreadable rule directory, or a directory
 #      above one, stops the scan there and exits 4, so masks it may hold never
-#      read as missing; an active rule above it still exits 1.
+#      read as missing, including behind a symlink into a directory only root
+#      can search; an active rule above it still exits 1, and a link to a path
+#      that does not exist reads as missing.
 #   3. The bring-up passes 0 and refuses 1, even with
 #      SPACE_KIND_HOST_UDEV_CHECKED=1. It accepts the variable for 3, and for
 #      4 only when it could not rerun the check as root; with passwordless
@@ -82,6 +84,27 @@ if (( EUID != 0 )); then
     printf '%s\n' "$lvm" >"$root/etc/udev/rules.d/70-local.rules"
     chmod 000 "$root/run/udev/rules.d"
     expect 1 "$root" "active local rule above an unreadable directory"
+    root="$(tree linked-dir)"
+    printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
+    mkdir -p "$root/private/rules.d"
+    ln -s /dev/null "$root/private/rules.d/69-lvm.rules"
+    rmdir "$root/etc/udev/rules.d"
+    ln -s "$root/private/rules.d" "$root/etc/udev/rules.d"
+    chmod 000 "$root/private"
+    expect 4 "$root" "/etc/udev/rules.d linked into a root-only directory over a masked rule"
+    root="$(tree linked-parent)"
+    printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
+    mkdir -p "$root/private"
+    mv "$root/etc/udev" "$root/private/udev"
+    ln -s /dev/null "$root/private/udev/rules.d/69-lvm.rules"
+    ln -s "$root/private/udev" "$root/etc/udev"
+    chmod 000 "$root/private"
+    expect 4 "$root" "/etc/udev linked into a root-only directory over a masked rule"
+    root="$(tree dangling)"
+    printf '%s\n' "$lvm" >"$root/usr/lib/udev/rules.d/69-lvm.rules"
+    rmdir "$root/etc/udev/rules.d"
+    ln -s "$root/absent/rules.d" "$root/etc/udev/rules.d"
+    expect 1 "$root" "active vendor rule below a dangling /etc/udev/rules.d link"
 else
     echo "skip: unreadable-path cases need a user other than root" >&2
 fi

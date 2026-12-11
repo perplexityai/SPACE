@@ -56,15 +56,24 @@ runs_scanner() {
 }
 
 # Prints each rule udev would run that calls either tool. Names a rule, rule
-# directory, or directory above one that cannot be read, so an unreadable path
-# is never taken for a missing one, and then returns 4. It keeps going past an
+# directory, or directory above one (following symlinks) that cannot be read,
+# so an unreadable path is never taken for a missing one, and then returns 4. It keeps going past an
 # unreadable rule but stops at an unreadable directory, which could hold masks
 # for every rule below it.
 active_rules() {
   local dir parent rule name status unreadable=0 blocked
   local -A seen=()
   for dir in "${dirs[@]}"; do
-    parent="$dir" blocked=0
+    # Check the directories above the path that symlinks resolve to: a rule
+    # directory, or a directory above it, can link into one only root can
+    # search, where it would otherwise look missing. realpath -m resolves
+    # every link it can read and keeps a component it cannot stat as it is.
+    if ! parent="$(realpath -m -- "$dir")"; then
+      echo "Cannot resolve $dir; rerun as root." >&2
+      unreadable=1
+      break
+    fi
+    blocked=0
     while parent="${parent%/*}"; [[ -n "$parent" ]]; do
       if [[ -d "$parent" && ! -x "$parent" ]]; then
         echo "Cannot read $parent; rerun as root." >&2
