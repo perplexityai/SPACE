@@ -729,8 +729,10 @@ fn rollback_pools_guards_and_policy_only_warning() {
     st.saved_warm_pools = vec![saved_pool(POOL_E0, REL_ORIG, HASH_ORIG, 4)];
     st.saved_warm_pools[0].namespace = Some("other-ns".into());
     let mut w = Vec::new();
-    let _ = plan_warm_pools(&st, &sc, &[], &live, &mut w);
+    let (_, restored) = plan_warm_pools(&st, &sc, &[], &live, &mut w);
     assert!(w.iter().any(|m| m.contains("namespace")));
+    assert_eq!(restored[0].outcome, Blocked);
+    assert!(restored[0].upsert.is_none());
     let te = |t, r, prev, outcome| TagRollbackEntry {
         saved: saved_tag(t, r),
         previous_release_id: prev,

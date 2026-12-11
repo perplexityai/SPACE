@@ -158,7 +158,9 @@ generations (requiring `--default` when the live cluster has a default and the
 baseline had none, since a set cluster default can't be cleared to `null`, and
 rejecting `--default` when neither has a default), restores saved template
 tags (redirecting twin release IDs to their digest original) and removes
-temporary tags, retires candidate warm-pool configs, and restores saved
+temporary tags, retires candidate warm-pool configs (finish deploying
+`POST /admin/api/v1/warm-pools/{id}:retire` to all API replicas before running a
+rollback that needs pool retirement), and restores saved
 warm-pool configs and policies. `--dry-run` performs the read sweep and prints
 the initial rollback plan without mutating the cluster or state file (live apply
 may add steps from post-abort rescans or original-to-twin warm-pool mirror
