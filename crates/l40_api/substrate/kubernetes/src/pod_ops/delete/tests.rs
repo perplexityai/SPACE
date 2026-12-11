@@ -1209,6 +1209,7 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
         )
         .await?
         .unwrap();
+    assert!(succ_ts > fenced_ts);
     assert!(
         !replica_b
             .can_delete_revoked_pod((sid, row.generation), "revoked-uid", fenced_ts, own)
@@ -1264,18 +1265,25 @@ async fn revoked_pod_postgres_fences_hold_across_replica_restart_and_bound_map()
     // Memory bounding under outage churn: reaching 16,384 entries must not evict
     // an unexpired marker, and inserting past 16,384 must evict the oldest entry.
     let now = std::time::Instant::now();
+    let (oldest_at, newer_at) = match now.checked_sub(Duration::from_millis(1)) {
+        Some(past) => (past, now),
+        None => {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            (now, std::time::Instant::now())
+        }
+    };
     let oldest_sid = SandboxId::new();
     {
         let mut map = replica_a.revoked_pods.lock().unwrap();
         map.clear();
         map.insert(
             (oldest_sid, 1, "oldest-uid".to_owned()),
-            (claim_ts, fenced_ts, now),
+            (claim_ts, fenced_ts, oldest_at),
         );
         for i in 1..16_383usize {
             map.insert(
                 (SandboxId::new(), 1, format!("uid-{i}")),
-                (claim_ts, fenced_ts, now + Duration::from_millis(1)),
+                (claim_ts, fenced_ts, newer_at),
             );
         }
         assert_eq!(map.len(), 16_383);
