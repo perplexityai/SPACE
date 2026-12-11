@@ -421,12 +421,13 @@ pub(super) static FACTS: LazyLock<String> = LazyLock::new(|| {
              SELECT s.id, 'restoring'::TEXT AS lifecycle,
                     clock_timestamp() AS lifecycle_changed_at,
                     s.placement_changed_at, s.current_local_artifact_id,
-                    s.current_local_artifact_kind
+                    s.current_local_artifact_kind, s.current_local_artifact_origin
            ) claimed
            CROSS JOIN LATERAL (
              SELECT s.id, s.lifecycle, s.lifecycle_changed_at,
                     NULL::TIMESTAMPTZ AS placement_changed_at,
-                    s.current_local_artifact_id, s.current_local_artifact_kind
+                    s.current_local_artifact_id, s.current_local_artifact_kind,
+                    s.current_local_artifact_origin
            ) released
            {fresh}
            {retry}

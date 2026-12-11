@@ -72,6 +72,7 @@ impl SimWorkerHarness {
             with_internal_api: false,
             activation_policy_support: true,
             sandbox_pod: false,
+            suspend_restore_artifact_pin_support: true,
         }
     }
 
@@ -99,6 +100,7 @@ pub struct SimWorkerHarnessBuilder {
     with_internal_api: bool,
     activation_policy_support: bool,
     sandbox_pod: bool,
+    suspend_restore_artifact_pin_support: bool,
 }
 
 impl SimWorkerHarnessBuilder {
@@ -121,6 +123,12 @@ impl SimWorkerHarnessBuilder {
         self
     }
 
+    /// Model a worker predating `expected_local_artifact_id` on suspend restore.
+    pub fn without_suspend_restore_artifact_pin_support(mut self) -> Self {
+        self.suspend_restore_artifact_pin_support = false;
+        self
+    }
+
     /// Start the simulator and return the running harness.
     pub async fn start(self) -> Result<SimWorkerHarness, SimWorkerHarnessError> {
         let dir = tempfile::tempdir().map_err(SimWorkerHarnessError::TempDir)?;
@@ -128,7 +136,8 @@ impl SimWorkerHarnessBuilder {
             dir.path().join("snapshots"),
             dir.path().join("sandboxes"),
             self.node_id,
-        );
+        )
+        .with_suspend_restore_artifact_pin_support(self.suspend_restore_artifact_pin_support);
         let state = if self.sandbox_pod {
             state.as_sandbox_pod()
         } else {
@@ -147,6 +156,14 @@ impl SimWorkerHarnessBuilder {
             health_reporter
                 .set_service_status(
                     pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
+                    tonic_health::ServingStatus::Serving,
+                )
+                .await;
+        }
+        if self.suspend_restore_artifact_pin_support {
+            health_reporter
+                .set_service_status(
+                    pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
                     tonic_health::ServingStatus::Serving,
                 )
                 .await;

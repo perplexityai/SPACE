@@ -30,6 +30,7 @@ mod idle_suspended;
 mod live_adoption;
 mod restore_lease_completion;
 mod substrate_scope;
+mod suspend_restore_artifact_pin;
 
 #[test]
 fn direct_create_rejects_fork_disk_restore() {
@@ -357,6 +358,7 @@ fn cross_node_restore_request_carries_storage_uri_and_source_node() {
         },
         storage_uri: Some("s3://bucket/snapshots/sandbox/snapshot".to_string()),
         source_node_id: Some(source_node_id),
+        expected_local_artifact_id: None,
         kind: DirectRestoreCandidateKind::RemoteSnapshot,
     };
     let request = direct_restore_start_request(
@@ -392,6 +394,7 @@ fn source_node_restore_request_preserves_local_fast_path() {
         },
         storage_uri: None,
         source_node_id: Some(NodeId::new()),
+        expected_local_artifact_id: None,
         kind: DirectRestoreCandidateKind::SourceNode,
     };
     let request = direct_restore_start_request(
@@ -419,6 +422,7 @@ fn direct_restore_request_carries_control_plane_route_provenance() {
         },
         storage_uri: Some("s3://bucket/snapshot".to_string()),
         source_node_id: Some(NodeId::new()),
+        expected_local_artifact_id: None,
         kind: DirectRestoreCandidateKind::RemoteSnapshot,
     };
     let route_identity = pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
