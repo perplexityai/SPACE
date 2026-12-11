@@ -79,6 +79,10 @@ vm.vfs_cache_pressure = 50
 EOF
 fi
 
+# rmem_max caps SO_RCVBUF requests, the Datadog Agent's dogstatsd_so_rcvbuf
+# among them; general nodes get the same line from managed-ami-user-data.tftpl.
+echo "net.core.rmem_max = 26214400" >> /etc/sysctl.d/99-space.conf
+
 sysctl --system
 
 # ── Host kernel args ─────────────────────────────────────────────────────────

@@ -46,8 +46,9 @@ resource "aws_launch_template" "node_group" {
     }
   }
 
-  # EKS-managed AMIs bootstrap themselves; a custom AMI runs the caller's script.
-  user_data = each.value.ami_id == null ? null : base64encode(var.node_pool_user_data[each.key])
+  # A custom AMI runs the caller's script; an EKS-managed AMI bootstraps itself
+  # and merges any MIME archive the caller gives it.
+  user_data = contains(keys(var.node_pool_user_data), each.key) ? base64encode(var.node_pool_user_data[each.key]) : null
 
   tag_specifications {
     resource_type = "instance"
