@@ -147,6 +147,12 @@ pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
 /// evidence. Its runtime may still be live; deleting its files is not a safe
 /// recovery action.
 pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
+/// The most bytes of human text sandbox-manager puts in one drain entry: a
+/// pending entry's `reason`, a blocked entry's `reason` or a finding's
+/// `detail`. Longer text is cut on a character boundary and ends in `…`.
+/// The bound keeps a full preview at the admin API's evidence limits under
+/// the 4 MiB the answer is decoded at.
+pub const DRAIN_TEXT_LIMIT: usize = 256;
 
 /// The shared retention policy for suspend evidence: whether a quarantined or
 /// failed sandbox with this `failure_reason` keeps its retained filesystem.

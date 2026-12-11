@@ -8,10 +8,11 @@ use crate::activation_seal::ActivationSealStatus;
 use crate::proto::drain_node_request::{Cancel, Drain, Op};
 use crate::proto::drain_node_response::Result as DrainResult;
 use crate::proto::{
-    CancelResult, DrainBlocked, DrainEvacuated, DrainNodeRequest, DrainNodeResponse, DrainPending,
-    DrainReport, PreviewDrainNodeRequest, PreviewDrainNodeResponse,
+    CancelResult, DrainBlocked, DrainEvacuated, DrainFinding, DrainNodeRequest, DrainNodeResponse,
+    DrainPending, DrainReport, PreviewDrainNodeRequest, PreviewDrainNodeResponse,
 };
 use crate::service::*;
+use pplx_space_sbx_mgr_client::DRAIN_TEXT_LIMIT;
 
 /// How long one call may spend reading node-manager's whole orphan
 /// inventory, so a slow node-manager is reported `blocked` after a bounded
@@ -395,7 +396,20 @@ impl SandboxManagerService {
         let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
-            findings,
+            findings: findings
+                .into_iter()
+                // Each finding is also a blocked entry with the same text,
+                // which `report` counts, so these cuts aren't counted again.
+                .map(|finding| DrainFinding {
+                    detail: bounded_text(
+                        finding.detail,
+                        "finding",
+                        finding.sandbox_id.as_deref(),
+                        &mut 0,
+                    ),
+                    ..finding
+                })
+                .collect(),
             orphan_inventory_coverage: orphans.coverage,
         };
         fold_scans(
@@ -1135,7 +1149,8 @@ pub(super) fn report(
     pool_members: &BTreeSet<String>,
 ) -> DrainReport {
     let timestamp = |seconds: i64| prost_types::Timestamp { seconds, nanos: 0 };
-    DrainReport {
+    let mut cut = 0;
+    let report = DrainReport {
         evacuated: plan
             .evacuated
             .into_iter()
@@ -1158,7 +1173,7 @@ pub(super) fn report(
                 wait: wait.wait.kind() as i32,
                 running: plan.started.contains(&wait.sandbox_id),
                 pool_member: pool_members.contains(&wait.sandbox_id),
-                reason: wait.reason(),
+                reason: bounded_text(wait.reason(), "pending", Some(&wait.sandbox_id), &mut cut),
                 reason_code: wait.wait.reason_code() as i32,
                 sandbox_id: wait.sandbox_id,
             })
@@ -1166,9 +1181,43 @@ pub(super) fn report(
         blocked: plan
             .blocked
             .into_iter()
-            .map(|reason| DrainBlocked { reason })
+            .map(|reason| DrainBlocked {
+                reason: bounded_text(reason, "blocked", None, &mut cut),
+            })
             .collect(),
+    };
+    if cut > 0 {
+        tracing::info!(
+            cut,
+            limit = DRAIN_TEXT_LIMIT,
+            "node drain: report texts cut to the limit; each whole text is logged at debug"
+        );
     }
+    report
+}
+
+/// `text`, cut to at most [`DRAIN_TEXT_LIMIT`] bytes on a character
+/// boundary, ending in `…` when cut. A cut text is logged whole at debug,
+/// with its `entry` kind and sandbox, and counted in `cut`.
+pub(super) fn bounded_text(
+    mut text: String,
+    entry: &'static str,
+    sandbox_id: Option<&str>,
+    cut: &mut usize,
+) -> String {
+    if text.len() > DRAIN_TEXT_LIMIT {
+        tracing::debug!(
+            entry,
+            sandbox_id = sandbox_id.unwrap_or_default(),
+            %text,
+            "node drain: report text cut to the limit"
+        );
+        *cut += 1;
+        let end = text.floor_char_boundary(DRAIN_TEXT_LIMIT.saturating_sub('…'.len_utf8()));
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 /// Whether a `ResourceExhausted` message is one of node-manager's two

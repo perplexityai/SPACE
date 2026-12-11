@@ -12876,7 +12876,7 @@ type DrainPending struct {
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	Wait          DrainWait              `protobuf:"varint,2,opt,name=wait,proto3,enum=space.sandbox.manager.v1.DrainWait" json:"wait,omitempty"`
 	Running       bool                   `protobuf:"varint,3,opt,name=running,proto3" json:"running,omitempty"`                         // a started VM at the pass's planning read (paused: false)
-	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`                            // human text: displayed, never parsed or asserted on
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`                            // display text, at most 256 bytes; never parsed or asserted on
 	Since         *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=since,proto3" json:"since,omitempty"`                              // when the row entered its state; display only
 	PoolMember    bool                   `protobuf:"varint,6,opt,name=pool_member,json=poolMember,proto3" json:"pool_member,omitempty"` // a warm-pool member, not a user's sandbox
 	ReasonCode    DrainPendingReason     `protobuf:"varint,7,opt,name=reason_code,json=reasonCode,proto3,enum=space.sandbox.manager.v1.DrainPendingReason" json:"reason_code,omitempty"`
@@ -12965,7 +12965,7 @@ func (x *DrainPending) GetReasonCode() DrainPendingReason {
 
 type DrainBlocked struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"` // display text, at most 256 bytes; never parsed or asserted on
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -13310,7 +13310,7 @@ type DrainFinding struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          DrainFindingCode       `protobuf:"varint,1,opt,name=code,proto3,enum=space.sandbox.manager.v1.DrainFindingCode" json:"code,omitempty"`
 	SandboxId     *string                `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId,proto3,oneof" json:"sandbox_id,omitempty"`
-	Detail        string                 `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"`
+	Detail        string                 `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"` // display text, at most 256 bytes; never parsed or asserted on
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

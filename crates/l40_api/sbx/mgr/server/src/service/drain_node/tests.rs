@@ -6094,3 +6094,38 @@ fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventory
         root_forward_chain: S::Absent.into(),
     }
 }
+
+/// A report's text is cut to the wire bound on a character boundary, so a
+/// receipt at the admin API's evidence limits fits one answer; text within
+/// the bound is unchanged.
+#[test]
+fn report_text_is_cut_to_the_drain_text_limit() {
+    use pplx_space_sbx_mgr_client::DRAIN_TEXT_LIMIT;
+    let long = "é".repeat(DRAIN_TEXT_LIMIT);
+    let plan = DrainPlan {
+        pending: vec![DrainWait {
+            sandbox_id: "sandbox".to_owned(),
+            wait: Wait::Hold,
+            reason: Some(long.clone()),
+        }],
+        blocked: vec![long.clone()],
+        ..DrainPlan::default()
+    };
+    let report = report(plan, &BTreeMap::new(), &BTreeSet::new());
+    let reason = &report.pending[0].reason;
+    assert!(reason.len() <= DRAIN_TEXT_LIMIT, "{}", reason.len());
+    assert!(
+        reason.starts_with(HOLD_REASON) && reason.ends_with('…'),
+        "{reason}"
+    );
+    let blocked = &report.blocked[0].reason;
+    assert!(blocked.len() <= DRAIN_TEXT_LIMIT, "{}", blocked.len());
+    assert!(blocked.ends_with("é…"), "{blocked}");
+    let within = "x".repeat(DRAIN_TEXT_LIMIT);
+    let mut cut = 0;
+    assert_eq!(
+        bounded_text(within.clone(), "blocked", None, &mut cut),
+        within
+    );
+    assert_eq!(cut, 0);
+}

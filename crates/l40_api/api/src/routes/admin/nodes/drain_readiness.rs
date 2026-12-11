@@ -1,6 +1,6 @@
 //! Read-only evidence for starting a v2 drain. Not a termination guard.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
@@ -17,14 +17,41 @@ use pplx_space_sandbox_store::{
     },
 };
 use pplx_space_sbx_mgr_client::proto::{
-    ArtifactKind, DrainFindingCode, DrainOrphanResourceState, DrainPendingReason,
+    ArtifactKind, DrainEvacuated, DrainFindingCode, DrainOrphanResourceState, DrainPendingReason,
     DrainPreviewEvidence, DrainReport, SandboxCleanupState, SandboxLifecycleState,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
-/// A per-node bound, not a batch size that can truncate a CLEAN verdict.
-pub(super) const EVIDENCE_LIMIT: usize = 1024;
+/// A per-node bound, not a batch size that can truncate a CLEAN verdict, on
+/// the evidence that still needs explaining: each list in the node's receipt,
+/// less the sandboxes it lists evacuated on a full capture (their entries and
+/// suspended rows count toward [`EVACUATED_LIMIT`] instead), and the
+/// control-plane references to the node beyond one for each of those
+/// evacuations. More answers UNKNOWN, naming the count and the limit.
+///
+/// What binds both limits is the size of the node's answer. It is decoded
+/// twice at tonic's default limit of 4 MiB: by node-api, forwarding it from
+/// sandbox-manager (`client_from_channel` in `pplx-space-sbx-mgr-client`),
+/// and by the admin API, reading it from node-api (`connect_worker_internal`
+/// in `pplx-space-node-api-client`). Neither client raises the limit, and an
+/// answer over it fails the call (`node_preview_failed`) instead of giving a
+/// verdict. Sandbox-manager cuts the text of each pending, finding and blocked
+/// entry to `DRAIN_TEXT_LIMIT` (256) bytes. At both limits, with every field
+/// of every row and entry set and that much text in each, the answer encodes
+/// to 3,092,494 bytes, under 3 MiB, which keeps a quarter of the 4 MiB as
+/// headroom (`a_receipt_at_both_limits_fits_one_node_answer`).
+pub(super) const EVIDENCE_LIMIT: usize = 2048;
+
+/// The per-node bound on sandboxes the node's report lists evacuated on a
+/// full capture. Each is still proven on its own, on its exact capture, so
+/// this bounds the cost of the proof, not what it proves. On the wire each
+/// costs about 126 bytes (its row and its entry), about 1 MiB at the limit,
+/// which leaves the rest of the answer's 3 MiB budget (see
+/// [`EVIDENCE_LIMIT`]) for the lists that carry text. In Postgres, each read
+/// takes the IDs as one array parameter in the preview's one read-only
+/// snapshot.
+pub(super) const EVACUATED_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,17 +469,8 @@ pub(super) fn read_node_evidence(
             Some("the node did not establish gateway run directory and root network namespace forward-chain coverage".into()),
         );
     }
-    if [
-        evidence.rows.len(),
-        evidence.findings.len(),
-        report.pending.len(),
-        report.evacuated.len(),
-        report.blocked.len(),
-    ]
-    .into_iter()
-    .any(|n| n > EVIDENCE_LIMIT)
-    {
-        readiness.push(Code::EvidenceLimit, Source::Node, None, None);
+    if let Some(detail) = over_limit(evidence, report) {
+        readiness.push(Code::EvidenceLimit, Source::Node, None, Some(detail));
         return rows;
     }
     let mut invalid = false;
@@ -595,6 +613,83 @@ pub(super) fn read_node_evidence(
     rows
 }
 
+/// What in the receipt exceeds its limits, if anything, each with its count
+/// and the limit it exceeds: more than [`EVACUATED_LIMIT`] sandboxes listed
+/// evacuated on a full capture, or more than [`EVIDENCE_LIMIT`] in any list
+/// once each such sandbox's first entry and suspended row are set aside.
+/// A sandbox is the parsed ID, as everywhere else in the check, so one listed
+/// under several spellings is set aside once. Setting them aside changes
+/// only the counting: every entry and row is still checked.
+fn over_limit(evidence: &DrainPreviewEvidence, report: &DrainReport) -> Option<String> {
+    let evacuated: HashSet<SandboxId> = report
+        .evacuated
+        .iter()
+        .filter_map(full_capture)
+        .map(|(id, _)| id)
+        .collect();
+    let evacuated_rows: HashSet<SandboxId> = evidence
+        .rows
+        .iter()
+        .filter(|row| row.lifecycle == i32::from(SandboxLifecycleState::Suspended))
+        .filter_map(|row| row.sandbox_id.parse().ok())
+        .filter(|id| evacuated.contains(id))
+        .collect();
+    [
+        (
+            "sandboxes listed evacuated on a full capture",
+            evacuated.len(),
+            ("evacuated", EVACUATED_LIMIT),
+        ),
+        (
+            "other rows",
+            evidence.rows.len() - evacuated_rows.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "other evacuated entries",
+            report.evacuated.len() - evacuated.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "pending entries",
+            report.pending.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "blocked entries",
+            report.blocked.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+        (
+            "findings",
+            evidence.findings.len(),
+            ("evidence", EVIDENCE_LIMIT),
+        ),
+    ]
+    .into_iter()
+    .filter(|&(_, count, (_, limit))| count > limit)
+    .map(|(what, count, (name, limit))| {
+        format!(
+            "{count} {what}, {} over the {name} limit of {limit}",
+            count - limit
+        )
+    })
+    .reduce(|all, next| format!("{all}; {next}"))
+}
+
+/// The sandbox and capture of a reported evacuation of a full capture, when
+/// both parse.
+fn full_capture(entry: &DrainEvacuated) -> Option<(SandboxId, Uuid)> {
+    match (
+        entry.sandbox_id.parse(),
+        entry.artifact_id.parse(),
+        ArtifactKind::try_from(entry.artifact_kind),
+    ) {
+        (Ok(id), Ok(artifact), Ok(ArtifactKind::Full)) => Some((id, artifact)),
+        _ => None,
+    }
+}
+
 pub(super) async fn read_postgres(
     db: &Db,
     node_id: NodeId,
@@ -662,11 +757,7 @@ pub(super) async fn read_postgres(
     let mut candidates = BTreeMap::<SandboxId, Uuid>::new();
     let mut unproven = BTreeSet::<SandboxId>::new();
     for entry in &report.evacuated {
-        let (Ok(id), Ok(artifact), Ok(ArtifactKind::Full)) = (
-            entry.sandbox_id.parse(),
-            entry.artifact_id.parse(),
-            ArtifactKind::try_from(entry.artifact_kind),
-        ) else {
+        let Some((id, artifact)) = full_capture(entry) else {
             if let Ok(id) = entry.sandbox_id.parse() {
                 unproven.insert(id);
             }
@@ -702,11 +793,24 @@ pub(super) async fn read_postgres(
         node_name,
         &listed,
         i64::try_from(RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()).unwrap_or(i64::MAX),
-        u32::try_from(EVIDENCE_LIMIT).expect("readiness limit fits in u32"),
+        // `EVIDENCE_LIMIT` references, plus one for each listed evacuation,
+        // whether or not its sandbox references the node: at most
+        // `EVIDENCE_LIMIT + EVACUATED_LIMIT` rows, each still checked.
+        u32::try_from(EVIDENCE_LIMIT + listed.len()).expect("readiness limit fits in u32"),
     )
     .await?;
     if evidence.overflow {
-        readiness.push(Code::EvidenceLimit, Source::Postgres, None, None);
+        readiness.push(
+            Code::EvidenceLimit,
+            Source::Postgres,
+            None,
+            Some(format!(
+                "more than {} control-plane references to the node: the evidence limit of \
+                 {EVIDENCE_LIMIT} and one for each of the {} listed evacuations",
+                EVIDENCE_LIMIT + listed.len(),
+                listed.len()
+            )),
+        );
         return Ok(());
     }
     let mut references = BTreeMap::new();
@@ -991,8 +1095,10 @@ pub(super) fn cross_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pplx_space_sbx_mgr_client::DRAIN_TEXT_LIMIT;
     use pplx_space_sbx_mgr_client::proto::{
-        DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
+        DrainBlocked, DrainFinding, DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
+        DrainWait, PreviewDrainNodeResponse,
     };
 
     fn evaluate(
@@ -1347,5 +1453,202 @@ mod tests {
         );
         assert_eq!(body["verdict"], "not_clean");
         assert_eq!(body["reasons"][0]["code"], "placement_mismatch");
+    }
+
+    /// A receipt from a node holding `evacuated` sandboxes already suspended
+    /// with a full capture listed for each, and `pending` started ones still
+    /// to move, each pending entry, finding and blocked entry carrying
+    /// `text` as its human text.
+    fn receipt(
+        evacuated: usize,
+        pending: usize,
+        text: &str,
+    ) -> (DrainPreviewEvidence, DrainReport) {
+        let mut evidence = DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: DrainOrphanResourceState::Enumerated.into(),
+            }),
+            ..Default::default()
+        };
+        let mut report = DrainReport::default();
+        for _ in 0..evacuated {
+            let id = SandboxId::new().to_string();
+            evidence.rows.push(DrainPreviewRow {
+                sandbox_id: id.clone(),
+                lifecycle: SandboxLifecycleState::Suspended.into(),
+                ..Default::default()
+            });
+            report.evacuated.push(DrainEvacuated {
+                sandbox_id: id,
+                artifact_kind: ArtifactKind::Full.into(),
+                artifact_id: Uuid::now_v7().to_string(),
+            });
+        }
+        for _ in 0..pending {
+            let id = SandboxId::new().to_string();
+            evidence.rows.push(DrainPreviewRow {
+                sandbox_id: id.clone(),
+                lifecycle: SandboxLifecycleState::Started.into(),
+                ..Default::default()
+            });
+            report.pending.push(DrainPending {
+                sandbox_id: id,
+                reason_code: DrainPendingReason::DrainWork.into(),
+                reason: text.to_owned(),
+                since: Some(prost_types::Timestamp {
+                    seconds: 1_800_000_000,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            });
+        }
+        (evidence, report)
+    }
+
+    fn evidence_limits(evidence: &DrainPreviewEvidence, report: &DrainReport) -> Vec<String> {
+        let mut readiness = Readiness::default();
+        read_node_evidence(evidence, report, &mut readiness);
+        readiness
+            .reasons
+            .iter()
+            .filter(|reason| reason.code == Code::EvidenceLimit)
+            .map(|reason| reason.detail.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// A node whose sandboxes are mostly already evacuated, as a node that
+    /// has run for a while is, is read within the limits: its evacuated
+    /// sandboxes count only toward their own limit.
+    #[test]
+    fn evacuated_sandboxes_count_only_toward_their_own_limit() {
+        let (evidence, report) = receipt(2000, 100, "");
+        assert_eq!(evidence.rows.len(), 2100);
+        assert_eq!(evidence_limits(&evidence, &report), Vec::<String>::new());
+
+        let (evidence, report) = receipt(EVACUATED_LIMIT, EVIDENCE_LIMIT, "");
+        assert_eq!(evidence_limits(&evidence, &report), Vec::<String>::new());
+    }
+
+    /// Each limit still trips, and says which and by how much. A row the
+    /// report doesn't list evacuated on a full capture counts toward the
+    /// evidence limit, so does an entry that isn't a full capture, and so
+    /// does a second entry for an evacuated sandbox.
+    #[test]
+    fn each_limit_trips_naming_its_count_and_limit() {
+        let (evidence, report) = receipt(EVACUATED_LIMIT + 1, 0, "");
+        assert_eq!(
+            evidence_limits(&evidence, &report),
+            [format!(
+                "{} sandboxes listed evacuated on a full capture, 1 over the evacuated limit of \
+                 {EVACUATED_LIMIT}",
+                EVACUATED_LIMIT + 1
+            )]
+        );
+
+        let (evidence, report) = receipt(0, EVIDENCE_LIMIT + 1, "");
+        assert_eq!(
+            evidence_limits(&evidence, &report),
+            [format!(
+                "{over} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}; \
+                 {over} pending entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                over = EVIDENCE_LIMIT + 1
+            )]
+        );
+
+        // A suspended row whose sandbox is listed only on a stopped disk, or
+        // not at all, a second row for a listed sandbox, and a second entry
+        // for it: none is set aside.
+        let (mut evidence, mut report) = receipt(EVIDENCE_LIMIT, 0, "");
+        for entry in &mut report.evacuated[1..] {
+            entry.artifact_kind = ArtifactKind::Disk.into();
+        }
+        report.evacuated.push(report.evacuated[0].clone());
+        report.evacuated.push(report.evacuated[1].clone());
+        evidence.rows.push(DrainPreviewRow {
+            sandbox_id: SandboxId::new().to_string(),
+            lifecycle: SandboxLifecycleState::Suspended.into(),
+            ..Default::default()
+        });
+        evidence.rows.push(evidence.rows[0].clone());
+        assert_eq!(
+            evidence_limits(&evidence, &report),
+            [format!(
+                "{over} other rows, 1 over the evidence limit of {EVIDENCE_LIMIT}; \
+                 {over} other evacuated entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                over = EVIDENCE_LIMIT + 1
+            )]
+        );
+    }
+
+    /// A sandbox is set aside by its parsed ID: listed again under another
+    /// spelling of the same ID, it is still one evacuated sandbox, and the
+    /// second entry counts as any second entry does.
+    #[test]
+    fn a_sandbox_listed_under_several_spellings_is_set_aside_once() {
+        let (evidence, mut report) = receipt(EVACUATED_LIMIT, 0, "");
+        let respelled: Vec<DrainEvacuated> = report.evacuated[..=EVIDENCE_LIMIT]
+            .iter()
+            .map(|entry| {
+                let id: SandboxId = entry.sandbox_id.parse().unwrap();
+                DrainEvacuated {
+                    sandbox_id: id.as_uuid().simple().to_string().to_uppercase(),
+                    ..entry.clone()
+                }
+            })
+            .collect();
+        report.evacuated.extend(respelled);
+        assert_eq!(
+            evidence_limits(&evidence, &report),
+            [format!(
+                "{} other evacuated entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                EVIDENCE_LIMIT + 1
+            )]
+        );
+    }
+
+    /// What binds both limits: node-api and the admin API each decode the
+    /// node's answer at tonic's default limit of 4 MiB. An answer with every
+    /// list at its limit, every field of every row and entry set, and 480
+    /// bytes of human text in each pending, finding and blocked entry, stays
+    /// inside it.
+    #[test]
+    fn a_receipt_at_both_limits_fits_one_node_answer() {
+        use prost::Message;
+        // A quarter of tonic's default 4 MiB decode limit is kept as headroom.
+        const BUDGET: usize = 3 * 1024 * 1024;
+        let text = "x".repeat(DRAIN_TEXT_LIMIT);
+        let (mut evidence, mut report) = receipt(EVACUATED_LIMIT, EVIDENCE_LIMIT, &text);
+        for row in &mut evidence.rows {
+            row.pool_member = true;
+            row.cleanup = SandboxCleanupState::Failed.into();
+        }
+        for entry in &mut report.pending {
+            entry.wait = DrainWait::External.into();
+            entry.running = true;
+            entry.pool_member = true;
+        }
+        for _ in 0..EVIDENCE_LIMIT {
+            evidence.findings.push(DrainFinding {
+                code: DrainFindingCode::OrphanProcess.into(),
+                sandbox_id: Some(SandboxId::new().to_string()),
+                detail: text.clone(),
+            });
+            report.blocked.push(DrainBlocked {
+                reason: text.clone(),
+            });
+            report.evacuated.push(DrainEvacuated {
+                sandbox_id: SandboxId::new().to_string(),
+                artifact_kind: ArtifactKind::Disk.into(),
+                artifact_id: Uuid::now_v7().to_string(),
+            });
+        }
+        assert_eq!(evidence_limits(&evidence, &report), Vec::<String>::new());
+        let answer = PreviewDrainNodeResponse {
+            report: Some(report),
+            full_evidence: Some(evidence),
+        };
+        let size = answer.encoded_len();
+        assert!(size <= BUDGET, "{size} bytes at the limits, over {BUDGET}");
     }
 }
