@@ -11140,15 +11140,20 @@ class KindHarness:
         self._renew_lease(api_lease, "clearing the runtime-upgrade env record", {RUNTIME_UPGRADE_ENV_ANNOTATION: None})
 
     def _renew_runtime_upgrade_leases(
-        self, api_action: str, controller_action: str | None = None, *, annotations: Mapping[str, str | None] | None = None
+        self,
+        api_action: str,
+        controller_action: str | None = None,
+        *,
+        api_lease: _LeaseOwnership | None = None,
+        annotations: Mapping[str, str | None] | None = None,
     ) -> _LeaseOwnership:
-        api_lease = self._held_public_api_lease(api_action)
+        resolved_api_lease = api_lease if api_lease is not None else self._held_public_api_lease(api_action)
         controller_lease = self._retention_lease_ownership
         if controller_lease is None:
             raise SmokeConfigurationError(f"refusing {controller_action or api_action} without the caller's live mutation Lease")
-        self._renew_lease(api_lease, api_action, annotations)
+        self._renew_lease(resolved_api_lease, api_action, annotations)
         self._renew_lease(controller_lease, controller_action or api_action)
-        return api_lease
+        return resolved_api_lease
 
     def _apply_runtime_upgrade_env(
         self, api: Mapping[str, str | None], controller: Mapping[str, str | None], *, annotations: Mapping[str, str | None] | None = None
@@ -11167,7 +11172,7 @@ class KindHarness:
         name = self._public_api_deployment()
         with self._fast_rollout(name, api_lease):
             self._set_deployment_env(name, api, timeout=240)
-        self._renew_runtime_upgrade_leases("a runtime-upgrade controller env write")
+        self._renew_runtime_upgrade_leases("a runtime-upgrade controller env write", api_lease=api_lease)
         self._set_deployment_env(self._controller_deployment(), controller, timeout=180)
         self.wait_public_api_ready(timeout=240)
 
