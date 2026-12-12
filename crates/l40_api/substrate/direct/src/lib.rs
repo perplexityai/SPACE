@@ -3136,7 +3136,6 @@ impl DirectSubstrate {
             undispatched_lease.settled();
             return Err(error);
         }
-        undispatched_lease.settled();
         let attempt_timeout =
             split_restore_attempt_timeout(options.ready_timeout, candidates.len());
         let mut failures = Vec::new();
@@ -3202,6 +3201,7 @@ impl DirectSubstrate {
                 Err(error) => {
                     self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                         .await;
+                    undispatched_lease.settled();
                     return Err(error);
                 }
             };
@@ -3210,6 +3210,7 @@ impl DirectSubstrate {
                 Err(error) => {
                     self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                         .await;
+                    undispatched_lease.settled();
                     return Err(error);
                 }
             };
@@ -3227,9 +3228,14 @@ impl DirectSubstrate {
                     Err(error) => {
                         self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                             .await;
+                        undispatched_lease.settled();
                         return Err(error);
                     }
                 };
+            // Once a worker is asked to start the sandbox, the lease fences
+            // what that worker may still be doing and must not be released by
+            // the undispatched-lease drop guard.
+            undispatched_lease.settled();
             let restore_result =
                 tokio::time::timeout_at(attempt_deadline, client.start_sandbox(request)).await;
             match restore_result {
@@ -3360,6 +3366,7 @@ impl DirectSubstrate {
             let error = restore_status_error(&status);
             self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                 .await;
+            undispatched_lease.settled();
             return Err(error);
         }
         let failure_summary = if failures.is_empty() {
@@ -3374,6 +3381,7 @@ impl DirectSubstrate {
         };
         self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
             .await;
+        undispatched_lease.settled();
         Err(error)
     }
 
