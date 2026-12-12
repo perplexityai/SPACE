@@ -19,6 +19,8 @@
 # gazelle:python_skip_empty_init true
 # gazelle:map_kind py_test space_py_test //bazel:pytest.bzl
 
+load("//bazel:migrations.bzl", "assert_migration_filenames")
+
 exports_files(
     [
         ".cargo/config.toml",
@@ -95,10 +97,18 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+assert_migration_filenames(files = glob(["db/*/*.sql"]))
+
 filegroup(
     name = "db_inputs",
     srcs = glob(["db/**"]),
     visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "postgres_migrations",
+    srcs = glob(["db/postgres/*.sql"]),
+    visibility = ["//bazel:__pkg__"],
 )
 
 alias(

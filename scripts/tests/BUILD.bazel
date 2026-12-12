@@ -17,7 +17,7 @@ load("//bazel:pytest.bzl", "space_py_test")
 # gazelle:exclude test-sandbox-egress-isolation.py
 # gazelle:exclude test-snapshot-s3-restore.py
 
-load("//bazel:sh_test.bzl", "space_sh_test")
+load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
 
 exports_files(
     ["test-sandbox-egress-isolation.py"],
@@ -300,6 +300,21 @@ _EXTERNAL_SH_TESTS = {
     "test-seed-download-verification.sh": True,
 }
 
+_SH_TEST_SRCS = sorted(glob(["test-*.sh"]))
+
+assert_sh_test_parity(
+    srcs = _SH_TEST_SRCS,
+    data_by_src = _SH_TEST_DATA,
+    extra_maps = {
+        "_JQ_SH_TESTS": _JQ_SH_TESTS,
+        "_ZSTD_SH_TESTS": _ZSTD_SH_TESTS,
+        "_PYTHON_SH_TESTS": _PYTHON_SH_TESTS,
+        "_NO_SANDBOX_SH_TESTS": _NO_SANDBOX_SH_TESTS,
+        "_MODERATE_SH_TESTS": _MODERATE_SH_TESTS,
+        "_EXTERNAL_SH_TESTS": _EXTERNAL_SH_TESTS,
+    },
+)
+
 [
     space_sh_test(
         name = src.removesuffix(".sh").replace("-", "_"),
@@ -326,7 +341,7 @@ _EXTERNAL_SH_TESTS = {
             )
         ),
     )
-    for src in sorted(glob(["test-*.sh"]))
+    for src in _SH_TEST_SRCS
 ]
 
 py_library(
