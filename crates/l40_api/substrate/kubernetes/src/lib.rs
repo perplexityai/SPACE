@@ -968,6 +968,10 @@ pub struct KubernetesSubstrate {
     /// reads so concurrent callers missing the reflector cache share one
     /// apiserver request under their own deadlines.
     pod_get_coalescer: PodGetCoalescer,
+    /// Per-process coalescer for cold-cache `GET /api/v1/nodes/{name}` lookups
+    /// during pod placement so concurrent cold misses share one bounded
+    /// apiserver request per node name.
+    node_get_coalescer: Arc<pod_ops::NodeLookupCoalescer>,
     /// Per-replica concurrency and spacing cap for readiness fallback
     /// `GET /pods/{name}` reads during reflector brownouts.
     readiness_fallback_gate: wait_ready::ReadinessFallbackGate,
@@ -1062,6 +1066,7 @@ impl KubernetesSubstrate {
                             task_tracker.clone(),
                         ),
                     ),
+                    node_get_coalescer: Arc::new(pod_ops::NodeLookupCoalescer::new()),
                     readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
                     store,
                     pod_store,
