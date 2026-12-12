@@ -313,3 +313,20 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 		t.Fatalf("expected no side effects on cluster lookup error: load=%v provision=%v teardown=%v", loadCalled, provisionCalled, teardownCalled)
 	}
 }
+
+func TestEmptyInstanceDataDuringCreation(t *testing.T) {
+	p := &kindPlugin{}
+	ctx := context.Background()
+
+	infoResp, err := p.GetFixtureInfo(ctx, &systemtestpb.GetFixtureInfoRequest{})
+	if err != nil {
+		t.Fatalf("GetFixtureInfo with empty instance_data returned error: %v", err)
+	}
+	if infoResp.GetStatus() != systemtestpb.InstanceStatus_INSTANCE_STARTING {
+		t.Fatalf("expected INSTANCE_STARTING for empty instance_data, got %v", infoResp.GetStatus())
+	}
+
+	if _, err := p.DestroyFixture(ctx, &systemtestpb.DestroyRequest{}); err != nil {
+		t.Fatalf("DestroyFixture with empty instance_data returned error: %v", err)
+	}
+}

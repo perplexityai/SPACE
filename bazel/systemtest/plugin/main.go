@@ -261,6 +261,17 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 }
 
 func (p *kindPlugin) GetFixtureInfo(ctx context.Context, req *systemtestpb.GetFixtureInfoRequest) (*systemtestpb.GetFixtureInfoResponse, error) {
+	// The coordinator persists a Creating fixture record with empty instance_data
+	// before invoking CreateFixture and immediately begins polling GetFixtureInfo.
+	// Returning an RPC error here exhausts the coordinator poller's consecutive
+	// failure budget while Kind provisioning is still in flight, shutting down the
+	// allocator and stranding the lease in PENDING until timeout.
+	if len(req.GetInstanceData()) == 0 {
+		return &systemtestpb.GetFixtureInfoResponse{
+			Status: systemtestpb.InstanceStatus_INSTANCE_STARTING,
+		}, nil
+	}
+
 	var state instanceState
 	if err := json.Unmarshal(req.GetInstanceData(), &state); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "decoding instance data: %v", err)
@@ -304,6 +315,10 @@ func (p *kindPlugin) ReleaseAccessCredentials(context.Context, *systemtestpb.Rel
 func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.DestroyRequest) (*systemtestpb.DestroyResponse, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if len(req.GetInstanceData()) == 0 {
+		return &systemtestpb.DestroyResponse{}, nil
+	}
 
 	var state instanceState
 	if err := json.Unmarshal(req.GetInstanceData(), &state); err != nil {
