@@ -6,11 +6,35 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// The budgets of `create_execution`'s readiness wait and preserve decision,
-/// `suspend_execution`'s durability wait, started warm-pool adoption's
-/// split-receipt and command-readiness waits, warm-pool adoption's label write,
-/// teardown's worker connect, pod reads during readiness and a
-/// deferring restore claim's in-place retry grace.
+/// Wall-clock bound on the best-effort `DELETE /pods/{name}` step (including
+/// throttling retries) during failed-create cleanup in `create_execution`.
+/// Runs after `CREATE_READY_BUDGET` and up to `PRESERVE_DECISION_BUDGET` have
+/// elapsed, and alongside `POST_CLEANUP_STORE_WRITE_BUDGET` inside the
+/// post-budget response margin (`5s + 5s + 2s = 12s < 15s`).
+pub(super) const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// Wall-clock bound on post-readiness / failed-create Postgres execution-row
+/// retirement writes (`forget_created_pod_tracking`,
+/// `execution_generation_retired`, and `forget_pod_tracking_if_generation_and_attempt`)
+/// so database lock contention during cleanup cannot push `create_execution`
+/// past `NODE_RPC_TIMEOUT`.
+pub(super) const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+const _: () = assert!(
+    super::PRESERVE_DECISION_BUDGET.as_secs()
+        + FAILED_CREATE_CLEANUP_BUDGET.as_secs()
+        + POST_CLEANUP_STORE_WRITE_BUDGET.as_secs()
+        < pplx_space_substrate::NODE_RPC_TIMEOUT
+            .as_secs()
+            .saturating_sub(super::CREATE_READY_BUDGET.as_secs()),
+    "preserve decision, failed-create cleanup DELETE, and post-cleanup store writes must fit inside the post-budget response margin",
+);
+
+/// The budgets of `create_execution`'s readiness wait, preserve decision, and
+/// failed-create cleanup, `suspend_execution`'s durability wait, started
+/// warm-pool adoption's split-receipt and command-readiness waits, warm-pool
+/// adoption's label write, teardown's worker connect, pod reads during
+/// readiness and a deferring restore claim's in-place retry grace.
 ///
 /// Production uses [`Default`]; tests can shorten individual budgets.
 /// Other paths that share a constant (wake, start and access readiness, and
@@ -27,6 +51,12 @@ pub(super) struct SubstrateBudgets {
     pub(super) create_ready_phase_margin: Duration,
     /// [`super::PRESERVE_DECISION_BUDGET`].
     pub(super) preserve_decision: Duration,
+    /// [`FAILED_CREATE_CLEANUP_BUDGET`]: wall-clock cap on the pod `DELETE`
+    /// (including throttling retries) during failed-create cleanup.
+    pub(super) failed_create_cleanup: Duration,
+    /// [`POST_CLEANUP_STORE_WRITE_BUDGET`]: wall-clock cap on Postgres
+    /// execution-tracking retirement writes during failed-create cleanup.
+    pub(super) post_cleanup_store_write: Duration,
     /// [`super::adapter::TEARDOWN_SUSPEND_DURABILITY_BUDGET`].
     pub(super) suspend_durability: Duration,
     /// [`super::adapter::WARM_POOL_SETUP_RPC_TIMEOUT`], as the deadline for a
@@ -71,6 +101,8 @@ impl SubstrateBudgets {
         create_ready: super::CREATE_READY_BUDGET,
         create_ready_phase_margin: super::READY_WAIT_PHASE_MARGIN,
         preserve_decision: super::PRESERVE_DECISION_BUDGET,
+        failed_create_cleanup: FAILED_CREATE_CLEANUP_BUDGET,
+        post_cleanup_store_write: POST_CLEANUP_STORE_WRITE_BUDGET,
         suspend_durability: super::adapter::TEARDOWN_SUSPEND_DURABILITY_BUDGET,
         pooled_split_receipt_wait: super::adapter::WARM_POOL_SETUP_RPC_TIMEOUT,
         pooled_command_ready: super::adapter::POOLED_COMMAND_READY_BUDGET,

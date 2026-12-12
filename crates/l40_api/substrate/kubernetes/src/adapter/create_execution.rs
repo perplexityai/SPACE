@@ -390,22 +390,35 @@ impl KubernetesSubstrate {
                 // Retires the claim on every pod-create error, including an
                 // ambiguous one where the apiserver persisted the pod but the
                 // response failed — the same unseen-pod class the guard keeps
-                // claimed on a cancellation mid-create.
-                if let Err(forget_err) = self
-                    .store
-                    .forget_pod_tracking_if_generation_and_attempt(
+                // claimed on a cancellation mid-create. Bound the store write
+                // so Postgres lock contention cannot stall the error return.
+                match tokio::time::timeout(
+                    self.budgets.post_cleanup_store_write,
+                    self.store.forget_pod_tracking_if_generation_and_attempt(
                         sandbox_uuid,
                         execution.generation,
                         activation_attempt_id,
-                    )
-                    .await
+                    ),
+                )
+                .await
                 {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        generation = execution.generation,
-                        error = %forget_err,
-                        "failed to forget Kubernetes pod tracking after pod create failure"
-                    );
+                    Ok(Ok(_)) => {}
+                    Ok(Err(forget_err)) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            generation = execution.generation,
+                            error = %forget_err,
+                            "failed to forget Kubernetes pod tracking after pod create failure"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            generation = execution.generation,
+                            budget_ms = self.budgets.post_cleanup_store_write.as_millis(),
+                            "timed out forgetting Kubernetes pod tracking after pod create failure"
+                        );
+                    }
                 }
                 cancel_guard.defuse();
                 return Err(SubstrateError::Failed {
@@ -595,15 +608,18 @@ impl KubernetesSubstrate {
                 // `create_pending` and skip the binding it never got. If the
                 // pod isn't preservable (no IP/state still `creating`, terminal,
                 // or unscheduled), fall through to teardown.
-                // Bound the preserve decision itself: it runs inside the
-                // post-budget response margin and can fall through to an
-                // unbounded apiserver GET on a cache miss. A slow decision
-                // degrades to teardown (`Err(Elapsed)` / `Ok(None)` both fall
-                // through) rather than overrunning the margin and re-tripping
-                // the latency cliff.
+                // Bound the pre-DELETE preserve and absence checks under one
+                // shared `preserve_decision` deadline inside the post-budget
+                // response margin: `preservable_create_node` and
+                // `read_sandbox_pod` can each fall through to an apiserver GET
+                // on a cache miss, so sharing one deadline keeps pre-cleanup
+                // checks plus `post_cleanup_store_write` plus
+                // `failed_create_cleanup` strictly inside
+                // `NODE_RPC_TIMEOUT − CREATE_READY_BUDGET`.
+                let preserve_deadline = Instant::now() + self.budgets.preserve_decision;
                 if create_wait_should_preserve_node_work(&err)
-                    && let Ok(Some(node_id)) = tokio::time::timeout(
-                        self.budgets.preserve_decision,
+                    && let Ok(Some(node_id)) = tokio::time::timeout_at(
+                        preserve_deadline,
                         self.preservable_create_node(sandbox_uuid, &pod_name),
                     )
                     .await
@@ -650,7 +666,15 @@ impl KubernetesSubstrate {
                 let err_defers_cleanup =
                     is_nodemgr_unreachable(&err) || matches!(err, SubstrateError::Timeout { .. });
                 let pod_authoritatively_missing = err_defers_cleanup
-                    && matches!(self.read_sandbox_pod(&pod_name).await, Ok(None));
+                    && Instant::now() < preserve_deadline
+                    && matches!(
+                        tokio::time::timeout_at(
+                            preserve_deadline,
+                            self.read_sandbox_pod(&pod_name)
+                        )
+                        .await,
+                        Ok(Ok(None))
+                    );
                 if pod_authoritatively_missing {
                     cancel_guard.mark_cause(CancelCause::NodeMgrUnreachable);
                     return Err(err);
@@ -669,65 +693,82 @@ impl KubernetesSubstrate {
                 };
                 let g = execution.generation;
                 use crate::store::PodTrackingCleanup as C;
-                let execution_changed = match self
-                    .store
-                    .forget_created_pod_tracking(
-                        sandbox_uuid,
-                        g,
-                        activation_attempt_id,
-                        uid,
-                        execution.updated_at,
-                    )
-                    .await
-                {
-                    Ok(cleanup @ (C::Retired | C::ExecutionChanged)) => {
-                        matches!(cleanup, C::ExecutionChanged)
-                    }
-                    Ok(C::Deferred(_)) => return bail(cancel_guard, err),
-                    Ok(C::Unmatched) => {
-                        let r = self
+                let execution_changed = match tokio::time::timeout(
+                    self.budgets.post_cleanup_store_write,
+                    async {
+                        match self
                             .store
-                            .execution_generation_retired(sandbox_uuid, g, &pod_name)
-                            .await;
-                        if !r.unwrap_or(false) {
-                            return bail(cancel_guard, err);
+                            .forget_created_pod_tracking(
+                                sandbox_uuid,
+                                g,
+                                activation_attempt_id,
+                                uid,
+                                execution.updated_at,
+                            )
+                            .await
+                        {
+                            Ok(cleanup @ (C::Retired | C::ExecutionChanged)) => {
+                                Ok(Some(matches!(cleanup, C::ExecutionChanged)))
+                            }
+                            Ok(C::Deferred(_)) => Ok(None),
+                            Ok(C::Unmatched) => {
+                                let r = self
+                                    .store
+                                    .execution_generation_retired(sandbox_uuid, g, &pod_name)
+                                    .await;
+                                if r.unwrap_or(false) {
+                                    Ok(Some(false))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Err(e) => Err(e),
                         }
-                        false
-                    }
-                    Err(e) => {
-                        tracing::warn!(%sandbox_id, generation = g, error = %e, "failed to retire pod tracking before creation cleanup");
-                        return bail(cancel_guard, err);
-                    }
-                };
-                // Cleanup runs after the budget already expired, but it is NOT
-                // response-margin-critical: the binding upstream cut is the
-                // node-RPC channel timeout (which doesn't bound this kube
-                // DELETE), and the ALB idle timeout is far higher (see
-                // `ALB_IDLE_TIMEOUT_SECS`). So let the delete complete — an
-                // unbounded delete is what actually removes the pod, whereas
-                // abandoning it on a timeout would forget tracking + delete the
-                // row and leave the pod running with nothing to GC it.
-                // `Ok` here means the apiserver *accepted* a graceful delete
-                // (`DeleteParams::default()`), not that the pod is gone: it
-                // sets `deletionTimestamp` and the VM runs through its grace
-                // period, staying Terminating indefinitely if the node is
-                // unreachable — which is one of the conditions that reach this
-                // arm. So this is "cleanup was handed off", which is the most
-                // this call can establish; the orphan reconciler owns the rest.
-                // The distinction matters because it is the demotion's input.
-                let pod_cleanup_accepted = match delete_sandbox_pod_if_uid(
-                    &self.k8s, &pod_name, uid,
+                    },
                 )
                 .await
                 {
-                    Ok(()) => true,
-                    Err(delete_err)
+                    Ok(Ok(Some(changed))) => changed,
+                    Ok(Ok(None)) => return bail(cancel_guard, err),
+                    Ok(Err(e)) => {
+                        tracing::warn!(%sandbox_id, generation = g, error = %e, "failed to retire pod tracking before creation cleanup");
+                        return bail(cancel_guard, err);
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            %sandbox_id,
+                            generation = g,
+                            budget_ms = self.budgets.post_cleanup_store_write.as_millis(),
+                            "timed out retiring pod tracking before creation cleanup"
+                        );
+                        return bail(cancel_guard, err);
+                    }
+                };
+                // Bound the UID-fenced pod `DELETE` (including throttling
+                // retries) to `self.budgets.failed_create_cleanup` inside the
+                // post-budget response margin (`PRESERVE_DECISION_BUDGET +
+                // POST_CLEANUP_STORE_WRITE_BUDGET + FAILED_CREATE_CLEANUP_BUDGET
+                // < NODE_RPC_TIMEOUT − CREATE_READY_BUDGET`). `Ok` here means
+                // the apiserver *accepted* a graceful delete, putting the pod
+                // on a path to removal; a timeout or failure treats cleanup as
+                // unconfirmed and demotes `err` below so the caller does not
+                // retry with a fresh `SandboxId` over a potentially live pod.
+                let pod_cleanup_accepted = match tokio::time::timeout(
+                    self.budgets.failed_create_cleanup,
+                    pod_ops::retry_kube_throttling("delete_pod_after_failed_create", || {
+                        delete_sandbox_pod_if_uid(&self.k8s, &pod_name, uid)
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(())) => true,
+                    Ok(Err(delete_err))
                         if classify_fenced_pod_delete_error(&delete_err)
                             == Some(crate::FencedPodDeleteOutcome::NotFound) =>
                     {
                         true
                     }
-                    Err(delete_err)
+                    Ok(Err(delete_err))
                         if classify_fenced_pod_delete_error(&delete_err)
                             == Some(crate::FencedPodDeleteOutcome::PreconditionFailed) =>
                     {
@@ -739,12 +780,21 @@ impl KubernetesSubstrate {
                         );
                         false
                     }
-                    Err(delete_err) => {
+                    Ok(Err(delete_err)) => {
                         tracing::error!(
                             sandbox_id = %sandbox_id,
                             pod_name = %pod_name,
                             error = %delete_err,
                             "failed to delete sandbox pod during creation cleanup — pod may be orphaned"
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            budget_ms = self.budgets.failed_create_cleanup.as_millis(),
+                            "timed out deleting sandbox pod during creation cleanup — pod may still be running"
                         );
                         false
                     }
