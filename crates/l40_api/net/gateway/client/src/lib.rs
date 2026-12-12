@@ -26,10 +26,6 @@ pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
 /// The capability of a gateway that enforces egress forward rules.
 pub const EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
 
-/// The capabilities this build of net-gateway implements. The probe and the
-/// gateway's status both report from this list.
-pub const SUPPORTED_CAPABILITIES: &[&str] = &[];
-
 /// One compact JSON line, `{"capabilities":[...]}`. Capability names are fixed
 /// identifiers that need no escaping.
 pub fn capabilities_json(capabilities: &[&str]) -> String {

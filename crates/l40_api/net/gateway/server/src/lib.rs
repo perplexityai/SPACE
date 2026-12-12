@@ -1,7 +1,11 @@
 pub mod certificates;
-pub use pplx_space_net_gateway_client::{
-    PRINT_CAPABILITIES_FLAG, SUPPORTED_CAPABILITIES, capabilities_json,
-};
+pub use pplx_space_net_gateway_client::{PRINT_CAPABILITIES_FLAG, capabilities_json};
+
+/// The capabilities this build of net-gateway implements. The probe and the
+/// gateway's status both report from this list. It belongs to the gateway, not
+/// the client contract, so a client cannot mistake its own build's list for
+/// what an installed or running gateway supports.
+pub const SUPPORTED_CAPABILITIES: &[&str] = &[];
 pub mod control;
 pub mod debug;
 pub mod dns;
