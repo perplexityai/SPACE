@@ -443,28 +443,31 @@ func writeTestTar(t *testing.T, files map[string]string) string {
 	return path
 }
 
-func TestExtractDockerTarballImageID(t *testing.T) {
+func TestExtractDockerTarballDiffIDs(t *testing.T) {
 	hexDigest := strings.Repeat("a1", 32)
-	want := "sha256:" + hexDigest
+	want := []string{"sha256:" + strings.Repeat("b2", 32)}
+	cfgJSON := `{"rootfs":{"type":"layers","diff_ids":["` + want[0] + `"]}}`
 
 	dockerSaveTar := writeTestTar(t, map[string]string{
-		"manifest.json": `[{"Config":"` + hexDigest + `.json","RepoTags":["space-rust-build-kind:local"]}]`,
+		"manifest.json":    `[{"Config":"` + hexDigest + `.json","RepoTags":["space-rust-build-kind:local"]}]`,
+		hexDigest + ".json": cfgJSON,
 	})
-	got, err := extractDockerTarballImageID(dockerSaveTar)
-	if err != nil || got != want {
-		t.Fatalf("docker save format: got (%q, %v), want (%q, nil)", got, err, want)
+	got, err := extractDockerTarballDiffIDs(dockerSaveTar)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("docker save format: got (%v, %v), want (%v, nil)", got, err, want)
 	}
 
 	ociTar := writeTestTar(t, map[string]string{
-		"manifest.json": `[{"Config":"blobs/sha256/` + strings.ToUpper(hexDigest) + `","RepoTags":["space-rust-build-kind:local"]}]`,
+		"manifest.json":          `[{"Config":"blobs/sha256/` + hexDigest + `","RepoTags":["space-rust-build-kind:local"]}]`,
+		"blobs/sha256/" + hexDigest: cfgJSON,
 	})
-	got, err = extractDockerTarballImageID(ociTar)
-	if err != nil || got != want {
-		t.Fatalf("oci blobs format: got (%q, %v), want (%q, nil)", got, err, want)
+	got, err = extractDockerTarballDiffIDs(ociTar)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("oci blobs format: got (%v, %v), want (%v, nil)", got, err, want)
 	}
 
 	badTar := writeTestTar(t, map[string]string{"other.txt": "hello"})
-	if _, err := extractDockerTarballImageID(badTar); err == nil {
+	if _, err := extractDockerTarballDiffIDs(badTar); err == nil {
 		t.Fatal("expected error when manifest.json is missing")
 	}
 }

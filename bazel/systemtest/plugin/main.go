@@ -13,6 +13,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -23,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -463,54 +466,103 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 
 const rustBuildKindTag = "space-rust-build-kind:local"
 
-// extractDockerTarballImageID reads manifest.json inside a Docker/OCI tarball
-// and returns the config digest formatted as "sha256:<hex>", which matches
-// Docker's `docker image inspect -f {{.Id}}` value for the loaded image.
-func extractDockerTarballImageID(tarPath string) (string, error) {
-	f, err := os.Open(tarPath)
-	if err != nil {
-		return "", fmt.Errorf("opening image tarball %s: %w", tarPath, err)
-	}
-	defer f.Close()
+// extractDockerTarballDiffIDs reads manifest.json and its referenced config
+// JSON inside a Docker/OCI tarball and returns rootfs.diff_ids. Comparing
+// these against `docker image inspect -f '{{json .RootFS.Layers}}'` works
+// identically on both Docker's classic graphdriver and containerd image store
+// (where {{.Id}} is the OCI manifest/index digest rather than the config digest).
+func extractDockerTarballDiffIDs(tarPath string) ([]string, error) {
+	readEntry := func(wantPath string) ([]byte, error) {
+		f, err := os.Open(tarPath)
+		if err != nil {
+			return nil, fmt.Errorf("opening image tarball %s: %w", tarPath, err)
+		}
+		defer f.Close()
 
-	tr := tar.NewReader(f)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", fmt.Errorf("reading image tarball %s: %w", tarPath, err)
-		}
-		if filepath.Clean(hdr.Name) != "manifest.json" {
-			continue
-		}
-		raw, err := io.ReadAll(io.LimitReader(tr, 4*1024*1024))
-		if err != nil {
-			return "", fmt.Errorf("reading manifest.json from %s: %w", tarPath, err)
-		}
-		var entries []struct {
-			Config string `json:"Config"`
-		}
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return "", fmt.Errorf("parsing manifest.json in %s: %w", tarPath, err)
-		}
-		if len(entries) == 0 || strings.TrimSpace(entries[0].Config) == "" {
-			return "", fmt.Errorf("manifest.json in %s has no Config entry", tarPath)
-		}
-		cfg := strings.TrimSpace(entries[0].Config)
-		hexDigest := strings.TrimSuffix(filepath.Base(cfg), ".json")
-		if len(hexDigest) != 64 {
-			return "", fmt.Errorf("unexpected Config digest %q in %s manifest.json", cfg, tarPath)
-		}
-		for _, ch := range hexDigest {
-			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
-				return "", fmt.Errorf("non-hex Config digest %q in %s manifest.json", cfg, tarPath)
+		wantClean := filepath.Clean(wantPath)
+		tr := tar.NewReader(f)
+		for {
+			hdr, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reading image tarball %s: %w", tarPath, err)
+			}
+			if filepath.Clean(hdr.Name) == wantClean {
+				return io.ReadAll(io.LimitReader(tr, 4*1024*1024))
 			}
 		}
-		return "sha256:" + strings.ToLower(hexDigest), nil
+		return nil, fmt.Errorf("%s not found in %s", wantPath, tarPath)
 	}
-	return "", fmt.Errorf("manifest.json not found in %s", tarPath)
+
+	manifestRaw, err := readEntry("manifest.json")
+	if err != nil {
+		return nil, err
+	}
+	var entries []struct {
+		Config string `json:"Config"`
+	}
+	if err := json.Unmarshal(manifestRaw, &entries); err != nil {
+		return nil, fmt.Errorf("parsing manifest.json in %s: %w", tarPath, err)
+	}
+	if len(entries) == 0 || strings.TrimSpace(entries[0].Config) == "" {
+		return nil, fmt.Errorf("manifest.json in %s has no Config entry", tarPath)
+	}
+
+	cfgRaw, err := readEntry(strings.TrimSpace(entries[0].Config))
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		RootFS struct {
+			DiffIDs []string `json:"diff_ids"`
+		} `json:"rootfs"`
+	}
+	if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+		return nil, fmt.Errorf("parsing image config in %s: %w", tarPath, err)
+	}
+	if len(cfg.RootFS.DiffIDs) == 0 {
+		return nil, fmt.Errorf("image config in %s has no rootfs.diff_ids", tarPath)
+	}
+	return cfg.RootFS.DiffIDs, nil
+}
+
+func verifyFileSHA256(path, wantHex string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("opening %s for sha256 check: %w", path, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("hashing %s: %w", path, err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(got, strings.TrimSpace(wantHex)) {
+		return fmt.Errorf("sha256 mismatch for %s: got %s, want %s", path, got, wantHex)
+	}
+	return nil
+}
+
+func inspectDockerImage(ctx context.Context, tag string) (string, []string, error) {
+	idOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", tag).Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("inspecting %s image ID: %w", tag, err)
+	}
+	imageID := strings.TrimSpace(string(idOut))
+	if imageID == "" {
+		return "", nil, fmt.Errorf("docker image inspect returned empty ID for %s", tag)
+	}
+	layersOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", tag).Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("inspecting %s RootFS.Layers: %w", tag, err)
+	}
+	var layers []string
+	if err := json.Unmarshal(bytes.TrimSpace(layersOut), &layers); err != nil {
+		return "", nil, fmt.Errorf("parsing %s RootFS.Layers: %w", tag, err)
+	}
+	return imageID, layers, nil
 }
 
 func loadOCIImages(ctx context.Context, manifest *imagesManifest) (string, error) {
@@ -527,19 +579,36 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (string, error
 		if err != nil {
 			return "", fmt.Errorf("resolving runfile %q for %s: %w", img.Rlocation, img.Tag, err)
 		}
-		var expectedID string
+		if strings.TrimSpace(img.SHA256) != "" {
+			if err := verifyFileSHA256(tarPath, img.SHA256); err != nil {
+				return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
+			}
+		}
+		var expectedDiffIDs []string
 		if img.Tag == rustBuildKindTag {
-			expectedID, err = extractDockerTarballImageID(tarPath)
+			expectedDiffIDs, err = extractDockerTarballDiffIDs(tarPath)
 			if err != nil {
-				return "", fmt.Errorf("extracting expected image ID for %s: %w", img.Tag, err)
+				return "", fmt.Errorf("extracting expected diff_ids for %s: %w", img.Tag, err)
 			}
 		}
 		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
 		}
-		if expectedID != "" {
-			loadedRustImageID = expectedID
+		if img.Tag == rustBuildKindTag {
+			id, layers, err := inspectDockerImage(ctx, rustBuildKindTag)
+			if err != nil {
+				return "", err
+			}
+			if !reflect.DeepEqual(layers, expectedDiffIDs) {
+				return "", fmt.Errorf(
+					"%s RootFS.Layers mismatch after docker load: got %v, expected Bazel tarball %v",
+					rustBuildKindTag,
+					layers,
+					expectedDiffIDs,
+				)
+			}
+			loadedRustImageID = id
 		}
 	}
 	return loadedRustImageID, nil
