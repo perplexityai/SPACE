@@ -116,7 +116,12 @@ fi
 
 has_positional_filter=0
 skip_next=0
+after_double_dash=0
 for arg in "$@"; do
+  if (( after_double_dash )); then
+    has_positional_filter=1
+    break
+  fi
   if (( skip_next )); then
     skip_next=0
     continue
@@ -126,7 +131,7 @@ for arg in "$@"; do
       skip_next=1
       ;;
     --)
-      break
+      after_double_dash=1
       ;;
     -*)
       ;;
