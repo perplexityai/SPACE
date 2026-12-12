@@ -1080,3 +1080,17 @@ async fn a_declared_memory_refusal_ends_the_create() {
     }
     assert!(wait.recorded_sealed().is_none());
 }
+
+#[test]
+fn a_vcpu_bound_refusal_is_node_admission_like_memory() {
+    let message = format!(
+        "Failed to create pod sandbox: sbx-manager Start [space-err=ResourceExhausted]: \
+         network allocate failed: {} node has 12 configured vCPUs",
+        pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX
+    );
+    assert!(matches!(
+        parse_refusal(&message),
+        Some(ParsedRefusal::MemoryAdmission(reason))
+            if reason.starts_with(pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX)
+    ));
+}

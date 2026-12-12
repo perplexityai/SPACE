@@ -565,14 +565,17 @@ pub(super) mod service_tests {
         let mut service = service_for_unit_tests().await;
         service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(2));
         service.pool.set_all_slots_ready_for_test();
-        service.memory_admission_config = MemoryAdmissionConfig { reserve_mib: 1024 };
+        service.memory_admission_config = MemoryAdmissionConfig {
+            reserve_mib: 1024,
+            ..Default::default()
+        };
         service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
         let first_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
         let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
 
         let (first, second) = tokio::join!(
-            service.allocate_new_lease(first_id, None, 8320),
-            service.allocate_new_lease(second_id, None, 8320)
+            service.allocate_new_lease(first_id, None, 8320, 2),
+            service.allocate_new_lease(second_id, None, 8320, 2)
         );
 
         let outcomes = [first, second];
@@ -593,6 +596,417 @@ pub(super) mod service_tests {
             ))
         )));
         assert_eq!(service.pool.active_memory_reservations().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_new_leases_share_the_configured_vcpu_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       67108864 kB\nMemAvailable:   67108864 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(2));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_config = MemoryAdmissionConfig {
+            reserve_mib: 1024,
+            ..Default::default()
+        };
+        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        let service =
+            service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+                max_configured_vcpus: Some(6),
+            });
+        let first_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+
+        let (first, second) = tokio::join!(
+            service.allocate_new_lease(first_id, None, 4224, 4),
+            service.allocate_new_lease(second_id, None, 4224, 4)
+        );
+
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+            1,
+            "exactly one 4-vCPU lease fits a 6-vCPU bound: {outcomes:?}"
+        );
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Err(AllocateNewLeaseError::VcpuAdmission(
+                crate::vcpu_admission::VcpuAdmissionError::BoundExceeded {
+                    configured_vcpus: 4,
+                    sandbox_vcpus: 4,
+                    max_configured_vcpus: 6,
+                }
+            ))
+        )));
+    }
+
+    pub(in crate::service) async fn service_with_admission_bounds(
+        slots: u32,
+        max_configured_memory_mib: Option<u64>,
+        max_configured_vcpus: Option<u32>,
+    ) -> (tempfile::TempDir, NodeManagerService) {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       67108864 kB\nMemAvailable:   67108864 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(slots));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_config = MemoryAdmissionConfig {
+            reserve_mib: 1024,
+            max_configured_memory_mib,
+        };
+        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        let service =
+            service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+                max_configured_vcpus,
+            });
+        (root, service)
+    }
+
+    /// An allocation that names no vCPUs is charged the default, so a launch
+    /// naming more must be admitted against the bound before it runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_launch_above_its_allocation_charge_is_admitted_against_the_bound() {
+        let (_root, service) = service_with_admission_bounds(2, None, Some(6)).await;
+        let first_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        for id in [first_id, second_id] {
+            service
+                .allocate_new_lease(id, None, 4224, service.default_sandbox_vcpus())
+                .await
+                .unwrap();
+        }
+
+        service
+            .admit_resource_charges(first_id, Some(4), None)
+            .await
+            .unwrap();
+        let refused = service
+            .admit_resource_charges(second_id, Some(4), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            refused
+                .message()
+                .starts_with(pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX)
+        );
+        service
+            .admit_resource_charges(second_id, Some(2), None)
+            .await
+            .unwrap();
+    }
+
+    /// After a restart the ledger adopts each VM's `cpu.max`, which may be
+    /// throttled below its launch budget; raising it back must not overrun
+    /// the bound that the throttled charge let another sandbox into.
+    #[tokio::test(flavor = "current_thread")]
+    async fn raising_a_throttled_quota_after_restart_is_readmitted() {
+        let (root, mut service) = service_with_admission_bounds(3, None, Some(8)).await;
+        let throttled = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let full = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        for id in [throttled, full] {
+            service.allocate_new_lease(id, None, 4224, 4).await.unwrap();
+        }
+        for (id, quota) in [(throttled, 200_000), (full, 400_000)] {
+            let cgroup = root.path().join("cgroups").join(id.to_string());
+            std::fs::create_dir_all(&cgroup).unwrap();
+            std::fs::write(cgroup.join("cpu.max"), format!("{quota} 100000\n")).unwrap();
+        }
+        service.vcpu_ledger = Default::default();
+        let admitted_after_restart =
+            SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3c5c6").unwrap();
+        service
+            .allocate_new_lease(admitted_after_restart, None, 4224, 2)
+            .await
+            .unwrap();
+
+        let refused = service
+            .admit_resource_charges(throttled, Some(4), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        service
+            .admit_resource_charges(throttled, Some(2), None)
+            .await
+            .unwrap();
+    }
+
+    fn memory_reservation_mib(service: &NodeManagerService, sandbox_id: SandboxId) -> u64 {
+        service
+            .pool
+            .active_memory_reservations()
+            .unwrap()
+            .into_iter()
+            .find(|lease| lease.sandbox_id == sandbox_id)
+            .unwrap()
+            .memory_reservation_mib
+    }
+
+    /// A live memory raise must be charged against the configured bound and
+    /// persisted, or later allocations admit against the stale reservation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_memory_raise_is_admitted_against_the_bound_and_persisted() {
+        let (_root, service) = service_with_admission_bounds(3, Some(12_672), None).await;
+        let raised = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let refused = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        let late = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3c5c6").unwrap();
+        service
+            .allocate_new_lease(raised, None, 4224, 2)
+            .await
+            .unwrap();
+
+        service
+            .admit_resource_charges(raised, None, Some(8448))
+            .await
+            .unwrap();
+        assert_eq!(memory_reservation_mib(&service, raised), 8448);
+
+        service
+            .allocate_new_lease(refused, None, 4224, 2)
+            .await
+            .unwrap();
+        let refusal = service
+            .admit_resource_charges(refused, None, Some(8448))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            refusal
+                .message()
+                .starts_with(pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX),
+            "{refusal}"
+        );
+        assert_eq!(memory_reservation_mib(&service, refused), 4224);
+
+        service
+            .admit_resource_charges(raised, None, Some(2048))
+            .await
+            .unwrap();
+        assert_eq!(memory_reservation_mib(&service, raised), 8448);
+        assert!(
+            matches!(
+                service.allocate_new_lease(late, None, 128, 2).await,
+                Err(AllocateNewLeaseError::MemoryAdmission(
+                    MemoryAdmissionEvaluationError::Admission(
+                        MemoryAdmissionError::ConfiguredBoundExceeded {
+                            configured_memory_mib: 12_672,
+                            ..
+                        }
+                    )
+                ))
+            ),
+            "a later allocation counts the raised reservation"
+        );
+    }
+
+    /// A combined raise is admitted as a whole: when memory refuses it, the
+    /// vCPU charge must stay put, or later allocations that fit both bounds
+    /// are refused against a charge no running VM holds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_memory_raise_leaves_the_vcpu_charge_unchanged() {
+        let (_root, service) = service_with_admission_bounds(3, Some(10_000), Some(8)).await;
+        let raised = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let other = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        let late = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3c5c6").unwrap();
+        for id in [raised, other] {
+            service.allocate_new_lease(id, None, 4096, 2).await.unwrap();
+        }
+
+        let refusal = service
+            .admit_resource_charges(raised, Some(6), Some(8192))
+            .await
+            .unwrap_err();
+
+        assert!(
+            refusal
+                .message()
+                .starts_with(pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX),
+            "{refusal}"
+        );
+        assert_eq!(service.vcpu_ledger.charge(raised), Some(2));
+        assert_eq!(memory_reservation_mib(&service, raised), 4096);
+        service
+            .allocate_new_lease(late, None, 1024, 2)
+            .await
+            .unwrap();
+    }
+
+    /// After a restart the ledger is empty until it adopts each VM's
+    /// `cpu.max`; a first update that names fewer vCPUs must keep the adopted
+    /// charge, or a later allocation is admitted against a charge below what
+    /// the VM still runs with if that update fails.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lower_first_update_after_restart_keeps_the_adopted_charge() {
+        let (root, mut service) = service_with_admission_bounds(2, None, Some(16)).await;
+        let running = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let late = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        service
+            .allocate_new_lease(running, None, 4224, 8)
+            .await
+            .unwrap();
+        let cgroup = root.path().join("cgroups").join(running.to_string());
+        std::fs::create_dir_all(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cpu.max"), "800000 100000\n").unwrap();
+        service.vcpu_ledger = Default::default();
+
+        service
+            .admit_resource_charges(running, Some(2), None)
+            .await
+            .unwrap();
+
+        assert_eq!(service.vcpu_ledger.charge(running), Some(8));
+        assert!(matches!(
+            service.allocate_new_lease(late, None, 4224, 10).await,
+            Err(AllocateNewLeaseError::VcpuAdmission(_))
+        ));
+    }
+
+    /// A lease released or rebound after admission read it must not let the
+    /// raised limit through uncounted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_memory_raise_on_a_changed_lease_is_refused() {
+        let (_root, service) = service_with_admission_bounds(1, Some(16_384), None).await;
+        let raised = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        service
+            .allocate_new_lease(raised, None, 4224, 2)
+            .await
+            .unwrap();
+        let mut stale = service
+            .pool
+            .active_memory_reservations()
+            .unwrap()
+            .into_iter()
+            .find(|lease| lease.sandbox_id == raised)
+            .unwrap();
+        stale.generation += 1;
+
+        let refusal = service.persist_memory_raise(&stale, 8448).unwrap_err();
+
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(memory_reservation_mib(&service, raised), 4224);
+    }
+
+    /// Enabling the memory bound later counts persisted reservations, so a
+    /// raise made while it is unset must still be persisted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_memory_raise_is_persisted_while_the_bound_is_unset() {
+        let (_root, service) = service_with_admission_bounds(1, None, None).await;
+        let raised = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        service
+            .allocate_new_lease(raised, None, 4224, 2)
+            .await
+            .unwrap();
+
+        service
+            .admit_resource_charges(raised, None, Some(8448))
+            .await
+            .unwrap();
+
+        assert_eq!(memory_reservation_mib(&service, raised), 8448);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_new_leases_share_the_configured_memory_bound() {
+        let (_root, service) = service_with_admission_bounds(2, Some(12_288), None).await;
+        let first_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+
+        let (first, second) = tokio::join!(
+            service.allocate_new_lease(first_id, None, 8320, 2),
+            service.allocate_new_lease(second_id, None, 8320, 2)
+        );
+
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+            1,
+            "exactly one 8320 MiB lease fits a 12288 MiB bound: {outcomes:?}"
+        );
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Err(AllocateNewLeaseError::MemoryAdmission(
+                MemoryAdmissionEvaluationError::Admission(
+                    MemoryAdmissionError::ConfiguredBoundExceeded {
+                        configured_memory_mib: 8320,
+                        sandbox_cgroup_memory_mib: 8320,
+                        max_configured_memory_mib: 12_288,
+                    }
+                )
+            ))
+        )));
+        assert_eq!(service.pool.active_memory_reservations().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_and_vcpu_bounds_each_refuse_and_a_release_frees_both() {
+        let (_root, service) = service_with_admission_bounds(3, Some(8448), Some(6)).await;
+        let first_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap();
+        let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
+        let third_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3c5c6").unwrap();
+
+        service
+            .allocate_new_lease(first_id, None, 4224, 2)
+            .await
+            .unwrap();
+        let memory_refusal = service
+            .allocate_new_lease(second_id, None, 8448, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                memory_refusal,
+                AllocateNewLeaseError::MemoryAdmission(MemoryAdmissionEvaluationError::Admission(
+                    MemoryAdmissionError::ConfiguredBoundExceeded {
+                        configured_memory_mib: 4224,
+                        sandbox_cgroup_memory_mib: 8448,
+                        max_configured_memory_mib: 8448,
+                    }
+                ))
+            ),
+            "the memory bound refuses although the vCPUs fit: {memory_refusal:?}"
+        );
+        let vcpu_refusal = service
+            .allocate_new_lease(third_id, None, 4224, 6)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                vcpu_refusal,
+                AllocateNewLeaseError::VcpuAdmission(
+                    crate::vcpu_admission::VcpuAdmissionError::BoundExceeded {
+                        configured_vcpus: 2,
+                        sandbox_vcpus: 6,
+                        max_configured_vcpus: 6,
+                    }
+                )
+            ),
+            "the vCPU bound refuses although the memory fits: {vcpu_refusal:?}"
+        );
+        assert_eq!(service.pool.active_memory_reservations().unwrap().len(), 1);
+
+        service.pool.release(&first_id.to_string()).unwrap();
+        service
+            .allocate_new_lease(second_id, None, 8448, 6)
+            .await
+            .expect("releasing the first lease frees its memory and vCPUs");
     }
 
     pub(in crate::service) fn bind_test_execution(
@@ -731,6 +1145,8 @@ pub(super) mod service_tests {
                 vacant.join("firecracker-cgroups"),
             ),
             memory_admission_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            vcpu_admission_config: Default::default(),
+            vcpu_ledger: Default::default(),
             sandbox_cgroup_gate_locks: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

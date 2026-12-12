@@ -116,6 +116,7 @@ space_rust_library(
         "src/slot_pool/time.rs",
         "src/slot_pool/worker.rs",
         "src/snapshot_request.rs",
+        "src/vcpu_admission.rs",
     ],
     aliases = {
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
@@ -472,6 +473,8 @@ space_rust_test(
         "src/slot_pool/worker.rs",
         "src/snapshot_request.rs",
         "src/snapshot_request/tests.rs",
+        "src/vcpu_admission.rs",
+        "src/vcpu_admission/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",

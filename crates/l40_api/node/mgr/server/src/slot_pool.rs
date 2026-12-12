@@ -1504,6 +1504,26 @@ impl NetworkPool {
             .collect()
     }
 
+    /// Raises `lease`'s persisted memory reservation to `memory_reservation_mib`
+    /// so later admission decisions count it. Never lowers a reservation.
+    pub(crate) fn raise_memory_reservation(
+        &self,
+        lease: &ActiveLeaseMemoryReservation,
+        memory_reservation_mib: u64,
+    ) -> Result<bool, ActiveLeaseMemoryReservationError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| ActiveLeaseMemoryReservationError::LockPoisoned)?;
+        Ok(slots::raise_memory_reservation(
+            &conn,
+            lease.slot_id,
+            lease.generation,
+            &lease.sandbox_id.to_string(),
+            memory_reservation_mib,
+        )? > 0)
+    }
+
     pub fn dirty_infos_for_sandbox(
         &self,
         sandbox_id: &str,

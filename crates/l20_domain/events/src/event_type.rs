@@ -231,6 +231,7 @@ pub enum SandboxEventType {
     SnapshotArtifactUploadCompleted,
     SnapshotArtifactUploadFailed,
     MemoryAdmissionFailed,
+    VcpuAdmissionFailed,
     RuntimeActivated,
     GuestBridgeReady,
     GuestBridgeFailed,
@@ -370,6 +371,7 @@ pub const SANDBOX_EVENT_TYPES: &[SandboxEventType] = &[
     SandboxEventType::SnapshotArtifactUploadCompleted,
     SandboxEventType::SnapshotArtifactUploadFailed,
     SandboxEventType::MemoryAdmissionFailed,
+    SandboxEventType::VcpuAdmissionFailed,
     SandboxEventType::RuntimeActivated,
     SandboxEventType::GuestBridgeReady,
     SandboxEventType::GuestBridgeFailed,
@@ -506,6 +508,7 @@ impl SandboxEventType {
             Self::SnapshotArtifactUploadCompleted => "snapshot_artifact_upload_completed",
             Self::SnapshotArtifactUploadFailed => "snapshot_artifact_upload_failed",
             Self::MemoryAdmissionFailed => "memory_admission_failed",
+            Self::VcpuAdmissionFailed => "vcpu_admission_failed",
             Self::RuntimeActivated => "runtime_activated",
             Self::GuestBridgeReady => "guest_bridge_ready",
             Self::GuestBridgeFailed => "guest_bridge_failed",
@@ -653,6 +656,7 @@ impl SandboxEventType {
             | Self::LocalEvictionFailed
             | Self::SnapshotArtifactUploadFailed
             | Self::MemoryAdmissionFailed
+            | Self::VcpuAdmissionFailed
             | Self::GuestBridgeFailed
             | Self::GuestReadyFailed
             | Self::GuestUnresponsive

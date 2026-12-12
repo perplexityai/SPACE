@@ -182,6 +182,7 @@ pub enum MemoryAdmissionOutcome {
     Accepted,
     InsufficientCapacity,
     RequirementOverflow,
+    ConfiguredBoundExceeded,
     NodeMemoryUnobservable,
     ReservationsUnobservable,
 }
@@ -190,7 +191,9 @@ impl MemoryAdmissionOutcome {
     const fn decision(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
-            Self::InsufficientCapacity | Self::RequirementOverflow => "refused",
+            Self::InsufficientCapacity
+            | Self::RequirementOverflow
+            | Self::ConfiguredBoundExceeded => "refused",
             Self::NodeMemoryUnobservable | Self::ReservationsUnobservable => "unavailable",
         }
     }
@@ -200,6 +203,7 @@ impl MemoryAdmissionOutcome {
             Self::Accepted => "capacity_available",
             Self::InsufficientCapacity => "insufficient_capacity",
             Self::RequirementOverflow => "requirement_overflow",
+            Self::ConfiguredBoundExceeded => "configured_bound_exceeded",
             Self::NodeMemoryUnobservable => "node_memory_unobservable",
             Self::ReservationsUnobservable => "reservations_unobservable",
         }

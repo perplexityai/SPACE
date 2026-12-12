@@ -12,6 +12,9 @@ pub const DEFAULT_MEMORY_ADMISSION_RESERVE_MIB: u64 = 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryAdmissionConfig {
     pub reserve_mib: u64,
+    /// Opt-in bound on the summed cgroup memory reservations of the node's
+    /// active leases, in MiB. `None` is unbounded.
+    pub max_configured_memory_mib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +54,10 @@ impl Default for MemoryAdmissionSources {
 }
 
 impl MemoryAdmissionSources {
+    pub(crate) fn firecracker_cgroup_base(&self) -> &Path {
+        &self.firecracker_cgroup_base
+    }
+
     #[cfg(test)]
     pub(crate) fn new(meminfo_path: PathBuf, firecracker_cgroup_base: PathBuf) -> Self {
         Self {
@@ -74,6 +81,7 @@ impl Default for MemoryAdmissionConfig {
     fn default() -> Self {
         Self {
             reserve_mib: DEFAULT_MEMORY_ADMISSION_RESERVE_MIB,
+            max_configured_memory_mib: None,
         }
     }
 }
@@ -113,6 +121,7 @@ impl MemoryAdmissionConfig {
         observation: &MemoryAdmissionObservation,
         active_leases: &[ActiveLeaseMemoryReservation],
     ) -> Result<MemoryAdmissionMeasurement, MemoryAdmissionError> {
+        self.check_configured_bound(sandbox_cgroup_memory_mib, active_leases)?;
         let committed_after_observation_mib = active_leases
             .iter()
             .map(|lease| {
@@ -138,6 +147,33 @@ impl MemoryAdmissionConfig {
             existing_growth_reserve_mib,
             observation.node_memory,
         )
+    }
+
+    /// Counts reservations, not usage: live memory admission lets idle VMs
+    /// overcommit the host, and this caps how far. A released lease leaves
+    /// `active_leases`, so it frees its reservation.
+    pub(crate) fn check_configured_bound(
+        self,
+        sandbox_cgroup_memory_mib: u64,
+        active_leases: &[ActiveLeaseMemoryReservation],
+    ) -> Result<(), MemoryAdmissionError> {
+        let Some(max_configured_memory_mib) = self.max_configured_memory_mib else {
+            return Ok(());
+        };
+        let configured_memory_mib = active_leases
+            .iter()
+            .map(|lease| lease.memory_reservation_mib)
+            .fold(0u64, u64::saturating_add);
+        if configured_memory_mib.saturating_add(sandbox_cgroup_memory_mib)
+            > max_configured_memory_mib
+        {
+            return Err(MemoryAdmissionError::ConfiguredBoundExceeded {
+                configured_memory_mib,
+                sandbox_cgroup_memory_mib,
+                max_configured_memory_mib,
+            });
+        }
+        Ok(())
     }
 
     fn check_measured_capacity(
@@ -231,6 +267,14 @@ pub enum MemoryAdmissionError {
         existing_growth_reserve_mib: u64,
         sandbox_cgroup_memory_mib: u64,
         reserve_mib: u64,
+    },
+    #[error(
+        "node has {configured_memory_mib} MiB of configured sandbox memory; a new sandbox with {sandbox_cgroup_memory_mib} MiB would exceed the bound of {max_configured_memory_mib} MiB"
+    )]
+    ConfiguredBoundExceeded {
+        configured_memory_mib: u64,
+        sandbox_cgroup_memory_mib: u64,
+        max_configured_memory_mib: u64,
     },
 }
 
