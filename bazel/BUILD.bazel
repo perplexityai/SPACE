@@ -5,7 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
+load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -35,21 +35,20 @@ exports_files(
     visibility = ["//crates:__subpackages__"],
 )
 
-alias(
+resolved_protoc(
     name = "protoc",
-    actual = "@protoc_linux_x86_64//:bin/protoc",
     visibility = ["//visibility:public"],
 )
 
 alias(
     name = "protoc_includes",
-    actual = "@protoc_linux_x86_64//:includes",
+    actual = "@protobuf//:well_known_type_protos",
     visibility = ["//visibility:public"],
 )
 
 protoc_include_dir(
     name = "protoc_include_dir",
-    srcs = ["@protoc_linux_x86_64//:includes"],
+    srcs = ["@protobuf//:well_known_type_protos"],
     visibility = ["//visibility:public"],
 )
 

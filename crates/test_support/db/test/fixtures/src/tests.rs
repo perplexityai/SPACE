@@ -6,9 +6,59 @@ use pplx_space_test_env::TestEnv;
 use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
-    SchemaVariant, TestDbResult, TestDepsPolicy, append_skip_record, end_connections, pg_test_db,
-    quote_ident, report_dependency_skip_to, unavailable_dependency_outcome,
+    SchemaVariant, TestDbResult, TestDepsPolicy, append_skip_record, end_connections,
+    parse_image_ref, pg_test_db, quote_ident, report_dependency_skip_to,
+    unavailable_dependency_outcome,
 };
+
+#[test]
+fn parse_image_ref_handles_tags_digests_and_registry_ports() {
+    let cases = [
+        (
+            "public.ecr.aws/docker/library/postgres:16-alpine",
+            "public.ecr.aws/docker/library/postgres",
+            "16-alpine",
+        ),
+        (
+            "public.ecr.aws/docker/library/postgres:16-alpine@sha256:0123456789abcdef",
+            "public.ecr.aws/docker/library/postgres",
+            "16-alpine@sha256:0123456789abcdef",
+        ),
+        (
+            "public.ecr.aws/docker/library/postgres@sha256:0123456789abcdef",
+            "public.ecr.aws/docker/library/postgres@sha256",
+            "0123456789abcdef",
+        ),
+        (
+            "localhost:5000/postgres@sha256:0123456789abcdef",
+            "localhost:5000/postgres@sha256",
+            "0123456789abcdef",
+        ),
+        (
+            "localhost:5000/postgres:16-alpine",
+            "localhost:5000/postgres",
+            "16-alpine",
+        ),
+    ];
+    for (image, expected_name, expected_tag) in cases {
+        let (name, tag) = parse_image_ref("TESTCONTAINERS_POSTGRES_IMAGE", image).unwrap();
+        assert_eq!((name.as_str(), tag.as_str()), (expected_name, expected_tag));
+        assert_eq!(format!("{name}:{tag}"), image);
+    }
+
+    for invalid in [
+        "public.ecr.aws/docker/library/postgres",
+        "localhost:5000/postgres",
+        "postgres:",
+        "postgres@sha256:",
+        "postgres@invalid",
+    ] {
+        assert!(
+            parse_image_ref("TESTCONTAINERS_POSTGRES_IMAGE", invalid).is_err(),
+            "expected error for {invalid}"
+        );
+    }
+}
 
 #[test]
 fn test_deps_are_required_unless_the_run_opts_out() {

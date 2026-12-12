@@ -31,6 +31,42 @@ system_tools_tree = rule(
     },
 )
 
+def _system_tools_jq_impl(ctx):
+    jq_bin = ctx.toolchains["@jq.bzl//jq/toolchain:type"].jqinfo.bin
+    out = ctx.actions.declare_file("{}/bin/jq".format(ctx.label.name))
+    ctx.actions.symlink(
+        output = out,
+        target_file = jq_bin,
+        is_executable = True,
+    )
+    return [DefaultInfo(
+        files = depset([out]),
+        runfiles = ctx.runfiles(files = [out, jq_bin]),
+    )]
+
+system_tools_jq = rule(
+    implementation = _system_tools_jq_impl,
+    toolchains = ["@jq.bzl//jq/toolchain:type"],
+)
+
+def _system_tools_helm_impl(ctx):
+    helm_bin = ctx.toolchains["@rules_helm//helm:toolchain_type"].helm
+    out = ctx.actions.declare_file("{}/bin/helm".format(ctx.label.name))
+    ctx.actions.symlink(
+        output = out,
+        target_file = helm_bin,
+        is_executable = True,
+    )
+    return [DefaultInfo(
+        files = depset([out]),
+        runfiles = ctx.runfiles(files = [out, helm_bin]),
+    )]
+
+system_tools_helm = rule(
+    implementation = _system_tools_helm_impl,
+    toolchains = ["@rules_helm//helm:toolchain_type"],
+)
+
 def _write_rel_wrapper(ctx, out, target_file):
     rel_target = _rel_up(out.short_path) + target_file.short_path
     ctx.actions.write(

@@ -896,8 +896,8 @@ space_rust_test(
 # already run in `:unit_test`.
 space_privileged_rbe_test_wrapper(
     name = "privileged_unit_test",
-    args = [
-        "--test-threads=1",
+    args = ["--test-threads=1"],
+    default_filters = [
         "transfer_directory::tests::distinct_service_uids_can_exchange_downloads",
         "snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group",
         "snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group",

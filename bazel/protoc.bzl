@@ -1,15 +1,37 @@
-"""Hermetic well-known protobuf include directory for protoc build scripts."""
+"""Hermetic prebuilt protoc and well-known protobuf include directory for build scripts."""
+
+def _resolved_protoc_impl(ctx):
+    protoc = ctx.toolchains["@protobuf//bazel/private:proto_toolchain_type"].proto.proto_compiler
+    out = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.symlink(
+        output = out,
+        target_file = protoc.executable,
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(
+            files = depset([out]),
+            executable = out,
+            runfiles = ctx.runfiles(files = [out, protoc.executable]),
+        ),
+    ]
+
+resolved_protoc = rule(
+    implementation = _resolved_protoc_impl,
+    executable = True,
+    toolchains = ["@protobuf//bazel/private:proto_toolchain_type"],
+)
 
 def _protoc_include_dir_impl(ctx):
     out = ctx.actions.declare_directory(ctx.label.name)
     files = ctx.files.srcs
     if not files:
         fail("protoc_include_dir requires at least one source file")
-    src_root = files[0].path.split("/include/", 1)[0] + "/include"
+    src_root = files[0].path.split("/google/protobuf/", 1)[0]
     ctx.actions.run_shell(
         inputs = files,
         outputs = [out],
-        command = 'mkdir -p "$2" && cp -RL "$1"/. "$2"/',
+        command = 'mkdir -p "$2/google/protobuf" && cp -RL "$1/google/protobuf"/. "$2/google/protobuf"/',
         arguments = [src_root, out.path],
         mnemonic = "ProtocIncludeDir",
         progress_message = "Staging hermetic protoc well-known proto includes",

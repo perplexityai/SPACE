@@ -64,18 +64,7 @@ initdb="$(resolve_runfile "${initdb}")"
 postgres="$(resolve_runfile "${postgres}")"
 
 initdb_abs="$(abs_path "${initdb}")"
-postgres_abs="$(abs_path "${postgres}")"
-initdb_real="$(readlink -f "${initdb_abs}" 2>/dev/null || printf '%s\n' "${initdb_abs}")"
-pg_root_real="$(cd "$(dirname "${initdb_real}")/.." && pwd)"
-pg_lib_dir="$(cd "$(dirname "${initdb_abs}")/../lib" && pwd)"
-
-make_traversable() {
-  local dir="$1"
-  while [[ -n "${dir}" && "${dir}" != "/" ]]; do
-    chmod a+rx "${dir}" 2>/dev/null || true
-    dir="$(dirname "${dir}")"
-  done
-}
+pg_runfiles_root="$(cd "$(dirname "${initdb_abs}")/.." && pwd)"
 
 # Use TCP-only (`-k ""`) because Bazel sandbox `$TEST_TMPDIR` paths exceed
 # Linux's 107-byte Unix-domain `sun_path` limit.
@@ -90,21 +79,50 @@ pg_args=(
   -c max_connections=200
 )
 
+# Stage a physical copy of only the filtered PostgreSQL runfiles tree (which
+# excludes `GLIBC_2.36` host-incompatible libs via `postgres.BUILD.bazel`) into
+# a test-owned directory. This avoids ever pointing `LD_LIBRARY_PATH` at the
+# unfiltered external archive and avoids `chmod`ing runfiles or repo-cache
+# ancestor directories when dropping privileges to `nobody`.
+stage_filtered_postgres() {
+  local stage_parent="$1"
+  pg_stage="$(mktemp -d "${stage_parent}/pg-itest-runtime.XXXXXX")"
+  chmod 0755 "${pg_stage}"
+  for subdir in bin lib share; do
+    if [[ -d "${pg_runfiles_root}/${subdir}" ]]; then
+      cp -RL "${pg_runfiles_root}/${subdir}" "${pg_stage}/${subdir}"
+    fi
+  done
+  chmod -R a+rX "${pg_stage}"
+}
+
 export LC_ALL=C
-export LD_LIBRARY_PATH="${pg_lib_dir}:${pg_root_real}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+pg_stage=""
+pg_data=""
+child_pid=""
+cleanup() {
+  if [[ -n "${child_pid}" ]]; then
+    kill -TERM "${child_pid}" 2>/dev/null || true
+    wait "${child_pid}" 2>/dev/null || true
+  fi
+  if [[ -n "${pg_data}" ]]; then
+    rm -rf "${pg_data}"
+  fi
+  if [[ -n "${pg_stage}" ]]; then
+    rm -rf "${pg_stage}"
+  fi
+}
+trap cleanup EXIT INT TERM
 
 if [[ "$(id -u)" -eq 0 ]]; then
-  # Ensure `nobody` can traverse both the runfiles symlinks and the underlying
-  # Bazel repo cache directory (which can be mode 0700 on local runners) so
-  # `initdb`/`postgres` can load bundled `libicuuc.so.72` and `share/` files.
-  make_traversable "$(dirname "${initdb_abs}")"
-  make_traversable "$(dirname "${initdb_real}")"
-  chmod -R a+rX "${pg_root_real}/bin" "${pg_root_real}/lib" "${pg_root_real}/share" 2>/dev/null || true
-
   # PostgreSQL refuses to run as root (UID 0), which occurs in OCI RBE
-  # containers and `sudo`-elevated privileged test runs. Allocate the data
-  # directory under `/tmp` (mode 1777) so `nobody` can traverse it even when
-  # `$TEST_TMPDIR` has 0700 parent directories.
+  # containers and `sudo`-elevated privileged test runs. Allocate both the
+  # staged runtime and data directory under `/tmp` (mode 1777) so `nobody` can
+  # traverse them even when `$TEST_TMPDIR` or the Bazel cache has 0700 parents.
+  stage_filtered_postgres "/tmp"
+  export LD_LIBRARY_PATH="${pg_stage}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
   pg_data="$(mktemp -d /tmp/pg-itest.XXXXXX)"
   pg_group="nogroup"
   if ! getent group "${pg_group}" >/dev/null 2>&1; then
@@ -123,16 +141,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
     fi
   }
 
-  cleanup() {
-    if [[ -n "${child_pid:-}" ]]; then
-      kill -TERM "${child_pid}" 2>/dev/null || true
-      wait "${child_pid}" 2>/dev/null || true
-    fi
-    rm -rf "${pg_data}"
-  }
-  trap cleanup EXIT INT TERM
-
-  run_as_nobody "${initdb_abs}" \
+  run_as_nobody "${pg_stage}/bin/initdb" \
     -D "${pg_data}" \
     --username=postgres \
     --auth=trust \
@@ -140,15 +149,17 @@ if [[ "$(id -u)" -eq 0 ]]; then
     --encoding=UTF8 \
     --locale=C >/dev/null
 
-  run_as_nobody "${postgres_abs}" -D "${pg_data}" "${pg_args[@]}" &
+  run_as_nobody "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
   child_pid=$!
   wait "${child_pid}"
   exit $?
 fi
 
+stage_filtered_postgres "${TEST_TMPDIR:-/tmp}"
+export LD_LIBRARY_PATH="${pg_stage}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 pg_data="$(mktemp -d "${TEST_TMPDIR:-/tmp}/pg-itest.XXXXXX")"
 
-"${initdb_abs}" \
+"${pg_stage}/bin/initdb" \
   -D "${pg_data}" \
   --username=postgres \
   --auth=trust \
@@ -156,4 +167,7 @@ pg_data="$(mktemp -d "${TEST_TMPDIR:-/tmp}/pg-itest.XXXXXX")"
   --encoding=UTF8 \
   --locale=C >/dev/null
 
-exec "${postgres_abs}" -D "${pg_data}" "${pg_args[@]}"
+"${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
+child_pid=$!
+wait "${child_pid}"
+exit $?

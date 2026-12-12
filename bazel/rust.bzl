@@ -350,13 +350,15 @@ def _private_cgroup_ns_rust_test(name, **kwargs):
         **wrapper_kwargs
     )
 
-def space_privileged_rbe_test_wrapper(name, test_target, args = None, data = None, env = None, tags = None, **kwargs):
+def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_filters = None, data = None, env = None, tags = None, **kwargs):
     """Wraps an existing Rust test binary to run privileged filters on Firecracker RBE.
 
     Args:
       name: Name of the wrapper test target.
       test_target: Label of the compiled Rust test binary to invoke.
       args: Extra arguments forwarded to the test binary.
+      default_filters: Default libtest filter patterns used when the caller does not
+        specify `--test_filter` or a positional filter.
       data: Additional runtime data dependencies.
       env: Additional environment variables merged with privileged RBE defaults.
       tags: Additional Bazel tags (always includes `privileged-rbe`).
@@ -366,10 +368,15 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, data = Non
     if "privileged-rbe" not in merged_tags:
         merged_tags.append("privileged-rbe")
     merged_data = [test_target] + list(data or [])
+    wrapper_args = []
+    for pattern in (default_filters or []):
+        wrapper_args.extend(["--default-filter", pattern])
+    wrapper_args.append("$(rlocationpath " + test_target + ")")
+    wrapper_args.extend(_with_include_ignored(args))
     _sh_test(
         name = name,
         srcs = ["//bazel:privileged_rbe_wrapper.sh"],
-        args = ["$(rlocationpath " + test_target + ")"] + _with_include_ignored(args),
+        args = wrapper_args,
         data = merged_data,
         env = _prefix_manifest_dir(_privileged_rbe_env(env)),
         exec_properties = _privileged_rbe_exec_properties(merged_tags, kwargs.pop("exec_properties", None)),

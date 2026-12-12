@@ -215,16 +215,15 @@ else
 fi
 
 mkdir -p "${PWD}/target/gateway-traffic"
-output="$(mktemp -d "${PWD}/target/gateway-traffic/run.XXXXXXXX")"
 owner="$(id -u):$(id -g)"
-echo "Traffic artifacts: $output"
 
 root=()
 if [[ $(id -u) != 0 ]]; then
   root=(sudo)
 fi
 
-relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
+relay_dir=""
+tls_identity_dir=""
 relay_pid=""
 namespace_pid=""
 cleanup_outer() {
@@ -236,7 +235,12 @@ cleanup_outer() {
       wait "$child" 2>/dev/null || true
     fi
   done
-  rm -rf -- "$relay_dir"
+  if [[ -n "$relay_dir" ]]; then
+    rm -rf -- "$relay_dir"
+  fi
+  if [[ -n "$tls_identity_dir" ]]; then
+    rm -rf -- "$tls_identity_dir"
+  fi
   cleanup_tmp
   exit "$status"
 }
@@ -244,32 +248,80 @@ trap cleanup_outer EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
-relay_pid=$!
-relay_deadline=$((SECONDS + 30))
-until [[ -S "${relay_dir}/relay.sock" ]]; do
-  if ! kill -0 "$relay_pid" 2>/dev/null; then
-    wait "$relay_pid" && relay_status=0 || relay_status=$?
-    relay_pid=""
-    echo "DNS relay exited with status ${relay_status} before binding. relay.log:" >&2
-    cat "${output}/relay.log" >&2
-    exit 1
-  fi
-  if ((SECONDS >= relay_deadline)); then
-    echo "DNS relay did not bind within 30s. relay.log:" >&2
-    cat "${output}/relay.log" >&2
-    exit 1
-  fi
-  sleep 0.02
-done
+run_isolated_suite() {
+  local output
+  output="$(mktemp -d "${PWD}/target/gateway-traffic/run.XXXXXXXX")"
+  echo "Traffic artifacts: $output"
 
-"${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
-  bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
-namespace_pid=$!
-wait "$namespace_pid"
-namespace_pid=""
+  relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
+  python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
+  relay_pid=$!
+  local relay_deadline=$((SECONDS + 30))
+  until [[ -S "${relay_dir}/relay.sock" ]]; do
+    if ! kill -0 "$relay_pid" 2>/dev/null; then
+      local relay_status=0
+      wait "$relay_pid" && relay_status=0 || relay_status=$?
+      relay_pid=""
+      echo "DNS relay exited with status ${relay_status} before binding. relay.log:" >&2
+      cat "${output}/relay.log" >&2
+      exit 1
+    fi
+    if ((SECONDS >= relay_deadline)); then
+      echo "DNS relay did not bind within 30s. relay.log:" >&2
+      cat "${output}/relay.log" >&2
+      exit 1
+    fi
+    sleep 0.02
+  done
 
-export NETGTW_TRAFFIC_SKIP_BUILD=1
-export NETGTW_TRAFFIC_GATEWAY="$gateway_abs"
-export NETGTW_TRAFFIC_CONTROL="$control_abs"
-"$python_bin" scripts/netgtw/traffic/tls-authority/run.py
+  "${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
+    bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
+  namespace_pid=$!
+  wait "$namespace_pid"
+  namespace_pid=""
+
+  kill "$relay_pid" 2>/dev/null || true
+  wait "$relay_pid" 2>/dev/null || true
+  relay_pid=""
+  rm -rf -- "$relay_dir"
+  relay_dir=""
+}
+
+run_isolated_suite "$@"
+
+# Run the TLS-authority suite through the same Cargo-free prebuilt-binary path
+# while keeping the pinned test-peer identity single-sourced in
+# `scripts/netgtw/traffic/tls-authority/run.py`.
+tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
+"$python_bin" - "$tls_identity_dir" <<'PY'
+import hashlib, importlib.util, subprocess, sys, urllib.request
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "tls_authority_run",
+    Path("scripts/netgtw/traffic/tls-authority/run.py"),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+identity = Path(sys.argv[1])
+for name, digest in mod.ASSETS.items():
+    with urllib.request.urlopen(f"{mod.SOURCE}/{name}", timeout=30) as response:
+        content = response.read(128 * 1024 + 1)
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError(f"public test identity checksum mismatch: {name}")
+    path = identity / name
+    path.write_bytes(content)
+    path.chmod(0o600)
+
+subprocess.run(
+    ["openssl", "x509", "-in", str(identity / "cert.pem"), "-checkend", "0", "-noout"],
+    check=True,
+)
+PY
+
+run_isolated_suite \
+  --cases scripts/netgtw/traffic/tls-authority/on \
+  --filter '*' \
+  --origin-certificate "${tls_identity_dir}/cert.pem" \
+  --origin-key "${tls_identity_dir}/key.pem"

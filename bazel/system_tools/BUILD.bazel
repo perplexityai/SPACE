@@ -1,5 +1,7 @@
 load(
     ":defs.bzl",
+    "system_tools_helm",
+    "system_tools_jq",
     "system_tools_python",
     "system_tools_rust",
     "system_tools_tree",
@@ -10,15 +12,13 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
-system_tools_tree(
+system_tools_helm(
     name = "helm",
-    tools = {"helm": "@helm_linux_x86_64//:helm"},
     visibility = ["//visibility:public"],
 )
 
-system_tools_tree(
+system_tools_jq(
     name = "jq",
-    tools = {"jq": "@jq_linux_x86_64//file:jq"},
     visibility = ["//visibility:public"],
 )
 

@@ -99,13 +99,14 @@ jobs:
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
           SPACE_NOCOW_FIXTURE_DIR: /tmp/space-btrfs-nocow
+          SPACE_NODEMGR_TEST_BTRFS_DIR: /tmp/space-btrfs-nocow/mount
           SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
         run: |
           set -euo pipefail
           mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
           sudo --preserve-env="${preserve_vars}" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
             sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \

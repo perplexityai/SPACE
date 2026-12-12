@@ -29,13 +29,29 @@ resolve_runfile() {
 }
 
 private_cgroup_ns=0
-if [[ "${1:-}" == "--private-cgroup-ns" ]]; then
-  private_cgroup_ns=1
-  shift
-fi
+default_filters=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --private-cgroup-ns)
+      private_cgroup_ns=1
+      shift
+      ;;
+    --default-filter)
+      if [[ $# -lt 2 ]]; then
+        echo "privileged_rbe_wrapper.sh: --default-filter requires a pattern" >&2
+        exit 2
+      fi
+      default_filters+=("$2")
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: privileged_rbe_wrapper.sh [--private-cgroup-ns] TEST_BIN [ARGS...]" >&2
+  echo "usage: privileged_rbe_wrapper.sh [--private-cgroup-ns] [--default-filter PATTERN]... TEST_BIN [ARGS...]" >&2
   exit 2
 fi
 
@@ -98,8 +114,33 @@ if [[ ! -x "${test_bin_real}" ]] || ! stat -c '%A' "${test_bin_real}" 2>/dev/nul
   fi
 fi
 
+has_positional_filter=0
+skip_next=0
+for arg in "$@"; do
+  if (( skip_next )); then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --skip|--format|--color|--logfile|--report-time|--shuffle-seed|--test-threads)
+      skip_next=1
+      ;;
+    --)
+      break
+      ;;
+    -*)
+      ;;
+    *)
+      has_positional_filter=1
+      break
+      ;;
+  esac
+done
+
 if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
   set -- "$@" "${TESTBRIDGE_TEST_ONLY}"
+elif (( ! has_positional_filter && ${#default_filters[@]} > 0 )); then
+  set -- "$@" "${default_filters[@]}"
 fi
 
 if (( private_cgroup_ns )); then
