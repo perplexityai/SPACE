@@ -375,7 +375,7 @@ impl CampaignDriver for TemplateDriver {
         limit: u32,
     ) -> Result<SubjectScan, String> {
         let target = partition_of(campaign.to);
-        if campaign.phase == CampaignPhase::Rolling && target.includes_unbound {
+        if after.is_none() && campaign.phase == CampaignPhase::Rolling && target.includes_unbound {
             let _ = fast_complete_twinned_template_items(
                 &self.pool,
                 campaign.id,

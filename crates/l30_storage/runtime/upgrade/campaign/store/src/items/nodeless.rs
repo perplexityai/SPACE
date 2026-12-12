@@ -312,9 +312,26 @@ pub(super) async fn nodeless_candidates(
     if is_templates
         && !h.canary
         && sel.is_none()
+        && h.effective_per_cluster > 0
         && let Some(to_env) = h.to_environment_ref.as_deref()
     {
-        let _ = fast_complete_twinned_in_tx(tx, id, to_env, false).await?;
+        let (in_flight, failed) = sqlx::query_as::<_, (i64, i64)>(sql!(
+            "SELECT count(*) FILTER (WHERE phase = $2),
+                    count(*) FILTER (WHERE phase = $3)
+             FROM runtime_upgrade_items
+             WHERE campaign_id = $1
+               AND phase = ANY(ARRAY[$2, $3])"
+        ))
+        .bind(id)
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(ItemPhase::Failed.as_str())
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+        if in_flight < h.effective_per_cluster
+            && u64::try_from(failed).unwrap_or(0) < h.failure_budget
+        {
+            let _ = fast_complete_twinned_in_tx(tx, id, to_env, false).await?;
+        }
     }
     let head = |q: &'static str| {
         sqlx::query_as::<_, (i64, Vec<Uuid>)>(q)

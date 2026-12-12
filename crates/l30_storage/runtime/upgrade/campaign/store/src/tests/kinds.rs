@@ -525,6 +525,11 @@ async fn template_rolling_fast_completes_already_twinned_items_without_wave_slot
         .await?,
         2
     );
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, canary, e1, false).await?,
+        0,
+        "canary phase must not fast-complete items"
+    );
     let c_leased = lease(&db, canary).await?;
     assert_eq!(c_leased.len(), 1);
     assert_eq!(c_leased[0].subject_id, r_untwinned);
@@ -606,6 +611,19 @@ async fn template_rolling_fast_completes_already_twinned_items_without_wave_slot
         .await?,
         1
     );
+    // Losing guard: mismatched target environment does nothing.
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, rollback, e1, true).await?,
+        0
+    );
+    assert_eq!(
+        test_support::item(&db.pool, rollback, r_e1)
+            .await?
+            .expect("item exists")
+            .phase,
+        "pending"
+    );
+    // Winning case on rolling rollback campaign.
     assert_eq!(
         fast_complete_twinned_template_items(&sdb, rollback, e0, true).await?,
         1
@@ -614,5 +632,52 @@ async fn template_rolling_fast_completes_already_twinned_items_without_wave_slot
         .await?
         .expect("item exists");
     assert_eq!((row.phase.as_str(), row.attempts), ("done", 0));
+
+    // Failure budget reached: neither lease_items nor fast_complete_twinned_template_items
+    // mutates pending items.
+    let budgeted = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: environment(2),
+            to: e1,
+            phase: CampaignPhase::Rolling,
+            per_cluster: 2,
+            failure_budget: 1,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    let failed_id = Uuid::now_v7();
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            budgeted,
+            SubjectKind::TemplateRelease,
+            &[failed_id, r_same],
+            MAX_ATTEMPTS
+        )
+        .await?,
+        2
+    );
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items SET phase = 'failed', attempts = 1
+         WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(budgeted)
+    .bind(failed_id)
+    .execute(&db.pool)
+    .await?;
+    assert!(lease(&db, budgeted).await?.is_empty());
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, budgeted, e1, false).await?,
+        0
+    );
+    assert_eq!(
+        test_support::item(&db.pool, budgeted, r_same)
+            .await?
+            .expect("item exists")
+            .phase,
+        "pending"
+    );
     Ok(())
 }

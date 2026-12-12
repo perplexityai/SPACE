@@ -270,8 +270,8 @@ pub async fn fast_complete_twinned_template_items(
     let mut tx = db.begin().await?;
     let to_env = to_environment_ref.to_string();
     let res = async {
-        let rolling = sqlx::query_scalar::<_, i32>(sql!(
-            "SELECT 1
+        let Some(failure_budget) = sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT failure_budget
              FROM runtime_upgrade_campaigns
              WHERE id = $1
                AND kind = $2
@@ -285,8 +285,11 @@ pub async fn fast_complete_twinned_template_items(
         .bind(&to_env)
         .fetch_optional((&mut tx).into_sqlx())
         .await?
-        .is_some();
-        if !rolling {
+        else {
+            return Ok(0);
+        };
+        let failure_budget = u64::try_from(failure_budget).unwrap_or(0);
+        if crate::phase::count_failed(&mut tx, campaign_id).await? >= failure_budget {
             return Ok(0);
         }
         lock_lease_handoff(&mut tx, SubjectKind::TemplateRelease, Handoff::Lease).await?;
@@ -377,6 +380,7 @@ pub(super) struct LeaseHeader {
     pub(super) canary: bool,
     pub(super) per_node: u64,
     pub(super) effective_per_cluster: i64,
+    pub(super) failure_budget: u64,
     pub(super) to_environment_ref: Option<String>,
 }
 
@@ -435,6 +439,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
                 canary,
                 per_node: u64::try_from(per_node).unwrap_or(0),
                 effective_per_cluster,
+                failure_budget,
                 to_environment_ref,
             },
             Pacing {
