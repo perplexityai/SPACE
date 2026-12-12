@@ -958,11 +958,14 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     del31.metadata.deletion_timestamp =
         Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(del_ts));
     *reply_pod.lock().unwrap() = del31;
+    // Deferring pre-probe metadata writes on unpinned waits avoids two
+    // redundant pre-probe revalidation GETs (dropping cumulative counts from
+    // 7 -> 5 here, 8 -> 6 at the creating reset, and 9 -> 7 at deletion).
     let s102 = step_post!();
     assert_eq!(s102, (None, 5, exp_row(new_uid, Some("10.0.8.102"))));
-    let c3 = ("new-uid-3", "10.0.8.10", "32", false);
-    let c4 = ("new-uid-4", "10.0.8.11", "40", true);
-    for (u, ip_s, rv, pre) in [c3, c4] {
+    let c3 = ("new-uid-3", "10.0.8.10", "32", false, 5, 6);
+    let c4 = ("new-uid-4", "10.0.8.11", "40", true, 6, 6);
+    for (u, ip_s, rv, pre, pend_gets, run_gets) in [c3, c4] {
         if pre {
             let f = store.persist_pod_metadata(sbx, 1, Some(u), None, None);
             f.await?;
@@ -971,12 +974,11 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         let mut pend_u = sandbox_pod(pod_name, u, sbx, 1, "Pending", None);
         pend_u.metadata.resource_version = Some(rv.into());
         feed_pod(pend_u);
-        assert_eq!(step_post!().0, None);
+        assert_eq!(step_post!(), (None, pend_gets, pre_row.clone()));
         assert_eq!(row_uid_ip().await?, pre_row);
         feed_pod(running_pod(u, ip_s, Some(rv)));
         let s_u = step_post!();
-        assert_eq!(s_u.0, pub_ip(ip_s));
-        assert_eq!(s_u.2, exp_row(u, Some(ip_s)));
+        assert_eq!(s_u, (pub_ip(ip_s), run_gets, exp_row(u, Some(ip_s))));
     }
     let cq = pplx_space_sql_locator::sql!(
         "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"

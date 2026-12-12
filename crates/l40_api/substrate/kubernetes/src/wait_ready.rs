@@ -574,6 +574,11 @@ impl KubernetesSubstrate {
                 }
                 return Ok(Some(Ok((pod_ip, live_rv))));
             }
+            if assigned_pod_node_name(&pod).is_some()
+                && target.pod_uid.is_some_and(|u| Some(u) == pod.uid())
+            {
+                observed.send_replace(Some((*pod).clone()));
+            }
             return Ok(Some(Err(false)));
         }
         if let Some(mut pod_ip) = assigned_pod_ip(&pod)? {
@@ -616,7 +621,25 @@ impl KubernetesSubstrate {
                             Ok((fp, fs)) => match assigned_pod_ip(&fp)? {
                                 Some(fip) => {
                                     (live_rv, pod, pod_ip, cur_snap) =
-                                        (Some(parse_rv(&fp)), fp, fip, fs)
+                                        (Some(parse_rv(&fp)), fp, fip, fs);
+                                    if should_defer_pre_probe_metadata(
+                                        target,
+                                        cur_snap.is_recovering(),
+                                    ) {
+                                        if let Some(h) = handoff {
+                                            h.set_persisted(cur_snap.to_persisted_state());
+                                            h.set_deferred_metadata(Some(DeferredPodMetadata {
+                                                pod: std::sync::Arc::clone(&pod),
+                                                pod_ip,
+                                                observed_row_uid: cur_snap.0.clone(),
+                                                observed_row_updated_at: cur_snap.1,
+                                            }));
+                                        }
+                                        if assigned_pod_node_name(&pod).is_some() {
+                                            observed.send_replace(Some((*pod).clone()));
+                                        }
+                                        return Ok(Some(Ok((pod_ip, live_rv))));
+                                    }
                                 }
                                 None => {
                                     *skipped = skip_cached_until(cached_ver, window);
@@ -992,13 +1015,18 @@ impl KubernetesSubstrate {
         // pod's IP so a cached IP (or an uncached IP resolved before a memory
         // refusal fails the wait) wins over a refusal without missing one
         // recorded concurrently.
-        let refusal = target.pod_uid.map(|pod_uid| {
-            let fail_fast = pplx_space_env_vars::env_flag_var(
-                "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
-                false,
-            );
-            (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
-        });
+        // Wake handles only sealed-drain refusals via its own watcher, so skip
+        // the create-path refusal watcher when `phase == "wake"`.
+        let refusal = (phase != "wake")
+            .then_some(target.pod_uid)
+            .flatten()
+            .map(|pod_uid| {
+                let fail_fast = pplx_space_env_vars::env_flag_var(
+                    "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
+                    false,
+                );
+                (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
+            });
         let handoff = PreIpHandoff::default();
         let pod_ip = self
             .wait_for_pod_ip_assignment(

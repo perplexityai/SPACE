@@ -125,13 +125,39 @@ impl KubernetesSubstrate {
                 && row.placed_worker_node().as_deref() != node_name;
             let meta_matches = row_uid == pod_uid && row.pod_ip.as_deref() == Some(ip_str.as_str());
             if meta_matches && !place_worker {
-                self.maybe_repair_runtime_attribution(sandbox_id, &row, &deferred.pod)
-                    .await;
+                let mut confirmed_row = row;
+                if self
+                    .maybe_repair_runtime_attribution(sandbox_id, &confirmed_row, &deferred.pod)
+                    .await
+                {
+                    let reread = match self.store.active_execution_status(sandbox_id).await {
+                        Ok(r) => r,
+                        Err(err) if is_transient_reresolve_error(&err) => {
+                            state.restore_deferred(deferred);
+                            return Ok(false);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let Some(cur) = reread.filter(|r| is_live_execution_row(r, target.generation))
+                    else {
+                        state.mark_execution_retired();
+                        return Ok(false);
+                    };
+                    let cur_uid = cur.pod_uid.as_ref().map(PodUid::as_str);
+                    if !target_uid_matches_row(&cur, target)
+                        || cur_uid != pod_uid
+                        || cur.pod_ip.as_deref() != Some(ip_str.as_str())
+                    {
+                        state.clear_candidate();
+                        return Ok(false);
+                    }
+                    confirmed_row = cur;
+                }
                 state.apply_confirmed_row(
                     pod_uid.map(str::to_owned),
-                    row.placed_worker_node(),
-                    Some(row.updated_at),
-                    allows_placement,
+                    confirmed_row.placed_worker_node(),
+                    Some(confirmed_row.updated_at),
+                    crate::store::sandbox_allows_fenced_node_placement(&confirmed_row.lifecycle),
                 );
                 return Ok(true);
             }
@@ -188,7 +214,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         row: &ActiveExecutionStatusRow,
         pod: &SandboxPodView,
-    ) {
+    ) -> bool {
         let pod_client = pod.client_id();
         if self.k8s.activation_client_attribution.is_enabled()
             && let Some(pod_uid) = pod.uid()
@@ -200,7 +226,8 @@ impl KubernetesSubstrate {
                 row.activating_client_id.as_ref(),
             )
             .is_some()
-            && let Err(err) = self
+        {
+            if let Err(err) = self
                 .store
                 .repair_runtime_attribution(
                     sandbox_id,
@@ -209,13 +236,16 @@ impl KubernetesSubstrate {
                     pod_client.as_ref(),
                 )
                 .await
-        {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                generation = row.generation,
-                error = %err,
-                "failed to repair the sandbox's activating client after readiness confirmation"
-            );
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    generation = row.generation,
+                    error = %err,
+                    "failed to repair the sandbox's activating client after readiness confirmation"
+                );
+            }
+            return true;
         }
+        false
     }
 }
