@@ -155,6 +155,10 @@ impl PostIpProxyState {
         self.deferred_metadata = None;
     }
 
+    pub(super) fn is_execution_retired(&self) -> bool {
+        self.execution_retired
+    }
+
     pub(super) fn clear_candidate(&mut self) {
         self.candidate = None;
         self.known_updated_at = None;
@@ -852,6 +856,16 @@ impl KubernetesSubstrate {
                     state.terminal_retry_at = None;
                     state.candidate = None;
                     state.deferred_metadata = None;
+                    if target.pod_uid.is_some()
+                        && let Ok(Ok(snap)) = timeout_at(
+                            deadline,
+                            self.live_execution_snapshot(sandbox_id, target.generation),
+                        )
+                        .await
+                        && snapshot_matches_target(target, &snap).is_none()
+                    {
+                        state.mark_execution_retired();
+                    }
                 }
                 Err((e, clean)) if clean || !is_transient_reresolve_error(&e) => return Err(e),
                 Ok((ReadinessFallback::TimedOut { .. }, _, _)) | Err(_) => {
