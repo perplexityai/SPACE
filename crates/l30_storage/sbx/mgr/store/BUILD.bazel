@@ -294,6 +294,7 @@ space_rust_test(
         "src/db/tests/pinned_artifact_capture.rs",
         "src/db/tests/pool_donors.rs",
         "src/db/tests/published_suspend.rs",
+        "src/db/tests/repin_staged_suspend.rs",
         "src/db/tests/state_write_table.rs",
         "src/db/tests/state_writer_refusal.rs",
         "src/db/tests/stopped_artifact_pin.rs",

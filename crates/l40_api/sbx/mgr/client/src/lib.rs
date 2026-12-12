@@ -15,7 +15,7 @@ pub use pplx_space_sbx_mgr_protocol::{
     PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE, RESTART_RETRY_ON_SUCCESSOR_METADATA,
     RETAINED_FILESYSTEM_ONLY_COPY_REASON, STOP_NOT_ADMITTED_METADATA, SUSPEND_CAPTURE_UNRESOLVED,
     SUSPEND_PUBLICATION_PENDING_REASON, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-    TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON,
+    SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE, TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON,
     authoritative_route_identity_required_status, auto_lifecycle, direct_restore_start_request,
     encode_optional_sandbox_id, is_authoritative_route_identity_required,
     is_restart_retry_on_successor, is_retained_filesystem_only_copy_status, is_stop_not_admitted,

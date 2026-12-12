@@ -298,6 +298,8 @@ async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
         directory.path(),
         SuspendRestorePlacement::RemoteOnly,
         Some("s3://test/selected-snapshot?region=us-east-1"),
+        None,
+        None,
         &mut provenance,
         |_, _| async {
             Err(crate::snapshot_restore::RestoreError::RootfsPolicy(
@@ -327,6 +329,8 @@ async fn run_selected_remote_stage_for_test(
         cache_dir,
         SuspendRestorePlacement::RemoteOnly,
         Some(storage_uri),
+        None,
+        None,
         &mut restored_snapshot,
         {
             let stage_calls = Arc::clone(&stage_calls);
@@ -343,6 +347,8 @@ async fn run_selected_remote_stage_for_test(
                         local_artifact_id: stage_local_artifact_id,
                         artifact_kind: stage_local_artifact_id
                             .map(|_| pplx_space_snapshot_model::ArtifactKind::Full),
+                        artifact_origin: stage_local_artifact_id
+                            .map(|_| pplx_space_snapshot_model::ArtifactOrigin::Suspend),
                     })
                 }
             }
@@ -426,6 +432,84 @@ fn local_suspend_snapshot_materialized_accepts_cross_node_encrypted_snapshot() {
     assert!(materialized);
 }
 
+#[test]
+fn local_suspend_snapshot_materialized_rejects_incomplete_in_place_restage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox_id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    write_suspend_snapshot_files(
+        tmp.path(),
+        sandbox_id,
+        LOCAL_SNAPSHOT_DIR,
+        crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+    );
+    let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
+    write_suspend_snapshot_files(
+        tmp.path(),
+        sandbox_id,
+        LOCAL_INSTANCE_DIR,
+        &encrypted_artifacts,
+    );
+    let snapshot_dir = tmp.path().join(sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    std::fs::write(snapshot_dir.join(".restage-in-progress"), b"in-progress\n").unwrap();
+
+    assert!(!local_suspend_snapshot_materialized(tmp.path(), sandbox_id));
+
+    crate::snapshot_restore::clear_in_place_restage_incomplete(&snapshot_dir).unwrap();
+    assert!(local_suspend_snapshot_materialized(tmp.path(), sandbox_id));
+}
+
+#[tokio::test]
+async fn incomplete_marked_restage_retries_staging_with_existing_rootfs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let pin = LocalArtifactId::new();
+    let storage_uri = format!("s3://space-test/suspend_snapshots/{sandbox_id}?region=us-east-1");
+    let snapshot_dir = tmp.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    let instance_dir = tmp.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("rootfs.ext4"), b"staged-rootfs").unwrap();
+    std::fs::write(snapshot_dir.join(".restage-in-progress"), b"in-progress\n").unwrap();
+
+    let stage_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stage_calls_clone = std::sync::Arc::clone(&stage_calls);
+    let uri_clone = storage_uri.clone();
+    let mut restored_snapshot = RestoredSnapshotProvenance::default();
+
+    let staged = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        tmp.path(),
+        SuspendRestorePlacement::SourceNode,
+        None,
+        Some(pin),
+        Some(pin),
+        &mut restored_snapshot,
+        move |_, _| {
+            let calls = std::sync::Arc::clone(&stage_calls_clone);
+            let uri = uri_clone.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::snapshot_restore::RestorePrepared {
+                    snapshot_dir: std::path::PathBuf::from("/unused/snapshot"),
+                    storage_uri: uri,
+                    local_artifact_id: Some(pin),
+                    artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Full),
+                    artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend),
+                })
+            }
+        },
+    )
+    .await
+    .expect("incomplete marked restage must retry staging even with existing instance/rootfs.ext4");
+
+    assert_eq!(stage_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        staged.and_then(|s| s.local_artifact_id),
+        Some(pin),
+        "retried staging should report the restaged artifact pin"
+    );
+}
+
 #[tokio::test]
 async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_staged() {
     let tmp = tempfile::tempdir().unwrap();
@@ -480,25 +564,28 @@ fn local_suspend_snapshot_materialized_rejects_partial_encrypted_snapshot() {
 
 #[test]
 fn local_restore_keeps_local_generation_without_a_selected_remote_uri() {
-    let decision = decide_suspend_restore(SuspendRestorePlacement::Legacy, false, false);
+    let decision =
+        decide_suspend_restore(SuspendRestorePlacement::Legacy, false, false, None, None);
 
     assert_eq!(decision, SuspendRestoreDecision::UseLocal);
 }
 
 #[test]
 fn selected_remote_uri_keeps_local_generation_on_the_trusted_source_node() {
-    let decision = decide_suspend_restore(SuspendRestorePlacement::SourceNode, true, false);
+    let decision =
+        decide_suspend_restore(SuspendRestorePlacement::SourceNode, true, false, None, None);
 
     assert_eq!(decision, SuspendRestoreDecision::UseLocal);
 }
 
 #[test]
 fn selected_remote_uri_replaces_residual_local_generation_on_another_node() {
-    let decision = decide_suspend_restore(SuspendRestorePlacement::OtherNode, true, false);
+    let decision =
+        decide_suspend_restore(SuspendRestorePlacement::OtherNode, true, false, None, None);
 
     assert_eq!(
         decision,
-        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteUriSelected)
+        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::UriSelected)
     );
 }
 
@@ -507,32 +594,63 @@ fn source_node_without_local_bytes_resolves_remote_from_cluster_api() {
     // Local suspend snapshot missing on the source node with no URI threaded
     // into the request: route to a remote stage so the latest ready backup is
     // resolved from cluster-api, instead of failing closed.
-    let decision = decide_suspend_restore(SuspendRestorePlacement::SourceNode, false, true);
+    let decision =
+        decide_suspend_restore(SuspendRestorePlacement::SourceNode, false, true, None, None);
 
     assert_eq!(
         decision,
-        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteLocalFilesMissing)
+        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalFilesMissing)
     );
 }
 
 #[test]
 fn other_node_without_remote_uri_resolves_remote_from_cluster_api() {
-    let decision = decide_suspend_restore(SuspendRestorePlacement::OtherNode, false, true);
+    let decision =
+        decide_suspend_restore(SuspendRestorePlacement::OtherNode, false, true, None, None);
 
     assert_eq!(
         decision,
-        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteLocalFilesMissing)
+        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalFilesMissing)
     );
 }
 
 #[test]
 fn legacy_missing_local_restore_falls_back_to_remote_lookup() {
-    let decision = decide_suspend_restore(SuspendRestorePlacement::Legacy, false, true);
+    let decision = decide_suspend_restore(SuspendRestorePlacement::Legacy, false, true, None, None);
 
     assert_eq!(
         decision,
-        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteLocalFilesMissing)
+        SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalFilesMissing)
     );
+}
+
+#[test]
+fn expected_artifact_pin_governs_whether_source_node_keeps_or_replaces_local_bytes() {
+    let stale_pin = LocalArtifactId::new();
+    let fresh_pin = LocalArtifactId::new();
+
+    for placement in [
+        SuspendRestorePlacement::SourceNode,
+        SuspendRestorePlacement::Legacy,
+    ] {
+        assert_eq!(
+            decide_suspend_restore(placement, true, false, Some(fresh_pin), Some(fresh_pin)),
+            SuspendRestoreDecision::UseLocal,
+            "{placement:?}: matching pin reuses local snapshot"
+        );
+        for local_pin in [None, Some(stale_pin)] {
+            assert_eq!(
+                decide_suspend_restore(placement, true, false, local_pin, Some(fresh_pin)),
+                SuspendRestoreDecision::StageRemote(RestoreSourceSelection::UriSelected),
+                "{placement:?} local={local_pin:?}: stale or missing pin stages selected URI"
+            );
+            assert_eq!(
+                decide_suspend_restore(placement, false, false, local_pin, Some(fresh_pin)),
+                SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalArtifactMismatch),
+                "{placement:?} local={local_pin:?}: stale or missing pin without URI stages from cluster-api"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1085,6 +1203,7 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
         Some("s3://snapshots/suspend/synthetic?region=us-east-1".to_owned()),
         Some(ExecutionGeneration::new(3).unwrap()),
         Some(SandboxActivationAttemptId::new()),
+        None,
     )
     .await
     .expect_err("an uncancelled previous scope must stop the restore");
@@ -1550,8 +1669,18 @@ fn the_stopped_target_selects_the_evacuation_finalize_arm() {
         let ctx = StartSandboxContext::from_request(&other).unwrap();
         assert_eq!(
             ctx.restore_target,
-            CrossNodeRestoreTarget::SuspendedCheckpoint,
-            "{target_state:?} must keep taking the historical checkpoint arm"
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
+            "{target_state:?} without a pin must keep taking the unpinned checkpoint arm"
+        );
+
+        other.expected_local_artifact_id = Some(expected.to_string());
+        let pinned_ctx = StartSandboxContext::from_request(&other).unwrap();
+        assert_eq!(
+            pinned_ctx.restore_target,
+            CrossNodeRestoreTarget::SuspendedCheckpoint {
+                expected: Some(expected),
+            },
+            "{target_state:?} with a pin must carry expected into SuspendedCheckpoint"
         );
     }
 }
@@ -1603,40 +1732,208 @@ async fn a_checkpoint_launch_refuses_a_stopped_target() {
     }
 }
 
-/// `expected_local_artifact_id` is evidence only a stopped materialization
-/// compares. Sent with any other target it would be silently ignored, so it is
-/// refused at the wire instead; the stopped request it was built from passes.
+/// `expected_local_artifact_id` compares a staged suspend or stopped-disk
+/// sidecar. Sent without the `suspend` checkpoint it would be silently ignored,
+/// so cold and non-suspend starts refuse it at the wire instead.
 #[test]
-fn an_expected_artifact_without_the_stopped_target_is_refused() {
+fn an_expected_artifact_without_the_suspend_checkpoint_is_refused() {
     let request = materialize_stopped_request();
     StartSandboxContext::from_request(&request).expect("the stopped request is valid");
 
-    for target_state in [
-        crate::proto::WakeTargetState::Started,
-        crate::proto::WakeTargetState::Paused,
-    ] {
-        let mut other = request.clone();
-        other.target_state = target_state as i32;
-        let error = StartSandboxContext::from_request(&other)
+    for checkpoint in [None, Some(String::new()), Some("rolling-0".to_string())] {
+        let mut cold = request.clone();
+        cold.target_state = crate::proto::WakeTargetState::Started as i32;
+        cold.checkpoint = checkpoint.clone();
+        cold.suspend_restore_storage_uri = None;
+        let error = StartSandboxContext::from_request(&cold)
             .err()
             .unwrap_or_else(|| {
-                panic!("{target_state:?} with an expected artifact must be refused")
+                panic!("checkpoint={checkpoint:?} with an expected artifact must be refused")
             });
         assert_eq!(
             error.code(),
             tonic::Code::InvalidArgument,
-            "{target_state:?}"
+            "checkpoint={checkpoint:?}"
         );
         assert!(
             error
                 .message()
-                .contains("expected_local_artifact_id requires the stopped target state"),
-            "{target_state:?}: {error}"
+                .contains("expected_local_artifact_id requires the suspend checkpoint"),
+            "checkpoint={checkpoint:?}: {error}"
         );
 
-        other.expected_local_artifact_id = None;
-        StartSandboxContext::from_request(&other)
-            .unwrap_or_else(|error| panic!("{target_state:?} without the id stays valid: {error}"));
+        cold.expected_local_artifact_id = None;
+        StartSandboxContext::from_request(&cold).unwrap_or_else(|error| {
+            panic!("checkpoint={checkpoint:?} without the id stays valid: {error}")
+        });
+    }
+}
+
+#[tokio::test]
+async fn stale_local_pin_with_instance_rootfs_stages_expected_artifact_and_refuses_mismatch() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let stale_pin = LocalArtifactId::new();
+    let fresh_pin = LocalArtifactId::new();
+    write_suspend_snapshot_files(
+        cache_dir.path(),
+        &sandbox_id,
+        LOCAL_SNAPSHOT_DIR,
+        crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+    );
+    let instance_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("rootfs.ext4"), b"stale-rootfs").unwrap();
+
+    // A mismatched remote sidecar maps to permanent FailedPrecondition rather
+    // than retryable Unavailable.
+    let mut provenance = RestoredSnapshotProvenance::default();
+    let mismatch = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        cache_dir.path(),
+        SuspendRestorePlacement::SourceNode,
+        None,
+        Some(stale_pin),
+        Some(fresh_pin),
+        &mut provenance,
+        |_, _| async move {
+            Err(
+                crate::snapshot_restore::RestoreError::SuspendedRestoreArtifactMismatch {
+                    expected: fresh_pin,
+                    staged: Some(stale_pin),
+                },
+            )
+        },
+    )
+    .await
+    .expect_err("mismatched remote sidecar must fail");
+    assert_eq!(mismatch.code(), tonic::Code::FailedPrecondition);
+
+    // When the remote sidecar matches `fresh_pin`, staging proceeds even with
+    // `instance/rootfs.ext4` present from the stale local checkpoint and
+    // returns the staged artifact pin for SQLite repinning.
+    let staged_snapshot_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    let staged = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        cache_dir.path(),
+        SuspendRestorePlacement::SourceNode,
+        None,
+        Some(stale_pin),
+        Some(fresh_pin),
+        &mut provenance,
+        |_, _| async move {
+            Ok(crate::snapshot_restore::RestorePrepared {
+                snapshot_dir: staged_snapshot_dir,
+                storage_uri: "s3://space-test/fresh?region=us-east-1".to_string(),
+                local_artifact_id: Some(fresh_pin),
+                artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Full),
+                artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend),
+            })
+        },
+    )
+    .await
+    .expect("stale local pin should stage fresh remote checkpoint");
+    assert_eq!(
+        staged,
+        Some(StagedSuspendRestore {
+            local_artifact_id: Some(fresh_pin),
+            artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Full),
+        })
+    );
+}
+
+#[tokio::test]
+async fn dropped_row_source_node_discards_local_memory_and_stages_disk_while_matching_pin_uses_local()
+ {
+    let cache_dir = tempfile::tempdir().expect("temp cache dir");
+    let sandbox_id = SandboxId::new().to_string();
+    let checkpoint_pin = LocalArtifactId::new();
+    let disk_pin = LocalArtifactId::new();
+    let disk_uri = "s3://space-test/dropped-disk?region=us-east-1";
+
+    let snapshot_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::write(snapshot_dir.join("vmstate"), b"checkpoint-vmstate").unwrap();
+    std::fs::write(snapshot_dir.join("memory"), b"checkpoint-memory").unwrap();
+    std::fs::write(snapshot_dir.join("snapshot.luks"), b"checkpoint-luks").unwrap();
+    std::fs::write(snapshot_dir.join("snapshot.json"), b"{}").unwrap();
+    let instance_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("rootfs.ext4"), b"checkpoint-rootfs").unwrap();
+
+    // A row never dropped names its full checkpoint (`checkpoint_pin`), so a
+    // same-node restore keeps its local bytes even when S3 also holds a backup.
+    let mut keep_local_provenance = RestoredSnapshotProvenance::default();
+    let keep_local = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        cache_dir.path(),
+        SuspendRestorePlacement::SourceNode,
+        Some("s3://space-test/full-backup?region=us-east-1"),
+        Some(checkpoint_pin),
+        Some(checkpoint_pin),
+        &mut keep_local_provenance,
+        |_, _| async { panic!("same-node matching pin must not stage from S3") },
+    )
+    .await
+    .expect("matching full checkpoint pin should use local copy");
+    assert_eq!(keep_local, None);
+    assert!(snapshot_dir.join("vmstate").exists());
+    assert!(snapshot_dir.join("memory").exists());
+
+    // On a dropped row's source node, the restore request sends `RemoteOnly`
+    // (no source-node annotation), the disk URI, and `disk_pin` (`!= checkpoint_pin`).
+    // Even if scheduled onto that node, `decide_suspend_restore` stages the
+    // disk from S3 and `remove_stale_checkpoint_runtime_files` discards the
+    // node-held `vmstate`, `memory`, and `snapshot.luks`.
+    for placement in [
+        SuspendRestorePlacement::RemoteOnly,
+        SuspendRestorePlacement::SourceNode,
+    ] {
+        std::fs::write(snapshot_dir.join("vmstate"), b"checkpoint-vmstate").unwrap();
+        std::fs::write(snapshot_dir.join("memory"), b"checkpoint-memory").unwrap();
+        std::fs::write(snapshot_dir.join("snapshot.luks"), b"checkpoint-luks").unwrap();
+
+        let staged_snapshot_dir = snapshot_dir.clone();
+        let mut dropped_provenance = RestoredSnapshotProvenance::default();
+        let staged = stage_remote_suspend_restore_if_needed(
+            &sandbox_id,
+            cache_dir.path(),
+            placement,
+            Some(disk_uri),
+            Some(checkpoint_pin),
+            Some(disk_pin),
+            &mut dropped_provenance,
+            |_, uri| {
+                let staged_snapshot_dir = staged_snapshot_dir.clone();
+                async move {
+                    assert_eq!(uri.as_deref(), Some(disk_uri));
+                    crate::snapshot_restore::remove_stale_checkpoint_runtime_files(
+                        &staged_snapshot_dir,
+                    )
+                    .await?;
+                    Ok(crate::snapshot_restore::RestorePrepared {
+                        snapshot_dir: staged_snapshot_dir,
+                        storage_uri: disk_uri.to_string(),
+                        local_artifact_id: Some(disk_pin),
+                        artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Disk),
+                        artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Stop),
+                    })
+                }
+            },
+        )
+        .await
+        .expect("dropped row on source node should discard memory and stage disk");
+        assert_eq!(
+            staged,
+            Some(StagedSuspendRestore {
+                local_artifact_id: Some(disk_pin),
+                artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Disk),
+            })
+        );
+        assert!(!snapshot_dir.join("vmstate").exists());
+        assert!(!snapshot_dir.join("memory").exists());
+        assert!(!snapshot_dir.join("snapshot.luks").exists());
+        assert!(snapshot_dir.join("snapshot.json").exists());
     }
 }
 

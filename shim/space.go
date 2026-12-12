@@ -566,7 +566,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				return nil, err
 			}
 		}
-		if sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" {
+		stoppedRestart := sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped"
+		if stoppedRestart {
 			startRequest.Checkpoint, err = stoppedRestartCheckpoint(startCtx, client, sbxID, startRequest.SuspendRestoreStorageUri)
 			if err != nil {
 				startSpanSbxmgr.End(err)
@@ -587,6 +588,9 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		if sandboxAutoLifecycle != nil && sandboxAutoLifecycleAuthority == netpb.PolicyAuthority_POLICY_AUTHORITY_CLUSTER {
 			startRequest.ActivationAutoLifecycle = sandboxAutoLifecycle
 			err = requireActivationPolicySupport(startCtx, conn)
+		}
+		if err == nil && !materializeStopped && !stoppedRestart && runtimeUpgrade == nil && artifactRestore == nil && startRequest.Checkpoint != nil && *startRequest.Checkpoint == "suspend" {
+			err = applySuspendRestoreArtifactPin(startCtx, conn, startRequest, spec.sandboxSuspendRestoreArtifactID())
 		}
 		if err == nil {
 			switch {
