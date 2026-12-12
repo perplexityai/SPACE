@@ -85,14 +85,13 @@ impl BuildExecutionBinding {
         execution: &ExecutionMetadata,
     ) -> Result<Option<Self>, BuildExecutionBindingError> {
         if let Some(reference) = reference {
-            let source = cold_boot_source_requirements(execution);
-            reject_foreign_catalog_kernel(reference, &source)?;
+            reject_foreign_catalog_kernel(reference, execution)?;
             let binding = Self::resolve_with_boot_component(
                 Some(reference),
-                source_boot_component(reference, &source),
+                source_boot_component(reference, execution),
             )
             .await?;
-            binding.check_base_source(&source)?;
+            binding.check_base_source(execution)?;
             return Ok(Some(binding));
         }
         let Some(reference) = execution.environment() else {
@@ -113,8 +112,7 @@ impl BuildExecutionBinding {
         &self,
         source: &ExecutionMetadata,
     ) -> Result<(), BuildExecutionBindingError> {
-        let source = cold_boot_source_requirements(source);
-        let expected = self.definition.cold_boot_execution(&source)?;
+        let expected = self.definition.cold_boot_execution(source)?;
         reject_foreign_catalog_kernel(self.reference(), &expected)?;
         if !boot_components_match(&self.execution, &expected) {
             return Err(BuildExecutionBindingError::KernelPin);
@@ -489,32 +487,6 @@ fn boot_components_match(actual: &ExecutionMetadata, expected: &ExecutionMetadat
                     && actual.digest == expected.digest
                     && actual.role == expected.role
             })
-}
-
-/// Legacy unbound bases written before boot components were recorded carry the
-/// initial environment's runtime and guest with `components: []`. Expand those
-/// to the initial environment's full requirements, matching template twinning,
-/// so a bound build can derive from an unbound initial-environment base.
-fn cold_boot_source_requirements(
-    source: &ExecutionMetadata,
-) -> std::borrow::Cow<'_, ExecutionMetadata> {
-    if source.environment().is_some() || !source.components().is_empty() {
-        return std::borrow::Cow::Borrowed(source);
-    }
-    if let Ok(catalog) =
-        pplx_space_execution_catalog::catalog::CompiledEnvironment::cached_for_architecture(
-            source.guest().architecture,
-        )
-        && let Some(entry) =
-            pplx_space_execution_catalog::catalog::CompiledEnvironment::of_execution(
-                catalog, source,
-            )
-        && entry.is_initial()
-        && let Ok(required) = entry.definition().execution_requirements()
-    {
-        return std::borrow::Cow::Owned(required);
-    }
-    std::borrow::Cow::Borrowed(source)
 }
 
 fn reject_foreign_catalog_kernel(

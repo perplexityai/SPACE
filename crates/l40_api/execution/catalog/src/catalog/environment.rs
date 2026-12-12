@@ -549,24 +549,6 @@ impl CompiledEnvironment {
     ) -> Result<ExecutionMetadata, pplx_space_execution_common::environment::EnvironmentBindingError>
     {
         use pplx_space_execution_common::environment::EnvironmentBindingError::BootComponents as ErrBoot;
-        // Legacy unbound metadata without boot components came from the
-        // initial environment; expand it to that environment's stock boot
-        // requirements so cold-boot consumers agree on compatibility.
-        let normalized;
-        let source = if source.environment().is_none() && source.components().is_empty() {
-            if let Ok(entries) = Self::cached_for_architecture(source.guest().architecture)
-                && let Some(entry) = Self::of_execution(entries, source)
-                && entry.is_initial()
-                && let Ok(requirements) = entry.definition().execution_requirements()
-            {
-                normalized = requirements;
-                &normalized
-            } else {
-                source
-            }
-        } else {
-            source
-        };
         let execution = self.definition.cold_boot_execution(source)?;
         if let (Some(stock), [k]) = (self.kernel(), execution.components())
             && let Some(d) = k.digest.filter(|d| *d != stock.sha256)

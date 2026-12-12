@@ -248,20 +248,6 @@ fn e1_accepts_pinned_custom_guest_kernels_without_matching_unbound_legacy_work()
     e1.check_execution(&twin).unwrap();
     let of_twin = CompiledEnvironment::of_execution(&envs, &twin).unwrap();
     assert_eq!(of_twin.name(), E1);
-    let legacy_empty = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
-    assert_eq!(e1_e.cold_boot_execution(&legacy_empty).unwrap(), stock_e1);
-    assert_eq!(e2_e.cold_boot_execution(&legacy_empty), err_bc);
-    let non_initial_empty = ExecutionMetadata::new(
-        pplx_space_execution_spec::RuntimeIdentity {
-            kind: RuntimeKind::Firecracker,
-            version: "1.16.0".parse().unwrap(),
-        },
-        stock_e0.guest(),
-        None,
-        vec![],
-    )
-    .unwrap();
-    assert_eq!(e1_e.cold_boot_execution(&non_initial_empty), err_bc);
 }
 #[test]
 fn compiled_upgrade_edges_are_e0_to_e1_and_back() {
