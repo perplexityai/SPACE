@@ -2460,6 +2460,7 @@ impl SandboxManagerService {
                             pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
+                        None,
                     )?,
                     runtime: sandbox.runtime.clone(),
                     template_dir: prepare_template_dir,
@@ -2912,6 +2913,8 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
+            guest_vcpu: Some(vcpu),
+            guest_memory_mib: Some(mem_mib),
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,
             execution_generation: start_ctx.execution_generation.map(|value| value.get()),
@@ -2990,6 +2993,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
+            effective_shape: super::tail_support::effective_shape(Some(vcpu), Some(mem_mib)),
         }))
     }
 }

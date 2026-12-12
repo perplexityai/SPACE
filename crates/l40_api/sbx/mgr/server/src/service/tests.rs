@@ -6855,6 +6855,8 @@ pub(crate) mod service_tests {
             namespace: "test-netns",
             vcpu: Some(1),
             memory_mib: 512,
+            guest_vcpu: Some(1),
+            guest_memory_mib: Some(448),
             has_netns_path: true,
             execution: &execution,
             execution_generation: Some(1),
@@ -6890,6 +6892,12 @@ pub(crate) mod service_tests {
                 .get("restored_snapshot_local_artifact_id")
                 .map(String::as_str),
             Some(local_artifact_id.as_str())
+        );
+        assert_eq!(event.get("memory_mib").map(String::as_str), Some("512"));
+        assert_eq!(
+            event.get("effective_memory_mib").map(String::as_str),
+            Some("448"),
+            "runtime activation must report guest memory apart from the cgroup limit"
         );
         assert!(
             event

@@ -556,6 +556,17 @@ message CreateResponse {
   bool reused_existing = 8;
   // Present when create also activated or returned an already-active runtime.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 9;
+  // Present when create also activated or returned an already-active runtime.
+  optional SandboxEffectiveShape effective_shape = 11;
+}
+
+// The guest shape the node provisioned for an activation. It can differ from
+// the requested shape: the node clamps guest memory to its policy, and a
+// template, pool or snapshot can supply the shape. A field is absent when the
+// node did not record it.
+message SandboxEffectiveShape {
+  optional uint32 vcpu = 1;
+  optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
 }
 
 message StartRequest {
@@ -638,6 +649,7 @@ message StartResponse {
   // Authoritative normalized identity installed for this activation. Absent
   // when the activation installed no route identity.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 8;
+  optional SandboxEffectiveShape effective_shape = 9;
 }
 
 message StopRequest {
@@ -1138,6 +1150,8 @@ message WakeResponse {
   string sandbox_id = 1;
   WakeTransition transition = 2;
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 3;
+  // Present when the wake left an active runtime whose shape the node recorded.
+  optional SandboxEffectiveShape effective_shape = 4;
 }
 
 enum SnapshotType {

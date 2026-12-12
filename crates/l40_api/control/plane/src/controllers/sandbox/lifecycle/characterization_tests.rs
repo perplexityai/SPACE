@@ -1818,6 +1818,7 @@ impl pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInt
                 sandbox_id: request.sandbox_id,
                 transition: pplx_space_sbx_mgr_client::proto::WakeTransition::Resume as i32,
                 route_identity: None,
+                effective_shape: None,
             },
         ))
     }
