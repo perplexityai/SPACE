@@ -1,7 +1,7 @@
 //! What the node's installed net-gateway binary can do, learned by running it
 //! with `--print-capabilities`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -91,10 +91,12 @@ fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
     })
 }
 
-/// The last probe answer, kept until the installed binary changes.
+/// The last probe answer, kept until the installed binary changes, and the
+/// sandboxes whose gateways were replaced since then.
 #[derive(Default)]
 pub(crate) struct GatewayCapabilityCache {
     last: Mutex<Option<(Option<BinaryIdentity>, bool)>>,
+    replaced: Mutex<HashSet<String>>,
 }
 
 impl GatewayCapabilityCache {
@@ -106,6 +108,22 @@ impl GatewayCapabilityCache {
             .ok()
             .and_then(|last| last.as_ref().map(|(_, supports)| *supports))
             .unwrap_or(false)
+    }
+
+    /// Claim the one replacement `sandbox_id`'s gateway gets for the installed
+    /// binary as of the last refresh. False if it already had it: replacing
+    /// again would launch the same binary.
+    pub(crate) fn claim_replacement(&self, sandbox_id: &str) -> bool {
+        self.replaced
+            .lock()
+            .is_ok_and(|mut replaced| replaced.insert(sandbox_id.to_owned()))
+    }
+
+    /// Give back a claim whose replacement failed, so a later check retries.
+    pub(crate) fn release_replacement(&self, sandbox_id: &str) {
+        if let Ok(mut replaced) = self.replaced.lock() {
+            replaced.remove(sandbox_id);
+        }
     }
 
     /// Re-probe `program` with `probe` only if it changed since the last
@@ -149,6 +167,10 @@ impl GatewayCapabilityCache {
         };
         if let Ok(mut last) = self.last.lock() {
             *last = Some((identity, supports));
+        }
+        // A new build may be worth one more replacement per sandbox.
+        if let Ok(mut replaced) = self.replaced.lock() {
+            replaced.clear();
         }
         supports
     }
@@ -217,9 +239,10 @@ pub(crate) enum ForwardRulesGate {
 
 /// Decide whether a policy may reach a sandbox's gateway. A rule-free policy
 /// always may, without asking anything. A policy with forward rules needs a
-/// running gateway that enforces them. When only the installed binary does,
-/// the gateway is replaced once and the replacement asked; there is never a
-/// second replacement.
+/// running gateway that says it enforces them. A gateway that says it does
+/// not, while the installed binary does, is replaced once and the
+/// replacement asked; there is never a second replacement. A gateway that
+/// does not answer is not replaced.
 pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
     has_rules: bool,
     installed_supports: I,
@@ -229,14 +252,19 @@ pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
 where
     I: FnOnce() -> bool,
     R: Fn() -> RFut,
-    RFut: Future<Output = bool>,
+    RFut: Future<Output = Option<bool>>,
     P: FnOnce() -> PFut,
     PFut: Future<Output = bool>,
 {
-    if !has_rules || running_supports().await {
+    if !has_rules {
         return ForwardRulesGate::Deliver;
     }
-    if installed_supports() && replace().await && running_supports().await {
+    match running_supports().await {
+        Some(true) => return ForwardRulesGate::Deliver,
+        None => return ForwardRulesGate::Unsupported,
+        Some(false) => {}
+    }
+    if installed_supports() && replace().await && running_supports().await == Some(true) {
         return ForwardRulesGate::Deliver;
     }
     ForwardRulesGate::Unsupported

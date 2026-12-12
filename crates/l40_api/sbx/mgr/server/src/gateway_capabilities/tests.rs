@@ -198,10 +198,11 @@ async fn health_service_follows_the_probe() {
 
 /// Run the gate with fakes; return its decision and how often it asked the
 /// installed binary, asked the running gateway, and replaced the gateway.
+/// `running` lists the gateway's answers in order; `None` is no answer.
 async fn run_gate(
     has_rules: bool,
     installed: bool,
-    running: &[bool],
+    running: &[Option<bool>],
     replaced: bool,
 ) -> (ForwardRulesGate, [usize; 3]) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,7 +219,7 @@ async fn run_gate(
             let answer = running
                 .get(running_calls.fetch_add(1, Ordering::SeqCst))
                 .copied()
-                .unwrap_or(false);
+                .flatten();
             async move { answer }
         },
         || {
@@ -243,7 +244,7 @@ type GateCase = (
     &'static str,
     bool,
     bool,
-    &'static [bool],
+    &'static [Option<bool>],
     bool,
     ForwardRulesGate,
     [usize; 3],
@@ -252,7 +253,7 @@ type GateCase = (
 #[tokio::test]
 async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
     use ForwardRulesGate::{Deliver, Unsupported};
-    let cases: [GateCase; 6] = [
+    let cases: [GateCase; 8] = [
         (
             "rule-free asks nothing",
             false,
@@ -266,16 +267,25 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             "running gateway enforces",
             true,
             false,
-            &[true],
+            &[Some(true)],
             true,
             Deliver,
+            [0, 1, 0],
+        ),
+        (
+            "running gateway does not answer",
+            true,
+            true,
+            &[None],
+            true,
+            Unsupported,
             [0, 1, 0],
         ),
         (
             "installed binary lacks it",
             true,
             false,
-            &[false],
+            &[Some(false)],
             true,
             Unsupported,
             [1, 1, 0],
@@ -284,7 +294,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             "replacement enforces",
             true,
             true,
-            &[false, true],
+            &[Some(false), Some(true)],
             true,
             Deliver,
             [1, 2, 1],
@@ -293,7 +303,16 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             "replacement still lacks it",
             true,
             true,
-            &[false, false],
+            &[Some(false), Some(false)],
+            true,
+            Unsupported,
+            [1, 2, 1],
+        ),
+        (
+            "replacement does not answer",
+            true,
+            true,
+            &[Some(false), None],
             true,
             Unsupported,
             [1, 2, 1],
@@ -302,7 +321,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             "replacement fails",
             true,
             true,
-            &[false, true],
+            &[Some(false), Some(true)],
             false,
             Unsupported,
             [1, 1, 1],
@@ -315,4 +334,33 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let supported = |_| async { Some(names(&["egress_forward_rules"])) };
+    let cache = GatewayCapabilityCache::default();
+    assert!(cache.refresh(&program, supported).await);
+
+    assert!(cache.claim_replacement("sandbox-a"));
+    assert!(
+        !cache.claim_replacement("sandbox-a"),
+        "second claim, same binary"
+    );
+    assert!(cache.claim_replacement("sandbox-b"));
+    cache.release_replacement("sandbox-b");
+    assert!(
+        cache.claim_replacement("sandbox-b"),
+        "released after a failure"
+    );
+
+    // A new build of the binary may be worth another replacement.
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
+    assert!(cache.refresh(&program, supported).await);
+    assert!(
+        cache.claim_replacement("sandbox-a"),
+        "claim after a new build"
+    );
 }
