@@ -693,3 +693,58 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row()
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering() -> Result<(), BoxError>
+{
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let (pod_name, uid, ip_s) = ("space-sbx-rec-retry-g1", "rec-retry-uid", "10.0.14.2");
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+    let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
+    let (client, _) = scripted_kube_client({
+        let p = pod.clone();
+        move |_| pod_reply(&p)
+    });
+    let (sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    apply_pod(&writer, &tx, pod_name, pod);
+    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions \
+         SET state = 'recovering', updated_at = updated_at + INTERVAL '1 second' \
+         WHERE sandbox_id = $1"
+    ))
+    .bind(sbx)
+    .execute(&db.pool)
+    .await?;
+
+    let ip = PodIp::parse(ip_s)?;
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: Some(uid),
+        generation: 1,
+    };
+    let handoff = PreIpHandoff::default();
+    handoff.set_persisted(ReadinessPersistedState(
+        Some("worker-1".to_string()),
+        Some(uid.to_string()),
+        Some(initial.updated_at),
+        false,
+    ));
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::NodeReported), &handoff);
+    let now = Instant::now();
+    sub.reresolve_post_ip_proxy_candidate(
+        sbx,
+        &target,
+        now + Duration::from_secs(2),
+        now,
+        &mut state,
+    )
+    .await?;
+    assert_eq!(state.candidate, Some((ip, PodIpSource::Published)));
+    assert!(state.take_deferred_for(ip).is_some());
+    let after = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(after.pod_ip, None);
+    Ok(())
+}
