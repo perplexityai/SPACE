@@ -2357,3 +2357,46 @@ fn validate_suspended_restore_pin_rejects_disk_only_sidecar_as_unsuitable() {
     ));
     assert!(err.is_artifact_pin_refusal());
 }
+
+#[tokio::test]
+async fn lock_sidecar_replace_dir_waits_for_detached_blocking_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot_dir = dir.path().join("snapshot");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_bg = std::sync::Arc::clone(&completed);
+
+    let first_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
+    let blocking_handle = tokio::task::spawn_blocking(move || {
+        let _guard = first_guard;
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Wait until the blocking task owns the guard, then drop the JoinHandle
+    // to mirror a cancelled request future.
+    entered_rx.await.unwrap();
+    drop(blocking_handle);
+
+    let second_dir = snapshot_dir.clone();
+    let second_completed = std::sync::Arc::clone(&completed);
+    let second = tokio::spawn(async move {
+        let _guard = lock_sidecar_replace_dir(&second_dir).await;
+        assert!(
+            second_completed.load(std::sync::atomic::Ordering::SeqCst),
+            "second caller must not acquire the sidecar lock before the first blocking write finishes"
+        );
+    });
+
+    tokio::task::yield_now().await;
+    assert!(
+        !second.is_finished(),
+        "second caller must remain blocked while the detached blocking write holds the lock"
+    );
+
+    release_tx.send(()).unwrap();
+    second.await.unwrap();
+}

@@ -2149,6 +2149,7 @@ where
                 source,
             }
         })?;
+        let sidecar_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
         // Mark the canonical checkpoint incomplete before clearing the SQLite
         // pin or mutating `<sandbox>/snapshot/`, and clear the marker only
         // after the rootfs commits and SQLite repins. This prevents an
@@ -2165,6 +2166,7 @@ where
             guard.disarm();
         }
         let (guard, rewritten) = tokio::task::spawn_blocking(move || {
+            let _sidecar_guard = sidecar_guard;
             let rewritten = replace_restored_sidecar(&dir, &meta).map(|()| meta);
             let _ = std::fs::remove_dir_all(&scoped_dir);
             (sandbox_dir_guard, rewritten)
@@ -2178,11 +2180,14 @@ where
             .map_err(|e| RestoreError::Other(format!("rewrite {}: {e}", meta_path.display())))?;
     } else if stripped_send_source {
         // The durable replacement syncs a file and its directory, so it runs
-        // off the async workers. The staging guard travels with it: a
-        // cancelled restore cannot remove the directory mid-replacement.
+        // off the async workers. Both the staging guard and the per-directory
+        // sidecar lock travel with it: a cancelled restore cannot remove the
+        // directory or let a concurrent restore race its rename mid-replacement.
+        let sidecar_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
         let meta_path = snapshot_dir.join("snapshot.json");
         let dir = snapshot_dir.clone();
         let (guard, rewritten) = tokio::task::spawn_blocking(move || {
+            let _sidecar_guard = sidecar_guard;
             let rewritten = replace_restored_sidecar(&dir, &meta).map(|()| meta);
             (sandbox_dir_guard, rewritten)
         })
@@ -2214,6 +2219,35 @@ where
         credential_subject_id: expected_source_sandbox_id.to_string(),
         filesystem_scope_id,
     })
+}
+
+/// Serialize blocking `snapshot.json` replacements per canonical checkpoint
+/// directory. Because `OwnedMutexGuard` moves into the `spawn_blocking`
+/// closure, cancelling the request future cannot release the lock before the
+/// blocking temp-file write, rename, and directory sync finish.
+pub(crate) async fn lock_sidecar_replace_dir(
+    snapshot_dir: &Path,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let lock = {
+        let mut guard = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(snapshot_dir).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            guard.insert(snapshot_dir.to_path_buf(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    lock.lock_owned().await
 }
 
 /// Replace a pulled `snapshot.json` with `meta` through a sibling and a
@@ -2420,6 +2454,19 @@ async fn handle_restore_stage_failure(
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
 ) {
     if matches!(error, RestoreError::AdmissionRejected(_)) {
+        if in_place_restage_incomplete(&stage.snapshot_dir) {
+            if let Err(cleanup_error) =
+                remove_stale_checkpoint_runtime_files(&stage.snapshot_dir).await
+            {
+                tracing::warn!(
+                    sandbox_id = %stage.meta.sandbox_id,
+                    snapshot_dir = %stage.snapshot_dir.display(),
+                    error = %cleanup_error,
+                    "failed to remove uncommitted runtime files after in-place restore admission rejection"
+                );
+            }
+            return;
+        }
         preserve_completed_restore_artifacts(stage);
         tracing::info!(
             sandbox_id = %stage.meta.sandbox_id,

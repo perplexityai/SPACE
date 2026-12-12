@@ -1062,3 +1062,27 @@ fn admitted_artifact_cannot_publish_another_sandbox_metadata() {
         }
     }
 }
+
+#[test]
+fn incomplete_in_place_restage_blocks_publication_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox_dir = dir.path();
+    let snapshot_dir = canonical_suspend_snapshot_dir(sandbox_dir);
+    let sandbox_id = SandboxId::new();
+    let artifact_id = LocalArtifactId::new();
+    write_full_suspend_artifact(
+        &snapshot_dir,
+        &sandbox_id.to_string(),
+        artifact_id,
+        b"snapshot",
+    );
+
+    // Simulate an interrupted in-place restage that wrote runtime/sidecar files
+    // before rootfs preparation and repinning finished.
+    std::fs::write(snapshot_dir.join(".restage-in-progress"), b"in-progress\n").unwrap();
+
+    assert!(matches!(
+        validate_suspend_snapshot_metadata(&snapshot_dir, Some(sandbox_id)),
+        Err(SuspendSnapshotValidationError::IncompleteInPlaceRestage { .. })
+    ));
+}
