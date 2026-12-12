@@ -80,7 +80,8 @@ impl RuntimeSupervisorService {
         cgroup::validate_cgroup_update(limits.vcpu_count, limits.memory_mib, limits.pids_max)
             .map_err(cgroup_update_error_to_status)?;
         let limits =
-            CgroupLimits::from_request(limits.vcpu_count, limits.memory_mib, limits.pids_max);
+            CgroupLimits::from_request(limits.vcpu_count, limits.memory_mib, limits.pids_max)
+                .with_cpu_weight(limits.cpu_weight);
         let budget = limits.cpu_budget().map_err(cgroup_update_error_to_status)?;
         let path = config.executable.clone();
         let pins = config.executable_source;

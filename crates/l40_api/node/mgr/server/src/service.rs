@@ -284,6 +284,9 @@ pub struct SandboxCgroupConfig {
     /// Opt-in headroom scaling: one more MiB of headroom per this many MiB of
     /// guest RAM. `None` keeps the fixed headroom.
     pub memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
+    /// Opt-in `cpu.weight` per configured vCPU. `None` keeps the kernel
+    /// default weight for every VM.
+    pub cpu_weight_per_vcpu: Option<std::num::NonZeroU32>,
 }
 
 impl Default for SandboxCgroupConfig {
@@ -292,6 +295,7 @@ impl Default for SandboxCgroupConfig {
             vcpu_count: Some(crate::cgroup::DEFAULT_VCPU_COUNT),
             memory_mib: Some(crate::cgroup::DEFAULT_MEMORY_MAX_MIB),
             memory_headroom_guest_mib_per_mib: None,
+            cpu_weight_per_vcpu: None,
         }
     }
 }
@@ -327,6 +331,15 @@ impl SandboxCgroupConfig {
         requested
             .map(|requested| self.clamp_requested_memory_mib(requested))
             .or(self.memory_mib)
+    }
+
+    /// The VM's `cpu.weight` for `vcpu_count`, when weighting is on.
+    pub(crate) fn cpu_weight(self, vcpu_count: Option<u32>) -> Option<u32> {
+        let per_vcpu = self.cpu_weight_per_vcpu?;
+        Some(crate::cgroup::sandbox_cpu_weight(
+            vcpu_count?,
+            per_vcpu.get(),
+        ))
     }
 
     fn update_memory_mib(self, requested: Option<u64>) -> Option<u64> {
@@ -559,10 +572,13 @@ impl NodeManagerService {
         &self,
         req: &LaunchSandboxRequest,
     ) -> pplx_space_node_runtime_core::proto::CgroupLimits {
+        let config = self.sandbox_cgroup_config;
+        let vcpu_count = req.vcpu_count.or(config.vcpu_count);
         pplx_space_node_runtime_core::proto::CgroupLimits {
-            vcpu_count: req.vcpu_count.or(self.sandbox_cgroup_config.vcpu_count),
-            memory_mib: self.sandbox_cgroup_config.launch_memory_mib(req.memory_mib),
+            vcpu_count,
+            memory_mib: config.launch_memory_mib(req.memory_mib),
             pids_max: req.pids_max,
+            cpu_weight: config.cpu_weight(vcpu_count),
         }
     }
 

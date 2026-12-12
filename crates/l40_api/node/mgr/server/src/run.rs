@@ -79,6 +79,8 @@ const ENV_MIN_READY: &[&str] = &["SPACE_NODEMGR_NETWORK_POOL_MIN_READY"];
 const ENV_SANDBOX_CGROUP_MEMORY_MIB: &str = "SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_MIB";
 const ENV_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB: &str =
     "SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB";
+const ENV_SANDBOX_CGROUP_CPU_WEIGHT_PER_VCPU: &[&str] =
+    &["SPACE_NODEMGR_SANDBOX_CGROUP_CPU_WEIGHT_PER_VCPU"];
 const ENV_SANDBOX_CGROUP_PARENT_MEMORY_RESERVE_MIB: &str =
     "SPACE_NODEMGR_SANDBOX_CGROUP_PARENT_MEMORY_RESERVE_MIB";
 const ENV_SERVICE_PORT_INGRESS_ISOLATION: &[&str] =
@@ -205,6 +207,11 @@ pub enum RunNodeMgrError {
     )]
     SandboxCgroupHeadroomScaleZero,
     #[error(
+        "sandbox_cgroup.cpu_weight_per_vcpu must be between 1 and 10000, got {0}; omit it for \
+         the kernel default weight"
+    )]
+    SandboxCgroupCpuWeightOutOfRange(u32),
+    #[error(
         "sandbox_cgroup.memory_mib must be greater than sandbox memory headroom \
          ({headroom_mib} MiB), got {memory_mib}"
     )]
@@ -291,6 +298,7 @@ struct SandboxCgroupFileConfig {
     memory_mib: Option<u64>,
     parent_memory_reserve_mib: Option<u64>,
     memory_headroom_guest_mib_per_mib: Option<u64>,
+    cpu_weight_per_vcpu: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -517,6 +525,20 @@ fn resolve_sandbox_cgroup_config(
             std::num::NonZeroU64::new(value)
                 .ok_or(RunNodeMgrError::SandboxCgroupHeadroomScaleZero)?,
         ),
+    };
+    let cpu_weight_per_vcpu = setting(
+        "sandbox_cgroup.cpu_weight_per_vcpu",
+        None,
+        env_u32(ENV_SANDBOX_CGROUP_CPU_WEIGHT_PER_VCPU)?.map(Some),
+        file.cpu_weight_per_vcpu.map(Some),
+        None,
+    );
+    config.cpu_weight_per_vcpu = match cpu_weight_per_vcpu {
+        None => None,
+        Some(value) if crate::cgroup::CPU_WEIGHT_RANGE.contains(&value) => {
+            std::num::NonZeroU32::new(value)
+        }
+        Some(value) => return Err(RunNodeMgrError::SandboxCgroupCpuWeightOutOfRange(value)),
     };
     if config.vcpu_count == Some(0) {
         return Err(RunNodeMgrError::SandboxCgroupVcpuCountZero);
@@ -980,6 +1002,7 @@ pub async fn run(
             sandbox_guest_memory_max_mib,
             sandbox_memory_headroom_mib,
             sandbox_memory_headroom_guest_mib_per_mib,
+            sandbox_cgroup_cpu_weight_per_vcpu = ?sandbox_cgroup_config.cpu_weight_per_vcpu,
             memory_admission_reserve_mib = memory_admission_config.reserve_mib,
             memory_admission_max_configured_memory_mib =
                 ?memory_admission_config.max_configured_memory_mib,

@@ -252,6 +252,8 @@ pub struct CgroupLimits {
     pub memory_max: u64,
     /// pids.max
     pub pids_max: u32,
+    /// cpu.weight, when set; unset keeps the kernel default (100).
+    pub cpu_weight: Option<u32>,
 }
 
 impl Default for CgroupLimits {
@@ -260,6 +262,7 @@ impl Default for CgroupLimits {
             cpu_max: format!("{} 100000", u64::from(DEFAULT_VCPU_COUNT) * 100_000),
             memory_max: DEFAULT_MEMORY_MAX_MIB * MIB_BYTES,
             pids_max: 256,
+            cpu_weight: None,
         }
     }
 }
@@ -305,8 +308,28 @@ impl CgroupLimits {
             cpu_max,
             memory_max,
             pids_max,
+            cpu_weight: None,
         }
     }
+
+    /// Add a request's opt-in `cpu.weight`.
+    pub fn with_cpu_weight(mut self, cpu_weight: Option<u32>) -> Self {
+        self.cpu_weight = cpu_weight;
+        self
+    }
+}
+
+/// Inclusive range cgroup v2 accepts for `cpu.weight`.
+pub const CPU_WEIGHT_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000;
+
+/// `cpu.weight` proportional to `vcpu_count`: `weight_per_vcpu` per vCPU,
+/// within [`CPU_WEIGHT_RANGE`]. With 100 per vCPU a 1-vCPU VM keeps the
+/// kernel default and an 8-vCPU VM gets 8x its share under contention; a
+/// VM's cpu.max still caps it either way.
+pub fn sandbox_cpu_weight(vcpu_count: u32, weight_per_vcpu: u32) -> u32 {
+    vcpu_count
+        .saturating_mul(weight_per_vcpu)
+        .clamp(*CPU_WEIGHT_RANGE.start(), *CPU_WEIGHT_RANGE.end())
 }
 
 pub fn default_parent_cpu_reserved_count() -> u32 {
@@ -509,14 +532,24 @@ pub fn create_vm_cgroup(
     if result.created {
         return Ok(result);
     }
-    // A prior interrupted preparation can leave an empty directory with only
-    // some limits applied. Reapply all limits before admitting a new process.
+    reapply_reused_vm_cgroup_limits_at(path, limits)?;
+    Ok(result)
+}
+
+/// A prior interrupted preparation can leave an empty directory with only
+/// some limits applied, including a previous VM's opt-in cpu.weight. Reapply
+/// every limit before admitting a new process; an unset weight restores the
+/// kernel default so a new VM never inherits the old one's share.
+fn reapply_reused_vm_cgroup_limits_at(path: &str, limits: &CgroupLimits) -> Result<(), String> {
     write_cgroup_file(path, "cpu.max", &limits.cpu_max)?;
     write_cgroup_file(path, "memory.max", &limits.memory_max.to_string())?;
     write_cgroup_file(path, "memory.swap.max", "0")?;
     write_cgroup_file(path, "pids.max", &limits.pids_max.to_string())?;
-    Ok(result)
+    let weight = limits.cpu_weight.unwrap_or(KERNEL_DEFAULT_CPU_WEIGHT);
+    write_cgroup_file(path, "cpu.weight", &weight.to_string())
 }
+
+const KERNEL_DEFAULT_CPU_WEIGHT: u32 = 100;
 
 fn create_cgroup_at(
     cgroup_path: &str,
@@ -547,6 +580,9 @@ fn create_cgroup_at(
     write_cgroup_file(cgroup_path, "memory.max", &limits.memory_max.to_string())?;
     write_cgroup_file(cgroup_path, "memory.swap.max", "0")?; // Prevent swap data remanence
     write_cgroup_file(cgroup_path, "pids.max", &limits.pids_max.to_string())?;
+    if let Some(weight) = limits.cpu_weight {
+        write_cgroup_file(cgroup_path, "cpu.weight", &weight.to_string())?;
+    }
 
     Ok(CgroupCreateResult { created })
 }
@@ -630,6 +666,33 @@ pub fn update_firecracker_cgroup(
         memory_mib,
         pids_max,
     )
+}
+
+/// Write a live update's opt-in `cpu.weight` to a VM's cgroup. Called after
+/// [`update_firecracker_cgroup`] accepted the update's limits.
+pub fn update_firecracker_cgroup_cpu_weight(
+    sandbox_id: &str,
+    cpu_weight: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    update_cgroup_cpu_weight_at(&jailer_cgroup_path(sandbox_id), cpu_weight)
+}
+
+fn update_cgroup_cpu_weight_at(
+    cgroup_path: &Path,
+    cpu_weight: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    let Some(weight) = cpu_weight else {
+        return Ok(());
+    };
+    if !CPU_WEIGHT_RANGE.contains(&weight) {
+        return Err(CgroupUpdateError::Invalid(
+            "cpu_weight must be between 1 and 10000".into(),
+        ));
+    }
+    if !cgroup_path.exists() {
+        return Err(CgroupUpdateError::NotFound(cgroup_path.to_owned()));
+    }
+    write_cgroup_file_typed(cgroup_path, "cpu.weight", &weight.to_string())
 }
 
 fn update_cgroup_at(

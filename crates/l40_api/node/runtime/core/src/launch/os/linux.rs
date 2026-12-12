@@ -626,6 +626,9 @@ fn jailer_args(config: JailerArgs<'_>) -> Vec<String> {
         ),
         "--new-pid-ns".to_string(),
     ];
+    if let Some(weight) = cgroup_limits.cpu_weight {
+        args.extend(["--cgroup".to_string(), format!("cpu.weight={weight}")]);
+    }
     if daemonize {
         args.push("--daemonize".to_string());
     }

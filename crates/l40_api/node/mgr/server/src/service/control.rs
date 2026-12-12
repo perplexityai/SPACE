@@ -124,6 +124,7 @@ impl NodeManagerService {
                         .sandbox_cgroup_config
                         .update_memory_mib(req.memory_mib.map(u64::from)),
                     pids_max: req.pids_max,
+                    cpu_weight: self.sandbox_cgroup_config.cpu_weight(req.vcpu_count),
                 }),
             })
             .await
