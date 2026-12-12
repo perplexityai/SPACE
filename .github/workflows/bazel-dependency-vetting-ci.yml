@@ -1,0 +1,39 @@
+name: Bazel Dependency Vetting CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazel-dependency-vetting-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
+
+jobs:
+  dependency-vetting:
+    name: Bazel shadow Rust dependency vetting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Non-blocking during the Bazel shadow CI rollout while verifying
+    # cargo-deny and cargo-vet parity on the host runner; remove once Bazel
+    # replaces the legacy `common-ci.yml` `dependency_vetting` job.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Run cargo-deny and cargo-vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --cache_test_results=no --test_output=errors //bazel:cargo_deny_test
+          bazel test --test_output=errors //bazel:cargo_vet_test

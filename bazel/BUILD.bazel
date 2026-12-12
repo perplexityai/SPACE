@@ -5,6 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
@@ -274,4 +275,58 @@ py_test(
     },
     main = "postgres_migrations_policy_test.py",
     deps = ["@pip//pglast"],
+)
+
+# ---------------------------------------------------------------------------
+# Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
+# ---------------------------------------------------------------------------
+
+cargo_deny_test(
+    name = "cargo_deny_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:deny.toml",
+        "//:workspace_crate_sources",
+    ],
+    # cargo metadata and RustSec advisory-db fetch require outbound network:
+    # - `external` excludes this target from `--config=ci` (RBE) while keeping it
+    #   runnable via the standalone `.github/workflows/bazel-dependency-vetting-ci.yml`
+    #   workflow without needing `manual`.
+    # - `no-cache` prevents reusing a cached pass when new advisories are
+    #   published against an unchanged Cargo.lock.
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    tool = "@cargo_deny_linux_x86_64//:cargo-deny",
+)
+
+cargo_vet_test(
+    name = "cargo_vet_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:workspace_crate_sources",
+    ],
+    supply_chain = ["//:supply_chain_files"],
+    # cargo metadata --locked resolves crate manifests from crates.io;
+    # supply-chain audits use the checked-in imports.lock via --locked.
+    # `external` keeps `--config=ci` (RBE) 100% hermetic.
+    tags = [
+        "external",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    tool = "@cargo_vet_linux_x86_64//:cargo-vet",
 )
