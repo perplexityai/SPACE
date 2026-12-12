@@ -69,6 +69,7 @@ type instanceState struct {
 	Substrate     string `json:"substrate"`
 	RustBuild     string `json:"rust_build"`
 	Kubeconfig    string `json:"kubeconfig"`
+	KubeconfigDir string `json:"kubeconfig_dir,omitempty"`
 	APIURL        string `json:"api_url"`
 	DataPlaneURL  string `json:"data_plane_url"`
 	RepoRoot      string `json:"repo_root"`
@@ -194,20 +195,31 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		return nil, status.Errorf(codes.FailedPrecondition, "resolving SPACE repo root: %v", err)
 	}
 
-	kubeconfigPath := filepath.Join(os.TempDir(), fmt.Sprintf("space-systemtest-%s.kubeconfig", sanitizeFileToken(clusterName)))
+	kubeconfigDir, err := os.MkdirTemp("", fmt.Sprintf("space-systemtest-%s-*", sanitizeFileToken(clusterName)))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "creating private kubeconfig directory: %v", err)
+	}
+	cleanupKubeconfigDir := true
+	defer func() {
+		if cleanupKubeconfigDir {
+			_ = os.RemoveAll(kubeconfigDir)
+		}
+	}()
+	kubeconfigPath := filepath.Join(kubeconfigDir, "kubeconfig")
 	state := instanceState{
-		ClusterName:  clusterName,
-		Substrate:    substrate,
-		RustBuild:    rustBuild,
-		Kubeconfig:   kubeconfigPath,
-		APIURL:       fmt.Sprintf("http://%s:%d", defaultAPIHost, defaultAPIPort),
-		DataPlaneURL: fmt.Sprintf("http://%s:%d", defaultDPHost, defaultDPPort),
-		RepoRoot:     repoRoot,
-		DryRun:       dryRun,
+		ClusterName:   clusterName,
+		Substrate:     substrate,
+		RustBuild:     rustBuild,
+		Kubeconfig:    kubeconfigPath,
+		KubeconfigDir: kubeconfigDir,
+		APIURL:        fmt.Sprintf("http://%s:%d", defaultAPIHost, defaultAPIPort),
+		DataPlaneURL:  fmt.Sprintf("http://%s:%d", defaultDPHost, defaultDPPort),
+		RepoRoot:      repoRoot,
+		DryRun:        dryRun,
 	}
 
 	if dryRun {
-		if err := os.WriteFile(kubeconfigPath, []byte("apiVersion: v1\nkind: Config\n"), 0o600); err != nil {
+		if err := writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\nkind: Config\n")); err != nil {
 			return nil, status.Errorf(codes.Internal, "writing dry-run kubeconfig: %v", err)
 		}
 	} else {
@@ -245,6 +257,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		return nil, status.Errorf(codes.Internal, "building fixture outputs: %v", err)
 	}
 
+	cleanupKubeconfigDir = false
 	return &systemtestpb.CreateResponse{
 		InstanceData: stateBytes,
 		Outputs:      outputs,
@@ -329,9 +342,10 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 		if err := p.teardown(ctx, state.RepoRoot, state.ClusterName, state.Kubeconfig); err != nil {
 			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v", state.ClusterName, err)
 		}
-		return &systemtestpb.DestroyResponse{}, nil
 	}
-	if state.Kubeconfig != "" {
+	if state.KubeconfigDir != "" {
+		_ = os.RemoveAll(state.KubeconfigDir)
+	} else if state.Kubeconfig != "" {
 		_ = os.Remove(state.Kubeconfig)
 	}
 	return &systemtestpb.DestroyResponse{}, nil
@@ -619,8 +633,28 @@ func provisionKindCluster(
 	if err != nil {
 		return fmt.Errorf("kind get kubeconfig --name %s: %w", clusterName, err)
 	}
-	if err := os.WriteFile(kubeconfigPath, kubeOut, 0o600); err != nil {
+	if err := writePrivateFile(kubeconfigPath, kubeOut); err != nil {
 		return fmt.Errorf("writing kubeconfig %s: %w", kubeconfigPath, err)
+	}
+	return nil
+}
+
+// writePrivateFile exclusively creates path with mode 0600 so it cannot follow
+// a pre-existing file or symlink placed by another user.
+func writePrivateFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return closeErr
 	}
 	return nil
 }

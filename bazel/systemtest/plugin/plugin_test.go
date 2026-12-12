@@ -121,8 +121,23 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	if co.ClusterName != "space-unit-test" || co.Substrate != "direct" {
 		t.Fatalf("unexpected cluster output: %+v", co)
 	}
-	if _, err := os.Stat(co.Kubeconfig); err != nil {
+	fileInfo, err := os.Stat(co.Kubeconfig)
+	if err != nil {
 		t.Fatalf("expected kubeconfig file to exist at %s: %v", co.Kubeconfig, err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected kubeconfig mode 0600, got %04o", perm)
+	}
+	kubeconfigDir := filepath.Dir(co.Kubeconfig)
+	dirInfo, err := os.Stat(kubeconfigDir)
+	if err != nil {
+		t.Fatalf("expected private kubeconfig dir %s to exist: %v", kubeconfigDir, err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected private kubeconfig dir mode 0700, got %04o", perm)
+	}
+	if err := writePrivateFile(co.Kubeconfig, []byte("overwrite")); !os.IsExist(err) {
+		t.Fatalf("expected writePrivateFile to refuse existing file with os.ErrExist, got %v", err)
 	}
 
 	infoResp, err := p.GetFixtureInfo(ctx, &systemtestpb.GetFixtureInfoRequest{
@@ -142,6 +157,9 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(co.Kubeconfig); !os.IsNotExist(err) {
 		t.Fatalf("expected kubeconfig %s to be removed on destroy", co.Kubeconfig)
+	}
+	if _, err := os.Stat(kubeconfigDir); !os.IsNotExist(err) {
+		t.Fatalf("expected private kubeconfig dir %s to be removed on destroy", kubeconfigDir)
 	}
 }
 
