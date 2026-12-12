@@ -4,7 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
+    inputs:
+      run_kind_firewall_rules:
+        description: Run the 4-scenario shadow Kind firewall rules smoke matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -349,11 +356,13 @@ jobs:
       SPACE_KIND_STORAGE_CREDENTIALS: static
       SPACE_SMOKE_TIERS: routine
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &kind-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Enable the containerd image store for artifact handoff and cache
+      - &kind-enable-containerd
+        name: Enable the containerd image store for artifact handoff and cache
         shell: bash
         run: |
           set -euo pipefail
@@ -370,7 +379,8 @@ jobs:
             echo "::error::The containerd image store did not activate"
             exit 1
           fi
-      - name: Enable KVM access
+      - &kind-enable-kvm
+        name: Enable KVM access
         shell: bash
         run: |
           set -euo pipefail
@@ -383,7 +393,8 @@ jobs:
             echo "::error::/dev/kvm is unavailable or inaccessible"
             exit 1
           fi
-      - name: Raise host inotify and async-I/O limits for Kind
+      - &kind-raise-host-limits
+        name: Raise host inotify and async-I/O limits for Kind
         shell: bash
         run: |
           set -euo pipefail
@@ -399,12 +410,14 @@ jobs:
               sudo sysctl -w "${key}=${want}"
             fi
           done
-      - name: Download Bazel-built Kind Rust artifact image
+      - &kind-download-rust-artifacts
+        name: Download Bazel-built Kind Rust artifact image
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ needs.bazel.outputs.kind_rust_artifacts_artifact }}
           path: ${{ runner.temp }}/kind-rust
-      - name: Load Bazel-built Kind Rust artifact image into Docker
+      - &kind-load-rust-artifacts
+        name: Load Bazel-built Kind Rust artifact image into Docker
         shell: bash
         run: |
           set -euo pipefail
@@ -422,7 +435,8 @@ jobs:
             echo "SPACE_KIND_PREBUILT_RUST_SHA=${head_sha}"
           } >> "${GITHUB_ENV}"
           echo "Loaded space-rust-build-kind:local (${image_id}, label=${build_label})"
-      - name: Install Kind smoke prerequisites
+      - &kind-install-prereqs
+        name: Install Kind smoke prerequisites
         shell: bash
         run: |
           set -euo pipefail
@@ -432,16 +446,19 @@ jobs:
             bash infra/space/kind/scripts/install-prereqs.sh
           echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
           sudo bash infra/space/kind/scripts/host-udev-mask.sh
-      - name: Load the host device-mapper targets for BYOK smoke
+      - &kind-load-byok-targets
+        name: Load the host device-mapper targets for BYOK smoke
         shell: bash
         run: |
           set -euo pipefail
           source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
-      - name: Provide the SPACE Kind node image
+      - &kind-provide-node-image
+        name: Provide the SPACE Kind node image
         shell: bash
         run: bash infra/space/kind/scripts/kind-node-image.sh ensure
-      - name: Prepare Kind and its observability profile
+      - &kind-prepare-cluster
+        name: Prepare Kind and its observability profile
         timeout-minutes: 30
         shell: bash
         env:
@@ -484,7 +501,8 @@ jobs:
           install -d -m 0700 "${SPACE_SMOKE_KIND_COLD_RECEIPTS}"
           bash scripts/tests/smoke-kind-typed.sh all 2>&1 \
             | tee "${RUNNER_TEMP}/kind-typed-smoke.log"
-      - name: Collect failure diagnostics and telemetry
+      - &kind-collect-telemetry
+        name: Collect failure diagnostics and telemetry
         if: failure()
         timeout-minutes: 5
         # Diagnostics collection must not mask a smoke-step failure.
@@ -520,6 +538,154 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-kind-direct-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kind-node-diagnostics/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  kind-smoke:
+    name: Bazel shadow Kind / Firecracker smoke (${{ format('{0}/14', matrix.shard) }})
+    needs: bazel
+    if: >-
+      needs.bazel.outputs.kind_rust_artifacts_uploaded == 'true' &&
+      github.repository == 'perplexityai/SPACE' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 180
+    # Non-blocking during the Bazel shadow CI rollout while verifying full
+    # 14-shard Kind/Firecracker parity with BuildBuddy-built Rust artifacts;
+    # remove once Bazel replaces the legacy Kind Rust producer.
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    env:
+      SPACE_CI_IMAGE_MIRROR: ghcr
+      SPACE_KIND_RUST_ARTIFACTS: prebuilt
+      SPACE_KIND_RUST_BUILD: release
+      SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+      SPACE_KIND_TELEMETRY_MODE: otel
+      SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+      SPACE_SMOKE_BROWSER_SCENARIOS: withhold
+      SPACE_SMOKE_TIERS: routine
+    steps:
+      - *kind-checkout
+      - *kind-enable-containerd
+      - *kind-enable-kvm
+      - *kind-raise-host-limits
+      - *kind-download-rust-artifacts
+      - *kind-load-rust-artifacts
+      - *kind-install-prereqs
+      - *kind-load-byok-targets
+      - *kind-provide-node-image
+      - *kind-prepare-cluster
+      - name: Run the baseline Kind smoke
+        shell: bash
+        env:
+          BOOTSTRAP_TIMEOUT: 1800
+          DATA_PLANE_URL: http://127.0.0.1:8090
+        run: bash scripts/tests/smoke-kind-e2e.sh
+      - name: Run this shard of the typed Kind smoke
+        shell: bash
+        env:
+          SKIP_BOOTSTRAP: "1"
+          SMOKE_SHARD: ${{ format('{0}/14', matrix.shard) }}
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE: ${{ runner.temp }}/space-smoke-admin-token
+          SPACE_SMOKE_KIND_COLD_RECEIPTS: ${{ runner.temp }}/space-smoke-cold-receipts
+        run: |
+          set -euo pipefail
+          uv_bin="$(bash ci/scripts/ensure-uv.sh)"
+          uv_dir="$(dirname "${uv_bin}")"
+          export PATH="${uv_dir}:${PATH}"
+          bash scripts/tests/lib/kind-typed-shard.sh "${RUNNER_TEMP}/kind-typed-smoke.log"
+      - *kind-collect-telemetry
+      - name: Upload Kind failure diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-kind-smoke-${{ matrix.shard }}-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kind-node-diagnostics/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  kind-firewall-rules-smoke:
+    name: Bazel shadow Kind firewall rules (${{ matrix.scenario }})
+    needs: bazel
+    if: >-
+      needs.bazel.outputs.kind_rust_artifacts_uploaded == 'true' &&
+      github.repository == 'perplexityai/SPACE' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 240
+    # Non-blocking shadow parity for kind-firewall-rules-ci.yml using
+    # BuildBuddy-built Rust artifacts. Scenarios declared `test_hooks=` are
+    # skipped automatically under SPACE_KIND_RUST_BUILD=release.
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - local.firewall_rules_rollout_proves_and_adopts
+          - local.firewall_rules_refused_install_stops_rollout
+          - local.firewall_rules_controller_and_wakeup_faults_are_safe
+          - local.firewall_rules_node_manager_crashes_are_safe
+    env:
+      SPACE_CI_IMAGE_MIRROR: ghcr
+      SPACE_KIND_RUST_ARTIFACTS: prebuilt
+      SPACE_KIND_RUST_BUILD: release
+      SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+      SPACE_KIND_TELEMETRY_MODE: otel
+      SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+      SPACE_SMOKE_BROWSER_SCENARIOS: withhold
+      SPACE_SMOKE_TIERS: routine
+    steps:
+      - *kind-checkout
+      - *kind-enable-containerd
+      - *kind-enable-kvm
+      - *kind-raise-host-limits
+      - *kind-download-rust-artifacts
+      - *kind-load-rust-artifacts
+      - *kind-install-prereqs
+      - *kind-load-byok-targets
+      - *kind-provide-node-image
+      - *kind-prepare-cluster
+      - name: Run the baseline Kind smoke
+        shell: bash
+        env:
+          BOOTSTRAP_TIMEOUT: 1800
+          DATA_PLANE_URL: http://127.0.0.1:8090
+        run: bash scripts/tests/smoke-kind-e2e.sh
+      - name: Run the firewall rules typed Kind smoke scenario
+        shell: bash
+        env:
+          SKIP_BOOTSTRAP: "1"
+          SMOKE_SCENARIO: ${{ matrix.scenario }}
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE: ${{ runner.temp }}/space-smoke-admin-token
+          SPACE_SMOKE_KIND_COLD_RECEIPTS: ${{ runner.temp }}/space-smoke-cold-receipts
+        run: |
+          set -euo pipefail
+          uv_bin="$(bash ci/scripts/ensure-uv.sh)"
+          uv_dir="$(dirname "${uv_bin}")"
+          export PATH="${uv_dir}:${PATH}"
+          bash scripts/tests/lib/kind-typed-shard.sh "${RUNNER_TEMP}/kind-typed-smoke.log"
+      - *kind-collect-telemetry
+      - name: Upload Kind failure diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-kind-firewall-${{ matrix.scenario }}-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kind-node-diagnostics/
           retention-days: 7
           if-no-files-found: ignore
