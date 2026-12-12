@@ -95,8 +95,23 @@ fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
 /// sandboxes whose gateways were replaced since then.
 #[derive(Default)]
 pub(crate) struct GatewayCapabilityCache {
-    last: Mutex<Option<(Option<BinaryIdentity>, bool)>>,
-    replaced: Mutex<HashSet<String>>,
+    last: Mutex<Option<Probed>>,
+    replacements: Mutex<Replacements>,
+}
+
+/// The installed binary as of the last refresh and its answer. `None` means
+/// the binary was missing or gave no answer, and the next refresh asks again.
+struct Probed {
+    identity: Option<BinaryIdentity>,
+    supports: Option<bool>,
+}
+
+/// The sandboxes whose gateways were replaced for the installed binary, and
+/// which binary that is: `generation` advances whenever it changes.
+#[derive(Default)]
+struct Replacements {
+    generation: u64,
+    sandboxes: HashSet<String>,
 }
 
 impl GatewayCapabilityCache {
@@ -106,49 +121,71 @@ impl GatewayCapabilityCache {
         self.last
             .lock()
             .ok()
-            .and_then(|last| last.as_ref().map(|(_, supports)| *supports))
+            .and_then(|last| last.as_ref().and_then(|probed| probed.supports))
             .unwrap_or(false)
     }
 
     /// Claim the one replacement `sandbox_id`'s gateway gets for the installed
-    /// binary as of the last refresh. False if it already had it: replacing
-    /// again would launch the same binary.
-    pub(crate) fn claim_replacement(&self, sandbox_id: &str) -> bool {
-        self.replaced
-            .lock()
-            .is_ok_and(|mut replaced| replaced.insert(sandbox_id.to_owned()))
+    /// binary as of the last refresh, returning that binary's generation.
+    /// `None` if it already had it: replacing again would launch the same
+    /// binary.
+    pub(crate) fn claim_replacement(&self, sandbox_id: &str) -> Option<u64> {
+        let mut replacements = self.replacements.lock().ok()?;
+        let generation = replacements.generation;
+        replacements
+            .sandboxes
+            .insert(sandbox_id.to_owned())
+            .then_some(generation)
     }
 
     /// Give back a claim whose replacement failed, so a later check retries.
-    pub(crate) fn release_replacement(&self, sandbox_id: &str) {
-        if let Ok(mut replaced) = self.replaced.lock() {
-            replaced.remove(sandbox_id);
+    /// A claim made for an earlier binary is already gone and is left alone.
+    pub(crate) fn release_replacement(&self, sandbox_id: &str, generation: u64) {
+        if let Ok(mut replacements) = self.replacements.lock()
+            && replacements.generation == generation
+        {
+            replacements.sandboxes.remove(sandbox_id);
         }
     }
 
-    /// Re-probe `program` with `probe` only if it changed since the last
-    /// refresh, and return whether it enforces egress forward rules. A
-    /// missing binary is not probed.
+    /// Probe `program` with `probe` unless the binary is unchanged since a
+    /// refresh that got an answer, and return whether it enforces egress
+    /// forward rules. A missing binary is not probed. The probe runs the file
+    /// `program` resolves to, and its answer counts only if `program` still
+    /// resolves to that file afterwards.
     pub(crate) async fn refresh<F, Fut>(&self, program: &Path, probe: F) -> bool
     where
         F: FnOnce(PathBuf) -> Fut,
         Fut: Future<Output = Option<BTreeSet<String>>>,
     {
         let identity = binary_identity(program);
+        let mut retry = false;
         if let Ok(last) = self.last.lock()
-            && let Some((last_identity, supports)) = last.as_ref()
-            && *last_identity == identity
+            && let Some(probed) = last.as_ref()
+            && probed.identity == identity
         {
-            return *supports;
-        }
-        let supports = match &identity {
-            None => {
-                tracing::warn!(program = %program.display(), "net-gateway binary is missing; advertising no capabilities");
-                crate::metrics::reconcile::gateway_capability_probe("failed");
-                false
+            match probed.supports {
+                Some(supports) => return supports,
+                None => retry = true,
             }
-            Some(_) => match probe(program.to_path_buf()).await {
-                Some(capabilities) => {
+        }
+        // Warn once per binary; a retry that fails again only logs at debug.
+        let no_answer = |reason: &str| {
+            crate::metrics::reconcile::gateway_capability_probe("failed");
+            if retry {
+                tracing::debug!(program = %program.display(), reason, "net-gateway capabilities still unknown; advertising none");
+            } else {
+                tracing::warn!(program = %program.display(), reason, "net-gateway capabilities unknown; advertising none until a later check");
+            }
+            None
+        };
+        let supports = match &identity {
+            None => no_answer("the binary is missing"),
+            Some(found) => {
+                let answer = probe(found.path.clone()).await;
+                if binary_identity(program) != identity {
+                    no_answer("the binary changed during the probe")
+                } else if let Some(capabilities) = answer {
                     let supports = capabilities
                         .contains(pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY);
                     crate::metrics::reconcile::gateway_capability_probe(if supports {
@@ -156,23 +193,25 @@ impl GatewayCapabilityCache {
                     } else {
                         "unsupported"
                     });
-                    supports
+                    Some(supports)
+                } else {
+                    no_answer("the probe failed")
                 }
-                None => {
-                    tracing::warn!(program = %program.display(), "net-gateway capability probe failed; advertising no capabilities");
-                    crate::metrics::reconcile::gateway_capability_probe("failed");
-                    false
-                }
-            },
+            }
         };
-        if let Ok(mut last) = self.last.lock() {
-            *last = Some((identity, supports));
-        }
+        let changed = self.last.lock().is_ok_and(|mut last| {
+            let changed = last
+                .as_ref()
+                .is_none_or(|probed| probed.identity != identity);
+            *last = Some(Probed { identity, supports });
+            changed
+        });
         // A new build may be worth one more replacement per sandbox.
-        if let Ok(mut replaced) = self.replaced.lock() {
-            replaced.clear();
+        if changed && let Ok(mut replacements) = self.replacements.lock() {
+            replacements.generation = replacements.generation.wrapping_add(1);
+            replacements.sandboxes.clear();
         }
-        supports
+        supports.unwrap_or(false)
     }
 }
 
@@ -227,6 +266,44 @@ pub(crate) async fn run_advertiser(
 /// Why a policy with forward rules was not delivered to a sandbox.
 pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
     "the sandbox's net-gateway cannot enforce egress forward rules";
+
+/// Replace a sandbox's gateway at most once per installed binary, returning
+/// the replacement's pid. The replacement runs as its own task, so a cancelled
+/// caller neither abandons it halfway nor loses its outcome: a failure gives
+/// the claim back for a later check, but only while the binary it was
+/// claimed for is still the installed one.
+pub(crate) async fn replace_once<F>(
+    cache: &'static GatewayCapabilityCache,
+    sandbox_id: &str,
+    replace: F,
+) -> Option<u32>
+where
+    F: Future<Output = Result<u32, String>> + Send + 'static,
+{
+    let Some(generation) = cache.claim_replacement(sandbox_id) else {
+        tracing::info!(
+            sandbox_id,
+            "net-gateway was already replaced for this installed binary; not replacing it again"
+        );
+        return None;
+    };
+    let sandbox_id = sandbox_id.to_owned();
+    tokio::spawn(async move {
+        let outcome = replace.await;
+        if let Err(error) = &outcome {
+            tracing::warn!(
+                %sandbox_id,
+                %error,
+                "net-gateway replacement for egress forward rules failed"
+            );
+            cache.release_replacement(&sandbox_id, generation);
+        }
+        outcome.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 /// Whether a policy may reach one sandbox's gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

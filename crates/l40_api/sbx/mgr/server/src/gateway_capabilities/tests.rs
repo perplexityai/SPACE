@@ -129,12 +129,15 @@ async fn cache_probes_once_per_binary_identity() {
 }
 
 #[tokio::test]
-async fn cache_reads_failure_and_a_missing_binary_as_unsupported() {
+async fn a_failed_probe_is_retried_and_an_answer_is_kept() {
     use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("space-netgtw-svc");
     let cache = GatewayCapabilityCache::default();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let supported = Some(names(&[
+        pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
+    ]));
 
     assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
     assert_eq!(
@@ -145,8 +148,83 @@ async fn cache_reads_failure_and_a_missing_binary_as_unsupported() {
 
     std::fs::write(&program, "build").unwrap();
     assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!cache.installed_supports_forward_rules());
+    assert!(
+        cache
+            .refresh(&program, counting_probe(&calls, supported.clone()))
+            .await,
+        "a failed probe is retried at the next refresh"
+    );
+    assert!(
+        cache
+            .refresh(&program, counting_probe(&calls, supported.clone()))
+            .await
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "an answer is kept");
+
+    std::fs::write(&program, "build two, longer").unwrap();
+    assert!(
+        !cache
+            .refresh(&program, counting_probe(&calls, Some(names(&[]))))
+            .await
+    );
+    assert!(
+        !cache
+            .refresh(&program, counting_probe(&calls, supported.clone()))
+            .await,
+        "an empty answer is kept too"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+fn repoint(link: &std::path::Path, target: &std::path::Path) {
+    std::fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[tokio::test]
+async fn a_release_swapped_during_the_probe_is_not_cached() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let release_a = dir.path().join("release-a");
+    let release_b = dir.path().join("release-b");
+    std::fs::write(&release_a, "release a").unwrap();
+    std::fs::write(&release_b, "release b, longer").unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::os::unix::fs::symlink(&release_a, &program).unwrap();
+    let cache = GatewayCapabilityCache::default();
+
+    // The rollout repoints the link to B while A is being probed.
+    let probed = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let swap = {
+        let (program, release_b, probed) = (program.clone(), release_b.clone(), probed.clone());
+        move |path: PathBuf| {
+            probed.lock().unwrap().push(path);
+            repoint(&program, &release_b);
+            std::future::ready(Some(names(&[
+                pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
+            ])))
+        }
+    };
+    assert!(
+        !cache.refresh(&program, swap).await,
+        "an answer for a release no longer installed is not published"
+    );
+    assert_eq!(
+        *probed.lock().unwrap(),
+        vec![std::fs::canonicalize(&release_a).unwrap()],
+        "the probe runs the resolved file, not the link"
+    );
+
+    // Rolling back to A probes it again instead of reusing that answer.
+    repoint(&program, &release_a);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    assert!(
+        !cache
+            .refresh(&program, counting_probe(&calls, Some(names(&[]))))
+            .await
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 async fn forward_rules_health(service: &tonic_health::server::HealthService) -> i32 {
@@ -344,15 +422,17 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
     let cache = GatewayCapabilityCache::default();
     assert!(cache.refresh(&program, supported).await);
 
-    assert!(cache.claim_replacement("sandbox-a"));
+    let first = cache.claim_replacement("sandbox-a").expect("first claim");
     assert!(
-        !cache.claim_replacement("sandbox-a"),
+        cache.claim_replacement("sandbox-a").is_none(),
         "second claim, same binary"
     );
-    assert!(cache.claim_replacement("sandbox-b"));
-    cache.release_replacement("sandbox-b");
+    let other = cache
+        .claim_replacement("sandbox-b")
+        .expect("another sandbox");
+    cache.release_replacement("sandbox-b", other);
     assert!(
-        cache.claim_replacement("sandbox-b"),
+        cache.claim_replacement("sandbox-b").is_some(),
         "released after a failure"
     );
 
@@ -360,7 +440,44 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
     assert!(cache.refresh(&program, supported).await);
     assert!(
-        cache.claim_replacement("sandbox-a"),
+        cache.claim_replacement("sandbox-a").is_some(),
         "claim after a new build"
     );
+    // A late failure of the first replacement cannot free the newer claim.
+    cache.release_replacement("sandbox-a", first);
+    assert!(
+        cache.claim_replacement("sandbox-a").is_none(),
+        "the newer claim still holds"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
+    for (outcome, claim_free_afterwards) in
+        [(Err("launch failed".to_owned()), true), (Ok(42), false)]
+    {
+        let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<Result<u32, String>>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(replace_once(cache, "sandbox-a", async move {
+            let outcome = outcome_rx.await.expect("outcome");
+            let _ = done_tx.send(());
+            outcome
+        }));
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+
+        outcome_tx
+            .send(outcome.clone())
+            .expect("the replacement outlives its caller");
+        done_rx.await.expect("the replacement finished");
+        assert_eq!(
+            cache.claim_replacement("sandbox-a").is_some(),
+            claim_free_afterwards,
+            "{outcome:?}"
+        );
+    }
 }
