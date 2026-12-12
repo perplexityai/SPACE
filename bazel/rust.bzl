@@ -198,6 +198,10 @@ _space_rust_binary = macro(
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
         "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
+        # No SPACE Rust binary embeds Bazel workspace status; disable stamping
+        # so volatile-status.txt (BUILD_TIMESTAMP) does not bust remote caches
+        # under --config=release / --config=kind-direct.
+        "stamp": attr.int(default = 0),
         "version": attr.string(default = _WORKSPACE_VERSION),
     },
     implementation = _binary_impl,
@@ -207,6 +211,7 @@ _space_rust_test = macro(
     inherit_attrs = _rust_test,
     attrs = {
         "rustc_env": attr.string_dict(configurable = False),
+        "stamp": attr.int(default = 0),
         "version": attr.string(default = _WORKSPACE_VERSION),
     },
     implementation = _test_impl,

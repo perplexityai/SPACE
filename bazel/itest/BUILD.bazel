@@ -182,5 +182,8 @@ itest_service(
     health_check_interval = "100ms",
     health_check_timeout = "30s",
     hygienic = False,
-    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
+    visibility = [
+        "//bazel:__pkg__",
+        "//crates/l30_storage/db/migrate:__pkg__",
+    ],
 )
