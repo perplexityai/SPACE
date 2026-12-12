@@ -40,19 +40,71 @@ def _line_number_at_byte_offset(raw: bytes, byte_offset: int) -> int:
     return raw[:byte_offset].count(b"\n") + 1
 
 
+def _decode_pg_uident(raw_tok: str, escape_char: str = "\\") -> str:
+    """Decode a PostgreSQL U&\"...\" Unicode identifier token."""
+    inner = raw_tok[3:-1].replace('""', '"')
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == escape_char and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt == escape_char:
+                out.append(escape_char)
+                i += 2
+                continue
+            if nxt == "+" and i + 8 <= n:
+                hex_part = inner[i + 2 : i + 8]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 8
+                    continue
+                except ValueError:
+                    pass
+            elif i + 5 <= n:
+                hex_part = inner[i + 1 : i + 5]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 5
+                    continue
+                except ValueError:
+                    pass
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _scan_plpgsql_uuid_v4_calls(body: str) -> list[tuple[int, str]]:
     """Return (0-based line index, func name) pairs for UUIDv4 calls in a PL/pgSQL body."""
-    body_bytes = body.encode("utf-8")
     tokens = [tok for tok in scan(body) if tok.name not in _COMMENT_TOKENS]
     calls: list[tuple[int, str]] = []
     for idx, tok in enumerate(tokens):
-        if tok.name != "IDENT":
+        if tok.name == "IDENT":
+            raw_ident = body[tok.start : tok.end + 1]
+            ident = raw_ident[1:-1].replace('""', '"').lower() if raw_ident.startswith('"') else raw_ident.lower()
+            next_idx = idx + 1
+        elif tok.name == "UIDENT":
+            raw_ident = body[tok.start : tok.end + 1]
+            escape_char = "\\"
+            next_idx = idx + 1
+            if (
+                idx + 2 < len(tokens)
+                and tokens[idx + 1].name == "UESCAPE"
+                and tokens[idx + 2].name == "SCONST"
+            ):
+                esc_raw = body[tokens[idx + 2].start : tokens[idx + 2].end + 1]
+                if len(esc_raw) == 3 and esc_raw[0] == "'" and esc_raw[2] == "'":
+                    escape_char = esc_raw[1]
+                next_idx = idx + 3
+            ident = _decode_pg_uident(raw_ident, escape_char).lower()
+        else:
             continue
-        if idx + 1 >= len(tokens) or tokens[idx + 1].name != "ASCII_40":
+
+        if next_idx >= len(tokens) or tokens[next_idx].name != "ASCII_40":
             continue
-        ident = body_bytes[tok.start : tok.end + 1].decode("utf-8").strip('"').lower()
         if ident in _FORBIDDEN_UUID_V4_FUNCS:
-            line_idx = body_bytes[: tok.start].count(b"\n")
+            line_idx = body[: tok.start].count("\n")
             calls.append((line_idx, ident))
     return calls
 
@@ -199,6 +251,24 @@ class PostgresMigrationsPolicyTest(unittest.TestCase):
         violations = check_migration_sql("test.up.sql", sql, check_uuid_v4=True)
         self.assertEqual(len(violations), 1)
         self.assertIn("gen_random_uuid()", violations[0])
+
+    def test_rejects_uuid_v4_after_non_ascii_prefix_in_do_block(self) -> None:
+        sql = "DO $$ BEGIN RAISE NOTICE 'é'; PERFORM gen_random_uuid(); END $$;\n"
+        violations = check_migration_sql("test.up.sql", sql, check_uuid_v4=True)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("gen_random_uuid()", violations[0])
+
+    def test_rejects_unicode_escaped_uident_uuid_v4_in_do_block(self) -> None:
+        for sql in (
+            'DO $$ BEGIN PERFORM U&"gen_random_uuid"(); END $$;\n',
+            'DO $$ BEGIN PERFORM U&"gen\\005Frandom_uuid"(); END $$;\n',
+            'DO $$ BEGIN PERFORM U&"\\+000067en_random_uuid"(); END $$;\n',
+            "DO $$ BEGIN PERFORM U&\"gen!005Frandom_uuid\" UESCAPE '!'(); END $$;\n",
+        ):
+            with self.subTest(sql=sql):
+                violations = check_migration_sql("test.up.sql", sql, check_uuid_v4=True)
+                self.assertEqual(len(violations), 1)
+                self.assertIn("gen_random_uuid()", violations[0])
 
     def test_allows_justified_and_non_call_uuid_v4_in_do_block(self) -> None:
         sql = (
