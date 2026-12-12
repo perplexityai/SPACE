@@ -539,6 +539,9 @@ space_rust_test(
     crate_name = "pplx_space_node_mgr",
     crate_root = "src/lib.rs",
     data = glob(["src/**/*.snap"]) + [
+        # `insta` resolves `src/firewall/../fixtures/*.snap` relative to
+        # `src/firewall/tests.rs`, so `src/firewall/` must exist in runfiles.
+        "src/firewall/tests.rs",  # keep
         "src/fixtures/btrfs_send_v1.stream",
         "src/fixtures/guest_l2_ingress_nft_1_0_4.json",
         "src/fixtures/guest_l2_ingress_nft_1_0_4.nft",
@@ -558,7 +561,8 @@ space_rust_test(
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
-        "privileged",
+        "no-remote-exec",
+        "privileged-btrfs",
         "service-postgres",
     ],
     visibility = ["//visibility:public"],

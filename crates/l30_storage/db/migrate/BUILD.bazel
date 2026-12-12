@@ -112,7 +112,8 @@ space_rust_test(
         "CARGO_MANIFEST_DIR": "crates/l30_storage/db/migrate",
     },
     tags = [
-        "privileged",
+        "privileged-rbe",
+        "requires-docker",
         "service-postgres",
     ],
     visibility = ["//visibility:public"],

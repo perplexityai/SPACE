@@ -5,10 +5,12 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
+load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
+    "PRIVILEGED_BTRFS_RUST_TESTS",
+    "PRIVILEGED_RBE_RUST_TESTS",
     "PRIVILEGED_RUST_TESTS",
     "REDIS_BACKED_RUST_TESTS",
 )
@@ -28,21 +30,25 @@ exports_files([
     "verify_suite_parity.py",
 ])
 
-alias(
+exports_files(
+    ["privileged_rbe_wrapper.sh"],
+    visibility = ["//crates:__subpackages__"],
+)
+
+resolved_protoc(
     name = "protoc",
-    actual = "@protoc_linux_x86_64//:bin/protoc",
     visibility = ["//visibility:public"],
 )
 
 alias(
     name = "protoc_includes",
-    actual = "@protoc_linux_x86_64//:includes",
+    actual = "@protobuf//:well_known_type_protos",
     visibility = ["//visibility:public"],
 )
 
 protoc_include_dir(
     name = "protoc_include_dir",
-    srcs = ["@protoc_linux_x86_64//:includes"],
+    srcs = ["@protobuf//:well_known_type_protos"],
     visibility = ["//visibility:public"],
 )
 
@@ -117,16 +123,24 @@ windows_guest_genrule(
 # Gateway traffic runner & wiring verification (`common-ci.yml` Gateway traffic)
 # ---------------------------------------------------------------------------
 
+filegroup(
+    name = "gateway_traffic_bins",
+    srcs = [
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+    ],
+)
+
 sh_binary(
     name = "gateway_traffic",
     srcs = ["gateway_traffic_runner.sh"],
     args = [
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
     ],
     data = [
         "//:nftables_inputs",
@@ -136,6 +150,7 @@ sh_binary(
         "//scripts:netgtw_traffic_srcs",
     ],
     visibility = ["//visibility:public"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 sh_test(
@@ -145,11 +160,11 @@ sh_test(
     args = [
         "--check-wiring",
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
         "--python",
         "$(PYTHON3)",
     ],
@@ -161,6 +176,7 @@ sh_test(
         "@rules_python//python:current_py_toolchain",
     ],
     toolchains = ["@rules_python//python:current_py_toolchain"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 sh_test(
@@ -169,11 +185,11 @@ sh_test(
     srcs = ["gateway_traffic_runner.sh"],
     args = [
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
     ],
     data = [
         "//:nftables_inputs",
@@ -183,11 +199,12 @@ sh_test(
         "//scripts:netgtw_traffic_srcs",
     ],
     tags = [
+        "gateway-traffic",
         "local",
-        "no-remote",
-        "privileged",
+        "no-remote-exec",
         "requires-network",
     ],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # ---------------------------------------------------------------------------
@@ -205,8 +222,24 @@ test_suite(
 )
 
 test_suite(
+    name = "privileged_rbe_rust_tests",
+    tests = PRIVILEGED_RBE_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_btrfs_rust_tests",
+    tests = PRIVILEGED_BTRFS_RUST_TESTS,
+)
+
+test_suite(
     name = "privileged_rust_tests",
     tests = PRIVILEGED_RUST_TESTS,
+)
+
+sh_binary(
+    name = "run_privileged_test",
+    srcs = ["run_privileged_test.sh"],
+    visibility = ["//crates:__subpackages__"],
 )
 
 _PARITY_CARGO_TOMLS = sorted({

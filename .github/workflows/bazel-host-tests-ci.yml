@@ -1,0 +1,118 @@
+name: Bazel Host Tests CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazel-host-tests-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
+
+jobs:
+  gateway-traffic:
+    name: Bazel shadow Gateway traffic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
+    # traffic parity on the host runner; remove once Bazel replaces the legacy
+    # CI job.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Build Gateway traffic binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel build --remote_download_toplevel //bazel:gateway_traffic_bins
+          mkdir -p gateway-traffic-bins
+          while IFS= read -r exe; do
+            cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
+          done < <(bazel cquery --output=files //bazel:gateway_traffic_bins)
+          chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
+      - name: Install Gateway traffic host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
+          echo "$(dirname "${UV_BIN}")" >> "${GITHUB_PATH}"
+          sudo mkdir -p /space
+      - name: Run Gateway traffic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash bazel/gateway_traffic_runner.sh \
+            --gateway "${PWD}/gateway-traffic-bins/space-netgtw-svc" \
+            --control "${PWD}/gateway-traffic-bins/netgtw-traffic-control"
+      - name: Prepare Gateway traffic logs for upload
+        if: failure()
+        shell: bash
+        run: |
+          [[ -d target/gateway-traffic ]] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
+      - name: Upload Gateway traffic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gateway-traffic/run.*/
+            !target/gateway-traffic/run.*/runtime/**
+          retention-days: 7
+          if-no-files-found: ignore
+
+  privileged-btrfs-rust:
+    name: Bazel shadow privileged btrfs Rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Non-blocking during the Bazel shadow CI rollout while verifying host-local
+    # btrfs privileged Rust test parity; non-btrfs privileged tests run on
+    # BuildBuddy Firecracker RBE in `.github/workflows/bazel-ci.yml`.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Install privileged btrfs test host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+          sudo mkdir -p /space
+      - name: Run privileged btrfs Rust tests
+        shell: bash
+        env:
+          SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
+          SPACE_NOCOW_FIXTURE_DIR: /tmp/space-btrfs-nocow
+          SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
+          runner_user="$(id -un)"
+          runner_path="${PATH}"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          sudo --preserve-env="${preserve_vars}" \
+            bash ci/scripts/with-nocow-test-filesystem.sh \
+            sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
+              env "PATH=${runner_path}" \
+              bazel test \
+                --config=local \
+                --local_test_jobs=4 \
+                --run_under=//bazel:run_privileged_test \
+                --test_output=errors \
+                //bazel:privileged_btrfs_rust_tests

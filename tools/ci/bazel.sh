@@ -23,6 +23,11 @@ case "$command" in
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
+    # Downstream shadow test jobs that execute host-local tests (service-backed
+    # and privileged Rust suites) run without the gated `ci` environment's
+    # BB_RW_KEY secret and never upload local test results; BB_READ_ONLY=1 lets
+    # them read RBE-cached build outputs via BB_RO_KEY without weakening the
+    # main-branch writer-key requirement for the primary build job.
     if [[ "${BB_READ_ONLY:-}" != "1" &&
           "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&

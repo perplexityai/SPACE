@@ -51,8 +51,8 @@ use ensure_pod::restore_placement_sample;
 #[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
 pub(super) use read::{
-    LiveExecutionSnapshot, PodGetFailure, ReadinessFallback, ReadinessPersistedState,
-    ResolutionGetKind,
+    LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, ReadinessFallback,
+    ReadinessPersistedState, ResolutionGetKind,
 };
 #[cfg(test)]
 use read::{
