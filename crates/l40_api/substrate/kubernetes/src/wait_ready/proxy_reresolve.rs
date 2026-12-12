@@ -295,6 +295,7 @@ impl KubernetesSubstrate {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
                     if row.pod_uid.is_none() && row.state == ActiveExecutionState::Recovering {
+                        state.reset_for_replaced_pod(None, row.placed_worker_node());
                         return Ok(state.clear_pending_reconfirm());
                     }
                     let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
@@ -334,13 +335,10 @@ impl KubernetesSubstrate {
             && state.allows_placement
             && node.is_some()
             && state.placed_node.as_deref() != node;
-        let uid_changed = false;
-        let need_ts_for_ip = settled
-            && state.known_updated_at.is_none()
-            && pub_ip.is_some_and(|ip| state.candidate.is_none_or(|(cur, _)| cur != ip));
-        let had_prior_uid = false;
+        let ip_changed =
+            settled && pub_ip.is_some_and(|ip| state.candidate.is_none_or(|(cur, _)| cur != ip));
         let mut unpersisted_updated_at = None;
-        if need_place || uid_changed || need_ts_for_ip {
+        if need_place || ip_changed {
             let mut place_fence = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
@@ -349,7 +347,24 @@ impl KubernetesSubstrate {
                         && row.pod_uid.as_ref().map(PodUid::as_str) == pod.uid()
                         && target.pod_uid.is_none_or(|uid| Some(uid) == pod.uid()) =>
                 {
+                    state.allows_placement =
+                        crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
+                    state.tracked_uid = pod.uid().map(str::to_owned);
+                    state.placed_node = row.placed_worker_node();
+                    let cand_ip = state
+                        .candidate
+                        .filter(|(_, s)| *s == PodIpSource::Published)
+                        .map(|(ip, _)| ip);
+                    let ip_agrees = row.pod_ip.as_deref().is_none_or(|rip| {
+                        pub_ip.is_none_or(|ip| rip == ip.to_string())
+                            || cand_ip.is_some_and(|ip| rip == ip.to_string())
+                    });
                     if row.state == ActiveExecutionState::Recovering {
+                        if !ip_agrees {
+                            state.unconfirmed_cached_uid = Some(pod.uid().map(str::to_owned));
+                            return Ok(true);
+                        }
+                        state.known_updated_at = Some(row.updated_at);
                         if let Some(ip) = pub_ip {
                             state.candidate = Some((ip, PodIpSource::Published));
                             state.deferred_metadata = Some(super::DeferredPodMetadata {
@@ -358,28 +373,15 @@ impl KubernetesSubstrate {
                                 observed_row_uid: row.pod_uid.map(|u| u.to_string()),
                                 observed_row_updated_at: row.updated_at,
                             });
+                        } else if state
+                            .candidate
+                            .is_some_and(|(_, s)| s == PodIpSource::Published)
+                        {
+                            state.candidate = None;
+                            state.deferred_metadata = None;
                         }
                         return Ok(state.clear_pending_reconfirm());
                     }
-                    state.allows_placement =
-                        crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-                    let (next_uid, placed) =
-                        (pod.uid().map(str::to_owned), row.placed_worker_node());
-                    if had_prior_uid {
-                        state.reset_for_replaced_pod(next_uid, placed);
-                    } else {
-                        state.tracked_uid = next_uid;
-                        state.placed_node = placed;
-                    }
-                    let cand_ip = (!had_prior_uid)
-                        .then_some(state.candidate)
-                        .flatten()
-                        .filter(|(_, s)| *s == PodIpSource::Published)
-                        .map(|(ip, _)| ip);
-                    let ip_agrees = row.pod_ip.as_deref().is_none_or(|rip| {
-                        pub_ip.is_none_or(|ip| rip == ip.to_string())
-                            || cand_ip.is_some_and(|ip| rip == ip.to_string())
-                    });
                     if ip_agrees {
                         state.known_updated_at = Some(row.updated_at);
                         if state.allows_placement
@@ -409,7 +411,7 @@ impl KubernetesSubstrate {
                 Ok(Ok(Some(row))) if row_live(&row) && target.pod_uid.is_none() => {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-                    if had_prior_uid || (row.pod_uid.is_none() && state.tracked_uid.is_some()) {
+                    if row.pod_uid.is_none() && state.tracked_uid.is_some() {
                         state.reset_for_replaced_pod(None, row.placed_worker_node());
                     }
                     if row.pod_uid.is_none() && row.state == ActiveExecutionState::Recovering {
@@ -467,6 +469,7 @@ impl KubernetesSubstrate {
                     .is_some_and(|(_, s)| s == PodIpSource::Published)
             {
                 state.candidate = None;
+                state.deferred_metadata = None;
             }
             return Ok(state.clear_pending_reconfirm());
         };
