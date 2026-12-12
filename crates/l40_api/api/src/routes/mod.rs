@@ -8,6 +8,7 @@ mod metrics;
 pub(crate) mod mirror;
 pub(crate) mod public;
 mod public_docs;
+mod rate_limit;
 mod session_auth;
 
 use axum::{
@@ -45,6 +46,9 @@ pub struct AppState {
     /// reconnect operations. Guardrail against a single client saturating the
     /// Kubernetes control-plane API. See [`crate::client_concurrency`].
     pub client_concurrency: crate::client_concurrency::ClientConcurrencyLimiter,
+    /// Cluster-wide request-rate limits, checked by middleware in front of
+    /// every public route before auth. See [`rate_limit`].
+    pub request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter,
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
@@ -335,6 +339,9 @@ impl AppState {
             template_controller,
             client_classification,
             client_concurrency,
+            request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter::from_env(
+                pplx_space_request_rate_limit::RateLimitedService::Api,
+            ),
             native_sandbox_limits,
             readiness,
             drain_signal,
@@ -469,12 +476,26 @@ fn admin_shared_host_router(state: AppState) -> Router<AppState> {
     admin::shared_host_router(state)
 }
 
+/// Wrap `routes` in the request-rate limit middleware. It sits outside every
+/// layer the routes carry, so a refused request does no auth or handler work.
+/// Health, readiness, internal and admin routes stay outside it.
+fn rate_limited(state: &AppState, routes: Router<AppState>) -> Router<AppState> {
+    routes.layer(middleware::from_fn_with_state(
+        state.request_rate_limiter.clone(),
+        rate_limit::limit_request_rate,
+    ))
+}
+
 pub fn router(state: AppState) -> Router {
+    let public = rate_limited(
+        &state,
+        public_api_router(state.clone())
+            .merge(session_auth_router(state.clone()))
+            .merge(e2b_dedicated_host_router(state.clone())),
+    );
     service_router()
         .merge(internal_router())
-        .merge(public_api_router(state.clone()))
-        .merge(session_auth_router(state.clone()))
-        .merge(e2b_dedicated_host_router(state.clone()))
+        .merge(public)
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(
             state,
@@ -487,12 +508,16 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub fn shared_host_router(state: AppState) -> Router {
+    let public = rate_limited(
+        &state,
+        public_api_router(state.clone())
+            .merge(session_auth_router(state.clone()))
+            .merge(e2b_dedicated_host_router(state.clone()))
+            .nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone())),
+    );
     service_router()
         .merge(internal_router())
-        .merge(public_api_router(state.clone()))
-        .merge(session_auth_router(state.clone()))
-        .merge(e2b_dedicated_host_router(state.clone()))
-        .nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone()))
+        .merge(public)
         .merge(admin_shared_host_router(state.clone()))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(

@@ -582,6 +582,7 @@ pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-cluster-controller-server",
 ]
 pplx-space-sandbox-admission-store = [
+  "pplx-space-request-rate-limit",
   "pplx-space-sandbox-admission",
 ]
 pplx-space-sandbox-portability = [

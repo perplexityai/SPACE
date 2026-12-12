@@ -5050,6 +5050,7 @@ dependencies = [
  "pplx-space-public-operation-engine",
  "pplx-space-public-operation-store",
  "pplx-space-public-operation-test-fixtures",
+ "pplx-space-request-rate-limit",
  "pplx-space-rpc-auth",
  "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
@@ -6127,6 +6128,7 @@ dependencies = [
  "pplx-space-bearer-token",
  "pplx-space-cluster-id",
  "pplx-space-common-grpc",
+ "pplx-space-db-test-fixtures",
  "pplx-space-durations",
  "pplx-space-env-vars",
  "pplx-space-feature-flags",
@@ -6147,8 +6149,10 @@ dependencies = [
  "pplx-space-observability",
  "pplx-space-public-api",
  "pplx-space-public-api-http",
+ "pplx-space-request-rate-limit",
  "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
+ "pplx-space-sandbox-admission-store",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
@@ -6162,6 +6166,8 @@ dependencies = [
  "sha2 0.11.0",
  "socket2",
  "tempfile",
+ "testcontainers",
+ "testcontainers-modules",
  "thiserror 2.0.20",
  "time",
  "tokio",
@@ -8557,6 +8563,22 @@ name = "pplx-space-request-id"
 version = "0.8.2"
 dependencies = [
  "http 1.5.0",
+]
+
+[[package]]
+name = "pplx-space-request-rate-limit"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-db-test-fixtures",
+ "pplx-space-metrics-emit",
+ "pplx-space-sandbox-admission-store",
+ "pplx-space-test-env",
+ "rand 0.10.2",
+ "serde_json",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

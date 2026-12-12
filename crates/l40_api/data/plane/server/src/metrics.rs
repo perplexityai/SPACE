@@ -885,6 +885,9 @@ metric_vocabulary! {
         /// A `GET /files` download arrived while its org owed its
         /// transfer-rate bucket.
         DownloadTransferRatePerOrg => "download_transfer_rate_per_org",
+        /// The cluster-wide request-rate limit for the request's endpoint
+        /// (`SPACE_DATA_PLANE_RATE_LIMITS`) was spent.
+        RequestRate => "request_rate",
         /// A backend returned `RESOURCE_EXHAUSTED` with no more specific shape.
         BackendResourceExhausted => "backend_resource_exhausted",
         /// Not a data-plane limit: a relay marker on responses from the

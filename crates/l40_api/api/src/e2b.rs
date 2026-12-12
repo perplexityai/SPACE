@@ -632,6 +632,19 @@ pub mod errors {
             )
         }
 
+        /// A cluster-wide request-rate limit refused this request before any
+        /// work. Server-wide, like the activation limiter's 429, and worded
+        /// the same way so a client treats it as load shedding rather than
+        /// its own concurrency. Pair with [`Self::with_retry_after`].
+        pub fn server_rate_limited() -> Self {
+            Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server rate limit: the sandbox platform is shedding load to protect \
+                  shared cluster capacity. Not specific to your client — retry with backoff.",
+            )
+            .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
+        }
+
         /// ECW compatibility alias for the retryable data-plane-unavailable
         /// wire shape. Keep this as HTTP 502 "Sandbox is not running": E2B
         /// clients can retry this `SandboxException`. A true SDK

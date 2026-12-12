@@ -19,13 +19,13 @@ test-support = []
 deadpool-redis = { workspace = true }
 redis = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["redis"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 

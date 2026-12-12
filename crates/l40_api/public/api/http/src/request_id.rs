@@ -1,6 +1,6 @@
 use axum::{
     extract::Request,
-    http::{HeaderName, HeaderValue},
+    http::{HeaderMap, HeaderName, HeaderValue},
     middleware::Next,
     response::Response,
 };
@@ -16,13 +16,36 @@ tokio::task_local! {
 /// parser rejects an oversized or malformed id, which is replaced rather than
 /// echoed onto the response, the span and every log line.
 pub async fn with_public_request_id(request: Request, next: Next) -> Response {
-    let request_id = pplx_space_request_id::request_id_from_headers(request.headers())
-        .unwrap_or_else(generate_request_id);
-    // The shared trace layer's `http.server` span is current here, and has
-    // recorded only a caller-supplied id; record the one this API returns.
+    let request_id = public_request_id(request.headers());
+    let response = scope_request_id(request_id.clone(), next.run(request)).await;
+    with_request_id_header(response, &request_id)
+}
+
+/// Render a Native response for a request [`with_public_request_id`] has not
+/// reached, such as one refused by a layer outside it: its envelope and
+/// `x-request-id` carry the id that layer would have given it.
+pub fn respond_with_public_request_id(
+    headers: &HeaderMap,
+    render: impl FnOnce() -> Response,
+) -> Response {
+    let request_id = public_request_id(headers);
+    let response = PUBLIC_REQUEST_ID.sync_scope(request_id.clone(), render);
+    with_request_id_header(response, &request_id)
+}
+
+/// The caller's valid id or a fresh one, recorded on the current span. The
+/// shared trace layer's `http.server` span is current in the routes' layers,
+/// and has recorded only a caller-supplied id; record the one this API
+/// returns.
+fn public_request_id(headers: &HeaderMap) -> String {
+    let request_id =
+        pplx_space_request_id::request_id_from_headers(headers).unwrap_or_else(generate_request_id);
     tracing::Span::current().record("request_id", request_id.as_str());
-    let mut response = scope_request_id(request_id.clone(), next.run(request)).await;
-    if let Ok(header_value) = HeaderValue::from_str(&request_id) {
+    request_id
+}
+
+fn with_request_id_header(mut response: Response, request_id: &str) -> Response {
+    if let Ok(header_value) = HeaderValue::from_str(request_id) {
         response
             .headers_mut()
             .insert(REQUEST_ID_HEADER, header_value);

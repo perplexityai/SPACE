@@ -7,7 +7,7 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan
 use uuid::Uuid;
 
 use super::*;
-use pplx_space_db_test_fixtures::try_redis_url;
+use pplx_space_db_test_fixtures::{try_redis_cluster_url, try_redis_url};
 
 use pplx_space_test_env::TestResult;
 
@@ -187,5 +187,156 @@ async fn concurrent_consumers_cannot_overspend_shared_bucket() -> TestResult {
         rejected, 1,
         "the other consumer is rate limited: {outcomes:?}"
     );
+    Ok(())
+}
+
+/// A bucket on the cluster from [`try_redis_cluster_url`]: the one CI
+/// publishes, or a one-node cluster container that owns every slot.
+async fn try_cluster_bucket()
+-> TestResult<Option<(Option<ContainerAsync<Redis>>, String, RedisTokenBucket)>> {
+    match try_redis_cluster_url().await? {
+        Some((node, url)) => {
+            let bucket = RedisTokenBucket::from_cluster_url(&url)?;
+            Ok(Some((node, url, bucket)))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tokio::test]
+async fn a_cluster_bucket_limits_keys_on_every_shard() -> TestResult {
+    let Some((_node, _url, bucket)) = try_cluster_bucket().await? else {
+        return Ok(());
+    };
+    // Enough keys that their slots cover every shard of a small cluster.
+    let run = Uuid::now_v7();
+    for index in 0..32 {
+        let key = format!("test:cluster:{run}:{index}");
+        bucket.clear(&key).await?;
+        assert!(matches!(
+            bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+            ConsumeOutcome::Admitted { .. }
+        ));
+        assert!(matches!(
+            bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+            ConsumeOutcome::RateLimited { .. }
+        ));
+        bucket.clear(&key).await?;
+    }
+    Ok(())
+}
+
+/// A peer that accepts connections and never answers, so only a timeout can
+/// end a command sent to it. The listener and every accepted socket live as
+/// long as the returned task.
+async fn stalled_peer() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().expect("listener address");
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (format!("redis://{address}"), task)
+}
+
+const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn assert_timed_out(result: Result<ConsumeOutcome, BucketError>, started: std::time::Instant) {
+    assert!(
+        matches!(result, Err(BucketError::Timeout(bound)) if bound == SHORT_TIMEOUT),
+        "a stalled peer ends the take by its timeout: {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_cluster_times_out_within_the_take_bound() {
+    let (url, _peer) = stalled_peer().await;
+    let bucket = RedisTokenBucket::from_cluster_url(&url)
+        .expect("the client builds lazily")
+        .with_timeout(SHORT_TIMEOUT);
+    let started = std::time::Instant::now();
+    let result = bucket.consume("test:stalled", 6.0, 60.0, 1.0).await;
+    assert_timed_out(result, started);
+}
+
+#[tokio::test]
+async fn a_stalled_redis_times_out_within_the_take_bound() {
+    let (url, _peer) = stalled_peer().await;
+    let bucket = RedisTokenBucket::from_url(&url)
+        .expect("the pool builds lazily")
+        .with_timeout(SHORT_TIMEOUT);
+    let started = std::time::Instant::now();
+    let result = bucket.consume("test:stalled", 6.0, 60.0, 1.0).await;
+    assert_timed_out(result, started);
+}
+
+/// A proxy to `target` that holds each new connection for `delay` before
+/// relaying it, so opening a connection through it outlasts a short take.
+async fn slow_to_connect_proxy(
+    target: String,
+    delay: Duration,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let address = listener.local_addr().expect("listener address");
+    let task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    (format!("redis://{address}"), task)
+}
+
+#[tokio::test]
+async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
+    let Some((_node, url, _)) = try_cluster_bucket().await? else {
+        return Ok(());
+    };
+    let target = url
+        .trim_start_matches("redis://")
+        .trim_end_matches('/')
+        .to_string();
+    // Reaching the seed node takes three take bounds; the slot map then
+    // points the client straight at the node.
+    let (proxied, _proxy) = slow_to_connect_proxy(target, SHORT_TIMEOUT * 3).await;
+    let bucket = RedisTokenBucket::from_cluster_url(&proxied)?.with_timeout(SHORT_TIMEOUT);
+    let key = format!("test:slow-setup:{}", Uuid::now_v7());
+
+    let started = std::time::Instant::now();
+    let first = bucket.consume(&key, 100.0, 100.0, 1.0).await;
+    assert_timed_out(first, started);
+
+    // The setup outlives the take that started it. A setup restarted by each
+    // take would time out again here, every time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let outcome = loop {
+        tokio::time::sleep(SHORT_TIMEOUT).await;
+        match bucket.consume(&key, 100.0, 100.0, 1.0).await {
+            Ok(outcome) => break outcome,
+            Err(_) if std::time::Instant::now() < deadline => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    assert!(
+        matches!(outcome, ConsumeOutcome::Admitted { .. }),
+        "{outcome:?}"
+    );
+    bucket.clear(&key).await?;
     Ok(())
 }

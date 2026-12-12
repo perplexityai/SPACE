@@ -1739,6 +1739,19 @@ impl EcwProxyError {
         .with_retry_after(retry_after)
     }
 
+    /// A request refused by the cluster-wide request-rate limit for its
+    /// endpoint.
+    pub(super) fn server_rate_limited(retry_after: Duration) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            crate::rate_limit::SERVER_RATE_LIMIT_MESSAGE,
+            ResponseOrigin::DataPlane,
+            ResponseKind::Admission,
+        )
+        .with_retry_after(retry_after)
+        .with_too_many_requests_reason(TooManyRequestsReason::RequestRate)
+    }
+
     /// A file transfer refused while its org owes its byte-rate bucket.
     pub(super) fn org_transfer_rate_exceeded(retry_after: Duration) -> Self {
         Self::new(
