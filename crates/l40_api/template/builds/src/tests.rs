@@ -1324,3 +1324,150 @@ async fn submit_template_build_fails_closed_on_policy_error_and_unacknowledged_d
     ));
     Ok(())
 }
+
+#[rstest]
+#[tokio::test]
+async fn submit_template_build_handles_pinned_guest_kernel_recipes_by_default_capability(
+    #[future] template_controller_fixture: TestDbResult<TemplateControllerFixture>,
+) -> TestDbResult<()> {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    use pplx_space_runtime_environment_policy_store::{
+        PolicyChange, PolicyChangeReason, set_default,
+    };
+
+    let fixture = template_controller_fixture.await?;
+    let pool = &fixture._db.pool;
+    let catalog = CompiledEnvironment::for_architecture(Arch::X86_64)?;
+    let e0 = catalog
+        .iter()
+        .find(|entry| entry.name() == "e0")
+        .unwrap()
+        .definition()
+        .reference();
+    let e1 = catalog
+        .iter()
+        .find(|entry| entry.name() == "fc-1.17.0-linux-6.1.155")
+        .unwrap()
+        .definition()
+        .reference();
+
+    let pinned_recipe = || {
+        build_proto::Recipe {
+        origin: Some(build_proto::recipe::Origin {
+            kind: Some(build_proto::recipe::origin::Kind::PinnedFromScratch(
+                build_proto::recipe::origin::PinnedFromScratch {
+                    source: None,
+                    guest_kernel: Some(build_proto::recipe::origin::GuestKernel {
+                        version: "vmlinux-6.1.155-bpf-modsig".to_string(),
+                        digest: "sha256:15ea4431a450eedbfcb4b4d3d85dd8e941b829a0606db6cd0e0167530421f933"
+                            .to_string(),
+                    }),
+                },
+            )),
+        }),
+        ..Default::default()
+    }
+    };
+    let change = PolicyChange {
+        actor: None,
+        reason: PolicyChangeReason::new("test pinned default")?,
+    };
+
+    // Cluster default = E0 (disallows pinned custom kernels): unbound submission
+    // stays unbound so the custom kernel pin is neither rejected nor dropped.
+    let mut tx = pool.begin().await?;
+    set_default(&mut *tx, e0, &change).await?;
+    tx.commit().await?;
+    let mut seen_e0_default: Option<StartBuildRequest> = None;
+    let (_, response) = accepted_build(Some(fixture.builder_node_id));
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::Seed),
+                client_build_id: None,
+                recipe: pinned_recipe(),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_e0_default = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_e0_default.expect("request dispatched");
+    assert!(req.environment.is_none());
+    assert!(req.recipe.as_ref().is_some_and(recipe_pins_guest_kernel));
+
+    // Cluster default = E1 (allows pinned custom kernels): unbound submission
+    // binds to E1 while preserving the custom kernel pin.
+    let mut tx = pool.begin().await?;
+    set_default(&mut *tx, e1, &change).await?;
+    tx.commit().await?;
+    let mut seen_e1_default: Option<StartBuildRequest> = None;
+    let (_, mut response) = accepted_build(Some(fixture.builder_node_id));
+    response.environment = Some(e1.to_string());
+    let recorded = fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::Seed),
+                client_build_id: None,
+                recipe: pinned_recipe(),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_e1_default = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    assert_eq!(
+        recorded.environment.as_deref(),
+        Some(e1.to_string().as_str())
+    );
+    let req = seen_e1_default.expect("request dispatched");
+    assert!(req.recipe.is_none());
+    let bound = req.environment.expect("bound to E1");
+    assert_eq!(bound.reference, e1.to_string());
+    assert!(bound.recipe.as_ref().is_some_and(recipe_pins_guest_kernel));
+
+    // Explicit Some(E0) is preserved verbatim regardless of recipe pin.
+    let mut seen_explicit: Option<StartBuildRequest> = None;
+    let (_, mut response) = accepted_build(Some(fixture.builder_node_id));
+    response.environment = Some(e0.to_string());
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: Some(e0),
+                target: TemplateBuildTarget::System(SystemTemplate::Seed),
+                client_build_id: None,
+                recipe: pinned_recipe(),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_explicit = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_explicit.expect("request dispatched");
+    assert_eq!(
+        req.environment.as_ref().map(|e| e.reference.as_str()),
+        Some(e0.to_string().as_str())
+    );
+    Ok(())
+}

@@ -158,3 +158,28 @@ async fn exact_execution_sends_boot_component_and_fails_closed_when_ignored() {
             .unwrap();
     }
 }
+
+#[test]
+fn cold_boot_execution_for_selected_accepts_componentless_legacy_e0_base_on_e1() {
+    let catalog = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
+    let e1 = catalog
+        .iter()
+        .find(|entry| entry.name() == "fc-1.17.0-linux-6.1.155")
+        .unwrap()
+        .definition();
+    let e2 = catalog
+        .iter()
+        .find(|entry| entry.name() == "fc-1.17.0-linux-6.18.44")
+        .unwrap()
+        .definition();
+    let legacy =
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
+    let resolved = cold_boot_execution_for_selected(e1, &legacy).unwrap();
+    assert_eq!(resolved, e1.execution_requirements().unwrap());
+    assert_eq!(
+        cold_boot_execution_for_selected(e2, &legacy)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+}

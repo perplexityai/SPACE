@@ -405,8 +405,17 @@ impl<A: SubstrateAdapter> TemplateController<A> {
                             error,
                         ))
                     })?;
-                submission.environment = default;
-                default
+                // A recipe that pins its own guest kernel (such as the bundled
+                // seed recipe) can bind only to a default environment that
+                // allows pinned guest kernels. When the cluster default
+                // rejects pinned kernels (e.g. E0), keep the build unbound
+                // instead of failing or dropping the recipe's kernel pin.
+                let resolved = default.filter(|reference| {
+                    !recipe_pins_guest_kernel(&submission.recipe)
+                        || default_supports_pinned_guest_kernel(*reference)
+                });
+                submission.environment = resolved;
+                resolved
             }
         };
         let template_name = submission.target.template_name();
@@ -802,6 +811,35 @@ fn template_build_status_transient_reason(
     } else {
         Some(TemplateBuildStatusTransientReason::Rpc)
     }
+}
+
+fn recipe_pins_guest_kernel(recipe: &build_proto::Recipe) -> bool {
+    matches!(
+        recipe
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.kind.as_ref()),
+        Some(build_proto::recipe::origin::Kind::PinnedFromScratch(_))
+    )
+}
+
+fn default_supports_pinned_guest_kernel(reference: EnvironmentReference) -> bool {
+    use pplx_space_cpu_arch::Arch::{Aarch64, X86_64};
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    for architecture in [X86_64, Aarch64] {
+        let Ok(catalog) = CompiledEnvironment::cached_for_architecture(architecture) else {
+            continue;
+        };
+        if let Some(entry) = catalog
+            .iter()
+            .find(|entry| entry.definition().reference() == reference)
+        {
+            return entry.definition().allows_pinned_guest_kernel();
+        }
+    }
+    // Non-compiled references keep the cluster default so the builder
+    // validates them rather than silently falling back to unbound.
+    true
 }
 
 #[cfg(test)]
