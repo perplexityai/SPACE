@@ -190,7 +190,11 @@ impl KubernetesSubstrate {
                 Ok(WorkOutcome::Failed {
                     role: Role::Joiner,
                     ref error,
-                }) if matches!(error.1, NodeGetFailure::NotFound) => {
+                }) if matches!(error.1, NodeGetFailure::NotFound)
+                    || (matches!(error.1, NodeGetFailure::Timeout)
+                        && caller_deadline.saturating_duration_since(Instant::now())
+                            >= Duration::from_millis(250).min(get_timeout / 2)) =>
+                {
                     return self
                         .confirm_joined_cold_node_lookup(
                             node_name,
@@ -200,12 +204,6 @@ impl KubernetesSubstrate {
                         )
                         .await;
                 }
-                Ok(WorkOutcome::Failed {
-                    role: Role::Joiner,
-                    ref error,
-                }) if matches!(error.1, NodeGetFailure::Timeout)
-                    && attempt == 0
-                    && Instant::now() < caller_deadline => {}
                 Ok(WorkOutcome::Failed { error, .. }) => return Err(error.1.clone()),
                 Err(JoinError::DeadlineElapsed) => {
                     tracing::warn!(

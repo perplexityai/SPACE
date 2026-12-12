@@ -444,6 +444,7 @@ async fn staggered_joiner_retries_once_when_primary_get_times_out_with_budget_re
 
     let v_owner = scheduled_pod("p-stagger-0", "s0", Some("stagger-worker"));
     let v_join = scheduled_pod("p-stagger-1", "s1", Some("stagger-worker"));
+    let v_late = scheduled_pod("p-stagger-2", "s2", Some("stagger-worker"));
 
     let mut w = std::pin::pin!(entered.notified());
     w.as_mut().enable();
@@ -456,7 +457,11 @@ async fn staggered_joiner_retries_once_when_primary_get_times_out_with_budget_re
     let mut join_fut = std::pin::pin!(
         sub.resolve_pod_node_bounded(&v_join, (true, PlacementRetryDisposition::RetryConverges),)
     );
+    let mut late_join_fut = std::pin::pin!(
+        sub.resolve_pod_node_bounded(&v_late, (true, PlacementRetryDisposition::RetryConverges),)
+    );
     assert!(futures_util::poll!(&mut join_fut).is_pending());
+    assert!(futures_util::poll!(&mut late_join_fut).is_pending());
 
     let (owner_res, join_res) = tokio::join!(owner_fut, join_fut);
     assert!(matches!(owner_res, Err(SubstrateError::Timeout { .. })));
@@ -465,5 +470,12 @@ async fn staggered_joiner_retries_once_when_primary_get_times_out_with_budget_re
         .expect("node details resolved");
     assert_eq!(resolved.1, "uid-stagger");
     assert_eq!(resolved.3, "10.240.0.77");
+    assert_eq!(sub.node_get_coalescer.live_confirm_runs(), 0);
+    let late_resolved = late_join_fut
+        .await
+        .expect("late-waking joiner reuses retained timeout-retry result")
+        .expect("node details resolved");
+    assert_eq!(late_resolved.1, "uid-stagger");
+    assert_eq!(late_resolved.3, "10.240.0.77");
     assert_eq!(gets.load(Ordering::SeqCst), 2);
 }
