@@ -21,16 +21,27 @@ pub async fn resolve_base(
     reference: &TemplateReference,
     caller_org: OrgId,
 ) -> Result<ContentHash, ResolveBaseError> {
-    let hash = match reference.selector() {
-        TemplateSelector::Tag(tag) => pplx_space_template_release_store::lookup::resolve_by_tag(
-            executor,
-            reference.name(),
-            tag,
-            RuntimeKind::Firecracker,
-            caller_org,
-        )
-        .await?
-        .map(|(_, hash)| hash),
+    resolve_base_release(executor, reference, caller_org)
+        .await
+        .map(|(_, hash)| hash)
+}
+
+pub(crate) async fn resolve_base_release(
+    executor: impl Executor<'_>,
+    reference: &TemplateReference,
+    caller_org: OrgId,
+) -> Result<(uuid::Uuid, ContentHash), ResolveBaseError> {
+    let resolved = match reference.selector() {
+        TemplateSelector::Tag(tag) => {
+            pplx_space_template_release_store::lookup::resolve_by_tag(
+                executor,
+                reference.name(),
+                tag,
+                RuntimeKind::Firecracker,
+                caller_org,
+            )
+            .await?
+        }
         TemplateSelector::ArtifactDigest(digest) => {
             pplx_space_template_release_store::lookup::resolve_by_digest(
                 executor,
@@ -40,10 +51,9 @@ pub async fn resolve_base(
                 caller_org,
             )
             .await?
-            .map(|(_, hash)| hash)
         }
         TemplateSelector::ArtifactDigestPrefix(_) => return Err(ResolveBaseError::DigestPrefix),
     };
-    let hash = hash.ok_or(ResolveBaseError::NotFound)?;
-    Ok(hash.parse()?)
+    let (release_id, hash) = resolved.ok_or(ResolveBaseError::NotFound)?;
+    Ok((release_id, hash.parse()?))
 }

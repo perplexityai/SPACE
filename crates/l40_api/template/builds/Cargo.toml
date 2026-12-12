@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 axum = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tonic = { workspace = true }
@@ -22,10 +23,13 @@ pplx-space-bearer-token = { workspace = true }
 pplx-space-build-mgr-client = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-content-digest = { workspace = true }
+pplx-space-cpu-arch = { workspace = true }
+pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
+pplx-space-runtime-environment-policy-store = { workspace = true }
 pplx-space-substrate = { workspace = true }
 pplx-space-template-model = { workspace = true }
 pplx-space-template-release-store = { workspace = true }
