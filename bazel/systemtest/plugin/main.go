@@ -518,6 +518,36 @@ func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot string) (string, s
 	return imageID, gitSHA, nil
 }
 
+func provisionLogPath(clusterName string) string {
+	dir := filepath.Join(os.TempDir(), "space-kind")
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		dir = filepath.Join(home, ".space-devbox", "kind")
+	}
+	return filepath.Join(dir, fmt.Sprintf("plugin-provision-%s.log", clusterName))
+}
+
+func readFileTail(path string, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	size := info.Size()
+	if size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, 0); err != nil {
+			return ""
+		}
+		size = maxBytes
+	}
+	buf := make([]byte, size)
+	n, _ := f.Read(buf)
+	return string(buf[:n])
+}
+
 func provisionKindCluster(
 	ctx context.Context,
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string,
@@ -534,7 +564,7 @@ func provisionKindCluster(
 		StorageCreds:        storageCreds,
 		TelemetryMode:       telemetryMode,
 		ObsLayout:           obsLayout,
-		BootstrapTimeout:    "1800",
+		BootstrapTimeout:    "1200",
 		PrebuiltRustImageID: rustImageID,
 		PrebuiltRustSHA:     rustSHA,
 	})
@@ -543,12 +573,29 @@ func provisionKindCluster(
 	}
 	env := mergeEnv(os.Environ(), extraEnv)
 
+	logPath := provisionLogPath(clusterName)
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return fmt.Errorf("creating provision log directory for %s: %w", logPath, err)
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("opening provision log %s: %w", logPath, err)
+	}
+	defer logFile.Close()
+
 	for _, argv := range steps {
+		fmt.Fprintf(logFile, "\n=== [%s] running: %s ===\n", time.Now().UTC().Format(time.RFC3339), strings.Join(argv, " "))
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = repoRoot
 		cmd.Env = env
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("running %q: %w\n%s", strings.Join(argv, " "), err, string(out))
+		// Pass *os.File directly so os/exec does not allocate a pipe that
+		// blocks Wait() if a daemonized child (e.g. tilt up) inherits an fd,
+		// and so live provisioning logs survive a lease timeout.
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Run(); err != nil {
+			_ = logFile.Sync()
+			return fmt.Errorf("running %q (log: %s): %w\n%s", strings.Join(argv, " "), logPath, err, readFileTail(logPath, 64*1024))
 		}
 	}
 

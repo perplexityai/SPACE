@@ -87,6 +87,25 @@ jobs:
             --profile=bazel-profiles/kind-direct.profile.gz \
             //bazel/systemtest:kind_direct_smoke_test
 
+      - name: Collect Kind diagnostics on failure
+        if: failure()
+        # Weakened Safeguards Are Justified: failure diagnostic collection must not mask test outcome.
+        continue-on-error: true
+        run: |
+          mkdir -p bazel-kind-diagnostics
+          if [[ -d "${HOME}/.space-devbox/kind" ]]; then
+            cp -a "${HOME}/.space-devbox/kind/." bazel-kind-diagnostics/ || true
+          fi
+          for f in bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              echo "=== tail -n 120 $f ==="
+              tail -n 120 "$f" || true
+            fi
+          done
+          if command -v kubectl >/dev/null 2>&1; then
+            kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+          fi
+
       - name: Upload failure telemetry and Bazel profile
         if: always()
         # Weakened Safeguards Are Justified: diagnostic artifact upload must not mask test outcome.
@@ -98,3 +117,4 @@ jobs:
           path: |
             bazel-profiles/kind-direct.profile.gz
             bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
+            bazel-kind-diagnostics/

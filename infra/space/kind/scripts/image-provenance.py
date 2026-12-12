@@ -424,7 +424,7 @@ def import_prebuilt(args: argparse.Namespace) -> int:
             f"image-provenance: prebuilt image {args.source} has {REVISION_LABEL}={revision!r}, "
             f"which does not match checkout HEAD {commit!r}"
         )
-    run(["docker", "tag", args.source, args.target])
+    run(["docker", "tag", inspect["Id"], args.target])
     image_id, config = image_digests(args.target)
     clean = bool(
         commit != "unknown"
