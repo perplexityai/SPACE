@@ -9,7 +9,7 @@ use k8s_openapi::api::core::v1::Pod;
 use pplx_space_accounts::{Email, NodeId, OrgId, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_pool::{ManualPoolConfigSpec, NewPoolSlot, PoolSlotState, WarmPoolStore};
-use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_execution_spec::{DiskIoLimits, VcpuCount};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_net_common::NetworkPolicyV1;
@@ -24,7 +24,10 @@ use pplx_space_test_env::TestResult;
 use rstest::rstest;
 use sqlx::PgPool;
 use tokio::sync::Notify;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
+
+use super::claim_guard::PoolClaimCancelGuard;
 
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::pod_ops::{pooled_claim_pod_cache_is_authoritative, pooled_claim_pod_reflector_lagging};
@@ -607,6 +610,103 @@ async fn admitted_lookup_verifies_lagging_pending_pod_against_apiserver_and_adop
     assert_eq!(claim.sandbox_id, sandbox_id);
     assert_eq!(claim.claim_id, claim_id);
     assert_eq!(log.lock().unwrap().len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn drop_release_does_not_starve_uncontended_claims_when_one_row_is_locked() -> TestResult {
+    let db = pg_test_db_with_max_connections(6).await?;
+    let seed = PoolTestSeed::create(&db.pool).await?;
+
+    let mut slots = Vec::new();
+    for (idx, (pod_name, uid, ip)) in [
+        ("space-sbx-lock-0", "uid-lock-0", "10.90.0.21"),
+        ("space-sbx-lock-1", "uid-lock-1", "10.90.0.22"),
+        ("space-sbx-lock-2", "uid-lock-2", "10.90.0.23"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (slot_id, sandbox_id) = seed
+            .insert_ready_slot(&db.pool, pod_name, uid, ip, -120 + (idx as i64) * 30)
+            .await?;
+        let mut claim = sample_claim(pod_name, Some(uid), ip);
+        claim.pool_slot_id = Some(slot_id);
+        claim.sandbox_id = sandbox_id;
+        sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots
+             SET state = 'claimed', claim_id = $2, claimed_at = NOW()
+             WHERE id = $1"
+        ))
+        .bind(slot_id)
+        .bind(claim.claim_id)
+        .execute(&db.pool)
+        .await?;
+        slots.push((slot_id, claim));
+    }
+
+    let (blocked_slot_id, blocked_claim) = slots.remove(0);
+    let (uncontended_deferred_id, uncontended_deferred_claim) = slots.remove(0);
+    let (uncontended_active_id, uncontended_active_claim) = slots.remove(0);
+
+    let mut lock_tx = db.pool.begin().await?;
+    let _: Uuid = sqlx::query_scalar(sql!(
+        "SELECT id FROM kubernetes_pool_slots WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(blocked_slot_id)
+    .fetch_one(&mut *lock_tx)
+    .await?;
+
+    let task_tracker = TaskTracker::new();
+    {
+        let mut guard = PoolClaimCancelGuard::new(Db::from(db.pool.clone()), task_tracker.clone());
+        guard.track_active(&blocked_claim);
+        guard.defer_active_as_lagging();
+        guard.track_active(&uncontended_deferred_claim);
+        guard.defer_active_as_lagging();
+        guard.track_active(&uncontended_active_claim);
+    }
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let ready_count: i64 = sqlx::query_scalar(sql!(
+                "SELECT COUNT(*) FROM kubernetes_pool_slots
+                 WHERE id IN ($1, $2) AND state = 'ready' AND claim_id IS NULL"
+            ))
+            .bind(uncontended_deferred_id)
+            .bind(uncontended_active_id)
+            .fetch_one(&db.pool)
+            .await?;
+            if ready_count == 2 {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    let (blocked_state, blocked_claim_id): (String, Option<Uuid>) = sqlx::query_as(sql!(
+        "SELECT state, claim_id FROM kubernetes_pool_slots WHERE id = $1"
+    ))
+    .bind(blocked_slot_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(blocked_state, PoolSlotState::Claimed.as_str());
+    assert_eq!(blocked_claim_id, Some(blocked_claim.claim_id));
+
+    lock_tx.rollback().await?;
+    task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(5), task_tracker.wait()).await?;
+
+    let (released_state, released_claim_id): (String, Option<Uuid>) = sqlx::query_as(sql!(
+        "SELECT state, claim_id FROM kubernetes_pool_slots WHERE id = $1"
+    ))
+    .bind(blocked_slot_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(released_state, PoolSlotState::Ready.as_str());
+    assert!(released_claim_id.is_none());
 
     Ok(())
 }

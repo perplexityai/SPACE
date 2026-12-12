@@ -101,51 +101,60 @@ impl PoolClaimCancelGuard {
             return None;
         }
         let deadline = tokio::time::Instant::now() + INLINE_DEFERRED_RELEASE_BUDGET;
-        let mut first_release_err = None;
-        let mut idx = 0;
-        while let Some(claim) = self.deferred_lagging_claims.get(idx) {
-            let claim_id = claim.claim_id;
-            let sandbox_id = claim.sandbox_id;
-            let pod_name = claim.pod_name.clone();
-            match tokio::time::timeout_at(
-                deadline,
-                release_lagging_claimed_pool_slot_by_ids(&self.pool, claim_id, sandbox_id),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    self.deferred_lagging_claims.remove(idx);
-                }
-                Ok(Err(release_err)) => {
-                    tracing::warn!(
-                        claim_id = %claim_id,
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        error = %release_err,
-                        "failed to release deferred reflector-lagging warm-pool claim; keeping queued for background retry"
-                    );
-                    if first_release_err.is_none() {
-                        first_release_err = Some(release_err);
+        let pool = &self.pool;
+        let outcomes = futures_util::future::join_all(self.deferred_lagging_claims.iter().map(
+            |claim| async move {
+                match tokio::time::timeout_at(
+                    deadline,
+                    release_lagging_claimed_pool_slot_by_ids(
+                        pool,
+                        claim.claim_id,
+                        claim.sandbox_id,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(release_err)) => {
+                        tracing::warn!(
+                            claim_id = %claim.claim_id,
+                            sandbox_id = %claim.sandbox_id,
+                            pod_name = %claim.pod_name,
+                            error = %release_err,
+                            "failed to release deferred reflector-lagging warm-pool claim; keeping queued for background retry"
+                        );
+                        Err(release_err)
                     }
-                    idx += 1;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        claim_id = %claim_id,
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        remaining = self.deferred_lagging_claims.len() - idx,
-                        "inline release of deferred reflector-lagging warm-pool claims exceeded budget; handing remaining claims to background drop retry"
-                    );
-                    if first_release_err.is_none() {
-                        first_release_err = Some(ControllerError::internal(
+                    Err(_) => {
+                        tracing::warn!(
+                            claim_id = %claim.claim_id,
+                            sandbox_id = %claim.sandbox_id,
+                            pod_name = %claim.pod_name,
+                            "inline release of deferred reflector-lagging warm-pool claim exceeded budget; handing remaining claims to background drop retry"
+                        );
+                        Err(ControllerError::internal(
                             "inline deferred warm-pool claim release budget exhausted",
-                        ));
+                        ))
                     }
-                    break;
                 }
+            },
+        ))
+        .await;
+
+        let mut first_release_err = None;
+        let mut remaining = Vec::new();
+        for (claim, outcome) in std::mem::take(&mut self.deferred_lagging_claims)
+            .into_iter()
+            .zip(outcomes)
+        {
+            if let Err(err) = outcome {
+                if first_release_err.is_none() {
+                    first_release_err = Some(err);
+                }
+                remaining.push(claim);
             }
         }
+        self.deferred_lagging_claims = remaining;
         first_release_err
     }
 
@@ -164,28 +173,30 @@ impl Drop for PoolClaimCancelGuard {
         let deferred = std::mem::take(&mut self.deferred_lagging_claims);
         self.task_tracker.spawn(async move {
             let deadline = tokio::time::Instant::now() + DROP_RELEASE_BUDGET;
-            for claim in deferred {
-                if let Err(error) = retry_release(&pool, &claim, true, deadline).await {
-                    tracing::warn!(
-                        claim_id = %claim.claim_id,
-                        sandbox_id = %claim.sandbox_id,
-                        pod_name = %claim.pod_name,
-                        %error,
-                        "failed to release deferred reflector-lagging warm-pool claim after bounded retries"
-                    );
-                }
-            }
-            if let Some(claim) = active_claim
-                && let Err(error) = retry_release(&pool, &claim, false, deadline).await
-            {
-                tracing::warn!(
-                    claim_id = %claim.claim_id,
-                    sandbox_id = %claim.sandbox_id,
-                    pod_name = %claim.pod_name,
-                    %error,
-                    "failed to release unreturned warm-pool claim after cancellation"
-                );
-            }
+            let releases = deferred
+                .into_iter()
+                .map(|claim| (claim, true))
+                .chain(active_claim.into_iter().map(|claim| (claim, false)))
+                .map(|(claim, lagging)| {
+                    let pool = &pool;
+                    async move {
+                        if let Err(error) = retry_release(pool, &claim, lagging, deadline).await {
+                            let message = if lagging {
+                                "failed to release deferred reflector-lagging warm-pool claim after bounded retries"
+                            } else {
+                                "failed to release unreturned warm-pool claim after cancellation"
+                            };
+                            tracing::warn!(
+                                claim_id = %claim.claim_id,
+                                sandbox_id = %claim.sandbox_id,
+                                pod_name = %claim.pod_name,
+                                %error,
+                                "{message}"
+                            );
+                        }
+                    }
+                });
+            futures_util::future::join_all(releases).await;
         });
     }
 }
