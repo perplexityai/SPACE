@@ -92,11 +92,20 @@ fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
 }
 
 /// The last probe answer, kept until the installed binary changes, and the
-/// sandboxes whose gateways were replaced since then.
+/// sandboxes whose gateways were replaced since then. One lock covers both, so
+/// a claim always belongs to the binary whose answer qualified it.
 #[derive(Default)]
 pub(crate) struct GatewayCapabilityCache {
-    last: Mutex<Option<Probed>>,
-    replacements: Mutex<Replacements>,
+    state: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    last: Option<Probed>,
+    /// Advances whenever the installed binary changes.
+    generation: u64,
+    /// The sandboxes whose gateways were replaced for this generation.
+    replaced: HashSet<String>,
 }
 
 /// The installed binary as of the last refresh and its answer. `None` means
@@ -106,34 +115,35 @@ struct Probed {
     supports: Option<bool>,
 }
 
-/// The sandboxes whose gateways were replaced for the installed binary, and
-/// which binary that is: `generation` advances whenever it changes.
-#[derive(Default)]
-struct Replacements {
-    generation: u64,
-    sandboxes: HashSet<String>,
+impl CacheState {
+    fn supports(&self) -> bool {
+        self.last
+            .as_ref()
+            .and_then(|probed| probed.supports)
+            .unwrap_or(false)
+    }
 }
 
 impl GatewayCapabilityCache {
     /// Whether the installed binary, as of the last refresh, enforces egress
     /// forward rules. False before the first refresh.
     pub(crate) fn installed_supports_forward_rules(&self) -> bool {
-        self.last
-            .lock()
-            .ok()
-            .and_then(|last| last.as_ref().and_then(|probed| probed.supports))
-            .unwrap_or(false)
+        self.state.lock().is_ok_and(|state| state.supports())
     }
 
     /// Claim the one replacement `sandbox_id`'s gateway gets for the installed
     /// binary as of the last refresh, returning that binary's generation.
-    /// `None` if it already had it: replacing again would launch the same
-    /// binary.
+    /// `None` unless that binary enforces egress forward rules, or if the
+    /// sandbox already had its replacement: replacing again would launch the
+    /// same binary.
     pub(crate) fn claim_replacement(&self, sandbox_id: &str) -> Option<u64> {
-        let mut replacements = self.replacements.lock().ok()?;
-        let generation = replacements.generation;
-        replacements
-            .sandboxes
+        let mut state = self.state.lock().ok()?;
+        if !state.supports() {
+            return None;
+        }
+        let generation = state.generation;
+        state
+            .replaced
             .insert(sandbox_id.to_owned())
             .then_some(generation)
     }
@@ -141,10 +151,10 @@ impl GatewayCapabilityCache {
     /// Give back a claim whose replacement failed, so a later check retries.
     /// A claim made for an earlier binary is already gone and is left alone.
     pub(crate) fn release_replacement(&self, sandbox_id: &str, generation: u64) {
-        if let Ok(mut replacements) = self.replacements.lock()
-            && replacements.generation == generation
+        if let Ok(mut state) = self.state.lock()
+            && state.generation == generation
         {
-            replacements.sandboxes.remove(sandbox_id);
+            state.replaced.remove(sandbox_id);
         }
     }
 
@@ -160,8 +170,8 @@ impl GatewayCapabilityCache {
     {
         let identity = binary_identity(program);
         let mut retry = false;
-        if let Ok(last) = self.last.lock()
-            && let Some(probed) = last.as_ref()
+        if let Ok(state) = self.state.lock()
+            && let Some(probed) = state.last.as_ref()
             && probed.identity == identity
         {
             match probed.supports {
@@ -199,17 +209,17 @@ impl GatewayCapabilityCache {
                 }
             }
         };
-        let changed = self.last.lock().is_ok_and(|mut last| {
-            let changed = last
+        if let Ok(mut state) = self.state.lock() {
+            // A new build may be worth one more replacement per sandbox.
+            if state
+                .last
                 .as_ref()
-                .is_none_or(|probed| probed.identity != identity);
-            *last = Some(Probed { identity, supports });
-            changed
-        });
-        // A new build may be worth one more replacement per sandbox.
-        if changed && let Ok(mut replacements) = self.replacements.lock() {
-            replacements.generation = replacements.generation.wrapping_add(1);
-            replacements.sandboxes.clear();
+                .is_none_or(|probed| probed.identity != identity)
+            {
+                state.generation = state.generation.wrapping_add(1);
+                state.replaced.clear();
+            }
+            state.last = Some(Probed { identity, supports });
         }
         supports.unwrap_or(false)
     }
