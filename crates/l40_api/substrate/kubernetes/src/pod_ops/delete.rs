@@ -539,6 +539,9 @@ impl KubernetesSubstrate {
                 )
                 .await
             else {
+                if Instant::now() < deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
                 break;
             };
 

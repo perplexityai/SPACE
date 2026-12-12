@@ -814,6 +814,9 @@ impl KubernetesSubstrate {
                 if pod_cleanup_accepted && !execution_changed {
                     return Err(err);
                 }
+                if !pod_cleanup_accepted && let SubstrateError::Timeout { message, .. } = err {
+                    return Err(SubstrateError::Failed { message });
+                }
                 return Err(err.demoted_after_side_effect());
             }
         };

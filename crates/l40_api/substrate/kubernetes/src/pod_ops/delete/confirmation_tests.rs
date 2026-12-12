@@ -134,10 +134,15 @@ fn build_confirm_harness(
 }
 
 async fn wait_subscriber(publisher: &pod_reflector::PodEventPublisher) {
-    while publisher.receiver_count() == 0 {
+    const MAX_YIELDS: usize = 1_000;
+    for _ in 0..MAX_YIELDS {
+        if publisher.receiver_count() > 0 {
+            tokio::task::yield_now().await;
+            return;
+        }
         tokio::task::yield_now().await;
     }
-    tokio::task::yield_now().await;
+    panic!("reflector subscriber did not register within {MAX_YIELDS} yields");
 }
 
 fn emit(
@@ -188,7 +193,7 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
     );
 
     // Case 2: Wake up 50ms before the 3s deadline (< 200ms RTT floor):
-    // skips the doomed sub-RTT early GET and falls through to the single final deadline GET.
+    // skips the doomed sub-RTT early GET, waits until `deadline`, and issues the single final GET.
     let target = pod_with_uid(pod_name, expected_uid.as_str());
     let mut h = build_confirm_harness(
         vec![target.clone()],
@@ -199,6 +204,7 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
         )],
         Duration::from_secs(3),
     )?;
+    let started = Instant::now();
     let del = h
         .substrate
         .k8s_blocking_delete_sandbox_pod_if_uid(pod_name, &expected_uid);
@@ -214,6 +220,11 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
         h.gets.load(Ordering::SeqCst),
         1,
         "sub-RTT wakeup must skip early GET and issue only the single final deadline GET"
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(3),
+        "sub-RTT wakeup must wait until deadline before issuing the final GET"
     );
     Ok(())
 }
@@ -481,13 +492,17 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         // post-create readiness GET fires (after `remember_fenced_pod_metadata`
         // has committed) so `forget_created_pod_tracking` blocks past
         // `post_cleanup_store_write`.
-        let lock_tx = if is_hung_store_write {
+        let lock_task = if is_hung_store_write {
             let pool = db.pool.clone();
             let first_get_seen = Arc::clone(&first_get_seen);
             let lock_acquired = Arc::clone(&lock_acquired);
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                first_get_seen.notified().await;
+            let handle = tokio::spawn(async move {
+                let mut release_rx = release_rx;
+                tokio::select! {
+                    () = first_get_seen.notified() => {}
+                    _ = &mut release_rx => return,
+                }
                 let mut tx = pool.begin().await.expect("begin lock tx");
                 sqlx::query(
                     "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND pod_uid IS NOT NULL FOR UPDATE",
@@ -500,7 +515,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 let _ = release_rx.await;
                 let _ = tx.rollback().await;
             });
-            Some(release_tx)
+            Some((release_tx, handle))
         } else {
             None
         };
@@ -526,13 +541,16 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             client_id: None,
         };
         let started = std::time::Instant::now();
-        let outcome = substrate.create_execution(request).await;
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), substrate.create_execution(request)).await;
         let elapsed = started.elapsed();
 
-        if let Some(release_tx) = lock_tx {
+        if let Some((release_tx, handle)) = lock_task {
             let _ = release_tx.send(());
+            let _ = handle.await;
         }
 
+        let outcome = outcome.expect("failed-create cleanup must finish before watchdog deadline");
         assert!(
             elapsed < Duration::from_secs(2),
             "failed-create cleanup must stay bounded by its cleanup budgets (elapsed={elapsed:?})"
@@ -546,8 +564,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         match case {
             CleanupCase::HungDeleteBounded => {
                 assert!(
-                    matches!(err, SubstrateError::Timeout { .. }),
-                    "hung cleanup DELETE must return bounded Timeout, got {err:?}"
+                    matches!(err, SubstrateError::Failed { .. }),
+                    "hung cleanup DELETE must demote Timeout to non-retryable Failed, got {err:?}"
                 );
                 assert_eq!(delete_attempts.load(Ordering::SeqCst), 1);
                 assert!(!row_still_active);
