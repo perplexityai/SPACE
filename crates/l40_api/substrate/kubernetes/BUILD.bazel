@@ -249,6 +249,7 @@ space_rust_test(
         "src/pod_ops.rs",
         "src/pod_ops/create_request.rs",
         "src/pod_ops/delete.rs",
+        "src/pod_ops/delete/confirmation_tests.rs",
         "src/pod_ops/delete/tests.rs",
         "src/pod_ops/ensure_pod.rs",
         "src/pod_ops/read.rs",
