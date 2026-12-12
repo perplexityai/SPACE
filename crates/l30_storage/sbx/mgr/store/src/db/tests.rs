@@ -581,6 +581,7 @@ fn quarantine_recovery_candidates_follow_the_complete_reason_policy() {
         SandboxQuarantineReasonCode::NodePublishedQuarantined,
         SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact,
         SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
+        SandboxQuarantineReasonCode::OrphanNodeHoldsLocalCopy,
     ];
 
     // The four reasons are written out rather than derived from
