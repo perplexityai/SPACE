@@ -660,8 +660,21 @@ impl tonic::codegen::Service<axum::http::Request<kube::client::Body>> for Bounde
                     if resp.status().is_success() {
                         opened.0.store(true, Ordering::Release);
                         opened.1.notify_waiters();
+                        Ok(resp)
+                    } else {
+                        let code = resp.status();
+                        let bytes = resp.into_body().collect_bytes().await?;
+                        let status = serde_json::from_slice::<kube::core::Status>(&bytes)
+                            .unwrap_or_else(|_| {
+                                let msg = String::from_utf8_lossy(&bytes);
+                                kube::core::Status::failure(
+                                    msg.as_ref(),
+                                    code.canonical_reason().unwrap_or("WatchOpenFailed"),
+                                )
+                                .with_code(code.as_u16())
+                            });
+                        Err(kube::Error::Api(status.boxed()))
                     }
-                    Ok(resp)
                 } else {
                     let (parts, body) = resp.into_parts();
                     let bytes = body.collect_bytes().await?;

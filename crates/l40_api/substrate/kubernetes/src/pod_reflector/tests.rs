@@ -810,13 +810,9 @@ async fn bounded_pod_watch_stream_bounds_list_and_watch_open_and_gates_init_done
                 matches!(outcome, Some(Err(watcher::Error::InitialListFailed(_)))),
                 "{name}: expected InitialListFailed, got {outcome:?}"
             ),
-            "hung_watch_open" => assert!(
+            _ => assert!(
                 matches!(outcome, Some(Err(watcher::Error::WatchStartFailed(_)))),
                 "{name}: expected WatchStartFailed (and no premature InitDone), got {outcome:?}"
-            ),
-            _ => assert!(
-                matches!(outcome, Some(Err(watcher::Error::WatchFailed(_)))),
-                "{name}: expected WatchFailed (and no premature InitDone), got {outcome:?}"
             ),
         }
         assert_eq!(
@@ -828,6 +824,65 @@ async fn bounded_pod_watch_stream_bounds_list_and_watch_open_and_gates_init_done
             log.lock().unwrap().len(),
             expected_requests,
             "{name}: unexpected request count"
+        );
+    }
+
+    // Empty-body 503 on watch open fails immediately as WatchStartFailed instead
+    // of spinning in kube-runtime's State::InitListed; stalled-body 503 times out
+    // at POD_WATCH_OPEN_TIMEOUT.
+    for (name, stall_body, expected_elapsed) in [
+        ("empty_503_watch_open", false, Duration::ZERO),
+        ("stalled_503_watch_open", true, POD_WATCH_OPEN_TIMEOUT),
+    ] {
+        let list_bytes = serde_json::to_vec(&empty_list).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let svc = tower::service_fn(move |req: axum::http::Request<kube::client::Body>| {
+            let is_watch = req
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+            calls_cl.fetch_add(1, Ordering::AcqRel);
+            let list_bytes = list_bytes.clone();
+            async move {
+                let resp = if !is_watch {
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(list_bytes))
+                        .unwrap()
+                } else if stall_body {
+                    axum::http::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(axum::body::Body::from_stream(
+                            futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>(),
+                        ))
+                        .unwrap()
+                } else {
+                    axum::http::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                };
+                Ok::<_, std::convert::Infallible>(resp)
+            }
+        });
+        let mut bounded = bounded_pod_watch_stream(Client::new(svc, TEST_NS), TEST_NS);
+        assert!(matches!(
+            bounded.next().await,
+            Some(Ok(watcher::Event::Init))
+        ));
+        let t0 = Instant::now();
+        let outcome = bounded.next().await;
+        assert!(
+            matches!(outcome, Some(Err(watcher::Error::WatchStartFailed(_)))),
+            "{name}: expected WatchStartFailed, got {outcome:?}"
+        );
+        assert_eq!(t0.elapsed(), expected_elapsed, "{name}: unexpected elapsed");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            2,
+            "{name}: expected LIST + 1 watch"
         );
     }
 
