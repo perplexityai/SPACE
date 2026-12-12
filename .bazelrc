@@ -19,7 +19,7 @@ build --modify_execution_info=^OCITarball$=+no-remote-cache
 # (`privileged-rbe`) run on BuildBuddy Firecracker RBE microVMs directly in
 # `bazel test --config=ci //...`.
 build:ci --nobuild_runfile_links
-test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel
+test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules
 
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -53,15 +53,17 @@ build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
 build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
-# Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
-# service images and Rust artifacts on RBE, then runs the `rules_systemtest`
-# Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
-# Download top-level outputs as actions complete (instead of deferring to a
-# serial `stage remote inputs` pass under `--remote_download_outputs=minimal`).
-build:kind-direct --config=release
-build:kind-direct --config=kind-release
-build:kind-direct --remote_download_outputs=toplevel
-test:kind-direct --strategy=TestRunner=local
+# Bazel-native Kind systemtest lanes: build optimized OCI service images and
+# Rust artifacts on RBE, then run the `rules_systemtest` Kind fixture + smoke
+# suites locally against the host KVM/Docker daemon. Download top-level outputs
+# as actions complete (instead of deferring to a serial `stage remote inputs`
+# pass under `--remote_download_outputs=minimal`).
+build:kind --config=release
+build:kind --config=kind-release
+build:kind --remote_download_outputs=toplevel
+test:kind --strategy=TestRunner=local
+build:kind-direct --config=kind
+test:kind-direct --config=kind
 
 # Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` and `common-ci.yml`.
