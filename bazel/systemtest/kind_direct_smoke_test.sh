@@ -19,6 +19,13 @@ if [[ ! -f "${manifest_path}" ]]; then
   exit 1
 fi
 
+smoke_bin="$(rlocation "${SPACE_SMOKE_BIN_RLOCATION:?SPACE_SMOKE_BIN_RLOCATION must be set}")"
+if [[ ! -x "${smoke_bin}" ]]; then
+  echo "ERROR: space_smoke binary not found or not executable at ${smoke_bin}" >&2
+  exit 1
+fi
+export SPACE_SMOKE_BIN="${smoke_bin}"
+
 : "${KUBECONFIG:?KUBECONFIG was not injected by the rules_systemtest Kind fixture}"
 : "${SPACE_KIND_CLUSTER:?SPACE_KIND_CLUSTER was not injected by the rules_systemtest Kind fixture}"
 : "${SPACE_API_URL:?SPACE_API_URL was not injected by the rules_systemtest Kind fixture}"

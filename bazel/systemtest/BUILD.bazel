@@ -27,16 +27,20 @@ kind_cluster(
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],
-    telemetry_mode = "otel",
+    telemetry_mode = "off",
     visibility = ["//visibility:public"],
 )
 
 sh_binary(
     name = "kind_direct_smoke_inner",
     srcs = ["kind_direct_smoke_test.sh"],
-    data = ["//docker:kind_service_images_manifest"],
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
     env = {
         "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
     },
     target_compatible_with = [
         "@platforms//os:linux",
@@ -54,12 +58,11 @@ systemtest(
         "SPACE_KIND_API_MAX_SURGE": "100%",
         "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
         "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
-        "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
         "SPACE_KIND_RUST_BUILD": "release",
         "SPACE_KIND_SKIP_UI": "1",
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
         "SPACE_KIND_SUBSTRATE": "direct",
-        "SPACE_KIND_TELEMETRY_MODE": "otel",
+        "SPACE_KIND_TELEMETRY_MODE": "off",
         "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
         "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
         "SPACE_SMOKE_SUBSTRATE": "direct",
@@ -88,5 +91,6 @@ systemtest(
     test = ":kind_direct_smoke_inner",
     test_env = {
         "IMAGES_MANIFEST_RLOCATION": "_main/docker/kind_service_images.manifest.json",
+        "SPACE_SMOKE_BIN_RLOCATION": "_main/space_smoke/space_smoke_bin",
     },
 )

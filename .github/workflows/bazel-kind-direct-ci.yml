@@ -85,8 +85,6 @@ jobs:
           install -d -m 0755 "${HOME}/.local/bin"
           INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
           echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
-          uv_bin="$(bash ci/scripts/ensure-uv.sh)"
-          echo "$(dirname "${uv_bin}")" >>"${GITHUB_PATH}"
           sudo bash infra/space/kind/scripts/host-udev-mask.sh
 
           # Load host device-mapper targets for BYOK snapshot smoke scenarios.
@@ -102,8 +100,7 @@ jobs:
           SPACE_KIND_SUBSTRATE: direct
           SPACE_KIND_RUST_BUILD: release
           SPACE_KIND_STORAGE_CREDENTIALS: static
-          SPACE_KIND_TELEMETRY_MODE: otel
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+          SPACE_KIND_TELEMETRY_MODE: off
           SPACE_CI_IMAGE_MIRROR: ghcr
           SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
           SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
@@ -126,7 +123,7 @@ jobs:
             bash infra/space/kind/scripts/kind-node-image.sh ensure
             t1=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
-            bash infra/space/kind/scripts/prepare-cluster.sh --observability
+            bash infra/space/kind/scripts/prepare-cluster.sh
             t2=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
           ) >bazel-kind-diagnostics/precreate-cluster.log 2>&1 &

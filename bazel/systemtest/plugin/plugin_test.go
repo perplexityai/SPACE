@@ -44,6 +44,29 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
 	}
 
+	offSteps, _, err := buildProvisionPlan(provisionConfig{
+		ClusterName:         "space-local",
+		Substrate:           "direct",
+		RustBuild:           "release",
+		StorageCreds:        "static",
+		TelemetryMode:       "off",
+		ObsLayout:           "ci",
+		BootstrapTimeout:    "1800",
+		PrebuiltRustImageID: "sha256:deadbeef",
+		PrebuiltRustSHA:     "0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(TelemetryMode=off) failed: %v", err)
+	}
+	wantOffSteps := [][]string{
+		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
+		{"bash", "infra/space/kind/scripts/prepare-cluster.sh"},
+		{"bash", "infra/space/kind/scripts/up.sh"},
+	}
+	if !reflect.DeepEqual(offSteps, wantOffSteps) {
+		t.Fatalf("offSteps = %#v, want %#v", offSteps, wantOffSteps)
+	}
+
 	preSteps, preEnv, err := buildProvisionPlan(provisionConfig{
 		ClusterName:              "space-local",
 		Substrate:                "direct",

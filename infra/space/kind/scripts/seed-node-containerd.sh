@@ -85,11 +85,20 @@ if [[ "${SPACE_KIND_SEED_CONTAINERD:-1}" == 0 ]]; then
   exit 0
 fi
 seeded=0
+pids=()
 while IFS=$'\t' read -r image container dir; do
   [[ "$container" == /var/lib/containerd && -n "$dir" ]] || continue
   seeded=$((seeded + 1))
-  seed "$image" "$dir"
+  seed "$image" "$dir" &
+  pids+=("$!")
 done < <(kind_config_node_mounts "$1")
+failed=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+if (( failed != 0 )); then
+  exit 1
+fi
 if (( seeded == 0 )); then
   log "WARNING: $1 mounts no directory over /var/lib/containerd; nothing to seed"
 fi

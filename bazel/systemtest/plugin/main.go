@@ -845,9 +845,13 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 			{"bash", "infra/space/kind/scripts/up.sh"},
 		}, env, nil
 	}
+	prepareStep := []string{"bash", "infra/space/kind/scripts/prepare-cluster.sh"}
+	if cfg.TelemetryMode != "off" {
+		prepareStep = append(prepareStep, "--observability")
+	}
 	steps := [][]string{
 		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
-		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
+		prepareStep,
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
 	return steps, env, nil
