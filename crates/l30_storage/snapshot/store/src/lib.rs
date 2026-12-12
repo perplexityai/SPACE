@@ -774,47 +774,12 @@ pub struct ReadyArtifactLocation {
     pub size_bytes: Option<i64>,
 }
 
-/// The newest `ready` suspend snapshot of `sandbox_id`, when that sandbox is
-/// placed on one of `node_ids`: active there, or the target of a pending
-/// migration or restore. A sandbox placed elsewhere reads as absent, not as
-/// an error: the caller is a node asking about its own set.
-///
-/// `timestamp` is the row's immutable creation time, so the newest row is the
-/// suspend attempt that started most recently and reached `ready`. Rows in
-/// `creating`, `failed` or `deleting` are invisible, which keeps a mid-flight
-/// upload, or a row claimed for prune, out of restore.
-pub async fn latest_ready_suspend_location_placed_on(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    node_ids: &[NodeId],
-) -> Result<Option<ReadyArtifactLocation>, ReadyArtifactLocationError> {
-    let row = sqlx::query_as::<_, ReadyArtifactLocation>(sql!(
-        "SELECT s.id AS snapshot_id,
-                ssl.storage_connection_string,
-                s.size_bytes
-         FROM snapshots s
-         JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = s.id
-         JOIN sandboxes sb ON sb.id = s.sandbox_id
-         WHERE s.sandbox_id = $1
-           AND (sb.active_node_id = ANY($2) OR sb.target_node_id = ANY($2))
-           AND s.type = 'full'
-           AND (s.artifact_origin IS NULL OR s.artifact_origin = 'suspend')
-           AND s.state = 'ready'
-         ORDER BY s.timestamp DESC
-         LIMIT 1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_ids)
-    .fetch_optional(executor.into_sqlx())
-    .await
-    .map_err(DbError::from)?;
-    Ok(row)
-}
-
 /// The newest `ready` backup of the exact local artifact
 /// (`sandbox_id`, `local_artifact_id`, `artifact_kind`), when that sandbox is
-/// placed on one of `node_ids`. Same placement and absence semantics as
-/// [`latest_ready_suspend_location_placed_on`].
+/// placed on one of `node_ids`: active there, or the target of a pending
+/// migration or restore. A sandbox placed elsewhere reads as absent, not as
+/// an error: the caller is a node asking about its own set. Rows in
+/// `creating`, `failed` or `deleting` are invisible.
 pub async fn ready_backup_location_placed_on(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

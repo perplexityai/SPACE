@@ -100,6 +100,8 @@ impl BackupReadiness {
             return Err(Status::not_found("no backup of that artifact"));
         }
         let ready = match request.readiness.and_then(|query| query.artifact) {
+            // The cluster restores the sandbox without its local copy.
+            Some(Artifact::DurablyRestorable(true)) => true,
             Some(Artifact::LocalArtifact(identity)) => identity.local_artifact_id == backed,
             Some(Artifact::CapturedAfter(order)) => {
                 let id = |identity: Option<LocalArtifactBackupIdentity>| {
@@ -1488,6 +1490,103 @@ async fn a_proven_named_snapshot_lets_the_disk_pressure_eviction_go() {
             f.assert_copy_evicted(&cleanups);
         },
     )
+    .await;
+}
+
+/// [`BackupReadiness::backs`] of [`STALE`], except that the sandbox is
+/// durably restorable without its local copy only the first time it's asked,
+/// and as `then` says after that.
+#[derive(Clone)]
+struct RestorableThen {
+    then: bool,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tonic::server::NamedService for RestorableThen {
+    const NAME: &'static str = "space.node.api.v1.ClusterApi";
+}
+
+impl<B> tower::Service<http::Request<B>> for RestorableThen
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        if !request.uri().path().ends_with("/GetArtifactBackupLocation") {
+            return BackupReadiness::backs(STALE).call(request);
+        }
+        let stub = self.clone();
+        Box::pin(async move {
+            Ok(
+                answer(request, move |request: GetArtifactBackupLocationRequest| {
+                    let asks_restorable = matches!(
+                        request
+                            .readiness
+                            .as_ref()
+                            .and_then(|query| query.artifact.as_ref()),
+                        Some(Artifact::DurablyRestorable(true))
+                    );
+                    if !asks_restorable {
+                        return BackupReadiness::backs(STALE).answer(request);
+                    }
+                    let earlier = stub.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(GetArtifactBackupLocationResponse {
+                        ready: Some(earlier == 0 || stub.then),
+                        ..Default::default()
+                    })
+                })
+                .await,
+            )
+        })
+    }
+}
+
+/// The disk-pressure eviction asks the cluster again right before it deletes
+/// the copy: one the cluster could restore without when the tick began, but
+/// can't by then (a backup it admitted since left the history unordered,
+/// say), is kept. The first answer is yes, so the skip can only come from the
+/// second ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_disk_pressure_eviction_asks_again_right_before_it_deletes() {
+    eviction_with_second_answer(false, (0, 1)).await;
+}
+
+/// The control: with both answers yes, the same copy is evicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_disk_pressure_eviction_deletes_when_both_answers_are_yes() {
+    eviction_with_second_answer(true, (1, 0)).await;
+}
+
+/// One stub per test: the body runs in a child process that reaches the stub
+/// the parent serves, so one test can't switch stubs.
+async fn eviction_with_second_answer(then: bool, outcome: (usize, usize)) {
+    let stub = RestorableThen {
+        then,
+        asked: Default::default(),
+    };
+    with_cluster_api(stub, async || {
+        let (f, cleanups) = stale_copy(false, Some(STALE));
+
+        let (evicted, skipped) = crate::sandbox_eviction::evict_tick_for_test(&f.service).await;
+
+        assert_eq!((evicted, skipped), outcome);
+        if then {
+            f.assert_copy_evicted(&cleanups);
+        } else {
+            f.assert_copy_untouched(Some(STALE), &cleanups);
+        }
+    })
     .await;
 }
 
