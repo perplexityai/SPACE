@@ -21,3 +21,61 @@ fn retired_tls_interception_mode_is_rejected() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn print_capabilities_answers_before_any_setup() {
+    let output = Command::new(gateway_binary())
+        .arg("--print-capabilities")
+        .output()
+        .expect("run space-netgtw-svc");
+
+    assert!(output.status.success(), "probe failed: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"capabilities\":[]}\n"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "probe wrote to stderr: {output:?}"
+    );
+}
+
+/// The probe answers from static build data, so it must not depend on the
+/// async runtime starting: a runtime that cannot start makes the service path
+/// fail, never the probe.
+#[test]
+fn print_capabilities_answers_without_starting_the_runtime() {
+    let output = Command::new(gateway_binary())
+        .arg("--print-capabilities")
+        .env("TOKIO_WORKER_THREADS", "0")
+        .output()
+        .expect("run space-netgtw-svc");
+
+    assert!(output.status.success(), "probe failed: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"capabilities\":[]}\n"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "probe wrote to stderr: {output:?}"
+    );
+}
+
+#[test]
+fn print_capabilities_with_other_arguments_is_not_the_probe() {
+    let output = Command::new(gateway_binary())
+        .args(["--print-capabilities", "--socket", "/tmp/x"])
+        .output()
+        .expect("run space-netgtw-svc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "probe flag mixed with others was accepted"
+    );
+    assert!(
+        stderr.contains("unexpected argument '--print-capabilities'"),
+        "unexpected stderr: {stderr}"
+    );
+}

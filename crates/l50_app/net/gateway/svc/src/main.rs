@@ -153,8 +153,29 @@ impl Cli {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Answer the capability probe from static build data before parsing
+    // options or starting the async runtime, telemetry, sockets or policy
+    // hydration, so a runtime that cannot start never hides the answer.
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(
+        pplx_space_net_gateway::PRINT_CAPABILITIES_FLAG,
+    )]) {
+        println!(
+            "{}",
+            pplx_space_net_gateway::capabilities_json(
+                pplx_space_net_gateway::SUPPORTED_CAPABILITIES
+            )
+        );
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build the gateway Tokio runtime")?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let config = Cli::parse().into_config()?;
     let telemetry = pplx_space_service_host::init_service_with_log_context(
         SERVICE_NAME,

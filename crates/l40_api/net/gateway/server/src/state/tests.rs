@@ -487,7 +487,15 @@ fn immediate_error_loader(error: &'static str) -> PolicyLoader {
 #[tokio::test]
 async fn typed_load_failures_clear_policy_and_preserve_diagnostics() {
     type FailureCase = (fn() -> HydrateNetworkStateError, &'static str);
-    let failures: [FailureCase; 2] = [
+    let failures: [FailureCase; 3] = [
+        (
+            || {
+                HydrateNetworkStateError::Policy(
+                    NetworkPolicyFromHostControlError::ForwardRulesUnsupported,
+                )
+            },
+            "host-control returned egress forward rules this gateway cannot enforce",
+        ),
         (
             || HydrateNetworkStateError::InvalidReference {
                 reference: "invalid".to_owned(),
