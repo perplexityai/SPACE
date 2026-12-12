@@ -1,6 +1,6 @@
 # gazelle:ignore
 
-load("//bazel:sh_test.bzl", "space_sh_test")
+load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
 
 exports_files(
     [
@@ -136,6 +136,21 @@ _EXTERNAL_SH_TESTS = {
     "test-guest-kernel-publish.sh": True,
 }
 
+_SH_TEST_SRCS = sorted(glob(["test-*.sh"]))
+
+assert_sh_test_parity(
+    srcs = _SH_TEST_SRCS,
+    data_by_src = _SH_TEST_DATA,
+    extra_maps = {
+        "_RUST_SH_TESTS": _RUST_SH_TESTS,
+        "_JQ_SH_TESTS": _JQ_SH_TESTS,
+        "_ZSTD_SH_TESTS": _ZSTD_SH_TESTS,
+        "_PYTHON_SH_TESTS": _PYTHON_SH_TESTS,
+        "_MODERATE_SH_TESTS": _MODERATE_SH_TESTS,
+        "_EXTERNAL_SH_TESTS": _EXTERNAL_SH_TESTS,
+    },
+)
+
 [
     space_sh_test(
         name = src.removesuffix(".sh").replace("-", "_"),
@@ -157,5 +172,5 @@ _EXTERNAL_SH_TESTS = {
             "no-remote",
         ] if src in _EXTERNAL_SH_TESTS else [],
     )
-    for src in sorted(glob(["test-*.sh"]))
+    for src in _SH_TEST_SRCS
 ]

@@ -1,0 +1,32 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+filegroup(
+    name = "slot_dhcp_seeds",
+    srcs = glob(["seeds/slot_dhcp/*"]),
+)
+
+space_rust_library(
+    name = "space_fuzz",
+    srcs = ["src/lib.rs"],
+    crate_name = "space_fuzz",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//crates/l20_domain/net/common:lib",
+    ],
+)
+
+space_rust_test(
+    name = "slot_dhcp_seeds_test",
+    size = "small",
+    srcs = ["tests/slot_dhcp_seeds.rs"],
+    data = [":slot_dhcp_seeds"],
+    edition = "2024",
+    env = {
+        "SLOT_DHCP_SEEDS": "$(rootpaths :slot_dhcp_seeds)",
+    },
+    deps = [
+        ":space_fuzz",
+        "//crates/l20_domain/net/common:lib",
+    ],
+)

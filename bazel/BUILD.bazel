@@ -263,3 +263,15 @@ py_test(
     ] + _PARITY_CARGO_TOMLS,
     main = "verify_suite_parity.py",
 )
+
+py_test(
+    name = "postgres_migrations_policy_test",
+    size = "small",
+    srcs = ["postgres_migrations_policy_test.py"],
+    data = ["//:postgres_migrations"],
+    env = {
+        "POSTGRES_MIGRATIONS": "$(rootpaths //:postgres_migrations)",
+    },
+    main = "postgres_migrations_policy_test.py",
+    deps = ["@pip//pglast"],
+)
