@@ -253,14 +253,16 @@ impl TemplateNetworkPolicyCache {
 
     /// Create/Adopt may lead the owner's independently reconciled Cluster policy.
     /// Refuse admission until the owner meets the hint instead of installing it.
+    /// An inheriting caller gets the owner's policy it was checked against,
+    /// which may be newer than the hint.
     pub(crate) async fn require_hint(
         &self,
         template: &str,
         hint: &EffectiveNetworkPolicy,
         inherits_template: bool,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
         if !inherits_template {
-            return Ok(());
+            return Ok(None);
         }
         let policy = self.get_or_fetch(template).await?;
         let result = require_template_policy_hint(&policy, hint);
@@ -268,7 +270,9 @@ impl TemplateNetworkPolicyCache {
             // A failed precondition must not pin a stale cache entry until TTL.
             self.invalidate(template).await;
         }
-        result.map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
+        result
+            .map(|()| Some(policy))
+            .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
     pub(super) async fn get_or_fetch_with<F, Fut>(

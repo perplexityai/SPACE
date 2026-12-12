@@ -422,17 +422,19 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
     let cache = GatewayCapabilityCache::default();
     assert!(cache.refresh(&program, supported).await);
 
-    let first = cache.claim_replacement("sandbox-a").expect("first claim");
+    let first = cache
+        .claim_replacement(&program, "sandbox-a")
+        .expect("first claim");
     assert!(
-        cache.claim_replacement("sandbox-a").is_none(),
+        cache.claim_replacement(&program, "sandbox-a").is_none(),
         "second claim, same binary"
     );
     let other = cache
-        .claim_replacement("sandbox-b")
+        .claim_replacement(&program, "sandbox-b")
         .expect("another sandbox");
     cache.release_replacement("sandbox-b", other);
     assert!(
-        cache.claim_replacement("sandbox-b").is_some(),
+        cache.claim_replacement(&program, "sandbox-b").is_some(),
         "released after a failure"
     );
 
@@ -440,13 +442,13 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
     assert!(cache.refresh(&program, supported).await);
     assert!(
-        cache.claim_replacement("sandbox-a").is_some(),
+        cache.claim_replacement(&program, "sandbox-a").is_some(),
         "claim after a new build"
     );
     // A late failure of the first replacement cannot free the newer claim.
     cache.release_replacement("sandbox-a", first);
     assert!(
-        cache.claim_replacement("sandbox-a").is_none(),
+        cache.claim_replacement(&program, "sandbox-a").is_none(),
         "the newer claim still holds"
     );
 }
@@ -457,7 +459,7 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
     let program = script(&dir, "exit 0");
     let cache = GatewayCapabilityCache::default();
     assert!(
-        cache.claim_replacement("sandbox-a").is_none(),
+        cache.claim_replacement(&program, "sandbox-a").is_none(),
         "before any probe"
     );
     assert!(
@@ -466,7 +468,7 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
             .await
     );
     assert!(
-        cache.claim_replacement("sandbox-a").is_none(),
+        cache.claim_replacement(&program, "sandbox-a").is_none(),
         "a binary without the capability"
     );
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
@@ -477,31 +479,38 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
             })
             .await
     );
-    assert!(cache.claim_replacement("sandbox-a").is_some());
+    assert!(cache.claim_replacement(&program, "sandbox-a").is_some());
 }
 
 #[tokio::test]
 async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let program = script(&dir, "exit 0");
+    // The caller runs as a spawned task, so it needs a path that outlives it.
+    let program: &'static std::path::Path = Box::leak(script(&dir, "exit 0").into_boxed_path());
     for (outcome, claim_free_afterwards) in
         [(Err("launch failed".to_owned()), true), (Ok(42), false)]
     {
         let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
         assert!(
             cache
-                .refresh(&program, |_| async {
+                .refresh(program, |_| async {
                     Some(names(&["egress_forward_rules"]))
                 })
                 .await
         );
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<Result<u32, String>>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let caller = tokio::spawn(replace_once(cache, "sandbox-a", async move {
-            let outcome = outcome_rx.await.expect("outcome");
-            let _ = done_tx.send(());
-            outcome
-        }));
+        let caller = tokio::spawn(replace_once(
+            cache,
+            program,
+            "sandbox-a",
+            async move {
+                let outcome = outcome_rx.await.expect("outcome");
+                let _ = done_tx.send(());
+                outcome
+            },
+            |work| Some(tokio::spawn(work)),
+        ));
         for _ in 0..3 {
             tokio::task::yield_now().await;
         }
@@ -513,9 +522,59 @@ async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
             .expect("the replacement outlives its caller");
         done_rx.await.expect("the replacement finished");
         assert_eq!(
-            cache.claim_replacement("sandbox-a").is_some(),
+            cache.claim_replacement(program, "sandbox-a").is_some(),
             claim_free_afterwards,
             "{outcome:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_replacement_the_drain_declines_gives_its_claim_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(&program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let replaced = replace_once(
+        cache,
+        &program,
+        "sandbox-a",
+        async { panic!("a declined replacement must not run") },
+        |_| None,
+    )
+    .await;
+    assert_eq!(replaced, None);
+    assert!(
+        cache.claim_replacement(&program, "sandbox-a").is_some(),
+        "a later check may still replace it"
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_after_the_probe_cannot_be_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let release_a = dir.path().join("release-a");
+    let release_b = dir.path().join("release-b");
+    std::fs::write(&release_a, "release a").unwrap();
+    std::fs::write(&release_b, "release b, longer").unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::os::unix::fs::symlink(&release_b, &program).unwrap();
+    let cache = GatewayCapabilityCache::default();
+    assert!(
+        cache
+            .refresh(&program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+
+    // Rolled back to A before the next check: replacing would relaunch A.
+    repoint(&program, &release_a);
+    assert!(cache.claim_replacement(&program, "sandbox-a").is_none());
 }

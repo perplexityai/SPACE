@@ -148,7 +148,18 @@ async fn template_policy_hints_are_admission_requirements_not_cache_authority() 
             hint_authority,
             true,
         );
-        let admission_error = cache.require_hint("seed", &hint, true).await.err();
+        let admission = cache.require_hint("seed", &hint, true).await;
+        // Admission returns the owner's answer, not the caller's hint.
+        if let Ok(admitted) = &admission {
+            let admitted = admitted
+                .as_ref()
+                .expect("an inheriting caller gets the owner's policy");
+            assert_eq!(
+                (admitted.generation, admitted.authority),
+                (generation, source_authority)
+            );
+        }
+        let admission_error = admission.err();
         // The hint is checked against the cached owner answer, not a new lookup.
         assert!(templates.lookups().is_empty());
         assert_eq!(admission_error.as_ref().map(|error| error.code()), expected);
