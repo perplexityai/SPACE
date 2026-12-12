@@ -7,7 +7,8 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
   source "$0.runfiles/$f" 2>/dev/null || \
   source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
   source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
-  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+  true
+f=; set -e
 # --- end runfiles.bash initialization v3 ---
 
 resolve_runfile() {
@@ -16,13 +17,16 @@ resolve_runfile() {
     printf '%s\n' "${path}"
     return 0
   fi
-  local resolved
-  resolved="$(rlocation "${path}")"
-  if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then
-    echo "gateway_traffic_runner.sh: failed to resolve runfile: ${path}" >&2
-    exit 1
+  if declare -F rlocation >/dev/null 2>&1; then
+    local resolved
+    resolved="$(rlocation "${path}")"
+    if [[ -n "${resolved}" && -e "${resolved}" ]]; then
+      printf '%s\n' "${resolved}"
+      return 0
+    fi
   fi
-  printf '%s\n' "${resolved}"
+  echo "gateway_traffic_runner.sh: failed to resolve runfile: ${path}" >&2
+  exit 1
 }
 
 mode="run"
