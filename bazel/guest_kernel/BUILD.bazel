@@ -1,0 +1,53 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Computes the exact 16-character SHA-256 input hash used by
+# templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
+# executable bit, and format: v1) without requiring git or network access.
+# local = True and no-remote preserve real POSIX executable bits (Bazel REAPI
+# marks all remote-execution inputs executable, which would alter the hash).
+genrule(
+    name = "input_hash",
+    srcs = ["//:firecracker_kernel"],
+    outs = ["input_hash.txt"],
+    cmd = """
+set -euo pipefail
+{
+    printf '%s\\n' $(SRCS) | LC_ALL=C sort -u | while IFS= read -r input; do
+        if [ -x "$${input}" ]; then mode=executable; else mode=regular; fi
+        printf '%s %s\\n' "$$(sha256sum "$${input}")" "$${mode}"
+    done
+    echo "format: v1"
+} | sha256sum | cut -c1-16 > "$@"
+""",
+    local = True,
+    tags = ["no-remote"],
+    visibility = ["//visibility:public"],
+)
+
+# Runs the read-only guest-kernel smoke verification (`ci.sh check`) against the
+# host Docker daemon and verifies parity between Bazel's `:input_hash` and
+# `templates/firecracker/kernel/ci.sh hash`. Excluded from `test:ci` via
+# `-guest-kernel` (no `manual` tag, so `bazel build //...` always checks it).
+sh_test(
+    name = "guest_kernel_smoke_test",
+    timeout = "eternal",
+    srcs = ["guest_kernel_smoke_test.sh"],
+    data = [":input_hash"],
+    env = {
+        "INPUT_HASH_RLOCATION": "$(rlocationpath :input_hash)",
+    },
+    env_inherit = [
+        "DOCKER_HOST",
+        "HOME",
+        "PATH",
+        "SPACE_CI_IMAGE_MIRROR",
+        "SPACE_GUEST_KERNEL_CI_REPOSITORY",
+        "SPACE_REPO_ROOT",
+    ],
+    tags = [
+        "guest-kernel",
+        "local",
+        "no-remote",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
