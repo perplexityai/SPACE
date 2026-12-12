@@ -2134,7 +2134,7 @@ mod k8s_store_postgres_behaviors {
         stopped_disk_selector_agrees_with_the_retention_never_prune_guard,
         restoring_retry_uses_pre_restore_snapshot_when_late_branch_publishes_artifact,
         restoring_retry_refuses_prior_placement_snapshot_after_late_branch_artifact,
-        restoring_retry_refuses_markerless_snapshot_after_late_branch_artifact,
+        restoring_retry_keeps_markerless_snapshot_after_late_branch_artifact,
         restoring_sandbox_selects_newest_ready_snapshot_after_placement_bump,
         forget_pod_tracking_keeps_restoring_with_late_branch_artifact,
         forget_pod_tracking_preserves_execution_history,
@@ -8103,7 +8103,7 @@ async fn restoring_retry_refuses_prior_placement_snapshot_after_late_branch_arti
     Ok(())
 }
 
-async fn restoring_retry_refuses_markerless_snapshot_after_late_branch_artifact(
+async fn restoring_retry_keeps_markerless_snapshot_after_late_branch_artifact(
     fixture: &PostgresStore,
 ) -> TestResult {
     // Arrange.
@@ -8142,8 +8142,12 @@ async fn restoring_retry_refuses_markerless_snapshot_after_late_branch_artifact(
         .selected_suspend_restore_storage_uri(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
         .await?;
 
-    // Assert.
-    assert_eq!(uri, None);
+    // Assert: a post-claim artifact from a failed restore branch does not hide
+    // a pre-claim markerless snapshot on retry.
+    assert_eq!(
+        uri.as_deref(),
+        Some("s3://space-test/markerless-prior?region=us-east-1")
+    );
     Ok(())
 }
 

@@ -44,6 +44,7 @@ use pplx_space_substrate::fetch_sandbox as fetch_api_sandbox;
 
 use pplx_space_substrate::{
     DbContext, PublishedLocalArtifact, SubstrateError, reject_deleting_current_local_artifact,
+    restore_claim_error,
 };
 
 mod activation_fence;
