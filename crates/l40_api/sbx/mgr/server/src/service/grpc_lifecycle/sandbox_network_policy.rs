@@ -160,12 +160,16 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
         // A policy with forward rules reaches only a gateway that enforces
-        // them. Otherwise it stays unapplied, the gateway keeps what it has,
-        // and the reply says UNSUPPORTED.
+        // them. Otherwise it stays unapplied, the gateway keeps the policy it
+        // had, and the reply says UNSUPPORTED. Without a live gateway, the one
+        // the next wake launches runs the installed binary.
         let unsupported = effective_policy.policy.has_egress_forward_rules()
-            && Self::sandbox_has_live_net_gateway(&sandbox)
-            && self.forward_rules_gate(&sandbox, true).await
-                == crate::gateway_capabilities::ForwardRulesGate::Unsupported;
+            && if Self::sandbox_has_live_net_gateway(&sandbox) {
+                self.forward_rules_gate(&sandbox, true).await
+                    == crate::gateway_capabilities::ForwardRulesGate::Unsupported
+            } else {
+                !crate::gateway_capabilities::INSTALLED_GATEWAY.installed_supports_forward_rules()
+            };
         let mut refreshed_sandbox = None;
         if unsupported {
             crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
@@ -175,6 +179,13 @@ impl SandboxManagerService {
                 SandboxEventSource::SbxManager,
                 event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
             );
+            // A synchronous caller treats success as the gateway confirming
+            // the policy, so it gets an error and rolls back.
+            if req.sync_to_gateway {
+                return Err(Status::failed_precondition(
+                    crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                ));
+            }
         } else if req.sync_to_gateway {
             // Pool-member rejection happened up front, before the DB mutation.
             if !Self::sandbox_has_live_net_gateway(&sandbox) {
@@ -362,9 +373,8 @@ impl SandboxManagerService {
 
         // The reconciler keeps the policy from each inheritor whose gateway
         // cannot enforce its forward rules. Without the capability on the
-        // installed binary, no gateway can be brought up to it.
-        let unsupported = queued_gateways > 0
-            && policy.has_egress_forward_rules()
+        // installed binary, no gateway on this node can be brought up to it.
+        let unsupported = policy.has_egress_forward_rules()
             && !crate::gateway_capabilities::INSTALLED_GATEWAY.installed_supports_forward_rules();
 
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
