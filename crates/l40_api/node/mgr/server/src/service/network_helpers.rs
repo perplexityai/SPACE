@@ -99,7 +99,22 @@ pub(super) fn network_pool_status_response(
             .memory_headroom_guest_mib_per_mib
             .map_or(0, std::num::NonZeroU64::get),
         sandbox_cgroup_total_memory_mib: sandbox_cgroup_config.total_memory_mib(config.max_slots),
+        sandbox_vcpu_capacity: None,
+        sandbox_memory_capacity_mib: None,
+        sandbox_memory_capacity_unreadable: false,
     }
+}
+
+/// Fills the node's total sandbox vCPU and memory capacity. `None` memory
+/// means node memory couldn't be read.
+pub(super) fn set_sandbox_resource_capacity(
+    response: &mut NetworkPoolStatusResponse,
+    vcpu_admission: crate::vcpu_admission::VcpuAdmissionConfig,
+    memory_capacity_mib: Option<u64>,
+) {
+    response.sandbox_vcpu_capacity = vcpu_admission.max_configured_vcpus;
+    response.sandbox_memory_capacity_mib = memory_capacity_mib;
+    response.sandbox_memory_capacity_unreadable = memory_capacity_mib.is_none();
 }
 
 pub(super) fn network_lease_from_record(record: &SlotRecord) -> Option<NetworkLease> {

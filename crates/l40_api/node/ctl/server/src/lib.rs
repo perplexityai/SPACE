@@ -67,6 +67,12 @@ use cluster_reconcile_trigger::{ClusterReconcileTrigger, trigger_request_reason}
 pub use firewall_rules::serve_firewall_wake_for_test;
 use outbound_retry::{OutboundOutcome, OutboundPass, OutboundRetry};
 
+/// Advertises node-manager's sandbox vCPU and memory capacity on the Node as
+/// extended resources beside `network-slots`. Off by default; read at startup.
+#[cfg(feature = "kubernetes")]
+const ADVERTISE_SANDBOX_RESOURCE_CAPACITY_ENV: &str =
+    "SPACE_NODECTL_ADVERTISE_SANDBOX_RESOURCE_CAPACITY";
+
 /// The group node-ctl's clients reach its production socket through.
 pub const DEFAULT_NODE_CTL_SOCKET_GROUP: &str = group_names::SPACE_NODECTLCLIENTS;
 const SERVICE_MUTEX_FILE_NAME: &str = "service.mutex";
@@ -672,6 +678,12 @@ pub async fn run(
         shutdown_token.child_token(),
         resource_status_reader.clone(),
         read_execution_inventory,
+        pplx_space_env_vars::env_flag(
+            std::env::var(ADVERTISE_SANDBOX_RESOURCE_CAPACITY_ENV)
+                .ok()
+                .as_deref(),
+            false,
+        ),
     )
     .await
     {
@@ -1773,7 +1785,7 @@ impl NodeCtlWorker {
             .read(
                 self.node_manager.clone(),
                 local_manager_request(
-                    pplx_space_node_mgr_client::proto::NetworkPoolStatusRequest {},
+                    pplx_space_node_mgr_client::proto::NetworkPoolStatusRequest::default(),
                     false,
                 ),
             )

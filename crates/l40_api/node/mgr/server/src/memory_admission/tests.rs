@@ -339,3 +339,60 @@ async fn a_configured_memory_bound_does_not_replace_live_memory_admission() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn sandbox_memory_capacity_is_total_less_reserve_whatever_is_in_use() {
+    let admission = MemoryAdmissionConfig {
+        reserve_mib: 1024,
+        ..Default::default()
+    };
+    let (_idle_root, idle) = sources(100_000, 99_000);
+    let (_busy_root, busy) = sources(100_000, 10_000);
+
+    assert_eq!(
+        admission.sandbox_memory_capacity_mib(&idle).await.unwrap(),
+        98_976
+    );
+    assert_eq!(
+        admission.sandbox_memory_capacity_mib(&busy).await.unwrap(),
+        98_976
+    );
+}
+
+#[rstest::rstest]
+#[case::unbounded(None, 98_976)]
+#[case::bound_below_capacity(Some(65_536), 65_536)]
+#[case::bound_above_capacity(Some(200_000), 98_976)]
+#[tokio::test]
+async fn sandbox_memory_capacity_is_capped_by_the_configured_memory_bound(
+    #[case] max_configured_memory_mib: Option<u64>,
+    #[case] expected_mib: u64,
+) {
+    let (_root, sources) = sources(100_000, 50_000);
+    let admission = MemoryAdmissionConfig {
+        reserve_mib: 1024,
+        max_configured_memory_mib,
+    };
+
+    assert_eq!(
+        admission
+            .sandbox_memory_capacity_mib(&sources)
+            .await
+            .unwrap(),
+        expected_mib
+    );
+}
+
+#[tokio::test]
+async fn sandbox_memory_capacity_fails_on_unreadable_meminfo() {
+    let root = tempfile::tempdir().unwrap();
+    let sources =
+        MemoryAdmissionSources::new(root.path().join("missing"), root.path().join("cgroup"));
+
+    assert!(matches!(
+        MemoryAdmissionConfig::default()
+            .sandbox_memory_capacity_mib(&sources)
+            .await,
+        Err(NodeMemoryCapacityError::Read { .. })
+    ));
+}

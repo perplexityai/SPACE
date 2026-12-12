@@ -818,7 +818,11 @@ message NodeResourceStatusResponse {
   CacheDiskStatus cache_disk = 1;
 }
 
-message NetworkPoolStatusRequest {}
+message NetworkPoolStatusRequest {
+  // Also report the sandbox_*_capacity fields, which reads node memory. Off
+  // by default so the frequent status reads stay cheap.
+  bool include_sandbox_resource_capacity = 1;
+}
 
 message CloneCapabilitiesRequest {}
 message CloneCapabilitiesResponse {
@@ -859,6 +863,20 @@ message NetworkPoolStatusResponse {
   // for a lower memory.max, which is refused whether or not the setting is
   // still set.
   uint64 sandbox_memory_headroom_guest_mib_per_mib = 20;
+  // With include_sandbox_resource_capacity: the node's total capacity for
+  // sandbox configured vCPUs, vCPU admission's max_configured_vcpus. Absent
+  // when the node's vCPUs are unbounded or not asked for. A total, not what
+  // is free: Kubernetes subtracts the requests of the pods bound to a Node
+  // from its advertised extended-resource capacity itself.
+  optional uint32 sandbox_vcpu_capacity = 21;
+  // With include_sandbox_resource_capacity: the node's total capacity for
+  // sandbox memory in MiB, MemTotal less memory admission's reserve, capped
+  // at memory admission's max_configured_memory_mib when that is set. Absent
+  // when not asked for or when node memory can't be read.
+  optional uint64 sandbox_memory_capacity_mib = 22;
+  // With include_sandbox_resource_capacity: node memory could not be read,
+  // so sandbox_memory_capacity_mib is absent.
+  bool sandbox_memory_capacity_unreadable = 23;
 }
 
 message ListNetworkLeasesRequest {}
