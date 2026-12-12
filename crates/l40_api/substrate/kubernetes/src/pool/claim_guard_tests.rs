@@ -465,17 +465,26 @@ async fn cancelled_claim_releases_deferred_lagging_and_active_slots_on_drop() ->
 }
 
 #[rstest]
-#[case::reflector_lag(
+#[case::reflector_lag_apiserver_still_pending(
     true,
     Some(test_pod("space-sbx-adm-g1", "uid-adm", Some("Pending"), None, false)),
+    Some(test_pod("space-sbx-adm-g1", "uid-adm", Some("Pending"), None, false)),
     StatusCode::INTERNAL_SERVER_ERROR,
-    0
+    1
 )]
-#[case::degraded_fallback_429(false, None, StatusCode::TOO_MANY_REQUESTS, 1)]
+#[case::reflector_lag_apiserver_429(
+    true,
+    Some(test_pod("space-sbx-adm-g1", "uid-adm", Some("Pending"), None, false)),
+    None,
+    StatusCode::TOO_MANY_REQUESTS,
+    1
+)]
+#[case::degraded_fallback_429(false, None, None, StatusCode::TOO_MANY_REQUESTS, 1)]
 #[tokio::test(flavor = "current_thread")]
 async fn admitted_lookup_returns_transient_without_invalidating_slot(
     #[case] watch_healthy: bool,
     #[case] cached_pod: Option<Pod>,
+    #[case] apiserver_pod: Option<Pod>,
     #[case] fallback_status: StatusCode,
     #[case] expected_gets: usize,
 ) -> TestResult {
@@ -495,7 +504,10 @@ async fn admitted_lookup_returns_transient_without_invalidating_slot(
     .execute(&db.pool)
     .await?;
 
-    let (client, log) = scripted_kube_client(move |_req| kube_status(fallback_status, "transient"));
+    let (client, log) = scripted_kube_client(move |_req| match apiserver_pod.as_ref() {
+        Some(pod) => pod_reply(pod),
+        None => kube_status(fallback_status, "transient"),
+    });
     let (mut substrate, _feed) = substrate_with_pod_cache_feed(
         db.pool.clone(),
         client,
@@ -530,6 +542,71 @@ async fn admitted_lookup_returns_transient_without_invalidating_slot(
     .await?;
     assert_eq!(state, PoolSlotState::Claimed.as_str());
     assert_eq!(stored_claim_id, Some(claim_id));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admitted_lookup_verifies_lagging_pending_pod_against_apiserver_and_adopts() -> TestResult {
+    let db = pg_test_db().await?;
+    let seed = PoolTestSeed::create(&db.pool).await?;
+    let (slot_id, sandbox_id) = seed
+        .insert_ready_slot(&db.pool, "space-sbx-adm-g1", "uid-adm", "10.90.0.15", -30)
+        .await?;
+    let claim_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET state = 'claimed', claim_id = $2, claimed_at = NOW()
+         WHERE id = $1"
+    ))
+    .bind(slot_id)
+    .bind(claim_id)
+    .execute(&db.pool)
+    .await?;
+
+    let ready_pod = test_pod(
+        "space-sbx-adm-g1",
+        "uid-adm",
+        Some("Running"),
+        Some("10.90.0.15"),
+        false,
+    );
+    let (client, log) = scripted_kube_client(move |_req| pod_reply(&ready_pod));
+    let (mut substrate, _feed) = substrate_with_pod_cache_feed(
+        db.pool.clone(),
+        client,
+        9090,
+        vec![test_pod(
+            "space-sbx-adm-g1",
+            "uid-adm",
+            Some("Pending"),
+            None,
+            false,
+        )],
+        true,
+    );
+    substrate.budgets.reflector_wait = Duration::from_millis(5);
+
+    let actor = seed.actor("admitted-adopt@example.com")?;
+    let env = BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    let policy = NetworkPolicyV1::default();
+    let lookup = substrate
+        .lookup_admitted_pooled_execution(
+            &seed.request(&actor, &env, &auto_lifecycle, &policy),
+            AdmittedPoolClaim {
+                claim_id,
+                pool_slot_id: slot_id,
+            },
+            sandbox_id,
+        )
+        .await?;
+    let AdmittedPoolClaimLookup::Adoptable { claim, .. } = lookup else {
+        panic!("expected Adoptable after apiserver verification");
+    };
+    assert_eq!(claim.sandbox_id, sandbox_id);
+    assert_eq!(claim.claim_id, claim_id);
+    assert_eq!(log.lock().unwrap().len(), 1);
 
     Ok(())
 }

@@ -49,29 +49,55 @@ pub(crate) fn pooled_claim_pod_cache_is_authoritative(
 }
 
 impl KubernetesSubstrate {
-    /// Observe a claimed warm-pool pod with reflector catch-up and a bounded
-    /// degraded-reflector `GET` fallback.
+    /// Observe an admitted warm-pool pod with reflector catch-up and a bounded
+    /// apiserver `GET` verification fallback.
     ///
-    /// Uses [`CacheTrustPolicy::SettledOrHealthyWatch`] so a pod that died
-    /// during a watch disconnect is verified via `GET` rather than adopted
-    /// from stale cache. When a healthy reflector still holds a pre-`Running`
-    /// snapshot of the claimed pod's UID after `budgets.reflector_wait`,
-    /// returns [`PooledClaimPodObservation::ReflectorLagging`] without issuing
-    /// an apiserver `GET` so callers release or retry the slot rather than
-    /// retiring healthy warm capacity on reflector lag.
+    /// Unlike a speculative multi-slot claim scan, an admitted lookup targets
+    /// one already-reserved slot and cannot advance to another candidate
+    /// without retiring it. After waiting up to `budgets.reflector_wait` for
+    /// the reflector to catch up, a still-lagging pre-`Running` snapshot falls
+    /// through to one bounded, coalesced apiserver `GET` so a wedged reflector
+    /// does not spin on `Transient` until stale-claim reaping. If the
+    /// apiserver also reports a pre-`Running` snapshot, returns
+    /// [`PooledClaimPodObservation::ReflectorLagging`] so the caller retries
+    /// without invalidating the slot.
     pub(crate) async fn read_pooled_claim_pod(
         &self,
         claim: &PooledExecutionClaim,
         error_context: &str,
     ) -> Result<PooledClaimPodObservation, SubstrateError> {
         let mut waited_for_reflector = false;
-        self.read_pooled_claim_pod_with_wait(
-            claim,
-            self.budgets.reflector_wait,
-            &mut waited_for_reflector,
-            error_context,
-        )
-        .await
+        match self
+            .read_pooled_claim_pod_with_wait(
+                claim,
+                self.budgets.reflector_wait,
+                &mut waited_for_reflector,
+                error_context,
+            )
+            .await?
+        {
+            PooledClaimPodObservation::Observed(pod) => {
+                Ok(PooledClaimPodObservation::Observed(pod))
+            }
+            PooledClaimPodObservation::ReflectorLagging => {
+                crate::metrics::sandbox::api::read_sandbox_pod_outcome("get_fallback");
+                let pod = self
+                    .fetch_sandbox_pod_bounded(
+                        &claim.pod_name,
+                        claim.pod_uid.as_ref().map(PodUid::as_str),
+                        CacheTrustPolicy::SettledOnly,
+                        error_context,
+                    )
+                    .await?;
+                if pod
+                    .as_deref()
+                    .is_some_and(|view| pooled_claim_pod_reflector_lagging(claim, view))
+                {
+                    return Ok(PooledClaimPodObservation::ReflectorLagging);
+                }
+                Ok(PooledClaimPodObservation::Observed(pod))
+            }
+        }
     }
 
     pub(crate) async fn read_pooled_claim_pod_with_wait(

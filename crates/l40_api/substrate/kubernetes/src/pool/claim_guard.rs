@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::invalidate_claimed_pool_slot;
 
+const INLINE_DEFERRED_RELEASE_BUDGET: Duration = Duration::from_millis(250);
 const DROP_RELEASE_BUDGET: Duration = Duration::from_secs(5);
 const DROP_RELEASE_RETRY_DELAYS: [Duration; 3] = [
     Duration::ZERO,
@@ -96,17 +97,26 @@ impl PoolClaimCancelGuard {
     }
 
     pub(crate) async fn release_deferred_lagging(&mut self) -> Option<ControllerError> {
+        if self.deferred_lagging_claims.is_empty() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + INLINE_DEFERRED_RELEASE_BUDGET;
         let mut first_release_err = None;
         let mut idx = 0;
         while let Some(claim) = self.deferred_lagging_claims.get(idx) {
             let claim_id = claim.claim_id;
             let sandbox_id = claim.sandbox_id;
             let pod_name = claim.pod_name.clone();
-            match release_lagging_claimed_pool_slot_by_ids(&self.pool, claim_id, sandbox_id).await {
-                Ok(()) => {
+            match tokio::time::timeout_at(
+                deadline,
+                release_lagging_claimed_pool_slot_by_ids(&self.pool, claim_id, sandbox_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
                     self.deferred_lagging_claims.remove(idx);
                 }
-                Err(release_err) => {
+                Ok(Err(release_err)) => {
                     tracing::warn!(
                         claim_id = %claim_id,
                         sandbox_id = %sandbox_id,
@@ -118,6 +128,21 @@ impl PoolClaimCancelGuard {
                         first_release_err = Some(release_err);
                     }
                     idx += 1;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        claim_id = %claim_id,
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        remaining = self.deferred_lagging_claims.len() - idx,
+                        "inline release of deferred reflector-lagging warm-pool claims exceeded budget; handing remaining claims to background drop retry"
+                    );
+                    if first_release_err.is_none() {
+                        first_release_err = Some(ControllerError::internal(
+                            "inline deferred warm-pool claim release budget exhausted",
+                        ));
+                    }
+                    break;
                 }
             }
         }
