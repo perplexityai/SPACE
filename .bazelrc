@@ -5,10 +5,11 @@ common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
 
-# Default shadow CI test filter: exclude tests requiring external services
-# (Postgres/Redis), host privilege, or external host tools, while keeping
-# every target visible to `bazel build //...` without `manual` tags.
-test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis
+# Default shadow CI test filter: exclude tests requiring host privilege or
+# external host tools, while keeping every target visible to `bazel build //...`
+# without `manual` tags. Postgres- and Redis-backed tests run hermetically via
+# `rules_itest` (`//bazel/itest`).
+test:ci --test_tag_filters=-external,-privileged
 
 # Run Clippy automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -24,25 +25,17 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
 
-# Local (non-sandboxed) service-backed and privileged Rust test suites matching
+# Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` and `common-ci.yml`.
 test:local --strategy=TestRunner=local
 test:local --test_arg=--include-ignored
 test:local --test_env=AWS_EC2_METADATA_DISABLED=true
-test:local --test_env=SPACE_CI_REQUIRE_TEST_DEPS=1
-test:local --test_env=NEXTEST=1
 test:local --test_env=SPACE_CI_REQUIRE_TEST_PRIVILEGE
 test:local --test_env=SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS
 test:local --test_env=SPACE_TEST_BTRFS_DIR
 test:local --test_env=SPACE_NOCOW_TEST_BTRFS_DIR
 test:local --test_env=SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR
 test:local --test_env=SPACE_TEST_DISK_TMPDIR
-test:local --test_env=SPACE_TEST_POSTGRES_URL
-test:local --test_env=SPACE_TEST_POSTGRES_ADMIN_URL
-test:local --test_env=SPACE_TEST_BARE_POSTGRES_ADMIN_URL
-test:local --test_env=SPACE_TEST_POSTGRES_RAW_URL
-test:local --test_env=SPACE_TEST_POSTGRES_BARE_URL
-test:local --test_env=SPACE_TEST_REDIS_URL
 test:local --test_env=DOCKER_HOST
 
 import %workspace%/tools/buildbuddy.bazelrc

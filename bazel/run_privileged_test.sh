@@ -17,6 +17,13 @@ chmod 0755 "${tmp_dir}"
 staged_bin="${tmp_dir}/$(basename "${test_bin}")"
 cp -L "${test_bin}" "${staged_bin}"
 chmod 0755 "${staged_bin}"
+test_bin_abs="$(cd "$(dirname "${test_bin}")" && pwd)/$(basename "${test_bin}")"
+if [[ -d "${test_bin_abs}.runfiles" ]]; then
+  ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+fi
+if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
+  ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+fi
 
 if [[ "${test_bin}" == "crates/l40_api/sbx/mgr/server/unit_test" || "${test_bin}" == *"/crates/l40_api/sbx/mgr/server/unit_test" ]]; then
   # Only run the privileged test clauses from `.config/nextest.toml` as root:

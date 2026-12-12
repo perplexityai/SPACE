@@ -1,10 +1,12 @@
 """SPACE Rust compilation macros with per-target error policy checks."""
 
+load("@rules_itest//:itest.bzl", _service_test = "service_test")
 load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
 load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+load("@rules_shell//shell:sh_test.bzl", _sh_test = "sh_test")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
@@ -217,9 +219,74 @@ def space_rust_binary(name, **kwargs):
     _register_crate_sources()
     _space_rust_binary(name = name, **kwargs)
 
+def _service_backed_rust_test(name, needs_pg, needs_redis, **kwargs):
+    tags = list(kwargs.get("tags") or [])
+    raw_name = "_" + name + "_raw"
+    wrapper_name = "_" + name + "_wrapper"
+
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["tags"] = tags + ["manual"]
+    raw_kwargs["visibility"] = ["//visibility:private"]
+    _space_rust_test(name = raw_name, **raw_kwargs)
+
+    _sh_test(
+        name = wrapper_name,
+        srcs = ["//bazel/itest:service_test_wrapper.sh"],
+        data = [":" + raw_name],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    services = []
+    itest_env = dict(kwargs.get("env") or {})
+    if needs_pg:
+        services.append("//bazel/itest:postgres_setup")
+        itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
+        if native.package_name() == "crates/l30_storage/db/migrate":
+            services.append("//bazel/itest:bare_postgres")
+            itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
+    if needs_redis:
+        services.append("//bazel/itest:redis")
+        itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
+
+    user_args = list(kwargs.get("args") or [])
+    user_data = kwargs.get("data")
+    service_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+
+    service_kwargs = {
+        "size": kwargs.get("size") or "medium",
+    }
+    for attr_name in ("timeout", "flaky", "shard_count", "visibility"):
+        if attr_name in kwargs and kwargs[attr_name] != None:
+            service_kwargs[attr_name] = kwargs[attr_name]
+
+    _service_test(
+        name = name,
+        test = ":" + wrapper_name,
+        services = services,
+        data = service_data,
+        args = ["$(rootpath :" + raw_name + ")"] + user_args,
+        env = _prefix_manifest_dir(itest_env),
+        tags = tags,
+        **service_kwargs
+    )
+
 def space_rust_test(name, **kwargs):
+    """Declares a Rust test target, wrapping service-backed tests with rules_itest.
+
+    Args:
+      name: Name of the test target.
+      **kwargs: Additional attributes forwarded to `rust_test` and, for
+        `service-postgres` / `service-redis` targets, the outer `service_test`.
+    """
     _register_crate_sources()
-    _space_rust_test(name = name, **kwargs)
+    tags = list(kwargs.get("tags") or [])
+    needs_pg = "service-postgres" in tags
+    needs_redis = "service-redis" in tags
+    if not needs_pg and not needs_redis:
+        _space_rust_test(name = name, **kwargs)
+        return
+    _service_backed_rust_test(name, needs_pg, needs_redis, **kwargs)
 
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
 # rule, so it cannot supply inherit_attrs to a symbolic macro.

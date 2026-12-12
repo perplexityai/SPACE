@@ -193,18 +193,17 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  service-and-privileged-rust:
-    name: Bazel shadow privileged & service-backed Rust tests
+  privileged-rust:
+    name: Bazel shadow privileged Rust tests
     needs: bazel
     if: ${{ needs.bazel.outputs.bazel_build_succeeded == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-blocking during the Bazel shadow CI rollout while verifying privileged
-    # and service-backed Rust test parity; remove once Bazel replaces legacy CI.
+    # Rust test parity; remove once Bazel replaces legacy CI.
     continue-on-error: true
     env:
       BB_READ_ONLY: "1"
-      SPACE_CI_TEST_SERVICES_OWNER: bazel-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,72 +216,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends btrfs-progs nftables
           sudo mkdir -p /space
-      - name: Start Postgres and Redis test services
-        id: test-services
-        shell: bash
-        run: |
-          set -euo pipefail
-          services="$(bash ci/scripts/ci-test-services.sh start space-ci-tests "${SPACE_CI_TEST_SERVICES_OWNER}")"
-          while IFS= read -r line; do
-            [[ -n "$line" ]] || continue
-            export "${line?}"
-          done <<< "${services}"
-
-          pg_admin_url="postgres://postgres@${SPACE_NEXTEST_POSTGRES_ADDRESS}/postgres?sslmode=disable"
-          redis_url="redis://${SPACE_NEXTEST_REDIS_ADDRESS}"
-
-          # Start a dedicated bare Postgres instance on the same network for
-          # db/migrate execution-record view tests, labeled with the same owner
-          # so ci-test-services.sh logs/stop cleans it up automatically.
-          source ci/scripts/lib/test-deps.sh
-          bare_name="space-ci-test-postgres-bare"
-          space_start_test_postgres \
-            --name "${bare_name}" \
-            --label "space.ci.test-services=${SPACE_CI_TEST_SERVICES_OWNER}" \
-            --network space-ci-tests >/dev/null
-          space_wait_for_test_postgres "${bare_name}"
-          bare_ip="$(docker inspect --format '{{(index .NetworkSettings.Networks "space-ci-tests").IPAddress}}' "${bare_name}")"
-          bare_pg_admin_url="postgres://postgres@${bare_ip}:5432/postgres?sslmode=disable"
-
-          # Initialize the migrated template database on the primary Postgres server
-          # using the BuildBuddy RBE-cached setup binary.
-          bazel run //crates/test_support/db/test/fixtures:space-nextest-postgres-setup -- "${pg_admin_url}"
-
-          {
-            echo "pg_admin_url=${pg_admin_url}"
-            echo "bare_pg_admin_url=${bare_pg_admin_url}"
-            echo "redis_url=${redis_url}"
-          } >> "${GITHUB_OUTPUT}"
-      - name: Run service-backed Rust tests
-        shell: bash
-        env:
-          SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
-          SPACE_TEST_BARE_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.bare_pg_admin_url }}
-          SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
-        run: |
-          set -euo pipefail
-          bazel test \
-            --config=local \
-            --test_tag_filters=-privileged \
-            --local_test_jobs=2 \
-            --test_arg=--test-threads=2 \
-            --test_output=errors \
-            //bazel:postgres_backed_rust_tests \
-            //bazel:redis_backed_rust_tests
       - name: Run privileged Rust tests
-        if: ${{ always() && !cancelled() && steps.test-services.outcome == 'success' }}
         shell: bash
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
-          SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
-          SPACE_TEST_BARE_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.bare_pg_admin_url }}
-          SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
         run: |
           set -euo pipefail
           mkdir -p "${PWD}/target/test-disk-tmp"
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_TEST_POSTGRES_ADMIN_URL,SPACE_TEST_BARE_POSTGRES_ADMIN_URL,SPACE_TEST_REDIS_URL,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
           sudo --preserve-env="${preserve_vars}" \
             SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
@@ -294,11 +237,3 @@ jobs:
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
                 //bazel:privileged_rust_tests
-      - name: Stop test services
-        if: always()
-        shell: bash
-        run: |
-          echo "::group::Test service logs"
-          bash ci/scripts/ci-test-services.sh logs "${SPACE_CI_TEST_SERVICES_OWNER}"
-          echo "::endgroup::"
-          bash ci/scripts/ci-test-services.sh stop "${SPACE_CI_TEST_SERVICES_OWNER}"
