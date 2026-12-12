@@ -733,3 +733,300 @@ async fn reflector_ready_retains_writer_failure_for_current_and_late_waiters() {
     );
     assert!(!ready.is_ready());
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn bounded_pod_watch_stream_bounds_list_and_watch_open_and_gates_init_done() {
+    use crate::test_fixtures::{KubeReply, kube_status, scripted_kube_client};
+    use axum::http::StatusCode;
+    use std::sync::Mutex;
+
+    let empty_list = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "metadata": { "resourceVersion": "42" },
+        "items": []
+    });
+
+    enum FaultCase {
+        HungList,
+        HungListBody,
+        HungWatchOpen,
+        WatchOpenServerError,
+    }
+
+    for (name, case, expected_elapsed, expected_requests) in [
+        ("hung_list", FaultCase::HungList, POD_LIST_TIMEOUT, 1),
+        (
+            "hung_list_body",
+            FaultCase::HungListBody,
+            POD_LIST_TIMEOUT,
+            1,
+        ),
+        (
+            "hung_watch_open",
+            FaultCase::HungWatchOpen,
+            POD_WATCH_OPEN_TIMEOUT,
+            2,
+        ),
+        (
+            "watch_open_500",
+            FaultCase::WatchOpenServerError,
+            Duration::ZERO,
+            2,
+        ),
+    ] {
+        let (_stalled_body_tx, stalled_body_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stalled_body_rx = Mutex::new(Some(stalled_body_rx));
+        let list_json = empty_list.clone();
+        let (client, log) = scripted_kube_client(move |req| {
+            let is_watch = req
+                .query
+                .as_deref()
+                .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+            match (&case, is_watch) {
+                (FaultCase::HungList, false) | (FaultCase::HungWatchOpen, true) => KubeReply::Hang,
+                (FaultCase::HungListBody, false) => KubeReply::WatchStream(
+                    stalled_body_rx
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("single stalled list body expected"),
+                ),
+                (FaultCase::WatchOpenServerError, true) => {
+                    kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                }
+                _ => KubeReply::Json(StatusCode::OK, list_json.clone()),
+            }
+        });
+        let mut bounded = bounded_pod_watch_stream(client, TEST_NS);
+        assert!(
+            matches!(bounded.next().await, Some(Ok(watcher::Event::Init))),
+            "{name}: expected Event::Init before fault"
+        );
+        let t0 = Instant::now();
+        let outcome = bounded.next().await;
+        match name {
+            "hung_list" | "hung_list_body" => assert!(
+                matches!(outcome, Some(Err(watcher::Error::InitialListFailed(_)))),
+                "{name}: expected InitialListFailed, got {outcome:?}"
+            ),
+            "hung_watch_open" => assert!(
+                matches!(outcome, Some(Err(watcher::Error::WatchStartFailed(_)))),
+                "{name}: expected WatchStartFailed (and no premature InitDone), got {outcome:?}"
+            ),
+            _ => assert!(
+                matches!(outcome, Some(Err(watcher::Error::WatchFailed(_)))),
+                "{name}: expected WatchFailed (and no premature InitDone), got {outcome:?}"
+            ),
+        }
+        assert_eq!(
+            t0.elapsed(),
+            expected_elapsed,
+            "{name}: unexpected elapsed time"
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            expected_requests,
+            "{name}: unexpected request count"
+        );
+    }
+
+    // Healthy LIST + 200 OK idle watch stream releases InitDone immediately on headers.
+    let (watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
+    let watch_rx = Mutex::new(Some(watch_rx));
+    let list_json = empty_list.clone();
+    let (client, _log) = scripted_kube_client(move |req| {
+        let is_watch = req
+            .query
+            .as_deref()
+            .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+        if is_watch {
+            KubeReply::WatchStream(
+                watch_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("single watch open expected"),
+            )
+        } else {
+            KubeReply::Json(StatusCode::OK, list_json.clone())
+        }
+    });
+    let mut bounded = bounded_pod_watch_stream(client, TEST_NS);
+    assert!(matches!(
+        bounded.next().await,
+        Some(Ok(watcher::Event::Init))
+    ));
+    let t0 = Instant::now();
+    assert!(matches!(
+        bounded.next().await,
+        Some(Ok(watcher::Event::InitDone))
+    ));
+    assert_eq!(t0.elapsed(), Duration::ZERO);
+    watch_tx
+        .send(serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "pod-after-open",
+                    "namespace": TEST_NS,
+                    "resourceVersion": "43"
+                }
+            }
+        }))
+        .unwrap();
+    match bounded.next().await {
+        Some(Ok(watcher::Event::Apply(pod))) => assert_eq!(pod.name(), "pod-after-open"),
+        other => panic!("expected Apply(pod-after-open), got {other:?}"),
+    }
+    drop(watch_tx);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_across_slow_lists() {
+    use futures_util::stream;
+    use kube::runtime::watcher::Event;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+
+    let ev = sandbox_pod_view::sandbox_pod_view_event;
+    let watch_err = || watcher::Error::WatchFailed(kube::Error::LinesCodecMaxLineLengthExceeded);
+
+    // Fault on stream 0 marks watch unhealthy immediately before backoff sleep,
+    // then stream 1 starts fresh and must complete a full relist before healthy again.
+    let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
+    let client_live = indexes.client_pods;
+    let (events, publisher) = PodEvents::new();
+    let mut rx = events.subscribe();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let mid_untrusted = Arc::new(AtomicBool::new(false));
+    let gen_before_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (builds_cl, mid_cl, live_cl, gen_cl) = (
+        Arc::clone(&builds),
+        Arc::clone(&mid_untrusted),
+        client_live.clone(),
+        Arc::clone(&gen_before_err),
+    );
+    let sp = move |n| ev(Event::InitApply(slot_pod(n, "node-a", 1)));
+    let relisting = relisting_pod_stream_with(move || {
+        let idx = builds_cl.fetch_add(1, Ordering::AcqRel);
+        let (live, mid, gen_slot) = (live_cl.clone(), Arc::clone(&mid_cl), Arc::clone(&gen_cl));
+        let mut step = 0usize;
+        stream::poll_fn(move |_cx| {
+            let cur = step;
+            step += 1;
+            match (idx, cur) {
+                (0, 0) => Poll::Ready(Some(Ok(ev(Event::Init)))),
+                (0, 1) => Poll::Ready(Some(Ok(sp("stale-before-err")))),
+                (0, 2) => Poll::Ready(Some(Ok(ev(Event::InitDone)))),
+                (0, 3) => {
+                    let g = live
+                        .healthy_watch_generation(true)
+                        .expect("watch must be healthy after initial InitDone");
+                    gen_slot.store(g, Ordering::Release);
+                    Poll::Ready(Some(Err(watch_err())))
+                }
+                (1, 0) => {
+                    assert_eq!(live.healthy_watch_generation(true), None);
+                    mid.store(true, Ordering::Release);
+                    Poll::Ready(Some(Ok(ev(Event::Init))))
+                }
+                (1, 1) => Poll::Ready(Some(Ok(sp("fresh-after-relist")))),
+                (1, 2) => Poll::Ready(Some(Ok(ev(Event::InitDone)))),
+                _ => Poll::Pending,
+            }
+        })
+        .boxed()
+    });
+
+    let ready = ReflectorReady::new();
+    let ready_cl = ready.clone();
+    let shutdown = CancellationToken::new();
+    let driver = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            reflect_sandbox_pods(
+                relisting, None, writer, &ready_cl, publisher, TEST_NS, shutdown,
+            )
+            .await;
+        }
+    });
+    assert_eq!(rx.recv().await.unwrap(), PodEventSignal::Relisted);
+    assert_eq!(rx.recv().await.unwrap(), PodEventSignal::CacheDegraded);
+    assert_eq!(rx.recv().await.unwrap(), PodEventSignal::Relisted);
+    assert!(ready.is_ready() && mid_untrusted.load(Ordering::Acquire));
+    assert_eq!(builds.load(Ordering::Acquire), 2);
+    assert_ne!(
+        gen_before_err.load(Ordering::Acquire),
+        client_live.healthy_watch_generation(true).unwrap()
+    );
+    assert_eq!(
+        store.state().iter().map(|p| p.name()).collect::<Vec<_>>(),
+        ["fresh-after-relist"]
+    );
+    driver.abort();
+    let _ = driver.await;
+
+    // WatchTerminationGuard flips watch health to degraded on task abort even
+    // after ReflectorReady latched Ready.
+    assert_eq!(client_live.healthy_watch_generation(true), None);
+    assert!(client_live.is_watch_failing());
+    assert_eq!(rx.try_recv().unwrap(), PodEventSignal::CacheDegraded);
+
+    // Slow 121s LIST + immediate WATCH error retains exponential backoff across 755s.
+    let flap_n = Arc::new(AtomicUsize::new(0));
+    let flap_cl = Arc::clone(&flap_n);
+    let mut flapping = relisting_pod_stream_with(move || {
+        flap_cl.fetch_add(1, Ordering::AcqRel);
+        futures_util::stream::once(async move {
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            Ok(ev(Event::Init))
+        })
+        .chain(stream::iter([Ok(ev(Event::InitDone)), Err(watch_err())]))
+        .boxed()
+    });
+    let drained = tokio::time::timeout(Duration::from_secs(755), async {
+        while flapping.next().await.is_some() {}
+    })
+    .await;
+    assert!(drained.is_err());
+    assert_eq!(flap_n.load(Ordering::Acquire), 6);
+
+    // Unexpected None from inner watch stream immediately flips watch_failing before backoff sleep.
+    let (_eof_store, eof_idx, eof_writer) = sandbox_pod_view::sandbox_pod_cache();
+    let (eof_events, eof_pub) = PodEvents::new();
+    let mut eof_rx = eof_events.subscribe();
+    let eof_n = Arc::new(AtomicUsize::new(0));
+    let eof_stream = relisting_pod_stream_with(move || {
+        if eof_n.fetch_add(1, Ordering::AcqRel) == 0 {
+            stream::iter([Ok(ev(Event::Init)), Ok(ev(Event::InitDone))]).boxed()
+        } else {
+            stream::pending().boxed()
+        }
+    });
+    let eof_ready = ReflectorReady::new();
+    let eof_shutdown = CancellationToken::new();
+    let eof_driver = tokio::spawn({
+        let eof_ready = eof_ready.clone();
+        let eof_shutdown = eof_shutdown.clone();
+        async move {
+            reflect_sandbox_pods(
+                eof_stream,
+                None,
+                eof_writer,
+                &eof_ready,
+                eof_pub,
+                TEST_NS,
+                eof_shutdown,
+            )
+            .await;
+        }
+    });
+    assert_eq!(eof_rx.recv().await.unwrap(), PodEventSignal::Relisted);
+    assert_eq!(eof_rx.recv().await.unwrap(), PodEventSignal::CacheDegraded);
+    assert_eq!(eof_idx.client_pods.healthy_watch_generation(true), None);
+    eof_shutdown.cancel();
+    eof_driver.await.unwrap();
+}

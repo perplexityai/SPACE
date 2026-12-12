@@ -1,18 +1,25 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client,
     api::{ListParams, ObjectList},
     runtime::{
-        WatchStreamExt,
         reflector::{ObjectRef, Store},
         watcher::{self, Config as WatcherConfig},
     },
 };
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{Notify, broadcast, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -555,13 +562,9 @@ pub fn start(
     PodEvents,
     ReflectorReady,
 ) {
-    let pods: Api<Pod> = Api::namespaced(client, &namespace);
-    let reconfirm_pods = pods.clone();
-    let cfg = WatcherConfig::default().labels(SANDBOX_POD_LABEL_SELECTOR);
+    let reconfirm_pods: Api<Pod> = Api::namespaced(client.clone(), &namespace);
     let (store, indexes, writer) = sandbox_pod_view::sandbox_pod_cache();
-    let stream = watcher::watcher(pods, cfg)
-        .map_ok(sandbox_pod_view::sandbox_pod_view_event)
-        .default_backoff();
+    let stream = relisting_pod_stream(client, namespace.clone());
     let (events, publisher) = PodEvents::new();
     let watch_shutdown = CancellationToken::new();
     let (ready, ready_for_task) =
@@ -570,7 +573,7 @@ pub fn start(
     let log_namespace = namespace;
     tokio::spawn(async move {
         reflect_sandbox_pods(
-            stream.boxed(),
+            stream,
             Some(reconfirm_pods),
             writer,
             &ready_for_task,
@@ -584,12 +587,260 @@ pub fn start(
     (store, indexes, events, ready)
 }
 
-struct ReadinessDropGuard<'a> {
+type PodWatchStream = futures_util::stream::BoxStream<
+    'static,
+    Result<watcher::Event<SandboxPodView>, watcher::Error>,
+>;
+
+const POD_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+const POD_WATCH_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const POD_WATCH_SERVER_TIMEOUT: Duration = Duration::from_secs(290);
+const WATCH_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
+
+struct ReflectorBackoff {
+    current: Duration,
+}
+
+impl ReflectorBackoff {
+    const INITIAL: Duration = Duration::from_millis(800);
+    const MAX: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self {
+            current: Self::INITIAL,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.current = Self::INITIAL;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let base = self.current;
+        self.current = self.current.saturating_mul(2).min(Self::MAX);
+        base.mul_f64(0.85 + rand::random::<f64>() * 0.3)
+            .min(Self::MAX)
+    }
+}
+
+struct BoundedPodWatchService {
+    client: Client,
+    watch_opened: Arc<(AtomicBool, Notify)>,
+}
+
+impl tonic::codegen::Service<axum::http::Request<kube::client::Body>> for BoundedPodWatchService {
+    type Response = axum::http::Response<kube::client::Body>;
+    type Error = kube::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: axum::http::Request<kube::client::Body>) -> Self::Future {
+        let client = self.client.clone();
+        let opened = Arc::clone(&self.watch_opened);
+        let is_watch = req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+        let budget = if is_watch {
+            opened.0.store(false, Ordering::Release);
+            POD_WATCH_OPEN_TIMEOUT
+        } else {
+            POD_LIST_TIMEOUT
+        };
+        Box::pin(async move {
+            let fut = async move {
+                let resp = client.send(req).await?;
+                if is_watch {
+                    if resp.status().is_success() {
+                        opened.0.store(true, Ordering::Release);
+                        opened.1.notify_waiters();
+                    }
+                    Ok(resp)
+                } else {
+                    let (parts, body) = resp.into_parts();
+                    let bytes = body.collect_bytes().await?;
+                    Ok(axum::http::Response::from_parts(
+                        parts,
+                        kube::client::Body::from(bytes),
+                    ))
+                }
+            };
+            match timeout(budget, fut).await {
+                Ok(result) => result,
+                Err(_) => Err(kube::Error::Service(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sandbox pod reflector request timed out",
+                )))),
+            }
+        })
+    }
+}
+
+/// Paginated `LIST` + bookmarked `WATCH` stream over `kube::runtime::watcher`
+/// that bounds `LIST` calls (`60s`) and `WATCH` response-header opens (`15s`),
+/// holding `Event::InitDone` until the initial `watch=true` stream responds
+/// with `2xx` headers so a half-open watch never marks `healthy_watch_generation`
+/// healthy.
+fn bounded_pod_watch_stream(client: Client, namespace: &str) -> PodWatchStream {
+    let watch_opened = Arc::new((AtomicBool::new(false), Notify::new()));
+    let svc = BoundedPodWatchService {
+        client,
+        watch_opened: Arc::clone(&watch_opened),
+    };
+    let pods: Api<Pod> = Api::namespaced(Client::new(svc, namespace), namespace);
+    let server_timeout_secs =
+        u32::try_from(POD_WATCH_SERVER_TIMEOUT.as_secs()).expect("watch server timeout fits u32");
+    let cfg = WatcherConfig::default()
+        .labels(SANDBOX_POD_LABEL_SELECTOR)
+        .timeout(server_timeout_secs);
+    let inner = watcher::watcher(pods, cfg)
+        .map(|res| res.map(sandbox_pod_view::sandbox_pod_view_event))
+        .boxed();
+
+    futures_util::stream::unfold(
+        (inner, watch_opened, None),
+        |(mut inner, watch_opened, mut queued)| async move {
+            if let Some(ev) = queued.take() {
+                return Some((Ok(ev), (inner, watch_opened, None)));
+            }
+            match inner.next().await {
+                Some(Ok(watcher::Event::InitDone)) => {
+                    watch_opened.0.store(false, Ordering::Release);
+                    let res = loop {
+                        let notified = watch_opened.1.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if watch_opened.0.swap(false, Ordering::AcqRel) {
+                            break Some((Ok(watcher::Event::InitDone), None));
+                        }
+                        tokio::select! {
+                            biased;
+                            item = inner.next() => break match item {
+                                Some(Ok(ev)) => Some((Ok(watcher::Event::InitDone), Some(ev))),
+                                Some(Err(err)) => Some((Err(err), None)),
+                                None => None,
+                            },
+                            () = &mut notified => {}
+                        }
+                    };
+                    res.map(|(out, next_q)| (out, (inner, watch_opened, next_q)))
+                }
+                Some(other) => Some((other, (inner, watch_opened, None))),
+                None => None,
+            }
+        },
+    )
+    .boxed()
+}
+
+/// Wraps [`bounded_pod_watch_stream`] so any watch error or unexpected stream
+/// end backs off via [`ReflectorBackoff`] (without wall-clock auto-reset across
+/// slow `LIST`s) and starts a fresh paginated `Init` -> `InitApply*` ->
+/// `InitDone` re-list before `ClientLivePods::healthy_watch_generation` trusts
+/// `pod_store` absence again.
+fn relisting_pod_stream(client: Client, namespace: String) -> PodWatchStream {
+    relisting_pod_stream_with(move || bounded_pod_watch_stream(client.clone(), &namespace))
+}
+
+fn relisting_pod_stream_with<F>(make_stream: F) -> PodWatchStream
+where
+    F: FnMut() -> PodWatchStream + Send + 'static,
+{
+    struct RelistingState<F> {
+        make_stream: F,
+        inner: Option<PodWatchStream>,
+        backoff: ReflectorBackoff,
+        pending_backoff: Option<Duration>,
+        init_done_at: Option<Instant>,
+    }
+
+    impl<F> RelistingState<F> {
+        fn record_failure(&mut self) {
+            self.inner = None;
+            if self
+                .init_done_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= WATCH_RECOVERY_WINDOW)
+            {
+                self.backoff.reset();
+            }
+            self.pending_backoff = Some(self.backoff.next_delay());
+        }
+    }
+
+    let init = RelistingState {
+        make_stream,
+        inner: None,
+        backoff: ReflectorBackoff::new(),
+        pending_backoff: None,
+        init_done_at: None,
+    };
+
+    futures_util::stream::unfold(init, |mut state| async move {
+        if let Some(delay) = state.pending_backoff.take() {
+            tokio::time::sleep(delay).await;
+        }
+        if state.inner.is_none() {
+            state.inner = Some((state.make_stream)());
+        }
+        let stream = state.inner.as_mut().expect("watcher stream initialized");
+        let item = match stream.next().await {
+            Some(Ok(event)) => {
+                match &event {
+                    watcher::Event::Init => state.init_done_at = None,
+                    watcher::Event::InitDone => {
+                        state.init_done_at = Some(Instant::now());
+                    }
+                    watcher::Event::Apply(_) | watcher::Event::Delete(_) => {
+                        if state
+                            .init_done_at
+                            .is_some_and(|t| t.elapsed() >= WATCH_RECOVERY_WINDOW)
+                        {
+                            state.backoff.reset();
+                        }
+                    }
+                    watcher::Event::InitApply(_) => {}
+                }
+                Ok(event)
+            }
+            Some(Err(err)) => {
+                state.record_failure();
+                Err(err)
+            }
+            None => {
+                state.record_failure();
+                Err(watcher::Error::WatchFailed(kube::Error::Service(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "sandbox pod watch stream ended unexpectedly",
+                    ),
+                ))))
+            }
+        };
+        Some((item, state))
+    })
+    .boxed()
+}
+
+/// Ensures `ReflectorReady` transitions to `WriterDropped` (if still `Pending`)
+/// and watch health flips to degraded (`mark_watch_error` + `CacheDegraded`)
+/// whenever `reflect_sandbox_pods` exits — whether by stream termination,
+/// shutdown cancellation, task abort, or unwind after `ReflectorReady` has
+/// latched `Ready`.
+struct WatchTerminationGuard<'a, P: PodEventSink> {
+    writer: SandboxPodWriter,
+    publisher: P,
     ready: &'a ReflectorReady,
     namespace: &'a str,
 }
 
-impl Drop for ReadinessDropGuard<'_> {
+impl<P: PodEventSink> Drop for WatchTerminationGuard<'_, P> {
     fn drop(&mut self) {
         if *self.ready.state.borrow() == ReflectorReadiness::Pending {
             self.ready.mark_writer_dropped();
@@ -598,6 +849,8 @@ impl Drop for ReadinessDropGuard<'_> {
                 "sandbox pod reflector writer dropped before initial sync; readiness will stay false until the pod is restarted"
             );
         }
+        self.writer.mark_watch_error();
+        self.publisher.record_watch_error();
     }
 }
 
@@ -650,7 +903,7 @@ fn list_unbound_sandbox_pods(pods: Api<Pod>) -> ReconfirmFuture {
 async fn reflect_sandbox_pods<S, P>(
     mut stream: S,
     reconfirm_pods: Option<Api<Pod>>,
-    mut writer: SandboxPodWriter,
+    writer: SandboxPodWriter,
     ready: &ReflectorReady,
     publisher: P,
     namespace: &str,
@@ -659,7 +912,12 @@ async fn reflect_sandbox_pods<S, P>(
     S: Stream<Item = Result<watcher::Event<SandboxPodView>, watcher::Error>> + Unpin,
     P: PodEventSink,
 {
-    let _readiness_guard = ReadinessDropGuard { ready, namespace };
+    let mut guard = WatchTerminationGuard {
+        writer,
+        publisher,
+        ready,
+        namespace,
+    };
     let mut marked_ready = false;
     let mut reconfirm_fut: Option<(Instant, ReconfirmFuture)> = None;
     let mut events_during_reconfirm: Vec<watcher::Event<SandboxPodView>> = Vec::new();
@@ -667,7 +925,8 @@ async fn reflect_sandbox_pods<S, P>(
 
     loop {
         let reconfirm_deadline = if reconfirm_fut.is_none() && reconfirm_pods.is_some() {
-            writer
+            guard
+                .writer
                 .unscheduled_reconfirm_deadline(UNSCHEDULED_POD_RECONFIRM_INTERVAL)
                 .map(|deadline| {
                     next_reconfirm_not_before
@@ -713,21 +972,21 @@ async fn reflect_sandbox_pods<S, P>(
                         } else if matches!(event, watcher::Event::InitDone) {
                             next_reconfirm_not_before = None;
                         }
-                        writer.apply_watcher_event(&event);
+                        guard.writer.apply_watcher_event(&event);
                         if !marked_ready && matches!(event, watcher::Event::InitDone) {
                             marked_ready = true;
                             ready.mark_ready();
                             tracing::info!(
                                 namespace = %namespace,
-                                pod_count = writer.store_len(),
+                                pod_count = guard.writer.store_len(),
                                 "sandbox pod reflector initial sync complete; marked ready"
                             );
                         }
-                        publisher.record_watcher_event(&event);
+                        guard.publisher.record_watcher_event(&event);
                     }
                     Err(err) => {
-                        writer.mark_watch_error();
-                        publisher.record_watch_error();
+                        guard.writer.mark_watch_error();
+                        guard.publisher.record_watch_error();
                         tracing::warn!(
                             namespace = %namespace,
                             error = %err,
@@ -745,7 +1004,7 @@ async fn reflect_sandbox_pods<S, P>(
                 reconfirm_fut = None;
                 match result {
                     Ok(Ok(list)) => {
-                        if writer.reconfirm_unscheduled_pods(
+                        if guard.writer.reconfirm_unscheduled_pods(
                             list.metadata.resource_version.as_deref(),
                             list.items.into_iter().map(SandboxPodView::from),
                             &events_during_reconfirm,
@@ -758,7 +1017,7 @@ async fn reflect_sandbox_pods<S, P>(
                         }
                     }
                     Ok(Err(err)) => {
-                        if writer.mark_unscheduled_reconfirm_failed(list_started_at) {
+                        if guard.writer.mark_unscheduled_reconfirm_failed(list_started_at) {
                             next_reconfirm_not_before =
                                 Some(Instant::now() + UNSCHEDULED_POD_RECONFIRM_INTERVAL);
                         }
@@ -769,7 +1028,7 @@ async fn reflect_sandbox_pods<S, P>(
                         );
                     }
                     Err(_) => {
-                        if writer.mark_unscheduled_reconfirm_failed(list_started_at) {
+                        if guard.writer.mark_unscheduled_reconfirm_failed(list_started_at) {
                             next_reconfirm_not_before =
                                 Some(Instant::now() + UNSCHEDULED_POD_RECONFIRM_INTERVAL);
                         }
@@ -785,18 +1044,10 @@ async fn reflect_sandbox_pods<S, P>(
             () = async {
                 sleep_until(sleep_deadline.expect("guarded by sleep_deadline.is_some()")).await;
             }, if sleep_deadline.is_some() => {}
-            () = writer.unscheduled_reconfirm_notified() => {}
+            () = guard.writer.unscheduled_reconfirm_notified() => {}
         }
     }
-    if !marked_ready {
-        ready.mark_writer_dropped();
-        tracing::warn!(
-            namespace = %namespace,
-            "sandbox pod reflector stream ended before initial sync; readiness will stay false until the pod is restarted"
-        );
-    }
-    writer.mark_watch_error();
-    publisher.record_watch_error();
+    drop(guard);
     tracing::warn!(
         namespace = %namespace,
         "sandbox pod reflector stream ended"
