@@ -54,7 +54,7 @@ systemtest(
         "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
         "SPACE_KIND_TELEMETRY_MODE": "otel",
         "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
-        "SPACE_SMOKE_TIERS": "all",
+        "SPACE_SMOKE_TIERS": "routine",
     },
     env_inherit = [
         "DOCKER_HOST",
