@@ -1,0 +1,28 @@
+diff -ruN a/runner/pkg/runner/BUILD.bazel b/runner/pkg/runner/BUILD.bazel
+--- a/runner/pkg/runner/BUILD.bazel	2026-12-12 03:11:23.576533548 +0000
++++ b/runner/pkg/runner/BUILD.bazel	2026-12-12 03:23:11.555800176 +0000
+@@ -17,7 +17,7 @@
+         "run.go",
+     ],
+     importpath = "github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner",
+-    visibility = ["//runner:__subpackages__"],
++    visibility = ["//visibility:public"],
+     deps = [
+         "//proto:systemtest_go_proto",
+         "@com_github_google_uuid//:uuid",
+diff -ruN a/runner/pkg/runner/run.go b/runner/pkg/runner/run.go
+--- a/runner/pkg/runner/run.go	2026-12-12 03:11:23.576533548 +0000
++++ b/runner/pkg/runner/run.go	2026-12-12 03:23:11.555800176 +0000
+@@ -129,7 +129,11 @@
+ 
+ 	hookLeases := make([]*Lease, 0, len(fixtures))
+ 	for _, fx := range fixtures {
+-		al, err := acquireLease(ctx, client, fx, clientID, cfg.LeaseTTLSeconds, startupTimeout)
++		fxTimeout := startupTimeout
++		if fxSecs := fx.Description.GetStartupTimeoutSeconds(); fxSecs > 0 && time.Duration(fxSecs)*time.Second > fxTimeout {
++			fxTimeout = time.Duration(fxSecs) * time.Second
++		}
++		al, err := acquireLease(ctx, client, fx, clientID, cfg.LeaseTTLSeconds, fxTimeout)
+ 		if err != nil {
+ 			return 0, err
+ 		}

@@ -367,3 +367,31 @@ register_execution_platforms(
     "//platforms:windows_x86_64",
     dev_dependency = True,
 )
+
+bazel_dep(name = "protobuf", version = "35.1", dev_dependency = True)
+bazel_dep(name = "rules_systemtest", version = "0.0.0", dev_dependency = True)
+archive_override(
+    module_name = "rules_systemtest",
+    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
+    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+)
+
+bazel_dep(name = "rules_systemtest_src", version = "0.0.0", dev_dependency = True)
+archive_override(
+    module_name = "rules_systemtest_src",
+    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-systemtest-src-runner.patch"],
+    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f/src",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+)
+
+# Register SPACE's custom Kind runner toolchain ahead of the stock runner so
+# `systemtest` targets receive KUBECONFIG and Kind cluster outputs in addition
+# to `systemtest.ports`.
+register_toolchains(
+    "//bazel/systemtest/runner:kind_runner_toolchain",
+    "@rules_systemtest_src//toolchains:all",
+    dev_dependency = True,
+)

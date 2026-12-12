@@ -1,0 +1,32 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "plugin_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/perplexityai/SPACE/bazel/systemtest/plugin",
+    visibility = ["//visibility:private"],
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@rules_go//go/runfiles",
+        "@rules_systemtest_src//proto:systemtest_go_proto",
+    ],
+)
+
+go_binary(
+    name = "plugin",
+    data = select({
+        "@platforms//os:linux": ["//docker:kind_service_image_tarballs"],
+        "//conditions:default": [],
+    }),
+    embed = [":plugin_lib"],
+    visibility = ["//bazel/systemtest:__subpackages__"],
+)
+
+go_test(
+    name = "plugin_test",
+    srcs = ["plugin_test.go"],
+    embed = [":plugin_lib"],
+    deps = ["@rules_systemtest_src//proto:systemtest_go_proto"],
+)

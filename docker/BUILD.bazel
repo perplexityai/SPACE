@@ -624,6 +624,136 @@ oci_image(
     visibility = ["//visibility:public"],
 )
 
+oci_load(
+    name = "kind_rust_artifacts_load",
+    image = ":kind_rust_artifacts_image",
+    repo_tags = ["space-rust-build-kind:local"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+filegroup(
+    name = "kind_rust_artifacts_tarball",
+    srcs = [":kind_rust_artifacts_load"],
+    output_group = "tarball",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Kind-ready OCI service images (`:local` tags with `kind-rust-build=release`)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "kind_key_broker_bins_layer",
+    srcs = ["//crates/test_support/mock/branching/key/provider/svc:space-mock-branching-key-provider-svc"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+oci_image(
+    name = "kind_key_broker_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-mock-branching-key-provider-svc"],
+    exposed_ports = ["50051/tcp"],
+    labels = {
+        "org.opencontainers.image.description": "Local-only SPACE intermediate-key broker fixture for the kind stack.",
+        "org.opencontainers.image.title": "space-kind-key-broker",
+        "space.pplx.net/kind-rust-build": "release",
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_key_broker_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
+[
+    oci_image(
+        name = "kind_" + svc + "_image",
+        base = ":" + svc + "_image",
+        labels = {
+            "space.pplx.net/kind-rust-build": "release",
+        },
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        visibility = ["//visibility:public"],
+    )
+    for svc in [
+        "api",
+        "cluster_controller",
+        "data_plane",
+    ]
+]
+
+[
+    (
+        oci_load(
+            name = "kind_" + svc + "_load",
+            image = ":kind_" + svc + "_image",
+            repo_tags = [repo_tag],
+            target_compatible_with = _LINUX_AMD64_ONLY,
+        ),
+        filegroup(
+            name = "kind_" + svc + "_tarball",
+            srcs = [":kind_" + svc + "_load"],
+            output_group = "tarball",
+            target_compatible_with = _LINUX_AMD64_ONLY,
+            visibility = ["//visibility:public"],
+        ),
+    )
+    for svc, repo_tag in [
+        ("api", "space-api:local"),
+        ("cluster_controller", "space-cluster-controller:local"),
+        ("data_plane", "space-data-plane:local"),
+        ("key_broker", "space-kind-key-broker:local"),
+    ]
+]
+
+filegroup(
+    name = "kind_service_image_tarballs",
+    srcs = [
+        ":kind_api_tarball",
+        ":kind_cluster_controller_tarball",
+        ":kind_data_plane_tarball",
+        ":kind_key_broker_tarball",
+        ":kind_rust_artifacts_tarball",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
+genrule(
+    name = "kind_service_images_manifest",
+    srcs = [
+        ":kind_rust_artifacts_tarball",
+        ":kind_api_tarball",
+        ":kind_data_plane_tarball",
+        ":kind_cluster_controller_tarball",
+        ":kind_key_broker_tarball",
+    ],
+    outs = ["kind_service_images.manifest.json"],
+    cmd = """
+set -euo pipefail
+sha() { $(COREUTILS_BIN) sha256sum "$$1" | $(COREUTILS_BIN) cut -d ' ' -f1; }
+cat > $@ <<EOF
+{
+  "rust_build": "release",
+  "images": [
+    {"tag": "space-rust-build-kind:local", "rlocation": "$(rlocationpath :kind_rust_artifacts_tarball)", "sha256": "$$(sha $(execpath :kind_rust_artifacts_tarball))"},
+    {"tag": "space-api:local", "rlocation": "$(rlocationpath :kind_api_tarball)", "sha256": "$$(sha $(execpath :kind_api_tarball))"},
+    {"tag": "space-data-plane:local", "rlocation": "$(rlocationpath :kind_data_plane_tarball)", "sha256": "$$(sha $(execpath :kind_data_plane_tarball))"},
+    {"tag": "space-cluster-controller:local", "rlocation": "$(rlocationpath :kind_cluster_controller_tarball)", "sha256": "$$(sha $(execpath :kind_cluster_controller_tarball))"},
+    {"tag": "space-kind-key-broker:local", "rlocation": "$(rlocationpath :kind_key_broker_tarball)", "sha256": "$$(sha $(execpath :kind_key_broker_tarball))"}
+  ]
+}
+EOF
+""",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+    visibility = ["//visibility:public"],
+)
+
 _py_test(
     name = "kind_artifacts_test",
     size = "small",

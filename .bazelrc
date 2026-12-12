@@ -4,11 +4,12 @@ common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
+common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 
 # Default shadow CI test filter: exclude tests requiring external services
-# (Postgres/Redis), host privilege, or external host tools, while keeping
-# every target visible to `bazel build //...` without `manual` tags.
-test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis
+# (Postgres/Redis), host privilege, KVM/Kind, or external host tools, while
+# keeping every target visible to `bazel build //...` without `manual` tags.
+test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis,-kind-direct
 
 # Run Clippy automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -23,6 +24,33 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 # OCI image metadata without busting normal or shadow CI caches.
 build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
+
+# Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
+# (`[profile.release]` in `Cargo.toml`: opt-level 3, thin LTO, stripped
+# symbols). Required for Kind smoke so Rust service binaries fit within Kind's
+# container memory limits (e.g. 256Mi on space-cluster-controller) and the
+# Firecracker guest rootfs instead of shipping unoptimized fastbuild binaries.
+build:kind-release --compilation_mode=opt
+build:kind-release --@rules_rust//rust/settings:lto=thin
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
+# Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
+# service images and Rust artifacts on RBE, then runs the `rules_systemtest`
+# Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
+test:kind-direct --config=kind-release
+test:kind-direct --strategy=TestRunner=local
+test:kind-direct --test_env=HOME
+test:kind-direct --test_env=PATH
+test:kind-direct --test_env=USER
+test:kind-direct --test_env=DOCKER_HOST
+test:kind-direct --test_env=RUNNER_TEMP
+test:kind-direct --test_env=SPACE_REPO_ROOT
+test:kind-direct --test_env=SPACE_CI_IMAGE_MIRROR
+test:kind-direct --test_env=SPACE_KIND_BUILD_CACHE_REPOSITORY
+test:kind-direct --test_env=SPACE_KIND_TELEMETRY_MODE
+test:kind-direct --test_env=SPACE_KIND_OBSERVABILITY_LAYOUT
+test:kind-direct --test_env=SPACE_SMOKE_TIERS
+test:kind-direct --test_env=SPACE_M1_GENERATOR_MIRROR
 
 # Service-backed Rust integration suites (Postgres / Redis) matching
 # `.config/nextest.toml` and `common-ci.yml`'s `test_services` runner.
