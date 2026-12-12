@@ -452,11 +452,49 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
 }
 
 #[tokio::test]
+async fn only_a_binary_that_answered_yes_can_be_claimed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let cache = GatewayCapabilityCache::default();
+    assert!(
+        cache.claim_replacement("sandbox-a").is_none(),
+        "before any probe"
+    );
+    assert!(
+        !cache
+            .refresh(&program, |_| async { Some(names(&[])) })
+            .await
+    );
+    assert!(
+        cache.claim_replacement("sandbox-a").is_none(),
+        "a binary without the capability"
+    );
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
+    assert!(
+        cache
+            .refresh(&program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    assert!(cache.claim_replacement("sandbox-a").is_some());
+}
+
+#[tokio::test]
 async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
     for (outcome, claim_free_afterwards) in
         [(Err("launch failed".to_owned()), true), (Ok(42), false)]
     {
         let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+        assert!(
+            cache
+                .refresh(&program, |_| async {
+                    Some(names(&["egress_forward_rules"]))
+                })
+                .await
+        );
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<Result<u32, String>>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let caller = tokio::spawn(replace_once(cache, "sandbox-a", async move {
