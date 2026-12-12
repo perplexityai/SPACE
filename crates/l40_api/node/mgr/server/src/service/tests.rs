@@ -540,6 +540,7 @@ pub(super) mod service_tests {
         let config = SandboxCgroupConfig {
             vcpu_count: Some(2),
             memory_mib: Some(8320),
+            memory_headroom_guest_mib_per_mib: None,
         };
 
         assert_eq!(

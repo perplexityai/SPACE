@@ -422,3 +422,30 @@ fn legacy_cpu_updates_only_reduce_the_current_rate() {
     std::fs::remove_file(path).unwrap();
     cpu_quota_is_nonincreasing_at(directory.path(), 1).unwrap_err();
 }
+
+#[test]
+fn scaled_guest_memory_max_is_the_largest_guest_whose_headroom_fits() {
+    let fixed = DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+    for per_mib in [None, NonZeroU64::new(256), NonZeroU64::new(1)] {
+        let headroom = |guest| sandbox_memory_headroom_for_guest_mib(guest, fixed, per_mib);
+        assert_eq!(
+            sandbox_guest_memory_max_scaled_mib(fixed - 1, fixed, per_mib),
+            None
+        );
+        for cgroup_mib in fixed..70_000 {
+            let guest = sandbox_guest_memory_max_scaled_mib(cgroup_mib, fixed, per_mib).unwrap();
+            assert!(
+                guest + headroom(guest) <= cgroup_mib,
+                "{per_mib:?} {cgroup_mib}"
+            );
+            assert!(
+                guest + 1 + headroom(guest + 1) > cgroup_mib,
+                "{per_mib:?} {cgroup_mib}"
+            );
+        }
+    }
+    assert_eq!(
+        sandbox_memory_headroom_for_guest_mib(32768, fixed, NonZeroU64::new(256)),
+        fixed + 128
+    );
+}

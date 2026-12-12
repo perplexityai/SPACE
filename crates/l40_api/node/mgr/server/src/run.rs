@@ -77,6 +77,8 @@ const ENV_TARGET_READY: &[&str] = &["SPACE_NODEMGR_NETWORK_POOL_TARGET"];
 const ENV_RETAINED_READY: &[&str] = &["SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY"];
 const ENV_MIN_READY: &[&str] = &["SPACE_NODEMGR_NETWORK_POOL_MIN_READY"];
 const ENV_SANDBOX_CGROUP_MEMORY_MIB: &str = "SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_MIB";
+const ENV_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB: &str =
+    "SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB";
 const ENV_SANDBOX_CGROUP_PARENT_MEMORY_RESERVE_MIB: &str =
     "SPACE_NODEMGR_SANDBOX_CGROUP_PARENT_MEMORY_RESERVE_MIB";
 const ENV_SERVICE_PORT_INGRESS_ISOLATION: &[&str] =
@@ -198,6 +200,11 @@ pub enum RunNodeMgrError {
     )]
     MemoryAdmissionMaxZero,
     #[error(
+        "sandbox_cgroup.memory_headroom_guest_mib_per_mib must be greater than 0; omit it for \
+         fixed headroom"
+    )]
+    SandboxCgroupHeadroomScaleZero,
+    #[error(
         "sandbox_cgroup.memory_mib must be greater than sandbox memory headroom \
          ({headroom_mib} MiB), got {memory_mib}"
     )]
@@ -283,6 +290,7 @@ struct SandboxCgroupFileConfig {
     vcpu_count: Option<u32>,
     memory_mib: Option<u64>,
     parent_memory_reserve_mib: Option<u64>,
+    memory_headroom_guest_mib_per_mib: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -496,12 +504,26 @@ fn resolve_sandbox_cgroup_config(
         file.memory_mib.map(Some),
         config.memory_mib,
     );
+    let headroom_scale = setting(
+        "sandbox_cgroup.memory_headroom_guest_mib_per_mib",
+        None,
+        env_u64(ENV_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB)?.map(Some),
+        file.memory_headroom_guest_mib_per_mib.map(Some),
+        None,
+    );
+    config.memory_headroom_guest_mib_per_mib = match headroom_scale {
+        None => None,
+        Some(value) => Some(
+            std::num::NonZeroU64::new(value)
+                .ok_or(RunNodeMgrError::SandboxCgroupHeadroomScaleZero)?,
+        ),
+    };
     if config.vcpu_count == Some(0) {
         return Err(RunNodeMgrError::SandboxCgroupVcpuCountZero);
     }
     if let Some(memory_mib) = config.memory_mib {
         let headroom_mib = crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
-        if memory_mib <= headroom_mib {
+        if memory_mib <= headroom_mib || config.guest_memory_max_mib() == 0 {
             return Err(RunNodeMgrError::SandboxCgroupMemoryBelowHeadroom {
                 memory_mib,
                 headroom_mib,
@@ -933,6 +955,9 @@ pub async fn run(
             .map_or_else(|| "-".to_string(), |value| value.to_string());
         let sandbox_guest_memory_max_mib = sandbox_cgroup_config.guest_memory_max_mib();
         let sandbox_memory_headroom_mib = crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+        let sandbox_memory_headroom_guest_mib_per_mib = sandbox_cgroup_config
+            .memory_headroom_guest_mib_per_mib
+            .map_or_else(|| "-".to_string(), |value| value.to_string());
 
         let listener = pplx_space_unix_socket_bind::bind_unix_socket(
             &cli.socket_path,
@@ -954,6 +979,7 @@ pub async fn run(
             sandbox_cgroup_memory_mib,
             sandbox_guest_memory_max_mib,
             sandbox_memory_headroom_mib,
+            sandbox_memory_headroom_guest_mib_per_mib,
             memory_admission_reserve_mib = memory_admission_config.reserve_mib,
             memory_admission_max_configured_memory_mib =
                 ?memory_admission_config.max_configured_memory_mib,

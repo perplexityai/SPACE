@@ -5,6 +5,7 @@
 /// The parent `/sys/fs/cgroup/space/` is created at provisioning time
 /// (06-sysctl.sh) with controllers already enabled.
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use pplx_space_cgroup_v2::cpuset::read_cpu_list_count;
@@ -329,7 +330,45 @@ pub fn apply_parent_cpu_reservation(reserved_count: u32) -> Result<ParentCpuLimi
 }
 
 pub fn sandbox_guest_memory_max_mib(sandbox_cgroup_memory_mib: u64) -> Option<u64> {
-    sandbox_cgroup_memory_mib.checked_sub(DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB)
+    sandbox_guest_memory_max_scaled_mib(
+        sandbox_cgroup_memory_mib,
+        DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        None,
+    )
+}
+
+/// Host memory a VM's cgroup needs beyond `guest_memory_mib` of guest RAM:
+/// `fixed_headroom_mib`, plus, when `guest_mib_per_headroom_mib` is set, one
+/// MiB per that many MiB of guest RAM. Host and EPT page tables for guest RAM
+/// grow with the guest, so a fixed headroom alone is too small for big guests.
+pub fn sandbox_memory_headroom_for_guest_mib(
+    guest_memory_mib: u64,
+    fixed_headroom_mib: u64,
+    guest_mib_per_headroom_mib: Option<NonZeroU64>,
+) -> u64 {
+    let scaled_mib =
+        guest_mib_per_headroom_mib.map_or(0, |per_mib| guest_memory_mib.div_ceil(per_mib.get()));
+    fixed_headroom_mib.saturating_add(scaled_mib)
+}
+
+/// Largest guest RAM whose headroom (see
+/// [`sandbox_memory_headroom_for_guest_mib`]) fits in
+/// `sandbox_cgroup_memory_mib`, or `None` when the cgroup cannot hold the
+/// fixed headroom.
+pub fn sandbox_guest_memory_max_scaled_mib(
+    sandbox_cgroup_memory_mib: u64,
+    fixed_headroom_mib: u64,
+    guest_mib_per_headroom_mib: Option<NonZeroU64>,
+) -> Option<u64> {
+    let available_mib = sandbox_cgroup_memory_mib.checked_sub(fixed_headroom_mib)?;
+    let Some(per_mib) = guest_mib_per_headroom_mib else {
+        return Some(available_mib);
+    };
+    // The largest `guest` with `guest + ceil(guest / k) <= available` is
+    // `floor(available * k / (k + 1))`.
+    let per_mib = u128::from(per_mib.get());
+    let guest_mib = u128::from(available_mib) * per_mib / (per_mib + 1);
+    Some(u64::try_from(guest_mib).unwrap_or(u64::MAX))
 }
 
 pub fn sandbox_cgroup_total_memory_mib(
