@@ -3046,6 +3046,26 @@ impl DirectSubstrate {
         }
     }
 
+    async fn release_direct_restore_lease_for_attempt(
+        &self,
+        sandbox_id: SandboxId,
+        lease: DirectRestoreLease,
+        primary_error: &SubstrateError,
+        undispatched_lease: &mut UndispatchedRestoreLease,
+    ) {
+        // Before the first worker Start is dispatched, no worker can be acting
+        // under this lease, so even a retry can release its lease immediately.
+        // Once a worker has been asked, keep the fenced release semantics.
+        if undispatched_lease.is_held() {
+            self.release_refused_direct_restore_lease_best_effort(sandbox_id, lease, primary_error)
+                .await;
+            undispatched_lease.settled();
+        } else {
+            self.release_direct_restore_lease_best_effort(sandbox_id, lease, primary_error)
+                .await;
+        }
+    }
+
     async fn renew_direct_restore_lease(
         &self,
         sandbox_id: SandboxId,
@@ -3117,9 +3137,13 @@ impl DirectSubstrate {
         {
             Ok(selection) => selection,
             Err(error) => {
-                self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-                    .await;
-                undispatched_lease.settled();
+                self.release_direct_restore_lease_for_attempt(
+                    sandbox_id,
+                    lease,
+                    &error,
+                    &mut undispatched_lease,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -3199,18 +3223,26 @@ impl DirectSubstrate {
             {
                 Ok(identity) => identity,
                 Err(error) => {
-                    self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-                        .await;
-                    undispatched_lease.settled();
+                    self.release_direct_restore_lease_for_attempt(
+                        sandbox_id,
+                        lease,
+                        &error,
+                        &mut undispatched_lease,
+                    )
+                    .await;
                     return Err(error);
                 }
             };
             let vcpu = match self.activation_vcpu(sandbox_id).await {
                 Ok(vcpu) => vcpu,
                 Err(error) => {
-                    self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-                        .await;
-                    undispatched_lease.settled();
+                    self.release_direct_restore_lease_for_attempt(
+                        sandbox_id,
+                        lease,
+                        &error,
+                        &mut undispatched_lease,
+                    )
+                    .await;
                     return Err(error);
                 }
             };
@@ -3226,9 +3258,13 @@ impl DirectSubstrate {
                 match self.activation_auto_lifecycle(sandbox_id).await {
                     Ok(policy) => Some(policy),
                     Err(error) => {
-                        self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-                            .await;
-                        undispatched_lease.settled();
+                        self.release_direct_restore_lease_for_attempt(
+                            sandbox_id,
+                            lease,
+                            &error,
+                            &mut undispatched_lease,
+                        )
+                        .await;
                         return Err(error);
                     }
                 };
@@ -3364,9 +3400,13 @@ impl DirectSubstrate {
 
         if let Some(status) = terminal_source_refusal(source_refusal, remote_source_selected) {
             let error = restore_status_error(&status);
-            self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-                .await;
-            undispatched_lease.settled();
+            self.release_direct_restore_lease_for_attempt(
+                sandbox_id,
+                lease,
+                &error,
+                &mut undispatched_lease,
+            )
+            .await;
             return Err(error);
         }
         let failure_summary = if failures.is_empty() {
@@ -3379,9 +3419,13 @@ impl DirectSubstrate {
                 "no direct restore candidates succeeded for sandbox {sandbox_id}: {failure_summary}"
             ),
         };
-        self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
-            .await;
-        undispatched_lease.settled();
+        self.release_direct_restore_lease_for_attempt(
+            sandbox_id,
+            lease,
+            &error,
+            &mut undispatched_lease,
+        )
+        .await;
         Err(error)
     }
 

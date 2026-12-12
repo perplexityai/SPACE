@@ -32,6 +32,10 @@ impl UndispatchedRestoreLease {
         }
     }
 
+    pub(super) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub(super) fn settled(&mut self) {
         self.held = None;
     }
