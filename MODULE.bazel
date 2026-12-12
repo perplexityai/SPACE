@@ -211,6 +211,7 @@ crate.from_cargo(
     name = "space_crates",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
+    generate_lint_config = True,
     platform_triples = [
         "aarch64-unknown-linux-gnu",
         "aarch64-unknown-linux-musl",

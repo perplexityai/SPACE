@@ -1,5 +1,6 @@
 """SPACE Rust compilation macros with per-target error policy checks."""
 
+load("@crates//:defs.bzl", _lint_config = "lint_config")
 load("@rules_itest//:itest.bzl", _service_test = "service_test")
 load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
 load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
@@ -211,13 +212,29 @@ _space_rust_test = macro(
     implementation = _test_impl,
 )
 
+def _with_lint_config(kwargs):
+    if "lint_config" in kwargs:
+        return kwargs
+    lint_config = _lint_config()
+    if lint_config == None:
+        return kwargs
+
+    # MODULE.bazel aliases crate.from_cargo(name = "space_crates") as @crates
+    # via use_repo(crate, crates = "space_crates"), whereas @crates//:defs.bzl
+    # emits string labels prefixed with the raw hub name @space_crates//.
+    if lint_config.startswith("@space_crates//"):
+        lint_config = "@crates//" + lint_config.removeprefix("@space_crates//")
+    updated = dict(kwargs)
+    updated["lint_config"] = lint_config
+    return updated
+
 def space_rust_library(name, **kwargs):
     _register_crate_sources()
-    _space_rust_library(name = name, **kwargs)
+    _space_rust_library(name = name, **_with_lint_config(kwargs))
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()
-    _space_rust_binary(name = name, **kwargs)
+    _space_rust_binary(name = name, **_with_lint_config(kwargs))
 
 _FIRECRACKER_EXEC_PROPERTIES = {
     "test.workload-isolation-type": "firecracker",
@@ -427,6 +444,7 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
+    kwargs = _with_lint_config(kwargs)
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
@@ -474,7 +492,7 @@ def space_rust_proc_macro(name, srcs, visibility = None, version = _WORKSPACE_VE
         srcs = srcs,
         version = version,
         visibility = visibility,
-        **_with_manifest_dir(kwargs, "rustc_env")
+        **_with_manifest_dir(_with_lint_config(kwargs), "rustc_env")
     )
 
 # @rules_rs//rs:cargo_build_script.bzl exports a Starlark wrapper function
