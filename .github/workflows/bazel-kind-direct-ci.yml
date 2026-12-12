@@ -20,13 +20,13 @@ env:
 
 jobs:
   kind-direct-shadow:
-    name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/3)
+    name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/5)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
     # Shadow lane: non-blocking during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
@@ -97,7 +97,7 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/3"
+          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
           SPACE_KIND_RUST_BUILD: release
