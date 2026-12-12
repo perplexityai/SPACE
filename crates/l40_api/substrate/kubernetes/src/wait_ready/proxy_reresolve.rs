@@ -317,6 +317,7 @@ impl KubernetesSubstrate {
                         pod: std::sync::Arc::clone(pod),
                         pod_ip: ip,
                         observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                        observed_row_updated_at: row.updated_at,
                     });
                     Ok(state.clear_pending_reconfirm())
                 }
@@ -355,6 +356,7 @@ impl KubernetesSubstrate {
                                 pod: std::sync::Arc::clone(pod),
                                 pod_ip: ip,
                                 observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                                observed_row_updated_at: row.updated_at,
                             });
                         }
                         return Ok(state.clear_pending_reconfirm());
