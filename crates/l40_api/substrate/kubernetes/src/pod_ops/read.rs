@@ -8,6 +8,12 @@ use crate::wait_ready::{
 
 mod node_placement;
 pub(crate) use node_placement::NodeLookupCoalescer;
+mod pooled_claim;
+pub(crate) use pooled_claim::PooledClaimPodObservation;
+#[cfg(test)]
+pub(crate) use pooled_claim::{
+    pooled_claim_pod_cache_is_authoritative, pooled_claim_pod_reflector_lagging,
+};
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
@@ -317,9 +323,9 @@ impl KubernetesSubstrate {
     /// while the reflector watch is healthy.
     ///
     /// Callers that require an IP-settled view even on a healthy watch (such as
-    /// warm-pool claim checks, unfenced teardown runtime probes, and legacy
-    /// wake binding) call [`Self::read_sandbox_pod_settled`] or
-    /// [`Self::resolve_pod_instance_settled`].
+    /// unfenced teardown runtime probes and legacy wake binding) call
+    /// [`Self::resolve_pod_instance_settled`]; warm-pool claim checks use
+    /// [`Self::read_pooled_claim_pod`] / [`Self::read_pooled_claim_pod_with_wait`].
     pub async fn read_sandbox_pod(
         &self,
         pod_name: &str,
@@ -331,6 +337,7 @@ impl KubernetesSubstrate {
     /// Reads `pod_name` trusting the reflector cache only once the cached
     /// status is settled on a healthy watch, falling back to a bounded,
     /// coalesced `GET` on unsettled `Pending` entries or an unhealthy watch.
+    #[cfg(test)]
     pub(crate) async fn read_sandbox_pod_settled(
         &self,
         pod_name: &str,

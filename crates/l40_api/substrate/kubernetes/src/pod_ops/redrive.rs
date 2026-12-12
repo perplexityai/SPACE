@@ -359,15 +359,73 @@ impl Drop for RedriveClaimGuard {
 
 type RedriveOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
 type RedriveCtx = (SandboxId, i64, time::OffsetDateTime, SandboxLifecycle);
-type RedriveArg = (RedriveCtx, RedriveOwn);
-pub(super) type RedrivePod<'a> = (bool, RedriveArg, (&'a str, &'a SandboxPodView));
-type OptUpg<'a> = Option<&'a super::super::pod_runtime_upgrade::PodUpgrade>;
-type Redrive409<'a, 'b> = (
-    RedriveArg,
-    (&'a str, Option<&'a str>, OptUpg<'a>, Option<&'b mut bool>),
+pub(super) type RedrivePod<'a> = (
+    bool,
+    (RedriveCtx, RedriveOwn),
+    (&'a str, &'a SandboxPodView),
 );
-type FailKey = ((SandboxId, i64, time::OffsetDateTime), RedriveOwn);
-type CleanFail<'a> = (FailKey, (&'a str, SandboxPodView, SubstrateError));
+type OptUpg<'a> = Option<&'a super::super::pod_runtime_upgrade::PodUpgrade>;
+
+#[derive(Clone, Copy)]
+struct RedriveArg {
+    sandbox_id: SandboxId,
+    generation: i64,
+    updated_at: time::OffsetDateTime,
+    lifecycle: SandboxLifecycle,
+    restore_lease_token: Option<Uuid>,
+    activation_attempt_id: Option<SandboxActivationAttemptId>,
+}
+
+impl RedriveArg {
+    fn owner(self) -> RedriveOwn {
+        (self.restore_lease_token, self.activation_attempt_id)
+    }
+
+    fn as_tuple(self) -> (RedriveCtx, RedriveOwn) {
+        (
+            (
+                self.sandbox_id,
+                self.generation,
+                self.updated_at,
+                self.lifecycle,
+            ),
+            self.owner(),
+        )
+    }
+}
+
+struct Redrive409<'a, 'b> {
+    arg: RedriveArg,
+    pod_name: &'a str,
+    caller_source_node: Option<&'a str>,
+    runtime_upgrade: OptUpg<'a>,
+    may_abandon_claim: Option<&'b mut bool>,
+}
+
+struct FailKey {
+    sandbox_id: SandboxId,
+    generation: i64,
+    claim_updated_at: time::OffsetDateTime,
+    restore_lease_token: Option<Uuid>,
+    activation_attempt_id: Option<SandboxActivationAttemptId>,
+}
+
+impl FailKey {
+    fn as_tuple(&self) -> ((SandboxId, i64, time::OffsetDateTime), RedriveOwn) {
+        (
+            (self.sandbox_id, self.generation, self.claim_updated_at),
+            (self.restore_lease_token, self.activation_attempt_id),
+        )
+    }
+}
+
+struct CleanFail<'a> {
+    key: FailKey,
+    pod_name: &'a str,
+    pod: SandboxPodView,
+    error: SubstrateError,
+}
+
 type SubRes<T> = Result<T, SubstrateError>;
 
 fn live_pod(p: &SandboxPodView) -> bool {
@@ -522,13 +580,21 @@ impl KubernetesSubstrate {
 
     async fn retain_redrive_pod(
         &self,
-        a: Redrive409<'_, '_>,
+        req: Redrive409<'_, '_>,
         now: Option<Arc<SandboxPodView>>,
         claim_row: &SandboxExecutionRow,
     ) -> SubRes<RedriveOutcome> {
         use super::ensure_pod::runtime_upgrade_stale_reason;
         use SchedulingOutcome::Scheduled;
-        let (arg @ ((id, _, _, lc), _), (pod_name, src, ug, mut may_abandon)) = a;
+        let Redrive409 {
+            arg,
+            pod_name,
+            caller_source_node: src,
+            runtime_upgrade: ug,
+            may_abandon_claim: mut may_abandon,
+        } = req;
+        let id = arg.sandbox_id;
+        let lc = arg.lifecycle;
         let exact_upgrade = may_abandon.is_some();
         let set_abandon = |a: &mut Option<&mut bool>, v| {
             if let Some(m) = a.as_deref_mut() {
@@ -573,7 +639,7 @@ impl KubernetesSubstrate {
         use RedriveOutcome::{OwnershipLost as Lost, PodRetained};
         let m = |e| inf(format!("{e}; pod {pod_name} may be live"));
         match self
-            .persist_redrive_pod((false, arg, (pod_name, &ex)))
+            .persist_redrive_pod((false, arg.as_tuple(), (pod_name, &ex)))
             .await
         {
             Ok(Some(pod)) => {
@@ -592,19 +658,19 @@ impl KubernetesSubstrate {
 
     async fn resolve_redrive_409(
         &self,
-        mut a: Redrive409<'_, '_>,
+        mut req: Redrive409<'_, '_>,
         claim_row: &SandboxExecutionRow,
     ) -> SubRes<RedriveOutcome> {
-        let pod_name = (a.1).0;
+        let pod_name = req.pod_name;
         let Ok(now) = fetch_sandbox_pod_uncached(&self.k8s, pod_name).await else {
-            if let Some(m) = (a.1).3.as_deref_mut() {
+            if let Some(m) = req.may_abandon_claim.as_deref_mut() {
                 *m = false;
             }
             return Err(SubstrateError::restore_in_flight(format!(
                 "re-drive 409; {pod_name} unconfirmed"
             )));
         };
-        self.retain_redrive_pod(a, now, claim_row).await
+        self.retain_redrive_pod(req, now, claim_row).await
     }
 
     async fn owned_redriven_pod(
@@ -632,14 +698,25 @@ impl KubernetesSubstrate {
             }))
     }
 
-    async fn cleanup_failed_redrive(&self, a: CleanFail<'_>) -> SubRes<RedriveOutcome> {
+    async fn cleanup_failed_redrive(&self, req: CleanFail<'_>) -> SubRes<RedriveOutcome> {
         use super::delete::RevokedFinalizer::AbandonClaim;
         use {K8sBlockingDeleteOutcome as D, RedriveOutcome::*};
-        let (k @ ((id, g, _), own), (pod_name, pod, e)) = a;
+        let CleanFail {
+            key,
+            pod_name,
+            pod,
+            error: e,
+        } = req;
+        let id = key.sandbox_id;
+        let g = key.generation;
+        let own = (key.restore_lease_token, key.activation_attempt_id);
         let (inf, pfx) = (SubstrateError::restore_in_flight, format!("{e}; "));
         let rsn = "materialization_persistence_failure";
         let op = ((pod_name, rsn, pfx.as_str()), &pod);
-        match self.fence_del_created((k, op), AbandonClaim).await? {
+        match self
+            .fence_del_created((key.as_tuple(), op), AbandonClaim)
+            .await?
+        {
             None => match self.owned_redriven_pod(((id, g), own), pod.uid()).await {
                 Ok(true) => Ok(Redriven(Arc::new(pod))),
                 Ok(false) => Ok(OwnershipLost),
@@ -713,22 +790,30 @@ impl KubernetesSubstrate {
         // a bound pod (stale caller verdict) or a pod without the required pin
         // (a concurrent re-drive already replaced it with a same-name
         // successor) is left alone.
-        let init_arg = (
-            (
-                sandbox.id,
-                claim.row.generation,
-                claim.row.updated_at,
-                claim_lifecycle,
-            ),
-            (restore_lease_token, activation_attempt_id),
-        );
-        let reread_ctx = (pod_name.as_str(), caller_source_node, runtime_upgrade, None);
+        let init_arg = RedriveArg {
+            sandbox_id: sandbox.id,
+            generation: claim.row.generation,
+            updated_at: claim.row.updated_at,
+            lifecycle: claim_lifecycle,
+            restore_lease_token,
+            activation_attempt_id,
+        };
         if live
             .as_deref()
             .is_some_and(|pod| redrive_retains(pod) || !live_pod(pod))
         {
             return self
-                .retain_redrive_pod((init_arg, reread_ctx), live, &claim.row)
+                .retain_redrive_pod(
+                    Redrive409 {
+                        arg: init_arg,
+                        pod_name: pod_name.as_str(),
+                        caller_source_node,
+                        runtime_upgrade,
+                        may_abandon_claim: None,
+                    },
+                    live,
+                    &claim.row,
+                )
                 .await;
         }
         let st = self
@@ -859,7 +944,13 @@ impl KubernetesSubstrate {
                             PreconditionReread::Retain { .. } | PreconditionReread::NonLive => {
                                 return self
                                     .retain_redrive_pod(
-                                        (init_arg, reread_ctx),
+                                        Redrive409 {
+                                            arg: init_arg,
+                                            pod_name: pod_name.as_str(),
+                                            caller_source_node,
+                                            runtime_upgrade,
+                                            may_abandon_claim: None,
+                                        },
                                         now_live,
                                         &claim.row,
                                     )
@@ -1065,8 +1156,14 @@ impl KubernetesSubstrate {
                 claim_guard.begin_post();
             }
             let g = claim.row.generation;
-            let c0 = (sandbox.id, g, claim_updated_at, claim_lifecycle);
-            let rarg = (c0, (restore_lease_token, activation_attempt_id));
+            let rarg = RedriveArg {
+                sandbox_id: sandbox.id,
+                generation: g,
+                updated_at: claim_updated_at,
+                lifecycle: claim_lifecycle,
+                restore_lease_token,
+                activation_attempt_id,
+            };
             let cross_node_pod = match create_sandbox_pod(
                 &self.k8s,
                 self.sandbox_pod_request(
@@ -1097,13 +1194,18 @@ impl KubernetesSubstrate {
                 Err(kube::Error::Api(response)) if response.code == 409 => {
                     upgrade_pod_sent = false;
                     claim_guard.disarm();
-                    let c = (
-                        pod_name.as_str(),
-                        caller_source_node,
-                        runtime_upgrade,
-                        Some(&mut may_abandon_claim),
-                    );
-                    return self.resolve_redrive_409((rarg, c), &claim.row).await;
+                    return self
+                        .resolve_redrive_409(
+                            Redrive409 {
+                                arg: rarg,
+                                pod_name: pod_name.as_str(),
+                                caller_source_node,
+                                runtime_upgrade,
+                                may_abandon_claim: Some(&mut may_abandon_claim),
+                            },
+                            &claim.row,
+                        )
+                        .await;
                 }
                 Err(err) if upgrade_pod_sent && !create_rejected_by_api_server(&err) => {
                     return Err(SubstrateError::restore_in_flight(format!(
@@ -1127,14 +1229,18 @@ impl KubernetesSubstrate {
                     match fetch_sandbox_pod_uncached(&self.k8s, pod_name).await {
                         Ok(Some(pod)) => {
                             claim_guard.disarm();
-                            let c = (
-                                pod_name.as_str(),
-                                caller_source_node,
-                                runtime_upgrade,
-                                Some(&mut may_abandon_claim),
-                            );
                             return self
-                                .retain_redrive_pod((rarg, c), Some(pod), &claim.row)
+                                .retain_redrive_pod(
+                                    Redrive409 {
+                                        arg: rarg,
+                                        pod_name: pod_name.as_str(),
+                                        caller_source_node,
+                                        runtime_upgrade,
+                                        may_abandon_claim: Some(&mut may_abandon_claim),
+                                    },
+                                    Some(pod),
+                                    &claim.row,
+                                )
                                 .await;
                         }
                         Ok(None) => {
@@ -1153,7 +1259,8 @@ impl KubernetesSubstrate {
 
             use RedriveOutcome::{OwnershipLost, Redriven};
             let own = (restore_lease_token, activation_attempt_id);
-            let pr = self.persist_redrive_pod((false, rarg, (pod_name, &cross_node_pod)));
+            let pr =
+                self.persist_redrive_pod((false, rarg.as_tuple(), (pod_name, &cross_node_pod)));
             match pr.await {
                 Ok(Some(pod)) => Ok(Redriven(pod)),
                 Ok(None) => {
@@ -1179,9 +1286,19 @@ impl KubernetesSubstrate {
                 Err(e) => {
                     may_abandon_claim = false;
                     claim_guard.disarm();
-                    let k = ((sandbox.id, g, claim_updated_at), own);
-                    self.cleanup_failed_redrive((k, (pod_name, cross_node_pod, e)))
-                        .await
+                    self.cleanup_failed_redrive(CleanFail {
+                        key: FailKey {
+                            sandbox_id: sandbox.id,
+                            generation: g,
+                            claim_updated_at,
+                            restore_lease_token,
+                            activation_attempt_id,
+                        },
+                        pod_name,
+                        pod: cross_node_pod,
+                        error: e,
+                    })
+                    .await
                 }
             }
         }
