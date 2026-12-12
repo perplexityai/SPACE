@@ -43,6 +43,12 @@ space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
+space-admin-cli runtime upgrade block --environment <environment> [--environment <environment> ...] [--target <environment>] \
+  --reason TEXT [--strand] [--wait-timeout DURATION] [--poll-interval DURATION] [--cordon-lagging] \
+  [--require-legacy-unbound-refused] [--state-file FILE] [--report-only] [--dry-run] [--json]
+space-admin-cli runtime upgrade watch-population --environment <environment> [--environment <environment> ...] \
+  [--until no-active|zero-runnable] [--include-unattributed] [--poll-interval DURATION] [--timeout DURATION] \
+  [--report-only] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
 space-admin-cli firewall rules revision <revision> [--out FILE | --json]
 space-admin-cli firewall rollout push --file FILE --expected-default <revision|none> --reason TEXT [--json]
@@ -148,6 +154,11 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
+
+`runtime upgrade` also provides 0-day containment subcommands:
+
+- `block` sets `--environment` entries to `blocked` (`If-Match` on generation), guards default/`--target`/saved target, requires `--strand` on at-risk work or unfinished `templates` campaigns, captures `baseline_policy`, polls node convergence up to `--wait-timeout` (`30s`) plus one bounded final check (`min(--wait-timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last scan as stale or fails if none exists without starting a final check), nudges reconcile + refresh once, and optionally cordons lagging Kubernetes nodes (`--cordon-lagging`). Placement doesn't auto-exclude lagging nodes, no endpoint revokes `legacy_unbound_allowed`, builders can't be fenced via `:cordon`/`:drain`, and Direct substrates return `501`.
+- `watch-population` polls `/admin/api/v1/runtime-environments/population` up to `--timeout` (`10m`) plus one bounded final check (`min(--timeout, 5s)`) when the deadline falls between scans (if a regular scan is still in flight at the deadline, it returns the last report or fails if none exists without starting a final check) until watched environments satisfy `--until no-active` or `--until zero-runnable` (optionally with `--include-unattributed` or `--dry-run`).
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

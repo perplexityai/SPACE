@@ -1,18 +1,20 @@
 #[cfg(unix)]
 use std::ffi::OsStr;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
     extract::{Query, State},
     routing::get,
 };
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use pplx_space_sandbox_model::SandboxLifecycle;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{
     state::{StateFileError, resolve_state_file_path_with},
+    watch_population::is_dormant_non_vm_lifecycle,
     *,
 };
 use crate::{
@@ -39,6 +41,20 @@ pub(super) fn upgrade(args: &[&str]) -> RuntimeCommands {
 
 pub(super) fn upgrade_parses(args: &[&str]) -> bool {
     Cli::try_parse_from(["space-admin-cli", "runtime", "upgrade"].iter().chain(args)).is_ok()
+}
+
+pub(super) async fn run_raw(client: &AdminClient, raw: &str) -> Result<String, CliError> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    client.runtime_command(upgrade(&parts)).await
+}
+
+pub(super) async fn run_gate_raw(client: &AdminClient, raw: &str) -> (Value, String) {
+    match run_raw(client, raw).await.unwrap_err() {
+        CliError::Preflight { output, summary } => {
+            (serde_json::from_str(&output).unwrap(), summary)
+        }
+        other => panic!("expected Preflight gate error, got {other:?}"),
+    }
 }
 
 pub(super) fn env_ref(raw: &str) -> EnvironmentReference {
@@ -848,4 +864,61 @@ fn preflight_gate_matrix() {
     f(true, "unknown-environment", |_, _, _, pop| {
         pop.invalid.template_releases = 1
     });
+}
+
+#[test]
+fn block_and_watch_cli_parsing_and_duration_bounds() {
+    Cli::command().debug_assert();
+    for &lc in SandboxLifecycle::all() {
+        let dormant = matches!(
+            lc,
+            SandboxLifecycle::Created | SandboxLifecycle::Suspended | SandboxLifecycle::Stopped
+        );
+        assert_eq!(is_dormant_non_vm_lifecycle(lc.as_str()), dormant);
+    }
+    assert!(
+        is_dormant_non_vm_lifecycle("deleted") && !is_dormant_non_vm_lifecycle("migrating_future")
+    );
+    for (raw, exp) in [
+        ("0s", Some(Duration::ZERO)),
+        ("25ms", Some(Duration::from_millis(25))),
+        ("15", Some(Duration::from_secs(15))),
+        ("2m", Some(Duration::from_secs(120))),
+        ("1h", Some(Duration::from_secs(3600))),
+        ("", None),
+        ("-5s", None),
+        ("abc", None),
+    ] {
+        assert_eq!(parse_duration(raw).ok(), exp, "raw={raw:?}");
+    }
+    assert!(
+        parse_positive_duration("0s").is_err()
+            && parse_positive_duration("10ms").unwrap() == Duration::from_millis(10)
+    );
+    for (raw, ok) in [
+        (format!("block --environment {E0} --reason 0-day"), true),
+        (
+            format!(
+                "block --environment {E0} --target {E1} --strand --cordon-lagging --require-legacy-unbound-refused --wait-timeout 0s --poll-interval 10ms --reason 0-day"
+            ),
+            true,
+        ),
+        ("block --reason missing-env".into(), false),
+        (
+            format!("block --environment {E0} --poll-interval 0s --reason x"),
+            false,
+        ),
+        (
+            format!(
+                "watch-population --environment {E0} --until zero-runnable --include-unattributed --timeout 0s"
+            ),
+            true,
+        ),
+    ] {
+        assert_eq!(
+            upgrade_parses(&raw.split_whitespace().collect::<Vec<_>>()),
+            ok,
+            "raw={raw:?}"
+        );
+    }
 }
