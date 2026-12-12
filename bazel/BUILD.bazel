@@ -2,10 +2,16 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
+load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
+load(
+    "//bazel:main_ci_artifacts.bzl",
+    "MAIN_CI_BUNDLE_IMAGES",
+    "MAIN_CI_NON_BAZEL_FEATURES",
+)
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
@@ -417,4 +423,76 @@ sh_test(
         "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
     },
     deps = ["@rules_shell//shell/runfiles"],
+)
+
+# ---------------------------------------------------------------------------
+# Hermetic live Postgres 16 migration round-trip (`up -> status -> down -> up`)
+# ---------------------------------------------------------------------------
+
+sh_binary(
+    name = "_postgres_migration_roundtrip_runner",
+    srcs = ["postgres_migration_roundtrip_test.sh"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+service_test(
+    name = "postgres_migration_roundtrip_test",
+    size = "small",
+    args = [
+        "$(rlocationpath //scripts:space-db-migrate.sh)",
+        "$(rlocationpath //crates/l50_app/db/migrator:space-db-migrator)",
+    ],
+    data = [
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//scripts:space-db-migrate.sh",
+    ],
+    services = ["//bazel/itest:bare_postgres"],
+    test = ":_postgres_migration_roundtrip_runner",
+)
+
+# ---------------------------------------------------------------------------
+# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` non-UI coverage)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "main_ci_artifacts",
+    srcs = [
+        "//docker:bundle_images",
+        "//shim:containerd-shim-space-v2",
+        "//shim:containerd-shim-space-v2_sha256",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "main_ci_artifact_tests",
+    tests = [
+        "//docker:{}_test".format(name)
+        for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+    ] + [
+        "//shim:shim_elf_test",
+    ],
+)
+
+py_test(
+    name = "main_ci_artifact_parity_test",
+    size = "small",
+    srcs = ["verify_main_ci_artifacts.py"],
+    args = [
+        "--artifact-ci-yml",
+        "$(rootpath //:.github/workflows/artifact-ci.yml)",
+    ] + [
+        arg
+        for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
+        for arg in ("--bazel-feature", feat)
+    ] + [
+        arg
+        for feat in sorted(MAIN_CI_NON_BAZEL_FEATURES)
+        for arg in ("--non-bazel-feature", feat)
+    ],
+    data = [
+        "//:.github/workflows/artifact-ci.yml",
+    ],
+    main = "verify_main_ci_artifacts.py",
+    deps = ["@pip//pyyaml"],
 )
