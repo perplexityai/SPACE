@@ -63,13 +63,18 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
     );
     assert_eq!(after_stale.pod_ip.as_deref(), Some("10.0.9.30"));
 
-    // When ownership still matches the observed pre-probe row, confirmation commits pod-b.
+    // Re-observing after ownership settles lets confirmation commit pod-b with a matching fence.
     sub.store
         .persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
         .await?;
-    let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
+    let handoff2 = PreIpHandoff::default();
+    let ((ip2, src2), _) = sub
+        .reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff2))
+        .await?
+        .expect("re-observed unpinned wait resolves candidate IP");
+    let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip2, src2), &handoff2);
     assert!(
-        sub.record_confirmed(sbx, ip, src, &target, &mut fresh_post)
+        sub.record_confirmed(sbx, ip2, src2, &target, &mut fresh_post)
             .await?
     );
     let after_ok = sub.store.active_execution_status(sbx).await?.unwrap();
@@ -309,5 +314,142 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
         fb,
         ReadinessFallback::Ip((ip, PodIpSource::Published), _) if ip == PodIp::parse("10.0.12.8")?
     ));
+    Ok(())
+}
+
+/// A concurrent route update while the proxy probe is in flight changes the
+/// active execution row's fence; deferred confirmation must reject the stale
+/// candidate instead of overwriting the newer `pod_ip`.
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let (pod_name, uid) = ("space-sbx-stale-fence-g1", "uid-stale-fence");
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+
+    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
+    let initial = sub
+        .store
+        .active_execution_status(sbx)
+        .await?
+        .expect("active execution row exists");
+
+    let stale_ip = PodIp::parse("10.0.12.1")?;
+    let pod = Arc::new(SandboxPodView::from(sandbox_pod(
+        pod_name,
+        uid,
+        sbx,
+        1,
+        "Running",
+        Some("10.0.12.1"),
+    )));
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: None,
+        generation: 1,
+    };
+    let handoff = super::proxy_reresolve::PreIpHandoff::default();
+    handoff.set_deferred_metadata(Some(super::DeferredPodMetadata {
+        pod,
+        pod_ip: stale_ip,
+        observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
+        observed_row_updated_at: initial.updated_at,
+    }));
+    let mut state = super::proxy_reresolve::PostIpProxyState::new(
+        &sub,
+        &target,
+        (stale_ip, PodIpSource::Published),
+        &handoff,
+    );
+
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions \
+         SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' \
+         WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sbx)
+    .execute(&db.pool)
+    .await?;
+
+    let confirmed = sub
+        .record_confirmed(sbx, stale_ip, PodIpSource::Published, &target, &mut state)
+        .await?;
+    assert!(
+        !confirmed,
+        "stale pre-probe fence must reject deferred metadata persistence"
+    );
+    let row = sub
+        .store
+        .active_execution_status(sbx)
+        .await?
+        .expect("active execution row still exists");
+    assert_eq!(row.pod_ip.as_deref(), Some("10.0.12.2"));
+    Ok(())
+}
+
+/// When deferred confirmation takes the matching-metadata fast path (no metadata
+/// or placement write needed), it must still repair a lagging
+/// `sandboxes.activating_client_id` from the observed pod label.
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let (pod_name, uid) = ("space-sbx-attr-repair-g1", "uid-attr-repair");
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some("10.0.12.9"), true).await?;
+
+    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
+    let initial = sub
+        .store
+        .active_execution_status(sbx)
+        .await?
+        .expect("active execution row exists");
+    assert_eq!(initial.activating_client_id, None);
+
+    let mut raw_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.9"));
+    raw_pod.spec.as_mut().unwrap().node_name = None;
+    raw_pod.metadata.labels.get_or_insert_default().insert(
+        SandboxPodKey::ClientId.as_str().to_owned(),
+        "client-alpha".to_owned(),
+    );
+    let pod = Arc::new(SandboxPodView::from(raw_pod));
+    let ip = PodIp::parse("10.0.12.9")?;
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: None,
+        generation: 1,
+    };
+    let handoff = super::proxy_reresolve::PreIpHandoff::default();
+    handoff.set_deferred_metadata(Some(super::DeferredPodMetadata {
+        pod,
+        pod_ip: ip,
+        observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
+        observed_row_updated_at: initial.updated_at,
+    }));
+    let mut state = super::proxy_reresolve::PostIpProxyState::new(
+        &sub,
+        &target,
+        (ip, PodIpSource::Published),
+        &handoff,
+    );
+
+    let confirmed = sub
+        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+        .await?;
+    assert!(confirmed, "matching deferred confirmation should succeed");
+    let row = sub
+        .store
+        .active_execution_status(sbx)
+        .await?
+        .expect("active execution row exists");
+    assert_eq!(
+        row.activating_client_id.as_ref().map(|c| c.as_str()),
+        Some("client-alpha")
+    );
     Ok(())
 }

@@ -17,6 +17,19 @@ pub(crate) struct DeferredPodMetadata {
     /// used to reject stale UID adoption if the row moved to a different pod
     /// while the probe was in flight.
     pub(crate) observed_row_uid: Option<String>,
+    /// `updated_at` recorded on the active execution row when `pod` was observed,
+    /// preserving the pre-probe row fence so deferred persistence cannot
+    /// overwrite an intervening concurrent update to the row.
+    pub(crate) observed_row_updated_at: time::OffsetDateTime,
+}
+
+impl DeferredPodMetadata {
+    fn pod_fence(&self) -> ExpectedPodFence<'_> {
+        ExpectedPodFence(
+            self.observed_row_uid.as_deref(),
+            Some(self.observed_row_updated_at),
+        )
+    }
 }
 
 /// Defer pre-probe `persist_pod_metadata` writes when the wait has no caller-pinned
@@ -112,6 +125,8 @@ impl KubernetesSubstrate {
                 && row.placed_worker_node().as_deref() != node_name;
             let meta_matches = row_uid == pod_uid && row.pod_ip.as_deref() == Some(ip_str.as_str());
             if meta_matches && !place_worker {
+                self.maybe_repair_runtime_attribution(sandbox_id, &row, &deferred.pod)
+                    .await;
                 state.apply_confirmed_row(
                     pod_uid.map(str::to_owned),
                     row.placed_worker_node(),
@@ -120,7 +135,13 @@ impl KubernetesSubstrate {
                 );
                 return Ok(true);
             }
-            let gf = (target.generation, row.pod_fence());
+            if row_uid != deferred.observed_row_uid.as_deref()
+                || row.updated_at != deferred.observed_row_updated_at
+            {
+                state.clear_candidate();
+                return Ok(false);
+            }
+            let gf = (target.generation, deferred.pod_fence());
             let pi = (&*deferred.pod, Some(ip_str.as_str()));
             let pr = (place_worker, PlacementRetryDisposition::RetryConverges);
             match self
@@ -159,6 +180,42 @@ impl KubernetesSubstrate {
                 return Ok(false);
             }
             Ok(true)
+        }
+    }
+
+    async fn maybe_repair_runtime_attribution(
+        &self,
+        sandbox_id: SandboxId,
+        row: &ActiveExecutionStatusRow,
+        pod: &SandboxPodView,
+    ) {
+        let pod_client = pod.client_id();
+        if self.k8s.activation_client_attribution.is_enabled()
+            && let Some(pod_uid) = pod.uid()
+            && crate::store::attribution_update(
+                &row.lifecycle,
+                Some(pod_uid),
+                Some(pod_uid),
+                pod_client.as_ref(),
+                row.activating_client_id.as_ref(),
+            )
+            .is_some()
+            && let Err(err) = self
+                .store
+                .repair_runtime_attribution(
+                    sandbox_id,
+                    row.generation,
+                    pod_uid,
+                    pod_client.as_ref(),
+                )
+                .await
+        {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                generation = row.generation,
+                error = %err,
+                "failed to repair the sandbox's activating client after readiness confirmation"
+            );
         }
     }
 }
