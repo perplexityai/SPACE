@@ -110,6 +110,33 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("env = %#v, want %#v", env, wantEnv)
 	}
 
+	guestSteps, guestEnv, err := buildProvisionPlan(provisionConfig{
+		ClusterName:              "space-local",
+		Substrate:                "direct",
+		RustBuild:                "release",
+		StorageCreds:             "static",
+		TelemetryMode:            "off",
+		ObsLayout:                "ci",
+		BootstrapTimeout:         "1800",
+		PrebuiltTarballsManifest: "/tmp/prebuilt-tarballs.json",
+		SeedGuestBinDir:          "/tmp/guest-bins",
+		PrecreatedCluster:        true,
+	})
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(SeedGuestBinDir) failed: %v", err)
+	}
+	if !reflect.DeepEqual(guestSteps, wantPreSteps) {
+		t.Fatalf("guestSteps = %#v, want %#v", guestSteps, wantPreSteps)
+	}
+	if got := guestEnv["SPACE_SEED_GUEST_BIN_DIR"]; got != "/tmp/guest-bins" {
+		t.Fatalf("SPACE_SEED_GUEST_BIN_DIR = %q, want /tmp/guest-bins", got)
+	}
+	for _, legacyKey := range []string{"SPACE_KIND_RUST_ARTIFACTS", "SPACE_KIND_PREBUILT_RUST_IMAGE_ID", "SPACE_KIND_PREBUILT_RUST_SHA"} {
+		if _, ok := guestEnv[legacyKey]; ok {
+			t.Fatalf("expected %s to be omitted when SeedGuestBinDir is set", legacyKey)
+		}
+	}
+
 	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustSHA: "abc"}); err == nil {
 		t.Fatal("expected error when PrebuiltRustImageID is empty")
 	}
@@ -247,7 +274,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -296,7 +323,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:abc"}, nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -356,7 +383,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -416,7 +443,7 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:loaded"}, nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _ string, _ bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _ string, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
@@ -672,20 +699,33 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	// plus the generated prebuilt-tarballs.json manifest.
 	var sawPrecreated bool
 	var sawTarballsManifest string
+	srcDir := t.TempDir()
+	spacedSrc := filepath.Join(srcDir, "spaced")
+	spacedSvcSrc := filepath.Join(srcDir, "spaced-svc")
+	if err := os.WriteFile(spacedSrc, []byte("spaced-bin"), 0o755); err != nil {
+		t.Fatalf("write fake spaced: %v", err)
+	}
+	if err := os.WriteFile(spacedSvcSrc, []byte("spaced-svc-bin"), 0o755); err != nil {
+		t.Fatalf("write fake spaced-svc: %v", err)
+	}
+	var sawSeedGuestBinDir string
 	pExists := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			return &loadedImagesResult{
-				RustImageID: "sha256:rust",
 				ServiceTarballs: map[string]string{
-					"space-api": "/abs/space-api.tar",
+					"space-api":    "/abs/space-api.tar",
+					"space-worker": "/abs/space-worker.tar",
 				},
+				SpacedPath:    spacedSrc,
+				SpacedSvcPath: spacedSvcSrc,
 			}, nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest string, precreated bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir string, precreated bool) (bool, error) {
 			sawPrecreated = precreated
 			sawTarballsManifest = tarballsManifest
+			sawSeedGuestBinDir = seedGuestBinDir
 			return false, writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\n"))
 		},
 	}
@@ -703,6 +743,22 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	}
 	if sawTarballsManifest == "" {
 		t.Fatal("expected prebuilt tarballs manifest path to propagate to provisionFn")
+	}
+	if sawSeedGuestBinDir == "" {
+		t.Fatal("expected seedGuestBinDir to propagate to provisionFn")
+	}
+	for name, want := range map[string]string{"spaced": "spaced-bin", "spaced-svc": "spaced-svc-bin"} {
+		st, err := os.Lstat(filepath.Join(sawSeedGuestBinDir, name))
+		if err != nil {
+			t.Fatalf("lstat staged %s: %v", name, err)
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("expected regular executable %s, got mode %v", name, st.Mode())
+		}
+		got, err := os.ReadFile(filepath.Join(sawSeedGuestBinDir, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("staged %s = %q (err=%v), want %q", name, string(got), err, want)
+		}
 	}
 	rawManifest, err := os.ReadFile(sawTarballsManifest)
 	if err != nil {

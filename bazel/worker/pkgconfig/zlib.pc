@@ -1,0 +1,6 @@
+Name: zlib
+Description: zlib compression library
+Version: 1.4.0
+Libs: -Wl,-Bstatic -lz -Wl,-Bdynamic
+Libs.private: -Wl,-Bstatic -lz -Wl,-Bdynamic
+Cflags:

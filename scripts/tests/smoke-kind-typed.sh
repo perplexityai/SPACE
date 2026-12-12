@@ -285,33 +285,7 @@ case "$TARGET" in
     # shellcheck source=../../infra/space/kind/lib/substrate.sh
     source "$REPO_ROOT/infra/space/kind/lib/substrate.sh"
     deployed_substrate="$(space_kind_deployed_substrate "$SPACE_KIND_CLUSTER")" || exit 2
-    uv run "$UV_LOCK_MODE" --python 3.11 python -c '
-import sys
-from space_smoke.scenarios import REGISTRY
-
-target, surface, deployed_substrate = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    scenario = REGISTRY.get(target)
-except KeyError:
-    print(f"ERROR: unknown smoke scenario: {target}", file=sys.stderr)
-    raise SystemExit(2) from None
-if "kind" not in scenario.backends:
-    backends = ", ".join(sorted(scenario.backends))
-    print(f"ERROR: {target} runs only on backend(s) {backends}, not kind", file=sys.stderr)
-    raise SystemExit(2)
-if surface not in scenario.api_surfaces:
-    surfaces = ", ".join(sorted(scenario.api_surfaces))
-    print(f"ERROR: {target} supports API surface(s) {surfaces}, not {surface}", file=sys.stderr)
-    raise SystemExit(2)
-if deployed_substrate and deployed_substrate not in scenario.substrates:
-    substrates = ", ".join(sorted(scenario.substrates))
-    print(
-        f"ERROR: {target} runs only on substrate(s) {substrates}, "
-        f"not the deployed {deployed_substrate} Kind bench",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
-' "$TARGET" "$surface" "$deployed_substrate"
+    run_space_smoke validate "$TARGET" --backend kind --api-surface "$surface" --substrate "$deployed_substrate"
     case "$TARGET" in
       native.*|native_*.*)
         prepare_native_kind

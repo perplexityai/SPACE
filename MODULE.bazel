@@ -28,10 +28,14 @@ archive_override(
 bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
+bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
 bazel_dep(name = "protobuf", version = "35.1")
 
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
+bazel_dep(name = "rules_distroless", version = "0.9.4", dev_dependency = True)
+bazel_dep(name = "rules_foreign_cc", version = "0.17.0", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
@@ -432,4 +436,107 @@ http_archive(
     sha256 = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251",
     strip_prefix = "postgresql-16.16.0-aarch64-apple-darwin",
     urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-apple-darwin.tar.gz"],
+)
+
+# Worker runtime image dependencies (matches docker/Dockerfile.worker):
+# pinned Ubuntu 24.04 apt packages via rules_distroless, plus source archives
+# for e2fsprogs v1.47.4, btrfs-progs v7.3 (+ util-linux libblkid/libuuid), and
+# the pinned AWS CLI v2.27.41 binary bundle.
+apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
+apt.sources_list(
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+)
+apt.install(
+    dependency_set = "worker_noble_apt",
+    packages = [
+        "btrfs-progs",
+        "ca-certificates",
+        "containerd",
+        "cryptsetup-bin",
+        "dmsetup",
+        "e2fsprogs",
+        "iproute2",
+        "kmod",
+        "nftables",
+        "openssh-client",
+        "procps",
+        "sudo",
+        "util-linux",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+)
+use_repo(apt, "worker_noble_apt")
+
+http_archive(
+    name = "aws_cli_linux_x86_64",
+    build_file_content = """
+filegroup(
+    name = "dist",
+    srcs = glob(["aws/dist/**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "15daae6cc803984064e3d4be9cfd07c4ae8ea703633c0a0b67acc6e321f706a3",
+    urls = ["https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.27.41.zip"],
+)
+
+http_archive(
+    name = "e2fsprogs_src",
+    build_file_content = """
+filegroup(
+    name = "all_srcs",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b",
+    strip_prefix = "e2fsprogs-1.47.4",
+    urls = ["https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz"],
+)
+
+http_archive(
+    name = "btrfs_progs_src",
+    build_file_content = """
+filegroup(
+    name = "all_srcs",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a",
+    strip_prefix = "btrfs-progs-v7.3",
+    urls = ["https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"],
+)
+
+http_archive(
+    name = "util_linux_src",
+    build_file_content = """
+filegroup(
+    name = "all_srcs",
+    srcs = glob(["**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "5c1daf733b04e9859afdc3bd87cc481180ee0f88b5c0946b16fdec931975fb79",
+    strip_prefix = "util-linux-2.40.4",
+    urls = ["https://mirrors.edge.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
 )

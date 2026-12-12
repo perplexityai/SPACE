@@ -293,19 +293,26 @@ def space_image(ref, command, deps, prebuilt_tarball = False):
     })
 
 # Optional Bazel-native mode: when SPACE_KIND_PREBUILT_SERVICE_IMAGES=1, the
-# four Rust runtime service images (`space-api:local`, `space-data-plane:local`,
-# `space-cluster-controller:local`, `space-kind-key-broker:local`) and the two
-# Go helper images (`space-kind-sts-bridge:local`, `space-kind-fake-ec2:local`)
-# have already been built with `rules_oci`. When
-# SPACE_KIND_PREBUILT_TARBALLS_MANIFEST is also set, Tilt verifies provenance
-# from the tarballs and streams them directly into Kind node containerd via
-# `ctr images import` without touching the host Docker daemon.
+# Rust runtime service images (`space-api:local`, `space-data-plane:local`,
+# `space-cluster-controller:local`, `space-kind-key-broker:local`, and when
+# present in the manifest `space-worker:local`) and the two Go helper images
+# (`space-kind-sts-bridge:local`, `space-kind-fake-ec2:local`) have already
+# been built with `rules_oci`. When SPACE_KIND_PREBUILT_TARBALLS_MANIFEST is
+# also set, Tilt verifies provenance from the tarballs and streams them
+# directly into Kind node containerd via `ctr images import` without touching
+# the host Docker daemon. When SPACE_SEED_GUEST_BIN_DIR is also provided,
+# build-seed.sh consumes the Bazel-built guest binaries directly and
+# `space-rust-build-kind:local` is skipped entirely.
 PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") == "1"
 PREBUILT_TARBALLS_MANIFEST = os.getenv("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST", "")
 PREBUILT_TARBALLS = (
     decode_json(read_file(PREBUILT_TARBALLS_MANIFEST))
     if PREBUILT_SERVICE_IMAGES and PREBUILT_TARBALLS_MANIFEST else {}
 )
+PREBUILT_WORKER_TARBALL = PREBUILT_SERVICE_IMAGES and "space-worker" in PREBUILT_TARBALLS
+SEED_GUEST_BIN_DIR = os.getenv("SPACE_SEED_GUEST_BIN_DIR", "")
+if PREBUILT_WORKER_TARBALL and SEED_GUEST_BIN_DIR:
+    RUST_ARTIFACT_BUILD = "true"
 SKIP_UI = os.getenv("SPACE_KIND_SKIP_UI", "0") == "1"
 NODECTL_POLL_INTERVAL_SECS = os.getenv("SPACE_KIND_NODECTL_POLL_INTERVAL_SECS", "")
 API_MAX_SURGE = os.getenv("SPACE_KIND_API_MAX_SURGE", "")
@@ -388,17 +395,20 @@ rust_runtime_image(
 # with thin LTO.
 space_image(
     ref = "space-worker:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.worker"),
-        RUST_ARTIFACT_BUILD,
-        # --provenance=false (image_build) also keeps buildx from emitting a
-        # multi-platform manifest list, which `kind load docker-image` cannot
-        # ingest ("content digest ... not found").
-        (image_build("space-worker") + " -t $SPACE_BUILD_REF " +
-         "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA --build-arg SPACE_BUILD_TIME .").format(
-            RUST_ARTIFACT_IMAGE),
-    ]),
+    command = (
+        prebuilt_import_cmd("space-worker", rust_build = RUST_BUILD)
+        if PREBUILT_WORKER_TARBALL else " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.worker"),
+            RUST_ARTIFACT_BUILD,
+            # --provenance=false (image_build) also keeps buildx from emitting a
+            # multi-platform manifest list, which `kind load docker-image` cannot
+            # ingest ("content digest ... not found").
+            (image_build("space-worker") + " -t $SPACE_BUILD_REF " +
+             "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA --build-arg SPACE_BUILD_TIME .").format(
+                RUST_ARTIFACT_IMAGE),
+        ])
+    ),
     deps = RUST_ARTIFACT_DEPS + [
             "docker/Dockerfile.worker",
             "docker/space/nftables",
@@ -408,6 +418,7 @@ space_image(
             "scripts/k8s/sandbox-manager-start.sh",
             "scripts/space-sbx-db-migrate.sh",
             "templates/firecracker/recipes"],
+    prebuilt_tarball = PREBUILT_WORKER_TARBALL,
 )
 
 # space-seed-publish: carries the locally built production seed template

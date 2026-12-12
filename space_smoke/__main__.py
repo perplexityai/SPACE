@@ -1174,6 +1174,11 @@ def main() -> int:
     )
     describe = subparsers.add_parser("describe")
     describe.add_argument("scenario")
+    validate = subparsers.add_parser("validate")
+    validate.add_argument("scenario")
+    validate.add_argument("--backend", required=True)
+    validate.add_argument("--api-surface", required=True)
+    validate.add_argument("--substrate", default="")
     run = subparsers.add_parser("run")
     run.add_argument("scenario", nargs="?")
     run.add_argument("--all", action="store_true", dest="run_all")
@@ -1205,6 +1210,35 @@ def main() -> int:
         return 0
     if args.command == "describe":
         return _describe(args.scenario)
+    if args.command == "validate":
+        try:
+            scenario = REGISTRY.get(args.scenario)
+        except KeyError:
+            print(f"ERROR: unknown smoke scenario: {args.scenario}", file=sys.stderr)
+            return 2
+        if args.backend not in scenario.backends:
+            backends = ", ".join(sorted(scenario.backends))
+            print(
+                f"ERROR: {args.scenario} runs only on backend(s) {backends}, not {args.backend}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.api_surface not in scenario.api_surfaces:
+            surfaces = ", ".join(sorted(scenario.api_surfaces))
+            print(
+                f"ERROR: {args.scenario} supports API surface(s) {surfaces}, not {args.api_surface}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.substrate and args.substrate not in scenario.substrates:
+            substrates = ", ".join(sorted(scenario.substrates))
+            print(
+                f"ERROR: {args.scenario} runs only on substrate(s) {substrates}, "
+                f"not the deployed {args.substrate} Kind bench",
+                file=sys.stderr,
+            )
+            return 2
+        return 0
     selectors = sum(
         (
             args.scenario is not None,
