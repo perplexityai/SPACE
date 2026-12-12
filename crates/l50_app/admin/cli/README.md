@@ -520,14 +520,14 @@ capture is pinned.
 
 A restore that starts from `suspended`, a drain's evacuation of a suspended
 sandbox included, answers `503` with
-`a registered capture is stamped ahead of the database clock` when one of the
-sandbox's snapshot rows carries a timestamp later than the database's clock,
-which happens when that clock stepped backward after the row was written. The
-refusal writes nothing and spends no activation admission. Retry: the restore
-goes through once the clock has passed that timestamp. A drain counts the
-refusal as a failed restore attempt and retries it on its backoff. A drain's
-evacuation of a stopped sandbox isn't refused: it loads the disk artifact the
-sandbox pins and reads no timestamp.
+`restore claim refused for sandbox <id>: capture ahead of database clock` when
+one of the sandbox's snapshot rows or its `placement_changed_at` timestamp is at
+or ahead of the database's clock, which happens when that clock stepped backward
+after the row was written. The refusal writes nothing and spends no activation
+admission. Retry: the restore goes through once the clock has passed that
+timestamp. A drain counts the refusal as a failed restore attempt and retries it
+on its backoff. A drain's evacuation of a stopped sandbox isn't refused: it
+loads the disk artifact the sandbox pins and reads no timestamp.
 
 ## Warm pools
 
