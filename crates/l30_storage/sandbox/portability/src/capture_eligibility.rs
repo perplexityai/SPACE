@@ -324,12 +324,17 @@ fn restore_retry_source_capture_window_with_captured(
           AND COALESCE({snapshot_alias}.artifact_origin, '{suspend}') = '{suspend}' \
           AND ({sandbox_alias}.current_local_artifact_id IS NULL \
                OR (NOT ({pin_pre_claim}) \
+                   AND {sandbox_alias}.lifecycle_changed_at IS NOT NULL \
                    AND EXISTS (\
                        SELECT 1 \
                          FROM snapshots post_pin \
+                         JOIN sandbox_k8s_executions post_exec \
+                           ON post_exec.sandbox_id = {sandbox_alias}.id \
+                          AND post_exec.generation = post_pin.generation \
                         WHERE post_pin.sandbox_id = {sandbox_alias}.id \
                           AND {post_pin_matches} \
-                          AND NOT ({post_pin_before_claim})\
+                          AND NOT ({post_pin_before_claim}) \
+                          AND post_exec.created_at >= {sandbox_alias}.lifecycle_changed_at\
                    )) \
                OR ({snapshot_alias}.local_artifact_id IS NOT NULL \
                    AND {snapshot_alias}.artifact_kind = 'full')))"
@@ -340,10 +345,10 @@ fn restore_retry_source_capture_window_with_captured(
 /// admits only suspend captures (or legacy rows without a recorded origin) in
 /// the pre-claim retry source window. Compares `placement_changed_at` against
 /// [`capture_registered_at`] (keeping `timestamp < lifecycle_changed_at`) so
-/// post-relocation re-uploads of pre-relocation captures stay fenced, and gates
-/// markerless snapshots on `NOT restore_pin_predates_claim` so post-claim
-/// artifact publications from failed restore branches don't hide pre-claim
-/// legacy captures.
+/// post-relocation re-uploads of pre-relocation captures stay fenced, and
+/// keeps pre-claim markerless snapshots eligible when `current_local_artifact_id`
+/// is proved to belong to a post-claim execution (failing closed for pre-claim
+/// pins whose first backup registers late).
 pub fn restore_retry_source_capture_window(sandbox_alias: &str, snapshot_alias: &str) -> String {
     let captured = capture_registered_at(snapshot_alias);
     restore_retry_source_capture_window_with_captured(sandbox_alias, snapshot_alias, &captured)

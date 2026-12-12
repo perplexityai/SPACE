@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/environment_kernels.rs",
         "src/lib.rs",
+        "src/undispatched_restore_lease.rs",
         "src/worker_channels.rs",
     ],
     aliases = {
@@ -76,6 +77,7 @@ space_rust_test(
         "src/lib.rs",
         "src/tests.rs",
         "src/tests/activating_client.rs",
+        "src/tests/capture_order_selectors.rs",
         "src/tests/environment_gate/bindings.rs",
         "src/tests/environment_gate/legacy_checks.rs",
         "src/tests/environment_gate/misses.rs",
@@ -86,6 +88,7 @@ space_rust_test(
         "src/tests/restore_lease_completion.rs",
         "src/tests/runtime_evidence.rs",
         "src/tests/substrate_scope.rs",
+        "src/undispatched_restore_lease.rs",
         "src/worker_channels.rs",
         "src/worker_channels/tests.rs",
     ],

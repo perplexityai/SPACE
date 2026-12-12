@@ -303,25 +303,55 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
     }
 
     // 2. A markerless pre-claim suspend snapshot remains eligible on `Retry`
-    //    when a failed restore branch published a post-claim artifact and set
-    //    `current_local_artifact_id` to it.
+    //    and `NodeLookup` when `current_local_artifact_id` is proved to belong
+    //    to a post-claim execution (failed restore branch).
     let markerless_sb = h.sb("restoring", Some(10), Some(30)).await?;
     let legacy = h
         .bk(markerless_sb, (None, "suspend", "ready", None, 20))
         .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active, created_at)
+         VALUES ($1, 2, $2, 'ns', 'terminated', FALSE, NOW() - INTERVAL '5 minutes')"
+    ))
+    .bind(markerless_sb)
+    .bind(format!("p2-{markerless_sb}"))
+    .execute(h.0)
+    .await?;
     let post_claim_art = Uuid::now_v7();
-    let _post_claim_snap = h.rd(markerless_sb, post_claim_art, None, 5).await?;
+    let _post_claim_snap = h.rd(markerless_sb, post_claim_art, Some(2), 2).await?;
     h.pin(markerless_sb, post_claim_art).await?;
-    assert_eq!(
-        h.sel(markerless_sb, Retry).await?,
-        Some(legacy),
-        "post-claim pin must not hide pre-claim markerless snapshot"
-    );
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(markerless_sb, mode).await?,
+            Some(legacy),
+            "{mode:?}: post-claim execution pin must not hide pre-claim markerless snapshot"
+        );
+    }
 
-    // 3. When a pre-claim pin exists (`restore_pin_predates_claim`), or when
-    //    `current_local_artifact_id` has no post-claim snapshot row (e.g. an
-    //    un-uploaded pre-claim artifact or a Disk pin), the markerless
-    //    snapshot stays excluded.
+    // 3. When `current_local_artifact_id` has only a late first backup
+    //    registration after the claim with no post-claim execution proof (e.g.
+    //    a pre-claim pin whose upload started late), or no backup row at all,
+    //    stale markerless snapshots stay excluded.
+    let late_backup_sb = h.sb("restoring", Some(10), Some(30)).await?;
+    let _stale_legacy = h
+        .bk(late_backup_sb, (None, "suspend", "ready", None, 20))
+        .await?;
+    let pre_pin_art = Uuid::now_v7();
+    let _late_first = h
+        .bk(
+            late_backup_sb,
+            (Some(pre_pin_art), "suspend", "creating", Some(1), 2),
+        )
+        .await?;
+    h.pin(late_backup_sb, pre_pin_art).await?;
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(late_backup_sb, mode).await?,
+            None,
+            "{mode:?}: late backup of pre-claim pin must not fall back to markerless snapshot"
+        );
+    }
+
     let unuploaded_sb = h.sb("restoring", Some(10), Some(30)).await?;
     let _legacy2 = h
         .bk(unuploaded_sb, (None, "suspend", "ready", None, 20))
