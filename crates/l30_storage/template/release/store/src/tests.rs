@@ -1345,6 +1345,17 @@ async fn an_artifactless_other_spelling_original_neither_blocks_nor_wins() -> Te
             .all(|id| id != bound_e2),
         "unbound_e0 satisfies legacy_e0 target partition"
     );
+    // Pagination walks descending by id so multi-page campaigns enroll newest
+    // releases first.
+    let newer_hash = format!("sha256:{}", "ef".repeat(32));
+    let newer_e0 = insert_release(&db.pool, TEMPLATE, &newer_hash, Some(metadata(e0))).await?;
+    insert_location(&db.pool, newer_e0, "s3://bucket/newer").await?;
+    assert!(canonical_e0 < newer_e0);
+    let page1 = untwinned_source_releases_page(&db.pool, bound(e0), bound(e3), None, 1).await?;
+    assert_eq!(page1, vec![newer_e0]);
+    let page2 =
+        untwinned_source_releases_page(&db.pool, bound(e0), bound(e3), Some(newer_e0), 1).await?;
+    assert_eq!(page2, vec![canonical_e0]);
     Ok(())
 }
 

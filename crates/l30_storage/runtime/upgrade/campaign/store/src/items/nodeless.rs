@@ -117,33 +117,57 @@ pub(crate) const TEMPLATES_ROLLING_AFTER: &str = sql!(
 
 pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
-     ranked AS MATERIALIZED (
-         SELECT i.subject_id,
-                (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6)
-                 AND (i.attempts > 0 OR starts_with(i.last_error, $7))) AS started,
-                COALESCE(
-                    (SELECT MIN(o.created_at) FROM template_releases o
-                     WHERE o.template_name = r.template_name
-                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
-                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
-                    '-infinity'::timestamptz
-                ) AS vca,
-                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
-         FROM runtime_upgrade_items i
-         LEFT JOIN template_releases r ON r.id = i.subject_id
-         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
-     ),
-     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM ranked WHERE started) AS yes)
+     has_started AS MATERIALIZED (
+         SELECT EXISTS (
+             SELECT 1
+             FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight) < $5
+               AND i.campaign_id = $1
+               AND i.phase = $2
+               AND i.last_error IS NOT NULL
+               AND NOT starts_with(i.last_error, $6)
+               AND (i.attempts > 0 OR starts_with(i.last_error, $7))
+         ) AS yes
+     )
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT r.subject_id
-         FROM ranked r
-         WHERE r.started OR NOT (SELECT yes FROM has_started)
-         ORDER BY r.vca DESC, r.ca DESC, r.subject_id DESC
+         SELECT c.subject_id FROM (
+             SELECT i.subject_id,
+                    COALESCE(
+                        (SELECT MIN(o.created_at) FROM template_releases o
+                         WHERE o.template_name = r.template_name
+                           AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                          'sha256:' || replace(r.hash, 'sha256:', ''))),
+                        '-infinity'::timestamptz
+                    ) AS vca,
+                    COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+             FROM runtime_upgrade_items i
+             LEFT JOIN template_releases r ON r.id = i.subject_id
+             WHERE (SELECT total FROM in_flight) < $5
+               AND i.campaign_id = $1
+               AND i.phase = $2
+               AND (NOT (SELECT yes FROM has_started)
+                    OR (i.last_error IS NOT NULL
+                        AND NOT starts_with(i.last_error, $6)
+                        AND (i.attempts > 0 OR starts_with(i.last_error, $7))))
+         ) c
+         ORDER BY c.vca DESC, c.ca DESC, c.subject_id DESC
          LIMIT $3)"
 );
 
 pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     has_started AS MATERIALIZED (
+         SELECT EXISTS (
+             SELECT 1
+             FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight) < $5
+               AND i.campaign_id = $1
+               AND i.phase = $2
+               AND i.last_error IS NOT NULL
+               AND NOT starts_with(i.last_error, $6)
+               AND (i.attempts > 0 OR starts_with(i.last_error, $8))
+         ) AS yes
+     ),
      cursor_key AS MATERIALIZED (
          SELECT COALESCE(
                     (SELECT MIN(o.created_at) FROM template_releases o
@@ -155,35 +179,35 @@ pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
                 COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
          FROM template_releases r
          WHERE r.id = $7
-     ),
-     ranked AS MATERIALIZED (
-         SELECT i.subject_id,
-                (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6)
-                 AND (i.attempts > 0 OR starts_with(i.last_error, $8))) AS started,
-                COALESCE(
-                    (SELECT MIN(o.created_at) FROM template_releases o
-                     WHERE o.template_name = r.template_name
-                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
-                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
-                    '-infinity'::timestamptz
-                ) AS vca,
-                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
-         FROM runtime_upgrade_items i
-         LEFT JOIN template_releases r ON r.id = i.subject_id
-         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
-     ),
-     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM ranked WHERE started) AS yes)
+     )
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT r.subject_id
-         FROM ranked r
-         WHERE r.started OR NOT (SELECT yes FROM has_started)
-         ORDER BY ((r.vca, r.ca, r.subject_id) >= (
+         SELECT c.subject_id FROM (
+             SELECT i.subject_id,
+                    COALESCE(
+                        (SELECT MIN(o.created_at) FROM template_releases o
+                         WHERE o.template_name = r.template_name
+                           AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                          'sha256:' || replace(r.hash, 'sha256:', ''))),
+                        '-infinity'::timestamptz
+                    ) AS vca,
+                    COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+             FROM runtime_upgrade_items i
+             LEFT JOIN template_releases r ON r.id = i.subject_id
+             WHERE (SELECT total FROM in_flight) < $5
+               AND i.campaign_id = $1
+               AND i.phase = $2
+               AND (NOT (SELECT yes FROM has_started)
+                    OR (i.last_error IS NOT NULL
+                        AND NOT starts_with(i.last_error, $6)
+                        AND (i.attempts > 0 OR starts_with(i.last_error, $8))))
+         ) c
+         ORDER BY ((c.vca, c.ca, c.subject_id) >= (
                       COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
                       COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
                       $7)) ASC,
-                  r.vca DESC,
-                  r.ca DESC,
-                  r.subject_id DESC
+                  c.vca DESC,
+                  c.ca DESC,
+                  c.subject_id DESC
          LIMIT $3)"
 );
 

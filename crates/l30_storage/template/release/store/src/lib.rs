@@ -166,36 +166,6 @@ pub async fn source_releases_page(
     after: Option<Uuid>,
     limit: u32,
 ) -> Result<Vec<Uuid>, DbError> {
-    source_releases_page_filtered(executor, source, None, after, limit).await
-}
-
-/// Up to `limit` releases selected by `source`, after `after`, by id, that do
-/// not already have a usable release of the same digest (under either hash
-/// spelling) in `target`'s partition.
-///
-/// Matches [`release_of_hash_in_partition`]'s usability rule: a storage-less
-/// release in `target` when another release of the build owns a storage
-/// location does not count as a twin, so the source release still surfaces and
-/// triggers `InsertTwin::SlotTaken`.
-pub async fn untwinned_source_releases_page(
-    executor: impl Executor<'_>,
-    source: PartitionSelector,
-    target: PartitionSelector,
-    after: Option<Uuid>,
-    limit: u32,
-) -> Result<Vec<Uuid>, DbError> {
-    source_releases_page_filtered(executor, source, Some(target), after, limit).await
-}
-
-async fn source_releases_page_filtered(
-    executor: impl Executor<'_>,
-    source: PartitionSelector,
-    exclude_target: Option<PartitionSelector>,
-    after: Option<Uuid>,
-    limit: u32,
-) -> Result<Vec<Uuid>, DbError> {
-    let target_env = exclude_target.map(|t| t.environment.to_string());
-    let target_includes_unbound = exclude_target.is_some_and(|t| t.includes_unbound);
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
         "SELECT r.id
          FROM template_releases r
@@ -224,12 +194,53 @@ async fn source_releases_page_filtered(
                                   THEN 'sha256:' || r.hash
                               ELSE r.hash
                           END)))
-           AND ($5::TEXT IS NULL
+         ORDER BY r.id
+         LIMIT $4"
+    ))
+    .bind(source.environment.to_string())
+    .bind(source.includes_unbound)
+    .bind(after)
+    .bind(i64::from(limit))
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+/// Up to `limit` releases selected by `source`, before `before`, newest-first
+/// by id (`ORDER BY r.id DESC`), that do not already have a usable release of
+/// the same digest (under either hash spelling) in `target`'s partition.
+///
+/// Walking descending by UUIDv7 `id` ensures campaigns with more than one
+/// discovery page enroll the newest releases on the first tick so newest-first
+/// leasing is not defeated by pagination.
+///
+/// Matches [`release_of_hash_in_partition`]'s usability rule: a storage-less
+/// release in `target` when another release of the build owns a storage
+/// location does not count as a twin, so the source release still surfaces and
+/// triggers `InsertTwin::SlotTaken`.
+pub async fn untwinned_source_releases_page(
+    executor: impl Executor<'_>,
+    source: PartitionSelector,
+    target: PartitionSelector,
+    before: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<Uuid>, DbError> {
+    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
+        "SELECT r.id
+         FROM template_releases r
+         WHERE (r.execution_metadata->>'environment' = $1
+                OR ($2 AND r.execution_metadata->>'environment' IS NULL))
+           AND ($3::UUID IS NULL OR r.id < $3)
+           AND (EXISTS (
+                    SELECT 1
+                    FROM template_release_storage_locations l
+                    WHERE l.template_release_id = r.id)
                 OR NOT EXISTS (
                     SELECT 1
-                    FROM template_releases tw
-                    WHERE tw.template_name = r.template_name
-                      AND tw.hash IN (
+                    FROM template_releases any_r
+                    JOIN template_release_storage_locations al
+                      ON al.template_release_id = any_r.id
+                    WHERE any_r.template_name = r.template_name
+                      AND any_r.hash IN (
                           r.hash,
                           CASE
                               WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
@@ -240,40 +251,56 @@ async fn source_releases_page_filtered(
                               WHEN r.hash ~ '^[0-9a-f]{64}$'
                                   THEN 'sha256:' || r.hash
                               ELSE r.hash
-                          END)
-                      AND (tw.execution_metadata->>'environment' = $5
-                           OR ($6 AND tw.execution_metadata->>'environment' IS NULL))
-                      AND (EXISTS (
-                               SELECT 1
-                               FROM template_release_storage_locations tl
-                               WHERE tl.template_release_id = tw.id)
-                           OR NOT EXISTS (
-                               SELECT 1
-                               FROM template_releases any_t
-                               JOIN template_release_storage_locations atl
-                                 ON atl.template_release_id = any_t.id
-                               WHERE any_t.template_name = tw.template_name
-                                 AND any_t.hash IN (
-                                     r.hash,
-                                     CASE
-                                         WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
-                                             THEN substr(r.hash, 8)
-                                         ELSE r.hash
-                                     END,
-                                     CASE
-                                         WHEN r.hash ~ '^[0-9a-f]{64}$'
-                                             THEN 'sha256:' || r.hash
-                                         ELSE r.hash
-                                     END)))))
-         ORDER BY r.id
+                          END)))
+           AND NOT EXISTS (
+               SELECT 1
+               FROM template_releases tw
+               WHERE tw.template_name = r.template_name
+                 AND tw.hash IN (
+                     r.hash,
+                     CASE
+                         WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
+                             THEN substr(r.hash, 8)
+                         ELSE r.hash
+                     END,
+                     CASE
+                         WHEN r.hash ~ '^[0-9a-f]{64}$'
+                             THEN 'sha256:' || r.hash
+                         ELSE r.hash
+                     END)
+                 AND (tw.execution_metadata->>'environment' = $5
+                      OR ($6 AND tw.execution_metadata->>'environment' IS NULL))
+                 AND (EXISTS (
+                          SELECT 1
+                          FROM template_release_storage_locations tl
+                          WHERE tl.template_release_id = tw.id)
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM template_releases any_t
+                          JOIN template_release_storage_locations atl
+                            ON atl.template_release_id = any_t.id
+                          WHERE any_t.template_name = tw.template_name
+                            AND any_t.hash IN (
+                                r.hash,
+                                CASE
+                                    WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
+                                        THEN substr(r.hash, 8)
+                                    ELSE r.hash
+                                END,
+                                CASE
+                                    WHEN r.hash ~ '^[0-9a-f]{64}$'
+                                        THEN 'sha256:' || r.hash
+                                    ELSE r.hash
+                                END))))
+         ORDER BY r.id DESC
          LIMIT $4"
     ))
     .bind(source.environment.to_string())
     .bind(source.includes_unbound)
-    .bind(after)
+    .bind(before)
     .bind(i64::from(limit))
-    .bind(target_env)
-    .bind(target_includes_unbound)
+    .bind(target.environment.to_string())
+    .bind(target.includes_unbound)
     .fetch_all(executor.into_sqlx())
     .await?)
 }
