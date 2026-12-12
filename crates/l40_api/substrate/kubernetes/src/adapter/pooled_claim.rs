@@ -110,9 +110,11 @@ impl KubernetesSubstrate {
                             pod_name = %claim.pod_name,
                             attempt,
                             %error,
-                            "failed to validate claimed Kubernetes warm-pool pod; released claim and failing fast"
+                            "failed to validate claimed Kubernetes warm-pool pod; released claim and falling back"
                         );
-                        return Err(ControllerError::from(error));
+                        return Ok(PooledExecutionClaimAttempt::missed(
+                            claim_attempt.pool_shape,
+                        ));
                     }
                 };
                 // Usability first, and this order matters. A pod that is gone,
@@ -657,13 +659,11 @@ impl KubernetesSubstrate {
         }
         .await;
 
-        let first_release_err = claim_guard.release_deferred_lagging().await;
-        if let Some(release_err) = first_release_err
-            && result
-                .as_ref()
-                .is_ok_and(|attempt| attempt.claim.is_none() && attempt.refusal.is_none())
-        {
-            return Err(release_err);
+        if let Some(release_err) = claim_guard.release_deferred_lagging().await {
+            tracing::warn!(
+                error = %release_err,
+                "deferred reflector-lagging warm-pool claim release failed inline; leaving queued for background drop retry"
+            );
         }
         if result.as_ref().is_ok_and(|attempt| attempt.claim.is_some()) {
             claim_guard.transfer_selected_to_caller();

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::invalidate_claimed_pool_slot;
 
+const DROP_RELEASE_BUDGET: Duration = Duration::from_secs(5);
 const DROP_RELEASE_RETRY_DELAYS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(50),
@@ -137,8 +138,9 @@ impl Drop for PoolClaimCancelGuard {
         let active_claim = self.active_claim.take();
         let deferred = std::mem::take(&mut self.deferred_lagging_claims);
         self.task_tracker.spawn(async move {
+            let deadline = tokio::time::Instant::now() + DROP_RELEASE_BUDGET;
             for claim in deferred {
-                if let Err(error) = retry_release(&pool, &claim, true).await {
+                if let Err(error) = retry_release(&pool, &claim, true, deadline).await {
                     tracing::warn!(
                         claim_id = %claim.claim_id,
                         sandbox_id = %claim.sandbox_id,
@@ -149,7 +151,7 @@ impl Drop for PoolClaimCancelGuard {
                 }
             }
             if let Some(claim) = active_claim
-                && let Err(error) = retry_release(&pool, &claim, false).await
+                && let Err(error) = retry_release(&pool, &claim, false, deadline).await
             {
                 tracing::warn!(
                     claim_id = %claim.claim_id,
@@ -167,20 +169,40 @@ async fn retry_release(
     pool: &Db,
     claim: &HeldPoolClaim,
     lagging: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ControllerError> {
     let mut last_error = None;
     for delay in DROP_RELEASE_RETRY_DELAYS {
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or_else(|| {
+                ControllerError::internal("warm-pool claim drop release budget exhausted")
+            }));
         }
-        let res = if lagging {
-            release_lagging_claimed_pool_slot_by_ids(pool, claim.claim_id, claim.sandbox_id).await
-        } else {
-            release_claimed_pool_slot_by_ids(pool, claim.claim_id, claim.sandbox_id).await
+        if !delay.is_zero() {
+            tokio::time::sleep(delay.min(remaining)).await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last_error.unwrap_or_else(|| {
+                    ControllerError::internal("warm-pool claim drop release budget exhausted")
+                }));
+            }
+        }
+        let release_fut = async {
+            if lagging {
+                release_lagging_claimed_pool_slot_by_ids(pool, claim.claim_id, claim.sandbox_id)
+                    .await
+            } else {
+                release_claimed_pool_slot_by_ids(pool, claim.claim_id, claim.sandbox_id).await
+            }
         };
-        match res {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = Some(error),
+        match tokio::time::timeout_at(deadline, release_fut).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => {
+                return Err(last_error.unwrap_or_else(|| {
+                    ControllerError::internal("warm-pool claim drop release timed out")
+                }));
+            }
         }
     }
     Err(last_error.expect("DROP_RELEASE_RETRY_DELAYS is non-empty"))
