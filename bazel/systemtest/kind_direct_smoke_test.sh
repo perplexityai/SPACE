@@ -68,8 +68,15 @@ if [[ -z "${admin_token}" ]]; then
 fi
 printf 'y\n' | SPACE_API_TOKEN="${admin_token}" python3 examples/first_sandbox.py
 
-# 2. Run the typed Kind smoke suite (all tiers).
+# 2. Run the typed Kind smoke suite (routine tier, matching kind-ci.yml).
 log_dir="${TEST_UNDECLARED_OUTPUTS_DIR:-${TEST_TMPDIR:-/tmp}}"
+smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
+trap 'rm -rf "${smoke_tmp}"' EXIT
+export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
+(umask 077 && printf '%s\n' "${admin_token}" >"${SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE}")
+export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
+install -d -m 0700 "${SPACE_SMOKE_KIND_COLD_RECEIPTS}"
+
 smoke_log="${log_dir}/smoke-kind.log"
 set +e
 bash scripts/tests/smoke-kind-typed.sh all 2>&1 | tee "${smoke_log}"

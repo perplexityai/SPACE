@@ -95,9 +95,12 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p bazel-kind-diagnostics
-          if [[ -d "${HOME}/.space-devbox/kind" ]]; then
-            cp -a "${HOME}/.space-devbox/kind/." bazel-kind-diagnostics/ || true
-          fi
+          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              cp -a "$f" bazel-kind-diagnostics/ || true
+            fi
+          done
           for f in bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
             if [[ -f "$f" ]]; then
               echo "=== tail -n 120 $f ==="
