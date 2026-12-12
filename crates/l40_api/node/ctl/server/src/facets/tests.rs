@@ -1922,3 +1922,12 @@ fn template_publication_prefers_each_name_s_legacy_build() {
         ]
     );
 }
+
+/// A Sandbox Manager that cannot enforce a policy's forward rules answers
+/// UNSUPPORTED; node-controller must not count that as applied.
+#[test]
+fn unsupported_apply_decision_is_not_applied() {
+    let decision = network_policy::apply_decision_from_proto(5);
+    assert_eq!(decision, NetworkPolicyApplyDecision::Unsupported);
+    assert!(!network_policy::apply_decision_counts_as_applied(decision));
+}

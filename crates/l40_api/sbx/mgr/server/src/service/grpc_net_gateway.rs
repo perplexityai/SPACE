@@ -13,19 +13,29 @@
 //! selection, dry-run, and pacing live in the CLI (`space-sbxmgr
 //! cycle-net-gateway`) so an operator's terminal is the rate limit and abort
 //! point. In-flight guest connections through the old gateway drop; that is
-//! the accepted cost of cycling and why nothing cycles automatically.
+//! the accepted cost of cycling and why the only automatic cycle is
+//! [`SandboxManagerService::forward_rules_gate`]'s: one per sandbox and
+//! installed binary, when a policy with forward rules needs a gateway that
+//! enforces them.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_linux_ids::LinuxPid;
 use pplx_space_node_mgr_client::proto::StopProcessRequest;
+use pplx_space_sandbox_model::SandboxId;
 use tonic::{Request, Response, Status};
 
 use super::tail_support::connect_node;
 use super::{ALLOW_SANDBOX_OPERATOR, SandboxManagerService};
+use crate::gateway_capabilities::{
+    ForwardRulesGate, INSTALLED_GATEWAY, gate_forward_rules, replace_once,
+};
 use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
 
 /// Bounded waits for the old gateway to exit: after SIGTERM, then after the
@@ -35,6 +45,9 @@ use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
 const NETGTW_CYCLE_TERM_GRACE: Duration = Duration::from_secs(3);
 const NETGTW_CYCLE_KILL_GRACE: Duration = Duration::from_secs(2);
 const NETGTW_CYCLE_DEATH_POLL: Duration = Duration::from_millis(100);
+/// How long a gateway, including one just launched, may take to report
+/// whether it enforces egress forward rules. No answer reads as no.
+const FORWARD_RULES_STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the old gateway process ended during a cycle, recorded on the
 /// completed event. `OldProcessAlreadyGone` means a signal found the target
@@ -152,6 +165,140 @@ impl SandboxManagerService {
             old_build_git_sha,
             inherited_sockets,
         }))
+    }
+
+    /// Whether `policy` must not reach `sandbox` because of its forward rules:
+    /// its live gateway can't be brought to enforce them, or, without a live
+    /// gateway, the installed binary the next launch runs can't. False for a
+    /// rule-free policy, without asking anything.
+    pub(super) async fn forward_rules_refused(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        policy: &pplx_space_net_common::NetworkPolicy,
+    ) -> bool {
+        if !policy.has_egress_forward_rules() {
+            return false;
+        }
+        if Self::sandbox_has_live_net_gateway(sandbox) {
+            self.forward_rules_gate(sandbox, true).await == ForwardRulesGate::Unsupported
+        } else {
+            !INSTALLED_GATEWAY.installed_supports_forward_rules()
+        }
+    }
+
+    /// Whether `sandbox`'s gateway may receive a policy, by
+    /// [`gate_forward_rules`]. The running gateway answers through its stats.
+    /// An outdated one is replaced through the gateway cycle, handing its
+    /// sockets over, at most once per installed binary, and the replacement
+    /// answers.
+    pub(super) async fn forward_rules_gate(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        has_rules: bool,
+    ) -> ForwardRulesGate {
+        let id = sandbox.id.as_str();
+        let gateway_pid = AtomicU32::new(sandbox.netgtw_pid.unwrap_or(0));
+        let gateway_pid = &gateway_pid;
+        gate_forward_rules(
+            has_rules,
+            || INSTALLED_GATEWAY.installed_supports_forward_rules(),
+            move || async move {
+                gateway_supports_forward_rules(id, gateway_pid.load(Ordering::Relaxed)).await
+            },
+            move || async move {
+                let old_pid = gateway_pid.load(Ordering::Relaxed);
+                let service = self.clone();
+                let sandbox = sandbox.clone();
+                // A drain-tracked state writer, so a restart waits for the
+                // replacement instead of handing the sandbox over mid-cycle.
+                let replaced = replace_once(
+                    &INSTALLED_GATEWAY,
+                    Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN),
+                    id,
+                    async move {
+                        service
+                            .replace_gateway_for_forward_rules(&sandbox, old_pid)
+                            .await
+                    },
+                    |work| {
+                        self.spawn_detached_state_writer(
+                            "NetGatewayForwardRulesReplacement",
+                            id,
+                            work,
+                        )
+                        .inspect_err(|status| {
+                            tracing::info!(
+                                sandbox_id = %id,
+                                %status,
+                                "not replacing the net-gateway while Sandbox Manager drains"
+                            );
+                        })
+                        .ok()
+                    },
+                )
+                .await;
+                if let Some(new_pid) = replaced {
+                    gateway_pid.store(new_pid, Ordering::Relaxed);
+                }
+                replaced.is_some()
+            },
+        )
+        .await
+    }
+
+    /// Replace `sandbox`'s gateway process `old_pid` through the gateway
+    /// cycle, handing its sockets over, for a policy with forward rules, and
+    /// record it like an operator's cycle with a system trigger. Returns the
+    /// replacement's pid.
+    async fn replace_gateway_for_forward_rules(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        old_pid: u32,
+    ) -> Result<u32, String> {
+        let details = || {
+            SandboxEventDetails::default()
+                .trigger(SandboxEventTrigger::System)
+                .operation("net_gateway_cycle")
+                .net_gateway_pid(old_pid.to_string())
+        };
+        let replaced = match sandbox.uid {
+            Some(uid) if old_pid != 0 && sandbox.state.can_cycle_net_gateway() => {
+                self.replace_or_relaunch_netgtw(sandbox, uid, old_pid, true)
+                    .await
+            }
+            _ => Err(format!(
+                "cannot cycle net-gateway while sandbox is {}",
+                sandbox.state
+            )),
+        };
+        match replaced {
+            Ok((new_pid, _, kill_outcome)) => {
+                crate::metrics::sandbox::worker::net_gateway_cycle(
+                    crate::metrics::sandbox::worker::NetGatewayCycleResult::Ok,
+                );
+                emit_sandbox_event(
+                    &sandbox.id,
+                    SandboxEventType::NetGatewayCycleCompleted,
+                    SandboxEventSource::SbxManager,
+                    details()
+                        .pid(new_pid.to_string())
+                        .result(kill_outcome.as_str()),
+                );
+                Ok(new_pid)
+            }
+            Err(error) => {
+                crate::metrics::sandbox::worker::net_gateway_cycle(
+                    crate::metrics::sandbox::worker::NetGatewayCycleResult::Error,
+                );
+                emit_sandbox_event(
+                    &sandbox.id,
+                    SandboxEventType::NetGatewayCycleFailed,
+                    SandboxEventSource::SbxManager,
+                    details().error(error.clone()),
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Cycle the gateway, returning its replacement's pid, the sockets it
@@ -272,6 +419,30 @@ impl SandboxManagerService {
 
         Ok((new_pid, kill_outcome))
     }
+}
+
+/// Whether gateway process `pid` of sandbox `sandbox_id` reports that it
+/// enforces egress forward rules, or `None` without an answer. A gateway that
+/// predates the report answers false.
+async fn gateway_supports_forward_rules(sandbox_id: &str, pid: u32) -> Option<bool> {
+    let id = sandbox_id.parse::<SandboxId>().ok()?;
+    let gateway_pid = LinuxPid::try_from_u32(pid).ok();
+    let answer = tokio::time::timeout(FORWARD_RULES_STATS_TIMEOUT, async {
+        let mut client = crate::net_gateway_clients::client(id, gateway_pid)
+            .await
+            .ok()?;
+        let stats = client
+            .get_stats(pplx_space_net_gateway_client::proto::GetStatsRequest {})
+            .await
+            .ok()?;
+        Some(stats.into_inner().supports_egress_forward_rules)
+    })
+    .await;
+    let answer = answer.ok().flatten();
+    if answer.is_none() {
+        crate::net_gateway_clients::discard(id, gateway_pid);
+    }
+    answer
 }
 
 /// Poll the gateway's pid symlink until it stops resolving to a live process

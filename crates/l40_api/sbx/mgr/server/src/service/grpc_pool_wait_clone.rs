@@ -293,11 +293,14 @@ impl SandboxManagerService {
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
 
-        if let Some(policy) = template_network_policy.as_ref() {
-            self.template_network_policies
-                .require_hint(template, policy, network_policy_override.is_none())
-                .await?;
-        }
+        let owner_template_policy = match template_network_policy.as_ref() {
+            Some(policy) => {
+                self.template_network_policies
+                    .require_hint(template, policy, network_policy_override.is_none())
+                    .await?
+            }
+            None => None,
+        };
 
         let required_user = if Self::is_template_manager_peer(&peer) {
             Some(&TEMPLATE_MANAGER_SANDBOX_OWNER)
@@ -474,8 +477,53 @@ impl SandboxManagerService {
                 })?;
 
                 let adopted = self.lookup_sandbox(&id)?;
-                if Self::sandbox_has_live_net_gateway(&adopted) {
-                    let effective_policy = self.effective_network_policy(&adopted).await?;
+                let live_gateway = Self::sandbox_has_live_net_gateway(&adopted);
+                let effective_policy = if live_gateway {
+                    Some(self.effective_network_policy(&adopted).await?)
+                } else {
+                    None
+                };
+                // Roll the adoption back rather than hand forward rules to a
+                // gateway that cannot enforce them. A donor whose gateway is
+                // down is judged by its override, or by the template owner's
+                // policy its caller's hint was checked against. An inheriting
+                // caller that sent no hint gets that policy resolved here; if
+                // it can't be resolved yet, adoption proceeds as before, since
+                // no gateway can install it either until it resolves.
+                let resolved_template_policy = if effective_policy.is_none()
+                    && adopted.network_policy_override.is_none()
+                    && owner_template_policy.is_none()
+                {
+                    self.effective_network_policy(&adopted)
+                        .await
+                        .inspect_err(|status| {
+                            tracing::info!(
+                                sandbox_id = %id,
+                                %status,
+                                "adopting a donor whose inherited network policy is not resolvable yet"
+                            );
+                        })
+                        .ok()
+                } else {
+                    None
+                };
+                let held_policy = effective_policy
+                    .as_ref()
+                    .map(|effective| &effective.policy)
+                    .or(adopted.network_policy_override.as_ref())
+                    .or(owner_template_policy.as_ref().map(|owner| &owner.policy))
+                    .or(resolved_template_policy
+                        .as_ref()
+                        .map(|resolved| &resolved.policy));
+                if let Some(policy) = held_policy
+                    && self.forward_rules_refused(&adopted, policy).await
+                {
+                    return Err(Status::failed_precondition(
+                        crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                    )
+                    .into());
+                }
+                if let Some(effective_policy) = effective_policy {
                     let effective_policy_ref =
                         effective_network_policy_ref(&adopted, &effective_policy)?;
                     let route_verification_bundle =

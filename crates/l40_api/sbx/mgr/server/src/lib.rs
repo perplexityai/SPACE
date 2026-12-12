@@ -10,6 +10,7 @@ pub(crate) mod capture_record;
 pub(crate) mod config;
 pub(crate) mod disk_usage;
 mod earlier_release_state;
+pub(crate) mod gateway_capabilities;
 mod guest_filesystem_flush;
 mod inventory_budget;
 mod lifecycle_metrics;

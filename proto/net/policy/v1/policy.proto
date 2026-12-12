@@ -32,6 +32,10 @@ enum NetworkPolicyApplyDecision {
   NETWORK_POLICY_APPLY_DECISION_APPLY = 2;
   NETWORK_POLICY_APPLY_DECISION_REPAIR = 3;
   NETWORK_POLICY_APPLY_DECISION_CONFLICT = 4;
+  // The sandbox's gateway cannot enforce the policy's egress forward rules,
+  // so the policy was not delivered: the gateway keeps the policy it had and
+  // the new generation stays unapplied.
+  NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED = 5;
 }
 
 enum TlsInterception {

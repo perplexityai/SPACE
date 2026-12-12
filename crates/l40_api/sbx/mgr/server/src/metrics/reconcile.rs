@@ -30,6 +30,16 @@ pub fn apply_failed(facet: &str, error_class: &str) {
     );
 }
 
+/// One probe of the installed net-gateway binary's capabilities: `supported`,
+/// `unsupported` or `failed`.
+pub fn gateway_capability_probe(outcome: &str) {
+    counter(
+        "network.gateway_capability_probe",
+        1,
+        &[tag("outcome", outcome)],
+    );
+}
+
 pub fn apply_conflict(facet: &str) {
     counter("reconcile.apply.conflict", 1, &[tag("facet", facet)]);
 }

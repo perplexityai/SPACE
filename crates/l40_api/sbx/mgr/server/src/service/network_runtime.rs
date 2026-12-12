@@ -1317,6 +1317,7 @@ pub(super) fn apply_decision_to_proto(decision: ApplyDecisionKind) -> i32 {
         ApplyDecisionKind::Apply => NetworkPolicyApplyDecision::Apply as i32,
         ApplyDecisionKind::Repair => NetworkPolicyApplyDecision::Repair as i32,
         ApplyDecisionKind::Conflict => NetworkPolicyApplyDecision::Conflict as i32,
+        ApplyDecisionKind::Unsupported => NetworkPolicyApplyDecision::Unsupported as i32,
     }
 }
 

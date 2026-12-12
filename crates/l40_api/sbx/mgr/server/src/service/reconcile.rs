@@ -1137,6 +1137,17 @@ impl SandboxManagerService {
         } else {
             ApplyDecisionKind::Apply
         };
+        // Every queued and periodic delivery passes here, so a policy the
+        // gateway cannot enforce stays unapplied until a later pass finds it
+        // can.
+        if self
+            .forward_rules_gate(sandbox, effective_policy.policy.has_egress_forward_rules())
+            .await
+            == crate::gateway_capabilities::ForwardRulesGate::Unsupported
+        {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+            return Ok(ApplyDecisionKind::Unsupported);
+        }
         refresh_network_policy(
             &self.db,
             &sandbox.id,

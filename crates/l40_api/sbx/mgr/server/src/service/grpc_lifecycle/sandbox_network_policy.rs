@@ -144,23 +144,65 @@ impl SandboxManagerService {
                 "network policy generation conflict",
             ));
         }
-        match outcome.decision {
-            crate::db::NetworkPolicyOverrideUpdate::Apply => {
-                crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "apply");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Repair => {
-                crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "repair");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Skip => {
-                crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Conflict => unreachable!("handled above"),
-        }
-
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
+        // A policy with forward rules reaches only a gateway that enforces
+        // them. Otherwise it stays unapplied, the gateway keeps the policy it
+        // had, and the reply says UNSUPPORTED.
+        let refusal = self.forward_rules_refused(&sandbox, &effective_policy.policy);
+        // A synchronous caller's deadline must also cover the refresh it waits
+        // for. A gateway replacement that doesn't fit keeps running, and a
+        // retry finds it done.
+        let refusal_budget = (req.sync_to_gateway
+            && effective_policy.policy.has_egress_forward_rules())
+        .then(|| grpc_timeout_budget(&request))
+        .flatten()
+        .map(|budget| budget.saturating_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT));
+        let unsupported = match refusal_budget {
+            None => refusal.await,
+            Some(budget) => match tokio::time::timeout(budget, refusal).await {
+                Ok(refused) => refused,
+                Err(_) => {
+                    if outcome.queued_live_gateway {
+                        self.enqueue_network_policy_reconcile(sandbox.id.clone());
+                    }
+                    return Err(Status::unavailable(
+                        crate::gateway_capabilities::FORWARD_RULES_UPGRADE_PENDING,
+                    ));
+                }
+            },
+        };
+        if !unsupported {
+            match outcome.decision {
+                crate::db::NetworkPolicyOverrideUpdate::Apply => {
+                    crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "apply");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Repair => {
+                    crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "repair");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Skip => {
+                    crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Conflict => unreachable!("handled above"),
+            }
+        }
         let mut refreshed_sandbox = None;
-        if req.sync_to_gateway {
+        if unsupported {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+            emit_sandbox_event(
+                &sandbox.id,
+                SandboxEventType::NetworkPolicyUpdateFailed,
+                SandboxEventSource::SbxManager,
+                event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
+            );
+            // A synchronous caller treats success as the gateway confirming
+            // the policy, so it gets an error and rolls back.
+            if req.sync_to_gateway {
+                return Err(Status::failed_precondition(
+                    crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                ));
+            }
+        } else if req.sync_to_gateway {
             // Pool-member rejection happened up front, before the DB mutation.
             if !Self::sandbox_has_live_net_gateway(&sandbox) {
                 return Err(Status::unavailable(
@@ -232,7 +274,7 @@ impl SandboxManagerService {
             crate::db::NetworkPolicyOverrideUpdate::Skip => "skip",
             crate::db::NetworkPolicyOverrideUpdate::Conflict => "conflict",
         };
-        if outcome.decision != crate::db::NetworkPolicyOverrideUpdate::Skip {
+        if outcome.decision != crate::db::NetworkPolicyOverrideUpdate::Skip && !unsupported {
             emit_sandbox_event(
                 &sandbox.id,
                 SandboxEventType::NetworkPolicyUpdateRequested,
@@ -266,11 +308,15 @@ impl SandboxManagerService {
             effective_generation: effective_policy.generation,
             applied_generation: response_sandbox.applied_network_policy_generation,
             applied_source: response_sandbox.applied_network_policy_source.as_proto(),
-            apply_decision: apply_decision_to_proto(match outcome.decision {
-                crate::db::NetworkPolicyOverrideUpdate::Apply => ApplyDecisionKind::Apply,
-                crate::db::NetworkPolicyOverrideUpdate::Repair => ApplyDecisionKind::Repair,
-                crate::db::NetworkPolicyOverrideUpdate::Skip => ApplyDecisionKind::Skip,
-                crate::db::NetworkPolicyOverrideUpdate::Conflict => ApplyDecisionKind::Conflict,
+            apply_decision: apply_decision_to_proto(if unsupported {
+                ApplyDecisionKind::Unsupported
+            } else {
+                match outcome.decision {
+                    crate::db::NetworkPolicyOverrideUpdate::Apply => ApplyDecisionKind::Apply,
+                    crate::db::NetworkPolicyOverrideUpdate::Repair => ApplyDecisionKind::Repair,
+                    crate::db::NetworkPolicyOverrideUpdate::Skip => ApplyDecisionKind::Skip,
+                    crate::db::NetworkPolicyOverrideUpdate::Conflict => ApplyDecisionKind::Conflict,
+                }
             }),
             authority: effective_policy.authority.as_proto_i32(),
         }))
@@ -290,7 +336,8 @@ impl SandboxManagerService {
         if template.is_empty() {
             return Err(Status::invalid_argument("template is required"));
         }
-        req.policy
+        let policy = req
+            .policy
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("policy is required"))
             .and_then(network_policy_from_proto)?;
@@ -340,10 +387,18 @@ impl SandboxManagerService {
             }
         }
 
+        // The reconciler keeps the policy from each inheritor whose gateway
+        // cannot enforce its forward rules. Without the capability on the
+        // installed binary, no gateway on this node can be brought up to it.
+        let unsupported = policy.has_egress_forward_rules()
+            && !crate::gateway_capabilities::INSTALLED_GATEWAY.installed_supports_forward_rules();
+
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
             matched_sandboxes: sandboxes.len() as u32,
             notified_gateways: queued_gateways,
-            apply_decision: apply_decision_to_proto(if queued_gateways > repair_gateways {
+            apply_decision: apply_decision_to_proto(if unsupported {
+                ApplyDecisionKind::Unsupported
+            } else if queued_gateways > repair_gateways {
                 ApplyDecisionKind::Apply
             } else if repair_gateways > 0 {
                 ApplyDecisionKind::Repair
