@@ -55,6 +55,11 @@ struct Cli {
     #[arg(long = "known-egress-domain", value_name = "DOMAIN")]
     known_egress_domains: Vec<DomainName>,
 
+    /// Exact domains a default-deny policy allows in addition to its own
+    /// rules. The policy's explicit denies still apply to them.
+    #[arg(long = "platform-allow-domain", value_name = "DOMAIN")]
+    platform_allow_domains: Vec<DomainName>,
+
     /// Deprecated no-op: TLS ClientHello SNI sniffing is always on. Still
     /// accepted so a sandbox-manager predating the toggle's removal can launch
     /// this binary during the deploy window where the on-disk gateway binary
@@ -112,6 +117,7 @@ impl Cli {
                 InitialPolicyState::PendingPolicy
             },
             known_egress_domains: self.known_egress_domains,
+            platform_allow_domains: self.platform_allow_domains,
             route_identity,
             // Set by sandbox-manager when a traced request launches the
             // gateway, as the OpenTelemetry environment carrier names it.

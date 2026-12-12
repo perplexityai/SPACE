@@ -604,6 +604,7 @@ calls.
 | `SPACE_PLATFORM_KEK_PROVIDER` | none | |
 | `SPACE_BYOK_VOLUME_ENCRYPTION` | off | |
 | `SPACE_EGRESS_PROFILES`, `SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS` | unset / empty | |
+| `SPACE_NET_GATEWAY_PLATFORM_ALLOW_DOMAINS` | unset | Sandbox-manager: comma-separated exact domains, at most 16, that every default-deny gateway allows in addition to the sandbox's stored policy. A sandbox's policy is fixed at create, so this lets sandboxes created earlier reach a platform host after a restore or gateway relaunch. The policy's explicit denies still apply, and default-allow policies are unchanged. An invalid list is logged and ignored as a whole. |
 | `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` | off | API: whether a federated ECW fork may add egress profiles with `X-Space-Egress-Profiles: +name`. Off, forks ignore the header. Turn it on only after every cluster-controller applies fork additions, and off before downgrading one; see [egress-profiles.md](egress-profiles.md). |
 
 ### Turning firewall enrollment off
