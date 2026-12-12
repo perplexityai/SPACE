@@ -10342,6 +10342,7 @@ dependencies = [
  "pplx-space-template-store",
  "pplx-space-template-test-fixtures",
  "rstest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "time",

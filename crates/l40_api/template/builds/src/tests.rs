@@ -1471,3 +1471,167 @@ async fn submit_template_build_handles_pinned_guest_kernel_recipes_by_default_ca
     );
     Ok(())
 }
+
+#[rstest]
+#[tokio::test]
+async fn submit_template_build_derived_from_custom_kernel_base_respects_default_capability(
+    #[future] template_controller_fixture: TestDbResult<TemplateControllerFixture>,
+) -> TestDbResult<()> {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    use pplx_space_execution_spec::ExecutionMetadata;
+    use pplx_space_runtime_environment_policy_store::{
+        PolicyChange, PolicyChangeReason, set_default,
+    };
+
+    let fixture = template_controller_fixture.await?;
+    let pool = &fixture._db.pool;
+    let catalog = CompiledEnvironment::for_architecture(Arch::X86_64)?;
+    let e0_entry = catalog.iter().find(|entry| entry.name() == "e0").unwrap();
+    let e1_entry = catalog
+        .iter()
+        .find(|entry| entry.name() == "fc-1.17.0-linux-6.1.155")
+        .unwrap();
+    let e0 = e0_entry.definition().reference();
+    let e1 = e1_entry.definition().reference();
+
+    // Seed a custom-kernel base release (like bundled `seed` with BPF kernel)
+    // and a stock E0 base release.
+    let stock_e0 = e0_entry.definition().execution_requirements()?;
+    let mut custom_kernel = stock_e0.components()[0].clone();
+    custom_kernel.version = Some("vmlinux-6.1.155-bpf-modsig".parse()?);
+    custom_kernel.digest = Some(Digest::sha256([0x42; 32]));
+    custom_kernel.format = None;
+    let custom_seed_exec = ExecutionMetadata::new(
+        stock_e0.runtime().clone(),
+        stock_e0.guest(),
+        stock_e0.state_format().cloned(),
+        vec![custom_kernel],
+    )?;
+
+    insert_org_specific_template(pool, "custom-seed", TEST_ORG.as_uuid()).await?;
+    let custom_hash = format!("sha256:{}", "c".repeat(64));
+    let custom_release_id = insert_release(pool, "custom-seed", &custom_hash).await?;
+    insert_tag(pool, "custom-seed", custom_release_id, "latest").await?;
+    sqlx::query(sql!(
+        "UPDATE template_releases SET execution_metadata = $2 WHERE id = $1"
+    ))
+    .bind(custom_release_id)
+    .bind(serde_json::to_value(&custom_seed_exec)?)
+    .execute(pool)
+    .await?;
+
+    insert_org_specific_template(pool, "stock-seed", TEST_ORG.as_uuid()).await?;
+    let stock_hash = format!("sha256:{}", "d".repeat(64));
+    let stock_release_id = insert_release(pool, "stock-seed", &stock_hash).await?;
+    insert_tag(pool, "stock-seed", stock_release_id, "latest").await?;
+
+    let derived_recipe = |base: &str| build_proto::Recipe {
+        origin: Some(build_proto::recipe::Origin {
+            kind: Some(build_proto::recipe::origin::Kind::FromTemplate(
+                build_proto::recipe::origin::FromTemplate {
+                    base: base.to_string(),
+                },
+            )),
+        }),
+        ..Default::default()
+    };
+    let change = PolicyChange {
+        actor: None,
+        reason: PolicyChangeReason::new("test derived default")?,
+    };
+
+    // Cluster default = E0: derived build from custom-kernel base stays unbound,
+    // while derived build from stock E0 base binds to E0.
+    let mut tx = pool.begin().await?;
+    set_default(&mut *tx, e0, &change).await?;
+    tx.commit().await?;
+
+    let mut seen_custom_on_e0: Option<StartBuildRequest> = None;
+    let (_, response) = accepted_build(Some(fixture.builder_node_id));
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::CodeRuntime),
+                client_build_id: None,
+                recipe: derived_recipe("custom-seed:latest"),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_custom_on_e0 = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_custom_on_e0.expect("custom-base request dispatched");
+    assert!(req.environment.is_none());
+    assert!(req.recipe.is_some());
+
+    let mut seen_stock_on_e0: Option<StartBuildRequest> = None;
+    let (_, mut response) = accepted_build(Some(fixture.builder_node_id));
+    response.environment = Some(e0.to_string());
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::CodeRuntime),
+                client_build_id: None,
+                recipe: derived_recipe("stock-seed:latest"),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_stock_on_e0 = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_stock_on_e0.expect("stock-base request dispatched");
+    assert_eq!(
+        req.environment.as_ref().map(|e| e.reference.as_str()),
+        Some(e0.to_string().as_str())
+    );
+
+    // Cluster default = E1: derived build from custom-kernel base binds to E1.
+    let mut tx = pool.begin().await?;
+    set_default(&mut *tx, e1, &change).await?;
+    tx.commit().await?;
+
+    let mut seen_custom_on_e1: Option<StartBuildRequest> = None;
+    let (_, mut response) = accepted_build(Some(fixture.builder_node_id));
+    response.environment = Some(e1.to_string());
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::CodeRuntime),
+                client_build_id: None,
+                recipe: derived_recipe("custom-seed:latest"),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_custom_on_e1 = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_custom_on_e1.expect("custom-base on E1 dispatched");
+    assert_eq!(
+        req.environment.as_ref().map(|e| e.reference.as_str()),
+        Some(e1.to_string().as_str())
+    );
+    Ok(())
+}

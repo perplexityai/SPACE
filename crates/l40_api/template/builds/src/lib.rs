@@ -143,12 +143,12 @@ pub struct TemplateBuildSubmission {
 
 impl TemplateBuildSubmission {
     /// Authorize the recipe's base for the requesting organization and pin it
-    /// to the resolved release digest. Returns the base template's name, or
-    /// `None` for a recipe that builds from scratch.
+    /// to the resolved release digest. Returns the base template's name and
+    /// release ID, or `None` for a recipe that builds from scratch.
     async fn authorize_base(
         &mut self,
         pool: &pplx_space_postgres_pool::Db,
-    ) -> Result<Option<TemplateName>, ControllerError> {
+    ) -> Result<Option<(TemplateName, uuid::Uuid)>, ControllerError> {
         use build_proto::recipe::origin::Kind;
         if let Some(base) =
             self.recipe
@@ -163,7 +163,7 @@ impl TemplateBuildSubmission {
             let reference = base
                 .parse::<TemplateReference>()
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?;
-            let hash = crate::base::resolve_base(pool, &reference, self.org_id)
+            let (release_id, hash) = crate::base::resolve_base(pool, &reference, self.org_id)
                 .await
                 .map_err(|error| match error {
                     crate::base::ResolveBaseError::NotFound => {
@@ -186,7 +186,7 @@ impl TemplateBuildSubmission {
                 })?;
             *base = TemplateReference::with_artifact_digest(reference.name().clone(), hash.into())
                 .to_string();
-            return Ok(Some(reference.name().clone()));
+            return Ok(Some((reference.name().clone(), release_id)));
         }
         Ok(None)
     }
@@ -394,35 +394,23 @@ impl<A: SubstrateAdapter> TemplateController<A> {
         Fut: Future<Output = Result<BuildTemplateResponse, TemplateBuildAttemptError>>,
     {
         let org_id = submission.org_id;
-        let environment = match submission.environment {
-            Some(environment) => Some(environment),
-            None => {
-                let default = pplx_space_runtime_environment_policy_store::get_default(&self.pool)
-                    .await
-                    .map_err(|error| {
-                        TemplateBuildSubmitError::NotAccepted(runtime_environment_policy_error(
-                            "failed to load cluster default runtime environment",
-                            error,
-                        ))
-                    })?;
-                // A recipe that pins its own guest kernel (such as the bundled
-                // seed recipe) can bind only to a default environment that
-                // allows pinned guest kernels. When the cluster default
-                // rejects pinned kernels (e.g. E0), keep the build unbound
-                // instead of failing or dropping the recipe's kernel pin.
-                let resolved = default.filter(|reference| {
-                    !recipe_pins_guest_kernel(&submission.recipe)
-                        || default_supports_pinned_guest_kernel(*reference)
-                });
-                submission.environment = resolved;
-                resolved
-            }
+        let policy_default = match submission.environment {
+            Some(_) => None,
+            None => pplx_space_runtime_environment_policy_store::get_default(&self.pool)
+                .await
+                .map_err(|error| {
+                    TemplateBuildSubmitError::NotAccepted(runtime_environment_policy_error(
+                        "failed to load cluster default runtime environment",
+                        error,
+                    ))
+                })?,
         };
         let template_name = submission.target.template_name();
         let (base_grant, publication_grant) = self
-            .authorize_submission(&mut submission)
+            .authorize_submission(&mut submission, policy_default)
             .await
             .map_err(TemplateBuildSubmitError::NotAccepted)?;
+        let environment = submission.environment;
         let client_build_id = submission.client_build_id.clone();
         let response = match dispatch(submission.into_start_build_request(Some(publication_grant)))
             .await
@@ -477,11 +465,61 @@ impl<A: SubstrateAdapter> TemplateController<A> {
         Ok(recorded)
     }
 
-    /// Everything a submission does before it is sent: the ownership check
-    /// and the grants dispatch needs. A failure here sent nothing.
+    /// Decide whether an unbound submission can bind to `default`.
+    ///
+    /// Recipes that pin a custom guest kernel (`PinnedFromScratch`) or derive
+    /// from a base release carrying a custom kernel incompatible with `default`
+    /// (for example `seed` under an E0 cluster default) stay unbound so their
+    /// custom kernel is neither rejected nor silently dropped.
+    async fn resolve_default_environment_for_submission(
+        &self,
+        default: EnvironmentReference,
+        recipe: &build_proto::Recipe,
+        base_release_id: Option<uuid::Uuid>,
+    ) -> Result<Option<EnvironmentReference>, ControllerError> {
+        let Some(compiled_default) = compiled_environment_by_reference(default) else {
+            // Non-compiled references keep the cluster default so the builder
+            // validates them rather than silently falling back to unbound.
+            return Ok(Some(default));
+        };
+        if compiled_default.definition().allows_pinned_guest_kernel() {
+            return Ok(Some(default));
+        }
+        if recipe_pins_guest_kernel(recipe) {
+            return Ok(None);
+        }
+        let Some(release_id) = base_release_id else {
+            return Ok(Some(default));
+        };
+        let subject = pplx_space_template_release_store::release_subject(&self.pool, release_id)
+            .await
+            .map_err(|error| {
+                db_contention_error("failed to load base template execution metadata", &error)
+            })?;
+        let Some(metadata_value) = subject.and_then(|row| row.execution_metadata) else {
+            return Ok(Some(default));
+        };
+        let Ok(base_execution) =
+            serde_json::from_value::<pplx_space_execution_spec::ExecutionMetadata>(metadata_value)
+        else {
+            return Ok(Some(default));
+        };
+        if compiled_default
+            .cold_boot_execution(&base_execution)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(default))
+    }
+
+    /// Everything a submission does before it is sent: the ownership check,
+    /// default environment resolution against the recipe/base, and the grants
+    /// dispatch needs. A failure here sent nothing.
     async fn authorize_submission(
         &self,
         submission: &mut TemplateBuildSubmission,
+        policy_default: Option<EnvironmentReference>,
     ) -> Result<(Option<BuildBaseGrantId>, PublicationGrant), ControllerError> {
         let org_id = submission.org_id;
         let template_name = submission.target.template_name();
@@ -497,12 +535,24 @@ impl<A: SubstrateAdapter> TemplateController<A> {
                 "template belongs to another organization",
             ));
         }
+        let authorized_base = submission.authorize_base(&self.pool).await?;
+        if submission.environment.is_none()
+            && let Some(default) = policy_default
+        {
+            submission.environment = self
+                .resolve_default_environment_for_submission(
+                    default,
+                    &submission.recipe,
+                    authorized_base.as_ref().map(|(_, release_id)| *release_id),
+                )
+                .await?;
+        }
         // The grant must land before dispatch: the builder pulls the base as
         // soon as it accepts the job, and ClusterApi only lets a builder node
         // resolve an org-specific base that a fresh grant names. The response
         // then pins this submission's grant to the accepting builder.
-        let base_grant = match submission.authorize_base(&self.pool).await? {
-            Some(base) => Some(
+        let base_grant = match authorized_base {
+            Some((base, _)) => Some(
                 self.build_jobs
                     .record_base_grant(org_id, &template_name, &base)
                     .await
@@ -823,7 +873,9 @@ fn recipe_pins_guest_kernel(recipe: &build_proto::Recipe) -> bool {
     )
 }
 
-fn default_supports_pinned_guest_kernel(reference: EnvironmentReference) -> bool {
+fn compiled_environment_by_reference(
+    reference: EnvironmentReference,
+) -> Option<&'static pplx_space_execution_catalog::catalog::CompiledEnvironment> {
     use pplx_space_cpu_arch::Arch::{Aarch64, X86_64};
     use pplx_space_execution_catalog::catalog::CompiledEnvironment;
     for architecture in [X86_64, Aarch64] {
@@ -834,12 +886,10 @@ fn default_supports_pinned_guest_kernel(reference: EnvironmentReference) -> bool
             .iter()
             .find(|entry| entry.definition().reference() == reference)
         {
-            return entry.definition().allows_pinned_guest_kernel();
+            return Some(entry);
         }
     }
-    // Non-compiled references keep the cluster default so the builder
-    // validates them rather than silently falling back to unbound.
-    true
+    None
 }
 
 #[cfg(test)]

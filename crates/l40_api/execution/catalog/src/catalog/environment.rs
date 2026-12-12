@@ -556,6 +556,7 @@ impl CompiledEnvironment {
         let source = if source.environment().is_none() && source.components().is_empty() {
             if let Ok(entries) = Self::cached_for_architecture(source.guest().architecture)
                 && let Some(entry) = Self::of_execution(entries, source)
+                && entry.is_initial()
                 && let Ok(requirements) = entry.definition().execution_requirements()
             {
                 normalized = requirements;
