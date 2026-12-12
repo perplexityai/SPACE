@@ -1010,6 +1010,63 @@ pub(super) mod service_tests {
             .expect("releasing the first lease frees its memory and vCPUs");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn network_pool_status_reports_total_sandbox_capacity_only_when_asked() {
+        use crate::proto::node_manager_server::NodeManager as Rpc;
+
+        async fn status(
+            service: &NodeManagerService,
+            include_sandbox_resource_capacity: bool,
+        ) -> crate::proto::NetworkPoolStatusResponse {
+            let mut request = Request::new(crate::proto::NetworkPoolStatusRequest {
+                include_sandbox_resource_capacity,
+            });
+            request
+                .extensions_mut()
+                .insert(PeerIdentity::new(0, 0, None));
+            Rpc::get_network_pool_status(service, request)
+                .await
+                .unwrap()
+                .into_inner()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        // 64 GiB total, mostly in use: capacity ignores what is in use.
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       67108864 kB\nMemAvailable:   1048576 kB\n",
+        )
+        .unwrap();
+        let mut service = service_for_unit_tests().await;
+        service.memory_admission_config = MemoryAdmissionConfig {
+            reserve_mib: 1024,
+            ..Default::default()
+        };
+        service.memory_admission_sources =
+            MemoryAdmissionSources::new(meminfo_path.clone(), root.path().join("cgroups"));
+
+        let unasked = status(&service, false).await;
+        assert_eq!(unasked.sandbox_memory_capacity_mib, None);
+        assert!(!unasked.sandbox_memory_capacity_unreadable);
+
+        let unbounded = status(&service, true).await;
+        assert_eq!(unbounded.sandbox_vcpu_capacity, None);
+        assert_eq!(unbounded.sandbox_memory_capacity_mib, Some(64_512));
+
+        let service =
+            service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+                max_configured_vcpus: Some(48),
+            });
+        assert_eq!(status(&service, true).await.sandbox_vcpu_capacity, Some(48));
+
+        std::fs::remove_file(&meminfo_path).unwrap();
+        let unreadable = status(&service, true).await;
+        assert_eq!(unreadable.sandbox_memory_capacity_mib, None);
+        assert!(unreadable.sandbox_memory_capacity_unreadable);
+        assert_eq!(unreadable.sandbox_vcpu_capacity, Some(48));
+    }
+
     pub(in crate::service) fn bind_test_execution(
         service: &NodeManagerService,
         sandbox_id: &str,

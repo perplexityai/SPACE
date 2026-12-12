@@ -20,7 +20,9 @@ use pplx_space_sandbox_model::SandboxId;
 use crate::cgroup_paths::{CGROUP_BASE, jailer_cgroup_path};
 pub const DEFAULT_VCPU_COUNT: u32 = 2;
 pub const DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB: u64 = 8192;
-pub const DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB: u64 = 128;
+pub use pplx_space_sandbox_model::{
+    DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB, sandbox_memory_headroom_for_guest_mib,
+};
 pub const DEFAULT_MEMORY_MAX_MIB: u64 =
     DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
 pub const MIN_PARENT_MEMORY_RESERVE_MIB: u64 = 1024;
@@ -335,20 +337,6 @@ pub fn sandbox_guest_memory_max_mib(sandbox_cgroup_memory_mib: u64) -> Option<u6
         DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
         None,
     )
-}
-
-/// Host memory a VM's cgroup needs beyond `guest_memory_mib` of guest RAM:
-/// `fixed_headroom_mib`, plus, when `guest_mib_per_headroom_mib` is set, one
-/// MiB per that many MiB of guest RAM. Host and EPT page tables for guest RAM
-/// grow with the guest, so a fixed headroom alone is too small for big guests.
-pub fn sandbox_memory_headroom_for_guest_mib(
-    guest_memory_mib: u64,
-    fixed_headroom_mib: u64,
-    guest_mib_per_headroom_mib: Option<NonZeroU64>,
-) -> u64 {
-    let scaled_mib =
-        guest_mib_per_headroom_mib.map_or(0, |per_mib| guest_memory_mib.div_ceil(per_mib.get()));
-    fixed_headroom_mib.saturating_add(scaled_mib)
 }
 
 /// Largest guest RAM whose headroom (see

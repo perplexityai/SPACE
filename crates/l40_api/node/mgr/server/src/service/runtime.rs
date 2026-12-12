@@ -1284,12 +1284,24 @@ impl NodeManagerService {
         let counts = self.pool.counts().map_err(slot_store_status)?;
         let draining = self.pool.is_draining().map_err(slot_store_status)?;
         let config = self.pool.config();
-        Ok(Response::new(network_pool_status_response(
-            &counts,
-            draining,
-            &config,
-            self.sandbox_cgroup_config,
-        )))
+        let mut response =
+            network_pool_status_response(&counts, draining, &config, self.sandbox_cgroup_config);
+        if request.get_ref().include_sandbox_resource_capacity {
+            let memory_capacity_mib = self
+                .memory_admission_config
+                .sandbox_memory_capacity_mib(&self.memory_admission_sources)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "sandbox memory capacity: node memory read failed");
+                })
+                .ok();
+            set_sandbox_resource_capacity(
+                &mut response,
+                self.vcpu_admission_config,
+                memory_capacity_mib,
+            );
+        }
+        Ok(Response::new(response))
     }
 
     pub(super) async fn list_network_leases(
