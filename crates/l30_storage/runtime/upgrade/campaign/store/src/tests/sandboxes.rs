@@ -492,14 +492,26 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     );
     let t_k8s = insert_sandbox(pool, k8s, Stopped, Some(node_a)).await?;
     let t_space = insert_sandbox(pool, SubstrateKind::Space, Stopped, Some(node_a)).await?;
-    insert_pending(&store_db, campaign, Sbx, &[t_k8s, t_space], MAX_ATTEMPTS).await?;
+    let t_space_settled = insert_sandbox(pool, SubstrateKind::Space, Stopped, Some(node_a)).await?;
+    insert_pending(
+        &store_db,
+        campaign,
+        Sbx,
+        &[t_k8s, t_space, t_space_settled],
+        MAX_ATTEMPTS,
+    )
+    .await?;
     let cleanup = format!(
         "{}err",
         crate::sandboxes::TARGET_START_FAILED_CLEANUP_PREFIX
     );
-    for id in [t_k8s, t_space] {
+    for (id, err) in [
+        (t_k8s, cleanup.as_str()),
+        (t_space, cleanup.as_str()),
+        (t_space_settled, crate::sandboxes::TARGET_START_SETTLED),
+    ] {
         let item = lease_1(id).await;
-        assert!(finish_item(pool, &item, &retry(&cleanup)).await?);
+        assert!(finish_item(pool, &item, &retry(err)).await?);
     }
     let cross: Vec<_> = started_q(&[], None, 10)
         .await?
@@ -507,7 +519,12 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
         .into_iter()
         .map(|i| (i.sandbox_id, i.starting_on_target))
         .collect();
-    assert!(cross.contains(&(t_k8s, true)) && cross.iter().all(|i| i.0 != t_space));
+    assert!(
+        cross.contains(&(t_k8s, true))
+            && cross
+                .iter()
+                .all(|i| i.0 != t_space && i.0 != t_space_settled)
+    );
     pause_campaign(&store_db, campaign, &PhaseChange::default()).await?;
     assert!(!started_q(&[], None, 10).await?.gate_open);
     resume_campaign(&store_db, campaign, &PhaseChange::default(), false).await?;
