@@ -373,6 +373,8 @@ async fn an_ambiguous_restore_source_is_permanent_not_a_retry_response() {
         &SandboxManagerService::for_test(crate::db::test_conn()),
         SuspendRestorePlacement::RemoteOnly,
         None,
+        None,
+        None,
         &mut provenance,
         |sandbox_id, _| async move {
             Err(crate::snapshot_restore::RestoreError::RestoreSourceUnordered(sandbox_id))
