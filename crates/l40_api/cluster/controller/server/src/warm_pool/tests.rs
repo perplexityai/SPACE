@@ -1345,7 +1345,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
         content_hash,
     )
     .await?;
-    set_pool_max_warming(&db.pool, config_id, 4).await?;
+    set_pool_max_warming(&db.pool, config_id, 5).await?;
     let ready_slot = store
         .insert_warming_slot(NewPoolSlot {
             config_id,
