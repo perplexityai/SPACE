@@ -12,7 +12,7 @@ import (
 
 func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	steps, env, err := buildProvisionPlan(provisionConfig{
-		ClusterName:         "space-ci",
+		ClusterName:         "space-local",
 		Substrate:           "direct",
 		RustBuild:           "release",
 		StorageCreds:        "static",
@@ -36,7 +36,7 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantEnv := map[string]string{
-		"SPACE_KIND_CLUSTER":                 "space-ci",
+		"SPACE_KIND_CLUSTER":                 "space-local",
 		"SPACE_KIND_SUBSTRATE":               "direct",
 		"SPACE_KIND_RUST_BUILD":              "release",
 		"SPACE_KIND_STORAGE_CREDENTIALS":     "static",
@@ -59,12 +59,12 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatal("expected error when PrebuiltRustSHA is empty")
 	}
 
-	tdArgv, tdEnv := buildTeardownPlan("/repo", "space-ci")
+	tdArgv, tdEnv := buildTeardownPlan("/repo", "space-local")
 	wantTDArgv := []string{"bash", "/repo/infra/space/kind/scripts/teardown.sh"}
 	if !reflect.DeepEqual(tdArgv, wantTDArgv) {
 		t.Fatalf("teardown argv = %#v, want %#v", tdArgv, wantTDArgv)
 	}
-	if !reflect.DeepEqual(tdEnv, map[string]string{"SPACE_KIND_CLUSTER": "space-ci"}) {
+	if !reflect.DeepEqual(tdEnv, map[string]string{"SPACE_KIND_CLUSTER": "space-local"}) {
 		t.Fatalf("teardown env = %#v", tdEnv)
 	}
 }

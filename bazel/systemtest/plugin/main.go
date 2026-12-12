@@ -34,7 +34,7 @@ const (
 	pluginVersion      = "0.1.0"
 	portsSchemaID      = "systemtest.ports"
 	kindClusterSchema  = "space.kind.cluster"
-	defaultClusterName = "space-ci"
+	defaultClusterName = "space-local"
 	defaultSubstrate   = "direct"
 	defaultRustBuild   = "release"
 	defaultStorageCred = "none"

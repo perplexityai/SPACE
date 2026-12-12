@@ -15,7 +15,7 @@ systemtest_plugin(
 
 kind_cluster(
     name = "kind_direct_cluster",
-    cluster_name = "space-ci",
+    cluster_name = "space-local",
     images_manifest = "//docker:kind_service_images_manifest",
     observability_layout = "ci",
     plugin = ":kind_plugin",
