@@ -40,6 +40,23 @@ def _line_number_at_byte_offset(raw: bytes, byte_offset: int) -> int:
     return raw[:byte_offset].count(b"\n") + 1
 
 
+def _decode_pg_string_literal(raw_literal: str) -> str | None:
+    """Decode a PostgreSQL string literal (e.g. '!' or E'!') via pglast."""
+    try:
+        stmts = parse_sql(f"SELECT {raw_literal}")
+    except ParseError:
+        return None
+    if len(stmts) != 1 or not isinstance(stmts[0].stmt, ast.SelectStmt):
+        return None
+    targets = stmts[0].stmt.targetList or ()
+    if len(targets) != 1 or not isinstance(targets[0], ast.ResTarget):
+        return None
+    val = targets[0].val
+    if isinstance(val, ast.A_Const) and isinstance(val.val, ast.String):
+        return val.val.sval
+    return None
+
+
 def _decode_pg_uident(raw_tok: str, escape_char: str = "\\") -> str:
     """Decode a PostgreSQL U&\"...\" Unicode identifier token."""
     inner = raw_tok[3:-1].replace('""', '"')
@@ -94,8 +111,9 @@ def _scan_plpgsql_uuid_v4_calls(body: str) -> list[tuple[int, str]]:
                 and tokens[idx + 2].name == "SCONST"
             ):
                 esc_raw = body[tokens[idx + 2].start : tokens[idx + 2].end + 1]
-                if len(esc_raw) == 3 and esc_raw[0] == "'" and esc_raw[2] == "'":
-                    escape_char = esc_raw[1]
+                decoded_escape = _decode_pg_string_literal(esc_raw)
+                if decoded_escape is not None and len(decoded_escape) == 1:
+                    escape_char = decoded_escape
                 next_idx = idx + 3
             ident = _decode_pg_uident(raw_ident, escape_char).lower()
         else:
@@ -264,6 +282,7 @@ class PostgresMigrationsPolicyTest(unittest.TestCase):
             'DO $$ BEGIN PERFORM U&"gen\\005Frandom_uuid"(); END $$;\n',
             'DO $$ BEGIN PERFORM U&"\\+000067en_random_uuid"(); END $$;\n',
             "DO $$ BEGIN PERFORM U&\"gen!005Frandom_uuid\" UESCAPE '!'(); END $$;\n",
+            "DO $$ BEGIN PERFORM U&\"gen!005Frandom_uuid\" UESCAPE E'!'(); END $$;\n",
         ):
             with self.subTest(sql=sql):
                 violations = check_migration_sql("test.up.sql", sql, check_uuid_v4=True)
