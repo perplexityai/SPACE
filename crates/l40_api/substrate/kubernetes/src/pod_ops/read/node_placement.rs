@@ -26,6 +26,9 @@ struct ConfirmSlot {
     result: OnceLock<Result<Arc<Node>, NodeGetFailure>>,
 }
 
+type PrimaryNodeOk = (Arc<ConfirmSlot>, Arc<Node>);
+type PrimaryNodeErr = (Arc<ConfirmSlot>, NodeGetFailure);
+
 /// Per-process coalescer for cold-cache `GET /api/v1/nodes/{name}` lookups
 /// during pod placement.
 ///
@@ -38,8 +41,7 @@ struct ConfirmSlot {
 /// fanning out.
 pub(crate) struct NodeLookupCoalescer {
     next_flight_seq: AtomicU64,
-    primary:
-        WorkCoalescer<String, (Arc<ConfirmSlot>, Arc<Node>), (Arc<ConfirmSlot>, NodeGetFailure)>,
+    primary: WorkCoalescer<String, PrimaryNodeOk, PrimaryNodeErr>,
     confirm: WorkCoalescer<(String, u64), Arc<Node>, NodeGetFailure>,
 }
 
