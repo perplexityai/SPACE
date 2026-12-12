@@ -281,6 +281,60 @@ py_test(
 # Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
 # ---------------------------------------------------------------------------
 
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x86_64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "cargo_deny_bin",
+    actual = select({
+        ":linux_x86_64": "@cargo_deny_linux_x86_64//:cargo-deny",
+        ":linux_aarch64": "@cargo_deny_linux_aarch64//:cargo-deny",
+        ":darwin_arm64": "@cargo_deny_darwin_arm64//:cargo-deny",
+        ":darwin_x86_64": "@cargo_deny_darwin_x86_64//:cargo-deny",
+    }),
+)
+
+alias(
+    name = "cargo_vet_bin",
+    actual = select(
+        {
+            ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",
+            ":darwin_arm64": "@cargo_vet_darwin_arm64//:cargo-vet",
+            ":darwin_x86_64": "@cargo_vet_darwin_x86_64//:cargo-vet",
+        },
+        no_match_error = "Upstream cargo-vet v0.10.5 publishes prebuilt binaries only for linux/x86_64, darwin/arm64, and darwin/x86_64.",
+    ),
+)
+
 cargo_deny_test(
     name = "cargo_deny_test",
     size = "medium",
@@ -301,11 +355,7 @@ cargo_deny_test(
         "no-remote-exec",
         "requires-network",
     ],
-    target_compatible_with = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
-    ],
-    tool = "@cargo_deny_linux_x86_64//:cargo-deny",
+    tool = ":cargo_deny_bin",
 )
 
 cargo_vet_test(
@@ -316,17 +366,15 @@ cargo_vet_test(
         "//:workspace_crate_sources",
     ],
     supply_chain = ["//:supply_chain_files"],
-    # cargo metadata --locked resolves crate manifests from crates.io;
-    # supply-chain audits use the checked-in imports.lock via --locked.
-    # `external` keeps `--config=ci` (RBE) 100% hermetic.
+    # supply-chain audits use the checked-in imports.lock via --locked, but
+    # cargo-vet unconditionally invokes `cargo metadata` which needs external
+    # crate Cargo.toml manifests (including git deps) that rules_rs does not
+    # export as a Cargo vendor tree. `external` keeps `--config=ci` (RBE)
+    # 100% hermetic.
     tags = [
         "external",
         "no-remote-exec",
         "requires-network",
     ],
-    target_compatible_with = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
-    ],
-    tool = "@cargo_vet_linux_x86_64//:cargo-vet",
+    tool = ":cargo_vet_bin",
 )

@@ -25,6 +25,9 @@ it may depend on; `crates/AGENTS.md` says how to choose the layer. archcheck's
 `layers` rule (`cargo arch`, `crates/tools/archcheck/README.md`) enforces
 placement and dependency direction.
 
+Bazel rules, `BUILD.bazel` conventions, cross-platform tool selection, RBE
+hermeticity, and Bazel CI workflow contracts live in `bazel/AGENTS.md`.
+
 Repository skills live under `.agents/plugins/pplx-space/skills/` and are
 exposed through `.agents/skills/` and `.claude/skills/`. Load a skill only when
 its description matches the task.
