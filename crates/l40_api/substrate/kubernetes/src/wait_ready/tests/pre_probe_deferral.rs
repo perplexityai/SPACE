@@ -1,0 +1,313 @@
+//! Regression tests for deferred pre-probe pod metadata persistence,
+//! published-address active-ownership confirmation, wake UID pinning, and
+//! narrowed `ReadinessFallbackPermit` lifetime.
+
+use super::proxy_reresolve::{PostIpProxyState, PreIpHandoff};
+use super::*;
+use crate::test_fixtures::scripted_kube_client_async;
+use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_sql_locator::sql;
+
+#[tokio::test(flavor = "current_thread")]
+async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_replacement()
+-> Result<(), BoxError> {
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let pod_name = "space-sbx-defer-pre-probe-g1";
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, "pod-a", Some("10.0.9.10"), true)
+        .await?;
+
+    let pod_b = sandbox_pod(pod_name, "pod-b", sbx, 1, "Running", Some("10.0.9.20"));
+    let reply = Arc::new(Mutex::new(pod_b.clone()));
+    let served = Arc::clone(&reply);
+    let (client, _log) = scripted_kube_client(move |_| pod_reply(&served.lock().unwrap()));
+    let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    apply_pod(&writer, &events_tx, pod_name, pod_b);
+
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: None,
+        generation: 1,
+    };
+    let handoff = PreIpHandoff::default();
+    let (obs_tx, _) = tokio::sync::watch::channel(None);
+    let dl = Instant::now() + Duration::from_secs(2);
+    let ((ip, src), _) = sub
+        .reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff))
+        .await?
+        .expect("unpinned wait resolves candidate IP");
+    assert_eq!(
+        (ip, src),
+        (PodIp::parse("10.0.9.20")?, PodIpSource::Published)
+    );
+
+    // Pre-probe: PostgreSQL must still hold the prior pod until confirmation.
+    let pre = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(pre.pod_uid.as_ref().map(PodUid::as_str), Some("pod-a"));
+    assert_eq!(pre.pod_ip.as_deref(), Some("10.0.9.10"));
+
+    // Concurrent replacement to pod-c while probing pod-b must reject stale adoption.
+    let mut stale_post = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
+    sub.store
+        .persist_pod_metadata(sbx, 1, Some("pod-c"), Some("10.0.9.30"), None)
+        .await?;
+    assert!(
+        !sub.record_confirmed(sbx, ip, src, &target, &mut stale_post)
+            .await?
+    );
+    let after_stale = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(
+        after_stale.pod_uid.as_ref().map(PodUid::as_str),
+        Some("pod-c")
+    );
+    assert_eq!(after_stale.pod_ip.as_deref(), Some("10.0.9.30"));
+
+    // When ownership still matches the observed pre-probe row, confirmation commits pod-b.
+    sub.store
+        .persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
+        .await?;
+    let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
+    assert!(
+        sub.record_confirmed(sbx, ip, src, &target, &mut fresh_post)
+            .await?
+    );
+    let after_ok = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(after_ok.pod_uid.as_ref().map(PodUid::as_str), Some("pod-b"));
+    assert_eq!(after_ok.pod_ip.as_deref(), Some("10.0.9.20"));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PublishedOwnershipCase {
+    ActiveMatch,
+    Retired,
+    SuccessorGeneration,
+    Suspended,
+    DifferentPodIp,
+    PinnedUidMismatch,
+}
+
+#[rstest::rstest]
+#[case::active_match(PublishedOwnershipCase::ActiveMatch, true)]
+#[case::retired(PublishedOwnershipCase::Retired, false)]
+#[case::successor_generation(PublishedOwnershipCase::SuccessorGeneration, false)]
+#[case::suspended(PublishedOwnershipCase::Suspended, false)]
+#[case::different_pod_ip(PublishedOwnershipCase::DifferentPodIp, false)]
+#[case::pinned_uid_mismatch(PublishedOwnershipCase::PinnedUidMismatch, false)]
+#[tokio::test(flavor = "current_thread")]
+async fn record_confirmed_published_rechecks_active_ownership(
+    #[case] case: PublishedOwnershipCase,
+    #[case] expected: bool,
+) -> Result<(), BoxError> {
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let pod_name = "space-sbx-confirm-own-g1";
+    let uid = "own-uid-1";
+    let ip = PodIp::parse("10.0.10.5")?;
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some("10.0.10.5"), true).await?;
+
+    let (client, _log) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
+    let (sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
+
+    match case {
+        PublishedOwnershipCase::ActiveMatch => {}
+        PublishedOwnershipCase::Retired => {
+            assert!(
+                pplx_space_sandbox_store::k8s_executions::retire::finish_active(
+                    &db.pool,
+                    sbx,
+                    "forgotten"
+                )
+                .await?
+            );
+        }
+        PublishedOwnershipCase::SuccessorGeneration => {
+            assert!(
+                pplx_space_sandbox_store::k8s_executions::retire::finish_active(
+                    &db.pool, sbx, "replaced"
+                )
+                .await?
+            );
+            insert_running_k8s_execution(
+                &db.pool,
+                sbx,
+                2,
+                "space-sbx-confirm-own-g2",
+                "own-uid-2",
+                Some("10.0.10.6"),
+                true,
+            )
+            .await?;
+        }
+        PublishedOwnershipCase::Suspended => {
+            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "suspended")
+                .await?;
+        }
+        PublishedOwnershipCase::DifferentPodIp => {
+            sub.store
+                .persist_pod_metadata(sbx, 1, Some(uid), Some("10.0.10.99"), None)
+                .await?;
+        }
+        PublishedOwnershipCase::PinnedUidMismatch => {
+            sub.store
+                .persist_pod_metadata(sbx, 1, Some("other-uid"), Some("10.0.10.5"), None)
+                .await?;
+        }
+    }
+
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: Some(uid),
+        generation: 1,
+    };
+    let handoff = PreIpHandoff::default();
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
+    let confirmed = sub
+        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+        .await?;
+    assert_eq!(confirmed, expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Result<(), BoxError> {
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let pod_name = "space-sbx-wake-pin-g1";
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, "tracked-uid", None, true).await?;
+
+    let foreign = sandbox_pod(
+        pod_name,
+        "foreign-uid",
+        sbx,
+        1,
+        "Running",
+        Some("10.0.11.7"),
+    );
+    let served = foreign.clone();
+    let (client, _log) = scripted_kube_client(move |_| pod_reply(&served));
+    let (mut sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
+    sub.budgets.readiness_pod_get = Duration::from_millis(40);
+    apply_pod(&writer, &events_tx, pod_name, foreign);
+
+    let err = sub
+        .ensure_active_execution_pod_proxy_reachable(
+            SandboxApiMetricIdentity::ecw("resume"),
+            sbx,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .await
+        .expect_err("foreign same-name pod must not satisfy pinned wake wait");
+    assert!(matches!(
+        err,
+        SubstrateError::Timeout {
+            phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+            ..
+        }
+    ));
+
+    let row = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(
+        row.pod_uid.as_ref().map(PodUid::as_str),
+        Some("tracked-uid")
+    );
+    assert_eq!(row.pod_ip, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), BoxError> {
+    use sqlx::Connection as _;
+
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let pod_name = "space-sbx-permit-narrow-g1";
+    let uid = "permit-uid-1";
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+
+    let get_done = Arc::new(tokio::sync::Notify::new());
+    let get_done_tx = Arc::clone(&get_done);
+    let reply_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.8"));
+    let (client, _log) = scripted_kube_client_async(move |req| {
+        let reply_pod = reply_pod.clone();
+        let get_done_tx = Arc::clone(&get_done_tx);
+        async move {
+            assert_eq!(req.method, Method::GET);
+            get_done_tx.notify_waiters();
+            pod_reply(&reply_pod)
+        }
+    });
+    let (mut sub, writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    sub.budgets.readiness_quiet_reflector = Duration::ZERO;
+    writer.lock().unwrap().mark_watch_error();
+    let gate = sub.readiness_fallback_gate.clone();
+    let far = Instant::now() + Duration::from_secs(10);
+    let permit = gate.acquire_until(far).await.expect("fallback permit");
+    assert_eq!(gate.available_permits(), 3);
+
+    let target = PodProxyWaitTarget {
+        pod_name,
+        pod_uid: Some(uid),
+        generation: 1,
+    };
+    let (obs_tx, _) = tokio::sync::watch::channel(None);
+    let (mut fs, mut ud) = (None, false);
+
+    // Lock the execution table after the GET starts so the store write blocks,
+    // then verify the fallback permit was already released before store work.
+    let mut lock_conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
+    let mut lock_tx = lock_conn.begin().await?;
+    let fut = sub.fallback_resolve_pod_ip_for_readiness_owned(
+        sbx,
+        &target,
+        (far, true, false, None),
+        permit,
+        &obs_tx,
+        (&mut fs, &mut ud),
+    );
+    tokio::pin!(fut);
+
+    let notified = get_done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        res = &mut fut => panic!("fallback finished before lock: {res:?}"),
+        () = &mut notified => {}
+    }
+    sqlx::query(sql!(
+        "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *lock_tx)
+    .await?;
+
+    let wait_q = sql!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+    );
+    let blocked = async {
+        while !sqlx::query_scalar::<_, bool>(wait_q)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        res = &mut fut => panic!("fallback finished while table locked: {res:?}"),
+        () = blocked => {}
+    }
+    assert_eq!(gate.available_permits(), 4);
+    lock_tx.rollback().await?;
+
+    let (fb, _, _) = fut.await.expect("fallback succeeds after unlock");
+    assert!(matches!(
+        fb,
+        ReadinessFallback::Ip((ip, PodIpSource::Published), _) if ip == PodIp::parse("10.0.12.8")?
+    ));
+    Ok(())
+}
