@@ -390,3 +390,17 @@ async fn cleanup_drops_a_database_whose_row_a_session_has_locked() -> TestDbResu
     drop(server);
     Ok(())
 }
+
+#[test]
+fn test_image_ref_preserves_digest_on_tag() -> TestDbResult<()> {
+    let (name, tag) = crate::test_image_ref(
+        "SPACE_TEST_UNSET_IMAGE_REF_FOR_UNIT_TEST",
+        crate::DEFAULT_POSTGRES_IMAGE,
+    )?;
+    assert_eq!(name, "public.ecr.aws/docker/library/postgres");
+    assert!(
+        tag.starts_with("16-alpine@sha256:"),
+        "expected pinned tag with digest, got {tag}"
+    );
+    Ok(())
+}

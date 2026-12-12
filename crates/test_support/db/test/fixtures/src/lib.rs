@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 pub mod plan;
 
-const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine";
+/// Default Postgres test image, pinned to an immutable multi-arch OCI index
+/// digest so container-backed tests are reproducible and Bazel-cache-safe.
+pub const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6";
 /// Default Redis test image. Mirrored on AWS's public ECR for the same reason
 /// as Postgres above: anonymous Docker Hub pulls are rate-limited per source
 /// IP, so a shared CI agent exhausts the quota and every container-backed test
@@ -156,10 +158,18 @@ pub fn physical_table(relation: &'static str) -> TestDbResult<&'static str> {
 /// anonymous Docker Hub quota shared across every job on a CI agent.
 pub fn test_image_ref(env_var: &str, default: &str) -> TestDbResult<(String, String)> {
     let image = std::env::var(env_var).unwrap_or_else(|_| default.to_string());
-    let (name, tag) = image
+    let (before_digest, digest) = match image.split_once('@') {
+        Some((before, digest)) => (before, Some(digest)),
+        None => (image.as_str(), None),
+    };
+    let (name, tag) = before_digest
         .rsplit_once(':')
         .ok_or_else(|| format!("{env_var} must include a tag: {image}"))?;
-    Ok((name.to_string(), tag.to_string()))
+    let tag = match digest {
+        Some(digest) => format!("{tag}@{digest}"),
+        None => tag.to_string(),
+    };
+    Ok((name.to_string(), tag))
 }
 
 /// The Redis image container-backed tests should start, honoring

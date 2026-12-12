@@ -137,11 +137,11 @@ sh_binary(
     srcs = ["gateway_traffic_runner.sh"],
     args = [
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
     ],
     data = [
         "//:nftables_inputs",
@@ -151,6 +151,7 @@ sh_binary(
         "//scripts:netgtw_traffic_srcs",
     ],
     visibility = ["//visibility:public"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 sh_test(
@@ -160,11 +161,11 @@ sh_test(
     args = [
         "--check-wiring",
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
         "--python",
         "$(PYTHON3)",
     ],
@@ -176,6 +177,7 @@ sh_test(
         "@rules_python//python:current_py_toolchain",
     ],
     toolchains = ["@rules_python//python:current_py_toolchain"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 sh_test(
@@ -184,11 +186,11 @@ sh_test(
     srcs = ["gateway_traffic_runner.sh"],
     args = [
         "--gateway",
-        "$(rootpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
         "--control",
-        "$(rootpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
         "--build-git-sha",
-        "$(rootpath //docker:build_git_sha)",
+        "$(rlocationpath //docker:build_git_sha)",
     ],
     data = [
         "//:nftables_inputs",
@@ -203,6 +205,7 @@ sh_test(
         "no-remote-exec",
         "requires-network",
     ],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # ---------------------------------------------------------------------------

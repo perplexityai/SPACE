@@ -70,12 +70,14 @@ sh_binary(
     name = "postgres_launcher",
     srcs = ["postgres_launcher.sh"],
     data = [":postgres_all_files"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 sh_binary(
     name = "postgres_healthcheck",
     srcs = ["postgres_healthcheck.sh"],
     data = [":postgres_all_files"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 itest_service(
@@ -117,9 +119,9 @@ itest_service(
         "--port",
         port(":postgres"),
         "--initdb",
-        "$(rootpath :postgres_initdb)",
+        "$(rlocationpath :postgres_initdb)",
         "--postgres",
-        "$(rootpath :postgres_bin)",
+        "$(rlocationpath :postgres_bin)",
     ],
     autoassign_port = True,
     data = [
@@ -134,7 +136,7 @@ itest_service(
         "--port",
         port(":postgres"),
         "--pg-isready",
-        "$(rootpath :postgres_pg_isready)",
+        "$(rlocationpath :postgres_pg_isready)",
     ],
     health_check_interval = "100ms",
     health_check_timeout = "30s",
@@ -158,9 +160,9 @@ itest_service(
         "--port",
         port(":bare_postgres"),
         "--initdb",
-        "$(rootpath :postgres_initdb)",
+        "$(rlocationpath :postgres_initdb)",
         "--postgres",
-        "$(rootpath :postgres_bin)",
+        "$(rlocationpath :postgres_bin)",
     ],
     autoassign_port = True,
     data = [
@@ -175,7 +177,7 @@ itest_service(
         "--port",
         port(":bare_postgres"),
         "--pg-isready",
-        "$(rootpath :postgres_pg_isready)",
+        "$(rlocationpath :postgres_pg_isready)",
     ],
     health_check_interval = "100ms",
     health_check_timeout = "30s",

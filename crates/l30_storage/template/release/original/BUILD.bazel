@@ -45,7 +45,7 @@ space_rust_test(
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",
-        "SPACE_ITEST_EXTRA_PATH_DIR": "$(rootpath //bazel/system_tools:jq)",
+        "SPACE_ITEST_EXTRA_PATH_TOOL": "$(rlocationpath //bazel/system_tools:jq)",
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",

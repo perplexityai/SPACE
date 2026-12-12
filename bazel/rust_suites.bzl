@@ -80,7 +80,6 @@ PRIVILEGED_RBE_RUST_TESTS = [
     "//crates/l10_foundation/netns:unit_test",
     "//crates/l30_storage/db/migrate:unit_test",
     "//crates/l40_api/build/mgr/engine:integration_oci_public_api",
-    "//crates/l40_api/build/mgr/engine:unit_test",
     "//crates/l40_api/credmgr/server:unit_test",
     "//crates/l40_api/net/gateway/client:unit_test",
     "//crates/l40_api/net/gateway/server:unit_test",
@@ -96,14 +95,16 @@ PRIVILEGED_RBE_RUST_TESTS = [
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
 ]
 
-# Privileged Rust tests requiring a host btrfs filesystem (`SPACE_TEST_BTRFS_DIR`
-# / `SPACE_NOCOW_TEST_BTRFS_DIR` / `fs-verity` on btrfs). These stay host-local
-# (`no-remote-exec`) because BuildBuddy's Firecracker kernel omits `btrfs`.
+# Privileged Rust tests requiring host kernel features unavailable in
+# BuildBuddy's Firecracker RBE microVMs: a host btrfs filesystem
+# (`SPACE_TEST_BTRFS_DIR` / `SPACE_NOCOW_TEST_BTRFS_DIR` / `fs-verity` on
+# btrfs) or host loopback ext4 mounts (`build/mgr/engine:unit_test`).
 PRIVILEGED_BTRFS_RUST_TESTS = [
     "//crates/l10_foundation/btrfs:unit_test",
     "//crates/l10_foundation/fs/verity:unit_test",
     "//crates/l10_foundation/nofollow/fs:unit_test",
     "//crates/l10_foundation/reflink:unit_test",
+    "//crates/l40_api/build/mgr/engine:unit_test",
     "//crates/l40_api/node/mgr/server:unit_test",
     "//crates/l40_api/node/runtime/core:unit_test",
     "//crates/l40_api/template/mgr/server:unit_test",

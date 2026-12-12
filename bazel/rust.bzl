@@ -274,6 +274,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         data = [":" + raw_name],
         tags = ["manual"],
         visibility = ["//visibility:private"],
+        deps = ["@rules_shell//shell/runfiles"],
     )
 
     services = []
@@ -309,7 +310,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         test = ":" + wrapper_name,
         services = services,
         data = service_data,
-        args = ["$(rootpath :" + raw_name + ")"] + user_args,
+        args = ["$(rlocationpath :" + raw_name + ")"] + user_args,
         env = _prefix_manifest_dir(itest_env),
         tags = tags,
         **service_kwargs
@@ -340,11 +341,12 @@ def _private_cgroup_ns_rust_test(name, **kwargs):
     _sh_test(
         name = name,
         srcs = ["//bazel:privileged_rbe_wrapper.sh"],
-        args = ["--private-cgroup-ns", "$(rootpath :" + raw_name + ")"] + _with_include_ignored(kwargs.get("args")),
+        args = ["--private-cgroup-ns", "$(rlocationpath :" + raw_name + ")"] + _with_include_ignored(kwargs.get("args")),
         data = wrapper_data,
         env = _prefix_manifest_dir(wrapper_env),
         exec_properties = _privileged_rbe_exec_properties(tags, kwargs.get("exec_properties")),
         tags = tags,
+        deps = ["@rules_shell//shell/runfiles"],
         **wrapper_kwargs
     )
 
@@ -367,11 +369,12 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, data = Non
     _sh_test(
         name = name,
         srcs = ["//bazel:privileged_rbe_wrapper.sh"],
-        args = ["$(rootpath " + test_target + ")"] + _with_include_ignored(args),
+        args = ["$(rlocationpath " + test_target + ")"] + _with_include_ignored(args),
         data = merged_data,
         env = _prefix_manifest_dir(_privileged_rbe_env(env)),
         exec_properties = _privileged_rbe_exec_properties(merged_tags, kwargs.pop("exec_properties", None)),
         tags = merged_tags,
+        deps = ["@rules_shell//shell/runfiles"],
         **kwargs
     )
 

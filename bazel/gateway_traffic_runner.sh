@@ -1,5 +1,29 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+# --- end runfiles.bash initialization v3 ---
+
+resolve_runfile() {
+  local path="$1"
+  if [[ -e "${path}" ]]; then
+    printf '%s\n' "${path}"
+    return 0
+  fi
+  local resolved
+  resolved="$(rlocation "${path}")"
+  if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then
+    echo "gateway_traffic_runner.sh: failed to resolve runfile: ${path}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${resolved}"
+}
 
 mode="run"
 gateway=""
@@ -39,11 +63,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+gateway="$(resolve_runfile "${gateway}")"
+control="$(resolve_runfile "${control}")"
 [[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
 [[ -n "$control" && -x "$control" ]] || { echo "Missing control binary: $control" >&2; exit 1; }
 
-if [[ "$python_bin" == external/* && ! -x "$python_bin" && -x "../${python_bin#external/}" ]]; then
-  python_bin="../${python_bin#external/}"
+if [[ -n "$build_git_sha_file" ]]; then
+  build_git_sha_file="$(resolve_runfile "${build_git_sha_file}")"
+fi
+
+if [[ "$python_bin" == external/* ]]; then
+  python_bin="$(resolve_runfile "${python_bin#external/}")"
 fi
 
 gateway_abs="$(realpath "$gateway")"

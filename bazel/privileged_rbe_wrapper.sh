@@ -2,7 +2,31 @@
 # Wrapper for Firecracker RBE privileged Rust tests that need a world-
 # traversable test binary / TMPDIR (for non-root UID re-exec) or a private
 # cgroup v2 namespace (`--private-cgroup-ns`).
-set -euo pipefail
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+# --- end runfiles.bash initialization v3 ---
+
+resolve_runfile() {
+  local path="$1"
+  if [[ -e "${path}" ]]; then
+    printf '%s\n' "${path}"
+    return 0
+  fi
+  local resolved
+  resolved="$(rlocation "${path}")"
+  if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then
+    echo "privileged_rbe_wrapper.sh: failed to resolve runfile: ${path}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${resolved}"
+}
 
 private_cgroup_ns=0
 if [[ "${1:-}" == "--private-cgroup-ns" ]]; then
@@ -15,7 +39,7 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
-test_bin="$1"
+test_bin="$(resolve_runfile "$1")"
 shift
 
 export PATH="${PATH}:/usr/sbin:/sbin"

@@ -1,12 +1,36 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+# --- end runfiles.bash initialization v3 ---
+
+resolve_runfile() {
+  local path="$1"
+  if [[ -e "${path}" ]]; then
+    printf '%s\n' "${path}"
+    return 0
+  fi
+  local resolved
+  resolved="$(rlocation "${path}")"
+  if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then
+    echo "service_test_wrapper.sh: failed to resolve runfile: ${path}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${resolved}"
+}
 
 if [[ $# -lt 1 ]]; then
   echo "usage: service_test_wrapper.sh TEST_BIN [ARGS...]" >&2
   exit 2
 fi
 
-test_bin="$1"
+test_bin="$(resolve_runfile "$1")"
 shift
 
 lookup_port() {
@@ -39,8 +63,13 @@ export SPACE_CI_REQUIRE_TEST_DEPS=1
 export NEXTEST=1
 export AWS_EC2_METADATA_DISABLED=true
 
-if [[ -n "${SPACE_ITEST_EXTRA_PATH_DIR:-}" && -d "${SPACE_ITEST_EXTRA_PATH_DIR}" ]]; then
-  export PATH="$(cd "${SPACE_ITEST_EXTRA_PATH_DIR}" && pwd):${PATH}"
+if [[ -n "${SPACE_ITEST_EXTRA_PATH_TOOL:-}" ]]; then
+  extra_tool="$(resolve_runfile "${SPACE_ITEST_EXTRA_PATH_TOOL}")"
+  if [[ -d "${extra_tool}" ]]; then
+    export PATH="$(cd "${extra_tool}" && pwd):${PATH}"
+  else
+    export PATH="$(cd "$(dirname "${extra_tool}")" && pwd):${PATH}"
+  fi
 fi
 
 extra_args=()
@@ -85,13 +114,10 @@ if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
   make_traversable "$(dirname "${test_bin_real}")"
   chmod a+rx "${test_bin_real}" 2>/dev/null || true
 
-  if [[ -n "${TEST_TMPDIR:-}" && -d "${TEST_TMPDIR}" ]]; then
-    make_traversable "${TEST_TMPDIR}"
-    priv_tmp="${TEST_TMPDIR}/priv-tmp"
-    mkdir -p "${priv_tmp}"
-    chmod 1777 "${priv_tmp}"
-    export TMPDIR="${priv_tmp}"
-  fi
+  # Keep TMPDIR on /tmp (mode 1777, short path) so non-root child processes
+  # can traverse temp directories (e.g. `volume_socket`) without exceeding
+  # Linux's 108-byte Unix socket SUN_LEN limit on long Bazel TEST_TMPDIR paths.
+  export TMPDIR=/tmp
 
   staged_dir=""
   cleanup() {
