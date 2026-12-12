@@ -90,6 +90,7 @@ enum PublishedOwnershipCase {
     SuccessorGeneration,
     Suspended,
     DifferentPodIp,
+    ClearedPodIp,
     PinnedUidMismatch,
 }
 
@@ -99,6 +100,7 @@ enum PublishedOwnershipCase {
 #[case::successor_generation(PublishedOwnershipCase::SuccessorGeneration, false)]
 #[case::suspended(PublishedOwnershipCase::Suspended, false)]
 #[case::different_pod_ip(PublishedOwnershipCase::DifferentPodIp, false)]
+#[case::cleared_pod_ip(PublishedOwnershipCase::ClearedPodIp, false)]
 #[case::pinned_uid_mismatch(PublishedOwnershipCase::PinnedUidMismatch, false)]
 #[tokio::test(flavor = "current_thread")]
 async fn record_confirmed_published_rechecks_active_ownership(
@@ -154,6 +156,14 @@ async fn record_confirmed_published_rechecks_active_ownership(
             sub.store
                 .persist_pod_metadata(sbx, 1, Some(uid), Some("10.0.10.99"), None)
                 .await?;
+        }
+        PublishedOwnershipCase::ClearedPodIp => {
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1 AND generation = 1"
+            ))
+            .bind(sbx)
+            .execute(&db.pool)
+            .await?;
         }
         PublishedOwnershipCase::PinnedUidMismatch => {
             sub.store

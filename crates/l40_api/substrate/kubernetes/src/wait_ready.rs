@@ -561,6 +561,7 @@ impl KubernetesSubstrate {
                     return Ok(Some(Err(false)));
                 };
                 if let Some(h) = handoff {
+                    h.set_persisted(cur_snap.to_persisted_state());
                     h.set_deferred_metadata(Some(DeferredPodMetadata {
                         pod: std::sync::Arc::clone(&pod),
                         pod_ip,

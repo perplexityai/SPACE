@@ -172,7 +172,7 @@ impl KubernetesSubstrate {
                 Err(err) => Err(err),
             }
         } else {
-            let ip_ok = row.pod_ip.as_deref().is_none_or(|rip| rip == ip_str);
+            let ip_ok = row.pod_ip.as_deref() == Some(ip_str.as_str());
             let uid_ok = target.pod_uid.is_some()
                 || state.tracked_uid().is_none_or(|tu| row_uid == Some(tu));
             if !ip_ok || !uid_ok {
