@@ -47,6 +47,7 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=off
 build:kind-release --@rules_rust//rust/settings:codegen_units=32
+build:kind-release --@rules_rust//rust/settings:pipelined_compilation=True
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=2
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
@@ -55,8 +56,11 @@ build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 # Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
 # service images and Rust artifacts on RBE, then runs the `rules_systemtest`
 # Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
+# Download top-level outputs as actions complete (instead of deferring to a
+# serial `stage remote inputs` pass under `--remote_download_outputs=minimal`).
 build:kind-direct --config=release
 build:kind-direct --config=kind-release
+build:kind-direct --remote_download_outputs=toplevel
 test:kind-direct --strategy=TestRunner=local
 
 # Local (non-sandboxed) privileged Rust test suites matching

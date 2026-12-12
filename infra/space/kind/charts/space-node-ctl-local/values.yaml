@@ -23,6 +23,10 @@ firewallRules:
   # SPACE_NODECTL_FIREWALL_RULES_ENABLED: deliver on workers; builders never do.
   enabled: ""
 
+# Optional override for space-nodectl-svc --poll-interval-secs (empty uses the
+# binary default).
+pollIntervalSecs: ""
+
 # Kind sizing: requests only (see space-node-manager-local/values.yaml).
 resources:
   requests:

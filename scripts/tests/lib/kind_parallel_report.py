@@ -72,6 +72,14 @@ def inventory(benches: int) -> int:
             file=sys.stderr,
         )
         return 2
+    substrate_values = {
+        value
+        for variable in ("SPACE_SMOKE_SUBSTRATE", "SPACE_KIND_SUBSTRATE")
+        if (value := os.environ.get(variable))
+    }
+    requested_substrate = (
+        next(iter(substrate_values)) if len(substrate_values) == 1 else None
+    )
     inventories = joint_inventories(
         REGISTRY,
         tiers=tiers,
@@ -81,6 +89,7 @@ def inventory(benches: int) -> int:
             if part.strip()
         ),
         run_scenarios=named,
+        substrate=requested_substrate,
         **selection,
     )
     shares = {

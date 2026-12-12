@@ -401,37 +401,80 @@ def build(args: argparse.Namespace) -> int:
     return 0
 
 
-def import_prebuilt(args: argparse.Namespace) -> int:
-    """Verify a preloaded OCI image, tag it for Tilt, and record provenance."""
-    inspect = json.loads(run(["docker", "image", "inspect", args.source]))[0]
-    labels = (inspect.get("Config") or {}).get("Labels") or {}
-    actual_build = (labels.get("space.pplx.net/kind-rust-build") or "").strip()
-    if actual_build != args.rust_build:
-        raise SystemExit(
-            f"image-provenance: prebuilt image {args.source} has rust-build "
-            f"label {actual_build!r}, expected {args.rust_build!r}"
+def inspect_tarball(tar_path: Path) -> tuple[str, dict[str, str]]:
+    """Read (config_digest, labels) directly from a Docker-save image tarball."""
+    with tarfile.open(tar_path, "r") as archive:
+        manifest_member = next(
+            (m for m in archive.getmembers() if m.name.lstrip("./") == "manifest.json"),
+            None,
         )
+        if manifest_member is None:
+            raise SystemExit(f"image-provenance: {tar_path} has no manifest.json")
+        extracted = archive.extractfile(manifest_member)
+        if extracted is None:
+            raise SystemExit(f"image-provenance: could not read manifest.json in {tar_path}")
+        entries = json.loads(extracted.read().decode("utf-8"))
+        if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+            raise SystemExit(f"image-provenance: invalid manifest.json in {tar_path}")
+        config_ref = str(entries[0].get("Config") or "")
+        digest = Path(config_ref).name.removesuffix(".json")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise SystemExit(
+                f"image-provenance: could not determine config digest from {tar_path} "
+                f"(Config={config_ref!r})"
+            )
+        normalized_ref = config_ref.lstrip("./")
+        config_member = next(
+            (m for m in archive.getmembers() if m.name.lstrip("./") == normalized_ref),
+            None,
+        )
+        if config_member is None:
+            raise SystemExit(f"image-provenance: config {config_ref!r} not found in {tar_path}")
+        cfg_file = archive.extractfile(config_member)
+        if cfg_file is None:
+            raise SystemExit(f"image-provenance: could not read config {config_ref!r} in {tar_path}")
+        cfg = json.loads(cfg_file.read().decode("utf-8"))
+        labels = (cfg.get("config") or {}).get("Labels") or {}
+    return f"sha256:{digest}", labels
+
+
+def _validate_prebuilt_labels(source_desc: str, labels: dict[str, str], rust_build: str | None) -> tuple[str, str, bool]:
+    if rust_build:
+        actual_build = (labels.get("space.pplx.net/kind-rust-build") or "").strip()
+        if actual_build != rust_build:
+            raise SystemExit(
+                f"image-provenance: prebuilt image {source_desc} has rust-build "
+                f"label {actual_build!r}, expected {rust_build!r}"
+            )
     revision = (labels.get(REVISION_LABEL) or "").strip()
     if not revision or revision == "unknown":
         raise SystemExit(
-            f"image-provenance: prebuilt image {args.source} is missing a stamped "
+            f"image-provenance: prebuilt image {source_desc} is missing a stamped "
             f"{REVISION_LABEL} label (got {revision!r}); build with --config=release"
         )
     commit = checkout_commit() or "unknown"
     source_commit = revision.split("-dirty", 1)[0]
     if commit != "unknown" and not source_commit.startswith(commit):
         raise SystemExit(
-            f"image-provenance: prebuilt image {args.source} has {REVISION_LABEL}={revision!r}, "
+            f"image-provenance: prebuilt image {source_desc} has {REVISION_LABEL}={revision!r}, "
             f"which does not match checkout HEAD {commit!r}"
         )
-    run(["docker", "tag", inspect["Id"], args.target])
-    image_id, config = image_digests(args.target)
     clean = bool(
         commit != "unknown"
         and revision.startswith(commit)
         and "-dirty" not in revision
         and snapshot().endswith(":clean:idle")
     )
+    return revision, commit, clean
+
+
+def import_prebuilt(args: argparse.Namespace) -> int:
+    """Verify a preloaded OCI image, tag it for Tilt, and record provenance."""
+    inspect = json.loads(run(["docker", "image", "inspect", args.source]))[0]
+    labels = (inspect.get("Config") or {}).get("Labels") or {}
+    revision, commit, clean = _validate_prebuilt_labels(args.source, labels, args.rust_build)
+    run(["docker", "tag", inspect["Id"], args.target])
+    image_id, config = image_digests(args.target)
     record = {
         "image": args.image,
         "ref": args.target,
@@ -446,6 +489,35 @@ def import_prebuilt(args: argparse.Namespace) -> int:
     if args.cluster:
         write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
     log(f"{args.image}: prebuilt {revision} ({hex_digest(image_id)[:12]})")
+    return 0
+
+
+def import_tarball(args: argparse.Namespace) -> int:
+    """Verify a prebuilt OCI tarball directly (no Docker daemon) and record provenance."""
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    tar_entry = manifest.get(args.image)
+    if not tar_entry:
+        raise SystemExit(
+            f"image-provenance: image {args.image!r} not found in tarball manifest {args.manifest}"
+        )
+    tar_path = Path(tar_entry)
+    config, labels = inspect_tarball(tar_path)
+    revision, commit, clean = _validate_prebuilt_labels(str(tar_path), labels, args.rust_build)
+    ref = f"{args.image}:tilt-{hex_digest(config)[:16]}"
+    record = {
+        "image": args.image,
+        "ref": ref,
+        "image_id": config,
+        "config_digest": config,
+        "content": config,
+        "identity": revision,
+        "commit": commit,
+        "certified_clean": clean,
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if args.cluster:
+        write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
+    log(f"{args.image}: prebuilt tarball {revision} ({hex_digest(config)[:12]})")
     return 0
 
 
@@ -694,7 +766,12 @@ def main(argv: list[str] | None = None) -> int:
     import_parser.add_argument("--image", required=True)
     import_parser.add_argument("--source", required=True)
     import_parser.add_argument("--target", required=True)
-    import_parser.add_argument("--rust-build", required=True)
+    import_parser.add_argument("--rust-build", default="")
+    import_tarball_parser = sub.add_parser("import-tarball")
+    import_tarball_parser.add_argument("--cluster")
+    import_tarball_parser.add_argument("--image", required=True)
+    import_tarball_parser.add_argument("--manifest", required=True)
+    import_tarball_parser.add_argument("--rust-build", default="")
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--cluster", required=True)
     check_parser.add_argument("--output", required=True)
@@ -706,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.action == "import":
             return import_prebuilt(args)
+        if args.action == "import-tarball":
+            return import_tarball(args)
         return build(args) if args.action == "build" else check(args)
     except subprocess.CalledProcessError as error:
         log(f"ERROR: {' '.join(error.cmd[:6])} failed: {(error.stderr or '').strip()}")

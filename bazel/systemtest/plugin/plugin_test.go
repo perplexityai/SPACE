@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
 	"google.golang.org/grpc/codes"
@@ -43,17 +44,18 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
 	}
 
-	preSteps, _, err := buildProvisionPlan(provisionConfig{
-		ClusterName:         "space-local",
-		Substrate:           "direct",
-		RustBuild:           "release",
-		StorageCreds:        "static",
-		TelemetryMode:       "otel",
-		ObsLayout:           "ci",
-		BootstrapTimeout:    "1800",
-		PrebuiltRustImageID: "sha256:deadbeef",
-		PrebuiltRustSHA:     "0123456789abcdef",
-		PrecreatedCluster:   true,
+	preSteps, preEnv, err := buildProvisionPlan(provisionConfig{
+		ClusterName:              "space-local",
+		Substrate:                "direct",
+		RustBuild:                "release",
+		StorageCreds:             "static",
+		TelemetryMode:            "otel",
+		ObsLayout:                "ci",
+		BootstrapTimeout:         "1800",
+		PrebuiltRustImageID:      "sha256:deadbeef",
+		PrebuiltRustSHA:          "0123456789abcdef",
+		PrebuiltTarballsManifest: "/tmp/prebuilt-tarballs.json",
+		PrecreatedCluster:        true,
 	})
 	if err != nil {
 		t.Fatalf("buildProvisionPlan(PrecreatedCluster=true) failed: %v", err)
@@ -63,6 +65,9 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 	if !reflect.DeepEqual(preSteps, wantPreSteps) {
 		t.Fatalf("precreated steps = %#v, want %#v", preSteps, wantPreSteps)
+	}
+	if got := preEnv["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"]; got != "/tmp/prebuilt-tarballs.json" {
+		t.Fatalf("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST = %q, want /tmp/prebuilt-tarballs.json", got)
 	}
 
 	wantEnv := map[string]string{
@@ -215,11 +220,11 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			clusterExistsCalled = true
 			return true, nil
 		},
-		loadImagesFn: func(context.Context, *imagesManifest) (string, error) {
+		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			loadCalled = true
-			return "", nil
+			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -267,8 +272,8 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	p := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
-		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:abc", nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:abc"}, nil },
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -324,11 +329,11 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 		clusterExistsFn: func(context.Context, string) (bool, error) {
 			return false, errors.New("docker daemon unavailable")
 		},
-		loadImagesFn: func(context.Context, *imagesManifest) (string, error) {
+		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			loadCalled = true
-			return "", nil
+			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -387,8 +392,8 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	p := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
-		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:loaded", nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID string, _ bool) (bool, error) {
+		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:loaded"}, nil },
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _ string, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
@@ -640,14 +645,24 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 		t.Fatalf("expected FailedPrecondition for missing precreated cluster, got %v", err)
 	}
 
-	// Existing precreated cluster loads images and forwards precreatedCluster=true.
+	// Existing precreated cluster loads images and forwards precreatedCluster=true
+	// plus the generated prebuilt-tarballs.json manifest.
 	var sawPrecreated bool
+	var sawTarballsManifest string
 	pExists := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
-		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:rust", nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _ string, precreated bool) (bool, error) {
+		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
+			return &loadedImagesResult{
+				RustImageID: "sha256:rust",
+				ServiceTarballs: map[string]string{
+					"space-api": "/abs/space-api.tar",
+				},
+			}, nil
+		},
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest string, precreated bool) (bool, error) {
 			sawPrecreated = precreated
+			sawTarballsManifest = tarballsManifest
 			return false, writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\n"))
 		},
 	}
@@ -663,8 +678,48 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	if !sawPrecreated {
 		t.Fatal("expected precreatedCluster=true to propagate to provisionFn")
 	}
+	if sawTarballsManifest == "" {
+		t.Fatal("expected prebuilt tarballs manifest path to propagate to provisionFn")
+	}
+	rawManifest, err := os.ReadFile(sawTarballsManifest)
+	if err != nil {
+		t.Fatalf("read prebuilt tarballs manifest %s: %v", sawTarballsManifest, err)
+	}
+	var parsedTarballs map[string]string
+	if err := json.Unmarshal(rawManifest, &parsedTarballs); err != nil {
+		t.Fatalf("parse prebuilt tarballs manifest: %v", err)
+	}
+	if parsedTarballs["space-api"] != "/abs/space-api.tar" {
+		t.Fatalf("unexpected prebuilt tarballs manifest: %#v", parsedTarballs)
+	}
 	var state instanceState
 	if err := json.Unmarshal(resp.GetInstanceData(), &state); err == nil && state.KubeconfigDir != "" {
 		_ = os.RemoveAll(state.KubeconfigDir)
+	}
+}
+
+func TestWaitPrecreateDone(t *testing.T) {
+	dir := t.TempDir()
+	doneOK := filepath.Join(dir, "ok.done")
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = os.WriteFile(doneOK, []byte("0\n"), 0o644)
+	}()
+	if err := waitPrecreateDone(context.Background(), doneOK); err != nil {
+		t.Fatalf("waitPrecreateDone(0) failed: %v", err)
+	}
+
+	doneFail := filepath.Join(dir, "fail.done")
+	if err := os.WriteFile(doneFail, []byte("2\n"), 0o644); err != nil {
+		t.Fatalf("write fail.done: %v", err)
+	}
+	if err := waitPrecreateDone(context.Background(), doneFail); err == nil || !strings.Contains(err.Error(), "2") {
+		t.Fatalf("expected failure for status 2, got %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if err := waitPrecreateDone(ctx, filepath.Join(dir, "missing.done")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 }
