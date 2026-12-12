@@ -7,10 +7,17 @@ runs:
       with:
         bazelisk-cache: true
         repository-cache: true
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/bazel-repo-contents-cache
+        key: bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        restore-keys: |
+          bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-
     - shell: bash
       run: |
         set -euo pipefail
         echo "BAZEL_REAL=$(command -v bazel)" >> "$GITHUB_ENV"
-        mkdir -p "$RUNNER_TEMP/space-ci-bin"
+        echo "BAZEL_REPO_CONTENTS_CACHE=$RUNNER_TEMP/bazel-repo-contents-cache" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/space-ci-bin" "$RUNNER_TEMP/bazel-repo-contents-cache"
         ln -s "$GITHUB_WORKSPACE/tools/ci/bazel.sh" "$RUNNER_TEMP/space-ci-bin/bazel"
         echo "$RUNNER_TEMP/space-ci-bin" >> "$GITHUB_PATH"

@@ -13,9 +13,11 @@ shift
 case "$command" in
   build|test|run|coverage|fetch|aquery|cquery)
     contents_cache=()
-    # Repository contents may retain toolchain symlinks into previous agents.
+    # Bazel 9 caches only reproducible repository rules in --repo_contents_cache;
+    # use the CI-cached directory when configured, otherwise disable it so stale
+    # host paths cannot leak across agents.
     if [[ "$(cat "${GITHUB_WORKSPACE:?}/.bazelversion")" == 9.* ]]; then
-      contents_cache=(--repo_contents_cache=)
+      contents_cache=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
     fi
     if [[ -z "${BB_RO_KEY:-}" ]]; then
       echo "::warning::BB_RO_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2

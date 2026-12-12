@@ -66,8 +66,10 @@ systemtest(
         "DOCKER_HOST",
         "HOME",
         "PATH",
+        "SPACE_KIND_PRECREATED_CLUSTER",
         "SPACE_KIND_SKIP_TEARDOWN",
         "SPACE_REPO_ROOT",
+        "SPACE_SMOKE_SHARD",
     ],
     fixtures = [":kind_direct_cluster"],
     tags = [

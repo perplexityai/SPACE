@@ -20,9 +20,13 @@ env:
 
 jobs:
   kind-direct-shadow:
-    name: Kind Direct Smoke (Bazel systemtest shadow)
+    name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # Shadow lane: non-blocking during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
@@ -93,18 +97,62 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
+          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/3"
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_KIND_SUBSTRATE: direct
+          SPACE_KIND_RUST_BUILD: release
+          SPACE_KIND_STORAGE_CREDENTIALS: static
+          SPACE_KIND_TELEMETRY_MODE: otel
+          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
         run: |
           set -euo pipefail
-          mkdir -p bazel-profiles
-          bazel test \
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+
+          # Overlap Kind node image ensure + cluster/observability creation with
+          # the Bazel build so both finish in parallel before loading OCI images
+          # and running up.sh + the typed smoke shard.
+          (
+            set -euo pipefail
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
+            bash infra/space/kind/scripts/kind-node-image.sh ensure
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
+            bash infra/space/kind/scripts/prepare-cluster.sh --observability
+            t2=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
+          ) >bazel-kind-diagnostics/precreate-cluster.log 2>&1 &
+          prep_pid=$!
+
+          build_rc=0
+          bazel build \
+            --config=kind-direct \
+            --profile=bazel-profiles/kind-direct-build.profile.gz \
+            //bazel/systemtest:kind_direct_smoke_test || build_rc=$?
+
+          prep_rc=0
+          wait "${prep_pid}" || prep_rc=$?
+          if (( prep_rc != 0 )); then
+            echo "::error::Background Kind cluster preparation failed (exit ${prep_rc})"
+            tail -n 120 bazel-kind-diagnostics/precreate-cluster.log || true
+            exit "${prep_rc}"
+          fi
+          if (( build_rc != 0 )); then
+            exit "${build_rc}"
+          fi
+
+          SPACE_KIND_PRECREATED_CLUSTER=1 bazel test \
             --config=kind-direct \
             --test_output=streamed \
             --profile=bazel-profiles/kind-direct.profile.gz \
             //bazel/systemtest:kind_direct_smoke_test
 
-      - name: Collect Kind diagnostics on failure
-        if: failure()
-        # Weakened Safeguards Are Justified: failure diagnostic collection must not mask test outcome.
+      - name: Collect Kind provisioning logs and failure diagnostics
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic collection must not mask test outcome.
         continue-on-error: true
         run: |
           mkdir -p bazel-kind-diagnostics
@@ -114,14 +162,16 @@ jobs:
               cp -a "$f" bazel-kind-diagnostics/ || true
             fi
           done
-          for f in bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
-            if [[ -f "$f" ]]; then
-              echo "=== tail -n 120 $f ==="
-              tail -n 120 "$f" || true
+          if [[ "${{ job.status }}" == "failure" ]]; then
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+              if [[ -f "$f" ]]; then
+                echo "=== tail -n 120 $f ==="
+                tail -n 120 "$f" || true
+              fi
+            done
+            if command -v kubectl >/dev/null 2>&1; then
+              kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
             fi
-          done
-          if command -v kubectl >/dev/null 2>&1; then
-            kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
           fi
 
       - name: Upload failure telemetry and Bazel profile
@@ -130,9 +180,9 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bazel-kind-direct-diagnostics-${{ github.run_attempt }}
+          name: bazel-kind-direct-diagnostics-${{ matrix.shard }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           path: |
-            bazel-profiles/kind-direct.profile.gz
+            bazel-profiles/
             bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
             bazel-kind-diagnostics/

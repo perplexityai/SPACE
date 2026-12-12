@@ -111,7 +111,7 @@ type kindPlugin struct {
 	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (string, error)
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string) (bool, error)
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string, precreatedCluster bool) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -136,11 +136,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string, precreatedCluster bool) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID)
+		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, precreatedCluster)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, precreatedCluster, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -243,11 +243,12 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		}
 		defer unlock()
 
+		precreatedCluster := os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") == "1"
 		exists, err := p.clusterExists(ctx, clusterName)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "checking existing Kind clusters: %v", err)
 		}
-		if exists {
+		if exists && !precreatedCluster {
 			return nil, status.Errorf(
 				codes.FailedPrecondition,
 				"Kind cluster %q already exists; refusing to hijack or reuse an unowned cluster (delete it first with 'kind delete cluster --name %s')",
@@ -255,11 +256,22 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 				clusterName,
 			)
 		}
+		if precreatedCluster && !exists {
+			return nil, status.Errorf(
+				codes.FailedPrecondition,
+				"SPACE_KIND_PRECREATED_CLUSTER=1 was set, but Kind cluster %q does not exist",
+				clusterName,
+			)
+		}
+		loadStart := time.Now()
 		loadedRustImageID, err := p.loadImages(ctx, manifest)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "loading Bazel OCI service images: %v", err)
 		}
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID)
+		log.Printf("loaded Bazel OCI service images for %q in %s", clusterName, time.Since(loadStart).Round(time.Millisecond))
+		provisionStart := time.Now()
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, precreatedCluster)
+		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
 			if clusterTouched {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -678,6 +690,7 @@ type provisionConfig struct {
 	BootstrapTimeout    string
 	PrebuiltRustImageID string
 	PrebuiltRustSHA     string
+	PrecreatedCluster   bool
 }
 
 func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, error) {
@@ -703,6 +716,11 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 		"SPACE_KIND_PREBUILT_RUST_IMAGE_ID":  cfg.PrebuiltRustImageID,
 		"SPACE_KIND_PREBUILT_RUST_SHA":       cfg.PrebuiltRustSHA,
 		"SPACE_KIND_PREBUILT_SERVICE_IMAGES": "1",
+	}
+	if cfg.PrecreatedCluster {
+		return [][]string{
+			{"bash", "infra/space/kind/scripts/up.sh"},
+		}, env, nil
 	}
 	steps := [][]string{
 		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
@@ -833,6 +851,7 @@ func isClusterCreatingStep(argv []string) bool {
 func provisionKindCluster(
 	ctx context.Context,
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string,
+	precreatedCluster bool,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
 ) (bool, error) {
 	rustImageID, rustSHA, err := inspectPrebuiltRustHandoff(ctx, repoRoot, loadedRustImageID)
@@ -850,6 +869,7 @@ func provisionKindCluster(
 		BootstrapTimeout:    "1200",
 		PrebuiltRustImageID: rustImageID,
 		PrebuiltRustSHA:     rustSHA,
+		PrecreatedCluster:   precreatedCluster,
 	})
 	if err != nil {
 		return false, err
@@ -868,7 +888,7 @@ func provisionKindCluster(
 
 	clusterTouched := false
 	for _, argv := range steps {
-		if !clusterTouched && isClusterCreatingStep(argv) {
+		if !precreatedCluster && !clusterTouched && isClusterCreatingStep(argv) {
 			if clusterExists != nil {
 				exists, err := clusterExists(ctx, clusterName)
 				if err != nil {
@@ -880,7 +900,8 @@ func provisionKindCluster(
 			}
 			clusterTouched = true
 		}
-		fmt.Fprintf(logFile, "\n=== [%s] running: %s ===\n", time.Now().UTC().Format(time.RFC3339), strings.Join(argv, " "))
+		stepStart := time.Now()
+		fmt.Fprintf(logFile, "\n=== [%s] running: %s ===\n", stepStart.UTC().Format(time.RFC3339), strings.Join(argv, " "))
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = repoRoot
 		cmd.Env = env
@@ -893,6 +914,7 @@ func provisionKindCluster(
 			_ = logFile.Sync()
 			return clusterTouched, fmt.Errorf("running %q (log: %s): %w\n%s", strings.Join(argv, " "), logPath, err, readFileTail(logPath, 64*1024))
 		}
+		fmt.Fprintf(logFile, "=== [%s] finished (%s): %s ===\n", time.Now().UTC().Format(time.RFC3339), time.Since(stepStart).Round(time.Millisecond), strings.Join(argv, " "))
 	}
 
 	kubeCmd := exec.CommandContext(ctx, "kind", "get", "kubeconfig", "--name", clusterName)

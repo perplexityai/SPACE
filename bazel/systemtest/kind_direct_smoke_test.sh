@@ -78,8 +78,12 @@ export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
 install -d -m 0700 "${SPACE_SMOKE_KIND_COLD_RECEIPTS}"
 
 smoke_log="${log_dir}/smoke-kind.log"
+smoke_args=(all)
+if [[ -n "${SPACE_SMOKE_SHARD:-}" ]]; then
+  smoke_args+=("${SPACE_SMOKE_SHARD}")
+fi
 set +e
-bash scripts/tests/smoke-kind-typed.sh all 2>&1 | tee "${smoke_log}"
+bash scripts/tests/smoke-kind-typed.sh "${smoke_args[@]}" 2>&1 | tee "${smoke_log}"
 smoke_rc="${PIPESTATUS[0]}"
 set -e
 

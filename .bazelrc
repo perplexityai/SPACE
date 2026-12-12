@@ -38,21 +38,24 @@ build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
 
 # Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
-# (`[profile.release]` in `Cargo.toml`: opt-level 3, thin LTO, stripped
-# symbols). Required for Kind smoke so Rust service binaries fit within Kind's
-# container memory limits (e.g. 256Mi on space-cluster-controller) and the
-# Firecracker guest rootfs instead of shipping unoptimized fastbuild binaries.
+# (`ARG SPACE_CARGO_RELEASE_LTO=false`, stripped symbols). Keeps Rust service
+# binaries compact enough for Kind's container memory limits (e.g. 256Mi on
+# space-cluster-controller) and the Firecracker guest rootfs while avoiding
+# multi-minute ThinLTO link bottlenecks and redundant opt-mode Clippy/rustfmt
+# passes (already enforced by the primary Bazel CI job).
 build:kind-release --compilation_mode=opt
-build:kind-release --@rules_rust//rust/settings:lto=thin
-build:kind-release --@rules_rust//rust/settings:codegen_units=16
+build:kind-release --@rules_rust//rust/settings:lto=off
+build:kind-release --@rules_rust//rust/settings:codegen_units=32
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=2
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
+build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
 # Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
 # service images and Rust artifacts on RBE, then runs the `rules_systemtest`
 # Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
-test:kind-direct --config=release
-test:kind-direct --config=kind-release
+build:kind-direct --config=release
+build:kind-direct --config=kind-release
 test:kind-direct --strategy=TestRunner=local
 
 # Local (non-sandboxed) privileged Rust test suites matching

@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
-      - name: Query, build, test, and lint
+      - name: Build and test
         shell: bash
         run: |
           set -euo pipefail
@@ -47,28 +47,23 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
           bazel build --config=ci --remote_download_toplevel \
-            @buildifier_prebuilt//:buildifier \
+            --build_event_json_file=bazel-profiles/windows-bep.json \
             //bazel:windows_guest_tests
-          BUILDIFIER=""
-          WINDOWS_GUEST_TESTS=()
-          while IFS=$'\t' read -r label file; do
-            case "$label" in
-              *:buildifier) BUILDIFIER="${BUILDIFIER:-$file}" ;;
-              *//bazel:windows_guest_tests*) WINDOWS_GUEST_TESTS+=("$file") ;;
-            esac
-          done < <(bazel cquery --config=ci --output=starlark \
-            --starlark:expr='"\n".join([str(target.label) + "\t" + f.path for f in target.files.to_list()])' \
-            'set(@buildifier_prebuilt//:buildifier //bazel:windows_guest_tests)')
-          : "${BUILDIFIER:?missing buildifier output}"
+          mapfile -t WINDOWS_GUEST_TESTS < <(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' bazel-profiles/windows-bep.json | sort -u
+          )
           if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then
             echo "::error::missing windows_guest_tests outputs"
             exit 1
           fi
-          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
-            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
           mkdir -p windows-guest-tests
           for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
@@ -88,6 +83,41 @@ jobs:
           path: bazel-profiles/
           retention-days: 7
           if-no-files-found: ignore
+
+  lint:
+    name: Bazel shadow lint (Gazelle & Buildifier)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Check Gazelle diff and Buildifier formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          bazel run //bazel/gazelle:gazelle -- -mode=diff
+          bazel build --config=ci --remote_download_toplevel \
+            --build_event_json_file=bazel-profiles/buildifier-bep.json \
+            @buildifier_prebuilt//:buildifier
+          BUILDIFIER="$(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' bazel-profiles/buildifier-bep.json | head -n 1
+          )"
+          : "${BUILDIFIER:?missing buildifier output}"
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
 
   windows-guest:
     name: Bazel shadow Windows guest tests
