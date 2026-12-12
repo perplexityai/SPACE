@@ -1340,8 +1340,20 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     // at all, so dropping an empty value would widen a required constraint to
     // the whole fleet. Emptiness is instead checked where it matters, on the
     // dedicated-preference gate further down.
+    // Runtime-upgrade pods always schedule through kube-scheduler onto their
+    // control-plane-chosen worker (`pinned_worker_node_name`), never via
+    // `spec.nodeName` or a multi-node shortlist: one persisted worker owns the
+    // node-local runtime-upgrade operation record for cold-reflector recovery,
+    // and kube-scheduler still enforces taints, cordons, and required affinity.
+    let direct_node_name = direct_node_name.filter(|_| runtime_upgrade.is_none());
     let (required_source_node_names, preferred_source_node_name): (Vec<String>, Option<&str>) =
-        if config.restore_source_node_hard_pin {
+        if let Some(upgrade) = runtime_upgrade {
+            debug_assert!(
+                !upgrade.pinned_worker_node_name.is_empty(),
+                "a runtime upgrade pod must name a non-empty pinned worker node"
+            );
+            (vec![upgrade.pinned_worker_node_name.to_string()], None)
+        } else if config.restore_source_node_hard_pin {
             match preferred_node_name {
                 Some(source) if restore_node_shortlist.len() > 1 => {
                     (restore_node_shortlist, Some(source))

@@ -41,6 +41,20 @@ metadata:
   name: space-sbx-019de67463d77ef0a5888e106a878093-g22
   namespace: space
 spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: space.pplx.net/ssd-placement-blocked
+                operator: NotIn
+                values:
+                  - "true"
+            matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                  - worker-source
   automountServiceAccountToken: false
   containers:
     - image: "registry.k8s.io/pause:3.10"
@@ -51,7 +65,6 @@ spec:
           space.pplx.net/network-slots: "1"
         requests:
           space.pplx.net/network-slots: "1"
-  nodeName: worker-source
   nodeSelector:
     node.kubernetes.io/space-enabled: "true"
     space.pplx.net/node-pool: workers

@@ -139,6 +139,13 @@ pub(super) struct PodUpgrade {
     pub(super) target_state: PodRuntimeUpgradeTargetState,
     /// For a suspended source, the checkpoint the upgrade was decided from.
     pub(super) checkpoint_local_artifact_id: Option<LocalArtifactId>,
+    /// Snapshot ID of the checkpoint a restore upgrade was decided from; `None`
+    /// for a `stopped` start or when read back from pod annotations.
+    pub(super) checkpoint_id: Option<pplx_space_snapshot_model::SnapshotId>,
+    /// Single worker Kubernetes `Node` name chosen before pod materialization.
+    pub(super) pinned_worker_node_name: Option<String>,
+    /// `sandbox_runtime_upgrade_dispatches.fence_epoch` this decision was bound to.
+    pub(super) fence_epoch: u64,
 }
 
 impl PodUpgrade {
@@ -180,6 +187,9 @@ impl PodUpgrade {
                 Some(id) => Some(id.parse().ok()?),
                 None => None,
             },
+            checkpoint_id: None,
+            pinned_worker_node_name: None,
+            fence_epoch: 0,
         })
     }
 
@@ -192,6 +202,7 @@ impl PodUpgrade {
             memory_loss: self.memory_loss,
             target_state: self.target_state,
             checkpoint_local_artifact_id: self.checkpoint_local_artifact_id,
+            pinned_worker_node_name: self.pinned_worker_node_name.as_deref().unwrap_or(""),
         }
     }
 
@@ -259,6 +270,15 @@ impl PodUpgradeOutcome {
         sandbox_id: SandboxId,
         upgrade: &PodUpgrade,
     ) -> Option<SubstrateError> {
+        self.refusal_for(sandbox_id, upgrade.operation_id, upgrade.target)
+    }
+
+    pub(super) fn refusal_for(
+        &self,
+        sandbox_id: SandboxId,
+        operation_id: uuid::Uuid,
+        target: EnvironmentReference,
+    ) -> Option<SubstrateError> {
         let reason = match self {
             Self::Reached { .. } => return None,
             Self::RolledBack { failure } => format!(
@@ -269,11 +289,9 @@ impl PodUpgradeOutcome {
             Self::Refused { failure } => {
                 return Some(SubstrateError::FailedPrecondition {
                     message: format!(
-                        "sandbox {sandbox_id}'s runtime upgrade {} to {} was refused before it \
-                         began ({}); it stays on its environment, and the node refuses the \
-                         upgrade until what it checked changes",
-                        upgrade.operation_id,
-                        upgrade.target,
+                        "sandbox {sandbox_id}'s runtime upgrade {operation_id} to {target} was \
+                         refused before it began ({}); it stays on its environment, and the node \
+                         refuses the upgrade until what it checked changes",
                         failure.as_deref().unwrap_or("the node recorded no reason")
                     ),
                 });
@@ -306,8 +324,7 @@ impl PodUpgradeOutcome {
         };
         Some(SubstrateError::Unavailable {
             message: format!(
-                "sandbox {sandbox_id}'s runtime upgrade {} to {} {reason}",
-                upgrade.operation_id, upgrade.target
+                "sandbox {sandbox_id}'s runtime upgrade {operation_id} to {target} {reason}",
             ),
         })
     }
@@ -405,6 +422,30 @@ struct NodeReport {
     /// The control plane abandoned the operation on the node, so no call for
     /// it fences or boots there any more.
     abandoned: bool,
+}
+
+pub(super) fn observe_gone_pod_runtime_upgrade(
+    r: pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeResponse,
+    target_state: PodRuntimeUpgradeTargetState,
+    known_pod_uid: Option<&str>,
+) -> Result<PodUpgradeOutcome, String> {
+    let status = RuntimeUpgradeStatus::try_from(r.status).unwrap_or_default();
+    let refused_pod = r.refused_attempt_id.map(|pod_uid| RefusedPod {
+        pod_uid,
+        failure: r.refused_attempt_failure,
+    });
+    let rep = NodeReport {
+        status,
+        failure: r.failure,
+        activation_claimed: r.activation_claimed,
+        pod_uid: r.attempt_id,
+        refused_pod,
+        abandoned: r.abandoned,
+    };
+    match observe(rep, target_state, None, known_pod_uid) {
+        Observation::Settled(o) | Observation::SettledForPod { outcome: o, .. } => Ok(o),
+        Observation::Pending(why) => Err(why),
+    }
 }
 
 /// A pod whose create the node refused after the operation reached its
@@ -680,6 +721,12 @@ pub(super) enum PodUpgradeFailure {
     /// sandbox isn't where it was before the activation: a caller mustn't
     /// put it back as if nothing had happened.
     LeftOnTarget(SubstrateError),
+    /// The node confirmed a non-reaching outcome (rolled back, refused, or not
+    /// started) and deleted the pod when applicable, but persisting dispatch
+    /// settlement failed. The caller releases its activation lease so the next
+    /// retry can take ownership and settle the dispatch row, without reverting
+    /// the restore while the dispatch row remains unsettled.
+    LedgerSettlementFailed(SubstrateError),
     /// The node may still be working on the upgrade, or the caller couldn't
     /// confirm its result yet.
     MayStillRun(SubstrateError),
@@ -688,7 +735,10 @@ pub(super) enum PodUpgradeFailure {
 impl PodUpgradeFailure {
     pub(super) fn into_error(self) -> SubstrateError {
         match self {
-            Self::Settled(error) | Self::LeftOnTarget(error) | Self::MayStillRun(error) => error,
+            Self::Settled(error)
+            | Self::LeftOnTarget(error)
+            | Self::LedgerSettlementFailed(error)
+            | Self::MayStillRun(error) => error,
         }
     }
 }
@@ -776,6 +826,8 @@ struct WaitPolls {
     saw_pod: bool,
     /// The UID of the upgrade's pod as the wait last saw it.
     seen_pod_uid: Option<String>,
+    /// The concrete pod UID observed or recorded for this attempt's settlement.
+    settled_attempt_uid: Option<String>,
     /// The node the wait last read the upgrade through: the pod's, or with
     /// no pod or an unbound one, its execution's or an earlier look's.
     seen_node_name: Option<String>,
@@ -812,10 +864,57 @@ impl KubernetesSubstrate {
         upgrade: &PodUpgrade,
         deadline: Instant,
     ) -> Result<Option<String>, PodUpgradeFailure> {
-        let (outcome, settled_pod_uid) = self
+        let (outcome, settled_pod_uid, observed_attempt_uid) = self
             .await_pod_runtime_upgrade(sandbox_id, pod_name, wait, upgrade, deadline)
             .await
             .map_err(PodUpgradeFailure::MayStillRun)?;
+        // Only start-target upgrades write activation dispatch rows; stay-stopped
+        // upgrades never touch the dispatch ledger.
+        // For a restore, keep `PodRefused` unsettled until node reconciliation
+        // publishes `'stopped'` on the worker that now holds the upgraded disk;
+        // a stopped start's disk is already bound to that node so its retry
+        // places a new pod there. Carried upgrades read from pod annotations
+        // don't populate `checkpoint_id`, so confirm from the persisted row.
+        let uses_dispatch_ledger = upgrade.target_state == PodRuntimeUpgradeTargetState::Started;
+        let keep_unsettled = if uses_dispatch_ledger
+            && matches!(outcome, PodUpgradeOutcome::PodRefused { .. })
+        {
+            if upgrade.checkpoint_id.is_some() || upgrade.checkpoint_local_artifact_id.is_some() {
+                true
+            } else {
+                self.dispatch_row(sandbox_id)
+                    .await
+                    .map_err(PodUpgradeFailure::LedgerSettlementFailed)?
+                    .is_some_and(|row| {
+                        row.operation_id == upgrade.operation_id && row.checkpoint_id.is_some()
+                    })
+            }
+        } else {
+            false
+        };
+        if uses_dispatch_ledger
+            && !keep_unsettled
+            && let Some(uid) = observed_attempt_uid.as_deref()
+            && let Ok(id) =
+                pplx_space_sandbox_store::runtime_upgrade_dispatches::RuntimeUpgradeAttemptId::new(
+                    uid,
+                )
+        {
+            let f =
+                pplx_space_sandbox_store::runtime_upgrade_dispatches::SettlementFence::KeepEpoch(
+                    &id,
+                );
+            if let Err(err) = self
+                .settle_dispatch(sandbox_id, upgrade.operation_id, f)
+                .await
+            {
+                return Err(if outcome.refusal(sandbox_id, upgrade).is_some() {
+                    PodUpgradeFailure::LedgerSettlementFailed(err)
+                } else {
+                    PodUpgradeFailure::MayStillRun(err)
+                });
+            }
+        }
         match outcome.refusal(sandbox_id, upgrade) {
             Some(refusal) if matches!(outcome, PodUpgradeOutcome::PodRefused { .. }) => {
                 Err(PodUpgradeFailure::LeftOnTarget(refusal))
@@ -844,7 +943,11 @@ impl KubernetesSubstrate {
         let settled = self
             .settle_pod_runtime_upgrade(sandbox_id, pod_name, wait, upgrade, deadline)
             .await;
-        if let Err(PodUpgradeFailure::Settled(_) | PodUpgradeFailure::LeftOnTarget(_)) = &settled
+        if let Err(
+            PodUpgradeFailure::Settled(_)
+            | PodUpgradeFailure::LeftOnTarget(_)
+            | PodUpgradeFailure::LedgerSettlementFailed(_),
+        ) = &settled
             && let Some((attempt_id, generation)) = owned_attempt
         {
             self.store
@@ -996,7 +1099,7 @@ impl KubernetesSubstrate {
         mut wait: PodUpgradeWait,
         upgrade: &PodUpgrade,
         deadline: Instant,
-    ) -> Result<(PodUpgradeOutcome, Option<String>), SubstrateError> {
+    ) -> Result<(PodUpgradeOutcome, Option<String>, Option<String>), SubstrateError> {
         let pending_carrier = wait
             .carrier
             .take()
@@ -1026,7 +1129,7 @@ impl KubernetesSubstrate {
                         ?outcome,
                         "the pod's runtime upgrade settled"
                     );
-                    return Ok((outcome, polls.seen_pod_uid));
+                    return Ok((outcome, polls.seen_pod_uid, polls.settled_attempt_uid));
                 }
                 Observation::SettledForPod { outcome, pod_uid } => {
                     tracing::info!(
@@ -1042,7 +1145,7 @@ impl KubernetesSubstrate {
                         .delete_settled_upgrade_pod(sandbox_id, pod_name, &pod_uid, deadline)
                         .await
                     {
-                        return Ok((outcome, Some(pod_uid)));
+                        return Ok((outcome, Some(pod_uid.clone()), Some(pod_uid)));
                     }
                     polls.bypass_cache_once = true;
                     // The pod is gone or replaced, or the API didn't say
@@ -1376,6 +1479,7 @@ impl KubernetesSubstrate {
             .and_then(SandboxPodView::uid)
             .map(str::to_owned)
             .or_else(|| known_pod_uid.clone());
+        polls.settled_attempt_uid = asked_pod_uid.clone();
         let report = match self
             .node_runtime_upgrade_report(
                 &mut polls.reader,

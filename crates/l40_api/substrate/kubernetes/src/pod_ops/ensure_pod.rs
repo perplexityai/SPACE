@@ -45,9 +45,18 @@ pub(super) fn restore_placement_sample(
             direct_node_name,
             preferred_node_name,
             suspend_restore_source_node,
+            runtime_upgrade,
             ..
         }) => {
-            let (placement, pin) = if direct_node_name.is_some() {
+            let (placement, pin) = if let Some(upgrade) = runtime_upgrade {
+                let pinned = upgrade.pinned_worker_node_name.as_deref();
+                let placement = if pinned.is_some() && pinned == *suspend_restore_source_node {
+                    RestorePlacement::SameNode
+                } else {
+                    RestorePlacement::CrossNode
+                };
+                (placement, SourcePin::RequiredAffinity)
+            } else if direct_node_name.is_some() {
                 (RestorePlacement::SameNode, SourcePin::NodeName)
             } else if preferred_node_name.is_some() {
                 let pin = if hard_pin {
@@ -223,6 +232,8 @@ impl KubernetesSubstrate {
         existing: &SandboxPodView,
     ) -> Result<(), SubstrateError> {
         let (r, st, id) = (&claim.row, &self.store, sandbox_id);
+        self.hydrate_upgrade_uid(sandbox_id, claim, (upgrade, existing))
+            .await?;
         let pod_ip = assigned_pod_ip(existing)?.map(|ip| ip.to_string());
         let place = (
             assigned_pod_node_name(existing).is_some(),
@@ -648,12 +659,19 @@ impl KubernetesSubstrate {
         if upgrade_pod == UpgradePod::MayRun
             && let Some(pod_name) = witness.unsent_fresh_pod.as_deref()
         {
-            match fetch_sandbox_pod_uncached(&self.k8s, pod_name).await {
-                Ok(None) => upgrade_pod = UpgradePod::Absent,
-                Ok(Some(pod)) if !pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) => {
+            let pod_read = tokio::time::timeout(
+                self.budgets.readiness_pod_get,
+                fetch_sandbox_pod_uncached(&self.k8s, pod_name),
+            )
+            .await;
+            match pod_read {
+                Ok(Ok(None)) => upgrade_pod = UpgradePod::Absent,
+                Ok(Ok(Some(pod)))
+                    if !pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) =>
+                {
                     upgrade_pod = UpgradePod::Absent;
                 }
-                Ok(Some(_)) | Err(_) => {}
+                Ok(Ok(Some(_)) | Err(_)) | Err(_) => {}
             }
         }
         Err(MaterializeError { error, upgrade_pod })
@@ -723,9 +741,10 @@ impl KubernetesSubstrate {
             activation_attempt,
             stopped_materialization_artifact_id,
             charge,
-            runtime_upgrade,
+            mut runtime_upgrade,
             runtime_upgrade_kept,
             pod_materialization_entered: _,
+            upgrade_resolution,
         } = ownership;
         // Until the execution claim below is taken, this materialization has
         // neither sent a create nor read a pod at a claim's name, so an error
@@ -872,6 +891,26 @@ impl KubernetesSubstrate {
                 owed_backup_enqueued,
             )
             .await?;
+        if let Some(activation_attempt) = activation_attempt.as_ref()
+            && let Some(assigned_id) = claim.row.activation_attempt_id
+        {
+            activation_attempt.record_assigned(
+                assigned_id,
+                claim.row.generation,
+                &claim.row.pod_name,
+            );
+        }
+        if !runtime_upgrade_kept && let Some((act, deadline)) = upgrade_resolution {
+            let restore_src = (suspend_restore_storage_uri, suspend_restore_source_node);
+            let ctx = (act, claim_lifecycle, restore_src, deadline);
+            let q = (ctx, &claim, activation_attempt.as_ref());
+            runtime_upgrade = Box::pin(self.resolve_claim_upgrade(sandbox_id, q))
+                .await
+                .map_err(|(e, s)| {
+                    witness.state = s;
+                    e
+                })?;
+        }
         // From here on a pod carrying the upgrade may exist at the claim's
         // name, an earlier attempt's or this one's, so every error reports
         // that it may run unless a step below proves otherwise. A claim this
@@ -882,15 +921,6 @@ impl KubernetesSubstrate {
             if claim.created && !runtime_upgrade_kept {
                 witness.unsent_fresh_pod = Some(claim.row.pod_name.clone());
             }
-        }
-        if let Some(activation_attempt) = activation_attempt.as_ref()
-            && let Some(assigned_id) = claim.row.activation_attempt_id
-        {
-            activation_attempt.record_assigned(
-                assigned_id,
-                claim.row.generation,
-                &claim.row.pod_name,
-            );
         }
         let owns_started_recovery = started_recovery_owner_generation
             .is_some_and(|generation| claim.row.generation >= generation);
@@ -1128,19 +1158,29 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
             } else if let Some(existing) = existing_pod.as_ref().filter(|p| {
-                inf && !p.has_required_source_pin() && !plain(p) && mg(p) && ok_upg(p) && not_rev(p)
+                inf && (!p.has_required_source_pin()
+                    || p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
+                    && !plain(p)
+                    && mg(p)
+                    && ok_upg(p)
+                    && not_rev(p)
             }) {
                 let live = fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
                     .await
                     .map_err(|err| {
                         kube_error_for_substrate("failed to verify an unrecorded upgrade pod", err)
                     })?
-                    .filter(|live| live.uid().is_some() && live.uid() == existing.uid())
-                    .filter(|live| {
-                        !runtime_upgrade_kept
-                            || runtime_upgrade.as_ref().is_none_or(|upgrade| {
-                                live.carries_runtime_upgrade(upgrade.operation_id)
-                            })
+                    .filter(|live| match runtime_upgrade.as_ref() {
+                        Some(upgrade) => {
+                            live.uid().is_some()
+                                && pod_matches_execution_generation(
+                                    live,
+                                    sandbox.id,
+                                    claim.row.generation,
+                                )
+                                && live.carries_runtime_upgrade(upgrade.operation_id)
+                        }
+                        None => live.uid().is_some() && live.uid() == existing.uid(),
                     });
                 if let Some(live) = live {
                     if live.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
@@ -1170,9 +1210,11 @@ impl KubernetesSubstrate {
                 }
             }
             let pin_state = existing_pod.as_ref().and_then(|existing| {
-                (!existing.is_deleting()
+                (runtime_upgrade.is_none()
+                    && !existing.is_deleting()
                     && !existing.is_terminal()
-                    && existing.has_required_source_pin())
+                    && existing.has_required_source_pin()
+                    && !existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
                 .then(|| scheduling_outcome_of(existing))
             });
             if let Some(cached_outcome) = pin_state {
@@ -1216,11 +1258,7 @@ impl KubernetesSubstrate {
                     witness.unsent_fresh_pod = None;
                     let u = existing_pod.as_deref().and_then(SandboxPodView::uid);
                     let src = (suspend_restore_source_node, u, suspend_restore_storage_uri);
-                    let who = (
-                        restore_lease_token,
-                        pod_client.as_ref(),
-                        runtime_upgrade.as_ref(),
-                    );
+                    let who = (restore_lease_token, pod_client.as_ref());
                     let redriven = Box::pin(
                         self.redrive_unschedulable_restore_cross_node_with_predecessor(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
@@ -1951,12 +1989,11 @@ impl KubernetesSubstrate {
                 suspend_restore_source_node,
                 suspend_restore_storage_uri,
             )
-            .await?
-            .upgrading_runtime(runtime_upgrade.as_ref());
+            .await?;
         // Snapshot the placement decision before the context is consumed by
         // `sandbox_pod_request`; emitted once below on a confirmed fresh create,
         // after any in-request cross-node re-drive so it reflects the landing site.
-        let placement_sample = restore_placement_sample(
+        let mut placement_sample = restore_placement_sample(
             &pod_create_context,
             self.k8s.sandbox_pod_config.restore_source_node_hard_pin,
         );
@@ -1972,9 +2009,34 @@ impl KubernetesSubstrate {
         let node_group_placement = self
             .resolve_node_group_placement_for_claim(&sandbox, &claim, &pod_create_context)
             .await?;
-        let environment = self
-            .resolve_pod_environment_for_claim(&sandbox, &claim, &pod_create_context)
-            .await?;
+        let environment = {
+            let ctx = pod_create_context.upgrading_runtime(runtime_upgrade.as_ref());
+            self.resolve_pod_environment_for_claim(&sandbox, &claim, &ctx)
+                .await?
+        };
+
+        // Stay-stopped upgrades (`Stopped`) record their operation, pin to
+        // `source_node`, and handle recovery/owed backups on `sandbox_executions`
+        // (`adapter/stopped_runtime_upgrade.rs`), not the activation dispatch ledger.
+        let pinned_worker = match (&pod_create_context, runtime_upgrade.as_mut()) {
+            (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u))
+                if u.target_state == PodRuntimeUpgradeTargetState::Started =>
+            {
+                let srcs = (suspend_restore_source_node, suspend_restore_storage_uri);
+                let cons = (node_group_placement.placement(), environment.as_ref());
+                Some(Box::pin(self.pin_worker(sandbox.id, &claim, (u, srcs, cons))).await?)
+            }
+            (PodCreateContext::Restore(RestoreContext::UserRestore { .. }), Some(u)) => {
+                u.pinned_worker_node_name = suspend_restore_source_node.map(str::to_owned);
+                None
+            }
+            _ => None,
+        };
+        let pod_create_context = pod_create_context.upgrading_runtime(runtime_upgrade.as_ref());
+        if runtime_upgrade.is_some() {
+            let hp = self.k8s.sandbox_pod_config.restore_source_node_hard_pin;
+            placement_sample = restore_placement_sample(&pod_create_context, hp);
+        }
 
         let auto_lifecycle = match self
             .store
@@ -2070,6 +2132,14 @@ impl KubernetesSubstrate {
         };
         claim.row.updated_at = claim_updated_at;
 
+        let disp_in = (
+            runtime_upgrade.as_ref(),
+            pinned_worker,
+            runtime_upgrade_kept,
+        );
+        let (exp_attempt, unsent) =
+            Box::pin(self.record_dispatch(sandbox.id, &claim, disp_in)).await?;
+
         // From the POST on, the apiserver may commit the pod even if this
         // future is cancelled, so a drop lets the member lapse instead.
         let mut live = live;
@@ -2129,6 +2199,13 @@ impl KubernetesSubstrate {
                 } else {
                     UpgradePod::Absent
                 };
+                if runtime_upgrade
+                    .as_ref()
+                    .is_none_or(|upgrade| !existing.carries_runtime_upgrade(upgrade.operation_id))
+                {
+                    self.settle_unsent_dispatch(sandbox.id, unsent.as_ref())
+                        .await;
+                }
                 // A pod exists: a cleanup that fails may leave it live.
                 match self
                     .cleanup_stale_existing_pod_after_create_error(
@@ -2242,6 +2319,8 @@ impl KubernetesSubstrate {
                         // Confirmed absent, or refused outright: no pod of
                         // this create runs.
                         witness.state = UpgradePod::Absent;
+                        self.settle_unsent_dispatch(sandbox.id, unsent.as_ref())
+                            .await;
                         let _ = self
                             .store
                             .abandon_created_unmaterialized_create_claim(sandbox.id, &claim)
@@ -2276,6 +2355,8 @@ impl KubernetesSubstrate {
         // marked before the POST: one that may have left a pod needs that,
         // and one the apiserver confirmed left none over-counts for a TTL.
         keep_live(live);
+        let note = (runtime_upgrade.as_ref(), exp_attempt.as_ref());
+        self.note_upgrade_uid(sandbox.id, note, &pod).await?;
         let pod_ip = assigned_pod_ip(&pod)?.map(|ip| ip.to_string());
         match self
             .store
@@ -2400,7 +2481,6 @@ impl KubernetesSubstrate {
         // own the generation. `Ok(None)` / `Err` returned above.
         use crate::metrics::sandbox::restore::{RestorePlacement, SourcePin};
         let mut placement_pod = pod;
-        let mut placement_sample = placement_sample;
 
         // In-request source-pinned restore fallback.
         //
@@ -2422,10 +2502,11 @@ impl KubernetesSubstrate {
         // `RequiredAffinity` pin is exactly the source-pinned-portable case,
         // so the watch trigger, the rendered pod spec, and the emitted metric
         // all derive from `restore_placement_sample` and cannot drift apart.
-        let rendered_required_source_pin = matches!(
-            placement_sample.map(|sample| sample.pin),
-            Some(SourcePin::RequiredAffinity)
-        );
+        let rendered_required_source_pin = runtime_upgrade.is_none()
+            && matches!(
+                placement_sample.map(|sample| sample.pin),
+                Some(SourcePin::RequiredAffinity)
+            );
         if created && rendered_required_source_pin {
             match Box::pin(
                 self.await_scheduling_outcome(&claim.row.pod_name, SCHEDULING_WATCH_BUDGET),
@@ -2444,11 +2525,7 @@ impl KubernetesSubstrate {
                         placement_pod.uid(),
                         suspend_restore_storage_uri,
                     );
-                    let who = (
-                        restore_lease_token,
-                        pod_client.as_ref(),
-                        runtime_upgrade.as_ref(),
-                    );
+                    let who = (restore_lease_token, pod_client.as_ref());
                     match Box::pin(
                         self.redrive_unschedulable_restore_cross_node_with_predecessor(
                             crate::metrics::sandbox::restore::RedrivePath::FreshCreate,

@@ -4,7 +4,7 @@
 
 use super::*;
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecution};
 
 /// An execution the control plane recorded, with the identity of what it
@@ -13,6 +13,9 @@ use pplx_space_substrate::runtime_upgrade::{CatalogEnvironment, RecordedExecutio
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecordedActivation {
     pub(crate) subject: String,
+    /// Snapshot ID of the checkpoint a restore loads; `None` for a stopped
+    /// sandbox start.
+    pub(crate) checkpoint_id: Option<SnapshotId>,
     /// The checkpoint's local artifact, for a restore whose snapshot row
     /// records one.
     pub(crate) local_artifact_id: Option<LocalArtifactId>,
@@ -21,6 +24,7 @@ pub(crate) struct RecordedActivation {
 
 struct RecordedExecutionRow {
     subject: String,
+    checkpoint_id: Option<SnapshotId>,
     local_artifact_id: Option<LocalArtifactId>,
     execution_metadata: Option<serde_json::Value>,
     runtime: Option<String>,
@@ -35,6 +39,7 @@ impl From<pplx_space_sandbox_teardown::observed_states::PublishedExecution>
     fn from(row: pplx_space_sandbox_teardown::observed_states::PublishedExecution) -> Self {
         Self {
             subject: row.subject,
+            checkpoint_id: None,
             local_artifact_id: row.local_artifact_id,
             execution_metadata: row.execution_metadata,
             runtime: row.runtime,
@@ -49,6 +54,7 @@ impl From<RecordedExecutionRow> for RecordedActivation {
     fn from(row: RecordedExecutionRow) -> Self {
         Self {
             subject: row.subject,
+            checkpoint_id: row.checkpoint_id,
             local_artifact_id: row.local_artifact_id,
             execution: RecordedExecution::from_record(
                 row.execution_metadata.as_ref(),
@@ -82,6 +88,7 @@ impl K8sStore {
         Ok(row.map(|row| {
             RecordedExecutionRow {
                 subject: row.subject,
+                checkpoint_id: Some(row.snapshot_id),
                 local_artifact_id: row.local_artifact_id,
                 execution_metadata: row.execution_metadata,
                 runtime: row.runtime,

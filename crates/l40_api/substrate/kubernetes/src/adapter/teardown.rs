@@ -49,7 +49,10 @@ fn fenced_runtime_pod_ip(
 /// admission: node-local files can outlive it. Anything else,
 /// including a probe that fails or does not answer in time, means the refusals
 /// may not have run.
-async fn node_delete_admitted(client: &mut RuntimeClient, sandbox_id: SandboxId) -> bool {
+pub(crate) async fn node_delete_admitted(
+    client: &mut RuntimeClient,
+    sandbox_id: SandboxId,
+) -> bool {
     use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
     let probe = client.sandbox_state(StateRequest {
         sandbox_ids: vec![sandbox_id.to_string()],
@@ -1033,6 +1036,20 @@ impl KubernetesSubstrate {
             }
         }
 
+        if mode.sends_sandbox_delete()
+            && Box::pin(self.fence_dispatched_runtime_upgrade_for_delete(
+                sandbox_id,
+                fenced.as_ref().map(|f| f.generation),
+                claim_slot,
+            ))
+            .await?
+        {
+            progress = TeardownProgress::RuntimeStopped;
+            if let Some(slot) = claim_slot {
+                slot.mark_worker_delete_admitted();
+            }
+        }
+
         let placement_clock = if mode.preserves_placement_freshness() {
             PlacementClock::Preserve
         } else {
@@ -1277,7 +1294,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    fn admit_rollback_dispatch(
+    pub(crate) fn admit_rollback_dispatch(
         claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<(), SubstrateError> {
         if claim_slot.is_some_and(|slot| !slot.try_mark_destructive_dispatched()) {

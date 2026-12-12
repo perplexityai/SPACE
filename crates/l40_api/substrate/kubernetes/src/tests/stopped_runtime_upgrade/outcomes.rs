@@ -18,8 +18,8 @@ async fn upgrade_boots_and_leaves_sandbox_stopped(#[case] report: Report) -> Res
         .decide_runtime_upgrade(s.sandbox_id, UpgradeActivation::Start, None)
         .await?
         .expect("start decision");
-    let start = decided.pod_upgrade(s.sandbox_id, PodRuntimeUpgradeTargetState::Started);
-    let stay_stopped = decided.pod_upgrade(s.sandbox_id, PodRuntimeUpgradeTargetState::Stopped);
+    let start = decided.pod_upgrade(s.sandbox_id, PodRuntimeUpgradeTargetState::Started, 0);
+    let stay_stopped = decided.pod_upgrade(s.sandbox_id, PodRuntimeUpgradeTargetState::Stopped, 0);
 
     let operation = upgraded(&s.upgrade().await?);
     assert_ne!(operation, start.operation_id);

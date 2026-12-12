@@ -69,6 +69,7 @@ pub(super) use suspend::{
     failed_teardown_observation, generation_suspend_rpc_should_retry, generation_teardown_evidence,
     published_generation_suspend_artifact, suspend_pod_deletion_confirmation,
 };
+pub(super) use teardown::node_delete_admitted;
 pub use teardown::{CreateRollbackTeardownLock, ReleasedAttemptProbe, ReleasedAttemptProof};
 use teardown::{FenceReadFreshness, PodFenceCheck};
 

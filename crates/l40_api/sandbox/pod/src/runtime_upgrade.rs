@@ -58,6 +58,11 @@ pub struct PodRuntimeUpgrade<'a> {
     /// Required for a suspended source, which the node refuses to upgrade
     /// from any other checkpoint; absent for a stopped one.
     pub checkpoint_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
+    /// Kubernetes node name of the control-plane-chosen worker pinned via
+    /// required `nodeAffinity.matchFields: metadata.name` (`spec.nodeName` is
+    /// never set on runtime-upgrade pods so kube-scheduler evaluates taints,
+    /// cordons, and required node-affinity predicates).
+    pub pinned_worker_node_name: &'a str,
 }
 
 /// The lifecycle a pod's runtime upgrade leaves the sandbox in. `Started`

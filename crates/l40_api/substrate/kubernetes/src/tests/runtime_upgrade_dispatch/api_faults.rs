@@ -480,6 +480,9 @@ async fn materialization_reports_its_upgrade_pod(
         memory_loss: true,
         target_state: PodRuntimeUpgradeTargetState::Started,
         checkpoint_local_artifact_id: None,
+        checkpoint_id: None,
+        pinned_worker_node_name: None,
+        fence_epoch: 0,
     };
 
     let admission = std::sync::Arc::new(super::super::activating_client::AtLiveCap::default());
@@ -500,7 +503,7 @@ async fn materialization_reports_its_upgrade_pod(
         .ensure_pod_exists(
             &sandbox,
             None,
-            None,
+            Some("node-a"),
             restore_storage_uri,
             PodMaterializationOwnership::new(None, None, None)
                 .upgrading_runtime(Some(upgrade))

@@ -109,6 +109,9 @@ pub(crate) struct Node {
     /// field does, with the operation's latest outcome.
     pub(crate) asked_pod_uids: Mutex<Vec<Option<String>>>,
     pub(crate) events: Mutex<Vec<NodeEvent>>,
+    pub(crate) abandon_calls: Mutex<Vec<String>>,
+    pub(crate) abandon_error: Mutex<Option<tonic::Code>>,
+    abandoned_operations: Mutex<std::collections::HashSet<String>>,
     publisher: (sqlx::PgPool, NodeId),
     pods: Arc<Pods>,
     /// Every operation id an `AbandonRuntimeUpgrade` named, in order, and
@@ -194,34 +197,46 @@ impl WorkerApiInternal for ScriptedNode {
         request: tonic::Request<AbandonRuntimeUpgradeRequest>,
     ) -> Result<tonic::Response<AbandonRuntimeUpgradeResponse>, tonic::Status> {
         let pod_gone = !self.0.pods.exists();
+        let op_id = request.into_inner().operation_id;
         self.0
             .abandons
             .lock()
             .unwrap()
-            .push((request.get_ref().operation_id.clone(), pod_gone));
-        let operation_id = &request.get_ref().operation_id;
+            .push((op_id.clone(), pod_gone));
+        self.0.abandon_calls.lock().unwrap().push(op_id.clone());
         if self
             .0
             .operations_of_another_sandbox
             .lock()
             .unwrap()
-            .contains(operation_id)
+            .contains(&op_id)
         {
             return Err(tonic::Status::invalid_argument(format!(
-                "runtime upgrade {operation_id} names another sandbox"
+                "runtime upgrade {op_id} names another sandbox"
             )));
         }
-        match *self.0.abandon_refusal.lock().unwrap() {
-            Some(code) => Err(tonic::Status::new(code, "scripted abandon refusal")),
-            None => {
-                self.0
-                    .accepted_abandons
-                    .lock()
-                    .unwrap()
-                    .push(operation_id.clone());
-                Ok(tonic::Response::new(AbandonRuntimeUpgradeResponse {}))
+        if let Some(code) = *self.0.abandon_refusal.lock().unwrap() {
+            return Err(tonic::Status::new(code, "scripted abandon refusal"));
+        }
+        if let Some(code) = *self.0.abandon_error.lock().unwrap() {
+            return Err(tonic::Status::new(code, "scripted abandon failure"));
+        }
+        if matches!(*self.0.report.lock().unwrap(), Report::InProgress)
+            && self.0.pods.carries_operation(&op_id)
+        {
+            let target = self
+                .0
+                .pods
+                .created_annotation(SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION);
+            if target.as_deref() == Some("stopped") {
+                *self.0.report.lock().unwrap() = Report::RolledBack;
+            } else {
+                return Err(tonic::Status::aborted("runtime upgrade still in progress"));
             }
         }
+        self.0.accepted_abandons.lock().unwrap().push(op_id.clone());
+        self.0.abandoned_operations.lock().unwrap().insert(op_id);
+        Ok(tonic::Response::new(AbandonRuntimeUpgradeResponse {}))
     }
 
     async fn get_runtime_upgrade(
@@ -234,8 +249,15 @@ impl WorkerApiInternal for ScriptedNode {
             .lock()
             .unwrap()
             .push(asked_attempt.clone());
+        let abandoned = self
+            .0
+            .abandoned_operations
+            .lock()
+            .unwrap()
+            .contains(&request.get_ref().operation_id);
         // A node answers only for an operation it was asked to run: one no
-        // pod here carries has no outcome.
+        // pod here carries has no outcome, save for abandonment recorded by
+        // `AbandonRuntimeUpgrade`.
         if !self
             .0
             .pods
@@ -251,12 +273,13 @@ impl WorkerApiInternal for ScriptedNode {
                 });
             return Ok(tonic::Response::new(GetRuntimeUpgradeResponse {
                 status: RuntimeUpgradeStatus::Absent as i32,
+                abandoned,
                 ..Default::default()
             }));
         }
         // As a real node: an abandoned operation never fences again, so one
-        // it never saw stays absent, while a rollback or refusal it recorded
-        // stays as it was.
+        // it never saw stays absent, while a final outcome it recorded stays as
+        // it was.
         let abandoned = self
             .0
             .accepted_abandons
@@ -265,7 +288,12 @@ impl WorkerApiInternal for ScriptedNode {
             .contains(&request.get_ref().operation_id);
         let scripted = *self.0.report.lock().unwrap();
         let report = match scripted {
-            Report::RolledBack
+            Report::Upgraded { .. }
+            | Report::AlreadyOnTarget
+            | Report::PodRefused { .. }
+            | Report::EarlierPodRefused
+            | Report::KeptPodRefused
+            | Report::RolledBack
             | Report::Refused
             | Report::EarlierRollback
             | Report::UnnamedRollback
@@ -1019,6 +1047,9 @@ impl Cluster {
             wakes: Mutex::default(),
             asked_pod_uids: Mutex::default(),
             events: Mutex::default(),
+            abandon_calls: Mutex::default(),
+            abandon_error: Mutex::default(),
+            abandoned_operations: Mutex::default(),
             publisher: (pool.clone(), node_id),
             pods: Arc::clone(&pods),
             abandons: Mutex::default(),
