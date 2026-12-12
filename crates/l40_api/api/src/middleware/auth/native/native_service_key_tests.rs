@@ -18,7 +18,8 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AuthOrg, AuthUser, require_auth, require_native_auth};
+use super::require_native_auth;
+use crate::middleware::auth::{AuthOrg, AuthUser, require_auth};
 use crate::routes::AppState;
 use pplx_space_public_api::routes::{self as routes};
 
