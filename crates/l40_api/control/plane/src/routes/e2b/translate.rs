@@ -24,6 +24,10 @@ pub(super) use crate::e2b::{
 pub(super) struct CreateSandboxTranslation {
     pub(super) native: CreateSandboxRequest,
     pub(super) template_id: String,
+    /// A named size from `space.resources`, left for the caller to resolve
+    /// against the catalog into `native`'s resources. Translation only
+    /// checks it is not combined with explicit resources.
+    pub(super) size: Option<String>,
 }
 
 const NETWORK_POLICY_METADATA_KEY: &str = "network.policy";
@@ -37,6 +41,7 @@ struct CreateResources {
     vcpu: Option<u32>,
     memory_mib: Option<u32>,
     disk_mib: Option<u32>,
+    size: Option<String>,
 }
 
 /// Parses a `space.delete_after` duration, as create and fork accept it.
@@ -90,6 +95,15 @@ pub(super) fn translate_create_request(
     // The native field is `resources.<name>`; ECW's is the reserved
     // `space.resources` metadata key.
     .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;
+    if resources.size.is_some()
+        && (resources.vcpu.is_some()
+            || resources.memory_mib.is_some()
+            || resources.disk_mib.is_some())
+    {
+        return Err(E2bApiError::bad_request(
+            "space.resources.size cannot be combined with vcpu, memory_mib or disk_mib",
+        ));
+    }
     let delete_after_secs = parse_delete_after(req.metadata.remove(DELETE_AFTER_METADATA_KEY))?;
     let mut unsupported = Vec::new();
     let network_policy = if let Some(raw) = req.metadata.remove(NETWORK_POLICY_METADATA_KEY) {
@@ -203,6 +217,7 @@ pub(super) fn translate_create_request(
             node_pool: None,
         },
         template_id,
+        size: resources.size,
     })
 }
 

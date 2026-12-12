@@ -407,6 +407,7 @@ fn create_request_with_auto_lifecycle(
         env: Default::default(),
         metadata: Default::default(),
         resources: None,
+        size: None,
         network_policy: None,
         auto_lifecycle,
         idle_timeout: None,
@@ -613,6 +614,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
             UserId::from_uuid(SEED_USER_ID),
             &IdempotencyKey::parse("native-create-attribution-switch-unset")?,
             create_request_with_auto_lifecycle(None),
+            &Default::default(),
             None,
             None,
             None,
@@ -624,6 +626,73 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
 
     let payload = create_payload(&db.pool, response.operation_id).await?;
     assert!(payload.get("metric_client_id").is_none(), "{payload}");
+    Ok(())
+}
+
+/// A named size is recorded as the resources it stands for, so executors and
+/// pool matching never see a name. A retry after the catalog stops offering
+/// the size replays the recorded create instead of refusing it, and only a
+/// new create is refused.
+#[tokio::test]
+async fn native_create_records_a_named_size_as_resources_and_replays_after_removal()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let offered = crate::sandbox_sizes::SandboxSizeCatalog::from_value(&serde_json::json!({
+        "tier-b": { "vcpu": 2, "memory_mib": 2048, "aliases": ["b"] },
+    }));
+    let withdrawn = crate::sandbox_sizes::SandboxSizeCatalog::default();
+    let sized = || CreateSandboxRequest {
+        size: Some("B".to_owned()),
+        ..create_request_with_auto_lifecycle(None)
+    };
+    let create = |key: &'static str, sizes| {
+        let pool = pool.clone();
+        let request = sized();
+        async move {
+            create_native_sandbox_operation(
+                &pool,
+                OrgId::from_uuid(SEED_ORG_ID),
+                UserId::from_uuid(SEED_USER_ID),
+                &IdempotencyKey::parse(key).expect("a valid key"),
+                request,
+                sizes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        }
+    };
+
+    let created = create("native-size-create", &offered)
+        .await
+        .expect("an offered size should create");
+    let payload: CreateSandboxOperationPayload =
+        serde_json::from_value(create_payload(&db.pool, created.operation_id).await?)?;
+    assert_eq!(payload.request.size, None);
+    assert_eq!(
+        payload.request.resources,
+        Some(SandboxResources {
+            vcpu: Some(2),
+            memory_mib: Some(2048),
+            disk_mib: None,
+        })
+    );
+
+    let replayed = create("native-size-create", &withdrawn)
+        .await
+        .expect("a retry should replay the recorded create");
+    assert_eq!(replayed.operation_id, created.operation_id);
+
+    let refused = create("native-size-new", &withdrawn)
+        .await
+        .expect_err("a new create naming a withdrawn size should be refused");
+    assert_eq!(
+        axum::response::IntoResponse::into_response(refused).status(),
+        StatusCode::BAD_REQUEST
+    );
     Ok(())
 }
 
@@ -661,6 +730,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                 UserId::from_uuid(SEED_USER_ID),
                 &idempotency_key,
                 create_request_with_auto_lifecycle(None),
+                &Default::default(),
                 Some(admitted),
                 None,
                 None,
@@ -680,6 +750,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                     UserId::from_uuid(SEED_USER_ID),
                     &idempotency_key,
                     create_request_with_auto_lifecycle(None),
+                    &Default::default(),
                     Some(retried),
                     None,
                     None,
@@ -756,6 +827,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
                 user_id,
                 &IdempotencyKey::parse(key).expect("test key parses"),
                 create_request_with_auto_lifecycle(None),
+                &Default::default(),
                 None,
                 None,
                 quota,
@@ -867,6 +939,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
         user_id,
         &IdempotencyKey::parse("quota-contended").expect("test key parses"),
         create_request_with_auto_lifecycle(None),
+        &Default::default(),
         None,
         None,
         Some(SandboxQuota {
@@ -1328,6 +1401,7 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("queued-native-create")?,
         create_request_with_auto_lifecycle(None),
+        &Default::default(),
         None,
         None,
         None,
@@ -2393,12 +2467,14 @@ mod admission_pool_claim {
         let holder = hold_org_quota_lock(&fixture.db.pool, fixture.org_id).await?;
         let capped_key = IdempotencyKey::parse("quota-claim-capped").expect("test key parses");
         let pool_db = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone());
+        let no_sizes = crate::sandbox_sizes::SandboxSizeCatalog::default();
         let capped = create_native_sandbox_operation(
             &pool_db,
             fixture.org_id,
             fixture.user_id,
             &capped_key,
             fixture.request(),
+            &no_sizes,
             None,
             Some(NativeCreatePoolClaims {
                 controller: &controller,
@@ -3018,6 +3094,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("native-create-admission")?,
         create_request_with_auto_lifecycle(None),
+        &Default::default(),
         None,
         None,
         None,

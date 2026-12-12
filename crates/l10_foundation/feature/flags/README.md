@@ -141,6 +141,7 @@ can match on beyond the subject.
 | `space-cluster-rate-limiter` | boolean | constant `space-cluster` | `cluster_id` | on |
 | `space-api-client-concurrency-limiter` | boolean | constant `space-cluster` | `cluster_id` | on |
 | `space-api-client-concurrency-quotas` | JSON object | constant `space-cluster` | `cluster_id` | env-configured caps |
+| `space-api-sandbox-sizes` | JSON object | constant `space-cluster` | `cluster_id` | no named sizes |
 | `space-net-gateway-known-egress-domains` | JSON object | sandbox id | none | the deployment's local list |
 | `space-cluster-api-client-side-balancing` | boolean | `sandbox:`/`session:`/`org:` prefixed id | `cluster_id` | off |
 | `space-native-hidden-operations` | boolean | SPACE org id | `operation_id` | off |
@@ -154,10 +155,14 @@ guardrail off: the limiters fall back **on**, and the flags
 that open new operations fall back **off**. `space-native-inline-operations`
 opens nothing new: it only lets the API process that admitted a lifecycle
 operation run it, under an env master that is off by default, so it falls back
-**on** and leaves the decision to that master. All three JSON keys fall back
+**on** and leaves the decision to that master. The other three JSON keys fall back
 to whatever their deployment configured locally rather than to a value chosen
 here, because an override that resolves nothing should leave local
 configuration standing — see `policy::override_allowed`.
+
+`space-api-sandbox-sizes` has no local configuration to fall back to, so
+losing it offers no named sizes: creates that name one are refused and
+raw-resource creates are unaffected.
 
 The three limiter flags (`space-cluster-rate-limiter`,
 `space-api-client-concurrency-limiter` and

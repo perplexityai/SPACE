@@ -44,6 +44,10 @@ Sandbox create (`POST /v1/sandboxes`) and update (`PATCH /v1/sandboxes/{sandbox_
 | `resources.memory_mib` | 512 to 65536 |
 | `resources.disk_mib` (create only) | 1 to 131072; it must also hold the template's root filesystem |
 
+### Named sizes
+
+A create can name a size instead of spelling out resources, as `"size": "tier-b"`. The deployment's catalog, the `space-api-sandbox-sizes` feature flag, maps each name and its aliases to a vCPU and memory shape (and optionally a disk size); names match case-insensitively. The sandbox is recorded with the resolved `resources` and no `size`, so reads and warm-pool matching see an ordinary shape. A catalog that offers no sizes, which is the default, refuses every create that names one. An unknown name, or a `size` combined with `resources`, returns `invalid_request` (400). A retry of a create with its original `Idempotency-Key` and body replays even after the catalog stops offering the size. The admin create (`POST /admin/api/v1/sandboxes`) resolves `size` the same way.
+
 Every request that requires an `Idempotency-Key` header takes 1 to 1024 printable ASCII characters (space through `~`) or tabs; other control characters and non-ASCII bytes are rejected. A missing header and an invalid one return different messages.
 
 A sandbox list page holds at most `limit` sandboxes, and ends early once it reaches 8 MiB of JSON. Follow `next_cursor` until it is null rather than treating a short page as the last one.

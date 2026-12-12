@@ -16,7 +16,7 @@ pub use pplx_space_control_plane::{
     ingress_activation, inline_operations, limiter_liveness, metrics, middleware, models,
     native_file_access, native_sandbox_limits, public_operation_driver, public_operations,
     public_sandbox_memory_operations, public_sandbox_operations, public_sandbox_projection,
-    public_sessions, public_template_operations, reconcile_queue, retry_deferral,
+    public_sessions, public_template_operations, reconcile_queue, retry_deferral, sandbox_sizes,
     template_build_jobs_store, template_inventory_store, template_releases_store,
     tls_interception_exemptions, user_role,
 };

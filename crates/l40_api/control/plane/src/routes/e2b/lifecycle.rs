@@ -19,6 +19,7 @@ use crate::public_operations::{
     CreatePublicOperationResult, PublicOperationStore, PublicOperationStoreError,
 };
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
+use crate::sandbox_sizes::SandboxSizeCatalog;
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
@@ -364,9 +365,18 @@ pub(super) async fn create_sandbox(
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let federated_service_grant = request_federated_service_grant(&headers, federated_owner)?;
     let CreateSandboxTranslation {
-        native: request,
+        native: mut request,
         template_id,
+        size,
     } = translate_create_request(req)?;
+    if let Some(size) = size {
+        let resources = SandboxSizeCatalog::from_flags(&state.feature_flags)
+            .resolve(&size, None)
+            .map_err(|error| E2bApiError::bad_request(format!("space.resources: {error}")))?;
+        request.vcpu = resources.vcpu;
+        request.memory_mib = resources.memory_mib;
+        request.disk_mib = resources.disk_mib;
+    }
     let template_name = request
         .template
         .as_ref()

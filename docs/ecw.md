@@ -209,6 +209,12 @@ fields, and invalid values return HTTP 400. Omitted fields retain the normal
 create defaults. ECW consumes `space.resources`, so it does not appear in the
 sandbox's stored metadata; other metadata is preserved.
 
+`space.resources` can instead carry only a named size, as
+`{"size": "tier-b"}`, resolved against the same catalog as the native API's
+`size` (see [named sizes](api/index.md#named-sizes)). A size combined with
+`vcpu`, `memory_mib` or `disk_mib`, or one the catalog does not offer, returns
+HTTP 400. A resolved size is an explicit override like any other.
+
 An explicit CPU, memory, or disk override selects a cold boot, bypassing
 warm-pool and base-snapshot creation. The extension does not resize an existing
 sandbox, change a template, or alter fork, connect, or resume behavior. Requests

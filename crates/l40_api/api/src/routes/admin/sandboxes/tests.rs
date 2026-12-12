@@ -1936,6 +1936,7 @@ async fn admin_create_is_admitted_for_the_sandbox_it_records()
         },
         &IdempotencyKey::parse("admin-create-admission")?,
         None,
+        &SandboxSizeCatalog::default(),
     )
     .await
     .map_err(|error| format!("admin create should be admitted: {error:?}"))?;
@@ -1944,5 +1945,92 @@ async fn admin_create_is_admitted_for_the_sandbox_it_records()
         admitted(created.sandbox_id.into()),
         [UserLifecycleRequest::Create]
     );
+    Ok(())
+}
+
+/// Submits an admin create of `sandbox` in the seed organization under `key`.
+async fn admin_create_in_seed_org(
+    db: &Db,
+    key: &str,
+    sandbox: serde_json::Value,
+    sizes: &SandboxSizeCatalog,
+) -> Result<SandboxOperationResponse, AdminSandboxActionError> {
+    create_sandbox_for_org(
+        db,
+        AdminCreateSandboxRequest {
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            user_id: None,
+            sandbox: serde_json::from_value(sandbox).expect("a valid create body"),
+            node_pool: None,
+        },
+        &IdempotencyKey::parse(key).expect("a valid key"),
+        None,
+        sizes,
+    )
+    .await
+}
+
+/// An admin create resolves a named size as the public create does: it is
+/// recorded as the resources it stands for, a retry replays after the catalog
+/// stops offering it, and an unknown size or one given with resources is
+/// refused.
+#[tokio::test]
+async fn admin_create_records_a_named_size_as_resources()
+-> pplx_space_db_test_fixtures::TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = Db::from(db.pool.clone());
+    let offered = SandboxSizeCatalog::from_value(&serde_json::json!({
+        "tier-a": { "vcpu": 1, "memory_mib": 1024, "aliases": ["a"] },
+        "tier-b": { "vcpu": 2, "memory_mib": 2048, "aliases": ["b"] },
+    }));
+    let withdrawn = SandboxSizeCatalog::default();
+    let sized = serde_json::json!({ "template": "seed:latest", "size": "B" });
+
+    let created = admin_create_in_seed_org(&pool, "admin-size-create", sized.clone(), &offered)
+        .await
+        .map_err(|error| format!("an offered size should create: {error:?}"))?;
+    let payload: CreateSandboxOperationPayload = serde_json::from_value(
+        stored_payload(&db.pool, created.operation_id)
+            .await?
+            .ok_or("the create's operation exists")?,
+    )?;
+    assert_eq!(payload.request.size, None);
+    assert_eq!(
+        payload.request.resources,
+        Some(pplx_space_public_api::SandboxResources {
+            vcpu: Some(2),
+            memory_mib: Some(2048),
+            disk_mib: None,
+        })
+    );
+
+    let replayed = admin_create_in_seed_org(&pool, "admin-size-create", sized, &withdrawn)
+        .await
+        .map_err(|error| format!("a retry should replay the recorded create: {error:?}"))?;
+    assert_eq!(replayed.operation_id, created.operation_id);
+
+    for (key, sandbox) in [
+        (
+            "admin-size-unknown",
+            serde_json::json!({ "template": "seed:latest", "size": "tier-z" }),
+        ),
+        (
+            "admin-size-with-resources",
+            serde_json::json!({
+                "template": "seed:latest",
+                "size": "a",
+                "resources": { "vcpu": 1, "memory_mib": 1024 },
+            }),
+        ),
+    ] {
+        let refused = admin_create_in_seed_org(&pool, key, sandbox, &offered)
+            .await
+            .expect_err("the size should be refused");
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{key}: {refused:?}"
+        );
+    }
     Ok(())
 }

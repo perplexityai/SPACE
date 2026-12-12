@@ -34,8 +34,8 @@ use crate::middleware::auth::AuthUser;
 use crate::models::{Sandbox, SandboxResponse, User};
 use crate::public_operations::{
     ApiProduct, CreatePublicOperation, CreatePublicOperationIdempotency,
-    CreatePublicOperationResult, HttpOperationMethod, OperationPathTemplate, PublicOperationStore,
-    PublicOperationStoreError,
+    CreatePublicOperationResult, HttpOperationMethod, ObservePublicOperationIdempotency,
+    OperationPathTemplate, PublicOperationStore, PublicOperationStoreError,
 };
 use crate::public_sandbox_operations::{
     CreateSandboxOperationPayload, SandboxLifecycleOperationPayload, UpdateSandboxOperationPayload,
@@ -46,6 +46,7 @@ use crate::routes::admin::support::{
 };
 use crate::routes::hidden_operations;
 use crate::routes::mirror::parse_rollback_body;
+use crate::sandbox_sizes::SandboxSizeCatalog;
 use pplx_space_public_api::routes as native_routes;
 
 mod drop_memory;
@@ -192,8 +193,15 @@ pub async fn create_sandbox(
         tracing::warn!(%org_id, error = %err.message, "admin sandbox create failed");
         return err.into_response();
     }
+    // Only a create that names a size reads the catalog.
+    let sizes = if request.sandbox.size.is_some() {
+        SandboxSizeCatalog::from_flags(&state.feature_flags)
+    } else {
+        SandboxSizeCatalog::default()
+    };
     // The organization resolved; every answer from here names it.
-    match create_sandbox_for_org(&state.pool, request, &idempotency_key, requested_by).await {
+    match create_sandbox_for_org(&state.pool, request, &idempotency_key, requested_by, &sizes).await
+    {
         Ok(response) => {
             audit::record_sandbox(AdminSandboxAuditEntry {
                 actor: &actor,
@@ -259,12 +267,14 @@ async fn admin_create_precheck(
     Ok(())
 }
 
-/// Enqueue the create once [`admin_create_precheck`] has passed.
+/// Enqueue the create once [`admin_create_precheck`] has passed. A named size
+/// resolves against `sizes` as on the public create.
 async fn create_sandbox_for_org(
     db: &Db,
-    request: AdminCreateSandboxRequest,
+    mut request: AdminCreateSandboxRequest,
     idempotency_key: &IdempotencyKey,
     requested_by: Option<UserId>,
+    sizes: &SandboxSizeCatalog,
 ) -> Result<SandboxOperationResponse, AdminSandboxActionError> {
     let org_id = request.org_id;
     let internal = |error: &dyn std::fmt::Display| {
@@ -302,6 +312,31 @@ async fn create_sandbox_for_org(
         &request.sandbox,
         request.node_pool.as_ref(),
     )?;
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(ADMIN_CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    if let Some(size) = request.sandbox.size.take() {
+        match sizes.resolve(&size, request.sandbox.resources.as_ref()) {
+            Ok(resources) => request.sandbox.resources = Some(resources),
+            Err(refusal) => {
+                // As on the public create, a retry of a create recorded while
+                // its size was offered replays after the catalog drops it.
+                let Some(operation_id) =
+                    recorded_admin_create(&store, org_id, &idempotency).await?
+                else {
+                    return Err(AdminSandboxActionError::new(
+                        StatusCode::BAD_REQUEST,
+                        refusal.to_string(),
+                    ));
+                };
+                return sandbox_operation_response(&store, org_id, operation_id).await;
+            }
+        }
+    }
     let sandbox_id = PublicSandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = CreateSandboxOperationPayload {
@@ -316,7 +351,6 @@ async fn create_sandbox_for_org(
     .into_json();
 
     admit_user_lifecycle(sandbox_id.into(), UserLifecycleRequest::Create);
-    let store = PublicOperationStore::new(db.clone());
     let result = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -326,12 +360,7 @@ async fn create_sandbox_for_org(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&sandbox_id_string),
             payload_json,
-            idempotency: Some(CreatePublicOperationIdempotency {
-                method: HttpOperationMethod::Post,
-                path_template: OperationPathTemplate::new(ADMIN_CREATE_SANDBOX_PATH_TEMPLATE),
-                key: idempotency_key,
-                request_fingerprint: &fingerprint,
-            }),
+            idempotency: Some(idempotency),
             traceparent: crate::public_operations::request_traceparent(),
         })
         .await
@@ -356,6 +385,36 @@ async fn create_sandbox_for_org(
             "operation unexpectedly refused admission",
         )),
     }
+}
+
+/// The admin create this idempotency key already recorded with this request
+/// body, if any; a key reused with a different body answers as a conflict.
+/// Taking the key's lock means a same-key create still in flight commits
+/// before this reads.
+async fn recorded_admin_create(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    idempotency: &CreatePublicOperationIdempotency<'_>,
+) -> Result<Option<OperationId>, AdminSandboxActionError> {
+    let store_error = |error: PublicOperationStoreError| {
+        store_action_error(ContentionScope::Writing, &error).unwrap_or_else(|| {
+            tracing::warn!(org_id = %org_id.as_uuid(), %error, "admin sandbox create failed");
+            AdminSandboxActionError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        })
+    };
+    let admission = store
+        .begin_operation_admission(org_id, ApiProduct::Admin, idempotency)
+        .await
+        .map_err(store_error)?;
+    let recorded = match admission.observation() {
+        ObservePublicOperationIdempotency::Missing => None,
+        ObservePublicOperationIdempotency::Existing(operation_id) => Some(*operation_id),
+        ObservePublicOperationIdempotency::Conflict { operation_id, .. } => {
+            return Err(AdminSandboxActionError::idempotency_conflict(*operation_id));
+        }
+    };
+    admission.finish().await.map_err(store_error)?;
+    Ok(recorded)
 }
 
 /// The placement gate runs first; the substrate is asked only once it is on.

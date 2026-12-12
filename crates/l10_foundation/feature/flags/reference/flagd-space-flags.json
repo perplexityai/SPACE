@@ -37,6 +37,18 @@
       },
       "targeting": {}
     },
+    "space-api-sandbox-sizes": {
+      "state": "ENABLED",
+      "defaultVariant": "none",
+      "_comment": "An empty object offers no named sizes: every create that names one is refused and raw-resource creates are unchanged. Each key is a canonical size name mapped to its vcpu, memory_mib, optional disk_mib and optional aliases; names and aliases match case-insensitively. An entry outside the raw-resource bounds, or a name or alias another entry already claims, is ignored and logged. flagd stringifies each nested entry; the reader decodes it. The subject is the constant `space-cluster` and `cluster_id` is supplied as an attribute, so a rule matching `cluster_id` can offer sizes on one cluster while the others fall through to the default. A process with no valid SPACE_CLUSTER_ID sends none, and a negated rule (`!=`) still matches it, so match clusters positively with `==` or `in` against an array.",
+      "variants": {
+        "none": {},
+        "example": {
+          "example-size": { "vcpu": 1, "memory_mib": 2048, "aliases": ["ex"] }
+        }
+      },
+      "targeting": {}
+    },
     "space-net-gateway-known-egress-domains": {
       "state": "ENABLED",
       "defaultVariant": "none",

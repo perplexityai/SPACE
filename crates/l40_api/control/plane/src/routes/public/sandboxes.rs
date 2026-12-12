@@ -67,6 +67,7 @@ use crate::{
         metrics::RouteTemplateName,
         mirror::{idempotency_key, parse_rollback_body},
     },
+    sandbox_sizes::{SandboxSizeCatalog, SandboxSizeError},
 };
 
 use super::{
@@ -113,12 +114,19 @@ pub async fn create_sandbox(
         &state.sandbox_controller,
         || inline_create::InlineCreate::from_env(&state),
     );
+    // Only a create that names a size reads the catalog.
+    let sizes = if request.size.is_some() {
+        SandboxSizeCatalog::from_flags(&state.feature_flags)
+    } else {
+        SandboxSizeCatalog::default()
+    };
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
         actor.id,
         &idempotency_key,
         request,
+        &sizes,
         federated_create,
         pool_claims,
         state
@@ -231,12 +239,13 @@ pub(crate) async fn create_native_sandbox_operation(
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
-    let (request, mut fingerprint) = prepare_native_create_request(request)?;
+    let (mut request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -246,6 +255,27 @@ pub(crate) async fn create_native_sandbox_operation(
         fingerprint = request_fingerprint(&serde_json::json!({
             "request": fingerprint, "egress_profiles": profiles,
         }))?;
+    }
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    if let Err(refusal) = resolve_native_create_size(&mut request, sizes) {
+        // A retry of a create recorded while its size was offered still
+        // replays after the catalog drops it; only a new create needs the
+        // size to resolve now.
+        let Some(operation_id) = recorded_create(&store, org_id, &idempotency).await? else {
+            return Err(PublicApiError::bad_request(refusal.to_string()));
+        };
+        if let Some(context) = &federated_create {
+            store
+                .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
+                .await?;
+        }
+        return sandbox_operation_response(&store, org_id, operation_id).await;
     }
     let cold_inline = inline;
     let inline = pool_claims
@@ -280,13 +310,6 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(db.clone());
-    let idempotency = CreatePublicOperationIdempotency {
-        method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
-        key: idempotency_key,
-        request_fingerprint: &fingerprint,
-    };
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -662,6 +685,47 @@ fn prepare_native_create_request(
         request.idle_action = None;
     }
     Ok((with_native_create_defaults(request), fingerprint))
+}
+
+/// Replaces a named size with the resources it stands for, so the recorded
+/// request carries an ordinary declared shape and no name. The fingerprint is
+/// taken before this, over the size the client sent.
+fn resolve_native_create_size(
+    request: &mut CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
+) -> Result<(), SandboxSizeError> {
+    let Some(size) = request.size.as_deref() else {
+        return Ok(());
+    };
+    let resources = sizes.resolve(size, request.resources.as_ref())?;
+    request.resources = Some(resources);
+    request.size = None;
+    Ok(())
+}
+
+/// The create this idempotency key already recorded with this request body,
+/// if any. A key reused with a different body answers as a conflict, as it
+/// would on the ordinary path. Taking the key's lock means a same-key create
+/// still in flight commits before this reads.
+async fn recorded_create(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    idempotency: &CreatePublicOperationIdempotency<'_>,
+) -> Result<Option<OperationId>, PublicApiError> {
+    let admission = store
+        .begin_operation_admission(org_id, ApiProduct::Native, idempotency)
+        .await?;
+    let recorded = match admission.observation() {
+        ObservePublicOperationIdempotency::Missing => None,
+        ObservePublicOperationIdempotency::Existing(operation_id) => Some(*operation_id),
+        ObservePublicOperationIdempotency::Conflict { .. } => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request body",
+            ));
+        }
+    };
+    admission.finish().await?;
+    Ok(recorded)
 }
 
 fn with_native_create_defaults(mut request: CreateSandboxRequest) -> CreateSandboxRequest {

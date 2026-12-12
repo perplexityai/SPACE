@@ -2293,6 +2293,16 @@ fn create_translation_applies_resource_overrides() {
     let translated = translate_create_request(base_create_request()).unwrap();
     assert_eq!(translated.native.vcpu, None);
     assert_eq!(translated.native.memory_mib, None);
+
+    // A named size is left for the handler to resolve against the catalog.
+    let mut request = base_create_request();
+    request
+        .metadata
+        .insert("space.resources".into(), r#"{"size":"B"}"#.into());
+    let translated = translate_create_request(request).unwrap();
+    assert_eq!(translated.size.as_deref(), Some("B"));
+    assert_eq!(translated.native.vcpu, None);
+    assert!(!translated.native.metadata.contains_key("space.resources"));
 }
 
 #[test]
@@ -2313,6 +2323,8 @@ fn create_translation_rejects_invalid_resource_overrides() {
         r#"{"disk_mib":0}"#,
         r#"{"disk_mib":131073}"#,
         r#"{"memory_mb":8192}"#,
+        r#"{"size":"tier-a","vcpu":1}"#,
+        r#"{"size":"tier-a","disk_mib":20480}"#,
     ] {
         let mut request = base_create_request();
         request
