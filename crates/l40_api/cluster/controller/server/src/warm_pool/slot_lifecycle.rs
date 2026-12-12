@@ -19,7 +19,7 @@ use kube::{
 };
 use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_cluster_pool::{
-    NewPoolSlot, PoolConfig, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
+    NewPoolSlot, PoolConfig, PoolError, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
 };
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
@@ -38,8 +38,9 @@ use super::{
     DEFAULT_WARMING_SLOT_TIMEOUT, FINALIZE_AFTER_K8S_MUTATION_TIMEOUT,
     MAX_WARM_SLOT_OBSERVE_CONCURRENCY, ReconcileSummary, Reconciler, TimedIoError, WarmPoolError,
     counts_after_create, is_not_found_error, reconcile_config_concurrency,
-    should_delete_unready_warming_pod, timed_io_uncancelled, warm_slot_create_concurrency,
-    warming_slot_timed_out, with_create_permit_cancellable, with_observe_permit_cancellable,
+    should_delete_unready_warming_pod, timed_io_cancellable, timed_io_uncancelled,
+    warm_slot_create_concurrency, warming_slot_timed_out, with_create_permit_cancellable,
+    with_observe_permit_cancellable,
 };
 use crate::env_config::EnvConfig;
 use crate::metrics::warm_pool::PromoteOutcome;
@@ -521,7 +522,7 @@ impl Reconciler {
             return Ok(true);
         }
         if !self.pod_cache.ready.is_ready() {
-            nh.mark_budget_incomplete();
+            nh.mark_pod_cache_cold();
             return Ok(true);
         }
         let slots = match self
@@ -552,11 +553,15 @@ impl Reconciler {
         invalid_config_ids: &[Uuid],
         nh: &NodeHealthSnapshot,
     ) -> Result<(), WarmPoolError> {
-        if invalid_config_ids.is_empty() || !nh.tracks_slot_budget() || nh.is_budget_incomplete() {
+        if invalid_config_ids.is_empty()
+            || !nh.tracks_slot_budget()
+            || nh.is_budget_incomplete()
+            || nh.is_pod_cache_cold()
+        {
             return Ok(());
         }
         if !self.pod_cache.ready.is_ready() {
-            nh.mark_budget_incomplete();
+            nh.mark_pod_cache_cold();
             return Ok(());
         }
         let conc = reconcile_config_concurrency(self.max_concurrent_configs);
@@ -677,7 +682,7 @@ impl Reconciler {
         if deferred_configs == 0 {
             return Ok(0);
         }
-        if !self.pod_cache.ready.is_ready() {
+        if !self.pod_cache.ready.is_ready() || nh.is_pod_cache_cold() {
             tracing::debug!(
                 deferred_configs,
                 "warm pool: skipping deferred pass refills until pod cache is ready"
@@ -712,6 +717,11 @@ impl Reconciler {
                 "warm pool: skipping deferred pass refills because worker slot budget is incomplete"
             );
             for entry in results.iter_mut() {
+                if entry.deferred.is_some()
+                    && let Ok(summary) = &mut entry.result
+                {
+                    summary.failed_required_operations += 1;
+                }
                 emit_settled_deferred_gauges(entry);
             }
             return Ok(deferred_configs);
@@ -904,7 +914,7 @@ impl Reconciler {
         pod_config: &SandboxPodConfigValues,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
-    ) -> Result<PoolSlot, WarmPoolError> {
+    ) -> Result<Option<PoolSlot>, WarmPoolError> {
         self.create_warming_slot_with_retention(
             config,
             pods,
@@ -924,7 +934,7 @@ impl Reconciler {
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
         retained_warming_slot: Option<&AtomicBool>,
-    ) -> Result<PoolSlot, WarmPoolError> {
+    ) -> Result<Option<PoolSlot>, WarmPoolError> {
         with_create_permit_cancellable(&self.create_permits, &self.shutdown_token, async {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
@@ -934,25 +944,40 @@ impl Reconciler {
             let mut tx = self
                 .timed_postgres("insert-warming-slot-begin", self.pool.begin())
                 .await?;
-            let slot = self
-                .timed_postgres(
-                    "insert-warming-slot",
-                    WarmPoolStore::insert_warming_slot_tx(
-                        &mut tx,
-                        NewPoolSlot {
-                            config_id: config.id,
-                            template_release_id: config.template_release_id,
-                            reserved_sandbox_id,
-                            template_name: &config.template_name,
-                            content_hash: config.content_hash,
-                            vcpu: config.vcpu,
-                            memory: config.memory,
-                            pod_name: &pod_name,
-                            pod_namespace: &self.namespace,
-                        },
-                    ),
-                )
-                .await?;
+            let slot = match timed_io_cancellable(
+                "insert-warming-slot",
+                self.io_timeouts.postgres(),
+                &self.shutdown_token,
+                WarmPoolStore::insert_warming_slot_tx(
+                    &mut tx,
+                    NewPoolSlot {
+                        config_id: config.id,
+                        template_release_id: config.template_release_id,
+                        reserved_sandbox_id,
+                        template_name: &config.template_name,
+                        content_hash: config.content_hash,
+                        vcpu: config.vcpu,
+                        memory: config.memory,
+                        pod_name: &pod_name,
+                        pod_namespace: &self.namespace,
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(slot) => slot,
+                Err(TimedIoError::Operation(PoolError::WarmingSlotRefused { reason, .. })) => {
+                    tracing::info!(
+                        config_id = %config.id,
+                        template_release_id = %config.template_release_id,
+                        template = %config.template_name,
+                        %reason,
+                        "warm pool: skipping warming slot creation because pool config is no longer warmable"
+                    );
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            };
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
@@ -999,7 +1024,7 @@ impl Reconciler {
                 }
             };
             match create_result {
-                Ok(_) => Ok(slot),
+                Ok(_) => Ok(Some(slot)),
                 Err(TimedIoError::Shutdown) => {
                     // Fence and commit into unbound `claimed` before `DELETE /pods/<name>`
                     // so neither promotion nor claims can touch the slot if cleanup fails.
@@ -1110,6 +1135,7 @@ fn synthetic_unbound_warming_slots(config_id: Uuid, warming_count: i64) -> Vec<U
             pod_name: format!("fallback-warming-{config_id}-{idx}"),
             requested_slots: 1,
             required_environment: None,
+            requires_node_services_ready: false,
             unscoped: true,
         })
         .collect()
@@ -1140,6 +1166,7 @@ fn collect_unbound_warming_slots(
                     pod_name: slot.pod_name,
                     requested_slots: p.network_slot_request().max(1),
                     required_environment: req,
+                    requires_node_services_ready: p.requires_node_services_ready(),
                     unscoped,
                 })
             }
@@ -1149,6 +1176,7 @@ fn collect_unbound_warming_slots(
                 pod_name: slot.pod_name,
                 requested_slots: 1,
                 required_environment: None,
+                requires_node_services_ready: false,
                 unscoped: true,
             }),
         })
@@ -1237,12 +1265,13 @@ fn warm_pool_pod_matches_config(pod: &SandboxPodView, config_id: &str) -> bool {
 
 fn create_warming_slot_result<T>(
     config: &PoolConfig,
-    results: Vec<Result<T, WarmPoolError>>,
+    results: Vec<Result<Option<T>, WarmPoolError>>,
 ) -> ReconcileSummary {
     let mut summary = ReconcileSummary::default();
     for result in results {
         match result {
-            Ok(_) => summary.created_slots += 1,
+            Ok(Some(_)) => summary.created_slots += 1,
+            Ok(None) => {}
             Err(err) => {
                 summary.failed_required_operations += 1;
                 tracing::warn!(
@@ -1291,3 +1320,6 @@ pub(super) fn should_cleanup_warming_slot_after_create_error(
                 && !matches!(response.reason.as_str(), "Timeout" | "ServerTimeout")
     )
 }
+
+#[cfg(test)]
+mod slot_guard_tests;

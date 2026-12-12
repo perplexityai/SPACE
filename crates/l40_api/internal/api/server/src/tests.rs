@@ -2465,7 +2465,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             refill_per_tick: 1,
             max_warming_slots: 1,
             namespace: "sandboxes",
-            enabled: false,
+            enabled: true,
             encryptable: false,
         },
     )
@@ -2488,6 +2488,12 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     warm_pool
         .mark_slot_ready(slot.id, "pool-pod-uid", "10.0.0.9", "pool-node")
         .await?;
+    pplx_space_cluster_pool::WarmPoolStore::disable_config(
+        &mut *fixture.db.pool.acquire().await?,
+        pool_config_id,
+    )
+    .await?
+    .ok_or("the pool config row is missing")?;
 
     // Suspended after it started on `node_id`, which stays its target.
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;

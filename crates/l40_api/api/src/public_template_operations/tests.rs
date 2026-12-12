@@ -175,22 +175,16 @@ async fn a_slot_committed_while_the_delete_runs_fails_it_terminally() -> TestRes
             // inside the inserting transaction, so it is written ready.
             insert_pool_slot(&mut *slot, config, release, &template, PoolSlotState::Ready).await?;
         } else {
-            // The pool inserts every slot warming; any slot but a bound one is open.
-            pplx_space_cluster_pool::WarmPoolStore::insert_warming_slot_tx(
+            // WarmPoolStore::insert_warming_slot_tx now refuses disabled configs
+            // under a FOR NO KEY UPDATE lock; write the warming row directly to
+            // still exercise the FK-lock race (e.g. a mixed-version writer)
+            // against template deletion.
+            insert_pool_slot(
                 &mut *slot,
-                pplx_space_cluster_pool::NewPoolSlot {
-                    config_id: config,
-                    template_release_id: release,
-                    reserved_sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
-                    template_name: &template,
-                    content_hash: pplx_space_content_digest::ContentHash::new(
-                        pplx_space_content_digest::Digest::sha256([hash_byte; 32]),
-                    ),
-                    vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(2)?,
-                    memory: pplx_space_byte_size::MemorySize::mib(4096)?,
-                    pod_name: "warm-slot-racing",
-                    pod_namespace: "space-sandboxes",
-                },
+                config,
+                release,
+                &template,
+                PoolSlotState::Warming,
             )
             .await?;
         }

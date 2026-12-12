@@ -1343,21 +1343,68 @@ impl WarmPoolStore {
     }
 
     pub async fn insert_warming_slot(&self, slot: NewPoolSlot<'_>) -> Result<PoolSlot> {
-        Self::insert_warming_slot_on(&self.pool, slot).await
+        let mut tx = self.pool.begin().await?;
+        let inserted = Self::insert_warming_slot_tx(&mut tx, slot).await?;
+        tx.commit().await?;
+        Ok(inserted)
     }
 
+    /// Insert a `'warming'` slot for `slot.config_id` while holding a
+    /// `FOR NO KEY UPDATE` row lock on `kubernetes_pool_configs` to serialize
+    /// against concurrent `disable_config`, `encryptable` flips, config
+    /// deletes, and sibling warming inserts without conflicting with
+    /// `FOR KEY SHARE` FK checks from `template_releases` deletion. Refuses
+    /// with [`PoolError::WarmingSlotRefused`] when the config is missing,
+    /// disabled, `encryptable`, or already at `max_warming_slots`.
     /// The caller must pass its open transaction.
     pub async fn insert_warming_slot_tx<C>(tx: &mut C, slot: NewPoolSlot<'_>) -> Result<PoolSlot>
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        Self::insert_warming_slot_on(tx, slot).await
-    }
+        let Some((enabled, encryptable, max_warming_slots)) =
+            sqlx::query_as::<_, (bool, bool, i32)>(sql!(
+                "SELECT enabled, encryptable, max_warming_slots
+                 FROM kubernetes_pool_configs
+                 WHERE id = $1
+                 FOR NO KEY UPDATE"
+            ))
+            .bind(slot.config_id)
+            .fetch_optional((&mut *tx).into_sqlx())
+            .await?
+        else {
+            return Err(PoolError::WarmingSlotRefused {
+                config_id: slot.config_id,
+                reason: crate::WarmingSlotRefusal::ConfigNotFound,
+            });
+        };
+        if !enabled {
+            return Err(PoolError::WarmingSlotRefused {
+                config_id: slot.config_id,
+                reason: crate::WarmingSlotRefusal::ConfigDisabled,
+            });
+        }
+        if encryptable {
+            return Err(PoolError::WarmingSlotRefused {
+                config_id: slot.config_id,
+                reason: crate::WarmingSlotRefusal::ConfigEncryptable,
+            });
+        }
+        let warming_count = sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT COUNT(*)
+             FROM kubernetes_pool_slots
+             WHERE config_id = $1
+               AND state = 'warming'"
+        ))
+        .bind(slot.config_id)
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+        if warming_count >= i64::from(max_warming_slots).max(0) {
+            return Err(PoolError::WarmingSlotRefused {
+                config_id: slot.config_id,
+                reason: crate::WarmingSlotRefusal::MaxWarmingSlotsReached,
+            });
+        }
 
-    async fn insert_warming_slot_on(
-        executor: impl Executor<'_>,
-        slot: NewPoolSlot<'_>,
-    ) -> Result<PoolSlot> {
         let slot_id = Uuid::now_v7();
         let row = sqlx::query_as::<_, PoolSlotRow>(sql!(
             "INSERT INTO kubernetes_pool_slots (
@@ -1372,6 +1419,8 @@ impl WarmPoolStore {
                      $9, $10, 'warming'
              FROM kubernetes_pool_configs c
              WHERE c.id = $2
+               AND c.enabled
+               AND NOT c.encryptable
              RETURNING id, config_id, template_release_id, reserved_sandbox_id, template_name,
                        content_hash, vcpu, memory_mib, disk_mib, disk_io_max_operations_per_sec,
                        disk_io_max_bandwidth_mib_per_sec, pod_name, pod_namespace, pod_uid,
@@ -1388,7 +1437,7 @@ impl WarmPoolStore {
         .bind(memory_to_mib_i32(slot.memory))
         .bind(slot.pod_name)
         .bind(slot.pod_namespace)
-        .fetch_one(executor.into_sqlx())
+        .fetch_one(tx.into_sqlx())
         .await?;
 
         row.try_into()

@@ -26,9 +26,9 @@ mod tests;
 pub use configs::pool_config_template_name;
 
 #[cfg(feature = "kubernetes")]
-pub use error::PoolError;
-#[cfg(feature = "kubernetes")]
 pub(crate) use error::Result;
+#[cfg(feature = "kubernetes")]
+pub use error::{PoolError, WarmingSlotRefusal};
 #[cfg(feature = "kubernetes")]
 pub use models::{
     AutoscaleRead, AutoscaleRun, ClaimedPoolSlot, ClaimedSlotBindSource, DeletedDisabledWarmPools,
