@@ -97,6 +97,9 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
+          SPACE_KIND_SKIP_UI: "1"
+          SPACE_KIND_NODECTL_POLL_INTERVAL_SECS: "5"
+          SPACE_KIND_API_MAX_SURGE: "100%"
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
@@ -110,12 +113,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+          rm -f "${precreate_done}" "${precreate_done}.tmp"
 
           # Overlap Kind node image ensure + cluster/observability creation with
-          # the Bazel build so both finish in parallel before loading OCI images
-          # and running up.sh + the typed smoke shard.
+          # the single `bazel test` build phase. The systemtest plugin waits for
+          # `precreate_done` in parallel with verifying/loading OCI tarballs so
+          # Bazel only builds once without re-stamping or double-staging outputs.
           (
             set -euo pipefail
+            rc=0
+            trap 'rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"' EXIT
             t0=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
             bash infra/space/kind/scripts/kind-node-image.sh ensure
@@ -127,11 +135,14 @@ jobs:
           ) >bazel-kind-diagnostics/precreate-cluster.log 2>&1 &
           prep_pid=$!
 
-          build_rc=0
-          bazel build \
-            --config=kind-direct \
-            --profile=bazel-profiles/kind-direct-build.profile.gz \
-            //bazel/systemtest:kind_direct_smoke_test || build_rc=$?
+          test_rc=0
+          SPACE_KIND_PRECREATED_CLUSTER=1 \
+          SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
+            bazel test \
+              --config=kind-direct \
+              --test_output=streamed \
+              --profile=bazel-profiles/kind-direct.profile.gz \
+              //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
 
           prep_rc=0
           wait "${prep_pid}" || prep_rc=$?
@@ -140,15 +151,7 @@ jobs:
             tail -n 120 bazel-kind-diagnostics/precreate-cluster.log || true
             exit "${prep_rc}"
           fi
-          if (( build_rc != 0 )); then
-            exit "${build_rc}"
-          fi
-
-          SPACE_KIND_PRECREATED_CLUSTER=1 bazel test \
-            --config=kind-direct \
-            --test_output=streamed \
-            --profile=bazel-profiles/kind-direct.profile.gz \
-            //bazel/systemtest:kind_direct_smoke_test
+          exit "${test_rc}"
 
       - name: Collect Kind provisioning logs and failure diagnostics
         if: always()

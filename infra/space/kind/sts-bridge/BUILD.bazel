@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "sts_bridge_lib",
+    srcs = [
+        "main.go",
+        "oidc.go",
+        "server.go",
+        "sigv4.go",
+        "sts.go",
+    ],
+    importpath = "github.com/perplexityai/SPACE/infra/space/kind/sts-bridge",
+    visibility = ["//visibility:private"],
+)
+
+go_binary(
+    name = "space-kind-sts-bridge",
+    embed = [":sts_bridge_lib"],
+    pure = "on",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "sts_bridge_test",
+    srcs = [
+        "server_test.go",
+        "sigv4_test.go",
+        "sts_test.go",
+    ],
+    embed = [":sts_bridge_lib"],
+)

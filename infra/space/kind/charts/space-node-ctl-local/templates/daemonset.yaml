@@ -46,6 +46,9 @@ spec:
           command:
             - /opt/space/bin/space-nodectl-svc
             - --health-socket={{ include "space-node-service.healthSocket" $ctx }}
+            {{- if and (not (kindIs "invalid" .Values.pollIntervalSecs)) (not (empty (toString .Values.pollIntervalSecs))) }}
+            - --poll-interval-secs={{ .Values.pollIntervalSecs }}
+            {{- end }}
           {{- include "space-node-service.restrictedContainer" . | nindent 10 }}
           env:
             {{- include "space-node-service.env.identity" . | nindent 12 }}

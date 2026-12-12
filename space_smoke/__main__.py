@@ -510,7 +510,8 @@ def _run_all(
         return 2
     # A misspelt substrate is refused before the bootstrap; on Kind the bench's
     # own substrate is read once it has run (_apply_substrate).
-    for variable, substrate in _substrate_requests(backend).items():
+    substrate_requests = _substrate_requests(backend)
+    for variable, substrate in substrate_requests.items():
         if substrate not in SUBSTRATES:
             print(
                 f"ERROR: {variable} must be one of "
@@ -518,8 +519,23 @@ def _run_all(
                 file=sys.stderr,
             )
             return 2
+    requested_substrates = set(substrate_requests.values())
+    requested_substrate = (
+        next(iter(requested_substrates)) if len(requested_substrates) == 1 else None
+    )
     if shard is not None:
         index, count = shard
+        # When the caller specifies a substrate ahead of sharding (e.g.
+        # SPACE_SMOKE_SUBSTRATE=direct), filter before LPT bin-packing so
+        # Kubernetes-only scenarios do not skew Direct shard loads. Keep the
+        # unfiltered list if filtering would empty it so `_apply_substrate`
+        # still runs and reports any bench substrate mismatch.
+        if requested_substrate is not None:
+            substrate_matching = tuple(
+                scenario for scenario in scenarios if requested_substrate in scenario.substrates
+            )
+            if substrate_matching:
+                scenarios = substrate_matching
         # Partition the eligible inventory, not execution: scenarios mutate
         # cluster-wide state and must remain serial within an isolated shard.
         # An `--all` pass balances its surface together with the others a
@@ -535,6 +551,7 @@ def _run_all(
                 backend=backend,
                 browser_selection=browser_selection,
                 run_scenarios=named,
+                substrate=requested_substrate,
             )
         inventory = scenarios
         scenarios = select_shard(

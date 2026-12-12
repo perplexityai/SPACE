@@ -210,14 +210,16 @@ def joint_inventories(
     backend: str,
     browser_selection: str,
     run_scenarios: tuple[str, ...] = (),
+    substrate: str | None = None,
 ) -> dict[str, tuple[Scenario[Any], ...]]:
     """Each joint surface's eligible inventory, as a sharded `--all` pass filters it.
 
     The tiers and extra scenarios, or with `run_scenarios` exactly those, in
     that order and as often as listed, whatever their tier but not whatever
-    their templates; then the surface, the backend and browser withholding; mode-dependent skips come after the
-    partition. Every pass of a sharded run partitions these, and so does
-    anything that checks the run's coverage
+    their templates; then the surface, the backend, browser withholding, and
+    (when known ahead of sharding) the substrate; mode-dependent skips come
+    after the partition. Every pass of a sharded run partitions these, and so
+    does anything that checks the run's coverage
     (scripts/tests/lib/kind_parallel_report.py).
     """
 
@@ -239,6 +241,7 @@ def joint_inventories(
             if surface in scenario.api_surfaces
             and backend in scenario.backends
             and (browser_selection != "withhold" or scenario.browser is None)
+            and (substrate is None or substrate in scenario.substrates)
         )
         for surface in JOINT_SURFACES
     }
