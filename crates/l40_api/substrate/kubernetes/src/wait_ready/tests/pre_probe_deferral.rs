@@ -247,13 +247,17 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
 
     let get_done = Arc::new(tokio::sync::Notify::new());
     let get_done_tx = Arc::clone(&get_done);
+    let release_reply = Arc::new(tokio::sync::Notify::new());
+    let release_rx = Arc::clone(&release_reply);
     let reply_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.8"));
     let (client, _log) = scripted_kube_client_async(move |req| {
         let reply_pod = reply_pod.clone();
         let get_done_tx = Arc::clone(&get_done_tx);
+        let release_rx = Arc::clone(&release_rx);
         async move {
             assert_eq!(req.method, Method::GET);
             get_done_tx.notify_waiters();
+            release_rx.notified().await;
             pod_reply(&reply_pod)
         }
     });
@@ -299,6 +303,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     ))
     .execute(&mut *lock_tx)
     .await?;
+    release_reply.notify_one();
 
     let wait_q = sql!(
         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
