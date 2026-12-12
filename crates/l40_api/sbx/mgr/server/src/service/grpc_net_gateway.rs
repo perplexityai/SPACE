@@ -18,6 +18,7 @@
 //! installed binary, when a policy with forward rules needs a gateway that
 //! enforces them.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -208,11 +209,33 @@ impl SandboxManagerService {
                 let old_pid = gateway_pid.load(Ordering::Relaxed);
                 let service = self.clone();
                 let sandbox = sandbox.clone();
-                let replaced = replace_once(&INSTALLED_GATEWAY, id, async move {
-                    service
-                        .replace_gateway_for_forward_rules(&sandbox, old_pid)
-                        .await
-                })
+                // A drain-tracked state writer, so a restart waits for the
+                // replacement instead of handing the sandbox over mid-cycle.
+                let replaced = replace_once(
+                    &INSTALLED_GATEWAY,
+                    Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN),
+                    id,
+                    async move {
+                        service
+                            .replace_gateway_for_forward_rules(&sandbox, old_pid)
+                            .await
+                    },
+                    |work| {
+                        self.spawn_detached_state_writer(
+                            "NetGatewayForwardRulesReplacement",
+                            id,
+                            work,
+                        )
+                        .inspect_err(|status| {
+                            tracing::info!(
+                                sandbox_id = %id,
+                                %status,
+                                "not replacing the net-gateway while Sandbox Manager drains"
+                            );
+                        })
+                        .ok()
+                    },
+                )
                 .await;
                 if let Some(new_pid) = replaced {
                     gateway_pid.store(new_pid, Ordering::Relaxed);

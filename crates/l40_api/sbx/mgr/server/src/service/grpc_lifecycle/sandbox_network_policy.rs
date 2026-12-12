@@ -149,9 +149,29 @@ impl SandboxManagerService {
         // A policy with forward rules reaches only a gateway that enforces
         // them. Otherwise it stays unapplied, the gateway keeps the policy it
         // had, and the reply says UNSUPPORTED.
-        let unsupported = self
-            .forward_rules_refused(&sandbox, &effective_policy.policy)
-            .await;
+        let refusal = self.forward_rules_refused(&sandbox, &effective_policy.policy);
+        // A synchronous caller's deadline must also cover the refresh it waits
+        // for. A gateway replacement that doesn't fit keeps running, and a
+        // retry finds it done.
+        let refusal_budget = (req.sync_to_gateway
+            && effective_policy.policy.has_egress_forward_rules())
+        .then(|| grpc_timeout_budget(&request))
+        .flatten()
+        .map(|budget| budget.saturating_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT));
+        let unsupported = match refusal_budget {
+            None => refusal.await,
+            Some(budget) => match tokio::time::timeout(budget, refusal).await {
+                Ok(refused) => refused,
+                Err(_) => {
+                    if outcome.queued_live_gateway {
+                        self.enqueue_network_policy_reconcile(sandbox.id.clone());
+                    }
+                    return Err(Status::unavailable(
+                        crate::gateway_capabilities::FORWARD_RULES_UPGRADE_PENDING,
+                    ));
+                }
+            },
+        };
         if !unsupported {
             match outcome.decision {
                 crate::db::NetworkPolicyOverrideUpdate::Apply => {

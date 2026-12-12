@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
@@ -131,14 +132,19 @@ impl GatewayCapabilityCache {
         self.state.lock().is_ok_and(|state| state.supports())
     }
 
-    /// Claim the one replacement `sandbox_id`'s gateway gets for the installed
-    /// binary as of the last refresh, returning that binary's generation.
-    /// `None` unless that binary enforces egress forward rules, or if the
-    /// sandbox already had its replacement: replacing again would launch the
-    /// same binary.
-    pub(crate) fn claim_replacement(&self, sandbox_id: &str) -> Option<u64> {
+    /// Claim the one replacement `sandbox_id`'s gateway gets for the binary
+    /// `program` resolves to, returning that binary's generation. `None`
+    /// unless the last refresh probed that same binary and it enforces egress
+    /// forward rules, or if the sandbox already had its replacement: replacing
+    /// again would launch the same binary.
+    pub(crate) fn claim_replacement(&self, program: &Path, sandbox_id: &str) -> Option<u64> {
+        let installed = binary_identity(program);
         let mut state = self.state.lock().ok()?;
-        if !state.supports() {
+        let probed_installed = state
+            .last
+            .as_ref()
+            .is_some_and(|probed| probed.identity == installed);
+        if !probed_installed || !state.supports() {
             return None;
         }
         let generation = state.generation;
@@ -277,42 +283,56 @@ pub(crate) async fn run_advertiser(
 pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
     "the sandbox's net-gateway cannot enforce egress forward rules";
 
+/// Why a synchronous policy update gave up before the gateway was ready.
+pub(crate) const FORWARD_RULES_UPGRADE_PENDING: &str =
+    "the sandbox's net-gateway is still being replaced to enforce egress forward rules; retry";
+
+/// A replacement handed to [`replace_once`]'s spawner, which runs it to the
+/// end and yields the replacement's pid.
+pub(crate) type Replacement = Pin<Box<dyn Future<Output = Option<u32>> + Send>>;
+
 /// Replace a sandbox's gateway at most once per installed binary, returning
-/// the replacement's pid. The replacement runs as its own task, so a cancelled
-/// caller neither abandons it halfway nor loses its outcome: a failure gives
-/// the claim back for a later check, but only while the binary it was
-/// claimed for is still the installed one.
-pub(crate) async fn replace_once<F>(
+/// the replacement's pid. `spawn` runs the replacement as its own task, so a
+/// cancelled caller neither abandons it halfway nor loses its outcome; it may
+/// decline, for example while Sandbox Manager drains. A declined or failed
+/// replacement gives the claim back for a later check, but only while the
+/// binary it was claimed for is still the installed one.
+pub(crate) async fn replace_once<F, S>(
     cache: &'static GatewayCapabilityCache,
+    program: &Path,
     sandbox_id: &str,
     replace: F,
+    spawn: S,
 ) -> Option<u32>
 where
     F: Future<Output = Result<u32, String>> + Send + 'static,
+    S: FnOnce(Replacement) -> Option<tokio::task::JoinHandle<Option<u32>>>,
 {
-    let Some(generation) = cache.claim_replacement(sandbox_id) else {
+    let Some(generation) = cache.claim_replacement(program, sandbox_id) else {
         tracing::info!(
             sandbox_id,
             "net-gateway was already replaced for this installed binary; not replacing it again"
         );
         return None;
     };
-    let sandbox_id = sandbox_id.to_owned();
-    tokio::spawn(async move {
+    let owned_id = sandbox_id.to_owned();
+    let work: Replacement = Box::pin(async move {
         let outcome = replace.await;
         if let Err(error) = &outcome {
             tracing::warn!(
-                %sandbox_id,
+                sandbox_id = %owned_id,
                 %error,
                 "net-gateway replacement for egress forward rules failed"
             );
-            cache.release_replacement(&sandbox_id, generation);
+            cache.release_replacement(&owned_id, generation);
         }
         outcome.ok()
-    })
-    .await
-    .ok()
-    .flatten()
+    });
+    let Some(task) = spawn(work) else {
+        cache.release_replacement(sandbox_id, generation);
+        return None;
+    };
+    task.await.ok().flatten()
 }
 
 /// Whether a policy may reach one sandbox's gateway.
