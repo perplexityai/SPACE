@@ -40,6 +40,13 @@ if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   exit 2
 fi
 if [[ -n "${SPACE_SMOKE_BIN:-}" ]]; then
+  if [[ "${SPACE_SMOKE_BIN}" != /* ]]; then
+    if [[ "${SPACE_SMOKE_BIN}" == */* ]]; then
+      SPACE_SMOKE_BIN="${PWD}/${SPACE_SMOKE_BIN}"
+    elif resolved_smoke_bin="$(command -v "${SPACE_SMOKE_BIN}" 2>/dev/null)"; then
+      SPACE_SMOKE_BIN="${resolved_smoke_bin}"
+    fi
+  fi
   if [[ ! -x "${SPACE_SMOKE_BIN}" ]]; then
     echo "ERROR: SPACE_SMOKE_BIN is not executable: ${SPACE_SMOKE_BIN}" >&2
     exit 2

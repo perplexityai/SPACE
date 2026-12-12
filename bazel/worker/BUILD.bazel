@@ -4,7 +4,8 @@ load("@rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_foreign_cc//foreign_cc:defs.bzl", "configure_make")
 load("@rules_oci//oci:defs.bzl", "oci_image")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:pytest.bzl", "space_py_test")
 
 _LINUX_AMD64_ONLY = [
     "@platforms//os:linux",
@@ -245,7 +246,7 @@ oci_image(
     visibility = ["//visibility:public"],
 )
 
-py_test(
+space_py_test(
     name = "worker_layers_test",
     size = "small",
     srcs = [
@@ -254,5 +255,4 @@ py_test(
         "worker_layers_test.py",
     ],
     imports = ["."],
-    main = "worker_layers_test.py",
 )
