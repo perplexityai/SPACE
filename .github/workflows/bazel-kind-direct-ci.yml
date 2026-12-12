@@ -14,13 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  SPACE_CI_IMAGE_MIRROR: ghcr.io/${{ github.repository_owner }}/space-ci-mirror
-  SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/space-ci-cache
-  SPACE_KIND_TELEMETRY_MODE: otel
-  SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-  SPACE_SMOKE_TIERS: all
-
 jobs:
   kind-direct-shadow:
     name: Kind Direct Smoke (Bazel systemtest shadow)
@@ -83,12 +76,13 @@ jobs:
           space_smoke_prepare_encrypted_targets
 
       - name: Run Bazel-native Kind Direct systemtest
+        env:
+          SPACE_REPO_ROOT: ${{ github.workspace }}
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
           bazel test \
             --config=kind-direct \
-            --test_env=SPACE_REPO_ROOT="$PWD" \
             --test_output=streamed \
             --profile=bazel-profiles/kind-direct.profile.gz \
             //bazel/systemtest:kind_direct_smoke_test
@@ -103,5 +97,4 @@ jobs:
           if-no-files-found: ignore
           path: |
             bazel-profiles/kind-direct.profile.gz
-            ${{ runner.temp }}/smoke-kind.log
-            ${{ runner.temp }}/kind-node-diagnostics/
+            bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/

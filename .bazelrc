@@ -39,18 +39,6 @@ build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 # Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
 test:kind-direct --config=kind-release
 test:kind-direct --strategy=TestRunner=local
-test:kind-direct --test_env=HOME
-test:kind-direct --test_env=PATH
-test:kind-direct --test_env=USER
-test:kind-direct --test_env=DOCKER_HOST
-test:kind-direct --test_env=RUNNER_TEMP
-test:kind-direct --test_env=SPACE_REPO_ROOT
-test:kind-direct --test_env=SPACE_CI_IMAGE_MIRROR
-test:kind-direct --test_env=SPACE_KIND_BUILD_CACHE_REPOSITORY
-test:kind-direct --test_env=SPACE_KIND_TELEMETRY_MODE
-test:kind-direct --test_env=SPACE_KIND_OBSERVABILITY_LAYOUT
-test:kind-direct --test_env=SPACE_SMOKE_TIERS
-test:kind-direct --test_env=SPACE_M1_GENERATOR_MIRROR
 
 # Service-backed Rust integration suites (Postgres / Redis) matching
 # `.config/nextest.toml` and `common-ci.yml`'s `test_services` runner.

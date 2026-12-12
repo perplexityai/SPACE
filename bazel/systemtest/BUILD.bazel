@@ -53,6 +53,20 @@ sh_test(
 systemtest(
     name = "kind_direct_smoke_test",
     timeout = "eternal",
+    env = {
+        "SPACE_CI_IMAGE_MIRROR": "ghcr",
+        "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
+        "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+        "SPACE_KIND_TELEMETRY_MODE": "otel",
+        "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+        "SPACE_SMOKE_TIERS": "all",
+    },
+    env_inherit = [
+        "DOCKER_HOST",
+        "HOME",
+        "PATH",
+        "SPACE_REPO_ROOT",
+    ],
     fixtures = [":kind_direct_cluster"],
     tags = [
         "kind-direct",

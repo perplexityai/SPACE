@@ -69,7 +69,7 @@ fi
 printf 'y\n' | SPACE_API_TOKEN="${admin_token}" python3 examples/first_sandbox.py
 
 # 2. Run the typed Kind smoke suite (all tiers).
-log_dir="${RUNNER_TEMP:-${TEST_TMPDIR:-/tmp}}"
+log_dir="${TEST_UNDECLARED_OUTPUTS_DIR:-${TEST_TMPDIR:-/tmp}}"
 smoke_log="${log_dir}/smoke-kind.log"
 set +e
 bash scripts/tests/smoke-kind-typed.sh all 2>&1 | tee "${smoke_log}"
