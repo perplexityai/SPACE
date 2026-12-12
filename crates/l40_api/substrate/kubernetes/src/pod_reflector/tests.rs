@@ -1198,8 +1198,14 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
 
     // Advance past server timeout and close watch 0 cleanly: watch 1 renews without re-listing.
     tokio::time::sleep(POD_WATCH_SERVER_TIMEOUT).await;
+    let renew_eof_at = Instant::now();
     drop(renew_tx);
     renew_opened.notified().await;
+    assert_eq!(
+        Instant::now(),
+        renew_eof_at,
+        "normal watch EOF must renew immediately without advancing to kube-runtime idle timeout"
+    );
     tokio::task::yield_now().await;
     assert_eq!(list_calls.load(Ordering::Acquire), 1);
     http_rx.try_recv().unwrap_err();
