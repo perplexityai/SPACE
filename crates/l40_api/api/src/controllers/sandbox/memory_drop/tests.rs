@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::{
     CommitDisk, CommitOutcome, CopyPlan, MemoryDrop, MemoryDropIneligible, MemoryDropObjects,
-    MemoryDropObjectsError, MemoryDropOutcome, Sealed, StoredObject, object_key,
+    MemoryDropObjectsError, MemoryDropOutcome, Sealed, StoredObject, WrittenDisk, object_key,
     project_disk_metadata,
 };
 
@@ -38,6 +38,9 @@ fn candidate_at(storage_connection_string: String) -> MemoryDropCandidate {
         pinned_artifact_id: LocalArtifactId::from_uuid(Uuid::now_v7()),
         full_snapshot_id: SnapshotId::from_uuid(Uuid::now_v7()),
         storage_connection_string,
+        volume_encryption: false,
+        sandbox_content_hash: None,
+        snapshot_content_hash: None,
     }
 }
 
@@ -164,14 +167,14 @@ fn project(
     metadata: &Value,
     sandbox_id: SandboxId,
     candidate: &MemoryDropCandidate,
-) -> Result<(Value, SnapshotFile, u64), &'static str> {
+) -> Result<(Value, SnapshotFile, WrittenDisk), &'static str> {
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
     let bytes = serde_json::to_vec(metadata).map_err(|_| "unserializable test metadata")?;
     let projection = project_disk_metadata(&bytes, sandbox_id, candidate, disk)?;
     let projected: Value = serde_json::from_slice(&projection.metadata)
         .map_err(|_| "projected metadata isn't JSON")?;
     assert_eq!(projected["local_artifact_id"], disk.to_string());
-    Ok((projected, projection.rootfs, projection.rootfs_size))
+    Ok((projected, projection.rootfs, projection.written))
 }
 
 #[test]
@@ -180,10 +183,17 @@ fn a_full_artifact_projects_to_a_stop_disk() {
     let candidate = candidate_under(sandbox_id, PARENT);
     let metadata = full_metadata(sandbox_id, &candidate);
 
-    let (projected, rootfs, size) = project(&metadata, sandbox_id, &candidate).expect("projects");
+    let (projected, rootfs, written) =
+        project(&metadata, sandbox_id, &candidate).expect("projects");
 
     assert_eq!(rootfs, SnapshotFile::RootfsBtrfsSend);
-    assert_eq!(size, 4);
+    assert_eq!(
+        written,
+        WrittenDisk {
+            rootfs_size: Some(4),
+            content_hash: None,
+        }
+    );
     assert_eq!(projected["artifact_kind"], "disk");
     assert_eq!(projected["artifact_origin"], "stop");
     assert_eq!(projected["size_bytes"], 4);
@@ -236,6 +246,17 @@ fn an_artifact_the_projection_cant_vouch_for_is_refused() {
             "{field} should refuse"
         );
     }
+    // Encrypted metadata with a valid template digest still fails the
+    // encryption-mismatch guard on a plaintext candidate rather than falling
+    // through to the encrypted branch.
+    let mut encrypted_on_plaintext = full_metadata(sandbox_id, &candidate);
+    encrypted_on_plaintext["encrypted"] = json!(true);
+    encrypted_on_plaintext["source"]["content_hash"] =
+        json!("sha256:5e0f1d2c3b4a59687766554433221100ffeeddccbbaa99887766554433221100");
+    assert_eq!(
+        project(&encrypted_on_plaintext, sandbox_id, &candidate),
+        Err("encryption mismatch")
+    );
     // Un-normalized v1 metadata lacks `execution` and is refused; v1 metadata
     // normalized on upload carries `execution` and projects to v2.
     let mut v1 = full_metadata(sandbox_id, &candidate);
@@ -380,6 +401,9 @@ impl Fixture {
             pinned_artifact_id: artifact_id,
             full_snapshot_id: snapshot_id,
             storage_connection_string: String::new(),
+            volume_encryption: false,
+            sandbox_content_hash: None,
+            snapshot_content_hash: None,
         };
         let metadata = full_metadata(sandbox_id, &candidate);
         objects.put(
@@ -1040,7 +1064,10 @@ async fn the_commit_refuses_a_copied_prefix_handed_to_the_sweeper() -> TestResul
             &candidate,
             &plan,
             CommitDisk::Copied {
-                rootfs_size: Some(4),
+                written: WrittenDisk {
+                    rootfs_size: Some(4),
+                    content_hash: None,
+                },
                 stage,
             }
         )
@@ -2137,3 +2164,6 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
     assert!(memory_drop::sealed(&db.pool, fixture.sandbox_id).await?);
     Ok(())
 }
+
+#[path = "encrypted_tests.rs"]
+mod encrypted_tests;
