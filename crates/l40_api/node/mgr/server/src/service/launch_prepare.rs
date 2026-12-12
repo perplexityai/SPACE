@@ -712,6 +712,14 @@ impl NodeManagerService {
         } else {
             None
         };
+        self.admit_vcpu_charge(
+            sandbox_id
+                .parse::<pplx_space_sandbox_model::SandboxId>()
+                .map_err(|error| Status::invalid_argument(error.to_string()))?,
+            req.vcpu_count
+                .unwrap_or_else(|| self.default_sandbox_vcpus()),
+        )
+        .await?;
         let request = pplx_space_node_runtime_core::proto::LaunchRuntimeRequest {
             sandbox_id: sandbox_id.to_string(),
             execution_id: req

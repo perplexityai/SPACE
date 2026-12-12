@@ -134,6 +134,14 @@ pub struct NodeMgrRunConfig {
     /// Node memory kept available in addition to a new sandbox cgroup demand,
     /// in MiB.
     pub memory_admission_reserve_mib: Option<u64>,
+    /// Most cgroup memory in MiB the node's active sandboxes may reserve in
+    /// sum. `None` defers to the environment and config file; unset
+    /// everywhere is unbounded.
+    pub memory_admission_max_configured_memory_mib: Option<u64>,
+    /// Most configured vCPUs the node's active sandboxes may sum to. `None`
+    /// defers to the environment and config file; unset everywhere is
+    /// unbounded.
+    pub vcpu_admission_max_configured_vcpus: Option<u32>,
 }
 
 /// Why [`run`] returned without a clean shutdown. Every variant is a startup
@@ -183,6 +191,12 @@ pub enum RunNodeMgrError {
     },
     #[error("sandbox_cgroup.vcpu_count must be greater than 0")]
     SandboxCgroupVcpuCountZero,
+    #[error("vcpu_admission.max_configured_vcpus must be greater than 0; omit it for no bound")]
+    VcpuAdmissionMaxZero,
+    #[error(
+        "memory_admission.max_configured_memory_mib must be greater than 0; omit it for no bound"
+    )]
+    MemoryAdmissionMaxZero,
     #[error(
         "sandbox_cgroup.memory_mib must be greater than sandbox memory headroom \
          ({headroom_mib} MiB), got {memory_mib}"
@@ -234,6 +248,7 @@ struct NodeConfig {
     network_pool: NetworkPoolFileConfig,
     sandbox_cgroup: SandboxCgroupFileConfig,
     memory_admission: MemoryAdmissionFileConfig,
+    vcpu_admission: VcpuAdmissionFileConfig,
     disk_io_reservation: DiskIoReservationFileConfig,
 }
 
@@ -274,6 +289,13 @@ struct SandboxCgroupFileConfig {
 #[serde(default, deny_unknown_fields)]
 struct MemoryAdmissionFileConfig {
     reserve_mib: Option<u64>,
+    max_configured_memory_mib: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VcpuAdmissionFileConfig {
+    max_configured_vcpus: Option<u32>,
 }
 
 fn read_node_config(path: &Path) -> Result<NodeConfig, RunNodeMgrError> {
@@ -511,6 +533,23 @@ fn resolve_memory_admission_config(
     cli: &NodeMgrRunConfig,
     file: &MemoryAdmissionFileConfig,
 ) -> Result<MemoryAdmissionConfig, RunNodeMgrError> {
+    // A CLI override wins, so a malformed environment value must not fail
+    // startup when one is given.
+    let env = if cli.memory_admission_max_configured_memory_mib.is_some() {
+        None
+    } else {
+        env_u64("SPACE_NODEMGR_MEMORY_ADMISSION_MAX_CONFIGURED_MEMORY_MIB")?.map(Some)
+    };
+    let max_configured_memory_mib = setting(
+        "memory_admission.max_configured_memory_mib",
+        cli.memory_admission_max_configured_memory_mib.map(Some),
+        env,
+        file.max_configured_memory_mib.map(Some),
+        None,
+    );
+    if max_configured_memory_mib == Some(0) {
+        return Err(RunNodeMgrError::MemoryAdmissionMaxZero);
+    }
     Ok(MemoryAdmissionConfig {
         reserve_mib: setting(
             "memory_admission.reserve_mib",
@@ -519,6 +558,31 @@ fn resolve_memory_admission_config(
             file.reserve_mib,
             MemoryAdmissionConfig::default().reserve_mib,
         ),
+        max_configured_memory_mib,
+    })
+}
+
+fn resolve_vcpu_admission_config(
+    cli: &NodeMgrRunConfig,
+    file: &VcpuAdmissionFileConfig,
+) -> Result<crate::vcpu_admission::VcpuAdmissionConfig, RunNodeMgrError> {
+    let env = if cli.vcpu_admission_max_configured_vcpus.is_some() {
+        None
+    } else {
+        env_u32(&["SPACE_NODEMGR_VCPU_ADMISSION_MAX_CONFIGURED_VCPUS"])?.map(Some)
+    };
+    let max_configured_vcpus = setting(
+        "vcpu_admission.max_configured_vcpus",
+        cli.vcpu_admission_max_configured_vcpus.map(Some),
+        env,
+        file.max_configured_vcpus.map(Some),
+        None,
+    );
+    if max_configured_vcpus == Some(0) {
+        return Err(RunNodeMgrError::VcpuAdmissionMaxZero);
+    }
+    Ok(crate::vcpu_admission::VcpuAdmissionConfig {
+        max_configured_vcpus,
     })
 }
 
@@ -641,6 +705,7 @@ pub async fn run(
     let sandbox_cgroup_config = resolve_sandbox_cgroup_config(&cli, &file.sandbox_cgroup)?;
     let parent_memory_reserve_mib = resolve_parent_memory_reserve_mib(&cli, &file.sandbox_cgroup)?;
     let memory_admission_config = resolve_memory_admission_config(&cli, &file.memory_admission)?;
+    let vcpu_admission_config = resolve_vcpu_admission_config(&cli, &file.vcpu_admission)?;
     let mut disk_io_reservation_config =
         resolve_disk_io_reservation_config(file.disk_io_reservation)?;
     let service_settings = crate::config::ServiceSettings::from_env()?;
@@ -843,6 +908,7 @@ pub async fn run(
             // After the service mutex, which the assignment record requires.
             Ok(service) => service
                 .with_disk_io_ceiling(disk_io_ceiling)
+                .with_vcpu_admission_config(vcpu_admission_config)
                 .with_firewall_rules_sync(firewall_rules_sync.as_deref()),
             Err(crate::slot_pool::PoolOpenError::StartupCancelled) => return Ok(()),
             Err(error) => return Err(RunNodeMgrError::NodeManagerService(error)),
@@ -889,6 +955,9 @@ pub async fn run(
             sandbox_guest_memory_max_mib,
             sandbox_memory_headroom_mib,
             memory_admission_reserve_mib = memory_admission_config.reserve_mib,
+            memory_admission_max_configured_memory_mib =
+                ?memory_admission_config.max_configured_memory_mib,
+            vcpu_admission_max_configured_vcpus = ?vcpu_admission_config.max_configured_vcpus,
             sandbox_cgroup_parent_cpu_reserved_count = sandbox_parent_cpu_limit.reserved_count,
             sandbox_cgroup_parent_cpu_max = sandbox_parent_cpu_limit.cpu_max,
             host_memory_bytes = sandbox_parent_memory_limit.host_memory_bytes,

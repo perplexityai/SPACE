@@ -116,6 +116,8 @@ pub(super) enum AllocateNewLeaseError {
     #[error(transparent)]
     MemoryAdmission(#[from] MemoryAdmissionEvaluationError),
     #[error(transparent)]
+    VcpuAdmission(#[from] crate::vcpu_admission::VcpuAdmissionError),
+    #[error(transparent)]
     Slot(#[from] AllocateSlotError),
 }
 
@@ -138,6 +140,9 @@ fn record_memory_admission_error(error: &MemoryAdmissionEvaluationError) {
             MemoryAdmissionOutcome::RequirementOverflow,
             Some(*existing_growth_reserve_mib),
         ),
+        MemoryAdmissionEvaluationError::Admission(
+            MemoryAdmissionError::ConfiguredBoundExceeded { .. },
+        ) => (MemoryAdmissionOutcome::ConfiguredBoundExceeded, None),
     };
     admission_decision(outcome);
     if let Some(booked_growth_mib) = booked_growth_mib {
@@ -145,12 +150,93 @@ fn record_memory_admission_error(error: &MemoryAdmissionEvaluationError) {
     }
 }
 
+fn vcpu_admission_refusal(
+    sandbox_id: SandboxId,
+    error: &crate::vcpu_admission::VcpuAdmissionError,
+) -> Status {
+    tracing::info!(
+        sandbox_id = %sandbox_id,
+        error = %error,
+        "rejecting sandbox vCPUs because configured vCPUs would exceed the node bound"
+    );
+    SandboxEvent::new(
+        sandbox_id,
+        SandboxEventType::VcpuAdmissionFailed,
+        SandboxEventSource::NodeManager,
+    )
+    .emit_with(
+        SandboxEventDetails::default()
+            .reason("vcpu_admission_resource_exhausted")
+            .error(error.to_string())
+            .routine(),
+    );
+    Status::resource_exhausted(format!(
+        "{} {error}",
+        pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX
+    ))
+}
+
 impl NodeManagerService {
+    pub(crate) fn with_vcpu_admission_config(
+        mut self,
+        config: crate::vcpu_admission::VcpuAdmissionConfig,
+    ) -> Self {
+        self.vcpu_admission_config = config;
+        self
+    }
+
+    /// The vCPUs LaunchSandbox applies when a request names none.
+    pub(super) fn default_sandbox_vcpus(&self) -> u32 {
+        self.sandbox_cgroup_config
+            .vcpu_count
+            .unwrap_or(crate::cgroup::DEFAULT_VCPU_COUNT)
+    }
+
+    /// Raises `sandbox_id`'s vCPU charge to `vcpus` under the admission lock,
+    /// refusing a raise past the bound. A launch can name more vCPUs than its
+    /// allocation charged (an allocation without a count charges the
+    /// default), and a live update can raise a quota above a charge adopted
+    /// from a throttled `cpu.max` after a restart; both are admitted here.
+    /// Lowering never shrinks a charge.
+    pub(super) async fn admit_vcpu_charge(
+        &self,
+        sandbox_id: SandboxId,
+        vcpus: u32,
+    ) -> Result<(), Status> {
+        if self.vcpu_admission_config.max_configured_vcpus.is_none() {
+            return Ok(());
+        }
+        let _guard = self.memory_admission_lock.lock().await;
+        let active_leases = self.pool.active_memory_reservations().map_err(|error| {
+            Status::unavailable(format!(
+                "cannot observe active leases for vCPU admission: {error}"
+            ))
+        })?;
+        let configured_vcpus = self
+            .vcpu_ledger
+            .configured_vcpus(
+                &active_leases,
+                self.memory_admission_sources.firecracker_cgroup_base(),
+                self.default_sandbox_vcpus(),
+            )
+            .await;
+        let charged = self.vcpu_ledger.charge(sandbox_id).unwrap_or(0);
+        if vcpus <= charged {
+            return Ok(());
+        }
+        self.vcpu_admission_config
+            .check_new_allocation(configured_vcpus.saturating_sub(u64::from(charged)), vcpus)
+            .map_err(|error| vcpu_admission_refusal(sandbox_id, &error))?;
+        self.vcpu_ledger.record(sandbox_id, vcpus);
+        Ok(())
+    }
+
     pub(super) async fn allocate_new_lease(
         &self,
         sandbox_id: SandboxId,
         pod_netns: Option<&str>,
         sandbox_cgroup_memory_mib: u64,
+        sandbox_vcpus: u32,
     ) -> Result<SlotInfo, AllocateNewLeaseError> {
         let observed_active_leases = self.pool.active_memory_reservations().inspect_err(|_| {
             admission_decision(MemoryAdmissionOutcome::ReservationsUnobservable)
@@ -176,15 +262,32 @@ impl NodeManagerService {
                 )
                 .map_err(MemoryAdmissionEvaluationError::from)
                 .inspect_err(record_memory_admission_error)?;
+            let vcpu_bounded = self.vcpu_admission_config.max_configured_vcpus.is_some();
+            if vcpu_bounded {
+                let configured_vcpus = self
+                    .vcpu_ledger
+                    .configured_vcpus(
+                        &active_leases_at_commit,
+                        self.memory_admission_sources.firecracker_cgroup_base(),
+                        self.default_sandbox_vcpus(),
+                    )
+                    .await;
+                self.vcpu_admission_config
+                    .check_new_allocation(configured_vcpus, sandbox_vcpus)?;
+            }
             admission_decision(MemoryAdmissionOutcome::Accepted);
             admission_booked_growth("host", measurement.existing_growth_reserve_mib);
-            self.pool.claim_allocation(
+            let allocation = self.pool.claim_allocation(
                 &sandbox_id.to_string(),
                 pod_netns,
                 Some(NewLeaseMemoryReservation {
                     memory_reservation_mib: sandbox_cgroup_memory_mib,
                 }),
-            )?
+            )?;
+            if vcpu_bounded {
+                self.vcpu_ledger.record(sandbox_id, sandbox_vcpus);
+            }
+            allocation
         };
         self.pool
             .finish_allocation(allocation)
@@ -276,10 +379,16 @@ impl NodeManagerService {
             let sandbox_cgroup_memory_mib = self
                 .sandbox_cgroup_config
                 .allocation_memory_mib(req.sandbox_cgroup_memory_mib)?;
+            let sandbox_vcpus = match req.vcpu_count {
+                Some(0) => return Err(Status::invalid_argument("vcpu_count must be positive")),
+                Some(vcpus) => vcpus,
+                None => self.default_sandbox_vcpus(),
+            };
             self.allocate_new_lease(
                 typed_sandbox_id,
                 pod_netns.as_deref(),
                 sandbox_cgroup_memory_mib,
+                sandbox_vcpus,
             )
             .await
         } else {
@@ -374,6 +483,19 @@ impl NodeManagerService {
                             "rejecting new sandbox allocation because measured memory demand overflows"
                         );
                     }
+                    MemoryAdmissionError::ConfiguredBoundExceeded {
+                        configured_memory_mib,
+                        sandbox_cgroup_memory_mib,
+                        max_configured_memory_mib,
+                    } => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            configured_memory_mib,
+                            sandbox_cgroup_memory_mib,
+                            max_configured_memory_mib,
+                            "rejecting new sandbox allocation because configured memory would exceed the node bound"
+                        );
+                    }
                 }
                 let details = SandboxEventDetails::default()
                     .reason("memory_admission_resource_exhausted")
@@ -381,7 +503,8 @@ impl NodeManagerService {
                 // A capacity refusal is normal operation. An overflow means the
                 // reservation state is corrupt or saturated, so it stays a WARN.
                 let details = match &error {
-                    MemoryAdmissionError::InsufficientCapacity { .. } => details.routine(),
+                    MemoryAdmissionError::InsufficientCapacity { .. }
+                    | MemoryAdmissionError::ConfiguredBoundExceeded { .. } => details.routine(),
                     MemoryAdmissionError::RequirementOverflow { .. } => details,
                 };
                 SandboxEvent::new(
@@ -394,6 +517,9 @@ impl NodeManagerService {
                     "{} {error}",
                     pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX
                 )));
+            }
+            Err(AllocateNewLeaseError::VcpuAdmission(error)) => {
+                return Err(vcpu_admission_refusal(typed_sandbox_id, &error));
             }
             Err(AllocateNewLeaseError::Slot(error)) => {
                 let status = allocate_error_to_status(error);

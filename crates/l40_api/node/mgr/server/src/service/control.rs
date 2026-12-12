@@ -102,6 +102,15 @@ impl NodeManagerService {
         validate_sandbox_id(&req.sandbox_id)?;
         let _cgroup_guard = self.lock_sandbox_cgroups(&req.sandbox_id).await;
         self.check_execution(&req.sandbox_id, req.execution_fence.as_ref(), false)?;
+        if let Some(vcpus) = req.vcpu_count {
+            self.admit_vcpu_charge(
+                req.sandbox_id
+                    .parse::<pplx_space_sandbox_model::SandboxId>()
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?,
+                vcpus,
+            )
+            .await?;
+        }
         self.runtime_supervisor
             .update_cgroup(pplx_space_node_runtime_core::proto::UpdateCgroupRequest {
                 execution_id: req

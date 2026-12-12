@@ -717,9 +717,15 @@ message AllocateRequest {
   optional string netns_path = 2;
   // Effective runtime host cgroup memory.max needed for this new VM,
   // clamped to the node-manager's configured sandbox cgroup memory limit.
-  // Required (non-zero) when the request creates a new lease.
+  // Required (non-zero) when the request creates a new lease. Memory
+  // admission checks it against live node memory and, when set, against the
+  // [memory_admission] bound on summed reservations, alongside vcpu_count.
   uint64 sandbox_cgroup_memory_mib = 3;
   ExecutionFence execution_fence = 4;
+  // Configured vCPUs of the new VM, charged against the node's optional
+  // [vcpu_admission] bound. Unset charges the count LaunchSandbox applies
+  // when its vcpu_count is unset. Ignored for an existing lease.
+  optional uint32 vcpu_count = 5;
 }
 
 message AllocateResponse {

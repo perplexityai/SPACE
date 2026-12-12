@@ -1001,6 +1001,7 @@ impl SandboxManagerService {
                 sandbox_id: id.clone(),
                 netns_path,
                 sandbox_cgroup_memory_mib: cgroup_memory_mib,
+                vcpu_count: cpu_budget.map(|count| count.get().get()),
             })
             .await
             .map_err(|e| {
