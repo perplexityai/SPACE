@@ -1,3 +1,5 @@
+startup --host_jvm_args=-XX:+UseCompactObjectHeaders
+
 common --incompatible_strict_action_env
 common --nosandbox_default_allow_network
 common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
@@ -6,12 +8,16 @@ common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
 common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 
+# Avoid uploading/downloading large uncompressed Docker-save tarballs through remote CAS.
+build --modify_execution_info=^OCITarball$=+no-remote-cache
+
 # Default shadow CI test filter: exclude tests requiring a host btrfs
 # filesystem, host gateway-traffic netns/nftables, KVM/Kind, or external host
 # tools, while keeping every target visible to `bazel build //...` without
 # `manual` tags. Postgres/Redis tests run hermetically via `rules_itest`
 # (`//bazel/itest`), and non-btrfs privileged Rust tests (`privileged-rbe`) run
 # on BuildBuddy Firecracker RBE microVMs directly in `bazel test --config=ci //...`.
+build:ci --nobuild_runfile_links
 test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct
 
 # Run Clippy automatically on every Rust target built or tested.
@@ -35,7 +41,9 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # Firecracker guest rootfs instead of shipping unoptimized fastbuild binaries.
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=thin
+build:kind-release --@rules_rust//rust/settings:codegen_units=16
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+build:kind-release --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
 
 # Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
 # service images and Rust artifacts on RBE, then runs the `rules_systemtest`

@@ -66,6 +66,7 @@ systemtest(
         "DOCKER_HOST",
         "HOME",
         "PATH",
+        "SPACE_KIND_SKIP_TEARDOWN",
         "SPACE_REPO_ROOT",
     ],
     fixtures = [":kind_direct_cluster"],

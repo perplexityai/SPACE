@@ -47,29 +47,51 @@ jobs:
           )
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build --remote_download_toplevel \
+          bazel build --config=ci --remote_download_toplevel \
             //crates/tools/archcheck:archcheck \
             @rules_rust//rust/toolchain:current_cargo_files \
             @rules_rust//rust/toolchain:current_rustc_files \
-            @rules_rust//rust/toolchain:current_rustfmt_toolchain
+            @rules_rust//rust/toolchain:current_rustfmt_toolchain \
+            @buildifier_prebuilt//:buildifier \
+            //bazel:windows_guest_tests
           OUTBASE=$(bazel info output_base)
-          ARCHCHECK=$(bazel cquery --output=files //crates/tools/archcheck:archcheck | head -n1)
-          CARGO_BIN=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_cargo_files | head -n1)
-          RUSTC_BIN=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_rustc_files | head -n1)
-          RUSTFMT_REL=$(bazel cquery --output=files @rules_rust//rust/toolchain:current_rustfmt_toolchain | head -n1)
+          ARCHCHECK=""
+          CARGO_BIN=""
+          RUSTC_BIN=""
+          RUSTFMT_REL=""
+          BUILDIFIER=""
+          WINDOWS_GUEST_TESTS=()
+          while IFS=$'\t' read -r label file; do
+            case "$label" in
+              *//crates/tools/archcheck:archcheck) ARCHCHECK="${ARCHCHECK:-$file}" ;;
+              *:current_cargo_files) CARGO_BIN="${CARGO_BIN:-$file}" ;;
+              *:current_rustc_files) RUSTC_BIN="${RUSTC_BIN:-$file}" ;;
+              *:current_rustfmt_toolchain) RUSTFMT_REL="${RUSTFMT_REL:-$file}" ;;
+              *:buildifier) BUILDIFIER="${BUILDIFIER:-$file}" ;;
+              *//bazel:windows_guest_tests*) WINDOWS_GUEST_TESTS+=("$file") ;;
+            esac
+          done < <(bazel cquery --config=ci --output=starlark \
+            --starlark:expr='"\n".join([str(target.label) + "\t" + f.path for f in target.files.to_list()])' \
+            'set(//crates/tools/archcheck:archcheck @rules_rust//rust/toolchain:current_cargo_files @rules_rust//rust/toolchain:current_rustc_files @rules_rust//rust/toolchain:current_rustfmt_toolchain @buildifier_prebuilt//:buildifier //bazel:windows_guest_tests)')
+          : "${ARCHCHECK:?missing archcheck output}"
+          : "${CARGO_BIN:?missing cargo output}"
+          : "${RUSTC_BIN:?missing rustc output}"
+          : "${RUSTFMT_REL:?missing rustfmt output}"
+          : "${BUILDIFIER:?missing buildifier output}"
+          if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then
+            echo "::error::missing windows_guest_tests outputs"
+            exit 1
+          fi
           PATH="$(dirname "$PWD/$CARGO_BIN"):$(dirname "$PWD/$RUSTC_BIN"):$(dirname "$OUTBASE/$RUSTFMT_REL"):$PATH"
           export PATH
           cargo fmt --all -- --check
           "$ARCHCHECK" --root "$PWD"
-          bazel build @buildifier_prebuilt//:buildifier
-          BUILDIFIER=$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n1)
           git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
             xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
-          bazel build --remote_download_toplevel //bazel:windows_guest_tests
           mkdir -p windows-guest-tests
-          while IFS= read -r exe; do
+          for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
-          done < <(bazel cquery --output=files //bazel:windows_guest_tests)
+          done
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
