@@ -449,3 +449,47 @@ fn scaled_guest_memory_max_is_the_largest_guest_whose_headroom_fits() {
         fixed + 128
     );
 }
+
+#[test]
+fn cpu_weight_update_writes_only_a_set_in_range_weight() {
+    let root = tempfile::tempdir().unwrap();
+    let read = || fs::read_to_string(root.path().join("cpu.weight")).unwrap();
+    fs::write(root.path().join("cpu.weight"), "100").unwrap();
+
+    update_cgroup_cpu_weight_at(root.path(), None).unwrap();
+    assert_eq!(read(), "100");
+
+    update_cgroup_cpu_weight_at(root.path(), Some(800)).unwrap();
+    assert_eq!(read(), "800");
+
+    for weight in [0, 10_001] {
+        assert!(matches!(
+            update_cgroup_cpu_weight_at(root.path(), Some(weight)),
+            Err(CgroupUpdateError::Invalid(_))
+        ));
+    }
+    assert_eq!(read(), "800");
+}
+
+#[test]
+fn a_reused_vm_cgroup_drops_the_previous_vms_cpu_weight() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    let weight = || fs::read_to_string(root.path().join("cpu.weight")).unwrap();
+    fs::write(root.path().join("cpu.weight"), "800").unwrap();
+
+    reapply_reused_vm_cgroup_limits_at(path, &CgroupLimits::default()).unwrap();
+    assert_eq!(weight(), "100");
+
+    let weighted = CgroupLimits::default().with_cpu_weight(Some(400));
+    reapply_reused_vm_cgroup_limits_at(path, &weighted).unwrap();
+    assert_eq!(weight(), "400");
+}
+
+#[test]
+fn cpu_weight_scales_with_vcpus_within_the_kernel_range() {
+    assert_eq!(sandbox_cpu_weight(1, 100), 100);
+    assert_eq!(sandbox_cpu_weight(8, 100), 800);
+    assert_eq!(sandbox_cpu_weight(200, 100), 10_000);
+    assert_eq!(sandbox_cpu_weight(u32::MAX, u32::MAX), 10_000);
+}

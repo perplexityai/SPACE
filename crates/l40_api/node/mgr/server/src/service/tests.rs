@@ -541,6 +541,7 @@ pub(super) mod service_tests {
             vcpu_count: Some(2),
             memory_mib: Some(8320),
             memory_headroom_guest_mib_per_mib: None,
+            ..Default::default()
         };
 
         assert_eq!(

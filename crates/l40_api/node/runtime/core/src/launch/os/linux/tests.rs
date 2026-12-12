@@ -151,6 +151,33 @@ fn jailer_args_keep_existing_launch_contract() {
         daemonize: false,
     });
     assert!(!console_capture_args.iter().any(|arg| arg == "--daemonize"));
+    // An unset weight must leave the jailer's cgroup at the kernel default.
+    assert!(!args.iter().any(|arg| arg.starts_with("cpu.weight=")));
+}
+
+#[test]
+fn jailer_args_carry_opt_in_cpu_weight_before_the_firecracker_args() {
+    let limits = CgroupLimits::default().with_cpu_weight(Some(800));
+    let args = jailer_args(JailerArgs {
+        sandbox_id: "019dff0a-611d-7811-ab02-60469a5e65ec",
+        firecracker_bin: "/space/bin/firecracker",
+        chroot_base_dir: "/space/cache/firecracker/jails",
+        ns_path: "/var/run/netns/sns-test",
+        uid: 200000,
+        gid: 200000,
+        fc_config_path: "/vm-config.json",
+        fc_log_path: "/fc.log",
+        fc_metrics_path: "",
+        cgroup_limits: &limits,
+        daemonize: true,
+    });
+    let separator = args.iter().position(|arg| arg == "--").unwrap();
+    let jailer = &args[..separator];
+    assert!(
+        jailer
+            .windows(2)
+            .any(|window| window[0] == "--cgroup" && window[1] == "cpu.weight=800")
+    );
 }
 
 #[test]

@@ -103,6 +103,7 @@ async fn update_cgroup_forwards_current_execution_with_clamped_memory() {
         vcpu_count: Some(2),
         memory_mib: Some(4096),
         memory_headroom_guest_mib_per_mib: None,
+        cpu_weight_per_vcpu: std::num::NonZeroU32::new(100),
     };
     service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
         update_cgroup: Some(std::sync::Arc::new(move |request| {
@@ -141,6 +142,8 @@ async fn update_cgroup_forwards_current_execution_with_clamped_memory() {
                 vcpu_count: Some(1),
                 memory_mib: Some(4096),
                 pids_max: Some(64),
+                // The update's weight follows its vCPU count.
+                cpu_weight: Some(100),
             }),
         }]
     );
