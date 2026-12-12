@@ -361,24 +361,18 @@ def import_prebuilt(args: argparse.Namespace) -> int:
             f"{REVISION_LABEL} label (got {revision!r}); build with --config=release"
         )
     commit = checkout_commit() or "unknown"
-    try:
-        full_head = git("rev-parse", "HEAD").strip()
-    except (subprocess.SubprocessError, OSError):
-        full_head = ""
-    allowed_prefixes = [h for h in (full_head, commit) if h and h != "unknown"]
-    if allowed_prefixes and not any(
-        revision == h or revision.startswith(f"{h}-dirty")
-        for h in allowed_prefixes
-    ):
+    source_commit = revision.split("-dirty", 1)[0]
+    if commit != "unknown" and not source_commit.startswith(commit):
         raise SystemExit(
             f"image-provenance: prebuilt image {args.source} has {REVISION_LABEL}={revision!r}, "
-            f"which does not match checkout HEAD {full_head or commit!r}"
+            f"which does not match checkout HEAD {commit!r}"
         )
     run(["docker", "tag", args.source, args.target])
     image_id, config = image_digests(args.target)
     clean = bool(
-        allowed_prefixes
-        and revision in allowed_prefixes
+        commit != "unknown"
+        and revision.startswith(commit)
+        and "-dirty" not in revision
         and snapshot().endswith(":clean:idle")
     )
     record = {

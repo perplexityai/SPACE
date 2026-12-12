@@ -2,7 +2,7 @@
 # gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb @rules_systemtest_src//proto:systemtest_go_proto
 # gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner @rules_systemtest_src//runner/pkg/runner
 
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
 load(":kind_fixture.bzl", "kind_cluster")
 
@@ -31,18 +31,13 @@ kind_cluster(
     visibility = ["//visibility:public"],
 )
 
-sh_test(
+sh_binary(
     name = "kind_direct_smoke_inner",
     srcs = ["kind_direct_smoke_test.sh"],
     data = ["//docker:kind_service_images_manifest"],
     env = {
         "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
     },
-    tags = [
-        "kind-direct",
-        "local",
-        "no-remote-exec",
-    ],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",

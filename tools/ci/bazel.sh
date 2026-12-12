@@ -23,7 +23,8 @@ case "$command" in
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
-    if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
+    if [[ "${BB_READ_ONLY:-}" != "1" &&
+          "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&
           "$(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD)" == "${GITHUB_SHA:-}" ]]; then
       : "${BB_RW_KEY:?Main CI requires the BuildBuddy writer key BB_RW_KEY}"

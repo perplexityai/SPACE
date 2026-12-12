@@ -2,10 +2,11 @@
 // local Kind cluster lifecycle.
 //
 // The plugin loads Bazel-built OCI service image tarballs from runfiles into
-// the host Docker daemon, brings up (or reuses) a Kind cluster using SPACE's
-// existing `infra/space/kind/scripts/` helpers, emits `systemtest.ports` and
-// `space.kind.cluster` outputs (including KUBECONFIG), and tears the cluster
-// down cleanly on DestroyFixture.
+// the host Docker daemon, brings up a fresh Kind cluster using SPACE's
+// existing `infra/space/kind/scripts/` helpers (refusing to hijack a
+// pre-existing cluster), emits `systemtest.ports` and `space.kind.cluster`
+// outputs (including KUBECONFIG), rolls back on provisioning failure, and
+// tears the cluster down cleanly on DestroyFixture.
 package main
 
 import (
@@ -15,12 +16,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
@@ -96,6 +99,40 @@ type portsOutput struct {
 type kindPlugin struct {
 	systemtestpb.UnimplementedCoordinatorPluginServer
 	mu sync.Mutex
+
+	// Optional test hooks; nil falls back to the real host implementations.
+	clusterExistsFn func(ctx context.Context, clusterName string) bool
+	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) error
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) error
+	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
+}
+
+func (p *kindPlugin) clusterExists(ctx context.Context, clusterName string) bool {
+	if p.clusterExistsFn != nil {
+		return p.clusterExistsFn(ctx, clusterName)
+	}
+	return kindClusterExists(ctx, clusterName)
+}
+
+func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) error {
+	if p.loadImagesFn != nil {
+		return p.loadImagesFn(ctx, manifest)
+	}
+	return loadOCIImages(ctx, manifest)
+}
+
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) error {
+	if p.provisionFn != nil {
+		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+	}
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+}
+
+func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
+	if p.teardownFn != nil {
+		return p.teardownFn(ctx, repoRoot, clusterName, kubeconfigPath)
+	}
+	return teardownKindCluster(ctx, repoRoot, clusterName, kubeconfigPath)
 }
 
 func (p *kindPlugin) DescribePlugin(context.Context, *systemtestpb.Empty) (*systemtestpb.DescribeResponses, error) {
@@ -174,10 +211,23 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			return nil, status.Errorf(codes.Internal, "writing dry-run kubeconfig: %v", err)
 		}
 	} else {
-		if err := loadOCIImages(ctx, manifest); err != nil {
+		if p.clusterExists(ctx, clusterName) {
+			return nil, status.Errorf(
+				codes.FailedPrecondition,
+				"Kind cluster %q already exists; refusing to hijack or reuse an unowned cluster (delete it first with 'kind delete cluster --name %s')",
+				clusterName,
+				clusterName,
+			)
+		}
+		if err := p.loadImages(ctx, manifest); err != nil {
 			return nil, status.Errorf(codes.Internal, "loading Bazel OCI service images: %v", err)
 		}
-		if err := provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath); err != nil {
+		if err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath); err != nil {
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if rbErr := p.teardown(rollbackCtx, repoRoot, clusterName, kubeconfigPath); rbErr != nil {
+				log.Printf("rollback of failed Kind cluster %q failed: %v", clusterName, rbErr)
+			}
 			return nil, status.Errorf(codes.Internal, "provisioning Kind cluster %q: %v", clusterName, err)
 		}
 	}
@@ -256,18 +306,30 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 	}
 
 	if !state.DryRun && state.RepoRoot != "" && state.ClusterName != "" {
-		argv, extraEnv := buildTeardownPlan(state.RepoRoot, state.ClusterName)
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Dir = state.RepoRoot
-		cmd.Env = mergeEnv(os.Environ(), extraEnv)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v\n%s", state.ClusterName, err, string(out))
+		if err := p.teardown(ctx, state.RepoRoot, state.ClusterName, state.Kubeconfig); err != nil {
+			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v", state.ClusterName, err)
 		}
+		return &systemtestpb.DestroyResponse{}, nil
 	}
 	if state.Kubeconfig != "" {
 		_ = os.Remove(state.Kubeconfig)
 	}
 	return &systemtestpb.DestroyResponse{}, nil
+}
+
+func teardownKindCluster(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
+	argv, extraEnv := buildTeardownPlan(repoRoot, clusterName)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = repoRoot
+	cmd.Env = mergeEnv(os.Environ(), extraEnv)
+	out, err := cmd.CombinedOutput()
+	if kubeconfigPath != "" {
+		_ = os.Remove(kubeconfigPath)
+	}
+	if err != nil {
+		return fmt.Errorf("%v\n%s", err, string(out))
+	}
+	return nil
 }
 
 func stringInput(inputs map[string]*systemtestpb.Value, key, fallback string) string {

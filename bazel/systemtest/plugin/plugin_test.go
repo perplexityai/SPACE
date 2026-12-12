@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestBuildProvisionAndTeardownPlans(t *testing.T) {
@@ -137,5 +142,127 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(co.Kubeconfig); !os.IsNotExist(err) {
 		t.Fatalf("expected kubeconfig %s to be removed on destroy", co.Kubeconfig)
+	}
+}
+
+func makeFakeRepoRoot(t *testing.T) string {
+	t.Helper()
+	repoRoot := t.TempDir()
+	scriptPath := filepath.Join(repoRoot, "infra", "space", "kind", "scripts", "up.sh")
+	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
+		t.Fatalf("mkdir fake repo root: %v", err)
+	}
+	if err := os.WriteFile(scriptPath, []byte("#!/usr/bin/env bash\n"), 0o755); err != nil {
+		t.Fatalf("write fake up.sh: %v", err)
+	}
+	return repoRoot
+}
+
+func TestKindPluginRefusesExistingCluster(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
+
+	clusterExistsCalled := false
+	loadCalled := false
+	provisionCalled := false
+	teardownCalled := false
+	p := &kindPlugin{
+		clusterExistsFn: func(context.Context, string) bool {
+			clusterExistsCalled = true
+			return true
+		},
+		loadImagesFn: func(context.Context, *imagesManifest) error {
+			loadCalled = true
+			return nil
+		},
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+			provisionCalled = true
+			return nil
+		},
+		teardownFn: func(context.Context, string, string, string) error {
+			teardownCalled = true
+			return nil
+		},
+	}
+
+	manifestBytes, err := json.Marshal(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+
+	_, err = p.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected FailedPrecondition for existing cluster, got %v", err)
+	}
+	if !clusterExistsCalled {
+		t.Fatal("expected clusterExistsFn to be called")
+	}
+	if loadCalled || provisionCalled || teardownCalled {
+		t.Fatalf("expected no side effects when cluster exists: load=%v provision=%v teardown=%v", loadCalled, provisionCalled, teardownCalled)
+	}
+}
+
+func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	teardownCalled := false
+	var teardownCtxErr error
+	var teardownHasDeadline bool
+	var teardownCluster string
+
+	p := &kindPlugin{
+		clusterExistsFn: func(context.Context, string) bool { return false },
+		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+			cancel()
+			return errors.New("tilt up timed out")
+		},
+		teardownFn: func(rbCtx context.Context, _ string, clusterName string, _ string) error {
+			teardownCalled = true
+			teardownCtxErr = rbCtx.Err()
+			_, teardownHasDeadline = rbCtx.Deadline()
+			teardownCluster = clusterName
+			return nil
+		},
+	}
+
+	manifestBytes, err := json.Marshal(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+
+	_, err = p.CreateFixture(ctx, &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "tilt up timed out") {
+		t.Fatalf("expected original provisioning error, got %v", err)
+	}
+	if !teardownCalled {
+		t.Fatal("expected teardown rollback to run on provisioning failure")
+	}
+	if teardownCtxErr != nil {
+		t.Fatalf("expected fresh non-canceled rollback context, got err=%v", teardownCtxErr)
+	}
+	if !teardownHasDeadline {
+		t.Fatal("expected rollback context to have a bounded timeout")
+	}
+	if teardownCluster != "space-local" {
+		t.Fatalf("expected rollback for space-local, got %q", teardownCluster)
 	}
 }
