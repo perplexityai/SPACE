@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Wrapper for Firecracker RBE privileged Rust tests that need a world-
-# traversable staged binary path (for non-root UID re-exec) or a private
+# traversable test binary / TMPDIR (for non-root UID re-exec) or a private
 # cgroup v2 namespace (`--private-cgroup-ns`).
 set -euo pipefail
 
@@ -18,23 +18,58 @@ fi
 test_bin="$1"
 shift
 
-tmp_dir="$(mktemp -d /tmp/bazel-priv-rbe.XXXXXX)"
-cleanup() {
-  rm -rf "${tmp_dir}"
+make_traversable() {
+  local dir="$1"
+  while [[ -n "${dir}" && "${dir}" != "/" ]]; do
+    chmod a+rx "${dir}" 2>/dev/null || true
+    dir="$(dirname "${dir}")"
+  done
 }
-trap cleanup EXIT
-chmod 0755 "${tmp_dir}"
-
-staged_bin="${tmp_dir}/$(basename "${test_bin}")"
-cp -L "${test_bin}" "${staged_bin}"
-chmod 0755 "${staged_bin}"
 
 test_bin_abs="$(cd "$(dirname "${test_bin}")" && pwd)/$(basename "${test_bin}")"
-if [[ -d "${test_bin_abs}.runfiles" ]]; then
-  ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+test_bin_real="$(readlink -f "${test_bin_abs}" 2>/dev/null || printf '%s\n' "${test_bin_abs}")"
+
+staged_dir=""
+cleanup() {
+  if [[ -n "${staged_dir}" ]]; then
+    rm -rf "${staged_dir}"
+  fi
+}
+trap cleanup EXIT
+
+# In Firecracker RBE the action runs as root and `/tmp` is a small tmpfs.
+# Avoid copying large debug Rust test binaries into `/tmp` (which exhausts
+# `/tmp` when tests like `integration_embedding` copy `current_exe()` multiple
+# times): instead make the binary and `${TEST_TMPDIR}` ancestors world-
+# traversable and point `TMPDIR` at a `1777` directory on the workspace disk.
+if [[ "$(id -u)" -eq 0 ]]; then
+  make_traversable "$(dirname "${test_bin_abs}")"
+  make_traversable "$(dirname "${test_bin_real}")"
+  chmod a+rx "${test_bin_real}" 2>/dev/null || true
+
+  if [[ -n "${TEST_TMPDIR:-}" && -d "${TEST_TMPDIR}" ]]; then
+    make_traversable "${TEST_TMPDIR}"
+    priv_tmp="${TEST_TMPDIR}/priv-tmp"
+    mkdir -p "${priv_tmp}"
+    chmod 1777 "${priv_tmp}"
+    export TMPDIR="${priv_tmp}"
+  fi
 fi
-if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
-  ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+
+staged_bin="${test_bin_abs}"
+if [[ ! -x "${test_bin_real}" ]] || ! stat -c '%A' "${test_bin_real}" 2>/dev/null | grep -q 'x$'; then
+  stage_root="${TMPDIR:-${TEST_TMPDIR:-/tmp}}"
+  staged_dir="$(mktemp -d "${stage_root}/bazel-priv-rbe.XXXXXX")"
+  chmod 0755 "${staged_dir}"
+  staged_bin="${staged_dir}/$(basename "${test_bin}")"
+  cp -L "${test_bin_abs}" "${staged_bin}"
+  chmod 0755 "${staged_bin}"
+  if [[ -d "${test_bin_abs}.runfiles" ]]; then
+    ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+  fi
+  if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
+    ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+  fi
 fi
 
 if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then

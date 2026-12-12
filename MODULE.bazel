@@ -370,27 +370,9 @@ register_execution_platforms(
     dev_dependency = True,
 )
 
-_POSTGRESQL_BUILD_FILE = """
-package(default_visibility = ["@@//bazel/itest:__pkg__"])
-
-filegroup(
-    name = "all_files",
-    srcs = glob(["**/*"], exclude = ["BUILD", "BUILD.bazel", "WORKSPACE"]),
-)
-
-exports_files(
-    [
-        "bin/initdb",
-        "bin/pg_isready",
-        "bin/postgres",
-    ],
-    visibility = ["@@//bazel/itest:__pkg__"],
-)
-"""
-
 http_archive(
     name = "postgresql_linux_x86_64",
-    build_file_content = _POSTGRESQL_BUILD_FILE,
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
     dev_dependency = True,
     sha256 = "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
     strip_prefix = "postgresql-16.16.0-x86_64-unknown-linux-gnu",
@@ -399,7 +381,7 @@ http_archive(
 
 http_archive(
     name = "postgresql_linux_aarch64",
-    build_file_content = _POSTGRESQL_BUILD_FILE,
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
     dev_dependency = True,
     sha256 = "05f13472e1da9df11e801fc7b1ad92408ba02fb6af7f7cbaffd346934a5e5b0a",
     strip_prefix = "postgresql-16.16.0-aarch64-unknown-linux-gnu",
@@ -408,7 +390,7 @@ http_archive(
 
 http_archive(
     name = "postgresql_darwin_arm64",
-    build_file_content = _POSTGRESQL_BUILD_FILE,
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
     dev_dependency = True,
     sha256 = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251",
     strip_prefix = "postgresql-16.16.0-aarch64-apple-darwin",

@@ -24,11 +24,8 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     outputs:
-      bazel_build_succeeded: ${{ steps.build-and-test.outcome == 'success' }}
       windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
-      gateway_traffic_bins_uploaded: ${{ steps.upload-gateway-traffic-bins.outcome == 'success' }}
-      gateway_traffic_bins_artifact: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -38,7 +35,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
       - name: Query, build, test, and lint
-        id: build-and-test
         shell: bash
         run: |
           set -euo pipefail
@@ -81,25 +77,6 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
-      - name: Stage Gateway traffic bundle
-        id: stage-gateway-traffic-bins
-        if: ${{ always() && !cancelled() && steps.build-and-test.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          bazel build --remote_download_toplevel //bazel:gateway_traffic_bins
-          mkdir -p gateway-traffic-bins
-          while IFS= read -r exe; do
-            cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
-          done < <(bazel cquery --output=files //bazel:gateway_traffic_bins)
-      - name: Upload Gateway traffic binaries
-        id: upload-gateway-traffic-bins
-        if: ${{ always() && !cancelled() && steps.stage-gateway-traffic-bins.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gateway-traffic-bins-${{ github.run_id }}-${{ github.run_attempt }}
-          path: gateway-traffic-bins/
-          retention-days: 1
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -138,104 +115,3 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-
-  gateway-traffic:
-    name: Bazel shadow Gateway traffic
-    needs: bazel
-    if: ${{ needs.bazel.outputs.gateway_traffic_bins_uploaded == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
-    # traffic parity; remove once Bazel replaces the legacy CI job.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Download Bazel-built Gateway traffic binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ${{ needs.bazel.outputs.gateway_traffic_bins_artifact }}
-          path: gateway-traffic-bins
-      - name: Install Gateway traffic host dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables
-          UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
-          echo "$(dirname "${UV_BIN}")" >> "${GITHUB_PATH}"
-          sudo mkdir -p /space
-      - name: Run Gateway traffic suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
-          export NETGTW_TRAFFIC_SKIP_BUILD=1
-          export NETGTW_TRAFFIC_GATEWAY="${PWD}/gateway-traffic-bins/space-netgtw-svc"
-          export NETGTW_TRAFFIC_CONTROL="${PWD}/gateway-traffic-bins/netgtw-traffic-control"
-          bash scripts/netgtw/traffic/run.sh
-          python3 scripts/netgtw/traffic/tls-authority/run.py
-      - name: Prepare Gateway traffic logs for upload
-        if: failure()
-        shell: bash
-        run: |
-          [[ -d target/gateway-traffic ]] || exit 0
-          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
-      - name: Upload Gateway traffic logs
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bazel-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/gateway-traffic/run.*/
-            !target/gateway-traffic/run.*/runtime/**
-          retention-days: 7
-          if-no-files-found: ignore
-
-  privileged-rust:
-    name: Bazel shadow privileged btrfs Rust tests
-    needs: bazel
-    if: ${{ needs.bazel.outputs.bazel_build_succeeded == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    # Non-blocking during the Bazel shadow CI rollout while verifying host-local
-    # btrfs privileged Rust test parity; non-btrfs privileged tests run on
-    # BuildBuddy Firecracker RBE in the main `bazel` job.
-    continue-on-error: true
-    env:
-      BB_READ_ONLY: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-buildbuddy
-      - name: Install privileged btrfs test host dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends btrfs-progs nftables
-          sudo mkdir -p /space
-      - name: Run privileged btrfs Rust tests
-        shell: bash
-        env:
-          SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
-          SPACE_NOCOW_FIXTURE_DIR: /tmp/space-btrfs-nocow
-          SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
-        run: |
-          set -euo pipefail
-          mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
-          runner_user="$(id -un)"
-          runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
-          sudo --preserve-env="${preserve_vars}" \
-            bash ci/scripts/with-nocow-test-filesystem.sh \
-            sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
-              env "PATH=${runner_path}" \
-              bazel test \
-                --config=local \
-                --local_test_jobs=4 \
-                --run_under=//bazel:run_privileged_test \
-                --test_output=errors \
-                //bazel:privileged_btrfs_rust_tests

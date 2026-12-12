@@ -153,18 +153,89 @@ if [[ "$mode" == "check" ]]; then
   exit 0
 fi
 
-export NETGTW_TRAFFIC_SKIP_BUILD=1
-export NETGTW_TRAFFIC_GATEWAY="$gateway_abs"
-export NETGTW_TRAFFIC_CONTROL="$control_abs"
-
-bash scripts/netgtw/traffic/run.sh "$@"
-
 for arg in "$@"; do
   case "$arg" in
     --list|--help|-h)
-      exit 0
+      exec "$python_bin" scripts/netgtw/traffic/run.py "$@"
       ;;
   esac
 done
 
+# Fail schema errors and empty selections before creating namespaces.
+"$python_bin" scripts/netgtw/traffic/run.py --list "$@"
+
+for tool in python3 uv openssl ip nft sysctl unshare mount timeout; do
+  command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
+done
+
+uv_bin="$(command -v uv)"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
+environment="${PWD}/target/gateway-traffic/venv"
+if [[ ! -x "${environment}/bin/python" ]]; then
+  "$uv_bin" venv --python python3 "$environment"
+fi
+if "$uv_bin" pip sync --offline --quiet --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt 2>/dev/null; then
+  echo "Installed the traffic harness's packages from uv's cache."
+else
+  "$uv_bin" pip sync --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt
+fi
+
+mkdir -p "${PWD}/target/gateway-traffic"
+output="$(mktemp -d "${PWD}/target/gateway-traffic/run.XXXXXXXX")"
+owner="$(id -u):$(id -g)"
+echo "Traffic artifacts: $output"
+
+root=()
+if [[ $(id -u) != 0 ]]; then
+  root=(sudo)
+fi
+
+relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
+relay_pid=""
+namespace_pid=""
+cleanup_outer() {
+  local status=$?
+  trap - EXIT INT TERM
+  for child in "$namespace_pid" "$relay_pid"; do
+    if [[ -n "$child" ]]; then
+      kill "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+    fi
+  done
+  rm -rf -- "$relay_dir"
+  cleanup_tmp
+  exit "$status"
+}
+trap cleanup_outer EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
+relay_pid=$!
+relay_deadline=$((SECONDS + 30))
+until [[ -S "${relay_dir}/relay.sock" ]]; do
+  if ! kill -0 "$relay_pid" 2>/dev/null; then
+    wait "$relay_pid" && relay_status=0 || relay_status=$?
+    relay_pid=""
+    echo "DNS relay exited with status ${relay_status} before binding. relay.log:" >&2
+    cat "${output}/relay.log" >&2
+    exit 1
+  fi
+  if ((SECONDS >= relay_deadline)); then
+    echo "DNS relay did not bind within 30s. relay.log:" >&2
+    cat "${output}/relay.log" >&2
+    exit 1
+  fi
+  sleep 0.02
+done
+
+"${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
+  bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
+namespace_pid=$!
+wait "$namespace_pid"
+namespace_pid=""
+
+export NETGTW_TRAFFIC_SKIP_BUILD=1
+export NETGTW_TRAFFIC_GATEWAY="$gateway_abs"
+export NETGTW_TRAFFIC_CONTROL="$control_abs"
 "$python_bin" scripts/netgtw/traffic/tls-authority/run.py

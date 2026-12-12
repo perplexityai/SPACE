@@ -62,11 +62,7 @@ done
 # Fail schema errors and empty selections before spending time on a build.
 python3 "$SCRIPT_DIR/run.py" --list "$@"
 
-required_tools=(python3 uv openssl ip nft sysctl unshare mount timeout)
-if [[ ${NETGTW_TRAFFIC_SKIP_BUILD:-0} != 1 ]]; then
-  required_tools=(cargo "${required_tools[@]}")
-fi
-for tool in "${required_tools[@]}"; do
+for tool in cargo python3 uv openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 cd "$REPO_ROOT"
