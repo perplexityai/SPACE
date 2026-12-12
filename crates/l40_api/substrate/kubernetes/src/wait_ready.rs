@@ -565,6 +565,7 @@ impl KubernetesSubstrate {
                         pod: std::sync::Arc::clone(&pod),
                         pod_ip,
                         observed_row_uid: cur_snap.0.clone(),
+                        observed_row_updated_at: cur_snap.1,
                     }));
                 }
                 if assigned_pod_node_name(&pod).is_some() {

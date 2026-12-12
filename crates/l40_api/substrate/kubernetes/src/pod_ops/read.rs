@@ -1909,6 +1909,7 @@ impl KubernetesSubstrate {
                     pod: Arc::clone(&pod),
                     pod_ip: ip,
                     observed_row_uid: row.pod_uid.as_ref().map(|u| u.to_string()),
+                    observed_row_updated_at: row.updated_at,
                 });
             }
         } else if !pod.is_deleting() {
