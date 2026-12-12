@@ -1718,6 +1718,23 @@ impl KubernetesSubstrate {
         {
             return reachable.await.map(drop);
         }
+        // Only classify the refusal against Postgres drain state when the
+        // refused execution still owns the sandbox; if ownership has moved
+        // (successor generation, different pod UID, or retired), do not query
+        // the replacement node's drain state or emit orphaned-seal guidance.
+        let still_active = match self.store.active_execution_status(sandbox_id).await {
+            Ok(Some(row)) => {
+                row.generation == execution.generation
+                    && execution
+                        .pod_uid
+                        .as_ref()
+                        .is_none_or(|uid| row.pod_uid.as_ref() == Some(uid))
+            }
+            Ok(None) | Err(_) => false,
+        };
+        if !still_active {
+            return Err(sealed_wake_refusal(false, &node_said));
+        }
         let orphaned = self.store.note_sealed_refusal(sandbox_id, &node_said).await;
         Err(sealed_wake_refusal(orphaned, &node_said))
     }

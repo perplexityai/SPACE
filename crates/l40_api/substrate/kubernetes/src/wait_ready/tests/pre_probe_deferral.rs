@@ -468,3 +468,100 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     );
     Ok(())
 }
+
+/// When a sealed refusal for an older pod UID wins the wake race after a
+/// same-name replacement has already taken over on an undrained node, wake
+/// readiness must not query the replacement node's drain state and classify it
+/// as an orphaned seal; it returns a retryable non-orphaned `NodeSealed`.
+#[tokio::test(flavor = "current_thread")]
+async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let pod_name = "space-sbx-sealed-moved-g1";
+    let old_uid = "sealed-old-uid";
+    let new_uid = "sealed-new-uid";
+    let replacement_node_id = pplx_space_accounts::NodeId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "restoring").await?;
+    crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod_name).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
+    ))
+    .bind(sbx)
+    .bind(old_uid)
+    .execute(&db.pool)
+    .await?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, replacement_node_id).await?;
+
+    let replacement_pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some("10.0.12.99"));
+    let served = replacement_pod.clone();
+    let (client, _) = scripted_kube_client(move |_| pod_reply(&served));
+    let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    apply_pod(&writer, &events_tx, pod_name, replacement_pod);
+    let base_receivers = events_tx.receiver_count();
+
+    let fut = sub.ensure_active_execution_pod_proxy_reachable(
+        SandboxApiMetricIdentity::ecw("resume"),
+        sbx,
+        Instant::now() + Duration::from_secs(5),
+    );
+    tokio::pin!(fut);
+
+    // Wait until the wake wait has read the initial `old_uid` execution row,
+    // registered its sealed-refusal waiter, and subscribed to pod events.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while events_tx.receiver_count() <= base_receivers {
+        assert!(
+            Instant::now() < wait_deadline,
+            "wake wait did not subscribe to pod events before deadline"
+        );
+        tokio::select! {
+            res = &mut fut => panic!("wake returned before ownership moved: {res:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+
+    // Move sandbox ownership to the replacement pod on the undrained node so
+    // `note_sealed_refusal` would report `orphaned: true` if it ran against
+    // the successor's node.
+    pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, replacement_node_id)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions \
+         SET pod_uid = $2, pod_ip = '10.0.12.99' \
+         WHERE sandbox_id = $1"
+    ))
+    .bind(sbx)
+    .bind(new_uid)
+    .execute(&db.pool)
+    .await?;
+
+    let event: k8s_openapi::api::core::v1::Event = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": { "name": "sealed-old-uid.refusal", "namespace": "space" },
+        "involvedObject": { "kind": "Pod", "name": pod_name, "uid": old_uid },
+        "reason": "FailedCreatePodSandBox",
+        "message": "Failed to create pod sandbox: sbx-manager Start \
+            [space-err=FailedPrecondition]: node activations are sealed (generation 3); \
+            refusing the restore activation of sandbox sandbox-a",
+        "type": "Warning",
+    }))?;
+    sub.pod_sandbox_rejections
+        .observe(&event, jiff::Timestamp::now(), Instant::now());
+
+    let err = fut
+        .await
+        .expect_err("stale sealed refusal should return retryable NodeSealed");
+    assert!(
+        matches!(
+            err,
+            SubstrateError::NodeSealed {
+                orphaned: false,
+                ..
+            }
+        ),
+        "expected non-orphaned retryable NodeSealed after ownership moved, got {err:?}"
+    );
+    Ok(())
+}
