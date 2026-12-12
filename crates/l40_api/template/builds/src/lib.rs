@@ -498,12 +498,12 @@ impl<A: SubstrateAdapter> TemplateController<A> {
                 db_contention_error("failed to load base template execution metadata", &error)
             })?;
         let Some(metadata_value) = subject.and_then(|row| row.execution_metadata) else {
-            return Ok(Some(default));
+            return Ok(None);
         };
         let Ok(base_execution) =
             serde_json::from_value::<pplx_space_execution_spec::ExecutionMetadata>(metadata_value)
         else {
-            return Ok(Some(default));
+            return Ok(None);
         };
         if compiled_default
             .cold_boot_execution(&base_execution)

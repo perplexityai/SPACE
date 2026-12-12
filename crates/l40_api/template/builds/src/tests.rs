@@ -1526,6 +1526,18 @@ async fn submit_template_build_derived_from_custom_kernel_base_respects_default_
     let stock_hash = format!("sha256:{}", "d".repeat(64));
     let stock_release_id = insert_release(pool, "stock-seed", &stock_hash).await?;
     insert_tag(pool, "stock-seed", stock_release_id, "latest").await?;
+    sqlx::query(sql!(
+        "UPDATE template_releases SET execution_metadata = $2 WHERE id = $1"
+    ))
+    .bind(stock_release_id)
+    .bind(serde_json::to_value(&stock_e0)?)
+    .execute(pool)
+    .await?;
+
+    insert_org_specific_template(pool, "missing-meta-seed", TEST_ORG.as_uuid()).await?;
+    let missing_hash = format!("sha256:{}", "e".repeat(64));
+    let missing_release_id = insert_release(pool, "missing-meta-seed", &missing_hash).await?;
+    insert_tag(pool, "missing-meta-seed", missing_release_id, "latest").await?;
 
     let derived_recipe = |base: &str| build_proto::Recipe {
         origin: Some(build_proto::recipe::Origin {
@@ -1600,6 +1612,31 @@ async fn submit_template_build_derived_from_custom_kernel_base_respects_default_
         req.environment.as_ref().map(|e| e.reference.as_str()),
         Some(e0.to_string().as_str())
     );
+
+    let mut seen_missing_meta_on_e0: Option<StartBuildRequest> = None;
+    let (_, response) = accepted_build(Some(fixture.builder_node_id));
+    fixture
+        .controller
+        .submit_template_build_with(
+            TemplateBuildSubmission {
+                environment: None,
+                target: TemplateBuildTarget::System(SystemTemplate::CodeRuntime),
+                client_build_id: None,
+                recipe: derived_recipe("missing-meta-seed:latest"),
+                force: false,
+                publish_tags: vec![],
+                client: ClientContext::default(),
+                org_id: TEST_ORG,
+            },
+            |request| {
+                seen_missing_meta_on_e0 = Some(request);
+                std::future::ready(Ok(response))
+            },
+        )
+        .await?;
+    let req = seen_missing_meta_on_e0.expect("missing-meta-base request dispatched");
+    assert!(req.environment.is_none());
+    assert!(req.recipe.is_some());
 
     // Cluster default = E1: derived build from custom-kernel base binds to E1.
     let mut tx = pool.begin().await?;
