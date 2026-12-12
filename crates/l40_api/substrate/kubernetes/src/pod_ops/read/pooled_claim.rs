@@ -67,7 +67,7 @@ impl KubernetesSubstrate {
         error_context: &str,
     ) -> Result<PooledClaimPodObservation, SubstrateError> {
         let mut waited_for_reflector = false;
-        match self
+        let pod = match self
             .read_pooled_claim_pod_with_wait(
                 claim,
                 self.budgets.reflector_wait,
@@ -76,28 +76,25 @@ impl KubernetesSubstrate {
             )
             .await?
         {
-            PooledClaimPodObservation::Observed(pod) => {
-                Ok(PooledClaimPodObservation::Observed(pod))
-            }
+            PooledClaimPodObservation::Observed(pod) => pod,
             PooledClaimPodObservation::ReflectorLagging => {
                 crate::metrics::sandbox::api::read_sandbox_pod_outcome("get_fallback");
-                let pod = self
-                    .fetch_sandbox_pod_bounded(
-                        &claim.pod_name,
-                        claim.pod_uid.as_ref().map(PodUid::as_str),
-                        CacheTrustPolicy::SettledOnly,
-                        error_context,
-                    )
-                    .await?;
-                if pod
-                    .as_deref()
-                    .is_some_and(|view| pooled_claim_pod_reflector_lagging(claim, view))
-                {
-                    return Ok(PooledClaimPodObservation::ReflectorLagging);
-                }
-                Ok(PooledClaimPodObservation::Observed(pod))
+                self.fetch_sandbox_pod_bounded(
+                    &claim.pod_name,
+                    claim.pod_uid.as_ref().map(PodUid::as_str),
+                    CacheTrustPolicy::SettledOnly,
+                    error_context,
+                )
+                .await?
             }
+        };
+        if pod
+            .as_deref()
+            .is_some_and(|view| pooled_claim_pod_reflector_lagging(claim, view))
+        {
+            return Ok(PooledClaimPodObservation::ReflectorLagging);
         }
+        Ok(PooledClaimPodObservation::Observed(pod))
     }
 
     pub(crate) async fn read_pooled_claim_pod_with_wait(
