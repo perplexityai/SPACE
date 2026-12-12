@@ -24,6 +24,15 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
 
+# Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
+# (`[profile.release]` in `Cargo.toml`: opt-level 3, thin LTO, stripped
+# symbols). Required for Kind smoke so Rust service binaries fit within Kind's
+# container memory limits (e.g. 256Mi on space-cluster-controller) and the
+# Firecracker guest rootfs instead of shipping unoptimized fastbuild binaries.
+build:kind-release --compilation_mode=opt
+build:kind-release --@rules_rust//rust/settings:lto=thin
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
 # Service-backed Rust integration suites (Postgres / Redis) matching
 # `.config/nextest.toml` and `common-ci.yml`'s `test_services` runner.
 test:service-tests --strategy=TestRunner=local

@@ -624,6 +624,21 @@ oci_image(
     visibility = ["//visibility:public"],
 )
 
+oci_load(
+    name = "kind_rust_artifacts_load",
+    image = ":kind_rust_artifacts_image",
+    repo_tags = ["space-rust-build-kind:local"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+filegroup(
+    name = "kind_rust_artifacts_tarball",
+    srcs = [":kind_rust_artifacts_load"],
+    output_group = "tarball",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
 _py_test(
     name = "kind_artifacts_test",
     size = "small",
