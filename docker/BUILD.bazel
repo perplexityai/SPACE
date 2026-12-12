@@ -650,16 +650,31 @@ pkg_tar(
     package_dir = "/usr/local/bin",
 )
 
+expand_template(
+    name = "kind_key_broker_image_labels",
+    out = "kind_key_broker_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-kind-key-broker",
+        "org.opencontainers.image.description=Local-only SPACE intermediate-key broker fixture for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "space.pplx.net/kind-rust-build=release",
+        "",
+    ],
+)
+
 oci_image(
     name = "kind_key_broker_image",
     base = "@oci_debian_bookworm_slim",
     entrypoint = ["/usr/local/bin/space-mock-branching-key-provider-svc"],
     exposed_ports = ["50051/tcp"],
-    labels = {
-        "org.opencontainers.image.description": "Local-only SPACE intermediate-key broker fixture for the kind stack.",
-        "org.opencontainers.image.title": "space-kind-key-broker",
-        "space.pplx.net/kind-rust-build": "release",
-    },
+    labels = ":kind_key_broker_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
         ":etc_build_git_sha_layer",

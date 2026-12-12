@@ -37,6 +37,7 @@ build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 # Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
 # service images and Rust artifacts on RBE, then runs the `rules_systemtest`
 # Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
+test:kind-direct --config=release
 test:kind-direct --config=kind-release
 test:kind-direct --strategy=TestRunner=local
 

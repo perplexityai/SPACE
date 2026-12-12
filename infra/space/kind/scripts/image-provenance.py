@@ -346,39 +346,43 @@ def build(args: argparse.Namespace) -> int:
 
 def import_prebuilt(args: argparse.Namespace) -> int:
     """Verify a preloaded OCI image, tag it for Tilt, and record provenance."""
-    actual_build = run([
-        "docker", "image", "inspect",
-        "--format", '{{index .Config.Labels "space.pplx.net/kind-rust-build"}}',
-        args.source,
-    ]).strip()
+    inspect = json.loads(run(["docker", "image", "inspect", args.source]))[0]
+    labels = (inspect.get("Config") or {}).get("Labels") or {}
+    actual_build = (labels.get("space.pplx.net/kind-rust-build") or "").strip()
     if actual_build != args.rust_build:
         raise SystemExit(
             f"image-provenance: prebuilt image {args.source} has rust-build "
             f"label {actual_build!r}, expected {args.rust_build!r}"
         )
+    revision = (labels.get(REVISION_LABEL) or "").strip()
+    if not revision or revision == "unknown":
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} is missing a stamped "
+            f"{REVISION_LABEL} label (got {revision!r}); build with --config=release"
+        )
+    commit = checkout_commit() or "unknown"
+    if commit != "unknown" and revision != commit and not revision.startswith(f"{commit}-dirty"):
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} has {REVISION_LABEL}={revision!r}, "
+            f"which does not match checkout HEAD {commit!r}"
+        )
     run(["docker", "tag", args.source, args.target])
     image_id, config = image_digests(args.target)
-    commit = checkout_commit() or "unknown"
-    if commit == "unknown":
-        identity, clean = commit, False
-    else:
-        snap = snapshot()
-        clean = snap.endswith(":clean:idle")
-        identity = commit if clean else f"{commit}-dirty-{hex_digest(config)[:12]}"
+    clean = bool(commit != "unknown" and revision == commit and snapshot().endswith(":clean:idle"))
     record = {
         "image": args.image,
         "ref": args.target,
         "image_id": image_id,
         "config_digest": config,
         "content": config,
-        "identity": identity,
+        "identity": revision,
         "commit": commit,
         "certified_clean": clean,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     if args.cluster:
         write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
-    log(f"{args.image}: prebuilt {identity} ({hex_digest(image_id)[:12]})")
+    log(f"{args.image}: prebuilt {revision} ({hex_digest(image_id)[:12]})")
     return 0
 
 
