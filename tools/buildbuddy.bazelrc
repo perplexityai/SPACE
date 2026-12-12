@@ -7,12 +7,14 @@ build:rbe --extra_execution_platforms=//platforms:buildbuddy_linux_x86_64
 build:rbe --platforms=//platforms:buildbuddy_linux_x86_64
 build:rbe --bes_backend=grpcs://remote.buildbuddy.io
 build:rbe --bes_results_url=https://app.buildbuddy.io/invocation/
-build:rbe --bes_upload_mode=wait_for_upload_complete
+build:rbe --bes_upload_mode=fully_async
+build:rbe --nolegacy_important_outputs
+build:rbe --remote_build_event_upload=minimal
 build:rbe --noremote_upload_local_results
 build:rbe --build_metadata=REPO_URL=https://github.com/perplexityai/SPACE.git
 build:rbe --remote_cache=grpcs://remote.buildbuddy.io
 build:rbe --remote_executor=grpcs://remote.buildbuddy.io
 build:rbe --remote_timeout=10m
-build:rbe --remote_download_toplevel
+build:rbe --remote_download_outputs=minimal
 build:rbe --remote_cache_compression
 build:rbe --jobs=200

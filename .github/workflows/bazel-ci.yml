@@ -49,15 +49,30 @@ jobs:
           )
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build @buildifier_prebuilt//:buildifier
-          BUILDIFIER=$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n1)
+          bazel build --config=ci --remote_download_toplevel \
+            @buildifier_prebuilt//:buildifier \
+            //bazel:windows_guest_tests
+          BUILDIFIER=""
+          WINDOWS_GUEST_TESTS=()
+          while IFS=$'\t' read -r label file; do
+            case "$label" in
+              *:buildifier) BUILDIFIER="${BUILDIFIER:-$file}" ;;
+              *//bazel:windows_guest_tests*) WINDOWS_GUEST_TESTS+=("$file") ;;
+            esac
+          done < <(bazel cquery --config=ci --output=starlark \
+            --starlark:expr='"\n".join([str(target.label) + "\t" + f.path for f in target.files.to_list()])' \
+            'set(@buildifier_prebuilt//:buildifier //bazel:windows_guest_tests)')
+          : "${BUILDIFIER:?missing buildifier output}"
+          if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then
+            echo "::error::missing windows_guest_tests outputs"
+            exit 1
+          fi
           git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
             xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
-          bazel build --remote_download_toplevel //bazel:windows_guest_tests
           mkdir -p windows-guest-tests
-          while IFS= read -r exe; do
+          for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
-          done < <(bazel cquery --output=files //bazel:windows_guest_tests)
+          done
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

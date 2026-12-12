@@ -363,13 +363,17 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 	}
 
 	if !state.DryRun && state.RepoRoot != "" && state.ClusterName != "" {
-		unlock, err := p.lockCluster(state.ClusterName)
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "acquiring cluster lock for %q: %v", state.ClusterName, err)
-		}
-		defer unlock()
-		if err := p.teardown(ctx, state.RepoRoot, state.ClusterName, state.Kubeconfig); err != nil {
-			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v", state.ClusterName, err)
+		if os.Getenv("SPACE_KIND_SKIP_TEARDOWN") == "1" {
+			log.Printf("skipping teardown of Kind cluster %q on ephemeral runner (SPACE_KIND_SKIP_TEARDOWN=1)", state.ClusterName)
+		} else {
+			unlock, err := p.lockCluster(state.ClusterName)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "acquiring cluster lock for %q: %v", state.ClusterName, err)
+			}
+			defer unlock()
+			if err := p.teardown(ctx, state.RepoRoot, state.ClusterName, state.Kubeconfig); err != nil {
+				return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v", state.ClusterName, err)
+			}
 		}
 	}
 	if state.KubeconfigDir != "" {
@@ -565,6 +569,86 @@ func inspectDockerImage(ctx context.Context, tag string) (string, []string, erro
 	return imageID, layers, nil
 }
 
+func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (string, error) {
+	if strings.TrimSpace(img.SHA256) != "" {
+		if err := verifyFileSHA256(tarPath, img.SHA256); err != nil {
+			return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
+		}
+	}
+	var expectedDiffIDs []string
+	if img.Tag == rustBuildKindTag {
+		var err error
+		expectedDiffIDs, err = extractDockerTarballDiffIDs(tarPath)
+		if err != nil {
+			return "", fmt.Errorf("extracting expected diff_ids for %s: %w", img.Tag, err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+	}
+	if img.Tag == rustBuildKindTag {
+		id, layers, err := inspectDockerImage(ctx, rustBuildKindTag)
+		if err != nil {
+			return "", err
+		}
+		if !reflect.DeepEqual(layers, expectedDiffIDs) {
+			return "", fmt.Errorf(
+				"%s RootFS.Layers mismatch after docker load: got %v, expected Bazel tarball %v",
+				rustBuildKindTag,
+				layers,
+				expectedDiffIDs,
+			)
+		}
+		return id, nil
+	}
+	return "", nil
+}
+
+func loadOCIImagesParallel(
+	ctx context.Context,
+	images []imageEntry,
+	tarPaths []string,
+	loadFn func(ctx context.Context, img imageEntry, tarPath string) (string, error),
+) (string, error) {
+	loadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		firstErrOnce sync.Once
+		firstErr     error
+	)
+	rustIDs := make([]string, len(images))
+	var wg sync.WaitGroup
+	for i := range images {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id, err := loadFn(loadCtx, images[idx], tarPaths[idx])
+			if err != nil {
+				// Record the originating failure before cancelling sibling loads so
+				// a killed sibling (e.g. "signal: killed") cannot mask it.
+				firstErrOnce.Do(func() { firstErr = err })
+				cancel()
+				return
+			}
+			rustIDs[idx] = id
+		}(i)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return "", firstErr
+	}
+	var loadedRustImageID string
+	for _, id := range rustIDs {
+		if id != "" {
+			loadedRustImageID = id
+		}
+	}
+	return loadedRustImageID, nil
+}
+
 func loadOCIImages(ctx context.Context, manifest *imagesManifest) (string, error) {
 	if manifest == nil || len(manifest.Images) == 0 {
 		return "", nil
@@ -573,45 +657,15 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (string, error
 	if err != nil {
 		return "", fmt.Errorf("initializing Bazel runfiles: %w", err)
 	}
-	var loadedRustImageID string
-	for _, img := range manifest.Images {
+	tarPaths := make([]string, len(manifest.Images))
+	for i, img := range manifest.Images {
 		tarPath, err := rf.Rlocation(img.Rlocation)
 		if err != nil {
 			return "", fmt.Errorf("resolving runfile %q for %s: %w", img.Rlocation, img.Tag, err)
 		}
-		if strings.TrimSpace(img.SHA256) != "" {
-			if err := verifyFileSHA256(tarPath, img.SHA256); err != nil {
-				return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
-			}
-		}
-		var expectedDiffIDs []string
-		if img.Tag == rustBuildKindTag {
-			expectedDiffIDs, err = extractDockerTarballDiffIDs(tarPath)
-			if err != nil {
-				return "", fmt.Errorf("extracting expected diff_ids for %s: %w", img.Tag, err)
-			}
-		}
-		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
-		}
-		if img.Tag == rustBuildKindTag {
-			id, layers, err := inspectDockerImage(ctx, rustBuildKindTag)
-			if err != nil {
-				return "", err
-			}
-			if !reflect.DeepEqual(layers, expectedDiffIDs) {
-				return "", fmt.Errorf(
-					"%s RootFS.Layers mismatch after docker load: got %v, expected Bazel tarball %v",
-					rustBuildKindTag,
-					layers,
-					expectedDiffIDs,
-				)
-			}
-			loadedRustImageID = id
-		}
+		tarPaths[i] = tarPath
 	}
-	return loadedRustImageID, nil
+	return loadOCIImagesParallel(ctx, manifest.Images, tarPaths, loadSingleOCIImage)
 }
 
 type provisionConfig struct {

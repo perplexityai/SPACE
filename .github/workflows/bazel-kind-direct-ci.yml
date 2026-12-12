@@ -13,6 +13,10 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
   kind-direct-shadow:
@@ -23,11 +27,9 @@ jobs:
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-      # ungated on this shadow workflow so runs pull cached RBE artifacts without write access.
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-      BB_READ_ONLY: "1"
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,6 +38,16 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-buildbuddy
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if ! printf '%s' "$GHCR_TOKEN" |
+            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
+          fi
 
       - name: Prepare KVM, host sysctl limits, and Kind prerequisites
         run: |
@@ -80,6 +92,7 @@ jobs:
       - name: Run Bazel-native Kind Direct systemtest
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
+          SPACE_KIND_SKIP_TEARDOWN: "1"
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles

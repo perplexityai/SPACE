@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -499,4 +500,92 @@ func TestAcquireClusterLockSerializesAccess(t *testing.T) {
 		t.Fatalf("expected lock to be acquirable after unlock, got %v", err)
 	}
 	_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+}
+
+func TestDestroyFixtureSkipsTeardownWhenConfigured(t *testing.T) {
+	t.Setenv("SPACE_KIND_SKIP_TEARDOWN", "1")
+
+	kubeDir := t.TempDir()
+	kubePath := filepath.Join(kubeDir, "kubeconfig")
+	if err := os.WriteFile(kubePath, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
+	}
+	stateBytes, err := json.Marshal(instanceState{
+		ClusterName:   "space-local",
+		Kubeconfig:    kubePath,
+		KubeconfigDir: kubeDir,
+		RepoRoot:      "/repo",
+		DryRun:        false,
+	})
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+
+	teardownCalled := false
+	lockCalled := false
+	p := &kindPlugin{
+		lockClusterFn: func(string) (func(), error) {
+			lockCalled = true
+			return func() {}, nil
+		},
+		teardownFn: func(context.Context, string, string, string) error {
+			teardownCalled = true
+			return nil
+		},
+	}
+
+	if _, err := p.DestroyFixture(context.Background(), &systemtestpb.DestroyRequest{
+		InstanceData: stateBytes,
+	}); err != nil {
+		t.Fatalf("DestroyFixture failed: %v", err)
+	}
+	if teardownCalled || lockCalled {
+		t.Fatalf("expected teardown and lock to be skipped: teardown=%v lock=%v", teardownCalled, lockCalled)
+	}
+	if _, err := os.Stat(kubeDir); !os.IsNotExist(err) {
+		t.Fatalf("expected kubeconfig dir %s to still be removed", kubeDir)
+	}
+}
+
+func TestLoadOCIImagesParallel(t *testing.T) {
+	images := []imageEntry{
+		{Tag: "space-api:local"},
+		{Tag: rustBuildKindTag},
+		{Tag: "space-data-plane:local"},
+	}
+	paths := []string{"/a.tar", "/b.tar", "/c.tar"}
+
+	// Verify concurrent execution and rust image ID propagation.
+	var inFlight atomic.Int32
+	allStarted := make(chan struct{})
+	id, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
+		if inFlight.Add(1) == int32(len(images)) {
+			close(allStarted)
+		}
+		<-allStarted
+		if img.Tag == rustBuildKindTag {
+			return "sha256:rust-id", nil
+		}
+		return "", nil
+	})
+	if err != nil {
+		t.Fatalf("loadOCIImagesParallel failed: %v", err)
+	}
+	if id != "sha256:rust-id" {
+		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
+	}
+
+	// Verify the originating failure is not masked by a sibling killed on cancel
+	// (such as exec.CommandContext returning "signal: killed" in an earlier index).
+	rootErr := errors.New("docker load failed")
+	_, err = loadOCIImagesParallel(context.Background(), images, paths, func(ctx context.Context, img imageEntry, _ string) (string, error) {
+		if img.Tag == "space-data-plane:local" {
+			return "", rootErr
+		}
+		<-ctx.Done()
+		return "", errors.New("signal: killed")
+	})
+	if !errors.Is(err, rootErr) {
+		t.Fatalf("got err %v, want %v", err, rootErr)
+	}
 }
