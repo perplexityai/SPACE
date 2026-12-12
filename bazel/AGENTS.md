@@ -63,8 +63,11 @@ This file defines repository-wide contracts for Bazel rules, `BUILD.bazel` files
   KVM, or btrfs privileges), explain the limitation in a comment, and isolate
   those targets with semantic tags (for example `external` or `privileged`) and
   `--test_tag_filters`.
-- **No `manual` tags**: Never tag targets `manual`. `bazel build //...` must
-  validate every target in the repository.
+- **No `manual` tags on public targets**: Never tag public targets `manual`.
+  `bazel build //...` must validate every public target in the repository.
+  Private helper targets created by macros that a public test depends on (for
+  example, raw test helpers wrapped by a public test target) should remain
+  `manual` so wildcard `bazel test //...` does not invoke them directly.
 
 ## Cross-compilation and multi-platform support
 
