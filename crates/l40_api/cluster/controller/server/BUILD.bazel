@@ -502,6 +502,7 @@ space_rust_test(
         "src/warm_pool/readiness_tests.rs",
         "src/warm_pool/shutdown_tests.rs",
         "src/warm_pool/slot_lifecycle.rs",
+        "src/warm_pool/slot_lifecycle/slot_guard_tests.rs",
         "src/warm_pool/sweeps.rs",
         "src/warm_pool/telemetry.rs",
         "src/warm_pool/template_annotations.rs",

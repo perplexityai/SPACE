@@ -68,6 +68,7 @@ space_rust_test(
         "src/tests.rs",
         "src/tests/lagging_release.rs",
         "src/tests/plan.rs",
+        "src/tests/warming_slot_guard.rs",
     ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
