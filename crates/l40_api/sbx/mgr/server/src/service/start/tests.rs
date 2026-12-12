@@ -2258,6 +2258,7 @@ async fn memory_policy_clamps_to_the_smallest_limit_and_names_it() {
         cgroup_memory_mib: 16_512,
         guest_memory_max_mib: 16_384,
         headroom_mib: 128,
+        headroom_guest_mib_per_mib: None,
     };
     let service = |max_memory_mib| {
         SandboxManagerService::new_with_config(

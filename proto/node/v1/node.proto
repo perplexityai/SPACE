@@ -917,6 +917,15 @@ message NetworkPoolStatusResponse {
   uint64 sandbox_guest_memory_max_mib = 17;
   uint64 sandbox_memory_headroom_mib = 18;
   uint64 sandbox_cgroup_total_memory_mib = 19;
+  // Opt-in headroom scaling: a VM's headroom is sandbox_memory_headroom_mib
+  // plus ceil(guest MiB / this). 0 keeps the fixed headroom.
+  // sandbox-manager sizes cgroups from it, and one that predates the field
+  // adds only the fixed headroom, so upgrade sandbox-manager before setting
+  // it. Before rolling sandbox-manager back, drain or recreate sandboxes
+  // that launched scaled: the older manager asks a same-size memory update
+  // for a lower memory.max, which is refused whether or not the setting is
+  // still set.
+  uint64 sandbox_memory_headroom_guest_mib_per_mib = 20;
 }
 
 message ListNetworkLeasesRequest {}

@@ -500,11 +500,22 @@ pub(super) struct NodeSandboxMemoryPolicy {
     pub(super) cgroup_memory_mib: u64,
     pub(super) guest_memory_max_mib: u32,
     pub(super) headroom_mib: u64,
+    /// The node's opt-in headroom scaling; `None` keeps `headroom_mib` fixed.
+    pub(super) headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
 impl NodeSandboxMemoryPolicy {
+    pub(super) fn headroom_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
+        pplx_space_node_runtime_core::cgroup::sandbox_memory_headroom_for_guest_mib(
+            u64::from(guest_memory_mib),
+            self.headroom_mib,
+            self.headroom_guest_mib_per_mib,
+        )
+    }
+
     pub(super) fn cgroup_memory_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
-        (u64::from(guest_memory_mib) + self.headroom_mib).min(self.cgroup_memory_mib)
+        (u64::from(guest_memory_mib) + self.headroom_mib_for_guest(guest_memory_mib))
+            .min(self.cgroup_memory_mib)
     }
 }
 
@@ -660,8 +671,15 @@ impl SandboxManagerService {
             response.sandbox_memory_headroom_mib,
             "sandbox_memory_headroom_mib",
         )?;
+        let headroom_guest_mib_per_mib =
+            std::num::NonZeroU64::new(response.sandbox_memory_headroom_guest_mib_per_mib);
         let computed_guest_memory_max_mib =
-            cgroup_memory_mib.checked_sub(headroom_mib).ok_or_else(|| {
+            pplx_space_node_runtime_core::cgroup::sandbox_guest_memory_max_scaled_mib(
+                cgroup_memory_mib,
+                headroom_mib,
+                headroom_guest_mib_per_mib,
+            )
+            .ok_or_else(|| {
                 Status::internal(format!(
                     "invalid node sandbox memory policy: cgroup={cgroup_memory_mib} MiB headroom={headroom_mib} MiB"
                 ))
@@ -687,6 +705,7 @@ impl SandboxManagerService {
             cgroup_memory_mib,
             guest_memory_max_mib,
             headroom_mib,
+            headroom_guest_mib_per_mib,
         })
     }
 
@@ -705,7 +724,7 @@ impl SandboxManagerService {
             cgroup_memory_mib: node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib),
             guest_memory_max_mib: node_memory_policy.guest_memory_max_mib,
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
-            memory_headroom_mib: node_memory_policy.headroom_mib,
+            memory_headroom_mib: node_memory_policy.headroom_mib_for_guest(effective_memory_mib),
             sandbox_config_max_memory_mib: self.config.max_memory_mib,
         }
     }
