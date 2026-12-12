@@ -23,9 +23,10 @@
 //!
 //! A derived template's twin is made after its base's. The base is read from
 //! the build's `metadata.json` (`base_resolved`, `<template>@<hash>`). Leasing
-//! takes pending items in id order, so an item can't wait for its base's item
-//! without livelocking behind it; instead the derived item makes its base's
-//! twin first, and the base's own item then finds it in place.
+//! takes pending items newest-first by release `version_created_at`, so a
+//! derived item is typically leased before its base's and can't wait for its
+//! base's item without livelocking behind it; instead the derived item makes
+//! its base's twin first, and the base's own item then fast-completes.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,7 +38,8 @@ use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_runtime_upgrade_campaign_store::{
-    Campaign, CampaignKind, ItemError, ItemOutcome, LeasedItem,
+    Campaign, CampaignKind, CampaignPhase, ItemError, ItemOutcome, LeasedItem,
+    fast_complete_twinned_template_items,
 };
 use pplx_space_template_release_store::{
     self as releases, InsertTwin, PartitionSelector, ReleaseObjects, ReleaseSubject,
@@ -372,10 +374,26 @@ impl CampaignDriver for TemplateDriver {
         after: Option<Uuid>,
         limit: u32,
     ) -> Result<SubjectScan, String> {
-        let on_source =
-            releases::source_releases_page(&self.pool, partition_of(campaign.from), after, limit)
-                .await
-                .map_err(|error| format!("listing the source's releases: {error}"))?;
+        let target = partition_of(campaign.to);
+        if campaign.phase == CampaignPhase::Rolling && target.includes_unbound {
+            let _ = fast_complete_twinned_template_items(
+                &self.pool,
+                campaign.id,
+                campaign.to,
+                target.includes_unbound,
+            )
+            .await
+            .map_err(|error| format!("fast-completing already-twinned template items: {error}"))?;
+        }
+        let on_source = releases::untwinned_source_releases_page(
+            &self.pool,
+            partition_of(campaign.from),
+            target,
+            after,
+            limit,
+        )
+        .await
+        .map_err(|error| format!("listing the source's releases: {error}"))?;
         Ok(SubjectScan::Page(SubjectPage {
             last: on_source.last().copied(),
             examined: on_source.len(),

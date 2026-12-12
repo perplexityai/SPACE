@@ -7,7 +7,185 @@ use uuid::Uuid;
 
 use super::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
 use super::{LeaseHeader, NodeCandidates};
-use crate::{CampaignId, ItemPhase};
+use crate::{CampaignId, CampaignKind, ItemPhase, SubjectKind};
+
+/// Marks pending `template_release` items of a rolling `templates` campaign
+/// directly `done` when their release is already in the target partition or
+/// already has a usable twin (matching `release_of_hash_in_partition`) in the
+/// target partition and its template is still `present`.
+pub(crate) const FAST_COMPLETE_TWINNED_TEMPLATES: &str = sql!(
+    "UPDATE runtime_upgrade_items i
+     SET phase = $2,
+         last_error = NULL
+     FROM template_releases r
+     JOIN templates t ON t.name = r.template_name
+     WHERE i.campaign_id = $1
+       AND i.subject_kind = $3
+       AND i.phase = $4
+       AND r.id = i.subject_id
+       AND t.desired_state = 'present'
+       AND (
+           r.execution_metadata->>'environment' = $5
+           OR ($6 AND r.execution_metadata->>'environment' IS NULL)
+           OR EXISTS (
+               SELECT 1
+               FROM template_releases tw
+               WHERE tw.template_name = r.template_name
+                 AND tw.hash IN (
+                     r.hash,
+                     CASE WHEN r.hash ~ '^sha256:[0-9a-f]{64}$' THEN substr(r.hash, 8) ELSE r.hash END,
+                     CASE WHEN r.hash ~ '^[0-9a-f]{64}$' THEN 'sha256:' || r.hash ELSE r.hash END)
+                 AND (tw.execution_metadata->>'environment' = $5
+                      OR ($6 AND tw.execution_metadata->>'environment' IS NULL))
+                 AND (EXISTS (
+                          SELECT 1
+                          FROM template_release_storage_locations l
+                          WHERE l.template_release_id = tw.id)
+                      OR NOT EXISTS (
+                          SELECT 1
+                          FROM template_releases any_r
+                          JOIN template_release_storage_locations al
+                            ON al.template_release_id = any_r.id
+                          WHERE any_r.template_name = tw.template_name
+                            AND any_r.hash IN (
+                                r.hash,
+                                CASE WHEN r.hash ~ '^sha256:[0-9a-f]{64}$' THEN substr(r.hash, 8) ELSE r.hash END,
+                                CASE WHEN r.hash ~ '^[0-9a-f]{64}$' THEN 'sha256:' || r.hash ELSE r.hash END)))))"
+);
+
+pub(crate) const TEMPLATES_ROLLING_FIRST: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT c.subject_id FROM (
+             SELECT i.subject_id,
+                    COALESCE(
+                        (SELECT MIN(o.created_at) FROM template_releases o
+                         WHERE o.template_name = r.template_name
+                           AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                          'sha256:' || replace(r.hash, 'sha256:', ''))),
+                        '-infinity'::timestamptz
+                    ) AS vca,
+                    COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+             FROM runtime_upgrade_items i
+             LEFT JOIN template_releases r ON r.id = i.subject_id
+             WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+         ) c
+         ORDER BY c.vca DESC, c.ca DESC, c.subject_id DESC
+         LIMIT $3)"
+);
+
+pub(crate) const TEMPLATES_ROLLING_AFTER: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     cursor_key AS MATERIALIZED (
+         SELECT COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM template_releases r
+         WHERE r.id = $6
+     ),
+     ranked AS (
+         SELECT i.subject_id,
+                COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM runtime_upgrade_items i
+         LEFT JOIN template_releases r ON r.id = i.subject_id
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+     )
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT r.subject_id
+         FROM ranked r
+         ORDER BY ((r.vca, r.ca, r.subject_id) >= (
+                      COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
+                      COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
+                      $6)) ASC,
+                  r.vca DESC,
+                  r.ca DESC,
+                  r.subject_id DESC
+         LIMIT $3)"
+);
+
+pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     ranked AS MATERIALIZED (
+         SELECT i.subject_id,
+                (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6)
+                 AND (i.attempts > 0 OR starts_with(i.last_error, $7))) AS started,
+                COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM runtime_upgrade_items i
+         LEFT JOIN template_releases r ON r.id = i.subject_id
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+     ),
+     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM ranked WHERE started) AS yes)
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT r.subject_id
+         FROM ranked r
+         WHERE r.started OR NOT (SELECT yes FROM has_started)
+         ORDER BY r.vca DESC, r.ca DESC, r.subject_id DESC
+         LIMIT $3)"
+);
+
+pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     cursor_key AS MATERIALIZED (
+         SELECT COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM template_releases r
+         WHERE r.id = $7
+     ),
+     ranked AS MATERIALIZED (
+         SELECT i.subject_id,
+                (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, $6)
+                 AND (i.attempts > 0 OR starts_with(i.last_error, $8))) AS started,
+                COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM runtime_upgrade_items i
+         LEFT JOIN template_releases r ON r.id = i.subject_id
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+     ),
+     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM ranked WHERE started) AS yes)
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT r.subject_id
+         FROM ranked r
+         WHERE r.started OR NOT (SELECT yes FROM has_started)
+         ORDER BY ((r.vca, r.ca, r.subject_id) >= (
+                      COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
+                      COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
+                      $7)) ASC,
+                  r.vca DESC,
+                  r.ca DESC,
+                  r.subject_id DESC
+         LIMIT $3)"
+);
 
 pub(crate) const NODELESS_ROLLING_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
@@ -80,6 +258,24 @@ fn pack(inf: i64, p: Vec<Uuid>) -> (NodeCandidates, Option<Uuid>) {
     ((vec![(None, inf)], v), last)
 }
 
+pub(super) async fn fast_complete_twinned_in_tx(
+    tx: &mut Tx<'_>,
+    id: CampaignId,
+    to_environment_ref: &str,
+    to_includes_unbound: bool,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query(FAST_COMPLETE_TWINNED_TEMPLATES)
+        .bind(id)
+        .bind(ItemPhase::Done.as_str())
+        .bind(SubjectKind::TemplateRelease.as_str())
+        .bind(ItemPhase::Pending.as_str())
+        .bind(to_environment_ref)
+        .bind(to_includes_unbound)
+        .execute(tx.into_sqlx())
+        .await?
+        .rows_affected())
+}
+
 pub(super) async fn nodeless_candidates(
     tx: &mut Tx<'_>,
     id: CampaignId,
@@ -88,6 +284,14 @@ pub(super) async fn nodeless_candidates(
     after: Option<Uuid>,
     lim: u32,
 ) -> Result<(NodeCandidates, Option<Uuid>), DbError> {
+    let is_templates = h.kind == CampaignKind::Templates;
+    if is_templates
+        && !h.canary
+        && sel.is_none()
+        && let Some(to_env) = h.to_environment_ref.as_deref()
+    {
+        let _ = fast_complete_twinned_in_tx(tx, id, to_env, false).await?;
+    }
     let head = |q: &'static str| {
         sqlx::query_as::<_, (i64, Vec<Uuid>)>(q)
             .bind(id)
@@ -104,15 +308,21 @@ pub(super) async fn nodeless_candidates(
             .bind(UNSTARTED_PREFIX)
             .bind(STARTED_HOLD_PREFIX)
     } else if h.canary {
-        match after {
-            Some(cur) => head(NODELESS_CANARY_AFTER).bind(UNSTARTED_PREFIX).bind(cur),
-            None => head(NODELESS_CANARY_FIRST).bind(UNSTARTED_PREFIX),
+        match (is_templates, after) {
+            (true, Some(cur)) => head(TEMPLATES_CANARY_AFTER)
+                .bind(UNSTARTED_PREFIX)
+                .bind(cur),
+            (true, None) => head(TEMPLATES_CANARY_FIRST).bind(UNSTARTED_PREFIX),
+            (false, Some(cur)) => head(NODELESS_CANARY_AFTER).bind(UNSTARTED_PREFIX).bind(cur),
+            (false, None) => head(NODELESS_CANARY_FIRST).bind(UNSTARTED_PREFIX),
         }
         .bind(STARTED_HOLD_PREFIX)
     } else {
-        match after {
-            Some(cur) => head(NODELESS_ROLLING_AFTER).bind(cur),
-            None => head(NODELESS_ROLLING_FIRST),
+        match (is_templates, after) {
+            (true, Some(cur)) => head(TEMPLATES_ROLLING_AFTER).bind(cur),
+            (true, None) => head(TEMPLATES_ROLLING_FIRST),
+            (false, Some(cur)) => head(NODELESS_ROLLING_AFTER).bind(cur),
+            (false, None) => head(NODELESS_ROLLING_FIRST),
         }
     };
     let (inf, p) = q.fetch_one((&mut *tx).into_sqlx()).await?;

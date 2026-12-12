@@ -166,6 +166,36 @@ pub async fn source_releases_page(
     after: Option<Uuid>,
     limit: u32,
 ) -> Result<Vec<Uuid>, DbError> {
+    source_releases_page_filtered(executor, source, None, after, limit).await
+}
+
+/// Up to `limit` releases selected by `source`, after `after`, by id, that do
+/// not already have a usable release of the same digest (under either hash
+/// spelling) in `target`'s partition.
+///
+/// Matches [`release_of_hash_in_partition`]'s usability rule: a storage-less
+/// release in `target` when another release of the build owns a storage
+/// location does not count as a twin, so the source release still surfaces and
+/// triggers `InsertTwin::SlotTaken`.
+pub async fn untwinned_source_releases_page(
+    executor: impl Executor<'_>,
+    source: PartitionSelector,
+    target: PartitionSelector,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<Uuid>, DbError> {
+    source_releases_page_filtered(executor, source, Some(target), after, limit).await
+}
+
+async fn source_releases_page_filtered(
+    executor: impl Executor<'_>,
+    source: PartitionSelector,
+    exclude_target: Option<PartitionSelector>,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<Uuid>, DbError> {
+    let target_env = exclude_target.map(|t| t.environment.to_string());
+    let target_includes_unbound = exclude_target.is_some_and(|t| t.includes_unbound);
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
         "SELECT r.id
          FROM template_releases r
@@ -194,6 +224,47 @@ pub async fn source_releases_page(
                                   THEN 'sha256:' || r.hash
                               ELSE r.hash
                           END)))
+           AND ($5::TEXT IS NULL
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM template_releases tw
+                    WHERE tw.template_name = r.template_name
+                      AND tw.hash IN (
+                          r.hash,
+                          CASE
+                              WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
+                                  THEN substr(r.hash, 8)
+                              ELSE r.hash
+                          END,
+                          CASE
+                              WHEN r.hash ~ '^[0-9a-f]{64}$'
+                                  THEN 'sha256:' || r.hash
+                              ELSE r.hash
+                          END)
+                      AND (tw.execution_metadata->>'environment' = $5
+                           OR ($6 AND tw.execution_metadata->>'environment' IS NULL))
+                      AND (EXISTS (
+                               SELECT 1
+                               FROM template_release_storage_locations tl
+                               WHERE tl.template_release_id = tw.id)
+                           OR NOT EXISTS (
+                               SELECT 1
+                               FROM template_releases any_t
+                               JOIN template_release_storage_locations atl
+                                 ON atl.template_release_id = any_t.id
+                               WHERE any_t.template_name = tw.template_name
+                                 AND any_t.hash IN (
+                                     r.hash,
+                                     CASE
+                                         WHEN r.hash ~ '^sha256:[0-9a-f]{64}$'
+                                             THEN substr(r.hash, 8)
+                                         ELSE r.hash
+                                     END,
+                                     CASE
+                                         WHEN r.hash ~ '^[0-9a-f]{64}$'
+                                             THEN 'sha256:' || r.hash
+                                         ELSE r.hash
+                                     END)))))
          ORDER BY r.id
          LIMIT $4"
     ))
@@ -201,6 +272,8 @@ pub async fn source_releases_page(
     .bind(source.includes_unbound)
     .bind(after)
     .bind(i64::from(limit))
+    .bind(target_env)
+    .bind(target_includes_unbound)
     .fetch_all(executor.into_sqlx())
     .await?)
 }
