@@ -1929,12 +1929,15 @@ impl KubernetesSubstrate {
             };
             Ok::<_, SubstrateError>(Some(cur.filter(same_live_execution)))
         };
-        let defer_pre_probe = mode
-            .deadline_and_target()
-            .and_then(|(_, t)| t)
-            .is_some_and(|t| {
-                should_defer_pre_probe_metadata(t, row.state == ActiveExecutionState::Recovering)
-            });
+        let mut defer_pre_probe =
+            mode.deadline_and_target()
+                .and_then(|(_, t)| t)
+                .is_some_and(|t| {
+                    should_defer_pre_probe_metadata(
+                        t,
+                        row.state == ActiveExecutionState::Recovering,
+                    )
+                });
         if is_teardown {
             let Some(Some(cur)) = load_live().await? else {
                 clear_observed();
@@ -2035,9 +2038,35 @@ impl KubernetesSubstrate {
                         false
                     };
                     if can_retry {
-                        (persisted, w_meta, did_write, st, res) = persist_for_row(&pod, cur)
-                            .await
-                            .inspect_err(|_| clear_observed())?;
+                        let defer_retry = mode
+                            .deadline_and_target()
+                            .and_then(|(_, t)| t)
+                            .is_some_and(|t| {
+                                should_defer_pre_probe_metadata(
+                                    t,
+                                    cur.state == ActiveExecutionState::Recovering,
+                                )
+                            });
+                        if defer_retry {
+                            defer_pre_probe = true;
+                            let next_res = resolve_for(&pod, cur)?;
+                            if let (Some((ip, PodIpSource::Published)), Some(o)) =
+                                (next_res, obs.as_deref_mut())
+                            {
+                                o.deferred_metadata = Some(DeferredPodMetadata {
+                                    pod: Arc::clone(&pod),
+                                    pod_ip: ip,
+                                    observed_row_uid: cur.pod_uid.as_ref().map(|u| u.to_string()),
+                                    observed_row_updated_at: cur.updated_at,
+                                });
+                            }
+                            (persisted, w_meta, did_write, st, res) =
+                                (true, false, false, row_state(cur), next_res);
+                        } else {
+                            (persisted, w_meta, did_write, st, res) = persist_for_row(&pod, cur)
+                                .await
+                                .inspect_err(|_| clear_observed())?;
+                        }
                     }
                 }
             }
