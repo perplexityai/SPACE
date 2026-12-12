@@ -1350,10 +1350,12 @@ impl WarmPoolStore {
     }
 
     /// Insert a `'warming'` slot for `slot.config_id` while holding a
-    /// `FOR UPDATE` row lock on `kubernetes_pool_configs` to serialize against
-    /// concurrent `disable_config`, `encryptable` flips, and sibling warming
-    /// inserts. Refuses with [`PoolError::WarmingSlotRefused`] when the config
-    /// is missing, disabled, `encryptable`, or already at `max_warming_slots`.
+    /// `FOR NO KEY UPDATE` row lock on `kubernetes_pool_configs` to serialize
+    /// against concurrent `disable_config`, `encryptable` flips, config
+    /// deletes, and sibling warming inserts without conflicting with
+    /// `FOR KEY SHARE` FK checks from `template_releases` deletion. Refuses
+    /// with [`PoolError::WarmingSlotRefused`] when the config is missing,
+    /// disabled, `encryptable`, or already at `max_warming_slots`.
     /// The caller must pass its open transaction.
     pub async fn insert_warming_slot_tx<C>(tx: &mut C, slot: NewPoolSlot<'_>) -> Result<PoolSlot>
     where
@@ -1364,7 +1366,7 @@ impl WarmPoolStore {
                 "SELECT enabled, encryptable, max_warming_slots
                  FROM kubernetes_pool_configs
                  WHERE id = $1
-                 FOR UPDATE"
+                 FOR NO KEY UPDATE"
             ))
             .bind(slot.config_id)
             .fetch_optional((&mut *tx).into_sqlx())

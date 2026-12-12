@@ -1133,13 +1133,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         content_hash,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET max_warming_slots = $2 WHERE id = $1"
-    ))
-    .bind(config_id)
-    .bind(i32::try_from(SLOT_COUNT)?)
-    .execute(&db.pool)
-    .await?;
+    set_pool_max_warming(&db.pool, config_id, i32::try_from(SLOT_COUNT)?).await?;
 
     let worker = TestWorkerApi::spawn_with_barrier(
         vec![],
@@ -1351,12 +1345,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
         content_hash,
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE kubernetes_pool_configs SET max_warming_slots = 4 WHERE id = $1"
-    ))
-    .bind(config_id)
-    .execute(&db.pool)
-    .await?;
+    set_pool_max_warming(&db.pool, config_id, 4).await?;
     let ready_slot = store
         .insert_warming_slot(NewPoolSlot {
             config_id,

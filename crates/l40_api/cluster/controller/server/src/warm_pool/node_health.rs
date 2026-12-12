@@ -124,6 +124,7 @@ pub(super) struct NodeHealthSnapshot {
     pod_store: Option<Store<SandboxPodView>>,
     budget_state: Mutex<SlotBudgetState>,
     budget_incomplete: AtomicBool,
+    pod_cache_cold: AtomicBool,
 }
 
 impl NodeHealthSnapshot {
@@ -222,6 +223,14 @@ impl NodeHealthSnapshot {
 
     pub(super) fn is_budget_incomplete(&self) -> bool {
         self.budget_incomplete.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_pod_cache_cold(&self) {
+        self.pod_cache_cold.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_pod_cache_cold(&self) -> bool {
+        self.pod_cache_cold.load(Ordering::Acquire)
     }
 
     pub(super) fn has_not_ready_eviction_candidates(

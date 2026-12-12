@@ -176,9 +176,9 @@ async fn a_slot_committed_while_the_delete_runs_fails_it_terminally() -> TestRes
             insert_pool_slot(&mut *slot, config, release, &template, PoolSlotState::Ready).await?;
         } else {
             // WarmPoolStore::insert_warming_slot_tx now refuses disabled configs
-            // under a FOR UPDATE lock; write the warming row directly to still
-            // exercise the FK-lock race (e.g. a mixed-version writer) against
-            // template deletion.
+            // under a FOR NO KEY UPDATE lock; write the warming row directly to
+            // still exercise the FK-lock race (e.g. a mixed-version writer)
+            // against template deletion.
             insert_pool_slot(
                 &mut *slot,
                 config,

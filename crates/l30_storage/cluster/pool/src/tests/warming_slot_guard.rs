@@ -11,10 +11,7 @@ use pplx_space_template_model::TemplateName;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{
-    PoolError, TestResult, WarmPoolStore, default_shape, new_slot, postgres_fixture,
-    seed_pool_config,
-};
+use super::{PoolError, TestResult, WarmPoolStore, default_shape, new_slot, seed_pool_config};
 use crate::WarmingSlotRefusal;
 
 async fn wait_for_config_row_lock_waiter(
@@ -152,8 +149,8 @@ async fn insert_warming_slot_refuses_after_concurrent_encryptable_flip() -> Test
 
 #[tokio::test(flavor = "current_thread")]
 async fn insert_warming_slot_enforces_max_warming_slots_and_missing_config() -> TestResult {
-    let fixture = postgres_fixture().await?;
-    let (pool, store) = (&fixture.pool, &fixture.store);
+    let db = pg_test_db_with_max_connections(4).await?;
+    let (pool, store) = (&db.pool, WarmPoolStore::new(Db::from(db.pool.clone())));
     let template = TemplateName::parse("seed")?;
     let (rel_id, cfg_id, content_hash) = seed_pool_config(pool, 0x73).await?;
     let (vcpu, memory) = default_shape()?;
@@ -167,63 +164,52 @@ async fn insert_warming_slot_enforces_max_warming_slots_and_missing_config() -> 
     .execute(pool)
     .await?;
 
-    let first = {
-        let store_clone = store.clone();
-        let template_clone = template.clone();
-        tokio::spawn(async move {
-            let mut spec = new_slot(
-                cfg_id,
-                rel_id,
-                &template_clone,
-                content_hash,
-                vcpu,
-                memory,
-                "space-sbx-cap-1-g1",
-            );
-            spec.reserved_sandbox_id = SandboxId::new();
-            store_clone.insert_warming_slot(spec).await
-        })
-    };
-    let second = {
-        let store_clone = store.clone();
-        let template_clone = template.clone();
-        tokio::spawn(async move {
-            let mut spec = new_slot(
-                cfg_id,
-                rel_id,
-                &template_clone,
-                content_hash,
-                vcpu,
-                memory,
-                "space-sbx-cap-2-g1",
-            );
-            spec.reserved_sandbox_id = SandboxId::new();
-            store_clone.insert_warming_slot(spec).await
-        })
-    };
-
-    let (r1, r2) = tokio::join!(first, second);
-    let results = [r1?, r2?];
-    let ok_count = results.iter().filter(|r| r.is_ok()).count();
-    let cap_refusals = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                Err(PoolError::WarmingSlotRefused {
-                    config_id,
-                    reason: WarmingSlotRefusal::MaxWarmingSlotsReached,
-                }) if *config_id == cfg_id
-            )
-        })
-        .count();
-    assert_eq!(
-        ok_count, 1,
-        "expected exactly one slot inserted: {results:?}"
+    // Hold the first insert's FOR NO KEY UPDATE lock open while the second
+    // insert blocks on it, deterministically proving row-lock serialization.
+    let mut first_tx = pool.begin().await?;
+    let mut first_spec = new_slot(
+        cfg_id,
+        rel_id,
+        &template,
+        content_hash,
+        vcpu,
+        memory,
+        "space-sbx-cap-1-g1",
     );
-    assert_eq!(
-        cap_refusals, 1,
-        "expected exactly one max_warming_slots refusal: {results:?}"
+    first_spec.reserved_sandbox_id = SandboxId::new();
+    WarmPoolStore::insert_warming_slot_tx(&mut *first_tx, first_spec).await?;
+
+    let store_clone = store.clone();
+    let template_clone = template.clone();
+    let second = tokio::spawn(async move {
+        let mut spec = new_slot(
+            cfg_id,
+            rel_id,
+            &template_clone,
+            content_hash,
+            vcpu,
+            memory,
+            "space-sbx-cap-2-g1",
+        );
+        spec.reserved_sandbox_id = SandboxId::new();
+        store_clone.insert_warming_slot(spec).await
+    });
+
+    wait_for_config_row_lock_waiter(pool, &second).await?;
+    first_tx.commit().await?;
+
+    let cap_err = second
+        .await?
+        .expect_err("second insert must be refused once first commits at max_warming_slots");
+    assert!(
+        matches!(
+            cap_err,
+            PoolError::WarmingSlotRefused {
+                config_id,
+                reason: WarmingSlotRefusal::MaxWarmingSlotsReached,
+            } if config_id == cfg_id
+        ),
+        "unexpected error: {cap_err:?}"
     );
     assert_eq!(store.open_slots(cfg_id).await?.len(), 1);
 

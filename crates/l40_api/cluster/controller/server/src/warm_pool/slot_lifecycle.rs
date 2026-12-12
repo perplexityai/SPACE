@@ -522,7 +522,7 @@ impl Reconciler {
             return Ok(true);
         }
         if !self.pod_cache.ready.is_ready() {
-            nh.mark_budget_incomplete();
+            nh.mark_pod_cache_cold();
             return Ok(true);
         }
         let slots = match self
@@ -553,11 +553,15 @@ impl Reconciler {
         invalid_config_ids: &[Uuid],
         nh: &NodeHealthSnapshot,
     ) -> Result<(), WarmPoolError> {
-        if invalid_config_ids.is_empty() || !nh.tracks_slot_budget() || nh.is_budget_incomplete() {
+        if invalid_config_ids.is_empty()
+            || !nh.tracks_slot_budget()
+            || nh.is_budget_incomplete()
+            || nh.is_pod_cache_cold()
+        {
             return Ok(());
         }
         if !self.pod_cache.ready.is_ready() {
-            nh.mark_budget_incomplete();
+            nh.mark_pod_cache_cold();
             return Ok(());
         }
         let conc = reconcile_config_concurrency(self.max_concurrent_configs);
@@ -678,7 +682,7 @@ impl Reconciler {
         if deferred_configs == 0 {
             return Ok(0);
         }
-        if !self.pod_cache.ready.is_ready() {
+        if !self.pod_cache.ready.is_ready() || nh.is_pod_cache_cold() {
             tracing::debug!(
                 deferred_configs,
                 "warm pool: skipping deferred pass refills until pod cache is ready"

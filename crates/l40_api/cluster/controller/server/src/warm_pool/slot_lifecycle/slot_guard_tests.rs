@@ -19,9 +19,12 @@ use kube::{
     runtime::{reflector, watcher::Event},
 };
 use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
-use pplx_space_cluster_pool::{PoolSlotCounts, WarmPoolStore};
+use pplx_space_byte_size::MemorySize;
+use pplx_space_cluster_pool::{PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore};
 use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_execution_spec::VcpuCount;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
     NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL, SANDBOX_NETWORK_SLOTS_RESOURCE,
     SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM,
@@ -29,6 +32,7 @@ use pplx_space_sandbox_pod::{
 };
 use pplx_space_sql_locator::sql;
 use pplx_space_template_model::TemplateName;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::http::Request;
 use uuid::Uuid;
@@ -278,11 +282,52 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
         Some(10)
     );
 
-    // Verify collect_unbound_warming_slots propagates requires_node_services_ready.
-    let pods_by_name =
-        std::collections::HashMap::from([("pre-fail-open-warming".to_string(), Arc::new(view))]);
-    let collected = collect_unbound_warming_slots(vec![], &pods_by_name, false);
-    assert!(collected.is_empty());
+    // Verify collect_unbound_warming_slots propagates requires_node_services_ready
+    // for cached ready-affinity pods, cached fail-open pods, and uncached pods.
+    let unbound_slot = |pod_name: &str| PoolSlot {
+        id: Uuid::now_v7(),
+        config_id,
+        template_release_id: Uuid::now_v7(),
+        reserved_sandbox_id: SandboxId::new(),
+        template_name: TemplateName::parse("tpl-unbound").expect("valid template name"),
+        content_hash: ContentHash::new(Digest::sha256([0x80; 32])),
+        vcpu: VcpuCount::try_from_u32(2).expect("valid vcpu"),
+        memory: MemorySize::mib(1024).expect("valid memory"),
+        disk_mib: None,
+        disk_io_limits: Default::default(),
+        pod_name: pod_name.to_string(),
+        pod_namespace: "space".to_string(),
+        pod_uid: None,
+        pod_ip: None,
+        k8s_node_name: None,
+        state: PoolSlotState::Warming,
+        claim_id: None,
+        ready_at: None,
+        claimed_at: None,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+    };
+    let mut fail_open_pod = pod_with_node_affinity(None);
+    fail_open_pod.metadata.name = Some("fail-open-warming".into());
+    let fail_open_view = SandboxPodView::from(fail_open_pod);
+    assert!(!fail_open_view.requires_node_services_ready());
+    let pods_by_name = std::collections::HashMap::from([
+        ("pre-fail-open-warming".to_string(), Arc::new(view)),
+        ("fail-open-warming".to_string(), Arc::new(fail_open_view)),
+    ]);
+    let collected = collect_unbound_warming_slots(
+        vec![
+            unbound_slot("pre-fail-open-warming"),
+            unbound_slot("fail-open-warming"),
+            unbound_slot("uncached-warming"),
+        ],
+        &pods_by_name,
+        false,
+    );
+    assert_eq!(collected.len(), 3);
+    assert!(collected[0].requires_node_services_ready && !collected[0].unscoped);
+    assert!(!collected[1].requires_node_services_ready && !collected[1].unscoped);
+    assert!(!collected[2].requires_node_services_ready && collected[2].unscoped);
 }
 
 #[tokio::test]
@@ -290,7 +335,7 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
 {
     let db = pg_test_db().await?;
     let store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(db.pool.clone()));
-    let (cfg_a, cfg_b) = (Uuid::now_v7(), Uuid::now_v7());
+    let (cfg_a, cfg_b, cfg_c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     seed_pool_config(
         &db.pool,
         &TemplateName::parse("tpl-a")?,
@@ -307,8 +352,17 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
         ContentHash::new(Digest::sha256([0x82; 32])),
     )
     .await?;
+    seed_pool_config(
+        &db.pool,
+        &TemplateName::parse("tpl-c")?,
+        Uuid::now_v7(),
+        cfg_c,
+        ContentHash::new(Digest::sha256([0x84; 32])),
+    )
+    .await?;
     let obs_a = seeded_pool_config(&store, cfg_a).await;
     let obs_b = seeded_pool_config(&store, cfg_b).await;
+    let obs_c = seeded_pool_config(&store, cfg_c).await;
 
     let kube =
         ClientBuilder::new(
@@ -330,6 +384,32 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
     node_writer.apply_watcher_event(&Event::Init);
     node_writer.apply_watcher_event(&Event::InitApply(worker_node("w-1", Some("true"), "4")));
     node_writer.apply_watcher_event(&Event::InitDone);
+
+    // Cold pod cache observed earlier in the pass stays a non-failing deferral
+    // even if pod_cache.ready flips ready before finalize_pass_creates runs.
+    let cold_nh = NodeHealthSnapshot::capture(&node_store, &rec.pod_cache.store, &rec.pod_config);
+    cold_nh.mark_pod_cache_cold();
+    let mut cold_results = [ConfigReconcileResult {
+        rotated_order: 0,
+        config: obs_b.clone(),
+        result: Ok(ReconcileSummary::default()),
+        deferred: Some(DeferredConfigRefill {
+            counts_before_create: PoolSlotCounts::default(),
+            desired_creates: 1,
+            placement: None,
+            environment_read_warned: false,
+            override_now: None,
+        }),
+    }];
+    assert_eq!(
+        rec.finalize_pass_creates(&mut cold_results, &cold_nh)
+            .await?,
+        1
+    );
+    assert!(
+        cold_results[0].succeeded(),
+        "cold pod-cache deferral must not mark config as failed"
+    );
 
     // Force fallback slot_counts lookup for failed config A to fail, tripping budget_incomplete.
     sqlx::query(sql!("ALTER TABLE kubernetes_pool_slots DROP COLUMN state"))
@@ -355,6 +435,12 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
                 override_now: None,
             }),
         },
+        ConfigReconcileResult {
+            rotated_order: 2,
+            config: obs_c,
+            result: Ok(ReconcileSummary::default()),
+            deferred: None,
+        },
     ];
 
     let deferred = rec.finalize_pass_creates(&mut results, &nh).await?;
@@ -369,6 +455,10 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
         .as_ref()
         .expect("config B should remain Ok(summary) with failed_required_operations");
     assert_eq!(summary.failed_required_operations, 1);
+    assert!(
+        results[2].succeeded(),
+        "healthy non-deferred config must stay succeeded when budget_incomplete triggers"
+    );
     Ok(())
 }
 
