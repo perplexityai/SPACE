@@ -5,6 +5,25 @@ use pplx_space_postgres_pool::DbError;
 use pplx_space_template_model::TemplateParseError;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmingSlotRefusal {
+    ConfigNotFound,
+    ConfigDisabled,
+    ConfigEncryptable,
+    MaxWarmingSlotsReached,
+}
+
+impl std::fmt::Display for WarmingSlotRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfigNotFound => f.write_str("pool config not found"),
+            Self::ConfigDisabled => f.write_str("pool config is disabled"),
+            Self::ConfigEncryptable => f.write_str("pool config is encryptable"),
+            Self::MaxWarmingSlotsReached => f.write_str("max_warming_slots reached"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
     #[error("invalid pool slot state: {0}")]
@@ -16,6 +35,11 @@ pub enum PoolError {
     },
     #[error("pool slot {slot_id} is not warming")]
     SlotNotWarming { slot_id: Uuid },
+    #[error("refused to insert warming slot for pool config {config_id}: {reason}")]
+    WarmingSlotRefused {
+        config_id: Uuid,
+        reason: WarmingSlotRefusal,
+    },
     #[error(
         "encryptable pool configs cannot be created yet: twin rows are \
          blocked until the legacy release/shape index is dropped and \

@@ -2465,7 +2465,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             refill_per_tick: 1,
             max_warming_slots: 1,
             namespace: "sandboxes",
-            enabled: false,
+            enabled: true,
             encryptable: false,
         },
     )

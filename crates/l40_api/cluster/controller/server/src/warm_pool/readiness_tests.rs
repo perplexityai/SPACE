@@ -46,7 +46,7 @@ use super::probe::{SbxManagerWarmSlotReadyProbe, WARM_SLOT_STARTED_PROBE_TIMEOUT
 use super::tests::{
     SPACED_WAIT_READY, TestResult, TestWorkerApi, fill_execution_metadata,
     kubernetes_json_response, pool_pod_config, pool_slot_created_at, reconcile_test_reconciler,
-    running_ready_pod, seed_pool_config, seeded_pool_config,
+    running_ready_pod, seed_pool_config, seeded_pool_config, set_pool_max_warming,
 };
 use super::*;
 
@@ -350,6 +350,7 @@ impl SeededPool {
         let (rel_id, config_id) = (Uuid::now_v7(), Uuid::now_v7());
         let hash = ContentHash::new(Digest::sha256([fill; 32]));
         seed_pool_config(pool, &tname, rel_id, config_id, hash).await?;
+        set_pool_max_warming(pool, config_id, 4).await?;
         Ok(Self {
             pool: pool.clone(),
             store,
@@ -705,12 +706,13 @@ async fn reconcile_config_evicts_warming_slot_before_probing_and_blocks_late_unh
         wnode("nr-2", false, true, NR),
     ];
     let fo_snap = cap(fo_nodes, &pod_config);
-    config.target_ready_slots = 2;
-    config.max_warming_slots = 2;
+    p.set_target_ready(2).await?;
+    let config = seeded_pool_config(&store, config_id).await;
     let second = reconciler.reconcile_config(&config, &fo_snap).await?;
     assert_eq!(second.created_slots, 1);
     assert!(!has_services_affinity(&created_pods.lock().unwrap()[1]));
 
+    p.set_target_ready(3).await?;
     let late = p.warming("space-sbx-late-cordoned").await?;
     let mut off_cfg = pool_pod_config();
     off_cfg.node_services_ready_affinity = false;
@@ -912,6 +914,7 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
         pod_name: name.into(),
         requested_slots: 1,
         required_environment: None,
+        requires_node_services_ready: true,
         unscoped,
     };
     let u0 = [
