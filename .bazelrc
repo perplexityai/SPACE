@@ -14,13 +14,16 @@ common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 # on BuildBuddy Firecracker RBE microVMs directly in `bazel test --config=ci //...`.
 test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct
 
-# Run Clippy automatically on every Rust target built or tested.
+# Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
 # MIR to clippy::box_default on blake3::Hasher::new(); allow it to match Cargo.
-common --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
-common --output_groups=+clippy_checks
+common --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect,@rules_rust//rust:defs.bzl%rustfmt_aspect
+common --output_groups=+clippy_checks,+rustfmt_checks
 common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
 common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_default
+
+# Check Rust formatting without compiling crates or running Clippy.
+build:rustfmt --output_groups=rustfmt_checks,-clippy_checks
 
 # Deployable release builds stamp STABLE_GIT_SHA and STABLE_BUILD_TIME into
 # go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
