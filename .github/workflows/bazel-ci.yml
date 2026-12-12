@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           bazel test \
-            --config=service-tests \
+            --config=local \
             --test_tag_filters=-privileged \
             --local_test_jobs=2 \
             --test_arg=--test-threads=2 \
@@ -273,6 +273,7 @@ jobs:
         if: ${{ always() && !cancelled() && steps.test-services.outcome == 'success' }}
         shell: bash
         env:
+          SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
           SPACE_TEST_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.pg_admin_url }}
           SPACE_TEST_BARE_POSTGRES_ADMIN_URL: ${{ steps.test-services.outputs.bare_pg_admin_url }}
           SPACE_TEST_REDIS_URL: ${{ steps.test-services.outputs.redis_url }}
@@ -281,14 +282,14 @@ jobs:
           mkdir -p "${PWD}/target/test-disk-tmp"
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_TEST_POSTGRES_ADMIN_URL,SPACE_TEST_BARE_POSTGRES_ADMIN_URL,SPACE_TEST_REDIS_URL,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_TEST_POSTGRES_ADMIN_URL,SPACE_TEST_BARE_POSTGRES_ADMIN_URL,SPACE_TEST_REDIS_URL,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
           sudo --preserve-env="${preserve_vars}" \
             SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
             sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
               env "PATH=${runner_path}" \
               bazel test \
-                --config=privileged-rust-tests \
+                --config=local \
                 --local_test_jobs=4 \
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \

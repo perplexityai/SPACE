@@ -26,7 +26,34 @@ if [[ "${test_bin}" == "crates/l40_api/sbx/mgr/server/unit_test" || "${test_bin}
   # `VOLUME_MANAGER_RESTART_BUDGET` retry loop against the absent volmgr socket.
   # All unprivileged `sbx/mgr/server:unit_test` cases already run in the main
   # sandboxed Bazel test job.
-  if [[ -z "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+  has_positional_filter=0
+  skip_next=0
+  after_double_dash=0
+  for arg in "$@"; do
+    if ((skip_next)); then
+      skip_next=0
+      continue
+    fi
+    if ((after_double_dash)); then
+      has_positional_filter=1
+      break
+    fi
+    case "${arg}" in
+      --)
+        after_double_dash=1
+        ;;
+      --skip|--test-threads|--logfile|--color|--format|--shuffle-seed)
+        skip_next=1
+        ;;
+      -*)
+        ;;
+      *)
+        has_positional_filter=1
+        break
+        ;;
+    esac
+  done
+  if [[ -z "${TESTBRIDGE_TEST_ONLY:-}" ]] && (( ! has_positional_filter )); then
     set -- "$@" \
       transfer_directory::tests::distinct_service_uids_can_exchange_downloads \
       snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group \
