@@ -311,11 +311,10 @@ def prebuilt_import_cmd(name, rust_build = ""):
     if PREBUILT_TARBALLS_MANIFEST:
         return (
             "python3 infra/space/kind/scripts/image-provenance.py import-tarball " +
-            "--cluster {cluster} --image {name} --manifest '{manifest}'{rust_flag}"
+            '--cluster {cluster} --image {name} --manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"{rust_flag}'
         ).format(
             cluster = KIND_CLUSTER,
             name = name,
-            manifest = PREBUILT_TARBALLS_MANIFEST,
             rust_flag = rust_flag,
         )
     return (
@@ -1103,8 +1102,8 @@ for image in IMAGE_BUILDS:
     if image.get("prebuilt_tarball"):
         load_cmd = (
             "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
-            "--tarball-manifest '{}' --ref-file '{}'"
-        ).format(KIND_CLUSTER, name, PREBUILT_TARBALLS_MANIFEST, ref_file)
+            '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" --ref-file \'{}\''
+        ).format(KIND_CLUSTER, name, ref_file)
     else:
         load_cmd = (
             "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
@@ -1119,6 +1118,7 @@ for image in IMAGE_BUILDS:
         ]),
         deps = image["deps"],
         disable_push = True,
+        skips_local_docker = bool(image.get("prebuilt_tarball")),
         outputs_image_ref_to = ref_file,
         env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get(name, [])))},
     )

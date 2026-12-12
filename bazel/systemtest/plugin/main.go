@@ -255,6 +255,8 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		if precreatedCluster && precreateDoneFile != "" {
 			// Overlap verifying/loading OCI tarballs with waiting for the
 			// background cluster precreation to finish.
+			subCtx, subCancel := context.WithCancel(ctx)
+			defer subCancel()
 			var (
 				waitErr error
 				loadErr error
@@ -264,11 +266,20 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				waitErr = waitPrecreateDone(ctx, precreateDoneFile)
+				if err := waitPrecreateDone(subCtx, precreateDoneFile); err != nil {
+					waitErr = err
+					subCancel()
+				}
 			}()
 			go func() {
 				defer wg.Done()
-				loaded, loadErr = p.loadImages(ctx, manifest)
+				res, err := p.loadImages(subCtx, manifest)
+				if err != nil {
+					loadErr = err
+					subCancel()
+					return
+				}
+				loaded = res
 			}()
 			wg.Wait()
 			if waitErr != nil {

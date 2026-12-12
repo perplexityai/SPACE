@@ -1,26 +1,29 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+py_binary(
+    name = "input_hash_tool",
+    srcs = ["input_hash.py"],
+    main = "input_hash.py",
+)
 
 # Computes the exact 16-character SHA-256 input hash used by
 # templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
-# executable bit, and format: v1) without requiring git or network access.
-# local = True and no-remote preserve real POSIX executable bits (Bazel REAPI
-# marks all remote-execution inputs executable, which would alter the hash).
-genrule(
+# executable bit, and format: v1) without requiring git, host tools, or network
+# access. `no-remote-exec` preserves real POSIX executable bits on source files
+# (Bazel REAPI marks remote-execution inputs executable, which alters the hash).
+run_binary(
     name = "input_hash",
     srcs = ["//:firecracker_kernel"],
     outs = ["input_hash.txt"],
-    cmd = """
-set -euo pipefail
-{
-    printf '%s\\n' $(SRCS) | LC_ALL=C sort -u | while IFS= read -r input; do
-        if [ -x "$${input}" ]; then mode=executable; else mode=regular; fi
-        printf '%s %s\\n' "$$(sha256sum "$${input}")" "$${mode}"
-    done
-    echo "format: v1"
-} | sha256sum | cut -c1-16 > "$@"
-""",
-    local = True,
-    tags = ["no-remote"],
+    args = [
+        "--output",
+        "$(execpath input_hash.txt)",
+        "$(execpaths //:firecracker_kernel)",
+    ],
+    execution_requirements = {"no-remote-exec": "1"},
+    tool = ":input_hash_tool",
     visibility = ["//visibility:public"],
 )
 

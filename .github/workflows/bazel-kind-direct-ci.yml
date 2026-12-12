@@ -97,9 +97,6 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_SKIP_UI: "1"
-          SPACE_KIND_NODECTL_POLL_INTERVAL_SECS: "5"
-          SPACE_KIND_API_MAX_SURGE: "100%"
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
