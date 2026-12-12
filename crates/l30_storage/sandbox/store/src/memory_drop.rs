@@ -1,16 +1,20 @@
-//! The memory drop: a suspended or restoring Kubernetes sandbox whose node is
-//! gone keeps its disk and loses its memory, done in Postgres and object
-//! storage alone.
+//! The memory drop: a suspended or restoring Kubernetes sandbox keeps its
+//! disk and loses its memory, done in Postgres and object storage alone.
 //!
-//! A suspended Kubernetes sandbox is unplaced, and its only copy is the
-//! durable full suspend artifact its pin names. Its memory and VM state are
+//! A suspended Kubernetes sandbox is unplaced, and its authoritative copy is
+//! the durable full suspend artifact its pin names. Its memory and VM state are
 //! in the snapshot format of the runtime that captured it, so retiring that
-//! runtime leaves them unloadable. Its rootfs isn't tied to the runtime. When
-//! the node that last ran it is gone, no node holds a local copy, so the
-//! control plane can write a disk-only artifact itself: seal the row, copy the
-//! artifact's rootfs into a new disk prefix, then, in one transaction, re-pin
-//! the row to that disk artifact and lift the seal. The row stays `suspended`
-//! throughout, and its lifecycle clock (`lifecycle_changed_at`) doesn't move.
+//! runtime leaves them unloadable. Its rootfs isn't tied to the runtime. A
+//! worker that previously ran the sandbox may still hold the local checkpoint,
+//! or a delayed capture from a retired execution may arrive later: restore
+//! names the pinned artifact id so a node-held full copy is rejected once the
+//! pin moves to the disk artifact, and `BeginArtifactBackup` takes
+//! [`share_lock_hold`] to refuse new snapshot registrations while the row is
+//! sealed or dropped. The control plane can therefore write a disk-only
+//! artifact itself: seal the row, copy the artifact's rootfs into a new disk
+//! prefix, then, in one transaction, re-pin the row to that disk artifact and
+//! lift the seal. The row stays `suspended` throughout, and its lifecycle clock
+//! (`lifecycle_changed_at`) doesn't move.
 //!
 //! The seal is the row's restore lease (`restore_lease_token`,
 //! `restore_lease_expires_at`), taken without moving the lifecycle ([`seal`]),
@@ -31,14 +35,14 @@
 //! The full artifact's snapshot rows and storage locations aren't touched:
 //! they stay `ready` and attached, so retention keeps them and an operator
 //! can point the row back at them. The candidate requires the pinned full
-//! snapshot to be the sandbox's newest full snapshot, so after the drop the
-//! retained artifact is the newest full snapshot of a row pinned to a disk
-//! that [`dropped`] reports, and no restore claim takes such a row
-//! (`restore_lease`), so no newer full snapshot appears while it's dropped.
-//! A backup can still register during the copy, so the commit reads
-//! [`retained_full_snapshot`]: a retried backup of the same pin is reported
+//! snapshot to be the sandbox's newest full snapshot, `BeginArtifactBackup`
+//! refuses new snapshot registrations once [`seal`] or [`commit`] lands, and
+//! the commit still reads [`retained_full_snapshot`] under
+//! [`hold_snapshot_registration`]: a retried backup of the same pin is reported
 //! as the retained snapshot, and a full snapshot of another artifact that
-//! outranks the pin refuses the commit.
+//! outranks the pin refuses the commit. After the drop the retained artifact
+//! stays the newest full snapshot of a row pinned to a disk that [`dropped`]
+//! reports, and no restore claim takes such a row (`restore_lease`).
 //!
 //! This module owns the reads and the guarded writes on `sandboxes`. The api's
 //! sandbox controller drives the copy between them and owns the transaction;
@@ -113,9 +117,6 @@ pub enum MemoryDropRefusal {
     /// other than a failed retry of the pinned artifact, so the pinned one
     /// wouldn't be the newest full snapshot retention keeps.
     NewerFullSnapshot,
-    /// The node the row last ran on is still registered, or no execution
-    /// names one.
-    NodeNotGone,
 }
 
 impl MemoryDropRefusal {
@@ -132,7 +133,6 @@ impl MemoryDropRefusal {
             Self::NotFullSuspendPin => "not_full_suspend_pin",
             Self::NoDurableCopy => "no_durable_copy",
             Self::NewerFullSnapshot => "newer_full_snapshot",
-            Self::NodeNotGone => "node_not_gone",
         }
     }
 }
@@ -158,31 +158,6 @@ pub(super) const FULL_SUSPEND_PIN: &str = "s.current_local_artifact_kind = 'full
 /// wall clock (`clock_timestamp()`, matching [`seal`], [`renew`], and [`sealed`]).
 pub(super) const LEASE_EXPIRED: &str =
     "(s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= clock_timestamp())";
-
-/// The node checks: neither the placement's node nor the node of the newest
-/// execution that names one has a `node_k8s` mapping, and an execution names a
-/// node.
-pub(super) const NODE_GONE: &str = "NOT EXISTS (
-                SELECT 1 FROM node_k8s nk WHERE nk.node_id = s.target_node_id
-            )
-            AND EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions ske
-                 WHERE ske.sandbox_id = s.id
-                   AND ske.k8s_node_name IS NOT NULL
-            )
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM node_k8s nk
-                 WHERE nk.k8s_node_name = (
-                     SELECT ske.k8s_node_name
-                       FROM sandbox_k8s_executions ske
-                      WHERE ske.sandbox_id = s.id
-                        AND ske.k8s_node_name IS NOT NULL
-                      ORDER BY ske.generation DESC
-                      LIMIT 1
-                 )
-            )";
 
 /// `sn` is the sandbox's newest full snapshot in retention's order: no full
 /// sibling ranks above it by `(timestamp, id)`, other than a failed retry of
@@ -245,14 +220,7 @@ pub(super) fn candidate_from_row(
 }
 
 pub(super) fn refusal_from_tail(
-    (unplaced, unencrypted, full_suspend_pin, durable, newest, node_gone): (
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-    ),
+    (unplaced, unencrypted, full_suspend_pin, durable, newest): (bool, bool, bool, bool, bool),
 ) -> Option<MemoryDropRefusal> {
     [
         (unplaced, MemoryDropRefusal::Placed),
@@ -260,7 +228,6 @@ pub(super) fn refusal_from_tail(
         (full_suspend_pin, MemoryDropRefusal::NotFullSuspendPin),
         (durable, MemoryDropRefusal::NoDurableCopy),
         (newest, MemoryDropRefusal::NewerFullSnapshot),
-        (node_gone, MemoryDropRefusal::NodeNotGone),
     ]
     .into_iter()
     .find_map(|(holds, refusal)| (!holds).then_some(refusal))
@@ -283,7 +250,6 @@ static CANDIDATE_PLAIN_SQL: LazyLock<String> = LazyLock::new(|| {
             AND {FULL_SUSPEND_PIN}
             AND {durable}
             AND {newest}
-            AND {NODE_GONE}
           ORDER BY sn.timestamp DESC, sn.id DESC, ssl.created_at DESC, ssl.id DESC
           LIMIT 1"
     ))
@@ -298,8 +264,7 @@ static SEAL_UPDATE_SQL: LazyLock<String> = LazyLock::new(|| {
           WHERE s.id = $1
             AND s.lifecycle = 'suspended'
             AND {LEASE_EXPIRED}
-            AND {UNPLACED}
-            AND {NODE_GONE}"
+            AND {UNPLACED}"
     ))
 });
 
@@ -316,8 +281,7 @@ static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
             AND {UNPLACED}
             AND s.restore_lease_token = $4
             AND s.current_local_artifact_id = $3
-            AND s.current_local_artifact_kind = 'full'
-            AND {NODE_GONE}"
+            AND s.current_local_artifact_kind = 'full'"
     ))
 });
 
@@ -346,8 +310,7 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
                      WHERE sn.sandbox_id = s.id
                        AND {durable}
                        AND {newest}
-                ) AS newest,
-                COALESCE(({NODE_GONE}), FALSE) AS node_gone
+                ) AS newest
            FROM sandboxes s
           WHERE s.id = $1"
     ))
@@ -369,14 +332,7 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
 ///   id)`, retention's order, ignoring a failed retry of the same artifact.
 ///   Retention's keep-N floor always keeps the newest ready full snapshot in
 ///   that order, so the artifact this retains survives for as long as the row
-///   stays dropped;
-/// * the node the row last ran on is gone: neither its placement's node nor
-///   the node of the newest execution that names one has a `node_k8s`
-///   mapping. The terminate path deletes the `nodes` row, which cascades to
-///   `node_k8s`. With the node gone, no node holds a local copy that a later
-///   restore could prefer over the disk artifact this writes, and none can
-///   publish a newer one. An execution must name a node: without one, the
-///   absence checks would pass on no evidence.
+///   stays dropped.
 ///
 /// Newest snapshot first, with an `sn.id` tiebreak: a retried backup of one
 /// artifact mints a fresh `snapshots` row per attempt, so the pin can match
@@ -407,7 +363,7 @@ pub async fn refusal(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<MemoryDropRefusal>, DbError> {
-    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool);
+    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(REFUSAL_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
@@ -423,7 +379,6 @@ pub async fn refusal(
         full_suspend_pin,
         durable,
         newest,
-        node_gone,
     )) = row
     else {
         return Ok(Some(MemoryDropRefusal::NotFound));
@@ -446,7 +401,6 @@ pub async fn refusal(
         full_suspend_pin,
         durable,
         newest,
-        node_gone,
     )))
 }
 
@@ -580,9 +534,12 @@ pub async fn release(
 ///
 /// The token proves nothing else claimed the row since [`seal`]: every
 /// restore claim refuses a live lease or replaces it, and every write that
-/// moves the lifecycle clears it. Placement and node checks run again, so an
-/// active execution or a node registered under the gone node's name during the
-/// copy makes this refuse.
+/// moves the lifecycle clears it. Placement checks run again, so an active
+/// execution started during the copy makes this refuse. The caller pairs this
+/// in the same transaction with [`hold_snapshot_registration`] and
+/// [`retained_full_snapshot`], which roll back and refuse if a newer full
+/// snapshot of another artifact registered before the commit; registrations
+/// after [`seal`] or [`commit`] are refused by [`share_lock_hold`].
 ///
 /// The caller runs this in the transaction that registers the disk snapshot
 /// row.
@@ -601,6 +558,48 @@ pub async fn commit(
         .execute(executor.into_sqlx())
         .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// Which memory-drop hold currently fences new artifact registrations for a
+/// `suspended` sandbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryDropHold {
+    /// A memory drop holds a live seal (`restore_lease_expires_at > clock_timestamp()`).
+    Sealed,
+    /// A memory drop has re-pinned the `suspended` row to a `disk` artifact.
+    Dropped,
+}
+
+/// Lock the sandbox row with `FOR SHARE` and report whether a memory drop
+/// holds it [`MemoryDropHold::Sealed`] or [`MemoryDropHold::Dropped`].
+///
+/// The `FOR SHARE` row lock lasts until `tx` ends, serializing new snapshot
+/// registrations in `BeginArtifactBackup` against [`seal`] (`FOR UPDATE`) and
+/// [`hold_snapshot_registration`] (`FOR UPDATE`) without blocking concurrent
+/// `BeginArtifactBackup` calls on the same sandbox.
+pub async fn share_lock_hold<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<MemoryDropHold>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let row: Option<(bool, bool, bool)> = sqlx::query_as(sql!(
+        "SELECT lifecycle = 'suspended',
+                COALESCE(restore_lease_expires_at > clock_timestamp(), FALSE),
+                COALESCE(current_local_artifact_kind = 'disk', FALSE)
+           FROM sandboxes
+          WHERE id = $1
+          FOR SHARE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(match row {
+        Some((true, _, true)) => Some(MemoryDropHold::Dropped),
+        Some((true, true, false)) => Some(MemoryDropHold::Sealed),
+        _ => None,
+    })
 }
 
 /// Whether a memory drop holds the row's seal: it's `suspended` with a live

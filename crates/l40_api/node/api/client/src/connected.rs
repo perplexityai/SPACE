@@ -182,6 +182,17 @@ impl RuntimeClient {
         .await
     }
 
+    pub async fn probe_suspend_restore_artifact_pin_support(
+        &self,
+        timeout: Duration,
+    ) -> Result<bool, NodeApiCallError> {
+        probe_suspend_restore_artifact_pin_support(
+            node_api_channel(self.channel.clone(), SpaceBearerToken::NodeApi),
+            timeout,
+        )
+        .await
+    }
+
     pub fn internal_client(&self) -> RuntimeInternalClient {
         WorkerApiInternalClient::new(node_api_channel(
             self.channel.clone(),
@@ -307,6 +318,54 @@ pub async fn require_activation_policy_support(
         ))),
         Err(_) => Err(NodeApiCallError::Unavailable(
             "worker activation policy capability check timed out".to_owned(),
+        )),
+    }
+}
+
+/// Probe whether a worker advertises [`pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE`].
+///
+/// Pre-upgrade workers answer `NotFound`, `Unimplemented`, `NotServing`, or
+/// `ServiceUnknown`, which resolve to `Ok(false)` so callers omit
+/// `expected_local_artifact_id` during a mixed-version rollout. Transport and
+/// deadline failures fail closed as retryable `503` errors.
+pub async fn probe_suspend_restore_artifact_pin_support(
+    transport: RuntimeTransport,
+    timeout: Duration,
+) -> Result<bool, NodeApiCallError> {
+    let mut health = tonic_health::pb::health_client::HealthClient::new(transport);
+    let mut request = tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+        service: pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE.to_owned(),
+    });
+    request.set_timeout(timeout);
+    match tokio::time::timeout(timeout, health.check(request)).await {
+        Ok(Ok(response)) => match tonic_health::pb::health_check_response::ServingStatus::try_from(
+            response.get_ref().status,
+        ) {
+            Ok(tonic_health::pb::health_check_response::ServingStatus::Serving) => Ok(true),
+            Ok(
+                tonic_health::pb::health_check_response::ServingStatus::NotServing
+                | tonic_health::pb::health_check_response::ServingStatus::ServiceUnknown,
+            ) => Ok(false),
+            Ok(tonic_health::pb::health_check_response::ServingStatus::Unknown) | Err(_) => {
+                Err(NodeApiCallError::Unavailable(
+                    "worker reported unknown suspend-restore artifact-pin capability status"
+                        .to_owned(),
+                ))
+            }
+        },
+        Ok(Err(error))
+            if matches!(
+                error.code(),
+                tonic::Code::NotFound | tonic::Code::Unimplemented
+            ) =>
+        {
+            Ok(false)
+        }
+        Ok(Err(error)) => Err(NodeApiCallError::Unavailable(format!(
+            "worker suspend-restore artifact-pin capability check failed: {error}"
+        ))),
+        Err(_) => Err(NodeApiCallError::Unavailable(
+            "worker suspend-restore artifact-pin capability check timed out".to_owned(),
         )),
     }
 }

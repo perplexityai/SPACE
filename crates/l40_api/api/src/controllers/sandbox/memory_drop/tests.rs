@@ -1223,43 +1223,60 @@ async fn a_commit_that_errors_lifts_the_seal_and_keeps_the_full_pin() -> TestRes
 }
 
 #[tokio::test]
-async fn a_row_whose_node_still_has_a_mapping_is_refused() -> TestResult {
+async fn a_row_whose_nodes_still_have_mappings_drops_memory() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let objects = Arc::new(MapObjects::default());
     let fixture = Fixture::insert(&db.pool, &objects).await?;
-    // The node may still hold a local copy, which its restore would prefer
-    // over any URI, memory included.
+    // Both the target node and the last execution's node are still registered;
+    // restore names the pinned artifact id and `BeginArtifactBackup` fences
+    // sealed/dropped rows, so memory drop proceeds without waiting for node
+    // termination.
     sqlx::query(sql!(
         "INSERT INTO nodes (id, address, role, managed_by, state)
-         SELECT target_node_id, '10.0.0.41'::INET, 'worker', 'k8s', 'ready'
+         SELECT target_node_id, '10.0.0.41'::INET, 'worker', $2, 'ready'
            FROM sandboxes WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
+    .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
     .execute(&db.pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO node_k8s (node_id, k8s_node_name)
-         SELECT target_node_id, 'worker-live' FROM sandboxes WHERE id = $1"
+         SELECT target_node_id, 'worker-target' FROM sandboxes WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)
     .await?;
-    let before = objects.objects.lock().expect("objects").len();
+    let exec_node_id = pplx_space_accounts::NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '10.0.0.42'::INET, 'worker', $2, 'ready')"
+    ))
+    .bind(exec_node_id)
+    .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'worker-gone')"
+    ))
+    .bind(exec_node_id)
+    .execute(&db.pool)
+    .await?;
 
+    assert_eq!(
+        MemoryDrop::eligibility(&Db::from(db.pool.clone()), fixture.sandbox_id).await?,
+        None
+    );
     let outcome = MemoryDrop::new(objects.clone())
         .drop_memory(&Db::from(db.pool.clone()), fixture.sandbox_id)
         .await?;
-
-    let refused = MemoryDropIneligible::Row(MemoryDropRefusal::NodeNotGone);
-    assert_eq!(outcome, MemoryDropOutcome::NotEligible(refused));
-    assert_eq!(
-        MemoryDrop::eligibility(&Db::from(db.pool.clone()), fixture.sandbox_id).await?,
-        Some(refused)
+    assert!(
+        matches!(outcome, MemoryDropOutcome::Dropped { .. }),
+        "expected Dropped, got {outcome:?}"
     );
-    assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
-    assert_eq!(objects.objects.lock().expect("objects").len(), before);
+    assert!(memory_drop::dropped(&db.pool, fixture.sandbox_id).await?);
     Ok(())
 }
 

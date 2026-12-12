@@ -127,7 +127,7 @@ static NODE_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
                    SELECT id, active_node_id, target_node_id, lifecycle,
                           lifecycle_changed_at, placement_changed_at,
                           current_local_artifact_id, current_local_artifact_kind,
-                          evacuation_restore_target
+                          current_local_artifact_origin, evacuation_restore_target
                      FROM sandboxes WHERE id = c.id OFFSET 0
                ) s
                LEFT JOIN uploading u ON u.sandbox_id = s.id
@@ -220,7 +220,7 @@ fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
                    SELECT id, active_node_id, target_node_id, lifecycle,
                           lifecycle_changed_at, placement_changed_at,
                           current_local_artifact_id, current_local_artifact_kind,
-                          evacuation_restore_target
+                          current_local_artifact_origin, evacuation_restore_target
                      FROM sandboxes WHERE id = c.id OFFSET 0
                ) s
                LEFT JOIN uploading u ON u.sandbox_id = s.id
@@ -316,7 +316,7 @@ static FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
          ), candidates AS (
              SELECT s.target_node_id AS node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, TRUE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, TRUE AS targeted,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
                     COALESCE(u.current_upload, FALSE) AS current_upload
                FROM sandboxes s
@@ -328,13 +328,13 @@ static FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
              -- Other sources must retain their own (node, sandbox) count.
              SELECT u.node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, FALSE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, FALSE AS targeted,
                     u.legacy_upload, u.current_upload
                FROM uploading u
                CROSS JOIN LATERAL (
                    SELECT id, target_node_id, lifecycle, placement_changed_at,
                           current_local_artifact_id, current_local_artifact_kind,
-                          evacuation_restore_target
+                          current_local_artifact_origin, evacuation_restore_target
                      FROM sandboxes WHERE id = u.sandbox_id OFFSET 0
                ) s
               WHERE s.target_node_id IS DISTINCT FROM u.node_id OR NOT (s.lifecycle = 'suspended' OR (false AND (
@@ -430,7 +430,7 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
          ), candidates AS (
              SELECT s.target_node_id AS node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, TRUE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, TRUE AS targeted,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
                     COALESCE(u.current_upload, FALSE) AS current_upload
                FROM sandboxes s
@@ -442,13 +442,13 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
              -- Other sources must retain their own (node, sandbox) count.
              SELECT u.node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, FALSE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, FALSE AS targeted,
                     u.legacy_upload, u.current_upload
                FROM uploading u
                CROSS JOIN LATERAL (
                    SELECT id, target_node_id, lifecycle, placement_changed_at,
                           current_local_artifact_id, current_local_artifact_kind,
-                          evacuation_restore_target
+                          current_local_artifact_origin, evacuation_restore_target
                      FROM sandboxes WHERE id = u.sandbox_id OFFSET 0
                ) s
               WHERE s.target_node_id IS DISTINCT FROM u.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (
@@ -547,7 +547,7 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
          ), candidates AS (
              SELECT s.target_node_id AS node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, TRUE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, TRUE AS targeted,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
                     COALESCE(u.current_upload, FALSE) AS current_upload
                FROM sandboxes s
@@ -559,13 +559,13 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
              -- Other sources must retain their own (node, sandbox) count.
              SELECT u.node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
-                    s.evacuation_restore_target, FALSE AS targeted,
+                    s.current_local_artifact_origin, s.evacuation_restore_target, FALSE AS targeted,
                     u.legacy_upload, u.current_upload
                FROM uploading u
                CROSS JOIN LATERAL (
                    SELECT id, target_node_id, lifecycle, placement_changed_at,
                           current_local_artifact_id, current_local_artifact_kind,
-                          evacuation_restore_target
+                          current_local_artifact_origin, evacuation_restore_target
                      FROM sandboxes WHERE id = u.sandbox_id OFFSET 0
                ) s
               WHERE s.target_node_id IS DISTINCT FROM u.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (

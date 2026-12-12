@@ -12,6 +12,7 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDbResult, insert_suspended_sandbox, pg_test_db,
 };
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -188,6 +189,7 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         node_api_endpoint: "http://10.0.0.1:9800".to_owned(),
         storage_uri: None,
         source_node_id: Some(seeded.source),
+        expected_local_artifact_id: None,
         environment_refusal: None,
     };
     let remote_row = RestoreCandidateRow {
@@ -195,6 +197,7 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         node_api_endpoint: "http://10.0.0.2:9800".to_owned(),
         storage_uri: Some(STORAGE_URI.to_owned()),
         source_node_id: Some(seeded.source),
+        expected_local_artifact_id: None,
         environment_refusal: None,
     };
     let id = seeded.sandbox_id;
@@ -220,13 +223,25 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         vec![source_row.clone()],
         vec![remote_row.clone()],
     );
+    let pre_art_id = Some(LocalArtifactId::from_uuid(pre_art));
+    let pre_art_sc = vec![RestoreCandidateRow {
+        expected_local_artifact_id: pre_art_id,
+        ..source_row.clone()
+    }];
+    let pre_art_rc = vec![RestoreCandidateRow {
+        expected_local_artifact_id: pre_art_id,
+        ..remote_row.clone()
+    }];
     let qa = sql!(
         "WITH u AS (UPDATE snapshots SET local_artifact_id=$2,artifact_kind='full',artifact_origin='suspend' WHERE sandbox_id=$1 AND state='ready') INSERT INTO snapshots(id,sandbox_id,type,state,source_node_id,org_id,timestamp,local_artifact_id,artifact_kind,artifact_origin) SELECT $3,s.id,'full','failed',$4,s.org_id,s.lifecycle_changed_at-INTERVAL '1s',$2,'full','suspend' FROM sandboxes s WHERE s.id=$1"
     );
     let q = sqlx::query(qa).bind(id).bind(pre_art);
     q.bind(fid).bind(seeded.source).execute(pool).await?;
-    assert_eq!(source_candidates(pool, id, true, false).await?, sc);
-    assert_eq!(remote_candidates(pool, id, true, 7, false).await?, rc);
+    assert_eq!(source_candidates(pool, id, true, false).await?, pre_art_sc);
+    assert_eq!(
+        remote_candidates(pool, id, true, 7, false).await?,
+        pre_art_rc
+    );
 
     let u2_uri = "s3://bucket/snapshots/sandbox/retry-u2";
     let u1 = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -500).await?;
@@ -264,12 +279,12 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     for restore_retry in [false, true] {
         assert_eq!(
             source_candidates(pool, id, restore_retry, false).await?,
-            vec![source_row.clone()],
+            pre_art_sc,
             "restore_retry = {restore_retry}"
         );
         assert_eq!(
             remote_candidates(pool, id, restore_retry, 7, false).await?,
-            vec![remote_row.clone()],
+            pre_art_rc,
             "restore_retry = {restore_retry}"
         );
     }
@@ -335,17 +350,22 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         panic!()
     };
     let sib = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -1_500).await?;
+    let sib_art = Uuid::now_v7();
+    let sib_rc = vec![RestoreCandidateRow {
+        expected_local_artifact_id: Some(LocalArtifactId::from_uuid(sib_art)),
+        ..remote_row.clone()
+    }];
     let q_sib = sql!(
         "WITH u AS (UPDATE snapshots SET local_artifact_id = $3, artifact_kind = 'full', artifact_origin = 'suspend' WHERE id IN ($1, $2)) INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id) VALUES ($2, 's3://bucket/snapshots/sandbox/sib', $4)"
     );
     sqlx::query(q_sib)
         .bind(sel.snapshot_id)
         .bind(sib)
-        .bind(Uuid::now_v7())
+        .bind(sib_art)
         .bind(SEED_ORG_ID)
         .execute(pool)
         .await?;
-    for exp in [rc.as_slice(), &[]] {
+    for exp in [sib_rc.as_slice(), &[]] {
         assert!(matches!(
             select_restore_source(pool, id, mode, place).await?,
             RestoreSourceSelection::Selected(s) if s.snapshot_id.as_uuid() == sib
@@ -377,13 +397,25 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     let q_mk = sql!(
         "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind=$3,current_local_artifact_origin=$4 WHERE id=$1"
     );
-    let s1 = std::slice::from_ref(&source_row);
     for o in [None, Some("suspend"), Some("stop")] {
         let k = o.map(|x| if x == "stop" { "disk" } else { "full" });
-        let q = sqlx::query(q_mk).bind(id).bind(k.map(|_| Uuid::now_v7()));
+        let art = k.map(|_| Uuid::now_v7());
+        let q = sqlx::query(q_mk).bind(id).bind(art);
         q.bind(k).bind(o).execute(pool).await?;
+        let pinned_s1 = RestoreCandidateRow {
+            expected_local_artifact_id: if k == Some("full") {
+                art.map(LocalArtifactId::from_uuid)
+            } else {
+                None
+            },
+            ..source_row.clone()
+        };
         for r in [false, true] {
-            let exp = if o == Some("stop") { &[] } else { s1 };
+            let exp: &[RestoreCandidateRow] = if o == Some("stop") {
+                &[]
+            } else {
+                std::slice::from_ref(&pinned_s1)
+            };
             assert_eq!(source_candidates(pool, id, r, false).await?, exp);
         }
     }
@@ -543,5 +575,147 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     let q_d = sql!("DELETE FROM sandbox_observed_states WHERE sandbox_id=$1");
     sqlx::query(q_d).bind(id).execute(pool).await?;
     assert_eq!(source_candidates(pool, id, false, false).await?, vec![]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn artifact_pins_and_stop_disk_filter_source_and_remote_candidates() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let seeded = seed(pool).await?;
+    let id = seeded.sandbox_id;
+    sqlx::query(sql!("DELETE FROM snapshots WHERE id = $1"))
+        .bind(seeded.after_claim)
+        .execute(pool)
+        .await?;
+
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states
+            SET runtime = 'fc',
+                runtime_version = '1.15.1',
+                guest_os = 'linux',
+                guest_arch = 'aarch64',
+                state_format_name = 'firecracker-snapshot',
+                state_format_version = '9.0.0'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+
+    let snap_artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
+    let pinned_artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = $2,
+                artifact_kind = 'full',
+                artifact_origin = 'suspend'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .bind(snap_artifact)
+    .execute(pool)
+    .await?;
+    // Unpinned remote selection returns the ready snapshot's `local_artifact_id`.
+    let unpinned_remote = remote_candidates(pool, id, false, 7, false).await?;
+    assert_eq!(unpinned_remote.len(), 1);
+    assert_eq!(
+        unpinned_remote[0].expected_local_artifact_id,
+        Some(snap_artifact)
+    );
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(pinned_artifact)
+    .execute(pool)
+    .await?;
+
+    // Fresh source uses the sandbox's live `full` pin via observed state when
+    // no backup for the pinned artifact exists yet; retry source falls back to
+    // the pre-claim snapshot's `local_artifact_id`, and remote refuses to load
+    // an unpinned snapshot while pinned to `pinned_artifact`.
+    let fresh_source = source_candidates(pool, id, false, false).await?;
+    assert_eq!(fresh_source.len(), 1);
+    assert_eq!(
+        fresh_source[0].expected_local_artifact_id,
+        Some(pinned_artifact)
+    );
+    let retry_source = source_candidates(pool, id, true, false).await?;
+    assert_eq!(retry_source.len(), 1);
+    assert_eq!(
+        retry_source[0].expected_local_artifact_id,
+        Some(snap_artifact)
+    );
+    assert_eq!(remote_candidates(pool, id, false, 7, false).await?, vec![]);
+
+    // When the pinned full artifact also has a pre-claim ready snapshot row,
+    // both retry source and remote selection preserve that proven pre-claim pin
+    // even if another artifact has a newer timestamp in the pre-claim window.
+    let pinned_snap =
+        insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -4_000).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = $2,
+                artifact_kind = 'full',
+                artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(pinned_snap)
+    .bind(pinned_artifact)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, $2, $3)"
+    ))
+    .bind(pinned_snap)
+    .bind("s3://bucket/snapshots/sandbox/pinned")
+    .bind(SEED_ORG_ID)
+    .execute(pool)
+    .await?;
+    let retry_source_pinned = source_candidates(pool, id, true, false).await?;
+    assert_eq!(retry_source_pinned.len(), 1);
+    assert_eq!(
+        retry_source_pinned[0].expected_local_artifact_id,
+        Some(pinned_artifact)
+    );
+    let remote_pinned = remote_candidates(pool, id, false, 7, false).await?;
+    assert_eq!(remote_pinned.len(), 1);
+    assert_eq!(
+        remote_pinned[0].expected_local_artifact_id,
+        Some(pinned_artifact)
+    );
+
+    // Once repinned to a `(disk, stop)` artifact, neither the holding node nor
+    // the retained full snapshot is selected as a full-restore candidate.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(LocalArtifactId::from_uuid(Uuid::now_v7()))
+    .execute(pool)
+    .await?;
+    for restore_retry in [false, true] {
+        assert_eq!(
+            source_candidates(pool, id, restore_retry, false).await?,
+            vec![],
+            "source restore_retry = {restore_retry}"
+        );
+        assert_eq!(
+            remote_candidates(pool, id, restore_retry, 7, false).await?,
+            vec![],
+            "remote restore_retry = {restore_retry}"
+        );
+    }
     Ok(())
 }

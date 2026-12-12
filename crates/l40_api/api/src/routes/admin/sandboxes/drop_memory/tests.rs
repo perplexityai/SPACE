@@ -21,8 +21,8 @@ async fn enabled_harness() -> TestResult<Option<AdminRouterHarness>> {
     admin_router_harness_with(|state| state.memory_drop_enabled = true).await
 }
 
-/// A sandbox the drop accepts: Kubernetes, suspended and unplaced off a node
-/// that's gone, pinned to a durable full suspend snapshot.
+/// A sandbox the drop accepts: Kubernetes, suspended and unplaced, pinned to a
+/// durable full suspend snapshot.
 async fn droppable_sandbox(
     pool: &sqlx::PgPool,
     org_id: OrgId,
@@ -306,6 +306,36 @@ async fn an_eligible_drop_enqueues_one_operation() -> TestResult {
         .map(|event| event["status_code"].clone())
         .collect();
     assert_eq!(statuses, vec![json!(409), json!(202), json!(202)]);
+
+    // A sandbox whose execution node still has a live `node_k8s` mapping is
+    // also accepted: restore names the pinned artifact, so a node-held full
+    // copy can't satisfy a restore after the pin moves to the disk artifact.
+    let live_sandbox =
+        droppable_sandbox(&harness.db.pool, harness.tenant_org, harness.tenant_admin).await?;
+    let live_node = pplx_space_accounts::NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state)
+         VALUES ($1, '10.0.0.51'::INET, 'worker', $2, 'ready')"
+    ))
+    .bind(live_node)
+    .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
+    .execute(&harness.db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, 'worker-gone')"
+    ))
+    .bind(live_node)
+    .execute(&harness.db.pool)
+    .await?;
+    let (status, accepted_live) = harness
+        .as_operator(
+            Method::POST,
+            &path(live_sandbox),
+            &[("idempotency-key", "drop-live-1")],
+            Some(json!({"reason": "drop memory on live node"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted_live}");
     Ok(())
 }
 

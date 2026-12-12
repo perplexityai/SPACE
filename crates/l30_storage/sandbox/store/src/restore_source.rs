@@ -31,7 +31,7 @@ use pplx_space_sandbox_portability::{
     restore_retry_source_capture_is_current, restore_retry_source_snapshot_is_current,
     snapshot_is_current_local_artifact,
 };
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 
 #[cfg(test)]
@@ -661,8 +661,9 @@ pub async fn stopped_evacuation_restore_source(
     )
 }
 
-/// Which full snapshot [`suspend_restore_storage_uri`] selects for a
-/// `suspended` or `restoring` row. Each is its own statement.
+/// Which full snapshot [`suspend_restore_source`] and
+/// [`suspend_restore_storage_uri`] select for a `suspended` or `restoring` row.
+/// Each is its own statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspendRestoreSnapshot {
     /// A restore retry: the newest full snapshot in the restore's pre-claim
@@ -680,13 +681,13 @@ pub enum SuspendRestoreSnapshot {
     PlacementFresh,
 }
 
-/// The statement [`suspend_restore_storage_uri`] runs for `snapshot`: `$1` =
+/// The statement [`suspend_restore_source`] runs for `snapshot`: `$1` =
 /// the sandbox id. The newest candidate ([`suspend_restore_candidate`]) by
 /// snapshot timestamp, and only that order.
 fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
     let candidate = suspend_restore_candidate(snapshot, "s", "sn", "ssl");
     sql!(format!(
-        "SELECT ssl.storage_connection_string
+        "SELECT ssl.storage_connection_string, sn.local_artifact_id
            FROM sandboxes s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
@@ -701,7 +702,7 @@ fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
 /// location aliased `ssl`, is a candidate the `snapshot` selector loads for
 /// the `sandboxes` row aliased `sandbox`, which picks the newest candidate
 /// by `sn.timestamp`. The one definition of each selector's candidates:
-/// [`suspend_restore_storage_uri`] runs it, and the v2 drain's evacuation
+/// [`suspend_restore_source`] runs it, and the v2 drain's evacuation
 /// verdict asks it of the rows a node reports, so the two can't drift on
 /// what a wake loads.
 pub(crate) fn suspend_restore_candidate(
@@ -740,18 +741,27 @@ pub(crate) fn suspend_restore_candidate(
     )
 }
 
-/// The storage connection string of the newest ready full snapshot of a
-/// `suspended` or `restoring` `sandbox_id` that has a live storage location
-/// and matches `snapshot`, unvalidated. `None` when nothing matches.
+/// The selected full snapshot's unvalidated storage connection string and
+/// optional node-local artifact id (`snapshots.local_artifact_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendRestoreSourceRow {
+    pub storage_connection_string: String,
+    pub local_artifact_id: Option<LocalArtifactId>,
+}
+
+/// Select the newest ready full snapshot of a `suspended` or `restoring`
+/// `sandbox_id` that has a live storage location and matches `snapshot`,
+/// returning its unvalidated storage connection string and optional
+/// `local_artifact_id`. `None` when nothing matches.
 ///
 /// The current-artifact branches use [`snapshot_is_current_local_artifact`],
 /// the fragment the retention sweeper's never-prune-the-current-artifact
 /// guard is built from, so the sweep cannot delete what those branches select.
-pub async fn suspend_restore_storage_uri(
+pub async fn suspend_restore_source(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     snapshot: SuspendRestoreSnapshot,
-) -> Result<Option<String>, DbError> {
+) -> Result<Option<SuspendRestoreSourceRow>, DbError> {
     static RESTORE_RETRY_SOURCE: LazyLock<String> =
         LazyLock::new(|| suspend_restore_query(SuspendRestoreSnapshot::RestoreRetrySource));
     static NEWEST_REMOTE: LazyLock<String> =
@@ -763,10 +773,30 @@ pub async fn suspend_restore_storage_uri(
         SuspendRestoreSnapshot::NewestRemote => &NEWEST_REMOTE,
         SuspendRestoreSnapshot::PlacementFresh => &PLACEMENT_FRESH,
     };
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(sandbox_id)
-        .fetch_optional(executor.into_sqlx())
-        .await?)
+    let row: Option<(String, Option<LocalArtifactId>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?;
+    Ok(row.map(
+        |(storage_connection_string, local_artifact_id)| SuspendRestoreSourceRow {
+            storage_connection_string,
+            local_artifact_id,
+        },
+    ))
+}
+
+/// The storage connection string of the newest ready full snapshot of a
+/// `suspended` or `restoring` `sandbox_id` that has a live storage location
+/// and matches `snapshot`, unvalidated. `None` when nothing matches.
+pub async fn suspend_restore_storage_uri(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    snapshot: SuspendRestoreSnapshot,
+) -> Result<Option<String>, DbError> {
+    Ok(suspend_restore_source(executor, sandbox_id, snapshot)
+        .await?
+        .map(|row| row.storage_connection_string))
 }
 
 /// The storage connection string of the newest ready disk snapshot of a
@@ -803,4 +833,103 @@ pub async fn stopped_restore_storage_uri(
         .bind(sandbox_id)
         .fetch_optional(executor.into_sqlx())
         .await?)
+}
+
+/// Select the newest ready `(disk, stop)` snapshot backing a `suspended` or
+/// `restoring` sandbox's `(disk, stop)` artifact pin (excluding stopped
+/// evacuation re-placements, which carry `evacuation_restore_target = 'stopped'`).
+///
+/// An offline memory drop (`crate::memory_drop`) pins the `suspended` row to its
+/// newly copied `(disk, stop)` artifact while leaving the retained `full`
+/// checkpoint in `snapshots`. Keying on [`snapshot_is_current_local_artifact`]
+/// plus `sn.type = 'disk'` and `sn.artifact_origin = 'stop'` selects the disk
+/// snapshot rather than the retained `full` checkpoint and shares its identity
+/// guard with the retention sweeper.
+pub async fn stop_disk_suspend_restore_source(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<SuspendRestoreSourceRow>, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let pinned = snapshot_is_current_local_artifact("s", "sn");
+        sql!(format!(
+            "SELECT ssl.storage_connection_string, s.current_local_artifact_id
+               FROM sandboxes s
+               JOIN snapshots sn ON sn.sandbox_id = s.id
+               JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+              WHERE s.id = $1
+                AND s.lifecycle IN ('suspended', 'restoring')
+                AND s.evacuation_restore_target IS DISTINCT FROM 'stopped'
+                AND s.current_local_artifact_kind = 'disk'
+                AND s.current_local_artifact_origin = 'stop'
+                AND ssl.orphaned_at IS NULL
+                AND sn.type = 'disk'
+                AND sn.artifact_origin = 'stop'
+                AND sn.state = 'ready'
+                AND {pinned}
+              ORDER BY sn.timestamp DESC, sn.id DESC
+              LIMIT 1"
+        ))
+    });
+    let row: Option<(String, LocalArtifactId)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?;
+    Ok(row.map(
+        |(storage_connection_string, local_artifact_id)| SuspendRestoreSourceRow {
+            storage_connection_string,
+            local_artifact_id: Some(local_artifact_id),
+        },
+    ))
+}
+
+/// Current local artifact pin recorded on `sandboxes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxCurrentArtifactPin {
+    pub local_artifact_id: LocalArtifactId,
+    pub artifact_kind: ArtifactKind,
+    pub artifact_origin: Option<ArtifactOrigin>,
+}
+
+impl SandboxCurrentArtifactPin {
+    /// Whether the sandbox currently pins a `stop`-origin `disk` artifact (from
+    /// an evacuated stop or an offline memory drop of a suspended sandbox).
+    pub fn is_stop_disk(&self) -> bool {
+        self.artifact_kind == ArtifactKind::Disk
+            && self.artifact_origin == Some(ArtifactOrigin::Stop)
+    }
+}
+
+/// Read `current_local_artifact_id`, `current_local_artifact_kind`, and
+/// `current_local_artifact_origin` directly from `sandboxes` so Kubernetes
+/// restore planning sees the live pin even when `:drop-memory` or a suspend
+/// publication updated the row after `Sandbox` was loaded.
+pub async fn current_local_artifact_pin(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<SandboxCurrentArtifactPin>, DbError> {
+    let row: Option<(LocalArtifactId, String, Option<String>)> = sqlx::query_as(sql!(
+        "SELECT current_local_artifact_id,
+                current_local_artifact_kind,
+                current_local_artifact_origin
+           FROM sandboxes
+          WHERE id = $1
+            AND current_local_artifact_id IS NOT NULL
+            AND current_local_artifact_kind IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row.and_then(|(local_artifact_id, kind, origin)| {
+        let artifact_kind = kind.parse().ok()?;
+        let artifact_origin = match origin {
+            Some(raw) => Some(raw.parse().ok()?),
+            None => None,
+        };
+        Some(SandboxCurrentArtifactPin {
+            local_artifact_id,
+            artifact_kind,
+            artifact_origin,
+        })
+    }))
 }

@@ -27,9 +27,10 @@ use pplx_space_sandbox_portability::{
     capture_rank, capture_rank_in_retry_window, capture_registered_at, no_newer_suspend_capture,
     registered_before_restore_claim, restore_order_unordered,
     restore_order_unordered_in_retry_window, restore_pin_predates_claim,
-    restore_retry_source_capture_is_current, snapshot_is_current_local_artifact,
+    restore_retry_source_capture_is_current, sandbox_pins_stop_disk,
+    snapshot_is_current_local_artifact,
 };
-use pplx_space_snapshot_model::ArtifactOrigin;
+use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 
 use crate::restore_source::{
@@ -51,6 +52,7 @@ pub struct RestoreCandidateRow {
     /// from its local artifact.
     pub storage_uri: Option<String>,
     pub source_node_id: Option<NodeId>,
+    pub expected_local_artifact_id: Option<LocalArtifactId>,
     pub environment_refusal: Option<String>,
 }
 
@@ -67,20 +69,20 @@ static SOURCE_SUSPENDED: LazyLock<String> = LazyLock::new(|| {
     );
     let refusal = environment_refusal("nss", "source_execution.execution_metadata->>'environment'");
     sql!(format!(
-        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, environment_gate.refusal AS environment_refusal \
+        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, source_execution.expected_local_artifact_id, environment_gate.refusal AS environment_refusal \
          FROM sandboxes s JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id) \
          CROSS JOIN LATERAL (SELECT CASE WHEN s.current_local_artifact_id IS NULL THEN {unordered} ELSE FALSE END AS unordered) win_guard \
-         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata \
-             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata, candidate.expected_local_artifact_id \
+             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, COALESCE(s.current_local_artifact_id, sn.local_artifact_id) AS expected_local_artifact_id, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
                           (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
                      FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) AND {pinned} \
                    UNION ALL \
-                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, {rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, sn.local_artifact_id AS expected_local_artifact_id, {rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
                           (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
                      FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) \
                       AND s.current_local_artifact_id IS NULL AND NOT win_guard.unordered AND (s.placement_changed_at IS NULL OR cap.v >= s.placement_changed_at) AND {no_newer} AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4) \
                    UNION ALL \
-                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
+                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, CASE WHEN s.current_local_artifact_kind = 'full' THEN s.current_local_artifact_id ELSE NULL::UUID END AS expected_local_artifact_id, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
                     WHERE sos.status = 'suspended' AND sos.runtime IS NOT NULL AND sos.guest_os IS NOT NULL AND sos.guest_arch IS NOT NULL AND sos.state_format_name IS NOT NULL AND sos.state_format_version IS NOT NULL \
                       AND (s.placement_changed_at IS NULL OR sos.observed_at >= s.placement_changed_at) \
                       AND (s.current_local_artifact_id IS NULL OR (s.current_local_artifact_kind = 'full' AND s.current_local_artifact_origin = $4)) \
@@ -90,7 +92,7 @@ static SOURCE_SUSPENDED: LazyLock<String> = LazyLock::new(|| {
                                      ELSE (s.placement_changed_at IS NULL OR {captured} >= s.placement_changed_at) AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4) END) \
              ) candidate ORDER BY candidate.priority ASC, candidate.rank DESC NULLS LAST, candidate.captured_at DESC NULLS LAST, candidate.local_artifact_id DESC NULLS LAST, candidate.complete DESC, candidate.timestamp DESC NULLS LAST, candidate.id DESC NULLS LAST LIMIT 1) source_execution \
          JOIN nodes n ON n.id = sos.node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
-         WHERE s.id = $1 AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
+         WHERE s.id = $1 AND s.current_local_artifact_kind IS DISTINCT FROM 'disk' AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
            AND (source_execution.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND source_execution.execution_metadata IS NOT NULL)) \
            AND source_execution.runtime IS NOT NULL AND source_execution.guest_os IS NOT NULL AND source_execution.guest_arch IS NOT NULL AND source_execution.state_format_name IS NOT NULL AND source_execution.state_format_version IS NOT NULL \
            AND (($3::BOOLEAN IS TRUE AND source_execution.execution_metadata->>'environment' IS NOT NULL) \
@@ -114,20 +116,20 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
     let captured = capture_registered_at("sn");
     let refusal = environment_refusal("nss", "source_execution.execution_metadata->>'environment'");
     sql!(format!(
-        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, environment_gate.refusal AS environment_refusal \
+        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, source_execution.expected_local_artifact_id, environment_gate.refusal AS environment_refusal \
          FROM sandboxes s JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id) \
          CROSS JOIN LATERAL (SELECT {pin_pre_claim} AS pin_pre_claim, {unordered_retry} AS unordered) win_guard \
-         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata \
-             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata, candidate.expected_local_artifact_id \
+             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, sn.local_artifact_id AS expected_local_artifact_id, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
                           (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
                      FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) AND {pinned} AND {window} \
                    UNION ALL \
-                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, {retry_rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, sn.local_artifact_id AS expected_local_artifact_id, {retry_rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
                           (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
                      FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) \
                       AND NOT win_guard.pin_pre_claim AND NOT win_guard.unordered AND {retry_current} \
                    UNION ALL \
-                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
+                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, CASE WHEN s.current_local_artifact_kind = 'full' THEN s.current_local_artifact_id ELSE NULL::UUID END AS expected_local_artifact_id, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
                     WHERE sos.status = 'suspended' AND sos.runtime IS NOT NULL AND sos.guest_os IS NOT NULL AND sos.guest_arch IS NOT NULL AND sos.state_format_name IS NOT NULL AND sos.state_format_version IS NOT NULL \
                       AND (s.placement_changed_at IS NULL OR sos.observed_at >= s.placement_changed_at) \
                       AND (s.lifecycle_changed_at IS NULL OR sos.observed_at < s.lifecycle_changed_at) \
@@ -137,7 +139,7 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
                             AND (NOT ({window}) OR ((s.placement_changed_at IS NULL OR s.lifecycle_changed_at IS NULL OR s.placement_changed_at >= s.lifecycle_changed_at OR {captured} >= s.placement_changed_at) AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4)))) \
              ) candidate ORDER BY candidate.priority ASC, candidate.rank DESC NULLS LAST, candidate.captured_at DESC NULLS LAST, candidate.local_artifact_id DESC NULLS LAST, candidate.complete DESC, candidate.timestamp DESC NULLS LAST, candidate.id DESC NULLS LAST LIMIT 1) source_execution \
          JOIN nodes n ON n.id = sos.node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
-         WHERE s.id = $1 AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
+         WHERE s.id = $1 AND s.current_local_artifact_kind IS DISTINCT FROM 'disk' AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
            AND (source_execution.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND source_execution.execution_metadata IS NOT NULL)) \
            AND source_execution.runtime IS NOT NULL AND source_execution.guest_os IS NOT NULL AND source_execution.guest_arch IS NOT NULL AND source_execution.state_format_name IS NOT NULL AND source_execution.state_format_version IS NOT NULL \
            AND (($3::BOOLEAN IS TRUE AND source_execution.execution_metadata->>'environment' IS NOT NULL) \
@@ -154,13 +156,14 @@ static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
 /// Remote statement (`$1` = sandbox id, `$2` = limit, `$3` = Direct substrate,
 /// `$4` = environment gate refuses, `$5` = storage URI, `$6` = snapshot id).
 static REMOTE: LazyLock<String> = LazyLock::new(|| {
+    let pins_stop_disk = sandbox_pins_stop_disk("s");
     let refusal = environment_refusal(
         "nss",
         "selected_snapshot.execution_metadata->>'environment'",
     );
     sql!(format!(
-        "WITH selected_snapshot AS (SELECT ssl.storage_connection_string AS storage_uri, COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata FROM sandboxes s JOIN snapshots sn ON sn.sandbox_id = s.id JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id WHERE s.id = $1 AND sn.id = $6 AND sn.state = 'ready' AND ssl.orphaned_at IS NULL AND ssl.storage_connection_string = $5 LIMIT 1) \
-         SELECT n.id, nd.node_api_endpoint, selected_snapshot.storage_uri, selected_snapshot.source_node_id, environment_gate.refusal AS environment_refusal \
+        "WITH selected_snapshot AS (SELECT ssl.storage_connection_string AS storage_uri, CASE WHEN s.current_local_artifact_kind = 'disk' THEN NULL ELSE COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) END AS source_node_id, sn.local_artifact_id AS expected_local_artifact_id, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata FROM sandboxes s JOIN snapshots sn ON sn.sandbox_id = s.id JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id WHERE s.id = $1 AND NOT {pins_stop_disk} AND sn.id = $6 AND sn.state = 'ready' AND ssl.orphaned_at IS NULL AND ssl.storage_connection_string = $5 LIMIT 1) \
+         SELECT n.id, nd.node_api_endpoint, selected_snapshot.storage_uri, selected_snapshot.source_node_id, selected_snapshot.expected_local_artifact_id, environment_gate.refusal AS environment_refusal \
          FROM selected_snapshot JOIN nodes n ON n.id IS DISTINCT FROM selected_snapshot.source_node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
          WHERE n.managed_by = $3 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
            AND (selected_snapshot.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND selected_snapshot.execution_metadata IS NOT NULL)) \
