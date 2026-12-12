@@ -32,15 +32,6 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # `.config/nextest.toml` and `common-ci.yml`.
 test:local --strategy=TestRunner=local
 test:local --test_arg=--include-ignored
-test:local --test_env=AWS_EC2_METADATA_DISABLED=true
-test:local --test_env=SPACE_CI_REQUIRE_TEST_PRIVILEGE
-test:local --test_env=SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS
-test:local --test_env=SPACE_TEST_BTRFS_DIR
-test:local --test_env=SPACE_NOCOW_TEST_BTRFS_DIR
-test:local --test_env=SPACE_NODEMGR_TEST_BTRFS_DIR
-test:local --test_env=SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR
-test:local --test_env=SPACE_TEST_DISK_TMPDIR
-test:local --test_env=DOCKER_HOST
 
 import %workspace%/tools/buildbuddy.bazelrc
 try-import %workspace%/.bazelrc.user

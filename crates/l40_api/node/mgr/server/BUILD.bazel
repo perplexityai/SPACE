@@ -517,6 +517,10 @@ space_rust_test(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    # encrypted_volume, device_backing, and cleanup_helpers mutate mount
+    # namespaces and shared btrfs mounts, so they cannot run concurrently in
+    # one libtest process.
+    args = ["--test-threads=1"],
     compile_data = [
         "src/fixtures/btrfs_send_v1.stream",
         "src/fixtures/guest_l2_ingress_nft_1_0_4.json",

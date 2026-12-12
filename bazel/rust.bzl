@@ -237,6 +237,16 @@ _PRIVILEGED_RBE_DEFAULT_ENV = {
     "SPACE_CI_REQUIRE_TEST_PRIVILEGE": "1",
 }
 
+_PRIVILEGED_BTRFS_ENV_INHERIT = [
+    "SPACE_CI_REQUIRE_TEST_PRIVILEGE",
+    "SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS",
+    "SPACE_TEST_BTRFS_DIR",
+    "SPACE_NOCOW_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR",
+    "SPACE_TEST_DISK_TMPDIR",
+]
+
 def _privileged_rbe_exec_properties(tags, existing):
     props = dict(
         _FIRECRACKER_DOCKER_EXEC_PROPERTIES if "requires-docker" in tags else _FIRECRACKER_EXEC_PROPERTIES,
@@ -251,6 +261,21 @@ def _privileged_rbe_env(existing):
         env.update(existing)
     return env
 
+def _merge_env_inherit(existing, extra):
+    merged = list(existing or [])
+    for var in extra:
+        if var not in merged:
+            merged.append(var)
+    return merged
+
+def _extra_env_inherit(tags):
+    extra = []
+    if "privileged-btrfs" in tags:
+        extra.extend(_PRIVILEGED_BTRFS_ENV_INHERIT)
+    if "requires-docker" in tags:
+        extra.append("DOCKER_HOST")
+    return extra
+
 def _with_include_ignored(args):
     updated = list(args or [])
     if "--include-ignored" not in updated:
@@ -259,6 +284,7 @@ def _with_include_ignored(args):
 
 def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
     tags = list(kwargs.get("tags") or [])
+    is_priv_btrfs = "privileged-btrfs" in tags
     raw_name = "_" + name + "_raw"
     wrapper_name = "_" + name + "_wrapper"
 
@@ -266,6 +292,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     raw_kwargs["tags"] = tags + ["manual"]
     raw_kwargs["visibility"] = ["//visibility:private"]
     raw_kwargs.pop("exec_properties", None)
+    raw_kwargs.pop("env_inherit", None)
     _space_rust_test(name = raw_name, **raw_kwargs)
 
     _sh_test(
@@ -279,6 +306,8 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
 
     services = []
     itest_env = _privileged_rbe_env(kwargs.get("env")) if is_priv_rbe else dict(kwargs.get("env") or {})
+    if is_priv_btrfs and "AWS_EC2_METADATA_DISABLED" not in itest_env:
+        itest_env["AWS_EC2_METADATA_DISABLED"] = "true"
     if needs_pg:
         services.append("//bazel/itest:postgres_setup")
         itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
@@ -304,6 +333,9 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
             tags,
             service_kwargs.get("exec_properties"),
         )
+    merged_env_inherit = _merge_env_inherit(kwargs.get("env_inherit"), _extra_env_inherit(tags))
+    if merged_env_inherit:
+        service_kwargs["env_inherit"] = merged_env_inherit
 
     _service_test(
         name = name,
@@ -399,12 +431,14 @@ def space_rust_test(name, **kwargs):
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
     is_priv_rbe = "privileged-rbe" in tags
+    is_priv_btrfs = "privileged-btrfs" in tags
     if needs_pg or needs_redis:
         _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
         return
     if is_priv_rbe and "private-cgroup-ns" in tags:
         _private_cgroup_ns_rust_test(name, **kwargs)
         return
+    extra_env_inherit = _extra_env_inherit(tags)
     if is_priv_rbe:
         rbe_kwargs = dict(kwargs)
         rbe_kwargs["args"] = _with_include_ignored(rbe_kwargs.get("args"))
@@ -413,7 +447,20 @@ def space_rust_test(name, **kwargs):
             tags,
             rbe_kwargs.get("exec_properties"),
         )
+        if extra_env_inherit:
+            rbe_kwargs["env_inherit"] = _merge_env_inherit(rbe_kwargs.get("env_inherit"), extra_env_inherit)
         _space_rust_test(name = name, **rbe_kwargs)
+        return
+    if is_priv_btrfs or extra_env_inherit:
+        local_kwargs = dict(kwargs)
+        if is_priv_btrfs:
+            local_env = dict(local_kwargs.get("env") or {})
+            if "AWS_EC2_METADATA_DISABLED" not in local_env:
+                local_env["AWS_EC2_METADATA_DISABLED"] = "true"
+            local_kwargs["env"] = _prefix_manifest_dir(local_env)
+        if extra_env_inherit:
+            local_kwargs["env_inherit"] = _merge_env_inherit(local_kwargs.get("env_inherit"), extra_env_inherit)
+        _space_rust_test(name = name, **local_kwargs)
         return
     _space_rust_test(name = name, **kwargs)
 
