@@ -1895,33 +1895,51 @@ pub(super) async fn publish_sandbox_states_with_census(
     .await?;
 
     if publishes_network_policy {
-        pplx_space_sandbox_teardown::observed_states::record_network_policy_authority(
-            &mut *conn, node_id, &rows_json,
-        )
-        .await
-        .map_err(|err| {
-            Status::internal(format!(
-                "update sandbox observed network policy authority: {err}"
-            ))
-        })?;
+        let accepted_id_set = accepted_ids.iter().copied().collect::<BTreeSet<_>>();
+        let accepted_row_refs = rows
+            .iter()
+            .filter(|row| accepted_id_set.contains(&row.sandbox_id))
+            .collect::<Vec<_>>();
+        if !accepted_row_refs.is_empty() {
+            let accepted_rows_json = serde_json::to_value(&accepted_row_refs).map_err(|error| {
+                Status::internal(format!(
+                    "serialize accepted published sandbox state: {error}"
+                ))
+            })?;
+            pplx_space_sandbox_teardown::observed_states::record_network_policy_authority(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!(
+                    "update sandbox observed network policy authority: {err}"
+                ))
+            })?;
 
-        observed_status::upsert_sandbox_network_policies(
-            &mut *conn,
-            node_id,
-            &rows_json,
-            FACET_NETWORK_POLICY,
-        )
-        .await
-        .map_err(|err| Status::internal(format!("upsert network policy facet status: {err}")))?;
+            observed_status::upsert_sandbox_network_policies(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+                FACET_NETWORK_POLICY,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("upsert network policy facet status: {err}"))
+            })?;
 
-        conditions::clear_sandbox_apply_failed(
-            &mut *conn,
-            node_id,
-            &rows_json,
-            FACET_NETWORK_POLICY,
-        )
-        .await
-        .map_err(|err| Status::internal(format!("clear network policy apply condition: {err}")))?;
+            conditions::clear_sandbox_apply_failed(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+                FACET_NETWORK_POLICY,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("clear network policy apply condition: {err}"))
+            })?;
+        }
     }
 
     publish_sandbox_snapshots_batch(conn, &accepted_ids, snapshot_rows).await?;

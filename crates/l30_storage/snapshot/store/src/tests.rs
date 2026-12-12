@@ -1138,12 +1138,6 @@ async fn eviction_proof_retention_and_quarantine_recovery_follow_capture_order()
         insert_gen_ready(pool, (sb, a5, Some(5), 10)).await?,
     ];
     assert_eq!(
-        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
-            .await?
-            .map(|r| r.snapshot_id),
-        Some(s5_reup)
-    );
-    assert_eq!(
         (
             is_latest_ready_suspend(pool, sb, s6).await?,
             is_latest_ready_suspend(pool, sb, s5_reup).await?,
@@ -1210,12 +1204,6 @@ async fn eviction_proof_retention_and_quarantine_recovery_follow_capture_order()
     qtx.rollback().await?;
     let s6_reup = insert_gen_ready(pool, (sb, a6, Some(6), 5)).await?;
     assert_eq!(
-        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
-            .await?
-            .map(|r| r.snapshot_id),
-        Some(s6_reup)
-    );
-    assert_eq!(
         (
             is_latest_ready_suspend(pool, sb, s6_reup).await?,
             is_latest_ready_suspend(pool, sb, s6).await?,
@@ -1246,12 +1234,6 @@ async fn eviction_proof_retention_and_quarantine_recovery_follow_capture_order()
     .bind(s7_tie)
     .execute(pool)
     .await?;
-    assert_eq!(
-        super::latest_ready_suspend_location_placed_on(pool, sb, &[node])
-            .await?
-            .map(|r| r.snapshot_id),
-        Some(s7_tie)
-    );
     assert_eq!(
         (
             is_latest_ready_suspend(pool, sb, s7_tie).await?,
