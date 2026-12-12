@@ -480,7 +480,7 @@ py_test(
     srcs = ["verify_main_ci_artifacts.py"],
     args = [
         "--artifact-ci-yml",
-        "$(rootpath //:.github/workflows/artifact-ci.yml)",
+        "$(rlocationpath //:.github/workflows/artifact-ci.yml)",
     ] + [
         arg
         for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
@@ -494,5 +494,8 @@ py_test(
         "//:.github/workflows/artifact-ci.yml",
     ],
     main = "verify_main_ci_artifacts.py",
-    deps = ["@pip//pyyaml"],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
 )

@@ -12,10 +12,6 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
 
 resolve_runfile() {
   local path="$1"
-  if [[ -e "${path}" ]]; then
-    printf '%s\n' "${path}"
-    return 0
-  fi
   local resolved
   resolved="$(rlocation "${path}")"
   if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then

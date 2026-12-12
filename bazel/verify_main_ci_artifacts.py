@@ -15,6 +15,26 @@ from pathlib import Path
 import sys
 
 import yaml
+from python.runfiles import Runfiles
+
+
+def resolve_runfile(rlocation_path: str) -> Path:
+    runfiles = Runfiles.Create()
+    if runfiles is None:
+        raise FileNotFoundError(
+            f"failed to initialize Bazel runfiles while resolving '{rlocation_path}'"
+        )
+    resolved = runfiles.Rlocation(rlocation_path)
+    if not resolved:
+        raise FileNotFoundError(
+            f"failed to resolve Bazel runfile '{rlocation_path}'"
+        )
+    path = Path(resolved)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"resolved Bazel runfile '{rlocation_path}' does not exist at '{path}'"
+        )
+    return path
 
 
 def parse_artifact_ci_features(artifact_ci: Path) -> set[str]:
@@ -48,12 +68,13 @@ def parse_artifact_ci_features(artifact_ci: Path) -> set[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifact-ci-yml", required=True, type=Path)
+    parser.add_argument("--artifact-ci-yml", required=True)
     parser.add_argument("--bazel-feature", action="append", default=[])
     parser.add_argument("--non-bazel-feature", action="append", default=[])
     args = parser.parse_args()
 
-    yaml_features = parse_artifact_ci_features(args.artifact_ci_yml)
+    artifact_ci_path = resolve_runfile(args.artifact_ci_yml)
+    yaml_features = parse_artifact_ci_features(artifact_ci_path)
     bazel_features = set(args.bazel_feature)
     non_bazel_features = set(args.non_bazel_feature)
 
