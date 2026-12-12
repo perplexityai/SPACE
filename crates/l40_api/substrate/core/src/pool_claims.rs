@@ -195,6 +195,11 @@ pub enum AdmittedPoolClaimLookup {
     /// pool's own cleanup collects it; until then a cold create under this ID
     /// would leave that pod with nothing to collect it, so the caller waits.
     ReleasePending,
+    /// The admitted slot is still held by this claim, but its pod or placement
+    /// could not be verified yet (for example, the pod reflector still shows a
+    /// pre-`Running` snapshot or a transient apiserver/catalog read failed).
+    /// The slot is kept claimed so the caller can retry the same adoption.
+    Transient,
 }
 
 pub struct PooledExecutionClaimAttempt {

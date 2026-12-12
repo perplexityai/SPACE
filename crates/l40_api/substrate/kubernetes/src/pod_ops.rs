@@ -51,8 +51,12 @@ use ensure_pod::restore_placement_sample;
 #[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
 pub(super) use read::{
-    LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, ReadinessFallback,
-    ReadinessPersistedState, ResolutionGetKind,
+    LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, PooledClaimPodObservation,
+    ReadinessFallback, ReadinessPersistedState, ResolutionGetKind,
+};
+#[cfg(test)]
+pub(crate) use read::{
+    pooled_claim_pod_cache_is_authoritative, pooled_claim_pod_reflector_lagging,
 };
 #[cfg(test)]
 use read::{

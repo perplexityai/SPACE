@@ -8,6 +8,12 @@ use crate::wait_ready::{
 
 mod node_placement;
 pub(crate) use node_placement::NodeLookupCoalescer;
+mod pooled_claim;
+pub(crate) use pooled_claim::PooledClaimPodObservation;
+#[cfg(test)]
+pub(crate) use pooled_claim::{
+    pooled_claim_pod_cache_is_authoritative, pooled_claim_pod_reflector_lagging,
+};
 
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
@@ -331,6 +337,7 @@ impl KubernetesSubstrate {
     /// Reads `pod_name` trusting the reflector cache only once the cached
     /// status is settled on a healthy watch, falling back to a bounded,
     /// coalesced `GET` on unsettled `Pending` entries or an unhealthy watch.
+    #[cfg(test)]
     pub(crate) async fn read_sandbox_pod_settled(
         &self,
         pod_name: &str,
