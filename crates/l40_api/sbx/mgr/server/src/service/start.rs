@@ -710,6 +710,22 @@ impl SandboxManagerService {
         }
     }
 
+    fn reject_oversized_declared_memory(&self, sandbox_id: &str) -> bool {
+        let attributes = pplx_space_cluster_id::process_cluster_id()
+            .map(|cluster_id| {
+                pplx_space_feature_flags::Attributes::from([(
+                    "cluster_id".to_owned(),
+                    cluster_id.as_str().to_owned().into(),
+                )])
+            })
+            .unwrap_or_default();
+        self.feature_flags.bool_value_with_attributes(
+            pplx_space_feature_flags::SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG,
+            sandbox_id,
+            attributes,
+        )
+    }
+
     pub(super) async fn resolve_sandbox_memory_policy_for_request(
         &self,
         requested_memory_mib: u32,
@@ -2303,6 +2319,24 @@ impl SandboxManagerService {
         let memory_policy =
             self.resolve_sandbox_memory_policy(requested_memory_mib, node_memory_policy);
         let mem_mib = memory_policy.effective_memory_mib;
+        if req.memory_declared
+            && req_memory_mib.is_some()
+            && mem_mib < requested_memory_mib
+            && self.reject_oversized_declared_memory(id)
+        {
+            tracing::info!(
+                sandbox_id = %id,
+                requested_memory_mib,
+                allowed_memory_mib = mem_mib,
+                "refused declared sandbox guest memory above node policy"
+            );
+            return Err(activation_cleanup.failure(
+                pplx_space_sbx_mgr_client::memory_policy_refusal_status(
+                    requested_memory_mib,
+                    mem_mib,
+                ),
+            ));
+        }
         // Like boot args, the balloon device exists only from a cold boot:
         // snapshots carry the device state they were taken with.
         let balloon = template_defaults

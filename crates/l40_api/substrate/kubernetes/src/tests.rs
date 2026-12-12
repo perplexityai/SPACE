@@ -10861,6 +10861,7 @@ mod kubernetes_tests {
             volume_encryption: false,
             node_pool: None,
             client_id: None,
+            memory_declared: false,
         };
         let executions = |sandbox_id| {
             let pool = pool.clone();

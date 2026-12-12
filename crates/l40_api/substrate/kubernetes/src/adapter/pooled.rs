@@ -33,6 +33,7 @@ pub(super) fn pooled_wake_request(
         sandbox_id: claim.sandbox_id.to_string(),
         blocking: true,
         start_context: Some(pplx_space_sbx_mgr_client::proto::WakeStartContext {
+            memory_declared: false,
             activation_auto_lifecycle: None,
             expected_execution_generation: None,
             operation_activation_attempt_id: None,

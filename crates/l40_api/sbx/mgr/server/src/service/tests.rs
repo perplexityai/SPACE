@@ -10135,6 +10135,7 @@ pub(crate) mod service_tests {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            memory_declared: false,
         }
     }
 
@@ -18695,6 +18696,7 @@ pub(crate) mod service_tests {
                     target_state,
                     vcpu: populated.then_some(0),
                     memory_mib: populated.then_some(512),
+                    memory_declared: populated,
                     suspend_restore_storage_uri: populated.then(|| "s3://bucket/checkpoint".into()),
                     suspend_restore_source_node: populated.then(|| "source-node".into()),
                     expected_local_artifact_id: populated
@@ -18709,6 +18711,7 @@ pub(crate) mod service_tests {
                         assert_eq!(request.sandbox_id, "sandbox-id");
                         assert_eq!(request.vcpu, start.vcpu);
                         assert_eq!(request.memory_mib, start.memory_mib);
+                        assert_eq!(request.memory_declared, start.memory_declared);
                         assert_eq!(request.blocking, timeout.is_some());
                         assert_eq!(request.ready_timeout_secs, timeout);
                         assert_eq!(
@@ -23514,6 +23517,7 @@ pub(crate) mod service_tests {
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
             route_identity: None,
+            memory_declared: false,
         };
         assert_eq!(
             SandboxStartPath::from_request(&req),
