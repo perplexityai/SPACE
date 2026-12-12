@@ -10,12 +10,14 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bazelbuild/rules_go/go/runfiles"
@@ -102,10 +105,18 @@ type kindPlugin struct {
 	mu sync.Mutex
 
 	// Optional test hooks; nil falls back to the real host implementations.
+	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
-	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) error
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) (bool, error)
+	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (string, error)
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
+}
+
+func (p *kindPlugin) lockCluster(clusterName string) (func(), error) {
+	if p.lockClusterFn != nil {
+		return p.lockClusterFn(clusterName)
+	}
+	return acquireClusterLock(clusterName)
 }
 
 func (p *kindPlugin) clusterExists(ctx context.Context, clusterName string) (bool, error) {
@@ -115,18 +126,18 @@ func (p *kindPlugin) clusterExists(ctx context.Context, clusterName string) (boo
 	return kindClusterExists(ctx, clusterName)
 }
 
-func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) error {
+func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (string, error) {
 	if p.loadImagesFn != nil {
 		return p.loadImagesFn(ctx, manifest)
 	}
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -223,6 +234,12 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			return nil, status.Errorf(codes.Internal, "writing dry-run kubeconfig: %v", err)
 		}
 	} else {
+		unlock, err := p.lockCluster(clusterName)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "acquiring cluster lock for %q: %v", clusterName, err)
+		}
+		defer unlock()
+
 		exists, err := p.clusterExists(ctx, clusterName)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "checking existing Kind clusters: %v", err)
@@ -235,10 +252,11 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 				clusterName,
 			)
 		}
-		if err := p.loadImages(ctx, manifest); err != nil {
+		loadedRustImageID, err := p.loadImages(ctx, manifest)
+		if err != nil {
 			return nil, status.Errorf(codes.Internal, "loading Bazel OCI service images: %v", err)
 		}
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID)
 		if err != nil {
 			if clusterTouched {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -342,6 +360,11 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 	}
 
 	if !state.DryRun && state.RepoRoot != "" && state.ClusterName != "" {
+		unlock, err := p.lockCluster(state.ClusterName)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "acquiring cluster lock for %q: %v", state.ClusterName, err)
+		}
+		defer unlock()
 		if err := p.teardown(ctx, state.RepoRoot, state.ClusterName, state.Kubeconfig); err != nil {
 			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v", state.ClusterName, err)
 		}
@@ -438,25 +461,88 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 	}, nil
 }
 
-func loadOCIImages(ctx context.Context, manifest *imagesManifest) error {
+const rustBuildKindTag = "space-rust-build-kind:local"
+
+// extractDockerTarballImageID reads manifest.json inside a Docker/OCI tarball
+// and returns the config digest formatted as "sha256:<hex>", which matches
+// Docker's `docker image inspect -f {{.Id}}` value for the loaded image.
+func extractDockerTarballImageID(tarPath string) (string, error) {
+	f, err := os.Open(tarPath)
+	if err != nil {
+		return "", fmt.Errorf("opening image tarball %s: %w", tarPath, err)
+	}
+	defer f.Close()
+
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading image tarball %s: %w", tarPath, err)
+		}
+		if filepath.Clean(hdr.Name) != "manifest.json" {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(tr, 4*1024*1024))
+		if err != nil {
+			return "", fmt.Errorf("reading manifest.json from %s: %w", tarPath, err)
+		}
+		var entries []struct {
+			Config string `json:"Config"`
+		}
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return "", fmt.Errorf("parsing manifest.json in %s: %w", tarPath, err)
+		}
+		if len(entries) == 0 || strings.TrimSpace(entries[0].Config) == "" {
+			return "", fmt.Errorf("manifest.json in %s has no Config entry", tarPath)
+		}
+		cfg := strings.TrimSpace(entries[0].Config)
+		hexDigest := strings.TrimSuffix(filepath.Base(cfg), ".json")
+		if len(hexDigest) != 64 {
+			return "", fmt.Errorf("unexpected Config digest %q in %s manifest.json", cfg, tarPath)
+		}
+		for _, ch := range hexDigest {
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+				return "", fmt.Errorf("non-hex Config digest %q in %s manifest.json", cfg, tarPath)
+			}
+		}
+		return "sha256:" + strings.ToLower(hexDigest), nil
+	}
+	return "", fmt.Errorf("manifest.json not found in %s", tarPath)
+}
+
+func loadOCIImages(ctx context.Context, manifest *imagesManifest) (string, error) {
 	if manifest == nil || len(manifest.Images) == 0 {
-		return nil
+		return "", nil
 	}
 	rf, err := runfiles.New()
 	if err != nil {
-		return fmt.Errorf("initializing Bazel runfiles: %w", err)
+		return "", fmt.Errorf("initializing Bazel runfiles: %w", err)
 	}
+	var loadedRustImageID string
 	for _, img := range manifest.Images {
 		tarPath, err := rf.Rlocation(img.Rlocation)
 		if err != nil {
-			return fmt.Errorf("resolving runfile %q for %s: %w", img.Rlocation, img.Tag, err)
+			return "", fmt.Errorf("resolving runfile %q for %s: %w", img.Rlocation, img.Tag, err)
+		}
+		var expectedID string
+		if img.Tag == rustBuildKindTag {
+			expectedID, err = extractDockerTarballImageID(tarPath)
+			if err != nil {
+				return "", fmt.Errorf("extracting expected image ID for %s: %w", img.Tag, err)
+			}
 		}
 		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+		}
+		if expectedID != "" {
+			loadedRustImageID = expectedID
 		}
 	}
-	return nil
+	return loadedRustImageID, nil
 }
 
 type provisionConfig struct {
@@ -529,14 +615,22 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot string) (string, string, error) {
-	idOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", "space-rust-build-kind:local").Output()
+func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot, expectedRustImageID string) (string, string, error) {
+	idOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", rustBuildKindTag).Output()
 	if err != nil {
-		return "", "", fmt.Errorf("inspecting space-rust-build-kind:local image ID: %w", err)
+		return "", "", fmt.Errorf("inspecting %s image ID: %w", rustBuildKindTag, err)
 	}
 	imageID := strings.TrimSpace(string(idOut))
 	if imageID == "" {
-		return "", "", errors.New("docker image inspect returned empty ID for space-rust-build-kind:local")
+		return "", "", fmt.Errorf("docker image inspect returned empty ID for %s", rustBuildKindTag)
+	}
+	if expectedRustImageID != "" && imageID != expectedRustImageID {
+		return "", "", fmt.Errorf(
+			"%s image ID mismatch: Docker tag resolved to %s, expected Bazel-loaded %s",
+			rustBuildKindTag,
+			imageID,
+			expectedRustImageID,
+		)
 	}
 
 	shaOut, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD").Output()
@@ -550,12 +644,38 @@ func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot string) (string, s
 	return imageID, gitSHA, nil
 }
 
-func provisionLogPath(clusterName string) string {
-	dir := filepath.Join(os.TempDir(), "space-kind")
+func kindStateDir() string {
 	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
-		dir = filepath.Join(home, ".space-devbox", "kind")
+		return filepath.Join(home, ".space-devbox", "kind")
 	}
-	return filepath.Join(dir, fmt.Sprintf("plugin-provision-%s.log", clusterName))
+	return filepath.Join(os.TempDir(), "space-kind")
+}
+
+func provisionLogPath(clusterName string) string {
+	return filepath.Join(kindStateDir(), fmt.Sprintf("plugin-provision-%s.log", clusterName))
+}
+
+// acquireClusterLock takes a cross-process advisory flock scoped to clusterName
+// so concurrent plugin invocations cannot race between checking cluster absence
+// and creating or rolling back the Kind cluster.
+func acquireClusterLock(clusterName string) (func(), error) {
+	dir := kindStateDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating cluster lock directory %s: %w", dir, err)
+	}
+	lockPath := filepath.Join(dir, fmt.Sprintf("cluster-%s.lock", sanitizeFileToken(clusterName)))
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("opening cluster lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("locking %s: %w", lockPath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func readFileTail(path string, maxBytes int64) string {
@@ -589,10 +709,10 @@ func isClusterCreatingStep(argv []string) bool {
 
 func provisionKindCluster(
 	ctx context.Context,
-	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string,
+	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID string,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
 ) (bool, error) {
-	rustImageID, rustSHA, err := inspectPrebuiltRustHandoff(ctx, repoRoot)
+	rustImageID, rustSHA, err := inspectPrebuiltRustHandoff(ctx, repoRoot, loadedRustImageID)
 	if err != nil {
 		return false, err
 	}

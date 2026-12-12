@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
@@ -185,15 +187,16 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 	provisionCalled := false
 	teardownCalled := false
 	p := &kindPlugin{
+		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) {
 			clusterExistsCalled = true
 			return true, nil
 		},
-		loadImagesFn: func(context.Context, *imagesManifest) error {
+		loadImagesFn: func(context.Context, *imagesManifest) (string, error) {
 			loadCalled = true
-			return nil
+			return "", nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -239,9 +242,10 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	var teardownCluster string
 
 	p := &kindPlugin{
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
-		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
+		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:abc", nil },
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -293,14 +297,15 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 	provisionCalled := false
 	teardownCalled := false
 	p := &kindPlugin{
+		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) {
 			return false, errors.New("docker daemon unavailable")
 		},
-		loadImagesFn: func(context.Context, *imagesManifest) error {
+		loadImagesFn: func(context.Context, *imagesManifest) (string, error) {
 			loadCalled = true
-			return nil
+			return "", nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -354,12 +359,15 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	var observedKubeconfigDir string
+	var observedRustImageID string
 	teardownCalled := false
 	p := &kindPlugin{
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
-		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath string) (bool, error) {
+		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:loaded", nil },
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID string) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
+			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
 		},
 		teardownFn: func(context.Context, string, string, string) error {
@@ -391,6 +399,9 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	if observedKubeconfigDir == "" {
 		t.Fatal("expected provisionFn to receive a private kubeconfig path")
 	}
+	if observedRustImageID != "sha256:loaded" {
+		t.Fatalf("expected loaded rust image ID to propagate to provisionFn, got %q", observedRustImageID)
+	}
 	if _, statErr := os.Stat(observedKubeconfigDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
 	}
@@ -404,4 +415,85 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/up.sh"}) {
 		t.Fatal("up.sh must be treated as a cluster-creating step")
 	}
+}
+
+func writeTestTar(t *testing.T, files map[string]string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "image.tar")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create tar: %v", err)
+	}
+	tw := tar.NewWriter(f)
+	for name, body := range files {
+		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header: %v", err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("write tar body: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close tar file: %v", err)
+	}
+	return path
+}
+
+func TestExtractDockerTarballImageID(t *testing.T) {
+	hexDigest := strings.Repeat("a1", 32)
+	want := "sha256:" + hexDigest
+
+	dockerSaveTar := writeTestTar(t, map[string]string{
+		"manifest.json": `[{"Config":"` + hexDigest + `.json","RepoTags":["space-rust-build-kind:local"]}]`,
+	})
+	got, err := extractDockerTarballImageID(dockerSaveTar)
+	if err != nil || got != want {
+		t.Fatalf("docker save format: got (%q, %v), want (%q, nil)", got, err, want)
+	}
+
+	ociTar := writeTestTar(t, map[string]string{
+		"manifest.json": `[{"Config":"blobs/sha256/` + strings.ToUpper(hexDigest) + `","RepoTags":["space-rust-build-kind:local"]}]`,
+	})
+	got, err = extractDockerTarballImageID(ociTar)
+	if err != nil || got != want {
+		t.Fatalf("oci blobs format: got (%q, %v), want (%q, nil)", got, err, want)
+	}
+
+	badTar := writeTestTar(t, map[string]string{"other.txt": "hello"})
+	if _, err := extractDockerTarballImageID(badTar); err == nil {
+		t.Fatal("expected error when manifest.json is missing")
+	}
+}
+
+func TestAcquireClusterLockSerializesAccess(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	unlock, err := acquireClusterLock("space-lock-test")
+	if err != nil {
+		t.Fatalf("acquireClusterLock failed: %v", err)
+	}
+
+	lockPath := filepath.Join(kindStateDir(), "cluster-space-lock-test.lock")
+	probe, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		unlock()
+		t.Fatalf("open lockfile for probe: %v", err)
+	}
+	defer probe.Close()
+
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		unlock()
+		t.Fatalf("expected EWOULDBLOCK while cluster lock is held, got %v", err)
+	}
+
+	unlock()
+
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("expected lock to be acquirable after unlock, got %v", err)
+	}
+	_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
 }

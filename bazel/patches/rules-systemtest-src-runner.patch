@@ -1,11 +1,12 @@
 diff -ruN a/runner/pkg/runner/BUILD.bazel b/runner/pkg/runner/BUILD.bazel
 --- a/runner/pkg/runner/BUILD.bazel	2026-12-12 03:11:23.576533548 +0000
 +++ b/runner/pkg/runner/BUILD.bazel	2026-12-12 03:51:12.334110597 +0000
-@@ -17,7 +17,7 @@
+@@ -17,7 +17,8 @@
          "run.go",
      ],
      importpath = "github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner",
 -    visibility = ["//runner:__subpackages__"],
++    # Weakened Safeguards Are Justified: exported so //bazel/systemtest/runner can embed the upstream runner package.
 +    visibility = ["//visibility:public"],
      deps = [
          "//proto:systemtest_go_proto",
