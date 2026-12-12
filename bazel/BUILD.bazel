@@ -320,19 +320,31 @@ alias(
         ":linux_aarch64": "@cargo_deny_linux_aarch64//:cargo-deny",
         ":darwin_arm64": "@cargo_deny_darwin_arm64//:cargo-deny",
         ":darwin_x86_64": "@cargo_deny_darwin_x86_64//:cargo-deny",
+        "//conditions:default": "@cargo_deny_linux_x86_64//:cargo-deny",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
 
 alias(
     name = "cargo_vet_bin",
-    actual = select(
-        {
-            ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",
-            ":darwin_arm64": "@cargo_vet_darwin_arm64//:cargo-vet",
-            ":darwin_x86_64": "@cargo_vet_darwin_x86_64//:cargo-vet",
-        },
-        no_match_error = "Upstream cargo-vet v0.10.5 publishes prebuilt binaries only for linux/x86_64, darwin/arm64, and darwin/x86_64.",
-    ),
+    actual = select({
+        ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",
+        ":darwin_arm64": "@cargo_vet_darwin_arm64//:cargo-vet",
+        ":darwin_x86_64": "@cargo_vet_darwin_x86_64//:cargo-vet",
+        "//conditions:default": "@cargo_vet_linux_x86_64//:cargo-vet",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 cargo_deny_test(

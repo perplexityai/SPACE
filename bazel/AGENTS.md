@@ -43,7 +43,9 @@ This file defines repository-wide contracts for Bazel rules, `BUILD.bazel` files
 ## Hermeticity, cache correctness, and RBE
 
 - **Hermetic and RBE-first**: Default to hermetic, reproducible actions and
-  remote Linux execution (`--config=ci`).
+  remote Linux execution. Locally, `--config=ci` applies only the CI test tag
+  filters; remote execution and remote caching are supplied by
+  `tools/ci/bazel.sh` (`--config=bb-workflow` with `BB_RO_KEY` / `BB_RW_KEY`).
 - **No host leakage**: Never depend on host tools (`PATH`, `/usr/...`, `/opt/...`,
   `$HOME`), `use_default_shell_env = True`, `env_inherit`, or unset
   `--action_env` flags that inherit client environment state. Never write
