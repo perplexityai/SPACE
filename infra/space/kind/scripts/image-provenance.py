@@ -344,6 +344,44 @@ def build(args: argparse.Namespace) -> int:
     return 0
 
 
+def import_prebuilt(args: argparse.Namespace) -> int:
+    """Verify a preloaded OCI image, tag it for Tilt, and record provenance."""
+    actual_build = run([
+        "docker", "image", "inspect",
+        "--format", '{{index .Config.Labels "space.pplx.net/kind-rust-build"}}',
+        args.source,
+    ]).strip()
+    if actual_build != args.rust_build:
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} has rust-build "
+            f"label {actual_build!r}, expected {args.rust_build!r}"
+        )
+    run(["docker", "tag", args.source, args.target])
+    image_id, config = image_digests(args.target)
+    commit = checkout_commit() or "unknown"
+    if commit == "unknown":
+        identity, clean = commit, False
+    else:
+        snap = snapshot()
+        clean = snap.endswith(":clean:idle")
+        identity = commit if clean else f"{commit}-dirty-{hex_digest(config)[:12]}"
+    record = {
+        "image": args.image,
+        "ref": args.target,
+        "image_id": image_id,
+        "config_digest": config,
+        "content": config,
+        "identity": identity,
+        "commit": commit,
+        "certified_clean": clean,
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if args.cluster:
+        write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
+    log(f"{args.image}: prebuilt {identity} ({hex_digest(image_id)[:12]})")
+    return 0
+
+
 # ── check ─────────────────────────────────────────────────────────────────────
 
 
@@ -584,6 +622,12 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--revision-label", action="store_true",
                               help="set the revision label; for a Dockerfile that sets none")
     build_parser.add_argument("command", nargs=argparse.REMAINDER)
+    import_parser = sub.add_parser("import")
+    import_parser.add_argument("--cluster")
+    import_parser.add_argument("--image", required=True)
+    import_parser.add_argument("--source", required=True)
+    import_parser.add_argument("--target", required=True)
+    import_parser.add_argument("--rust-build", required=True)
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--cluster", required=True)
     check_parser.add_argument("--output", required=True)
@@ -593,6 +637,8 @@ def main(argv: list[str] | None = None) -> int:
             # Outside Git, a token `build` ignores, as it ignores the commit.
             print(snapshot() if checkout_commit() else "unknown")
             return 0
+        if args.action == "import":
+            return import_prebuilt(args)
         return build(args) if args.action == "build" else check(args)
     except subprocess.CalledProcessError as error:
         log(f"ERROR: {' '.join(error.cmd[:6])} failed: {(error.stderr or '').strip()}")

@@ -298,14 +298,10 @@ PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") =
 def rust_runtime_image(name, dockerfile, runtime_deps):
     if PREBUILT_SERVICE_IMAGES:
         cmd = (
-            'actual="$(docker image inspect --format ' +
-            "'{{index .Config.Labels \"space.pplx.net/kind-rust-build\"}}' " +
-            '{name}:local 2>/dev/null || true)"; ' +
-            'test "$actual" = "{rust_build}" || {{ ' +
-            'echo "prebuilt image {name}:local missing or label mismatch ' +
-            '(got=$actual want={rust_build})" >&2; exit 1; }}; ' +
-            'docker tag {name}:local "$SPACE_BUILD_REF"'
-        ).format(name = name, rust_build = RUST_BUILD)
+            "python3 infra/space/kind/scripts/image-provenance.py import " +
+            "--cluster {cluster} --image {name} --source {name}:local " +
+            '--target "$SPACE_BUILD_REF" --rust-build {rust_build}'
+        ).format(cluster = KIND_CLUSTER, name = name, rust_build = RUST_BUILD)
     else:
         cmd = " && ".join([
             BUILD_INPUTS_SNAPSHOT,

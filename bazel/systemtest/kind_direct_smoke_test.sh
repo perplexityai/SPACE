@@ -80,7 +80,7 @@ if [[ "${smoke_rc}" -ne 0 ]]; then
   if [[ -f "infra/space/kind/scripts/collect-failure-telemetry.py" ]]; then
     python3 infra/space/kind/scripts/collect-failure-telemetry.py \
       --out "${log_dir}/kind-node-diagnostics/telemetry" \
-      --smoke-log "${smoke_log}" || true
+      --log "${smoke_log}" || true
   fi
   exit "${smoke_rc}"
 fi

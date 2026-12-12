@@ -4,10 +4,70 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
 )
+
+func TestBuildProvisionAndTeardownPlans(t *testing.T) {
+	steps, env, err := buildProvisionPlan(provisionConfig{
+		ClusterName:         "space-ci",
+		Substrate:           "direct",
+		RustBuild:           "release",
+		StorageCreds:        "static",
+		TelemetryMode:       "otel",
+		ObsLayout:           "ci",
+		BootstrapTimeout:    "1800",
+		PrebuiltRustImageID: "sha256:deadbeef",
+		PrebuiltRustSHA:     "0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatalf("buildProvisionPlan failed: %v", err)
+	}
+
+	wantSteps := [][]string{
+		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
+		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
+		{"bash", "infra/space/kind/scripts/up.sh"},
+	}
+	if !reflect.DeepEqual(steps, wantSteps) {
+		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
+	}
+
+	wantEnv := map[string]string{
+		"SPACE_KIND_CLUSTER":                 "space-ci",
+		"SPACE_KIND_SUBSTRATE":               "direct",
+		"SPACE_KIND_RUST_BUILD":              "release",
+		"SPACE_KIND_STORAGE_CREDENTIALS":     "static",
+		"SPACE_BOOTSTRAP_TIMEOUT":            "1800",
+		"SPACE_KIND_TELEMETRY_MODE":          "otel",
+		"SPACE_KIND_OBSERVABILITY_LAYOUT":    "ci",
+		"SPACE_KIND_RUST_ARTIFACTS":          "prebuilt",
+		"SPACE_KIND_PREBUILT_RUST_IMAGE_ID":  "sha256:deadbeef",
+		"SPACE_KIND_PREBUILT_RUST_SHA":       "0123456789abcdef",
+		"SPACE_KIND_PREBUILT_SERVICE_IMAGES": "1",
+	}
+	if !reflect.DeepEqual(env, wantEnv) {
+		t.Fatalf("env = %#v, want %#v", env, wantEnv)
+	}
+
+	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustSHA: "abc"}); err == nil {
+		t.Fatal("expected error when PrebuiltRustImageID is empty")
+	}
+	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustImageID: "sha256:1"}); err == nil {
+		t.Fatal("expected error when PrebuiltRustSHA is empty")
+	}
+
+	tdArgv, tdEnv := buildTeardownPlan("/repo", "space-ci")
+	wantTDArgv := []string{"bash", "/repo/infra/space/kind/scripts/teardown.sh"}
+	if !reflect.DeepEqual(tdArgv, wantTDArgv) {
+		t.Fatalf("teardown argv = %#v, want %#v", tdArgv, wantTDArgv)
+	}
+	if !reflect.DeepEqual(tdEnv, map[string]string{"SPACE_KIND_CLUSTER": "space-ci"}) {
+		t.Fatalf("teardown env = %#v", tdEnv)
+	}
+}
 
 func TestKindPluginDryRunLifecycle(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "1")

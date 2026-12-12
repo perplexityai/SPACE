@@ -256,15 +256,10 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 	}
 
 	if !state.DryRun && state.RepoRoot != "" && state.ClusterName != "" {
-		cmd := exec.CommandContext(
-			ctx,
-			"bash",
-			filepath.Join(state.RepoRoot, "infra/space/kind/scripts/teardown.sh"),
-			"--cluster", state.ClusterName,
-			"--delete-cluster",
-			"--force",
-		)
+		argv, extraEnv := buildTeardownPlan(state.RepoRoot, state.ClusterName)
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = state.RepoRoot
+		cmd.Env = mergeEnv(os.Environ(), extraEnv)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return nil, status.Errorf(codes.Internal, "tearing down Kind cluster %q: %v\n%s", state.ClusterName, err, string(out))
 		}
@@ -365,30 +360,121 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) error {
 	return nil
 }
 
+type provisionConfig struct {
+	ClusterName         string
+	Substrate           string
+	RustBuild           string
+	StorageCreds        string
+	TelemetryMode       string
+	ObsLayout           string
+	BootstrapTimeout    string
+	PrebuiltRustImageID string
+	PrebuiltRustSHA     string
+}
+
+func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, error) {
+	if strings.TrimSpace(cfg.PrebuiltRustImageID) == "" {
+		return nil, nil, errors.New("SPACE_KIND_PREBUILT_RUST_IMAGE_ID must be populated from the loaded space-rust-build-kind:local image")
+	}
+	if strings.TrimSpace(cfg.PrebuiltRustSHA) == "" {
+		return nil, nil, errors.New("SPACE_KIND_PREBUILT_RUST_SHA must be populated from the SPACE repository HEAD")
+	}
+	timeout := cfg.BootstrapTimeout
+	if timeout == "" {
+		timeout = "1800"
+	}
+	env := map[string]string{
+		"SPACE_KIND_CLUSTER":                 cfg.ClusterName,
+		"SPACE_KIND_SUBSTRATE":               cfg.Substrate,
+		"SPACE_KIND_RUST_BUILD":              cfg.RustBuild,
+		"SPACE_KIND_STORAGE_CREDENTIALS":     cfg.StorageCreds,
+		"SPACE_BOOTSTRAP_TIMEOUT":            timeout,
+		"SPACE_KIND_TELEMETRY_MODE":          cfg.TelemetryMode,
+		"SPACE_KIND_OBSERVABILITY_LAYOUT":    cfg.ObsLayout,
+		"SPACE_KIND_RUST_ARTIFACTS":          "prebuilt",
+		"SPACE_KIND_PREBUILT_RUST_IMAGE_ID":  cfg.PrebuiltRustImageID,
+		"SPACE_KIND_PREBUILT_RUST_SHA":       cfg.PrebuiltRustSHA,
+		"SPACE_KIND_PREBUILT_SERVICE_IMAGES": "1",
+	}
+	steps := [][]string{
+		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
+		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
+		{"bash", "infra/space/kind/scripts/up.sh"},
+	}
+	return steps, env, nil
+}
+
+func buildTeardownPlan(repoRoot, clusterName string) ([]string, map[string]string) {
+	return []string{
+			"bash",
+			filepath.Join(repoRoot, "infra/space/kind/scripts/teardown.sh"),
+		}, map[string]string{
+			"SPACE_KIND_CLUSTER": clusterName,
+		}
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, replaced := overrides[k]; replaced {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot string) (string, string, error) {
+	idOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", "space-rust-build-kind:local").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("inspecting space-rust-build-kind:local image ID: %w", err)
+	}
+	imageID := strings.TrimSpace(string(idOut))
+	if imageID == "" {
+		return "", "", errors.New("docker image inspect returned empty ID for space-rust-build-kind:local")
+	}
+
+	shaOut, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("resolving git HEAD SHA in %s: %w", repoRoot, err)
+	}
+	gitSHA := strings.TrimSpace(string(shaOut))
+	if gitSHA == "" {
+		return "", "", errors.New("git rev-parse HEAD returned empty SHA")
+	}
+	return imageID, gitSHA, nil
+}
+
 func provisionKindCluster(
 	ctx context.Context,
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string,
 ) error {
-	env := append(
-		os.Environ(),
-		"SPACE_KIND_RUST_ARTIFACTS=prebuilt",
-		"SPACE_KIND_PREBUILT_SERVICE_IMAGES=1",
-		"SPACE_KIND_TELEMETRY_MODE="+telemetryMode,
-		"SPACE_KIND_OBSERVABILITY_LAYOUT="+obsLayout,
-	)
-
-	steps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
-		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--cluster", clusterName, "--observability"},
-		{
-			"bash", "infra/space/kind/scripts/up.sh",
-			"--cluster", clusterName,
-			"--substrate", substrate,
-			"--rust-build", rustBuild,
-			"--storage-credentials", storageCreds,
-			"--timeout", "1800",
-		},
+	rustImageID, rustSHA, err := inspectPrebuiltRustHandoff(ctx, repoRoot)
+	if err != nil {
+		return err
 	}
+
+	steps, extraEnv, err := buildProvisionPlan(provisionConfig{
+		ClusterName:         clusterName,
+		Substrate:           substrate,
+		RustBuild:           rustBuild,
+		StorageCreds:        storageCreds,
+		TelemetryMode:       telemetryMode,
+		ObsLayout:           obsLayout,
+		BootstrapTimeout:    "1800",
+		PrebuiltRustImageID: rustImageID,
+		PrebuiltRustSHA:     rustSHA,
+	})
+	if err != nil {
+		return err
+	}
+	env := mergeEnv(os.Environ(), extraEnv)
 
 	for _, argv := range steps {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)

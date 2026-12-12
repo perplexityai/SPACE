@@ -30,13 +30,11 @@ jobs:
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-      # ungated on PRs so shadow runs pull cached RBE artifacts without write access.
+      # ungated on this shadow workflow so runs pull cached RBE artifacts without write access.
       BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
-      BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && '0' || '1' }}
+      BB_READ_ONLY: "1"
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
