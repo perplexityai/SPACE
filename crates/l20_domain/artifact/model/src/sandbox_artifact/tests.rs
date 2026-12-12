@@ -120,3 +120,55 @@ fn legacy_metadata_extensions_remain_readable_but_new_schema_is_strict() {
         );
     }
 }
+
+/// A schema 4 reader that predates `guest_vcpu` refuses it, so the field must
+/// stay out of guest-image files while schema 2 files carry it.
+#[test]
+fn guest_vcpu_is_recorded_only_where_older_readers_tolerate_it() {
+    use pplx_space_execution_spec::guest_image::{
+        GuestAgent, GuestDiskLayout, GuestImageContract, GuestNetwork, GuestReadiness,
+    };
+    let vcpus = |count| Some(VcpuCount::try_from_u32(count).unwrap());
+    let legacy = SandboxArtifactMetadata::new(
+        SandboxId::new(),
+        ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+        TemplateName::parse("seed").unwrap(),
+        None,
+    )
+    .with_cpu_budget(vcpus(8));
+    let image = GuestImageContract::new(
+        GuestDiskLayout::OpaqueRawDisk,
+        GuestReadiness::TcpService {
+            port: std::num::NonZeroU16::new(3389).unwrap(),
+        },
+        GuestNetwork::SlotDhcpV1,
+        GuestAgent::Absent,
+    )
+    .unwrap();
+    let guest_image = legacy.clone().with_guest_image(image);
+
+    let mut restored = legacy.clone();
+    restored.record_guest_vcpu(vcpus(2));
+    let parsed: SandboxArtifactMetadata =
+        serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+    assert_eq!(parsed.effective_guest_vcpu(), vcpus(2));
+
+    let mut same_budget = legacy;
+    same_budget.record_guest_vcpu(vcpus(8));
+    assert!(
+        serde_json::to_value(&same_budget)
+            .unwrap()
+            .get("guest_vcpu")
+            .is_none()
+    );
+
+    let mut strict = guest_image;
+    strict.record_guest_vcpu(vcpus(2));
+    assert!(
+        serde_json::to_value(&strict)
+            .unwrap()
+            .get("guest_vcpu")
+            .is_none()
+    );
+    assert_eq!(strict.effective_guest_vcpu(), vcpus(8));
+}

@@ -220,8 +220,14 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) guest_ip: &'a str,
     pub(super) guest_gateway: &'a str,
     pub(super) namespace: &'a str,
+    /// The VM's CPU budget.
     pub(super) vcpu: Option<u32>,
+    /// The VM cgroup memory limit.
     pub(super) memory_mib: u32,
+    /// The vCPUs the guest runs with; a restore keeps the snapshot's.
+    pub(super) guest_vcpu: Option<u32>,
+    /// The guest RAM the VM was given.
+    pub(super) guest_memory_mib: Option<u32>,
     pub(super) has_netns_path: bool,
     pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     pub(super) execution_generation: Option<i64>,
@@ -283,6 +289,7 @@ pub(super) fn emit_runtime_activated_event(event: RuntimeActivatedEvent<'_>) {
     if let Some(vcpu) = event.vcpu {
         details = details.vcpu(vcpu.to_string());
     }
+    details = details.effective_shape(event.guest_vcpu, event.guest_memory_mib);
     if let Some(execution_generation) = event.execution_generation {
         details = details.execution_generation(execution_generation.to_string());
     }
@@ -625,6 +632,9 @@ pub(super) fn create_response_for_existing_sandbox(
         route_identity: has_process
             .then(|| space_api_route_identity_to_wire(&existing.space_api_route_identity))
             .flatten(),
+        effective_shape: has_process
+            .then(|| super::tail_support::recorded_effective_shape(&existing.id))
+            .flatten(),
     }
 }
 
@@ -671,6 +681,7 @@ pub(super) fn checkpoint_start_response_for_live_runtime(
         log_path: format!("{RUN_DIR}/{}/fc.log", existing.id),
         vsock_uds_path,
         route_identity: space_api_route_identity_to_wire(&existing.space_api_route_identity),
+        effective_shape: super::tail_support::recorded_effective_shape(&existing.id),
     })
 }
 

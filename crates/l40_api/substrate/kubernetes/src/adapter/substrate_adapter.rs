@@ -508,7 +508,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 .emit_with(sandbox_template_event_details(
                     &sandbox,
                     restore_storage_uri,
-                    details,
+                    wake_outcome.effective_shape.record(details),
                 ));
             };
             if wake_outcome.dispatch.was_dispatched() && wake_outcome.landed {

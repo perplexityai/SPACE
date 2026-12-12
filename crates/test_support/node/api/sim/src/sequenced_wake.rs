@@ -122,6 +122,7 @@ impl WorkerApiInternal for SequencedWakeWorker {
                             })
                     })
                     .flatten(),
+                effective_shape: None,
             },
         ))
     }
