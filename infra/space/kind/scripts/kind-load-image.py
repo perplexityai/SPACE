@@ -41,8 +41,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -64,19 +66,72 @@ def hex_digest(value: str) -> str:
     return value.rsplit("@", 1)[-1].removeprefix("sha256:")
 
 
+def config_digest_from_docker_save(ref: str) -> str:
+    """Read the image config digest from `docker save`'s manifest.json."""
+    proc = subprocess.Popen(
+        ["docker", "save", ref],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    config_ref = ""
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.name.lstrip("./") == "manifest.json":
+                    extracted = archive.extractfile(member)
+                    if extracted is not None:
+                        entries = json.loads(extracted.read().decode("utf-8"))
+                        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                            config_ref = str(entries[0].get("Config") or "")
+                    break
+    except (tarfile.TarError, json.JSONDecodeError, OSError):
+        pass
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    digest = Path(config_ref).name.removesuffix(".json")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        detail = f": {stderr_text}" if stderr_text else ""
+        raise SystemExit(
+            f"kind-load: could not determine config digest for {ref} from docker save "
+            f"(Config={config_ref!r}){detail}"
+        )
+    return f"sha256:{digest}"
+
+
 def resolve(ref: str) -> tuple[str, str]:
     """(image ID, config digest) of a local image, from one read of `ref`.
 
     The config digest is what the nodes' CRI names the image by. On Docker's
     containerd image store the image ID is the manifest digest and the config
-    digest is its descriptor's annotation; on the graph-driver store the
-    image ID is the config digest.
+    digest is its descriptor's annotation (or read from `docker save`'s
+    manifest.json for `docker load`ed images that omit the annotation); on the
+    graph-driver store the image ID is the config digest.
     """
     image = json.loads(run(["docker", "image", "inspect", ref]))[0]
     descriptor = image.get("Descriptor") or {}
     if descriptor.get("mediaType", "").endswith("index.v1+json"):
         raise SystemExit(f"kind-load: {ref} is an image index; build it with --provenance=false")
-    return image["Id"], (descriptor.get("annotations") or {}).get("config.digest") or image["Id"]
+    annotations = descriptor.get("annotations") or {}
+    if annotations.get("config.digest"):
+        config = annotations["config.digest"]
+    elif descriptor:
+        config = config_digest_from_docker_save(ref)
+    else:
+        config = image["Id"]
+    return image["Id"], config
 
 
 def content_ref(image: str, config: str) -> str:

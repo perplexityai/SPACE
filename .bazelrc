@@ -7,12 +7,12 @@ common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
 common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 
 # Default shadow CI test filter: exclude tests requiring a host btrfs
-# filesystem, host gateway-traffic netns/nftables, or external host tools, while
-# keeping every target visible to `bazel build //...` without `manual` tags.
-# Postgres/Redis tests run hermetically via `rules_itest` (`//bazel/itest`), and
-# non-btrfs privileged Rust tests (`privileged-rbe`) run on BuildBuddy
-# Firecracker RBE microVMs directly in `bazel test --config=ci //...`.
-test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic
+# filesystem, host gateway-traffic netns/nftables, KVM/Kind, or external host
+# tools, while keeping every target visible to `bazel build //...` without
+# `manual` tags. Postgres/Redis tests run hermetically via `rules_itest`
+# (`//bazel/itest`), and non-btrfs privileged Rust tests (`privileged-rbe`) run
+# on BuildBuddy Firecracker RBE microVMs directly in `bazel test --config=ci //...`.
+test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct
 
 # Run Clippy automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -27,6 +27,22 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 # OCI image metadata without busting normal or shadow CI caches.
 build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
+
+# Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
+# (`[profile.release]` in `Cargo.toml`: opt-level 3, thin LTO, stripped
+# symbols). Required for Kind smoke so Rust service binaries fit within Kind's
+# container memory limits (e.g. 256Mi on space-cluster-controller) and the
+# Firecracker guest rootfs instead of shipping unoptimized fastbuild binaries.
+build:kind-release --compilation_mode=opt
+build:kind-release --@rules_rust//rust/settings:lto=thin
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
+# Bazel-native Kind Direct-substrate systemtest lane: builds optimized OCI
+# service images and Rust artifacts on RBE, then runs the `rules_systemtest`
+# Kind fixture + Direct smoke suite locally against the host KVM/Docker daemon.
+test:kind-direct --config=release
+test:kind-direct --config=kind-release
+test:kind-direct --strategy=TestRunner=local
 
 # Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` and `common-ci.yml`.

@@ -1,0 +1,125 @@
+name: Bazel Kind Direct CI (shadow)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  kind-direct-shadow:
+    name: Kind Direct Smoke (Bazel systemtest shadow)
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 120
+    # Shadow lane: non-blocking during migration while the Bazel-native
+    # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
+    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
+    continue-on-error: true
+    env:
+      # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
+      # ungated on this shadow workflow so runs pull cached RBE artifacts without write access.
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
+      BAZEL_REMOTE_EXEC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-buildbuddy
+
+      - name: Prepare KVM, host sysctl limits, and Kind prerequisites
+        run: |
+          set -euo pipefail
+          # Enable KVM access for the runner user.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::The runner does not expose /dev/kvm"
+            exit 1
+          fi
+
+          # Raise host inotify and async-I/O floors required by multi-node Kind.
+          for spec in \
+            "fs.inotify.max_user_instances 8192" \
+            "fs.inotify.max_user_watches 1048576" \
+            "fs.aio-max-nr 1048576"
+          do
+            key="${spec%% *}"
+            want="${spec#* }"
+            if (( $(sysctl -n "${key}") < want )); then
+              sudo sysctl -w "${key}=${want}"
+            fi
+          done
+
+          # Install Kind/Tilt/kubectl/helm prerequisites via SPACE's existing scripts.
+          sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" /home/dev
+          install -d -m 0755 "${HOME}/.local/bin"
+          INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
+          echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          uv_bin="$(bash ci/scripts/ensure-uv.sh)"
+          echo "$(dirname "${uv_bin}")" >>"${GITHUB_PATH}"
+          sudo bash infra/space/kind/scripts/host-udev-mask.sh
+
+          # Load host device-mapper targets for BYOK snapshot smoke scenarios.
+          source scripts/lib/space-smoke-prereqs.sh
+          space_smoke_prepare_encrypted_targets
+
+      - name: Run Bazel-native Kind Direct systemtest
+        env:
+          SPACE_REPO_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          bazel test \
+            --config=kind-direct \
+            --test_output=streamed \
+            --profile=bazel-profiles/kind-direct.profile.gz \
+            //bazel/systemtest:kind_direct_smoke_test
+
+      - name: Collect Kind diagnostics on failure
+        if: failure()
+        # Weakened Safeguards Are Justified: failure diagnostic collection must not mask test outcome.
+        continue-on-error: true
+        run: |
+          mkdir -p bazel-kind-diagnostics
+          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              cp -a "$f" bazel-kind-diagnostics/ || true
+            fi
+          done
+          for f in bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              echo "=== tail -n 120 $f ==="
+              tail -n 120 "$f" || true
+            fi
+          done
+          if command -v kubectl >/dev/null 2>&1; then
+            kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+          fi
+
+      - name: Upload failure telemetry and Bazel profile
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic artifact upload must not mask test outcome.
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-kind-direct-diagnostics-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: |
+            bazel-profiles/kind-direct.profile.gz
+            bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
+            bazel-kind-diagnostics/

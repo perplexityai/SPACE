@@ -84,6 +84,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,6 +220,56 @@ def tag_of(command: list[str]) -> str:
     raise SystemExit("image-provenance: the build command names no -t/--tag")
 
 
+def config_digest_from_docker_save(ref: str) -> str:
+    """Read the image config digest from `docker save`'s manifest.json.
+
+    On Docker's containerd image store, images imported via `docker load` do
+    not carry `Descriptor.annotations["config.digest"]`; `image["Id"]` is the
+    manifest digest while kubelet/CRI reports the config digest.
+    """
+    proc = subprocess.Popen(
+        ["docker", "save", ref],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    config_ref = ""
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.name.lstrip("./") == "manifest.json":
+                    extracted = archive.extractfile(member)
+                    if extracted is not None:
+                        entries = json.loads(extracted.read().decode("utf-8"))
+                        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                            config_ref = str(entries[0].get("Config") or "")
+                    break
+    except (tarfile.TarError, json.JSONDecodeError, OSError):
+        pass
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    digest = Path(config_ref).name.removesuffix(".json")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        detail = f": {stderr_text}" if stderr_text else ""
+        raise SystemExit(
+            f"image-provenance: could not determine config digest for {ref} from docker save "
+            f"(Config={config_ref!r}){detail}"
+        )
+    return f"sha256:{digest}"
+
+
 def image_digests(ref: str) -> tuple[str, str]:
     """(image ID, config digest) of a local image.
 
@@ -235,7 +286,13 @@ def image_digests(ref: str) -> tuple[str, str]:
         raise SystemExit(
             f"image-provenance: {ref} is an image index; build it with --provenance=false"
         )
-    config = (descriptor.get("annotations") or {}).get("config.digest") or image["Id"]
+    annotations = descriptor.get("annotations") or {}
+    if annotations.get("config.digest"):
+        config = annotations["config.digest"]
+    elif descriptor:
+        config = config_digest_from_docker_save(ref)
+    else:
+        config = image["Id"]
     return image["Id"], config
 
 
@@ -341,6 +398,54 @@ def build(args: argparse.Namespace) -> int:
     if args.cluster:
         write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
     log(f"{args.image}: {identity} ({hex_digest(image_id)[:12]})")
+    return 0
+
+
+def import_prebuilt(args: argparse.Namespace) -> int:
+    """Verify a preloaded OCI image, tag it for Tilt, and record provenance."""
+    inspect = json.loads(run(["docker", "image", "inspect", args.source]))[0]
+    labels = (inspect.get("Config") or {}).get("Labels") or {}
+    actual_build = (labels.get("space.pplx.net/kind-rust-build") or "").strip()
+    if actual_build != args.rust_build:
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} has rust-build "
+            f"label {actual_build!r}, expected {args.rust_build!r}"
+        )
+    revision = (labels.get(REVISION_LABEL) or "").strip()
+    if not revision or revision == "unknown":
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} is missing a stamped "
+            f"{REVISION_LABEL} label (got {revision!r}); build with --config=release"
+        )
+    commit = checkout_commit() or "unknown"
+    source_commit = revision.split("-dirty", 1)[0]
+    if commit != "unknown" and not source_commit.startswith(commit):
+        raise SystemExit(
+            f"image-provenance: prebuilt image {args.source} has {REVISION_LABEL}={revision!r}, "
+            f"which does not match checkout HEAD {commit!r}"
+        )
+    run(["docker", "tag", inspect["Id"], args.target])
+    image_id, config = image_digests(args.target)
+    clean = bool(
+        commit != "unknown"
+        and revision.startswith(commit)
+        and "-dirty" not in revision
+        and snapshot().endswith(":clean:idle")
+    )
+    record = {
+        "image": args.image,
+        "ref": args.target,
+        "image_id": image_id,
+        "config_digest": config,
+        "content": config,
+        "identity": revision,
+        "commit": commit,
+        "certified_clean": clean,
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if args.cluster:
+        write_json(PROVENANCE_DIR / args.cluster / f"{args.image}.json", record)
+    log(f"{args.image}: prebuilt {revision} ({hex_digest(image_id)[:12]})")
     return 0
 
 
@@ -584,6 +689,12 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--revision-label", action="store_true",
                               help="set the revision label; for a Dockerfile that sets none")
     build_parser.add_argument("command", nargs=argparse.REMAINDER)
+    import_parser = sub.add_parser("import")
+    import_parser.add_argument("--cluster")
+    import_parser.add_argument("--image", required=True)
+    import_parser.add_argument("--source", required=True)
+    import_parser.add_argument("--target", required=True)
+    import_parser.add_argument("--rust-build", required=True)
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--cluster", required=True)
     check_parser.add_argument("--output", required=True)
@@ -593,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
             # Outside Git, a token `build` ignores, as it ignores the commit.
             print(snapshot() if checkout_commit() else "unknown")
             return 0
+        if args.action == "import":
+            return import_prebuilt(args)
         return build(args) if args.action == "build" else check(args)
     except subprocess.CalledProcessError as error:
         log(f"ERROR: {' '.join(error.cmd[:6])} failed: {(error.stderr or '').strip()}")

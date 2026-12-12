@@ -287,18 +287,33 @@ IMAGE_BUILDS = []
 def space_image(ref, command, deps):
     IMAGE_BUILDS.append({"ref": ref, "command": command, "deps": deps})
 
+# Optional Bazel-native mode: when SPACE_KIND_PREBUILT_SERVICE_IMAGES=1, the
+# four Rust runtime service images (`space-api:local`, `space-data-plane:local`,
+# `space-cluster-controller:local`, `space-kind-key-broker:local`) have already
+# been built with `rules_oci` and loaded into Docker with matching
+# `space.pplx.net/kind-rust-build` labels, so Tilt tags them directly for Kind
+# node loading instead of rebuilding them via `docker build`.
+PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") == "1"
+
 def rust_runtime_image(name, dockerfile, runtime_deps):
-    cmd = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images(dockerfile),
-        RUST_ARTIFACT_BUILD,
-        ("{build} -t $SPACE_BUILD_REF " +
-         "--build-arg SPACE_RUST_BUILD_IMAGE={rust_image} " +
-         "--build-arg SPACE_GIT_SHA .").format(
-            build = image_build(name),
-            rust_image = RUST_ARTIFACT_IMAGE,
-        ),
-    ])
+    if PREBUILT_SERVICE_IMAGES:
+        cmd = (
+            "python3 infra/space/kind/scripts/image-provenance.py import " +
+            "--cluster {cluster} --image {name} --source {name}:local " +
+            '--target "$SPACE_BUILD_REF" --rust-build {rust_build}'
+        ).format(cluster = KIND_CLUSTER, name = name, rust_build = RUST_BUILD)
+    else:
+        cmd = " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images(dockerfile),
+            RUST_ARTIFACT_BUILD,
+            ("{build} -t $SPACE_BUILD_REF " +
+             "--build-arg SPACE_RUST_BUILD_IMAGE={rust_image} " +
+             "--build-arg SPACE_GIT_SHA .").format(
+                build = image_build(name),
+                rust_image = RUST_ARTIFACT_IMAGE,
+            ),
+        ])
     space_image(
         ref = "{}:local".format(name),
         command = cmd,

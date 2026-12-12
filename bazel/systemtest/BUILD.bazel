@@ -1,0 +1,85 @@
+# gazelle:prefix github.com/perplexityai/SPACE/bazel/systemtest
+# gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb @rules_systemtest_src//proto:systemtest_go_proto
+# gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner @rules_systemtest_src//runner/pkg/runner
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
+load(":kind_fixture.bzl", "kind_cluster")
+
+systemtest_plugin(
+    name = "kind_plugin",
+    binary = "//bazel/systemtest/plugin",
+    impl_ids = ["//bazel/systemtest:kind_cluster"],
+    visibility = ["//visibility:public"],
+)
+
+kind_cluster(
+    name = "kind_direct_cluster",
+    cluster_name = "space-local",
+    images_manifest = "//docker:kind_service_images_manifest",
+    observability_layout = "ci",
+    plugin = ":kind_plugin",
+    rust_build = "release",
+    startup_timeout_s = 1800,
+    storage_credentials = "static",
+    substrate = "direct",
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    telemetry_mode = "otel",
+    visibility = ["//visibility:public"],
+)
+
+sh_binary(
+    name = "kind_direct_smoke_inner",
+    srcs = ["kind_direct_smoke_test.sh"],
+    data = ["//docker:kind_service_images_manifest"],
+    env = {
+        "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
+    },
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+systemtest(
+    name = "kind_direct_smoke_test",
+    timeout = "eternal",
+    env = {
+        "SKIP_BOOTSTRAP": "1",
+        "SPACE_CI_IMAGE_MIRROR": "ghcr",
+        "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
+        "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+        "SPACE_KIND_RUST_BUILD": "release",
+        "SPACE_KIND_STORAGE_CREDENTIALS": "static",
+        "SPACE_KIND_SUBSTRATE": "direct",
+        "SPACE_KIND_TELEMETRY_MODE": "otel",
+        "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+        "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
+        "SPACE_SMOKE_SUBSTRATE": "direct",
+        "SPACE_SMOKE_TIERS": "routine",
+    },
+    env_inherit = [
+        "DOCKER_HOST",
+        "HOME",
+        "PATH",
+        "SPACE_REPO_ROOT",
+    ],
+    fixtures = [":kind_direct_cluster"],
+    tags = [
+        "kind-direct",
+        "local",
+        "no-remote-exec",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    test = ":kind_direct_smoke_inner",
+    test_env = {
+        "IMAGES_MANIFEST_RLOCATION": "_main/docker/kind_service_images.manifest.json",
+    },
+)
