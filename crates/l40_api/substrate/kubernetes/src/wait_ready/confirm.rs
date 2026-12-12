@@ -110,6 +110,13 @@ impl KubernetesSubstrate {
         let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
         if let Some(deferred) = state.take_deferred_for(pod_ip) {
             let pod_uid = deferred.pod.uid();
+            if self
+                .store
+                .is_revoked_pod(sandbox_id, target.generation, pod_uid)
+            {
+                state.clear_candidate();
+                return Ok(false);
+            }
             let uid_compatible = row_uid == pod_uid
                 || row_uid.is_none()
                 || row_uid == deferred.observed_row_uid.as_deref();
@@ -201,7 +208,10 @@ impl KubernetesSubstrate {
             let ip_ok = row.pod_ip.as_deref() == Some(ip_str.as_str());
             let uid_ok = target.pod_uid.is_some()
                 || state.tracked_uid().is_none_or(|tu| row_uid == Some(tu));
-            if !ip_ok || !uid_ok {
+            let revoked = self
+                .store
+                .is_revoked_pod(sandbox_id, target.generation, row_uid);
+            if !ip_ok || !uid_ok || revoked {
                 state.clear_candidate();
                 return Ok(false);
             }
