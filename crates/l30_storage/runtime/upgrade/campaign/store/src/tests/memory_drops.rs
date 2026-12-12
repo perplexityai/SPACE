@@ -208,12 +208,13 @@ async fn nodeless_pacing_unreachable_nodes_cross_kind_handoff_and_selected_lease
             .is_empty()
     );
     assert_eq!(sat_cur, Some(sbxs[3]));
+    let mut full_cur = Some(sbxs[3]);
     assert!(
-        lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 1)
+        lease_items_after(&sdb, n_camp, &mut full_cur, LEASE, 1)
             .await?
             .is_empty()
     );
-    assert_eq!(sat_cur, Some(sbx_sat));
+    assert_eq!(full_cur, Some(sbx_sat));
     enq(&sdb, n_camp, Sandbox, &[sbx_b], MAX_ATTEMPTS).await?;
     let b_claim = lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 4).await?;
     assert_eq!(
