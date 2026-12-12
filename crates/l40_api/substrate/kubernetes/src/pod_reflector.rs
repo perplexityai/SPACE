@@ -596,6 +596,8 @@ const POD_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const POD_WATCH_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const POD_WATCH_SERVER_TIMEOUT: Duration = Duration::from_secs(290);
 const WATCH_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
+const RAPID_WATCH_REOPEN_WINDOW: Duration = Duration::from_secs(5);
+const MAX_RAPID_WATCH_REOPENS: u32 = 2;
 
 struct ReflectorBackoff {
     current: Duration,
@@ -626,6 +628,7 @@ impl ReflectorBackoff {
 struct BoundedPodWatchService {
     client: Client,
     watch_opened: Arc<(AtomicBool, Notify)>,
+    rapid_reopens: Arc<std::sync::Mutex<(Option<Instant>, u32)>>,
 }
 
 impl tonic::codegen::Service<axum::http::Request<kube::client::Body>> for BoundedPodWatchService {
@@ -647,6 +650,32 @@ impl tonic::codegen::Service<axum::http::Request<kube::client::Body>> for Bounde
             .uri()
             .query()
             .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+        if is_watch {
+            let rapid_eof = {
+                let mut state = self
+                    .rapid_reopens
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = Instant::now();
+                if state.0.is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < RAPID_WATCH_REOPEN_WINDOW
+                }) {
+                    state.1 = state.1.saturating_add(1);
+                } else {
+                    state.1 = 0;
+                }
+                state.0 = Some(now);
+                state.1 >= MAX_RAPID_WATCH_REOPENS
+            };
+            if rapid_eof {
+                return Box::pin(std::future::ready(Err(kube::Error::Service(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "sandbox pod watch closed repeatedly before renewal window",
+                    ),
+                )))));
+            }
+        }
         let budget = if is_watch {
             opened.0.store(false, Ordering::Release);
             POD_WATCH_OPEN_TIMEOUT
@@ -705,6 +734,7 @@ fn bounded_pod_watch_stream(client: Client, namespace: &str) -> PodWatchStream {
     let svc = BoundedPodWatchService {
         client,
         watch_opened: Arc::clone(&watch_opened),
+        rapid_reopens: Arc::new(std::sync::Mutex::new((None, 0))),
     };
     let pods: Api<Pod> = Api::namespaced(Client::new(svc, namespace), namespace);
     let server_timeout_secs =

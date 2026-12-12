@@ -958,16 +958,23 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
     let builds = Arc::new(AtomicUsize::new(0));
     let mid_untrusted = Arc::new(AtomicBool::new(false));
     let gen_before_err = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (builds_cl, mid_cl, live_cl, gen_cl) = (
+    let err_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let (builds_cl, mid_cl, live_cl, gen_cl, err_at_cl) = (
         Arc::clone(&builds),
         Arc::clone(&mid_untrusted),
         client_live.clone(),
         Arc::clone(&gen_before_err),
+        Arc::clone(&err_at),
     );
     let sp = move |n| ev(Event::InitApply(slot_pod(n, "node-a", 1)));
     let relisting = relisting_pod_stream_with(move || {
         let idx = builds_cl.fetch_add(1, Ordering::AcqRel);
-        let (live, mid, gen_slot) = (live_cl.clone(), Arc::clone(&mid_cl), Arc::clone(&gen_cl));
+        let (live, mid, gen_slot, err_at) = (
+            live_cl.clone(),
+            Arc::clone(&mid_cl),
+            Arc::clone(&gen_cl),
+            Arc::clone(&err_at_cl),
+        );
         let mut step = 0usize;
         stream::poll_fn(move |_cx| {
             let cur = step;
@@ -981,6 +988,7 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
                         .healthy_watch_generation(true)
                         .expect("watch must be healthy after initial InitDone");
                     gen_slot.store(g, Ordering::Release);
+                    *err_at.lock().unwrap() = Some(Instant::now());
                     Poll::Ready(Some(Err(watch_err())))
                 }
                 (1, 0) => {
@@ -1010,6 +1018,11 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
     });
     assert_eq!(rx.recv().await.unwrap(), PodEventSignal::Relisted);
     assert_eq!(rx.recv().await.unwrap(), PodEventSignal::CacheDegraded);
+    assert_eq!(
+        Instant::now(),
+        err_at.lock().unwrap().expect("error timestamp recorded"),
+        "CacheDegraded must arrive before backoff sleep advances the paused clock"
+    );
     assert_eq!(rx.recv().await.unwrap(), PodEventSignal::Relisted);
     assert!(ready.is_ready() && mid_untrusted.load(Ordering::Acquire));
     assert_eq!(builds.load(Ordering::Acquire), 2);
@@ -1054,9 +1067,25 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
     let (eof_events, eof_pub) = PodEvents::new();
     let mut eof_rx = eof_events.subscribe();
     let eof_n = Arc::new(AtomicUsize::new(0));
+    let eof_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let eof_at_cl = Arc::clone(&eof_at);
     let eof_stream = relisting_pod_stream_with(move || {
         if eof_n.fetch_add(1, Ordering::AcqRel) == 0 {
-            stream::iter([Ok(ev(Event::Init)), Ok(ev(Event::InitDone))]).boxed()
+            let eof_at = Arc::clone(&eof_at_cl);
+            let mut step = 0usize;
+            stream::poll_fn(move |_cx| {
+                let cur = step;
+                step += 1;
+                match cur {
+                    0 => Poll::Ready(Some(Ok(ev(Event::Init)))),
+                    1 => Poll::Ready(Some(Ok(ev(Event::InitDone)))),
+                    _ => {
+                        *eof_at.lock().unwrap() = Some(Instant::now());
+                        Poll::Ready(None)
+                    }
+                }
+            })
+            .boxed()
         } else {
             stream::pending().boxed()
         }
@@ -1081,7 +1110,125 @@ async fn relisting_pod_stream_relists_on_fault_or_eof_and_preserves_backoff_acro
     });
     assert_eq!(eof_rx.recv().await.unwrap(), PodEventSignal::Relisted);
     assert_eq!(eof_rx.recv().await.unwrap(), PodEventSignal::CacheDegraded);
+    assert_eq!(
+        Instant::now(),
+        eof_at.lock().unwrap().expect("eof timestamp recorded"),
+        "CacheDegraded on EOF must arrive before backoff sleep advances the paused clock"
+    );
     assert_eq!(eof_idx.client_pods.healthy_watch_generation(true), None);
     eof_shutdown.cancel();
     eof_driver.await.unwrap();
+
+    // Scripted HTTP watches: normal renewal after POD_WATCH_SERVER_TIMEOUT stays
+    // healthy without a fresh LIST, while repeated early 200-OK EOF watch closes
+    // surface CacheDegraded immediately and trigger a fresh LIST + Relisted.
+    let (_http_store, http_idx, http_writer) = sandbox_pod_view::sandbox_pod_cache();
+    let (http_events, http_pub) = PodEvents::new();
+    let mut http_rx = http_events.subscribe();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let watch_calls = Arc::new(AtomicUsize::new(0));
+    let list_calls_cl = Arc::clone(&list_calls);
+    let watch_calls_cl = Arc::clone(&watch_calls);
+    let (renew_tx, renew_rx) = tokio::sync::mpsc::unbounded_channel();
+    let renew_rx = Arc::new(std::sync::Mutex::new(Some(renew_rx)));
+    let (renew2_tx, renew2_rx) = tokio::sync::mpsc::unbounded_channel();
+    let renew2_rx = Arc::new(std::sync::Mutex::new(Some(renew2_rx)));
+    let renew_opened = Arc::new(tokio::sync::Notify::new());
+    let renew_opened_cl = Arc::clone(&renew_opened);
+    let (_hold_tx, hold_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hold_rx = Arc::new(std::sync::Mutex::new(Some(hold_rx)));
+    let empty_list = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "metadata": { "resourceVersion": "10" },
+        "items": [],
+    });
+    let (http_client, _http_log) = crate::test_fixtures::scripted_kube_client(move |req| {
+        let is_watch = req
+            .query
+            .as_deref()
+            .is_some_and(|q| q.split('&').any(|pair| pair == "watch=true"));
+        if !is_watch {
+            list_calls_cl.fetch_add(1, Ordering::AcqRel);
+            return crate::test_fixtures::KubeReply::Json(
+                axum::http::StatusCode::OK,
+                empty_list.clone(),
+            );
+        }
+        match watch_calls_cl.fetch_add(1, Ordering::AcqRel) {
+            // Watch 0 stays open until test advances past POD_WATCH_SERVER_TIMEOUT and drops renew_tx.
+            0 => crate::test_fixtures::KubeReply::WatchStream(
+                renew_rx.lock().unwrap().take().unwrap(),
+            ),
+            // Watch 1 is the normal renewal after server timeout; stays open until renew2_tx drops.
+            1 => {
+                renew_opened_cl.notify_one();
+                crate::test_fixtures::KubeReply::WatchStream(
+                    renew2_rx.lock().unwrap().take().unwrap(),
+                )
+            }
+            // Watch 2 (early replacement) returns 200 OK + immediate EOF, tripping MAX_RAPID_WATCH_REOPENS.
+            2 => crate::test_fixtures::KubeReply::WatchEvents(Vec::new()),
+            // Watch 3 (after fresh LIST) stays open.
+            _ => crate::test_fixtures::KubeReply::WatchStream(
+                hold_rx.lock().unwrap().take().unwrap(),
+            ),
+        }
+    });
+    let http_ready = ReflectorReady::new();
+    let http_shutdown = CancellationToken::new();
+    let http_driver = tokio::spawn({
+        let http_ready = http_ready.clone();
+        let http_shutdown = http_shutdown.clone();
+        async move {
+            reflect_sandbox_pods(
+                relisting_pod_stream(http_client, TEST_NS.to_owned()),
+                None,
+                http_writer,
+                &http_ready,
+                http_pub,
+                TEST_NS,
+                http_shutdown,
+            )
+            .await;
+        }
+    });
+    assert_eq!(http_rx.recv().await.unwrap(), PodEventSignal::Relisted);
+    assert_eq!(list_calls.load(Ordering::Acquire), 1);
+
+    // Advance past server timeout and close watch 0 cleanly: watch 1 renews without re-listing.
+    tokio::time::sleep(POD_WATCH_SERVER_TIMEOUT).await;
+    drop(renew_tx);
+    renew_opened.notified().await;
+    tokio::task::yield_now().await;
+    assert_eq!(list_calls.load(Ordering::Acquire), 1);
+    http_rx.try_recv().unwrap_err();
+    assert!(
+        http_idx
+            .client_pods
+            .healthy_watch_generation(true)
+            .is_some()
+    );
+
+    // Closing watch 1 immediately followed by an immediate-EOF watch 2 trips rapid-reopen
+    // detection, emitting CacheDegraded before backoff and triggering a fresh LIST.
+    let renew_close_at = Instant::now();
+    drop(renew2_tx);
+    assert_eq!(http_rx.recv().await.unwrap(), PodEventSignal::CacheDegraded);
+    assert_eq!(
+        Instant::now(),
+        renew_close_at,
+        "repeated early 200-OK watch EOF must emit CacheDegraded before backoff sleep"
+    );
+    assert_eq!(http_idx.client_pods.healthy_watch_generation(true), None);
+    assert_eq!(http_rx.recv().await.unwrap(), PodEventSignal::Relisted);
+    assert_eq!(list_calls.load(Ordering::Acquire), 2);
+    assert!(
+        http_idx
+            .client_pods
+            .healthy_watch_generation(true)
+            .is_some()
+    );
+    http_shutdown.cancel();
+    http_driver.await.unwrap();
 }
