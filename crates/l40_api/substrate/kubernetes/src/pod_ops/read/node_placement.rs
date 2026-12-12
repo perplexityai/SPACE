@@ -1,8 +1,8 @@
 //! Coalesced cold-cache Kubernetes `Node` lookup and fenced node placement
 //! persistence for resolved sandbox pods.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use pplx_space_work_coalescer::{JoinError, Role, WorkCoalescer, WorkOutcome};
 
@@ -15,6 +15,17 @@ enum NodeGetFailure {
     Kube(SubstrateError),
 }
 
+/// Shared confirmation state attached to one primary cold-cache node GET.
+///
+/// Carrying `result` on the primary outcome guarantees that even if an early
+/// joiner completes the confirmation GET before another joiner of the same
+/// primary flight is polled again, late-waking joiners reuse that confirmation
+/// result instead of issuing another apiserver GET.
+struct ConfirmSlot {
+    seq: u64,
+    result: OnceLock<Result<Arc<Node>, NodeGetFailure>>,
+}
+
 /// Per-process coalescer for cold-cache `GET /api/v1/nodes/{name}` lookups
 /// during pod placement.
 ///
@@ -22,11 +33,13 @@ enum NodeGetFailure {
 /// bounded apiserver GET. When a primary flight returns an incomplete result
 /// (`404` or missing `metadata.uid` / `InternalIP`), joiners that arrived
 /// after the flight started re-verify through `confirm` keyed by
-/// `(node_name, flight_seq)` so they share one confirmation GET instead of
+/// `(node_name, flight_seq)` and retain the outcome on that flight's
+/// `ConfirmSlot` so all followers share one confirmation GET instead of
 /// fanning out.
 pub(crate) struct NodeLookupCoalescer {
     next_flight_seq: AtomicU64,
-    primary: WorkCoalescer<String, (u64, Arc<Node>), (u64, NodeGetFailure)>,
+    primary:
+        WorkCoalescer<String, (Arc<ConfirmSlot>, Arc<Node>), (Arc<ConfirmSlot>, NodeGetFailure)>,
     confirm: WorkCoalescer<(String, u64), Arc<Node>, NodeGetFailure>,
 }
 
@@ -126,7 +139,7 @@ impl KubernetesSubstrate {
         caller_deadline: Instant,
         get_timeout: Duration,
     ) -> Result<Arc<Node>, NodeGetFailure> {
-        for _ in 0..2 {
+        for attempt in 0..2 {
             if Instant::now() >= caller_deadline {
                 tracing::warn!(
                     node_name,
@@ -145,11 +158,14 @@ impl KubernetesSubstrate {
                     owned_node_name.clone(),
                     caller_deadline,
                     move || async move {
-                        let seq = coalescer.next_flight_seq();
+                        let slot = Arc::new(ConfirmSlot {
+                            seq: coalescer.next_flight_seq(),
+                            result: OnceLock::new(),
+                        });
                         match fetch_node_for_placement(client, &owned_node_name, get_timeout).await
                         {
-                            Ok(fetched) => Ok((seq, Arc::new(fetched))),
-                            Err(err) => Err((seq, err)),
+                            Ok(fetched) => Ok((slot, Arc::new(fetched))),
+                            Err(err) => Err((slot, err)),
                         }
                     },
                 )
@@ -159,11 +175,11 @@ impl KubernetesSubstrate {
                 Ok(WorkOutcome::Joined((_, node))) if node_has_placement_fields(&node) => {
                     return Ok(node);
                 }
-                Ok(WorkOutcome::Joined((flight_seq, _))) => {
+                Ok(WorkOutcome::Joined((slot, _))) => {
                     return self
                         .confirm_joined_cold_node_lookup(
                             node_name,
-                            flight_seq,
+                            &slot,
                             caller_deadline,
                             get_timeout,
                         )
@@ -176,7 +192,7 @@ impl KubernetesSubstrate {
                     return self
                         .confirm_joined_cold_node_lookup(
                             node_name,
-                            error.0,
+                            &error.0,
                             caller_deadline,
                             get_timeout,
                         )
@@ -191,7 +207,8 @@ impl KubernetesSubstrate {
                     );
                     return Err(NodeGetFailure::Timeout);
                 }
-                Err(JoinError::RunAbandoned) if Instant::now() < caller_deadline => {}
+                Err(JoinError::RunAbandoned)
+                    if attempt == 0 && Instant::now() < caller_deadline => {}
                 Err(JoinError::RunAbandoned) => {
                     tracing::warn!(
                         node_name,
@@ -208,11 +225,14 @@ impl KubernetesSubstrate {
     async fn confirm_joined_cold_node_lookup(
         &self,
         node_name: &str,
-        flight_seq: u64,
+        slot: &Arc<ConfirmSlot>,
         caller_deadline: Instant,
         get_timeout: Duration,
     ) -> Result<Arc<Node>, NodeGetFailure> {
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if let Some(cached) = slot.result.get() {
+                return cached.clone();
+            }
             if Instant::now() >= caller_deadline {
                 tracing::warn!(
                     node_name,
@@ -223,16 +243,22 @@ impl KubernetesSubstrate {
             }
             let client = self.k8s.client.clone();
             let owned_node_name = node_name.to_owned();
+            let slot_for_run = Arc::clone(slot);
             let outcome = self
                 .node_get_coalescer
                 .confirm
                 .join_or_start(
-                    (owned_node_name.clone(), flight_seq),
+                    (owned_node_name.clone(), slot.seq),
                     caller_deadline,
                     move || async move {
-                        fetch_node_for_placement(client, &owned_node_name, get_timeout)
+                        if let Some(cached) = slot_for_run.result.get() {
+                            return cached.clone();
+                        }
+                        let res = fetch_node_for_placement(client, &owned_node_name, get_timeout)
                             .await
-                            .map(Arc::new)
+                            .map(Arc::new);
+                        let _ = slot_for_run.result.set(res.clone());
+                        res
                     },
                 )
                 .await;
@@ -247,7 +273,8 @@ impl KubernetesSubstrate {
                     );
                     return Err(NodeGetFailure::Timeout);
                 }
-                Err(JoinError::RunAbandoned) if Instant::now() < caller_deadline => {}
+                Err(JoinError::RunAbandoned)
+                    if attempt == 0 && Instant::now() < caller_deadline => {}
                 Err(JoinError::RunAbandoned) => {
                     tracing::warn!(
                         node_name,
@@ -261,10 +288,6 @@ impl KubernetesSubstrate {
         Err(NodeGetFailure::Timeout)
     }
 
-    /// `retry` states what the calling operation's retry would do; see
-    /// [`PlacementRetryDisposition`]. It is a parameter because this helper
-    /// serves both `create` (whose retry mints a new sandbox) and
-    /// `start`/`wake`/`access` (whose retry converges).
     async fn resolve_pod_node_details<'a>(
         &self,
         pod: &'a SandboxPodView,
@@ -317,6 +340,10 @@ impl KubernetesSubstrate {
         )))
     }
 
+    /// `retry` states what the calling operation's retry would do; see
+    /// [`PlacementRetryDisposition`]. It is a parameter because this helper
+    /// serves both `create` (whose retry mints a new sandbox) and
+    /// `start`/`wake`/`access` (whose retry converges).
     async fn resolve_pod_node_bounded<'a>(
         &self,
         pod: &'a SandboxPodView,

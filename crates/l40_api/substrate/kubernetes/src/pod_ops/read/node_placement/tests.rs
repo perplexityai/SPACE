@@ -194,11 +194,24 @@ async fn cold_node_lookups_coalesce_and_share_confirmation_gets(
         res = &mut leader => panic!("leader completed before gate release: {res:?}"),
     }
 
-    let mut followers =
-        std::pin::pin!(futures_util::future::join_all(views[1..].iter().map(|v| {
+    // Register three followers while the primary flight is in flight, then
+    // drive two of them through confirmation before resuming `late_follower`
+    // so the test proves late-waking primary joiners reuse the retained
+    // confirmation result without issuing another GET.
+    assert!(
+        sub.task_tracker.is_empty(),
+        "detached cold node GET must not occupy substrate.task_tracker"
+    );
+    let mut early_followers = std::pin::pin!(futures_util::future::join_all(
+        views[1..3].iter().map(|v| {
             sub.resolve_pod_node_bounded(v, (true, PlacementRetryDisposition::RetryConverges))
-        })));
-    assert!(futures_util::poll!(&mut followers).is_pending());
+        })
+    ));
+    let mut late_follower = std::pin::pin!(
+        sub.resolve_pod_node_bounded(&views[3], (true, PlacementRetryDisposition::RetryConverges))
+    );
+    assert!(futures_util::poll!(&mut early_followers).is_pending());
+    assert!(futures_util::poll!(&mut late_follower).is_pending());
     for _ in 0..6 {
         tokio::task::yield_now().await;
     }
@@ -210,9 +223,38 @@ async fn cold_node_lookups_coalesce_and_share_confirmation_gets(
         expect_leader_ok,
         "leader: {leader_res:?}"
     );
-    for (idx, res) in followers.await.into_iter().enumerate() {
+    match case {
+        ColdBurstCase::HealthyColdNode => {
+            assert_eq!(leader_res.unwrap().unwrap().3, "10.240.0.42");
+        }
+        ColdBurstCase::MissingUidConfirmedHealthy => {
+            assert!(matches!(leader_res, Err(SubstrateError::Failed { .. })));
+        }
+        ColdBurstCase::AddressLessConfirmedHealthy
+        | ColdBurstCase::NotFoundConfirmedHealthy
+        | ColdBurstCase::NotFoundConfirmedNotFound => {
+            assert!(matches!(
+                leader_res,
+                Err(SubstrateError::Unavailable { .. })
+            ));
+        }
+    }
+
+    let expected_follower_ip = match case {
+        ColdBurstCase::HealthyColdNode => Some("10.240.0.42"),
+        ColdBurstCase::NotFoundConfirmedNotFound => None,
+        _ => Some("10.240.0.43"),
+    };
+    let mut follower_results = early_followers.await;
+    // Confirmation is now completely finished and retired from `confirm`;
+    // resuming `late_follower` must still reuse the retained outcome.
+    assert_eq!(sub.node_get_coalescer.live_confirm_runs(), 0);
+    follower_results.push(late_follower.await);
+    for (idx, res) in follower_results.into_iter().enumerate() {
         assert_eq!(res.is_ok(), expect_followers_ok, "follower {idx}: {res:?}");
-        if !expect_followers_ok {
+        if let Some(ip) = expected_follower_ip {
+            assert_eq!(res.unwrap().unwrap().3, ip);
+        } else {
             assert!(matches!(res, Err(SubstrateError::Unavailable { .. })));
         }
     }
