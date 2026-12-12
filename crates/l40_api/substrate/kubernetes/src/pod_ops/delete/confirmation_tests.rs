@@ -152,6 +152,8 @@ fn emit(
 #[tokio::test(start_paused = true)]
 async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_deadline_get()
 -> TestResult {
+    // Case 1: Wake up 500ms before the 3s deadline (>= 200ms RTT floor, < 2s fallback GET):
+    // clamps early GET to 500ms and does not stack a second deadline GET.
     let pod_name = "space-sbx-near-deadline-g1";
     let expected_uid = PodUid::parse("target-uid-1")?;
     let target = pod_with_uid(pod_name, expected_uid.as_str());
@@ -169,7 +171,6 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
     let drv = async {
         h.delete_seen.notified().await;
         wait_subscriber(&h.publisher).await;
-        // Wake up 500ms before the 3s deadline (< 2s fallback GET timeout).
         tokio::time::sleep(Duration::from_millis(2500)).await;
         emit(&mut h.writer, &h.publisher, Event::Delete(target.into()));
     };
@@ -180,11 +181,39 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
         1,
         "clamped early GET that hits deadline must not stack a second deadline GET"
     );
-    let elapsed = started.elapsed();
     assert_eq!(
-        elapsed,
+        started.elapsed(),
         Duration::from_secs(3),
         "early GET near deadline must clamp to remaining budget instead of adding a full 2s overrun"
+    );
+
+    // Case 2: Wake up 50ms before the 3s deadline (< 200ms RTT floor):
+    // skips the doomed sub-RTT early GET and falls through to the single final deadline GET.
+    let target = pod_with_uid(pod_name, expected_uid.as_str());
+    let mut h = build_confirm_harness(
+        vec![target.clone()],
+        target.clone(),
+        vec![ScriptedGet::Reply(
+            StatusCode::NOT_FOUND,
+            status_json(404, "NotFound"),
+        )],
+        Duration::from_secs(3),
+    )?;
+    let del = h
+        .substrate
+        .k8s_blocking_delete_sandbox_pod_if_uid(pod_name, &expected_uid);
+    let drv = async {
+        h.delete_seen.notified().await;
+        wait_subscriber(&h.publisher).await;
+        tokio::time::sleep(Duration::from_millis(2950)).await;
+        emit(&mut h.writer, &h.publisher, Event::Delete(target.into()));
+    };
+    let (outcome, ()) = tokio::join!(del, drv);
+    assert_eq!(outcome?, K8sBlockingDeleteOutcome::Deleted);
+    assert_eq!(
+        h.gets.load(Ordering::SeqCst),
+        1,
+        "sub-RTT wakeup must skip early GET and issue only the single final deadline GET"
     );
     Ok(())
 }
@@ -328,9 +357,9 @@ async fn flapping_stale_uids_stop_at_early_get_cap_and_sleep_to_deadline() -> Te
 async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store_write()
 -> TestResult {
     enum CleanupCase {
-        HungDeleteBoundedAndDemoted,
-        ThrottledDeleteRetriedAndPreserved,
-        HungStoreWriteBoundedAndDemoted,
+        HungDeleteBounded,
+        ThrottledDeleteRetried,
+        HungStoreWriteBounded,
     }
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -356,22 +385,29 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
     let template_policy = NetworkPolicyV1::default();
 
     for case in [
-        CleanupCase::HungDeleteBoundedAndDemoted,
-        CleanupCase::ThrottledDeleteRetriedAndPreserved,
-        CleanupCase::HungStoreWriteBoundedAndDemoted,
+        CleanupCase::HungDeleteBounded,
+        CleanupCase::ThrottledDeleteRetried,
+        CleanupCase::HungStoreWriteBounded,
     ] {
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
         let delete_attempts = Arc::new(AtomicUsize::new(0));
         let delete_attempts_svc = Arc::clone(&delete_attempts);
-        let pod_created = Arc::new(Notify::new());
-        let pod_created_svc = Arc::clone(&pod_created);
+        let first_get_seen = Arc::new(Notify::new());
+        let first_get_seen_svc = Arc::clone(&first_get_seen);
+        let lock_acquired = Arc::new(Notify::new());
+        let lock_acquired_svc = Arc::clone(&lock_acquired);
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls_svc = Arc::clone(&get_calls);
 
-        let is_hung_delete = matches!(case, CleanupCase::HungDeleteBoundedAndDemoted);
-        let is_throttled_delete = matches!(case, CleanupCase::ThrottledDeleteRetriedAndPreserved);
+        let is_hung_delete = matches!(case, CleanupCase::HungDeleteBounded);
+        let is_throttled_delete = matches!(case, CleanupCase::ThrottledDeleteRetried);
+        let is_hung_store_write = matches!(case, CleanupCase::HungStoreWriteBounded);
         let (client, _) = scripted_kube_client_async(move |req| {
             let delete_attempts = Arc::clone(&delete_attempts_svc);
-            let pod_created = Arc::clone(&pod_created_svc);
+            let first_get_seen = Arc::clone(&first_get_seen_svc);
+            let lock_acquired = Arc::clone(&lock_acquired_svc);
+            let get_calls = Arc::clone(&get_calls_svc);
             async move {
                 match req.method {
                     Method::POST => {
@@ -388,10 +424,17 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                             "status": { "phase": "Pending" }
                         }))
                         .expect("valid pod");
-                        pod_created.notify_one();
                         pod_reply(&created)
                     }
                     Method::GET => {
+                        // The first GET runs inside readiness wait, strictly after
+                        // `remember_fenced_pod_metadata` has committed `pod_uid`.
+                        // Synchronize the FOR UPDATE row lock here so it can neither
+                        // deadlock metadata persistence nor arrive after cleanup.
+                        if is_hung_store_write && get_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            first_get_seen.notify_one();
+                            lock_acquired.notified().await;
+                        }
                         let pod_name = format!("space-sbx-{sandbox_id}-g1");
                         let pending = serde_json::from_value::<Pod>(serde_json::json!({
                             "apiVersion": "v1",
@@ -434,31 +477,30 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             ..substrate.budgets
         };
 
-        // Hold an exclusive row lock on `sandbox_k8s_executions` after POST
-        // succeeds so `forget_created_pod_tracking` blocks past
+        // Hold an exclusive row lock on `sandbox_k8s_executions` once the first
+        // post-create readiness GET fires (after `remember_fenced_pod_metadata`
+        // has committed) so `forget_created_pod_tracking` blocks past
         // `post_cleanup_store_write`.
-        let lock_tx = if matches!(case, CleanupCase::HungStoreWriteBoundedAndDemoted) {
+        let lock_tx = if is_hung_store_write {
             let pool = db.pool.clone();
-            let pod_created = Arc::clone(&pod_created);
-            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let first_get_seen = Arc::clone(&first_get_seen);
+            let lock_acquired = Arc::clone(&lock_acquired);
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
-                pod_created.notified().await;
-                // Wait briefly for `remember_fenced_pod_metadata` to finish.
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                first_get_seen.notified().await;
                 let mut tx = pool.begin().await.expect("begin lock tx");
                 sqlx::query(
-                    "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 FOR UPDATE",
+                    "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND pod_uid IS NOT NULL FOR UPDATE",
                 )
                 .bind(sandbox_id.as_uuid())
                 .fetch_one(&mut *tx)
                 .await
-                .expect("lock execution row");
-                let _ = locked_tx.send(());
+                .expect("lock execution row after metadata persistence");
+                lock_acquired.notify_one();
                 let _ = release_rx.await;
                 let _ = tx.rollback().await;
             });
-            Some((locked_rx, release_tx))
+            Some(release_tx)
         } else {
             None
         };
@@ -487,8 +529,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let outcome = substrate.create_execution(request).await;
         let elapsed = started.elapsed();
 
-        if let Some((locked_rx, release_tx)) = lock_tx {
-            let _ = locked_rx.await;
+        if let Some(release_tx) = lock_tx {
             let _ = release_tx.send(());
         }
 
@@ -503,7 +544,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             .await?
             .is_some();
         match case {
-            CleanupCase::HungDeleteBoundedAndDemoted => {
+            CleanupCase::HungDeleteBounded => {
                 assert!(
                     matches!(err, SubstrateError::Timeout { .. }),
                     "hung cleanup DELETE must return bounded Timeout, got {err:?}"
@@ -511,7 +552,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 assert_eq!(delete_attempts.load(Ordering::SeqCst), 1);
                 assert!(!row_still_active);
             }
-            CleanupCase::ThrottledDeleteRetriedAndPreserved => {
+            CleanupCase::ThrottledDeleteRetried => {
                 assert!(
                     matches!(err, SubstrateError::Timeout { .. }),
                     "throttled cleanup DELETE that succeeds on retry must return Timeout, got {err:?}"
@@ -519,7 +560,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 assert_eq!(delete_attempts.load(Ordering::SeqCst), 2);
                 assert!(!row_still_active);
             }
-            CleanupCase::HungStoreWriteBoundedAndDemoted => {
+            CleanupCase::HungStoreWriteBounded => {
                 assert!(
                     matches!(err, SubstrateError::Timeout { .. }),
                     "hung post-cleanup store write must return bounded Timeout, got {err:?}"

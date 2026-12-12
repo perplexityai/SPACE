@@ -21,12 +21,12 @@ pub(super) const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5)
 pub(super) const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
-    super::PRESERVE_DECISION_BUDGET.as_secs()
-        + FAILED_CREATE_CLEANUP_BUDGET.as_secs()
-        + POST_CLEANUP_STORE_WRITE_BUDGET.as_secs()
+    super::PRESERVE_DECISION_BUDGET.as_millis()
+        + FAILED_CREATE_CLEANUP_BUDGET.as_millis()
+        + POST_CLEANUP_STORE_WRITE_BUDGET.as_millis()
         < pplx_space_substrate::NODE_RPC_TIMEOUT
-            .as_secs()
-            .saturating_sub(super::CREATE_READY_BUDGET.as_secs()),
+            .as_millis()
+            .saturating_sub(super::CREATE_READY_BUDGET.as_millis()),
     "preserve decision, failed-create cleanup DELETE, and post-cleanup store writes must fit inside the post-budget response margin",
 );
 

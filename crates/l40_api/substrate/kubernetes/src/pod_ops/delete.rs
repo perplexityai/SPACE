@@ -24,6 +24,12 @@ const K8S_BLOCKING_DELETE_MAX_INCONCLUSIVE_RETRIES: usize = 1;
 /// reflector-confirmed `GET`.
 const K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Minimum remaining budget required to issue a clamped early confirmation
+/// `GET`. Below this RTT floor, issuing an early `GET` risks a doomed sub-RTT
+/// timeout that would suppress the single final deadline `GET`; break straight
+/// to the final `GET` instead.
+const K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Run a Kubernetes pod request, retrying it with jittered backoff while the
 /// apiserver throttles it.
 pub(crate) async fn retry_kube_throttling<T, Fut, F>(
@@ -450,8 +456,9 @@ impl KubernetesSubstrate {
     /// retrying at most once after [`K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF`]
     /// on a transient `ReadError` or `TimedOut` while budget remains.
     ///
-    /// Returns `None` when `deadline` has already arrived before issuing a `GET`
-    /// so the caller breaks directly to the single final deadline `GET`.
+    /// Returns `None` when fewer than [`K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT`]
+    /// remain before `deadline` so the caller breaks directly to the single
+    /// final deadline `GET` instead of issuing a doomed sub-RTT `GET`.
     async fn early_authoritative_delete_check(
         &self,
         pod_name: &str,
@@ -462,7 +469,7 @@ impl KubernetesSubstrate {
     ) -> Option<AuthoritativeDeleteCheck> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining < K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT {
                 return None;
             }
             let check_timeout = remaining.min(K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT);
