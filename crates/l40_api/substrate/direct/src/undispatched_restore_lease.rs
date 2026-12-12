@@ -1,14 +1,14 @@
 //! Gives back a Direct restore lease whose owner is dropped before it asks a
 //! worker for anything.
 //!
-//! A restore claims its lease, then pays admission, then asks a worker to
-//! start the sandbox. A caller that goes away while admission makes it wait
-//! drops the restore there, holding a lease nothing runs under: the row
-//! stays `restoring` and every restore is refused until the lease expires.
-//! The same holds for a restore dropped after admission refused it, while
-//! its own release of the lease still waits. Only those two waits are
-//! covered. Once a worker has been asked, the lease fences what that worker
-//! may still be doing and has to run out on its own.
+//! A restore claims its lease, selects its restore source, pays admission, and
+//! only then asks a worker to start the sandbox. A caller that goes away while
+//! selection or admission waits drops the restore there, holding a lease
+//! nothing runs under: the row stays `restoring` and every restore is refused
+//! until the lease TTL expires. The same holds for a restore dropped while an
+//! explicit pre-dispatch release still waits. Once a worker has been asked,
+//! the lease fences what that worker may still be doing and has to run out on
+//! its own.
 
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;

@@ -3098,6 +3098,12 @@ impl DirectSubstrate {
         self.direct_restore_candidates_for_mode_or_unavailable(sandbox_id, restore_retry)
             .await?;
         let lease = self.claim_direct_restore_lease(sandbox_id).await?;
+        // Arm the drop guard immediately after claiming the lease so a caller
+        // dropped during post-claim selection, admission wait, or an explicit
+        // refusal release doesn't leave the row `restoring` until the lease TTL
+        // expires.
+        let mut undispatched_lease =
+            UndispatchedRestoreLease::held(self.pool.clone(), sandbox_id, lease);
         // Claim the sandbox before selecting a durable restore source. The
         // retention claim takes the same row lock and rechecks lifecycle after
         // it acquires it, so it cannot mark a source `deleting` between
@@ -3113,6 +3119,7 @@ impl DirectSubstrate {
             Err(error) => {
                 self.release_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                     .await;
+                undispatched_lease.settled();
                 return Err(error);
             }
         };
@@ -3121,20 +3128,15 @@ impl DirectSubstrate {
         // refusal for a capture stamped ahead of the database clock, spends
         // no admission. `charge` is already paid when a resident wake fell
         // back to this restore.
-        // Admission can wait, and a caller that goes away meanwhile drops
-        // this future. The guard gives the claim back then, as a refusal
-        // does below.
-        let mut dropped_at_admission =
-            UndispatchedRestoreLease::held(self.pool.clone(), sandbox_id, lease);
         if let Err(error) = charge.charge_restore_claim().await {
             // Still the guard's lease until this release returns: dropped
             // while the release waits, the guard releases it instead.
             self.release_refused_direct_restore_lease_best_effort(sandbox_id, lease, &error)
                 .await;
-            dropped_at_admission.settled();
+            undispatched_lease.settled();
             return Err(error);
         }
-        dropped_at_admission.settled();
+        undispatched_lease.settled();
         let attempt_timeout =
             split_restore_attempt_timeout(options.ready_timeout, candidates.len());
         let mut failures = Vec::new();
