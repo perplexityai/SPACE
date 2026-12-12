@@ -39,6 +39,10 @@ export SPACE_CI_REQUIRE_TEST_DEPS=1
 export NEXTEST=1
 export AWS_EC2_METADATA_DISABLED=true
 
+if [[ -n "${SPACE_ITEST_EXTRA_PATH_DIR:-}" && -d "${SPACE_ITEST_EXTRA_PATH_DIR}" ]]; then
+  export PATH="$(cd "${SPACE_ITEST_EXTRA_PATH_DIR}" && pwd):${PATH}"
+fi
+
 extra_args=()
 has_include_ignored=0
 has_test_threads=0
@@ -62,23 +66,57 @@ if (( ! has_test_threads )); then
   extra_args+=(--test-threads=4)
 fi
 
+if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" ]]; then
+  export PATH="${PATH}:/usr/sbin:/sbin"
+fi
+
 if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
-  # Stage a world-executable copy under /tmp so privileged tests that drop to
-  # non-root UIDs and re-exec `std::env::current_exe()` (e.g. `volume_socket`)
-  # do not fail traversing 0700 parent directories.
-  tmp_dir="$(mktemp -d /tmp/bazel-service-priv.XXXXXX)"
-  trap 'rm -rf "${tmp_dir}"' EXIT
-  chmod 0755 "${tmp_dir}"
-  staged_bin="${tmp_dir}/$(basename "${test_bin}")"
-  cp -L "${test_bin}" "${staged_bin}"
-  chmod 0755 "${staged_bin}"
+  make_traversable() {
+    local dir="$1"
+    while [[ -n "${dir}" && "${dir}" != "/" ]]; do
+      chmod a+rx "${dir}" 2>/dev/null || true
+      dir="$(dirname "${dir}")"
+    done
+  }
+
   test_bin_abs="$(cd "$(dirname "${test_bin}")" && pwd)/$(basename "${test_bin}")"
-  if [[ -d "${test_bin_abs}.runfiles" ]]; then
-    ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+  test_bin_real="$(readlink -f "${test_bin_abs}" 2>/dev/null || printf '%s\n' "${test_bin_abs}")"
+  make_traversable "$(dirname "${test_bin_abs}")"
+  make_traversable "$(dirname "${test_bin_real}")"
+  chmod a+rx "${test_bin_real}" 2>/dev/null || true
+
+  if [[ -n "${TEST_TMPDIR:-}" && -d "${TEST_TMPDIR}" ]]; then
+    make_traversable "${TEST_TMPDIR}"
+    priv_tmp="${TEST_TMPDIR}/priv-tmp"
+    mkdir -p "${priv_tmp}"
+    chmod 1777 "${priv_tmp}"
+    export TMPDIR="${priv_tmp}"
   fi
-  if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
-    ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+
+  staged_dir=""
+  cleanup() {
+    if [[ -n "${staged_dir}" ]]; then
+      rm -rf "${staged_dir}"
+    fi
+  }
+  trap cleanup EXIT
+
+  staged_bin="${test_bin_abs}"
+  if [[ ! -x "${test_bin_real}" ]] || ! stat -c '%A' "${test_bin_real}" 2>/dev/null | grep -q 'x$'; then
+    stage_root="${TMPDIR:-${TEST_TMPDIR:-/tmp}}"
+    staged_dir="$(mktemp -d "${stage_root}/bazel-service-priv.XXXXXX")"
+    chmod 0755 "${staged_dir}"
+    staged_bin="${staged_dir}/$(basename "${test_bin}")"
+    cp -L "${test_bin_abs}" "${staged_bin}"
+    chmod 0755 "${staged_bin}"
+    if [[ -d "${test_bin_abs}.runfiles" ]]; then
+      ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+    fi
+    if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
+      ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+    fi
   fi
+
   if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
     "${staged_bin}" "${extra_args[@]}" "$@" "${TESTBRIDGE_TEST_ONLY}"
     exit $?

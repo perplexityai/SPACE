@@ -18,6 +18,8 @@ fi
 test_bin="$1"
 shift
 
+export PATH="${PATH}:/usr/sbin:/sbin"
+
 make_traversable() {
   local dir="$1"
   while [[ -n "${dir}" && "${dir}" != "/" ]]; do

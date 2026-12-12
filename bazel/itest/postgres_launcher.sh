@@ -38,6 +38,17 @@ abs_path() {
 
 initdb_abs="$(abs_path "${initdb}")"
 postgres_abs="$(abs_path "${postgres}")"
+initdb_real="$(readlink -f "${initdb_abs}" 2>/dev/null || printf '%s\n' "${initdb_abs}")"
+pg_root_real="$(cd "$(dirname "${initdb_real}")/.." && pwd)"
+pg_lib_dir="$(cd "$(dirname "${initdb_abs}")/../lib" && pwd)"
+
+make_traversable() {
+  local dir="$1"
+  while [[ -n "${dir}" && "${dir}" != "/" ]]; do
+    chmod a+rx "${dir}" 2>/dev/null || true
+    dir="$(dirname "${dir}")"
+  done
+}
 
 # Use TCP-only (`-k ""`) because Bazel sandbox `$TEST_TMPDIR` paths exceed
 # Linux's 107-byte Unix-domain `sun_path` limit.
@@ -53,8 +64,16 @@ pg_args=(
 )
 
 export LC_ALL=C
+export LD_LIBRARY_PATH="${pg_lib_dir}:${pg_root_real}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 if [[ "$(id -u)" -eq 0 ]]; then
+  # Ensure `nobody` can traverse both the runfiles symlinks and the underlying
+  # Bazel repo cache directory (which can be mode 0700 on local runners) so
+  # `initdb`/`postgres` can load bundled `libicuuc.so.72` and `share/` files.
+  make_traversable "$(dirname "${initdb_abs}")"
+  make_traversable "$(dirname "${initdb_real}")"
+  chmod -R a+rX "${pg_root_real}/bin" "${pg_root_real}/lib" "${pg_root_real}/share" 2>/dev/null || true
+
   # PostgreSQL refuses to run as root (UID 0), which occurs in OCI RBE
   # containers and `sudo`-elevated privileged test runs. Allocate the data
   # directory under `/tmp` (mode 1777) so `nobody` can traverse it even when
@@ -72,7 +91,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
       setpriv --reuid=nobody --regid="${pg_group}" --clear-groups "$@"
     else
       local quoted=""
-      printf -v quoted '%q ' "$@"
+      printf -v quoted '%q ' env "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" "$@"
       su -s /bin/sh nobody -c "${quoted}"
     fi
   }
