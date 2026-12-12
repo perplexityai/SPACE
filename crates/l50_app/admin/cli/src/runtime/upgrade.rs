@@ -21,6 +21,7 @@ pub(crate) mod guards;
 mod records;
 mod rollback;
 mod state;
+pub(crate) use rollback::RuntimeUpgradeRollbackArgs;
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -440,6 +441,7 @@ impl AdminClient {
                     .await
             }
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,
+            RuntimeUpgradeCommands::Rollback(args) => self.upgrade_rollback_command(args).await,
         }
     }
 

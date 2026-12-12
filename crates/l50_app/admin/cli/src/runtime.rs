@@ -154,7 +154,7 @@ struct Population {
 }
 
 /// The command that shows whether a policy write landed.
-const POLICY_CHECK: &str = "runtime env list";
+pub(super) const POLICY_CHECK: &str = "runtime env list";
 
 /// A page of a cursor-paged admin list.
 pub(crate) trait Paged: serde::de::DeserializeOwned {
