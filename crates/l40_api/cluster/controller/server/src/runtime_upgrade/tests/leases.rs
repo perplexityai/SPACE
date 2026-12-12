@@ -406,7 +406,7 @@ async fn an_abort_drops_the_upgrade_in_flight_and_drives_nothing_more() -> TestR
         started.elapsed() < Duration::from_secs(2),
         "the upgrade was dropped at the next renewal, before the local deadline"
     );
-    assert_eq!(driver.upgraded(), vec![found[0]]);
+    assert_eq!(driver.upgraded(), vec![found[2]]);
     assert_eq!(
         driver.state().finished,
         0,
@@ -446,7 +446,7 @@ async fn an_abort_drops_the_upgrade_in_flight_and_drives_nothing_more() -> TestR
     .execute(&db.pool)
     .await?;
     assert_eq!(tick(&reconciler).await, TickReport::default());
-    assert_eq!(driver.upgraded(), vec![found[0]]);
+    assert_eq!(driver.upgraded(), vec![found[2]]);
     assert_eq!(
         counts(&db.pool, campaign).await?,
         ItemCounts {

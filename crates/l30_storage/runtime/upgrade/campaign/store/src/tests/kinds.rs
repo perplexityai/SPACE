@@ -114,7 +114,7 @@ async fn template_items_are_paced_by_the_cluster_cap_alone() -> TestResult {
         && item.subject_kind == SubjectKind::TemplateRelease));
     assert_eq!(
         first.iter().map(|item| item.subject_id).collect::<Vec<_>>(),
-        releases[..3]
+        [releases[4], releases[3], releases[2]]
     );
     assert!(
         lease(&db, campaign).await?.is_empty(),
@@ -128,7 +128,7 @@ async fn template_items_are_paced_by_the_cluster_cap_alone() -> TestResult {
             .iter()
             .map(|item| item.subject_id)
             .collect::<Vec<_>>(),
-        [releases[3]]
+        [releases[1]]
     );
     Ok(())
 }
@@ -276,6 +276,408 @@ async fn force_restarts_creation_and_gated_completion_check_generation() -> Test
     assert_eq!(
         (rec.campaign.phase, rec.campaign.generation),
         (CampaignPhase::Completed, 3)
+    );
+    Ok(())
+}
+
+async fn insert_template(pool: &PgPool, name: &str, desired_state: &str) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO templates (id, name, visibility, desired_state)
+         VALUES ($1, $2, 'generic', $3)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(name)
+    .bind(desired_state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn insert_template_release(
+    pool: &PgPool,
+    template_name: &str,
+    hash: &str,
+    env: Option<EnvironmentReference>,
+    created_at_secs_ago: i64,
+    with_storage: bool,
+) -> TestResult<Uuid> {
+    let meta = env.map(|e| serde_json::json!({ "environment": e.to_string() }));
+    let id = sqlx::query_scalar::<_, Uuid>(sql!(
+        "INSERT INTO template_releases (template_name, type, hash, execution_metadata, created_at)
+         VALUES ($1, 'fc', $2, $3, now() - make_interval(secs => $4))
+         RETURNING id"
+    ))
+    .bind(template_name)
+    .bind(hash)
+    .bind(meta)
+    .bind(created_at_secs_ago as f64)
+    .fetch_one(pool)
+    .await?;
+    if with_storage {
+        sqlx::query(sql!(
+            "INSERT INTO template_release_storage_locations
+                 (template_release_id, storage_connection_string)
+             VALUES ($1, $2)"
+        ))
+        .bind(id)
+        .bind(format!("s3://bucket/{template_name}/{id}"))
+        .execute(pool)
+        .await?;
+    }
+    Ok(id)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn template_rolling_and_canary_lease_newest_version_created_at_first_with_cursor_wrap()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    sqlx::query(sql!(
+        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let e0 = environment(0);
+    let e1 = environment(1);
+    let e2 = environment(2);
+    insert_template(&db.pool, "app", "present").await?;
+
+    // Build 1 (oldest digest, 300s ago) has an early original on e2 and a late
+    // e0 row registered 10s ago: its version_created_at is 300s ago (matching
+    // catalog.rs), so it must rank OLDER than build 2 (200s ago) and build 3
+    // (100s ago) even though its own created_at is newer.
+    let h1 = format!("sha256:{}", "11".repeat(32));
+    let h1_bare = "11".repeat(32);
+    let h2 = format!("sha256:{}", "22".repeat(32));
+    let h3 = format!("sha256:{}", "33".repeat(32));
+    let _orig_h1 = insert_template_release(&db.pool, "app", &h1_bare, Some(e2), 300, true).await?;
+    let r_old_digest_late_row =
+        insert_template_release(&db.pool, "app", &h1, Some(e0), 10, true).await?;
+    let r_mid = insert_template_release(&db.pool, "app", &h2, Some(e0), 200, true).await?;
+    let r_newest = insert_template_release(&db.pool, "app", &h3, Some(e0), 100, true).await?;
+    let r_missing = Uuid::now_v7();
+
+    let sdb = Db::from(db.pool.clone());
+    let rolling = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: e0,
+            to: e1,
+            phase: CampaignPhase::Rolling,
+            per_cluster: 1,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    let subjects = [r_old_digest_late_row, r_mid, r_newest, r_missing];
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            rolling,
+            SubjectKind::TemplateRelease,
+            &subjects,
+            MAX_ATTEMPTS
+        )
+        .await?,
+        4
+    );
+
+    // Rolling cursor rotation: newest version_created_at first, missing last, then wrap.
+    let expected = [r_newest, r_mid, r_old_digest_late_row, r_missing];
+    let mut cursor = None;
+    for want in expected {
+        let leased = lease_items_after(&sdb, rolling, &mut cursor, LEASE, 8).await?;
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].subject_id, want);
+        // Release back to pending so the cursor advances through the ring.
+        assert!(
+            finish_item(
+                &db.pool,
+                &leased[0],
+                &ItemOutcome::Release(ItemError::new("hold"))
+            )
+            .await?
+        );
+    }
+    // Wrap back to the newest release.
+    let wrapped = lease_items_after(&sdb, rolling, &mut cursor, LEASE, 8).await?;
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(wrapped[0].subject_id, r_newest);
+    assert!(finish_item(&db.pool, &wrapped[0], &ItemOutcome::Done).await?);
+
+    // Canary: leases newest version_created_at first, prioritizes a started
+    // pending item over newer untouched items, and preserves single-item pacing.
+    let canary = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: e2,
+            to: e1,
+            phase: CampaignPhase::Canary,
+            per_cluster: 4,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            canary,
+            SubjectKind::TemplateRelease,
+            &subjects,
+            MAX_ATTEMPTS
+        )
+        .await?,
+        4
+    );
+    let mut canary_cur = None;
+    let c1 = lease_items_after(&sdb, canary, &mut canary_cur, LEASE, 8).await?;
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].subject_id, r_newest);
+    // Retry keeps r_newest started; even with cursor at r_newest, canary stays
+    // pinned on the started item instead of leasing r_mid.
+    assert!(
+        finish_item(
+            &db.pool,
+            &c1[0],
+            &ItemOutcome::Retry(ItemError::new("transient"))
+        )
+        .await?
+    );
+    let c2 = lease_items_after(&sdb, canary, &mut canary_cur, LEASE, 8).await?;
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0].subject_id, r_newest);
+    assert!(finish_item(&db.pool, &c2[0], &ItemOutcome::Done).await?);
+    assert!(
+        lease_items_after(&sdb, canary, &mut canary_cur, LEASE, 8)
+            .await?
+            .is_empty(),
+        "canary waits after one item is done"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn template_rolling_fast_completes_already_twinned_items_without_wave_slots() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    sqlx::query(sql!(
+        "DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let e0 = environment(0);
+    let e1 = environment(1);
+    insert_template(&db.pool, "live", "present").await?;
+    insert_template(&db.pool, "gone", "deleting").await?;
+
+    let h_same = format!("sha256:{}", "aa".repeat(32));
+    let h_alt_prefixed = format!("sha256:{}", "bb".repeat(32));
+    let h_alt_bare = "bb".repeat(32);
+    let h_untwinned = format!("sha256:{}", "cc".repeat(32));
+    let h_slot_taken = format!("sha256:{}", "dd".repeat(32));
+    let h_deleting = format!("sha256:{}", "ee".repeat(32));
+
+    let r_same = insert_template_release(&db.pool, "live", &h_same, Some(e0), 100, true).await?;
+    let _tw_same = insert_template_release(&db.pool, "live", &h_same, Some(e1), 50, true).await?;
+
+    let r_alt =
+        insert_template_release(&db.pool, "live", &h_alt_prefixed, Some(e0), 90, true).await?;
+    let _tw_alt =
+        insert_template_release(&db.pool, "live", &h_alt_bare, Some(e1), 40, true).await?;
+
+    let r_untwinned =
+        insert_template_release(&db.pool, "live", &h_untwinned, Some(e0), 80, true).await?;
+
+    let r_slot_taken =
+        insert_template_release(&db.pool, "live", &h_slot_taken, Some(e0), 70, true).await?;
+    // Storage-less occupant in e1 must NOT fast-complete r_slot_taken.
+    let _empty_tw =
+        insert_template_release(&db.pool, "live", &h_slot_taken, Some(e1), 30, false).await?;
+
+    let r_deleting =
+        insert_template_release(&db.pool, "gone", &h_deleting, Some(e0), 60, true).await?;
+    let _tw_deleting =
+        insert_template_release(&db.pool, "gone", &h_deleting, Some(e1), 20, true).await?;
+
+    let sdb = Db::from(db.pool.clone());
+    // Canary must NOT fast-complete already-twinned items to done (would stall canary).
+    let canary = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: e0,
+            to: e1,
+            phase: CampaignPhase::Canary,
+            per_cluster: 1,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            canary,
+            SubjectKind::TemplateRelease,
+            &[r_same, r_untwinned],
+            MAX_ATTEMPTS
+        )
+        .await?,
+        2
+    );
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, canary, e1, false).await?,
+        0,
+        "canary phase must not fast-complete items"
+    );
+    let c_leased = lease(&db, canary).await?;
+    assert_eq!(c_leased.len(), 1);
+    assert_eq!(c_leased[0].subject_id, r_untwinned);
+    assert_eq!(item_counts(&db.pool, canary).await?.done, 0);
+    abort_campaign(&sdb, canary, &PhaseChange::default()).await?;
+    // Clear the aborted canary's in-flight lease so rolling can lease r_untwinned.
+    lapse_leases(&db.pool, canary).await?;
+    release_lapsed_in_finished(&db.pool).await?;
+
+    // Rolling fast-completes r_same and r_alt to done with attempts = 0 without
+    // taking wave slots, and immediately leases the 3 remaining items.
+    let rolling = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: e0,
+            to: e1,
+            phase: CampaignPhase::Rolling,
+            per_cluster: 3,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            rolling,
+            SubjectKind::TemplateRelease,
+            &[r_same, r_alt, r_untwinned, r_slot_taken, r_deleting],
+            MAX_ATTEMPTS
+        )
+        .await?,
+        5
+    );
+    let leased = lease(&db, rolling).await?;
+    assert_eq!(
+        leased.iter().map(|i| i.subject_id).collect::<Vec<_>>(),
+        [r_deleting, r_slot_taken, r_untwinned]
+    );
+    assert_eq!(
+        item_counts(&db.pool, rolling).await?,
+        ItemCounts {
+            in_flight: 3,
+            done: 2,
+            ..ItemCounts::default()
+        }
+    );
+    for fast_done in [r_same, r_alt] {
+        let row = test_support::item(&db.pool, rolling, fast_done)
+            .await?
+            .expect("item exists");
+        assert_eq!((row.phase.as_str(), row.attempts), ("done", 0));
+    }
+
+    // Explicit fast_complete_twinned_template_items with to_includes_unbound=true
+    // handles rollback campaigns toward an initial environment with unbound originals.
+    let h_unbound = format!("sha256:{}", "ff".repeat(32));
+    let _unbound_e0 =
+        insert_template_release(&db.pool, "live", &h_unbound, None, 200, true).await?;
+    let r_e1 = insert_template_release(&db.pool, "live", &h_unbound, Some(e1), 50, true).await?;
+    let rollback = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: e1,
+            to: e0,
+            phase: CampaignPhase::Rolling,
+            per_cluster: 1,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            rollback,
+            SubjectKind::TemplateRelease,
+            &[r_e1],
+            MAX_ATTEMPTS
+        )
+        .await?,
+        1
+    );
+    // Losing guard: mismatched target environment does nothing.
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, rollback, e1, true).await?,
+        0
+    );
+    assert_eq!(
+        test_support::item(&db.pool, rollback, r_e1)
+            .await?
+            .expect("item exists")
+            .phase,
+        "pending"
+    );
+    // Winning case on rolling rollback campaign.
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, rollback, e0, true).await?,
+        1
+    );
+    let row = test_support::item(&db.pool, rollback, r_e1)
+        .await?
+        .expect("item exists");
+    assert_eq!((row.phase.as_str(), row.attempts), ("done", 0));
+
+    // Failure budget reached: neither lease_items nor fast_complete_twinned_template_items
+    // mutates pending items.
+    let budgeted = insert_campaign(
+        &db.pool,
+        templates(CampaignSeed {
+            from: environment(2),
+            to: e1,
+            phase: CampaignPhase::Rolling,
+            per_cluster: 2,
+            failure_budget: 1,
+            ..CampaignSeed::default()
+        }),
+    )
+    .await?;
+    let failed_id = Uuid::now_v7();
+    assert_eq!(
+        insert_pending(
+            &sdb,
+            budgeted,
+            SubjectKind::TemplateRelease,
+            &[failed_id, r_same],
+            MAX_ATTEMPTS
+        )
+        .await?,
+        2
+    );
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items SET phase = 'failed', attempts = 1
+         WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(budgeted)
+    .bind(failed_id)
+    .execute(&db.pool)
+    .await?;
+    assert!(lease(&db, budgeted).await?.is_empty());
+    assert_eq!(
+        fast_complete_twinned_template_items(&sdb, budgeted, e1, false).await?,
+        0
+    );
+    assert_eq!(
+        test_support::item(&db.pool, budgeted, r_same)
+            .await?
+            .expect("item exists")
+            .phase,
+        "pending"
     );
     Ok(())
 }

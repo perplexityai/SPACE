@@ -105,10 +105,11 @@ pub use create::{
     CreateCampaignError, NewCampaign, REASON_MAX_CHARS, check_reason, create_campaign, validate,
 };
 pub use items::{
-    ItemOutcome, LeaseError, LeasedItem, RETIRED_ATTEMPTS, RedriveReport, finish_item,
-    finish_item_phase, insert_pending, lease_items, lease_items_after, lease_selected_items,
-    leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move, redrive_expired,
-    release_lapsed_in_finished, renew_lease, retire_skipped,
+    ItemOutcome, LeaseError, LeasedItem, RETIRED_ATTEMPTS, RedriveReport,
+    fast_complete_twinned_template_items, finish_item, finish_item_phase, insert_pending,
+    lease_items, lease_items_after, lease_selected_items, leased_partial_move_recorded,
+    lock_leasing_campaign, mark_leased_partial_move, redrive_expired, release_lapsed_in_finished,
+    renew_lease, retire_skipped,
 };
 pub use nodeless_stranded::{PendingNodelessPage, pending_nodeless_subjects};
 pub use phase::{

@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
@@ -230,7 +231,13 @@ pub async fn lease_items(
     Ok(leased)
 }
 
-/// [`lease_items`] rotating through `campaign_id`'s pending `subject_id` ring after `*after`.
+/// [`lease_items`] rotating through `campaign_id`'s pending ring after `*after`.
+///
+/// For [`CampaignKind::Templates`], the ring is newest-first by each release's
+/// `version_created_at` (matching `template_release_store::catalog::list_latest`
+/// with `created_at DESC, subject_id DESC` tie-breakers, and missing releases
+/// last), and rolling leases fast-complete already-twinned pending items before
+/// selecting candidates. Other kinds rotate by ascending `subject_id`.
 pub async fn lease_items_after(
     db: &Db,
     id: CampaignId,
@@ -238,12 +245,59 @@ pub async fn lease_items_after(
     lease: Duration,
     lim: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
-    let cur = (*after).unwrap_or_else(uuid::Uuid::nil);
-    let (leased, next) = lease_in(db, id, None, Some(cur), lease, lim).await?;
+    let (leased, next) = lease_in(db, id, None, *after, lease, lim).await?;
     if let Some(next) = next {
         *after = Some(next);
     }
     Ok(leased)
+}
+
+/// Fast-complete pending `template_release` items of a rolling `templates`
+/// campaign whose release is already in `to_environment_ref`'s partition
+/// (including unbound originals when `to_includes_unbound` is true) or already
+/// has a usable twin there.
+///
+/// Takes the campaign row lock (`FOR UPDATE`) and the `TemplateRelease` lease
+/// handoff lock in the canonical lock order, and does nothing unless the
+/// campaign is a rolling `templates` campaign targeting `to_environment_ref`.
+/// Returns how many items moved from `pending` to `done`.
+pub async fn fast_complete_twinned_template_items(
+    db: &Db,
+    campaign_id: CampaignId,
+    to_environment_ref: EnvironmentReference,
+    to_includes_unbound: bool,
+) -> Result<u64, DbError> {
+    let mut tx = db.begin().await?;
+    let to_env = to_environment_ref.to_string();
+    let res = async {
+        let Some(failure_budget) = sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT failure_budget
+             FROM runtime_upgrade_campaigns
+             WHERE id = $1
+               AND kind = $2
+               AND phase = $3
+               AND to_environment_ref = $4
+             FOR UPDATE"
+        ))
+        .bind(campaign_id)
+        .bind(CampaignKind::Templates.as_str())
+        .bind(CampaignPhase::Rolling.as_str())
+        .bind(&to_env)
+        .fetch_optional((&mut tx).into_sqlx())
+        .await?
+        else {
+            return Ok(0);
+        };
+        let failure_budget = u64::try_from(failure_budget).unwrap_or(0);
+        if crate::phase::count_failed(&mut tx, campaign_id).await? >= failure_budget {
+            return Ok(0);
+        }
+        lock_lease_handoff(&mut tx, SubjectKind::TemplateRelease, Handoff::Lease).await?;
+        nodeless::fast_complete_twinned_in_tx(&mut tx, campaign_id, &to_env, to_includes_unbound)
+            .await
+    }
+    .await;
+    end_transaction(tx, res).await
 }
 
 /// Lease only `subject_ids` (in slice order) from `campaign_id`'s `pending` items.
@@ -326,6 +380,7 @@ pub(super) struct LeaseHeader {
     pub(super) canary: bool,
     pub(super) per_node: u64,
     pub(super) effective_per_cluster: i64,
+    pub(super) failure_budget: u64,
     pub(super) to_environment_ref: Option<String>,
 }
 
@@ -384,6 +439,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
                 canary,
                 per_node: u64::try_from(per_node).unwrap_or(0),
                 effective_per_cluster,
+                failure_budget,
                 to_environment_ref,
             },
             Pacing {

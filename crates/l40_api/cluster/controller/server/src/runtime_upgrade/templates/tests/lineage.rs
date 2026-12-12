@@ -14,13 +14,12 @@ async fn a_derived_template_is_twinned_after_its_base() -> TestResult {
     };
     fixture.template("base").await?;
     fixture.template("derived").await?;
-    // Registered first, so its id sorts first and the canary leases it.
-    let base_hash = format!("sha256:{}", "0b".repeat(32));
+    // Registered after its base, so it's newer and the canary leases it first.
+    let (base, base_hash) = fixture.release("base", 0x0b, None).await?;
     let (derived, derived_hash) = fixture
         .release("derived", 0x0d, Some(("base", &base_hash)))
         .await?;
-    let (base, base_hash) = fixture.release("base", 0x0b, None).await?;
-    assert!(derived < base);
+    assert!(base < derived);
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Canary, 1).await?;
     let reconciler = fixture.reconciler();
@@ -67,8 +66,8 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
     const DEPTH: u8 = 24;
     let name = |level: u8| format!("level-{level}");
     let hash = |level: u8| format!("sha256:{}", format!("{:02x}", level + 1).repeat(32));
-    // The deepest first, so its item has the lowest id and is leased first.
-    let levels: Vec<u8> = (0..DEPTH).rev().collect();
+    // Root first, deepest last so the deepest descendant is newest and leased first.
+    let levels: Vec<u8> = (0..DEPTH).collect();
     let names: Vec<String> = levels.iter().map(|level| name(*level)).collect();
     fixture.templates(&names).await?;
     let bases: Vec<Option<(String, String)>> = levels
@@ -155,13 +154,14 @@ async fn a_deep_lineage_is_twinned_from_its_deepest_descendant() -> TestResult {
         (counts.done, counts.failed, counts.skipped),
         (u64::from(DEPTH), 0, 0)
     );
-    // Each item was charged one attempt, so none failed and was retried.
+    // Only the deepest descendant took a lease; the 23 bases fast-completed
+    // without consuming a wave slot or lease attempt.
     let leases: i64 = store::test_support::items(fixture.pool(), campaign)
         .await?
         .iter()
         .map(|item| item.attempts)
         .sum();
-    assert_eq!(leases, i64::from(DEPTH));
+    assert_eq!(leases, 1);
     // Each found the twin the first item made, and wrote no metadata of its
     // own.
     // Every release is a level's, stored under either spelling of its digest.
@@ -232,16 +232,14 @@ async fn a_base_that_cant_move_fails_its_derived_item() -> TestResult {
     };
     fixture.template("child").await?;
     fixture.template("base").await?;
-    // The child first, so its item is leased first.
-    let base_hash = format!("sha256:{}", "01".repeat(32));
+    // The base first (older) and child second (newer), so the child is leased first.
+    // The base records no execution metadata and is an aarch64 image, which
+    // the target can't run.
+    let (base, base_hash) = fixture.release("base", 1, None).await?;
+    aged::release_without_execution_metadata(fixture.pool(), base).await?;
     let (child, child_hash) = fixture
         .release("child", 2, Some(("base", &base_hash)))
         .await?;
-    // The base records no execution metadata and is an aarch64 image, which
-    // the target can't run.
-    let (base, made) = fixture.release("base", 1, None).await?;
-    assert_eq!(made, base_hash);
-    aged::release_without_execution_metadata(fixture.pool(), base).await?;
     let prefix = format!("space/templates/base/{base_hash}");
     fixture.objects.put(
         BUCKET,
@@ -292,11 +290,10 @@ async fn a_base_skipped_at_its_commit_holds_back_its_derived_twin() -> TestResul
     };
     fixture.template("child").await?;
     fixture.template("base").await?;
-    let base_hash = format!("sha256:{}", "01".repeat(32));
+    let (_, base_hash) = fixture.release("base", 1, None).await?;
     let (child, child_hash) = fixture
         .release("child", 2, Some(("base", &base_hash)))
         .await?;
-    fixture.release("base", 1, None).await?;
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     let reconciler = fixture.reconciler_with(Arc::new(HookedObjects {
@@ -334,9 +331,9 @@ async fn a_derived_build_the_target_cant_run_leaves_its_base_alone() -> TestResu
     };
     fixture.template("child").await?;
     fixture.template("base").await?;
-    let base_hash = format!("sha256:{}", "01".repeat(32));
-    // The child first, so its item is leased first: an aarch64 image that
-    // records no execution metadata, which the target can't run.
+    let (_, base_hash) = fixture.release("base", 1, None).await?;
+    // The child after its base, so it's newer and leased first: an aarch64
+    // image that records no execution metadata, which the target can't run.
     let (child, child_hash) = fixture
         .release("child", 2, Some(("base", &base_hash)))
         .await?;
@@ -360,8 +357,6 @@ async fn a_derived_build_the_target_cant_run_leaves_its_base_alone() -> TestResu
         &format!("{prefix}/manifest.json"),
         b"{\"arch\": \"\"}".to_vec(),
     );
-    let (_, made) = fixture.release("base", 1, None).await?;
-    assert_eq!(made, base_hash);
     fixture.set_default(fixture.e1).await?;
     let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
     let reconciler = fixture.reconciler();
