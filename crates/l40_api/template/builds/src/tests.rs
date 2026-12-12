@@ -1102,3 +1102,225 @@ async fn failed_acceptance_revokes_only_its_publication_grant(
     assert_eq!(remaining, expected);
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+enum DefaultEnvSubmissionKind {
+    Organization,
+    E2b,
+    System,
+}
+
+#[rstest]
+#[case::org_binds_default(DefaultEnvSubmissionKind::Organization, true, None)]
+#[case::e2b_binds_default(DefaultEnvSubmissionKind::E2b, true, None)]
+#[case::system_binds_default(DefaultEnvSubmissionKind::System, true, None)]
+#[case::explicit_overrides_default(
+    DefaultEnvSubmissionKind::System,
+    true,
+    Some(format!("sha256:{}", "2".repeat(64)))
+)]
+#[case::no_default_stays_unbound(DefaultEnvSubmissionKind::Organization, false, None)]
+#[tokio::test]
+async fn submit_template_build_resolves_cluster_default_environment(
+    #[future] template_controller_fixture: TestDbResult<TemplateControllerFixture>,
+    #[case] kind: DefaultEnvSubmissionKind,
+    #[case] set_cluster_default: bool,
+    #[case] explicit: Option<String>,
+) -> TestDbResult<()> {
+    use pplx_space_runtime_environment_policy_store::{
+        PolicyChange, PolicyChangeReason, set_default,
+    };
+
+    let fixture = template_controller_fixture.await?;
+    let pool = &fixture._db.pool;
+    let default_env: EnvironmentReference = format!("sha256:{}", "1".repeat(64)).parse()?;
+    if set_cluster_default {
+        let mut tx = pool.begin().await?;
+        set_default(
+            &mut *tx,
+            default_env,
+            &PolicyChange {
+                actor: None,
+                reason: PolicyChangeReason::new("test default")?,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    let explicit_env = explicit
+        .as_deref()
+        .map(str::parse::<EnvironmentReference>)
+        .transpose()?;
+    let expected_env = explicit_env.or(set_cluster_default.then_some(default_env));
+
+    let (target, client_build_id) = match kind {
+        DefaultEnvSubmissionKind::Organization => {
+            let name = TemplateName::parse("org-app")?;
+            insert_org_specific_template(pool, name.as_str(), TEST_ORG.as_uuid()).await?;
+            (TemplateBuildTarget::Organization(name), None)
+        }
+        DefaultEnvSubmissionKind::E2b => {
+            let name = TemplateName::parse("e2b-app")?;
+            insert_org_specific_template(pool, name.as_str(), TEST_ORG.as_uuid()).await?;
+            (
+                TemplateBuildTarget::Organization(name),
+                Some(BuildRunId::new().to_string()),
+            )
+        }
+        DefaultEnvSubmissionKind::System => {
+            (TemplateBuildTarget::System(SystemTemplate::Seed), None)
+        }
+    };
+    let template_name = target.template_name();
+    let submission = TemplateBuildSubmission {
+        environment: explicit_env,
+        target,
+        client_build_id: client_build_id.clone(),
+        recipe: build_proto::Recipe::default(),
+        force: false,
+        publish_tags: vec![],
+        client: ClientContext::default(),
+        org_id: TEST_ORG,
+    };
+
+    let mut dispatched = None;
+    let (job_id, base_response) = accepted_build(Some(fixture.builder_node_id));
+    let actual = fixture
+        .controller
+        .submit_template_build_with(submission, |request| {
+            let echoed_env = request
+                .environment
+                .as_ref()
+                .map(|input| input.reference.clone());
+            dispatched = Some(request);
+            let response = BuildTemplateResponse {
+                environment: echoed_env,
+                ..base_response
+            };
+            std::future::ready(Ok(response))
+        })
+        .await?;
+
+    let request = dispatched.expect("builder should receive the request");
+    match expected_env {
+        Some(reference) => {
+            assert!(
+                request.recipe.is_none(),
+                "bound build must use the fail-closed wire arm"
+            );
+            let input = request.environment.expect("environment wire binding");
+            assert_eq!(input.reference, reference.to_string());
+            assert!(input.recipe.is_some());
+            assert_eq!(
+                actual.environment.as_deref(),
+                Some(reference.to_string().as_str())
+            );
+        }
+        None => {
+            assert!(request.recipe.is_some());
+            assert!(request.environment.is_none());
+            assert_eq!(actual.environment, None);
+        }
+    }
+    assert_eq!(actual.job_id, job_id.to_string());
+    let lookup_key = client_build_id.unwrap_or_else(|| job_id.to_string());
+    let recorded = fixture
+        .store
+        .lookup_build(TEST_ORG, &template_name, &lookup_key)
+        .await?;
+    assert_eq!(recorded.map(|job| job.daemon_job_id), Some(job_id));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn submit_template_build_fails_closed_on_policy_error_and_unacknowledged_default(
+    #[future] template_controller_fixture: TestDbResult<TemplateControllerFixture>,
+) -> TestDbResult<()> {
+    use pplx_space_runtime_environment_policy_store::{
+        PolicyChange, PolicyChangeReason, set_default,
+    };
+
+    let fixture = template_controller_fixture.await?;
+    let pool = &fixture._db.pool;
+    let default_env: EnvironmentReference = format!("sha256:{}", "3".repeat(64)).parse()?;
+    let mut tx = pool.begin().await?;
+    set_default(
+        &mut *tx,
+        default_env,
+        &PolicyChange {
+            actor: None,
+            reason: PolicyChangeReason::new("test default")?,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let make_submission = || TemplateBuildSubmission {
+        environment: None,
+        target: TemplateBuildTarget::System(SystemTemplate::Seed),
+        client_build_id: None,
+        recipe: build_proto::Recipe::default(),
+        force: false,
+        publish_tags: vec![],
+        client: ClientContext::default(),
+        org_id: TEST_ORG,
+    };
+
+    // An older builder that rejects `recipe: None` fails closed and withdraws the grant.
+    let rejected = fixture
+        .controller
+        .submit_template_build_with(make_submission(), |request| {
+            assert!(request.recipe.is_none() && request.environment.is_some());
+            std::future::ready(Err(TemplateBuildAttemptError::Rpc(
+                tonic::Status::invalid_argument("recipe is required"),
+            )))
+        })
+        .await
+        .expect_err("legacy builder rejection must surface an error");
+    assert!(matches!(
+        rejected,
+        TemplateBuildSubmitError::MaybeAccepted { job_id: None, .. }
+    ));
+    assert!(
+        pplx_space_template_store::test_support::system_publication_grants(pool)
+            .await?
+            .is_empty(),
+        "rejected build must withdraw its publication grant"
+    );
+
+    // A builder that accepts without echoing the resolved default fails closed.
+    let (job_id, unacknowledged) = accepted_build(Some(fixture.builder_node_id));
+    let mismatch = fixture
+        .controller
+        .submit_template_build_with(make_submission(), |_| {
+            std::future::ready(Ok(unacknowledged))
+        })
+        .await
+        .expect_err("omitted environment acknowledgement must fail closed");
+    assert!(matches!(
+        mismatch,
+        TemplateBuildSubmitError::MaybeAccepted { job_id: Some(id), .. } if id == job_id
+    ));
+
+    // A missing policy row fails closed before creating grants or calling the builder.
+    sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
+        .execute(pool)
+        .await?;
+    let mut dispatched = false;
+    let policy_err = fixture
+        .controller
+        .submit_template_build_with(make_submission(), |_| {
+            dispatched = true;
+            std::future::ready(Ok(accepted_build(Some(fixture.builder_node_id)).1))
+        })
+        .await
+        .expect_err("missing policy row must fail closed");
+    assert!(!dispatched, "policy failure must abort before dispatch");
+    assert!(matches!(
+        policy_err,
+        TemplateBuildSubmitError::NotAccepted(error)
+            if error.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    ));
+    Ok(())
+}

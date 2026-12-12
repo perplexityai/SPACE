@@ -10331,6 +10331,7 @@ dependencies = [
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
  "pplx-space-postgres-pool",
+ "pplx-space-runtime-environment-policy-store",
  "pplx-space-sql-locator",
  "pplx-space-substrate",
  "pplx-space-substrate-direct",

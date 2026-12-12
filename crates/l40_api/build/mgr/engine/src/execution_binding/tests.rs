@@ -508,3 +508,87 @@ fn custom_guest_kernel_binds_on_e1_and_fails_closed_on_swap_or_foreign_catalog_k
         .execution_requirements_with_boot_component(&custom_boot)
         .unwrap_err();
 }
+
+#[test]
+fn bound_e1_derived_build_accepts_componentless_unbound_e0_base_and_rejects_foreign_or_non_initial()
+{
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    let catalog = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
+    let find = |name| catalog.iter().find(|entry| entry.name() == name).unwrap();
+    let e0_def = find("e0").definition();
+    let e1_def = find("fc-1.17.0-linux-6.1.155").definition();
+    let e2_def = find("fc-1.17.0-linux-6.18.44").definition();
+    let stock_e1 = e1_def.execution_requirements().unwrap();
+    let e1_binding = BuildExecutionBinding::from_response(
+        Some(e1_def.reference()),
+        ResolveExecutionEnvironmentResponse {
+            accepted_selection: 0,
+            definition: Some(e1_def.into()),
+            execution: Some((&stock_e1).into()),
+        },
+    )
+    .unwrap();
+
+    // Unbound E0 base with empty components (legacy pre-component metadata) normalizes to E0 stock.
+    let legacy_componentless = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
+    let normalized = super::cold_boot_source_requirements(&legacy_componentless);
+    assert_eq!(
+        normalized.as_ref(),
+        &e0_def.execution_requirements().unwrap()
+    );
+    super::reject_foreign_catalog_kernel(e1_def.reference(), &normalized).unwrap();
+    assert_eq!(
+        super::source_boot_component(e1_def.reference(), &normalized),
+        None
+    );
+    e1_binding.check_base_source(&legacy_componentless).unwrap();
+
+    // Unbound E0 base with E0 stock kernel also binds cleanly to E1.
+    let stock_e0 = e0_def.execution_requirements().unwrap();
+    let unbound_stock_e0 = ExecutionMetadata::new(
+        stock_e0.runtime().clone(),
+        stock_e0.guest(),
+        stock_e0.state_format().cloned(),
+        stock_e0.components().to_vec(),
+    )
+    .unwrap();
+    super::reject_foreign_catalog_kernel(e1_def.reference(), &unbound_stock_e0).unwrap();
+    assert_eq!(
+        super::source_boot_component(e1_def.reference(), &unbound_stock_e0),
+        None
+    );
+    e1_binding.check_base_source(&unbound_stock_e0).unwrap();
+
+    // E2 (different stock kernel) still rejects the normalized E0 base.
+    assert!(matches!(
+        super::reject_foreign_catalog_kernel(e2_def.reference(), &normalized),
+        Err(BuildExecutionBindingError::Binding(
+            EnvironmentBindingError::BootComponents
+        ))
+    ));
+
+    // Non-initial componentless metadata is not normalized and still fails closed.
+    let non_initial = ExecutionMetadata::new(
+        RuntimeIdentity {
+            kind: RuntimeKind::Firecracker,
+            version: "1.16.0".parse().unwrap(),
+        },
+        GuestPlatform {
+            os: GuestOperatingSystem::Linux,
+            architecture: Arch::X86_64,
+        },
+        None,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        super::cold_boot_source_requirements(&non_initial).as_ref(),
+        &non_initial
+    );
+    assert!(matches!(
+        e1_binding.check_base_source(&non_initial),
+        Err(BuildExecutionBindingError::Binding(
+            EnvironmentBindingError::BootComponents
+        ))
+    ));
+}

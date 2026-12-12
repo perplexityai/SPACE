@@ -576,6 +576,7 @@ pplx-space-runtime-environment-policy-store = [
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
   "pplx-space-substrate-kubernetes",
+  "pplx-space-template-builds",
 ]
 pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",

@@ -26,6 +26,7 @@ pplx-space-execution-spec = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
+pplx-space-runtime-environment-policy-store = { workspace = true }
 pplx-space-substrate = { workspace = true }
 pplx-space-template-model = { workspace = true }
 pplx-space-template-release-store = { workspace = true }

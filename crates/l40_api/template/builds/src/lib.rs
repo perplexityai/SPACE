@@ -57,6 +57,18 @@ fn build_jobs_store_error(
     }
 }
 
+fn runtime_environment_policy_error(
+    message: &'static str,
+    error: pplx_space_runtime_environment_policy_store::GetPolicyError,
+) -> ControllerError {
+    match error {
+        pplx_space_runtime_environment_policy_store::GetPolicyError::Database(sql) => {
+            db_contention_error(message, &sql)
+        }
+        other => internal_error(message, other),
+    }
+}
+
 const TEMPLATE_BUILD_SUBMIT_ATTEMPTS: usize = 3;
 const TEMPLATE_BUILD_SUBMIT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -364,20 +376,46 @@ impl<A: SubstrateAdapter> TemplateController<A> {
 
     pub async fn submit_template_build(
         &self,
-        mut submission: TemplateBuildSubmission,
+        submission: TemplateBuildSubmission,
     ) -> Result<StartBuildResponse, TemplateBuildSubmitError> {
+        self.submit_template_build_with(submission, |request| {
+            self.start_template_build_request(request)
+        })
+        .await
+    }
+
+    async fn submit_template_build_with<F, Fut>(
+        &self,
+        mut submission: TemplateBuildSubmission,
+        dispatch: F,
+    ) -> Result<StartBuildResponse, TemplateBuildSubmitError>
+    where
+        F: FnOnce(StartBuildRequest) -> Fut,
+        Fut: Future<Output = Result<BuildTemplateResponse, TemplateBuildAttemptError>>,
+    {
         let org_id = submission.org_id;
-        let environment = submission.environment;
+        let environment = match submission.environment {
+            Some(environment) => Some(environment),
+            None => {
+                let default = pplx_space_runtime_environment_policy_store::get_default(&self.pool)
+                    .await
+                    .map_err(|error| {
+                        TemplateBuildSubmitError::NotAccepted(runtime_environment_policy_error(
+                            "failed to load cluster default runtime environment",
+                            error,
+                        ))
+                    })?;
+                submission.environment = default;
+                default
+            }
+        };
         let template_name = submission.target.template_name();
         let (base_grant, publication_grant) = self
             .authorize_submission(&mut submission)
             .await
             .map_err(TemplateBuildSubmitError::NotAccepted)?;
         let client_build_id = submission.client_build_id.clone();
-        let response = match self
-            .start_template_build_request(
-                submission.into_start_build_request(Some(publication_grant)),
-            )
+        let response = match dispatch(submission.into_start_build_request(Some(publication_grant)))
             .await
         {
             Ok(response) => response,
