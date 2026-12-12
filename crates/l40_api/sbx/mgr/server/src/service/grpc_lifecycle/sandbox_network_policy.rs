@@ -144,32 +144,28 @@ impl SandboxManagerService {
                 "network policy generation conflict",
             ));
         }
-        match outcome.decision {
-            crate::db::NetworkPolicyOverrideUpdate::Apply => {
-                crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "apply");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Repair => {
-                crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "repair");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Skip => {
-                crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
-            }
-            crate::db::NetworkPolicyOverrideUpdate::Conflict => unreachable!("handled above"),
-        }
-
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
         // A policy with forward rules reaches only a gateway that enforces
         // them. Otherwise it stays unapplied, the gateway keeps the policy it
-        // had, and the reply says UNSUPPORTED. Without a live gateway, the one
-        // the next wake launches runs the installed binary.
-        let unsupported = effective_policy.policy.has_egress_forward_rules()
-            && if Self::sandbox_has_live_net_gateway(&sandbox) {
-                self.forward_rules_gate(&sandbox, true).await
-                    == crate::gateway_capabilities::ForwardRulesGate::Unsupported
-            } else {
-                !crate::gateway_capabilities::INSTALLED_GATEWAY.installed_supports_forward_rules()
-            };
+        // had, and the reply says UNSUPPORTED.
+        let unsupported = self
+            .forward_rules_refused(&sandbox, &effective_policy.policy)
+            .await;
+        if !unsupported {
+            match outcome.decision {
+                crate::db::NetworkPolicyOverrideUpdate::Apply => {
+                    crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "apply");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Repair => {
+                    crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "repair");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Skip => {
+                    crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
+                }
+                crate::db::NetworkPolicyOverrideUpdate::Conflict => unreachable!("handled above"),
+            }
+        }
         let mut refreshed_sandbox = None;
         if unsupported {
             crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
