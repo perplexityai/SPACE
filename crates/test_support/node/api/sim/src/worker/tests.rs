@@ -134,6 +134,7 @@ async fn create_then_state_then_start() {
         restore_artifact_as_new: None,
         expected_local_artifact_id: None,
         cold_boot_target_environment: None,
+        memory_declared: false,
     }))
     .await
     .unwrap();
@@ -227,6 +228,7 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            memory_declared: false,
         }))
         .await
         .unwrap();
@@ -571,6 +573,7 @@ fn start_request(sandbox_id: &str) -> sbx::StartRequest {
         cold_boot_target_environment: None,
         route_identity: None,
         restore_artifact_as_new: None,
+        memory_declared: false,
     }
 }
 

@@ -72,6 +72,7 @@ const (
 	sandboxCheckpointAnnotation                  = "space.pplx.net/checkpoint"
 	sandboxVCPUAnnotation                        = "space.pplx.net/vcpu"
 	sandboxMemoryMiBAnnotation                   = "space.pplx.net/memory-mib"
+	sandboxMemoryDeclaredAnnotation              = "space.pplx.net/memory-declared"
 	sandboxExecutionGenerationAnnotation         = "space.pplx.net/execution-generation"
 	sandboxActivationAttemptIDAnnotation         = "space.pplx.net/activation-attempt-id"
 	sandboxRouteGenerationAnnotation             = "space.pplx.net/route-generation"
@@ -552,6 +553,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			SandboxId:                sbxID,
 			Vcpu:                     sandboxVCPU,
 			MemoryMib:                sandboxMemoryMiB,
+			MemoryDeclared:           spec.Annotations[sandboxMemoryDeclaredAnnotation] == "true",
 			Checkpoint:               sandboxCheckpoint,
 			Blocking:                 false,
 			NetnsPath:                ptr(netnsPath),
@@ -798,9 +800,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		SandboxId: sbxID,
 		Blocking:  false,
 		StartContext: &pb.WakeStartContext{
-			Vcpu:      sandboxVCPU,
-			MemoryMib: sandboxMemoryMiB,
-			NetnsPath: ptr(netnsPath),
+			Vcpu:           sandboxVCPU,
+			MemoryMib:      sandboxMemoryMiB,
+			MemoryDeclared: spec.Annotations[sandboxMemoryDeclaredAnnotation] == "true",
+			NetnsPath:      ptr(netnsPath),
 			RouteIdentity: routeIdentity(
 				sandboxRouteGeneration,
 				sandboxCurrentNodeID,

@@ -95,6 +95,24 @@ pub fn is_template_policy_dependency(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+const MEMORY_POLICY_REFUSAL_PREFIX: &str = "requested memory_mib ";
+const MEMORY_POLICY_REFUSAL_INFIX: &str = " exceeds this node's allowed ";
+
+/// A fresh start's declared guest memory is above what this node's policy
+/// allows. The message is the contract: it reaches the Kubernetes substrate
+/// only as text inside a kubelet event, with no gRPC metadata.
+pub fn memory_policy_refusal_status(requested_mib: u32, allowed_mib: u32) -> tonic::Status {
+    tonic::Status::failed_precondition(format!(
+        "{MEMORY_POLICY_REFUSAL_PREFIX}{requested_mib}{MEMORY_POLICY_REFUSAL_INFIX}{allowed_mib} MiB"
+    ))
+}
+
+pub fn is_memory_policy_refusal_message(message: &str) -> bool {
+    message
+        .strip_prefix(MEMORY_POLICY_REFUSAL_PREFIX)
+        .is_some_and(|rest| rest.contains(MEMORY_POLICY_REFUSAL_INFIX))
+}
+
 /// Set on a Stop error sandbox-manager answered before admitting the stop.
 /// `Unavailable` also reports a connection that dropped after admission, so a
 /// caller that tracks whether its own Stop owns the sandbox reads only a
@@ -277,6 +295,7 @@ pub fn direct_restore_start_request(
         sandbox_id,
         vcpu: None,
         memory_mib: None,
+        memory_declared: false,
         checkpoint: Some("suspend".to_string()),
         from_warm: false,
         blocking,

@@ -97,6 +97,29 @@ fn local_create_and_start_delegate_direct_identity_to_sandbox_manager() {
 }
 
 #[test]
+fn only_an_explicit_memory_on_a_cold_start_is_declared() {
+    let declared = |checkpoint: Option<&str>, memory, from_warm| {
+        local_start_request(
+            "sandbox-id".to_string(),
+            checkpoint.map(str::to_owned),
+            memory,
+            from_warm,
+            true,
+            None,
+        )
+        .memory_declared
+    };
+
+    assert!(declared(None, Some(40_960), false));
+    assert!(!declared(None, None, false), "default memory");
+    assert!(
+        !declared(Some("ckpt"), Some(40_960), false),
+        "checkpoint restore"
+    );
+    assert!(!declared(None, Some(40_960), true), "warm-snapshot start");
+}
+
+#[test]
 fn a_discard_delete_needs_its_reason_and_one_full_uuid() {
     const ID: &str = "019a0000-0000-7000-8000-000000000001";
     let parse = |extra: &[&str]| {

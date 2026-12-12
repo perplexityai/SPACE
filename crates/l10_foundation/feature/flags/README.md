@@ -149,6 +149,7 @@ can match on beyond the subject.
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
 | `space-idle-delete-enabled` | boolean | cluster id | none | off |
 | `space-template-sparse-aware-reads` | boolean | template name | none | on |
+| `space-sbx-mgr-reject-oversized-memory` | boolean | sandbox id | `cluster_id` | off |
 
 Each fallback is chosen so that losing the flag backend cannot turn a
 guardrail off: the limiters fall back **on**, and the flags

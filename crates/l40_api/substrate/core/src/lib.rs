@@ -424,6 +424,10 @@ pub struct CreateExecutionRequest<'a> {
     pub actor: &'a ActorRef,
     pub template_ref: &'a TemplateRef<'a>,
     pub resources: &'a SandboxResources,
+    /// `resources.memory_mib` is the caller's own request rather than a
+    /// template, pool or default shape, so a node may refuse it instead of
+    /// clamping it.
+    pub memory_declared: bool,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub env: &'a BTreeMap<String, String>,
     pub auto_lifecycle: &'a AutoLifecyclePolicy,

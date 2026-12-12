@@ -1601,6 +1601,7 @@ impl SandboxController {
                 "boot_mode=pool requested but no warm-pool sandbox is available",
             ));
         }
+        let requested_memory_mib = requested_resources.memory_mib;
         let (resources, disk_io_limits, shape_source) = resolve_cold_create_resources(
             db,
             ColdCreateShapeInput {
@@ -1615,6 +1616,11 @@ impl SandboxController {
             },
         )
         .await?;
+        // Only a size the caller asked for may be refused by a node; a pool,
+        // template or snapshot shape is clamped as before.
+        let memory_declared = restore_from.is_none()
+            && requested_memory_mib.is_some()
+            && resources.memory_mib == requested_memory_mib;
 
         // A warm-pool hit returned above, so this create builds a new pod.
         let admission = self.admit_cluster_cold_create().await;
@@ -1772,6 +1778,7 @@ impl SandboxController {
                 actor: &actor_ref,
                 template_ref: &template_ref,
                 resources: &resources,
+                memory_declared,
                 disk_io_limits,
                 env: &env,
                 auto_lifecycle: &auto_lifecycle,

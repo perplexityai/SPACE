@@ -81,6 +81,16 @@
         ]
       }
     },
+    "space-sbx-mgr-reject-oversized-memory": {
+      "state": "ENABLED",
+      "defaultVariant": "off",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "_comment": "Read by sandbox-manager on a fresh start whose caller declared memory_mib. The subject is the sandbox id and cluster_id is supplied as an attribute. On refuses a declared size above the node's guest memory policy with FailedPrecondition instead of clamping it; off (the fallback) keeps clamping. Template, pool and default shapes always clamp.",
+      "targeting": {}
+    },
     "space-native-inline-operations": {
       "state": "ENABLED",
       "defaultVariant": "on",

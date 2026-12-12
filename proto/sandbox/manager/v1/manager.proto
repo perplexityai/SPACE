@@ -636,6 +636,10 @@ message StartRequest {
   // with it. A sandbox-manager that predates this field only resumes memory
   // for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
   optional string cold_boot_target_environment = 21;
+  // True when `memory_mib` is the caller's own request, not a template, pool
+  // or default shape. Only a declared size can be refused for exceeding the
+  // node's guest memory policy; anything else is clamped as before.
+  bool memory_declared = 22;
 }
 
 message StartResponse {
@@ -1145,6 +1149,8 @@ message WakeStartContext {
   // Required with `target_state = STOPPED`; see
   // `StartRequest.expected_local_artifact_id`, which this is forwarded to.
   optional string expected_local_artifact_id = 14;
+  // Same contract as StartRequest.memory_declared.
+  bool memory_declared = 15;
 }
 message WakeResponse {
   string sandbox_id = 1;

@@ -249,6 +249,9 @@ fn local_start_request(
     blocking: bool,
     ready_timeout_secs: Option<u32>,
 ) -> StartRequest {
+    // An explicit `--memory` on a cold start is the caller's own size; a
+    // restore keeps its captured memory, and an omitted one is the default.
+    let memory_declared = memory.is_some() && checkpoint.is_none() && !from_warm;
     StartRequest {
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
@@ -267,6 +270,7 @@ fn local_start_request(
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
         route_identity: None,
+        memory_declared,
     }
 }
 
