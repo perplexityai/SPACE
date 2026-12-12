@@ -6,6 +6,9 @@ use crate::wait_ready::{
     PodGet, PodProxyWaitTarget, ReadinessFallbackPermit, cached_settles_pre_ip,
 };
 
+mod node_placement;
+pub(crate) use node_placement::NodeLookupCoalescer;
+
 const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(180);
 
 #[derive(Debug)]
@@ -137,20 +140,6 @@ impl LiveExecutionSnapshot {
     }
     pub(in super::super) fn to_persisted_state(&self) -> ReadinessPersistedState {
         ReadinessPersistedState(self.2.clone(), self.0.clone(), Some(self.1), self.4)
-    }
-}
-struct ResolvedNodeDetails<'a>(&'a str, String, NodeId, String, Option<Ec2InstanceId>);
-impl<'a> ResolvedNodeDetails<'a> {
-    fn to_pod_placement(&'a self, sandbox_id: SandboxId) -> PodNodePlacement<'a> {
-        PodNodePlacement {
-            sandbox_id,
-            node_name: self.0,
-            node_uid: &self.1,
-            node_id: self.2,
-            role: SpaceNodeRole::Worker,
-            address: Some(&self.3),
-            instance_id: self.4.as_ref(),
-        }
     }
 }
 fn ip_matches_expected(pod: &SandboxPodView, expected_ip: Option<&str>) -> bool {
@@ -959,167 +948,6 @@ impl KubernetesSubstrate {
                 creating,
             )
         }))
-    }
-
-    /// `retry` states what the calling operation's retry would do; see
-    /// [`PlacementRetryDisposition`]. It is a parameter because this helper
-    /// serves both `create` (whose retry mints a new sandbox) and
-    /// `start`/`wake`/`access` (whose retry converges).
-    async fn resolve_pod_node_details<'a>(
-        &self,
-        pod: &'a SandboxPodView,
-        (enabled, retry): (bool, PlacementRetryDisposition),
-    ) -> Result<Option<ResolvedNodeDetails<'a>>, SubstrateError> {
-        let Some(node_name) = enabled.then(|| assigned_pod_node_name(pod)).flatten() else {
-            return Ok(None);
-        };
-        // Watcher-backed cache is the warm path. Fall back to a direct API
-        // get when the reflector hasn't populated this Node yet — startup
-        // races and slow API-server lists must not break placement that the
-        // scheduler has already committed.
-        let node = match self.k8s.caches.node_by_name(node_name) {
-            Some(node) => node,
-            None => {
-                let nodes: Api<Node> = Api::all(self.k8s.client.clone());
-                let fetched = nodes.get(node_name).await.map_err(|err| match err {
-                    kube::Error::Api(resp) if resp.code == 404 => SubstrateError::Unavailable {
-                        message: format!(
-                            "Kubernetes node {node_name} no longer exists; cannot preserve node-local sandbox placement"
-                        ),
-                    },
-                    other => match retry {
-                        PlacementRetryDisposition::RetryConverges => {
-                            super::kube_error_for_substrate(
-                                &format!("failed to query Kubernetes node {node_name}"),
-                                other,
-                            )
-                        }
-                        PlacementRetryDisposition::RetryDuplicatesExecution => {
-                            SubstrateError::Failed {
-                                message: format!(
-                                    "failed to query Kubernetes node {node_name}: {other}"
-                                ),
-                            }
-                        }
-                    },
-                })?;
-                std::sync::Arc::new(fetched)
-            }
-        };
-        let node_uid = node
-            .metadata
-            .uid
-            .as_deref()
-            .ok_or_else(|| SubstrateError::Failed {
-                message: format!("Kubernetes node {node_name} has no metadata.uid"),
-            })?
-            .to_owned();
-        let role = SpaceNodeRole::Worker;
-        let node_id = space_k8s_node_id(node_name, role.as_str());
-        let instance_id = k8s_node_instance_id(&node);
-        let address = k8s_node_internal_ip(&node).ok_or_else(|| SubstrateError::Unavailable {
-            message: format!(
-                "Kubernetes node {node_name} has no InternalIP; cannot authenticate node-local reconciliation"
-            ),
-        })?;
-        Ok(Some(ResolvedNodeDetails(
-            node_name,
-            node_uid,
-            node_id,
-            address,
-            instance_id,
-        )))
-    }
-
-    async fn resolve_pod_node_bounded<'a>(
-        &self,
-        pod: &'a SandboxPodView,
-        (enabled, retry): (bool, PlacementRetryDisposition),
-    ) -> Result<Option<ResolvedNodeDetails<'a>>, SubstrateError> {
-        let fut = self.resolve_pod_node_details(pod, (enabled, retry));
-        let res = match tokio::time::timeout(self.budgets.readiness_pod_get, fut).await {
-            Ok(r) => r,
-            Err(_) => Err(SubstrateError::Timeout {
-                message: "timed out querying Kubernetes sandbox pod node".into(),
-                phase: None,
-            }),
-        };
-        res.map_err(|err| match retry {
-            PlacementRetryDisposition::RetryConverges => err,
-            PlacementRetryDisposition::RetryDuplicatesExecution => SubstrateError::Failed {
-                message: err.to_string(),
-            },
-        })
-    }
-
-    pub(crate) async fn remember_pod_node_placement(
-        &self,
-        sandbox_id: SandboxId,
-        pod: &SandboxPodView,
-        retry: PlacementRetryDisposition,
-    ) -> Result<Option<NodeId>, SubstrateError> {
-        self.remember_fenced_pod_node_placement(sandbox_id, pod, None, retry)
-            .await
-    }
-
-    pub(in super::super) async fn remember_fenced_pod_node_placement(
-        &self,
-        sandbox_id: SandboxId,
-        pod: &SandboxPodView,
-        expected: Option<ExpectedExecutionPod<'_>>,
-        retry: PlacementRetryDisposition,
-    ) -> Result<Option<NodeId>, SubstrateError> {
-        let Some(d) = self.resolve_pod_node_bounded(pod, (true, retry)).await? else {
-            return Ok(None);
-        };
-        let (node_id, c) = (d.2, pod.client_id());
-        let p = d.to_pod_placement(sandbox_id);
-        let placed = self
-            .store
-            .persist_fenced_pod_node_placement(p, expected, c.as_ref(), retry)
-            .await?;
-        Ok((placed || expected.is_none()).then_some(node_id))
-    }
-
-    pub(in super::super) async fn remember_fenced_pod_metadata(
-        &self,
-        sandbox_id: SandboxId,
-        (generation, fence): (i64, ExpectedPodFence<'_>),
-        (pod, pod_ip): (&SandboxPodView, Option<&str>),
-        (place_worker, retry): (bool, PlacementRetryDisposition),
-    ) -> Result<(FencedPodMetadataOutcome, bool), SubstrateError> {
-        let d = self
-            .resolve_pod_node_bounded(pod, (place_worker, retry))
-            .await?;
-        let attempted_placement = d.is_some();
-        let (placement, c) = (
-            d.as_ref().map(|x| x.to_pod_placement(sandbox_id)),
-            pod.client_id(),
-        );
-        let nn = place_worker.then(|| assigned_pod_node_name(pod)).flatten();
-        let meta = (pod.uid(), pod_ip, nn, c.as_ref());
-        match self
-            .store
-            .persist_fenced_pod_metadata(sandbox_id, (generation, fence), meta, (placement, retry))
-            .await
-        {
-            Err(SubstrateError::NodeTombstoned { ref message })
-                if retry == PlacementRetryDisposition::RetryConverges
-                    && message.contains("deferring its registration") =>
-            {
-                let m = (pod.uid(), pod_ip, None, c.as_ref());
-                let out = self
-                    .store
-                    .persist_fenced_pod_metadata(sandbox_id, (generation, fence), m, (None, retry))
-                    .await?;
-                Ok((out, false))
-            }
-            other => {
-                let out = other?;
-                let rejected = matches!(&out, Some((_, None))) && attempted_placement;
-                Ok((out, rejected))
-            }
-        }
     }
 
     /// Read-only counterpart to the repairing resolver. Missing, terminal, or
