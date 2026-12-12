@@ -163,27 +163,28 @@ impl TemplateBuildSubmission {
             let reference = base
                 .parse::<TemplateReference>()
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?;
-            let (release_id, hash) = crate::base::resolve_base(pool, &reference, self.org_id)
-                .await
-                .map_err(|error| match error {
-                    crate::base::ResolveBaseError::NotFound => {
-                        tracing::warn!(
-                            template = %reference,
-                            caller_org = %self.org_id,
-                            "build base unavailable or unauthorized; reporting not-found",
-                        );
-                        ControllerError::not_found("base template not found")
-                    }
-                    crate::base::ResolveBaseError::DigestPrefix => {
-                        ControllerError::bad_request(error.to_string())
-                    }
-                    crate::base::ResolveBaseError::Database(error) => {
-                        db_contention_error("failed to authorize base template", &error)
-                    }
-                    crate::base::ResolveBaseError::Digest(error) => {
-                        internal_error("invalid stored base digest", error)
-                    }
-                })?;
+            let (release_id, hash) =
+                crate::base::resolve_base_release(pool, &reference, self.org_id)
+                    .await
+                    .map_err(|error| match error {
+                        crate::base::ResolveBaseError::NotFound => {
+                            tracing::warn!(
+                                template = %reference,
+                                caller_org = %self.org_id,
+                                "build base unavailable or unauthorized; reporting not-found",
+                            );
+                            ControllerError::not_found("base template not found")
+                        }
+                        crate::base::ResolveBaseError::DigestPrefix => {
+                            ControllerError::bad_request(error.to_string())
+                        }
+                        crate::base::ResolveBaseError::Database(error) => {
+                            db_contention_error("failed to authorize base template", &error)
+                        }
+                        crate::base::ResolveBaseError::Digest(error) => {
+                            internal_error("invalid stored base digest", error)
+                        }
+                    })?;
             *base = TemplateReference::with_artifact_digest(reference.name().clone(), hash.into())
                 .to_string();
             return Ok(Some((reference.name().clone(), release_id)));

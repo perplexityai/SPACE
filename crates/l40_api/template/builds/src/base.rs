@@ -20,6 +20,16 @@ pub async fn resolve_base(
     executor: impl Executor<'_>,
     reference: &TemplateReference,
     caller_org: OrgId,
+) -> Result<ContentHash, ResolveBaseError> {
+    resolve_base_release(executor, reference, caller_org)
+        .await
+        .map(|(_, hash)| hash)
+}
+
+pub(crate) async fn resolve_base_release(
+    executor: impl Executor<'_>,
+    reference: &TemplateReference,
+    caller_org: OrgId,
 ) -> Result<(uuid::Uuid, ContentHash), ResolveBaseError> {
     let resolved = match reference.selector() {
         TemplateSelector::Tag(tag) => {
