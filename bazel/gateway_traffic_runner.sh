@@ -198,6 +198,8 @@ done
 # Fail schema errors and empty selections before creating namespaces.
 "$python_bin" scripts/netgtw/traffic/run.py --list "$@"
 
+export PATH="${PATH}:/usr/sbin:/sbin"
+
 for tool in python3 uv openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
