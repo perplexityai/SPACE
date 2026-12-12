@@ -53,6 +53,7 @@ systemtest(
         "SPACE_CI_IMAGE_MIRROR": "ghcr",
         "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
         "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+        "SPACE_KIND_RUST_BUILD": "release",
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
         "SPACE_KIND_SUBSTRATE": "direct",
         "SPACE_KIND_TELEMETRY_MODE": "otel",

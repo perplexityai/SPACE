@@ -104,7 +104,7 @@ type kindPlugin struct {
 	// Optional test hooks; nil falls back to the real host implementations.
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) error
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) error
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -122,11 +122,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) e
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) error {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) (bool, error) {
 	if p.provisionFn != nil {
 		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -238,11 +238,14 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		if err := p.loadImages(ctx, manifest); err != nil {
 			return nil, status.Errorf(codes.Internal, "loading Bazel OCI service images: %v", err)
 		}
-		if err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath); err != nil {
-			rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if rbErr := p.teardown(rollbackCtx, repoRoot, clusterName, kubeconfigPath); rbErr != nil {
-				log.Printf("rollback of failed Kind cluster %q failed: %v", clusterName, rbErr)
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath)
+		if err != nil {
+			if clusterTouched {
+				rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				if rbErr := p.teardown(rollbackCtx, repoRoot, clusterName, kubeconfigPath); rbErr != nil {
+					log.Printf("rollback of failed Kind cluster %q failed: %v", clusterName, rbErr)
+				}
 			}
 			return nil, status.Errorf(codes.Internal, "provisioning Kind cluster %q: %v", clusterName, err)
 		}
@@ -577,13 +580,21 @@ func readFileTail(path string, maxBytes int64) string {
 	return string(buf[:n])
 }
 
+func isClusterCreatingStep(argv []string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	return strings.HasSuffix(argv[1], "/prepare-cluster.sh") || strings.HasSuffix(argv[1], "/up.sh")
+}
+
 func provisionKindCluster(
 	ctx context.Context,
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string,
-) error {
+	clusterExists func(ctx context.Context, clusterName string) (bool, error),
+) (bool, error) {
 	rustImageID, rustSHA, err := inspectPrebuiltRustHandoff(ctx, repoRoot)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	steps, extraEnv, err := buildProvisionPlan(provisionConfig{
@@ -598,21 +609,34 @@ func provisionKindCluster(
 		PrebuiltRustSHA:     rustSHA,
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	env := mergeEnv(os.Environ(), extraEnv)
 
 	logPath := provisionLogPath(clusterName)
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return fmt.Errorf("creating provision log directory for %s: %w", logPath, err)
+		return false, fmt.Errorf("creating provision log directory for %s: %w", logPath, err)
 	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return fmt.Errorf("opening provision log %s: %w", logPath, err)
+		return false, fmt.Errorf("opening provision log %s: %w", logPath, err)
 	}
 	defer logFile.Close()
 
+	clusterTouched := false
 	for _, argv := range steps {
+		if !clusterTouched && isClusterCreatingStep(argv) {
+			if clusterExists != nil {
+				exists, err := clusterExists(ctx, clusterName)
+				if err != nil {
+					return false, fmt.Errorf("re-checking existing Kind clusters before %s: %w", argv[1], err)
+				}
+				if exists {
+					return false, fmt.Errorf("Kind cluster %q appeared concurrently before %s; refusing to touch or roll back an unowned cluster", clusterName, argv[1])
+				}
+			}
+			clusterTouched = true
+		}
 		fmt.Fprintf(logFile, "\n=== [%s] running: %s ===\n", time.Now().UTC().Format(time.RFC3339), strings.Join(argv, " "))
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = repoRoot
@@ -624,19 +648,19 @@ func provisionKindCluster(
 		cmd.Stderr = logFile
 		if err := cmd.Run(); err != nil {
 			_ = logFile.Sync()
-			return fmt.Errorf("running %q (log: %s): %w\n%s", strings.Join(argv, " "), logPath, err, readFileTail(logPath, 64*1024))
+			return clusterTouched, fmt.Errorf("running %q (log: %s): %w\n%s", strings.Join(argv, " "), logPath, err, readFileTail(logPath, 64*1024))
 		}
 	}
 
 	kubeCmd := exec.CommandContext(ctx, "kind", "get", "kubeconfig", "--name", clusterName)
 	kubeOut, err := kubeCmd.Output()
 	if err != nil {
-		return fmt.Errorf("kind get kubeconfig --name %s: %w", clusterName, err)
+		return clusterTouched, fmt.Errorf("kind get kubeconfig --name %s: %w", clusterName, err)
 	}
 	if err := writePrivateFile(kubeconfigPath, kubeOut); err != nil {
-		return fmt.Errorf("writing kubeconfig %s: %w", kubeconfigPath, err)
+		return clusterTouched, fmt.Errorf("writing kubeconfig %s: %w", kubeconfigPath, err)
 	}
-	return nil
+	return clusterTouched, nil
 }
 
 // writePrivateFile exclusively creates path with mode 0600 so it cannot follow

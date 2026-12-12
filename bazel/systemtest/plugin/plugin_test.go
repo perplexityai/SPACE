@@ -193,9 +193,9 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
 			provisionCalled = true
-			return nil
+			return false, nil
 		},
 		teardownFn: func(context.Context, string, string, string) error {
 			teardownCalled = true
@@ -241,9 +241,9 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	p := &kindPlugin{
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
 			cancel()
-			return errors.New("tilt up timed out")
+			return true, errors.New("tilt up timed out")
 		},
 		teardownFn: func(rbCtx context.Context, _ string, clusterName string, _ string) error {
 			teardownCalled = true
@@ -300,9 +300,9 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
 			provisionCalled = true
-			return nil
+			return false, nil
 		},
 		teardownFn: func(context.Context, string, string, string) error {
 			teardownCalled = true
@@ -346,5 +346,62 @@ func TestEmptyInstanceDataDuringCreation(t *testing.T) {
 
 	if _, err := p.DestroyFixture(ctx, &systemtestpb.DestroyRequest{}); err != nil {
 		t.Fatalf("DestroyFixture with empty instance_data returned error: %v", err)
+	}
+}
+
+func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
+
+	var observedKubeconfigDir string
+	teardownCalled := false
+	p := &kindPlugin{
+		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
+		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath string) (bool, error) {
+			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
+			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
+		},
+		teardownFn: func(context.Context, string, string, string) error {
+			teardownCalled = true
+			return nil
+		},
+	}
+
+	manifestBytes, err := json.Marshal(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+
+	_, err = p.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "space-rust-build-kind:local") {
+		t.Fatalf("expected Internal inspection error, got %v", err)
+	}
+	if teardownCalled {
+		t.Fatal("expected teardown rollback NOT to run when failure occurs before cluster creation")
+	}
+	if observedKubeconfigDir == "" {
+		t.Fatal("expected provisionFn to receive a private kubeconfig path")
+	}
+	if _, statErr := os.Stat(observedKubeconfigDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
+	}
+
+	if isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"}) {
+		t.Fatal("kind-node-image.sh ensure must not be treated as a cluster-creating step")
+	}
+	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"}) {
+		t.Fatal("prepare-cluster.sh must be treated as a cluster-creating step")
+	}
+	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/up.sh"}) {
+		t.Fatal("up.sh must be treated as a cluster-creating step")
 	}
 }
