@@ -194,13 +194,14 @@ jobs:
           if-no-files-found: ignore
 
   privileged-rust:
-    name: Bazel shadow privileged Rust tests
+    name: Bazel shadow privileged btrfs Rust tests
     needs: bazel
     if: ${{ needs.bazel.outputs.bazel_build_succeeded == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # Non-blocking during the Bazel shadow CI rollout while verifying privileged
-    # Rust test parity; remove once Bazel replaces legacy CI.
+    # Non-blocking during the Bazel shadow CI rollout while verifying host-local
+    # btrfs privileged Rust test parity; non-btrfs privileged tests run on
+    # BuildBuddy Firecracker RBE in the main `bazel` job.
     continue-on-error: true
     env:
       BB_READ_ONLY: "1"
@@ -209,25 +210,26 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
-      - name: Install privileged test host dependencies
+      - name: Install privileged btrfs test host dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends btrfs-progs nftables
           sudo mkdir -p /space
-      - name: Run privileged Rust tests
+      - name: Run privileged btrfs Rust tests
         shell: bash
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
+          SPACE_NOCOW_FIXTURE_DIR: /tmp/space-btrfs-nocow
+          SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
         run: |
           set -euo pipefail
-          mkdir -p "${PWD}/target/test-disk-tmp"
+          mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_TEST_BTRFS_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
           sudo --preserve-env="${preserve_vars}" \
-            SPACE_TEST_DISK_TMPDIR="${PWD}/target/test-disk-tmp" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
             sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
               env "PATH=${runner_path}" \
@@ -236,4 +238,4 @@ jobs:
                 --local_test_jobs=4 \
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
-                //bazel:privileged_rust_tests
+                //bazel:privileged_btrfs_rust_tests

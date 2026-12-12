@@ -9,6 +9,8 @@ load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
+    "PRIVILEGED_BTRFS_RUST_TESTS",
+    "PRIVILEGED_RBE_RUST_TESTS",
     "PRIVILEGED_RUST_TESTS",
     "REDIS_BACKED_RUST_TESTS",
 )
@@ -23,11 +25,15 @@ exports_files([
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
-    "run_privileged_test.sh",
     "rust_suites.bzl",
     "verify_kind_artifacts.py",
     "verify_suite_parity.py",
 ])
+
+exports_files(
+    ["privileged_rbe_wrapper.sh"],
+    visibility = ["//crates:__subpackages__"],
+)
 
 alias(
     name = "protoc",
@@ -124,7 +130,6 @@ filegroup(
         "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
         "//crates/tools/net/gateway/bench:netgtw-traffic-control",
     ],
-    visibility = ["//visibility:public"],
 )
 
 sh_binary(
@@ -193,9 +198,9 @@ sh_test(
         "//scripts:netgtw_traffic_srcs",
     ],
     tags = [
+        "gateway-traffic",
         "local",
-        "no-remote",
-        "privileged",
+        "no-remote-exec",
         "requires-network",
     ],
 )
@@ -215,6 +220,16 @@ test_suite(
 )
 
 test_suite(
+    name = "privileged_rbe_rust_tests",
+    tests = PRIVILEGED_RBE_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_btrfs_rust_tests",
+    tests = PRIVILEGED_BTRFS_RUST_TESTS,
+)
+
+test_suite(
     name = "privileged_rust_tests",
     tests = PRIVILEGED_RUST_TESTS,
 )
@@ -222,7 +237,7 @@ test_suite(
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
-    visibility = ["//visibility:public"],
+    visibility = ["//crates:__subpackages__"],
 )
 
 _PARITY_CARGO_TOMLS = sorted({

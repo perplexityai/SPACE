@@ -561,7 +561,8 @@ space_rust_test(
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
-        "privileged",
+        "no-remote-exec",
+        "privileged-btrfs",
         "service-postgres",
     ],
     visibility = ["//visibility:public"],

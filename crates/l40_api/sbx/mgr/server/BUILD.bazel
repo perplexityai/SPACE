@@ -1,4 +1,4 @@
-load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_privileged_rbe_test_wrapper", "space_rust_library", "space_rust_test")
 
 exports_files(
     ["Cargo.toml"],
@@ -886,4 +886,26 @@ space_rust_test(
         "@crates//:tracing-subscriber-0.3.23",
         "@crates//:uuid-1.26.1",
     ],
+)
+
+# Runs only the four privileged test clauses from `.config/nextest.toml` inside
+# a BuildBuddy Firecracker RBE microVM. Running the full 2,164-test unprivileged
+# suite as root allows `create_dir_all(/space/cache/sandboxes)` to succeed,
+# causing unprivileged `service::runtime_upgrade::rpc::tests` to enter volmgr's
+# 180s restart budget loop against an absent socket; all unprivileged tests
+# already run in `:unit_test`.
+space_privileged_rbe_test_wrapper(
+    name = "privileged_unit_test",
+    args = [
+        "--test-threads=1",
+        "transfer_directory::tests::distinct_service_uids_can_exchange_downloads",
+        "snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group",
+        "snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group",
+        "service::guest_update::tests::driver::",
+    ],
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
+    },
+    tags = ["privileged-rbe"],
+    test_target = ":unit_test",
 )

@@ -75,7 +75,10 @@ space_rust_test(
     rustc_env = {
         "CARGO_BIN_EXE_spaced-filesystem-worker": "$(rootpath :spaced-filesystem-worker)",
     },
-    tags = ["privileged"],
+    tags = [
+        "private-cgroup-ns",
+        "privileged-rbe",
+    ],
     use_libtest_harness = False,
     visibility = ["//visibility:public"],
     deps = [

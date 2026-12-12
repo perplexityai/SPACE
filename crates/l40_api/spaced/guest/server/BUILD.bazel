@@ -224,6 +224,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
+    tags = ["privileged-rbe"],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
@@ -354,7 +355,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
-    tags = ["privileged"],
+    tags = ["privileged-rbe"],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
@@ -471,7 +472,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
-    tags = ["privileged"],
+    tags = ["privileged-rbe"],
     use_libtest_harness = False,
     version = "0.8.2",
     visibility = ["//visibility:public"],
@@ -591,7 +592,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
-    tags = ["privileged"],
+    tags = ["privileged-rbe"],
     use_libtest_harness = False,
     version = "0.8.2",
     visibility = ["//visibility:public"],

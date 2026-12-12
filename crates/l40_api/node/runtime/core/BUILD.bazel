@@ -260,7 +260,10 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/runtime/core",
     },
-    tags = ["privileged"],
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep

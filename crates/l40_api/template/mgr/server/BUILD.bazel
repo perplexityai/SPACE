@@ -303,7 +303,8 @@ space_rust_test(
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     tags = [
-        "privileged",
+        "no-remote-exec",
+        "privileged-btrfs",
         "service-postgres",
     ],
     visibility = ["//visibility:public"],

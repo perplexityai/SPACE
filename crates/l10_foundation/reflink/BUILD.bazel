@@ -39,6 +39,10 @@ space_rust_test(
     crate_name = "pplx_space_reflink",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/sparse/file:lib",

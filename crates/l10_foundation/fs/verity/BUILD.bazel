@@ -39,6 +39,10 @@ space_rust_test(
     crate_name = "pplx_space_fs_verity",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",

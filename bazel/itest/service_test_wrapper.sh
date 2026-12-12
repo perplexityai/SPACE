@@ -62,6 +62,31 @@ if (( ! has_test_threads )); then
   extra_args+=(--test-threads=4)
 fi
 
+if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
+  # Stage a world-executable copy under /tmp so privileged tests that drop to
+  # non-root UIDs and re-exec `std::env::current_exe()` (e.g. `volume_socket`)
+  # do not fail traversing 0700 parent directories.
+  tmp_dir="$(mktemp -d /tmp/bazel-service-priv.XXXXXX)"
+  trap 'rm -rf "${tmp_dir}"' EXIT
+  chmod 0755 "${tmp_dir}"
+  staged_bin="${tmp_dir}/$(basename "${test_bin}")"
+  cp -L "${test_bin}" "${staged_bin}"
+  chmod 0755 "${staged_bin}"
+  test_bin_abs="$(cd "$(dirname "${test_bin}")" && pwd)/$(basename "${test_bin}")"
+  if [[ -d "${test_bin_abs}.runfiles" ]]; then
+    ln -s "${test_bin_abs}.runfiles" "${staged_bin}.runfiles"
+  fi
+  if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
+    ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
+  fi
+  if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+    "${staged_bin}" "${extra_args[@]}" "$@" "${TESTBRIDGE_TEST_ONLY}"
+    exit $?
+  fi
+  "${staged_bin}" "${extra_args[@]}" "$@"
+  exit $?
+fi
+
 if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
   exec "${test_bin}" "${extra_args[@]}" "$@" "${TESTBRIDGE_TEST_ONLY}"
 fi

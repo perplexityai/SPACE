@@ -378,11 +378,14 @@ filegroup(
     srcs = glob(["**/*"], exclude = ["BUILD", "BUILD.bazel", "WORKSPACE"]),
 )
 
-exports_files([
-    "bin/initdb",
-    "bin/pg_isready",
-    "bin/postgres",
-])
+exports_files(
+    [
+        "bin/initdb",
+        "bin/pg_isready",
+        "bin/postgres",
+    ],
+    visibility = ["@@//bazel/itest:__pkg__"],
+)
 """
 
 http_archive(

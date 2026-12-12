@@ -103,7 +103,12 @@ itest_service(
     health_check_interval = "50ms",
     health_check_timeout = "10s",
     hygienic = False,
-    visibility = ["//crates:__subpackages__"],
+    visibility = [
+        "//crates/l10_foundation/redis/limiter:__pkg__",
+        "//crates/l30_storage/sandbox/admission/store:__pkg__",
+        "//crates/l40_api/api:__pkg__",
+        "//crates/l40_api/sandbox/admission:__pkg__",
+    ],
 )
 
 itest_service(

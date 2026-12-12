@@ -73,30 +73,41 @@ REDIS_BACKED_RUST_TESTS = [
     "//crates/l40_api/sandbox/admission:unit_test",
 ]
 
-PRIVILEGED_RUST_TESTS = [
-    "//crates/l10_foundation/btrfs:unit_test",
-    "//crates/l10_foundation/fs/verity:unit_test",
+# Non-btrfs privileged Rust tests that run directly on BuildBuddy Firecracker
+# RBE microVMs (`test.workload-isolation-type = "firecracker"`) during
+# `bazel test --config=ci //...`.
+PRIVILEGED_RBE_RUST_TESTS = [
     "//crates/l10_foundation/netns:unit_test",
-    "//crates/l10_foundation/nofollow/fs:unit_test",
-    "//crates/l10_foundation/reflink:unit_test",
     "//crates/l30_storage/db/migrate:unit_test",
     "//crates/l40_api/build/mgr/engine:integration_oci_public_api",
     "//crates/l40_api/build/mgr/engine:unit_test",
     "//crates/l40_api/credmgr/server:unit_test",
     "//crates/l40_api/net/gateway/client:unit_test",
     "//crates/l40_api/net/gateway/server:unit_test",
-    "//crates/l40_api/node/mgr/server:unit_test",
-    "//crates/l40_api/node/runtime/core:unit_test",
     "//crates/l40_api/node/runtime/supervisor:unit_test",
     "//crates/l40_api/oci/image/mount:unit_test",
-    "//crates/l40_api/sbx/mgr/server:unit_test",
+    "//crates/l40_api/sbx/mgr/server:privileged_unit_test",
     "//crates/l40_api/spaced/guest/execution:unit_test",
     "//crates/l40_api/spaced/guest/server:integration_it",
     "//crates/l40_api/spaced/guest/server:integration_worker_subprocess",
     "//crates/l40_api/spaced/guest/server:integration_worker_telemetry",
     "//crates/l40_api/spaced/guest/server:unit_test",
     "//crates/l40_api/spaced/guest/update:unit_test",
-    "//crates/l40_api/template/mgr/server:unit_test",
-    "//crates/l40_api/volmgr/server:unit_test",
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
 ]
+
+# Privileged Rust tests requiring a host btrfs filesystem (`SPACE_TEST_BTRFS_DIR`
+# / `SPACE_NOCOW_TEST_BTRFS_DIR` / `fs-verity` on btrfs). These stay host-local
+# (`no-remote-exec`) because BuildBuddy's Firecracker kernel omits `btrfs`.
+PRIVILEGED_BTRFS_RUST_TESTS = [
+    "//crates/l10_foundation/btrfs:unit_test",
+    "//crates/l10_foundation/fs/verity:unit_test",
+    "//crates/l10_foundation/nofollow/fs:unit_test",
+    "//crates/l10_foundation/reflink:unit_test",
+    "//crates/l40_api/node/mgr/server:unit_test",
+    "//crates/l40_api/node/runtime/core:unit_test",
+    "//crates/l40_api/template/mgr/server:unit_test",
+    "//crates/l40_api/volmgr/server:unit_test",
+]
+
+PRIVILEGED_RUST_TESTS = sorted(PRIVILEGED_RBE_RUST_TESTS + PRIVILEGED_BTRFS_RUST_TESTS)
