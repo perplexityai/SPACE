@@ -4115,7 +4115,8 @@ impl NodeDrainSink for SubstrateSink {
             Ok(generation) => generation,
             Err(hold) => return Ok(PodLessRecovery::NotEligible(hold)),
         };
-        let refs = pod_less_giveup::pod_refs(&self.pool, sandbox_id).await?;
+        let db = Db::from(self.pool.clone());
+        let refs = pod_less_giveup::pod_refs(&db, sandbox_id).await?;
         if let Err(hold) =
             pod_less_giveup::pods_proven_absent(self.substrate.kubernetes(), &refs).await
         {
@@ -4130,7 +4131,7 @@ impl NodeDrainSink for SubstrateSink {
             return Ok(PodLessRecovery::NotEligible(hold));
         }
         let outcome = pod_less_giveup::recover_pod_less_sandbox_tx(
-            &self.pool,
+            &db,
             candidate,
             generation,
             DRAIN_COMPLETION_LOCK_TIMEOUT,

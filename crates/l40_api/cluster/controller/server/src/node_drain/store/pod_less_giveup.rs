@@ -116,18 +116,16 @@ use pplx_space_api::controllers::substrate::SubstrateError;
 use pplx_space_api::controllers::substrate::kubernetes::{
     GenerationTeardownEvidence, KubernetesSubstrate,
 };
-use pplx_space_cluster_pool::{PoolError, WarmPoolStore};
+use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, SubstrateKind};
 use pplx_space_node_registration_store::locks;
-use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor, Tx};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::drain;
 use pplx_space_sandbox_store::k8s_executions::pod_less_giveup as giveup_executions;
 use pplx_space_sandbox_store::pod_less_giveup;
 use pplx_space_sandbox_store::row_locks;
-use pplx_space_sql_locator::sql;
-use sqlx::PgPool;
 
 use crate::orphaned_sandboxes::{PodPresenceStatus, classify_pod_presence};
 
@@ -356,11 +354,10 @@ pub(crate) async fn pods_proven_absent<P: PodAbsenceProber>(
 
 /// Every pod name the sandbox's execution rows recorded, newest first: a
 /// live pod is likeliest under the newest name, so its answer comes first.
-pub(crate) async fn pod_refs(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-) -> Result<Vec<PodRef>, sqlx::Error> {
-    Ok(pplx_space_sandbox_store::k8s_executions::newest_first(pool, sandbox_id).await?)
+pub(crate) async fn pod_refs(pool: &Db, sandbox_id: SandboxId) -> Result<Vec<PodRef>, DbError> {
+    pplx_space_sandbox_store::k8s_executions::newest_first(pool, sandbox_id)
+        .await
+        .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
 }
 
 /// The newest generation, which the transaction must still see and the node
@@ -427,9 +424,9 @@ fn guards_query(candidate: PodLessCandidate) -> pod_less_giveup::PodLessGuardsQu
 /// Every guard, evaluated once. Run lock-free before any pod read, and again
 /// inside the transaction under the row locks, which must find the same shape.
 pub(crate) async fn precheck(
-    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    executor: impl Executor<'_>,
     candidate: PodLessCandidate,
-) -> Result<Result<ExecutionGeneration, PodLessHold>, sqlx::Error> {
+) -> Result<Result<ExecutionGeneration, PodLessHold>, DbError> {
     Ok(
         pod_less_giveup::read_guards(executor, guards_query(candidate))
             .await?
@@ -486,15 +483,12 @@ pub(crate) async fn node_vouches<O: GenerationTeardownObserver>(
 /// `lock_timeout` bounds each lock wait; the reconciler passes
 /// [`super::DRAIN_COMPLETION_LOCK_TIMEOUT`].
 pub(crate) async fn recover_pod_less_sandbox_tx(
-    pool: &PgPool,
+    pool: &Db,
     candidate: PodLessCandidate,
     expected: ExecutionGeneration,
     lock_timeout: Duration,
-) -> Result<PodLessRecovery, sqlx::Error> {
-    match recover_pod_less_sandbox_locked(pool, candidate, expected, lock_timeout)
-        .await
-        .map_err(DbError::from)
-    {
+) -> Result<PodLessRecovery, DbError> {
+    match recover_pod_less_sandbox_locked(pool, candidate, expected, lock_timeout).await {
         // A lock wait past the bound is contention, not a fault: the next tick
         // retries without a warning.
         // So is losing a deadlock. A node's publish can lock the observed row
@@ -504,16 +498,16 @@ pub(crate) async fn recover_pod_less_sandbox_tx(
         Err(error) if is_lock_timeout(&error) || is_deadlock(&error) => {
             Ok(PodLessRecovery::NotEligible(PodLessHold::LockContended))
         }
-        result => result.map_err(sqlx::Error::from),
+        result => result,
     }
 }
 
 async fn recover_pod_less_sandbox_locked(
-    pool: &PgPool,
+    pool: &Db,
     candidate: PodLessCandidate,
     expected: ExecutionGeneration,
     lock_timeout: Duration,
-) -> Result<PodLessRecovery, sqlx::Error> {
+) -> Result<PodLessRecovery, DbError> {
     let mut tx = pool.begin().await?;
     // Each lock wait is bounded like drain completion's lock on the same row.
     // Once it holds the node row shared, every writer of that row (pod
@@ -522,20 +516,17 @@ async fn recover_pod_less_sandbox_locked(
     // case is `lock_timeout` for every contended row it locks: the sandbox,
     // its executions, and the rows its writes touch (slot, exposures,
     // observed).
-    sqlx::query(sql!("SELECT set_config('lock_timeout', $1, TRUE)"))
-        .bind(lock_timeout.as_millis().to_string())
-        .execute(&mut *tx)
-        .await?;
+    tx.set_local_lock_timeout(lock_timeout).await?;
     // The guards' drain-phase and mode test is a plain read, which can't
     // authorize a later write: an `:undrain` committing between it and the
     // arm's `UPDATE` would go unseen. The shared lock makes the undrain wait
     // for this commit, or, if it committed first, the guard read below sees
     // it. The drained-node terminator's flip fences the same way.
-    locks::share_lock_node(&mut *tx, candidate.source_node_id).await?;
-    row_locks::lock_exists(&mut *tx, candidate.sandbox_id).await?;
-    giveup_executions::lock_executions_in_generation_order(&mut *tx, candidate.sandbox_id).await?;
+    locks::share_lock_node(&mut tx, candidate.source_node_id).await?;
+    row_locks::lock_exists(&mut tx, candidate.sandbox_id).await?;
+    giveup_executions::lock_executions_in_generation_order(&mut tx, candidate.sandbox_id).await?;
 
-    let eligible = precheck(&mut *tx, candidate).await?.and_then(|generation| {
+    let eligible = precheck(&mut tx, candidate).await?.and_then(|generation| {
         if generation == expected {
             Ok(())
         } else {
@@ -547,7 +538,7 @@ async fn recover_pod_less_sandbox_locked(
         return Ok(PodLessRecovery::NotEligible(hold));
     }
 
-    if !drain::revert_pod_less_resident_to_suspended(&mut *tx, candidate.sandbox_id).await? {
+    if !drain::revert_pod_less_resident_to_suspended(&mut tx, candidate.sandbox_id).await? {
         // The guards just passed under the locks, so only a snapshot change
         // that the locks don't cover gets here.
         tx.rollback().await?;
@@ -555,18 +546,14 @@ async fn recover_pod_less_sandbox_locked(
     }
 
     retire_executions(&mut tx, candidate.sandbox_id).await?;
-    WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut *tx, candidate.sandbox_id)
-        .await
-        .map_err(|err| match err {
-            PoolError::Sql(err) => sqlx::Error::from(err),
-            other => sqlx::Error::Protocol(format!("delete claimed pool slot: {other}")),
-        })?;
+    WarmPoolStore::delete_claimed_slots_for_retired_executions(&mut tx, &[candidate.sandbox_id])
+        .await?;
     reset_open_port_exposures(&mut tx, candidate.sandbox_id).await?;
     // The observed guard tolerated a `failed`, pid-less record. Left behind,
     // it would keep a reverted row reading `failed` through the observed-state
     // overlay, and once the node is gone nothing would publish over it.
     pplx_space_sandbox_teardown::observed_states::clear_failed_observation(
-        &mut *tx,
+        &mut tx,
         candidate.sandbox_id,
     )
     .await?;
@@ -575,11 +562,8 @@ async fn recover_pod_less_sandbox_locked(
     Ok(PodLessRecovery::RevertedToSuspended)
 }
 
-async fn retire_executions(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
-    giveup_executions::retire_active_executions(&mut **tx, sandbox_id).await?;
+async fn retire_executions(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<(), DbError> {
+    giveup_executions::retire_active_executions(&mut *tx, sandbox_id).await?;
     Ok(())
 }
 
@@ -588,11 +572,8 @@ pub(crate) fn is_deadlock(error: &DbError) -> bool {
     error.kind() == DbErrorKind::Deadlock
 }
 
-async fn reset_open_port_exposures(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    sandbox_id: SandboxId,
-) -> Result<(), sqlx::Error> {
-    pplx_space_sandbox_store::port_exposures::invalidate_open_observations(&mut **tx, sandbox_id)
+async fn reset_open_port_exposures(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<(), DbError> {
+    pplx_space_sandbox_store::port_exposures::invalidate_open_observations(&mut *tx, sandbox_id)
         .await?;
     Ok(())
 }

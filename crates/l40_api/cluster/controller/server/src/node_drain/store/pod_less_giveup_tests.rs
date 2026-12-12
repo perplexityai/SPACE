@@ -15,6 +15,7 @@ use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
@@ -270,8 +271,13 @@ async fn give_up_asking<O: GenerationTeardownObserver>(
     };
     Ok(match node_vouches(node, generation).await {
         Ok(()) => {
-            recover_pod_less_sandbox_tx(pool, candidate, generation, DRAIN_COMPLETION_LOCK_TIMEOUT)
-                .await?
+            recover_pod_less_sandbox_tx(
+                &Db::from(pool.clone()),
+                candidate,
+                generation,
+                DRAIN_COMPLETION_LOCK_TIMEOUT,
+            )
+            .await?
         }
         Err(hold) => PodLessRecovery::NotEligible(hold),
     })
@@ -747,7 +753,7 @@ async fn undrain_racing_the_transaction_is_seen() -> TestResult {
     let (give_up_pool, give_up_pid) = single_backend_pool(&db).await?;
     let give_up = tokio::spawn(async move {
         recover_pod_less_sandbox_tx(
-            &give_up_pool,
+            &Db::from(give_up_pool),
             candidate,
             generation,
             DRAIN_COMPLETION_LOCK_TIMEOUT,
@@ -786,15 +792,13 @@ async fn a_held_sandbox_lock_backs_out_as_contention() -> TestResult {
 
     assert_eq!(
         bounded(async {
-            Ok(
-                recover_pod_less_sandbox_tx(
-                    pool,
-                    candidate,
-                    generation,
-                    Duration::from_millis(200),
-                )
-                .await?,
+            Ok(recover_pod_less_sandbox_tx(
+                &Db::from(pool.clone()),
+                candidate,
+                generation,
+                Duration::from_millis(200),
             )
+            .await?)
         })
         .await?,
         PodLessRecovery::NotEligible(PodLessHold::LockContended)
@@ -1037,8 +1041,13 @@ async fn generation_created_after_the_pod_reads_backs_out() -> TestResult {
     .await?;
 
     assert_eq!(
-        recover_pod_less_sandbox_tx(&pool, candidate, generation, DRAIN_COMPLETION_LOCK_TIMEOUT)
-            .await?,
+        recover_pod_less_sandbox_tx(
+            &Db::from(pool.clone()),
+            candidate,
+            generation,
+            DRAIN_COMPLETION_LOCK_TIMEOUT
+        )
+        .await?,
         PodLessRecovery::NotEligible(PodLessHold::GenerationChanged)
     );
     assert_eq!(sandbox_row(&pool, sandbox_id).await?, resident(node_id));
@@ -1324,7 +1333,7 @@ async fn pod_refs_name_every_generation_in_its_recorded_namespace() -> TestResul
     .await?;
 
     assert_eq!(
-        pod_refs(&pool, sandbox_id).await?,
+        pod_refs(&Db::from(pool.clone()), sandbox_id).await?,
         vec![
             PodRef {
                 generation: ExecutionGeneration::new(2)?,
