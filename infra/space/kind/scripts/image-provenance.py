@@ -84,6 +84,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,6 +220,56 @@ def tag_of(command: list[str]) -> str:
     raise SystemExit("image-provenance: the build command names no -t/--tag")
 
 
+def config_digest_from_docker_save(ref: str) -> str:
+    """Read the image config digest from `docker save`'s manifest.json.
+
+    On Docker's containerd image store, images imported via `docker load` do
+    not carry `Descriptor.annotations["config.digest"]`; `image["Id"]` is the
+    manifest digest while kubelet/CRI reports the config digest.
+    """
+    proc = subprocess.Popen(
+        ["docker", "save", ref],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    config_ref = ""
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.name.lstrip("./") == "manifest.json":
+                    extracted = archive.extractfile(member)
+                    if extracted is not None:
+                        entries = json.loads(extracted.read().decode("utf-8"))
+                        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                            config_ref = str(entries[0].get("Config") or "")
+                    break
+    except (tarfile.TarError, json.JSONDecodeError, OSError):
+        pass
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    digest = Path(config_ref).name.removesuffix(".json")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        detail = f": {stderr_text}" if stderr_text else ""
+        raise SystemExit(
+            f"image-provenance: could not determine config digest for {ref} from docker save "
+            f"(Config={config_ref!r}){detail}"
+        )
+    return f"sha256:{digest}"
+
+
 def image_digests(ref: str) -> tuple[str, str]:
     """(image ID, config digest) of a local image.
 
@@ -235,7 +286,13 @@ def image_digests(ref: str) -> tuple[str, str]:
         raise SystemExit(
             f"image-provenance: {ref} is an image index; build it with --provenance=false"
         )
-    config = (descriptor.get("annotations") or {}).get("config.digest") or image["Id"]
+    annotations = descriptor.get("annotations") or {}
+    if annotations.get("config.digest"):
+        config = annotations["config.digest"]
+    elif descriptor:
+        config = config_digest_from_docker_save(ref)
+    else:
+        config = image["Id"]
     return image["Id"], config
 
 
