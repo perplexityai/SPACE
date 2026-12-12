@@ -5,17 +5,23 @@ This file defines repository-wide contracts for Bazel rules, `BUILD.bazel` files
 
 ## Rules and Starlark
 
-- **Bazel-native rules first**: Prefer standard rules (`sh_test`, `sh_binary`,
-  `py_test`, `rust_test`, `rules_oci`, `rules_itest`, `rules_systemtest`, etc.)
-  over large wrapper scripts or ad-hoc custom rules.
-- **No inline shell in Starlark**: Never synthesize shell scripts inside `.bzl`
-  files with `ctx.actions.write`. Put executable logic in checked-in `.sh`
-  scripts (passing `shellcheck`) and wire them through `sh_test` / `sh_binary`
-  with `args` or `env`.
+- **Consult the Bazel ecosystem first**: Before writing custom Starlark rules
+  or glue scripts, check the Bazel Central Registry (BCR) and upstream rulesets
+  (`rules_rust`, `rules_rs`, `rules_shell`, `rules_python`, `rules_oci`,
+  `rules_itest`, `rules_systemtest`, `aspect_rules_lint`, etc.) for an
+  idiomatic existing rule.
+- **Bazel-native over huge bash scripts**: Prefer native rules (`sh_test`,
+  `sh_binary`, `py_test`, `rust_test`, `rules_oci`, `rules_itest`,
+  `rules_systemtest`, etc.) over large wrapper scripts or ad-hoc custom rules.
+  Do not write huge bash scripts; keep shell glue minimal and idiomatic.
+- **No inline bash in Starlark**: Never synthesize shell scripts inside `.bzl`
+  files via `ctx.actions.write`. Put executable logic in separate checked-in
+  `.sh` scripts (passing `shellcheck`) and wire them through `sh_test` /
+  `sh_binary` with `args` or `env`.
 - **Standard runfiles resolution**: Always resolve runtime paths with
-  `@rules_shell//shell/runfiles` (`runfiles.bash`, `rlocation`, and
-  `$(rlocationpath ...)` / `$(rlocationpaths ...)`) rather than hand-rolled
-  `realpath` or `short_path` lookups, so targets work under
+  `@rules_shell//shell/runfiles` (the standard `runfiles.bash` v3 boilerplate,
+  `rlocation`, and `$(rlocationpath ...)` / `$(rlocationpaths ...)`) rather
+  than hand-rolled `realpath` or `short_path` lookups, so targets work under
   `--nobuild_runfile_links` and remote execution.
 
 ## Hermeticity, RBE, and tags
