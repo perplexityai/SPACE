@@ -200,6 +200,12 @@ impl KubernetesSubstrate {
                         )
                         .await;
                 }
+                Ok(WorkOutcome::Failed {
+                    role: Role::Joiner,
+                    ref error,
+                }) if matches!(error.1, NodeGetFailure::Timeout)
+                    && attempt == 0
+                    && Instant::now() < caller_deadline => {}
                 Ok(WorkOutcome::Failed { error, .. }) => return Err(error.1.clone()),
                 Err(JoinError::DeadlineElapsed) => {
                     tracing::warn!(

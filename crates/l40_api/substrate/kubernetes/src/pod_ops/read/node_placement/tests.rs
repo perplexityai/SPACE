@@ -415,3 +415,55 @@ async fn shared_failure_preserves_each_callers_retry_disposition_and_owner_drop_
     assert_eq!(resolved.3, "10.240.0.99");
     assert_eq!(gets.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn staggered_joiner_retries_once_when_primary_get_times_out_with_budget_remaining() {
+    let entered = Arc::new(Notify::new());
+    let gets = Arc::new(AtomicUsize::new(0));
+    let (e_cl, g_cl) = (Arc::clone(&entered), Arc::clone(&gets));
+    let (client, _) = scripted_kube_client_async(move |req| {
+        let (entered, gets) = (Arc::clone(&e_cl), Arc::clone(&g_cl));
+        async move {
+            if req.method == Method::GET && req.path == "/api/v1/nodes/stagger-worker" {
+                let n = gets.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    entered.notify_waiters();
+                    return KubeReply::Hang;
+                }
+                return node_reply(&node_fixture(
+                    "stagger-worker",
+                    Some("uid-stagger"),
+                    Some("10.240.0.77"),
+                ));
+            }
+            kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+        }
+    });
+    let mut sub = seeded_substrate(lazy_pool(), client, 9090, Vec::new(), Vec::new());
+    sub.budgets.readiness_pod_get = Duration::from_secs(5);
+
+    let v_owner = scheduled_pod("p-stagger-0", "s0", Some("stagger-worker"));
+    let v_join = scheduled_pod("p-stagger-1", "s1", Some("stagger-worker"));
+
+    let mut w = std::pin::pin!(entered.notified());
+    w.as_mut().enable();
+    let mut owner_fut = std::pin::pin!(
+        sub.resolve_pod_node_bounded(&v_owner, (true, PlacementRetryDisposition::RetryConverges),)
+    );
+    tokio::select! { biased; () = &mut w => {}, res = &mut owner_fut => panic!("{res:?}") }
+
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let mut join_fut = std::pin::pin!(
+        sub.resolve_pod_node_bounded(&v_join, (true, PlacementRetryDisposition::RetryConverges),)
+    );
+    assert!(futures_util::poll!(&mut join_fut).is_pending());
+
+    let (owner_res, join_res) = tokio::join!(owner_fut, join_fut);
+    assert!(matches!(owner_res, Err(SubstrateError::Timeout { .. })));
+    let resolved = join_res
+        .expect("late joiner with remaining budget retries and succeeds")
+        .expect("node details resolved");
+    assert_eq!(resolved.1, "uid-stagger");
+    assert_eq!(resolved.3, "10.240.0.77");
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+}
