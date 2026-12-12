@@ -128,6 +128,8 @@ pub use twin_readers::{
 #[cfg(test)]
 mod nodeless_plan_tests;
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(any(test, feature = "test-support"))]

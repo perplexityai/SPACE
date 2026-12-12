@@ -78,7 +78,7 @@ struct StartedPendingTargetRow {
 // caps the `(campaign_id, phase, subject_id)` index walk to `$19` rows before
 // running per-item joins and lateral snapshot probes, while `window_summary`
 // still returns `(gate_open, probed_count, last_probed)` when zero rows match.
-static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
     let published = publish_carries_execution("o");
     let published_row = publish_carries_execution("o_row");
     let disk_published = publish_carries_execution("disk");
@@ -110,7 +110,7 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $18 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) capped_failed) < c.failure_budget
          ),
          pending_window AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
+             SELECT i.subject_id, i.last_error, i.started FROM runtime_upgrade_items i
              WHERE EXISTS (SELECT 1 FROM campaign_gate) AND $30 AND i.campaign_id = $1 AND i.phase = $9 AND i.subject_id >= $29
              ORDER BY i.subject_id LIMIT $19
          ),
@@ -120,7 +120,8 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
              FROM pending_window pw
          ),
          matched_candidates AS (
-             SELECT pw.subject_id AS matched_sandbox_id, rec.settled_rec AS started_on_target,
+             SELECT pw.subject_id AS matched_sandbox_id,
+                    (rec.settled_rec AND (s.id IS NULL OR s.managed_by = $2)) AS started_on_target,
                     ((rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2)) AS starting_on_target,
                     (s.id IS NOT NULL) AS sandbox_present,
                     CASE WHEN ts.nodeless THEN NULL::uuid ELSE o.node_id END AS node_id,
@@ -152,13 +153,13 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                         ($24 AND COALESCE(eb.err_body = $22 OR starts_with(eb.err_body, $23), FALSE)) AS starting_rec
              ) rec
              CROSS JOIN LATERAL (
-                 SELECT (rec.settled_rec OR (rec.cleanup_rec AND (s.id IS NULL OR s.managed_by = $2))
+                 SELECT (((rec.settled_rec OR rec.cleanup_rec) AND (s.id IS NULL OR s.managed_by = $2))
                      OR (rec.starting_rec AND (s.id IS NULL OR (s.managed_by = $2 AND (s.lifecycle = ANY($28)
                          OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))) AS nodeless
              ) ts
-             WHERE (NOT $24 OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
+             WHERE (NOT $24 OR pw.started OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
                AND (ts.nodeless OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {node_evidence} AND COALESCE(ifn.items, 0) < cg.max_in_flight_per_node AND NOT (o.node_id = ANY($14))))
-               AND (rec.settled_rec OR ((rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))
+               AND (((rec.settled_rec OR rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))
                    OR (s.id IS NOT NULL AND s.managed_by = $2 AND s.lifecycle = ANY($3) AND (
                        (disk.id IS NOT NULL AND {disk_published} AND (jsonb_typeof(disk.execution_metadata -> 'environment') IS DISTINCT FROM 'string' OR disk.execution_metadata ->> 'environment' = cg.to_environment_ref))
                        OR (NOT (disk.id IS NOT NULL AND {disk_published}) AND {published} AND (jsonb_typeof(o.execution_metadata -> 'environment') IS DISTINCT FROM 'string' OR o.execution_metadata ->> 'environment' = cg.to_environment_ref))

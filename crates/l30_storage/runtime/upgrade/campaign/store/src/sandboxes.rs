@@ -7,6 +7,13 @@ mod pending_target;
 
 use std::sync::LazyLock;
 
+#[cfg(test)]
+pub(crate) use self::pending_target::STARTED_PENDING_TARGET;
+pub use self::pending_target::{
+    StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
+    stopped_pending_target_sandboxes,
+};
+use crate::{CampaignId, ItemPhase, SubjectKind};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxLifecycle;
@@ -15,13 +22,7 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, Snap
 use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
 
-pub use self::pending_target::{
-    StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
-    stopped_pending_target_sandboxes,
-};
-use crate::{CampaignId, ItemPhase, SubjectKind};
-
-pub(super) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
+pub(crate) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
     match after {
         None => Some(uuid::Uuid::nil()),
         Some(id) => id.as_u128().checked_add(1).map(uuid::Uuid::from_u128),
