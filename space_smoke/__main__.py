@@ -496,18 +496,6 @@ def _run_all(
             if withheld.browser is not None:
                 print(f"SKIPPED {withheld.id}: withheld from this run ({BROWSER_SCENARIOS_ENV}=withhold)")
         scenarios = tuple(scenario for scenario in scenarios if scenario.browser is None)
-    # A named run runs every occurrence it names: one withheld here, by its
-    # template, backend or browser, fails the pass before anything runs.
-    withheld = named_withheld(
-        REGISTRY, named, template=template, backend=backend, browser_selection=browser_selection
-    )
-    if withheld:
-        print(
-            f"ERROR: {RUN_SCENARIOS_ENV} names scenarios this run cannot run: "
-            + "; ".join(f"{scenario_id} ({reason})" for scenario_id, reason in withheld),
-            file=sys.stderr,
-        )
-        return 2
     # A misspelt substrate is refused before the bootstrap; on Kind the bench's
     # own substrate is read once it has run (_apply_substrate).
     substrate_requests = _substrate_requests(backend)
@@ -523,6 +511,24 @@ def _run_all(
     requested_substrate = (
         next(iter(requested_substrates)) if len(requested_substrates) == 1 else None
     )
+    # A named run runs every occurrence it names: one withheld here, by its
+    # template, backend, browser, or requested substrate, fails the pass before
+    # anything runs.
+    withheld = named_withheld(
+        REGISTRY,
+        named,
+        template=template,
+        backend=backend,
+        browser_selection=browser_selection,
+        substrate=requested_substrate,
+    )
+    if withheld:
+        print(
+            f"ERROR: {RUN_SCENARIOS_ENV} names scenarios this run cannot run: "
+            + "; ".join(f"{scenario_id} ({reason})" for scenario_id, reason in withheld),
+            file=sys.stderr,
+        )
+        return 2
     if shard is not None:
         index, count = shard
         # When the caller specifies a substrate ahead of sharding (e.g.

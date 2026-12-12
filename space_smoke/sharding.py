@@ -254,12 +254,14 @@ def named_withheld(
     template: str | None,
     backend: str,
     browser_selection: str,
+    substrate: str | None = None,
 ) -> list[tuple[str, str]]:
     """Each occurrence in `run_scenarios` that no joint surface's inventory
     holds (`joint_inventories`), with why: an unknown ID, a template it
-    doesn't apply to, another backend, a surface no sharded run covers, or
-    browser withholding. A named run that withholds any did not run what it
-    named. Mode-dependent skips are a bench's, known only once it is up."""
+    doesn't apply to, another backend, a surface no sharded run covers,
+    browser withholding, or an incompatible substrate. A named run that
+    withholds any did not run what it named. Mode-dependent skips are a
+    bench's, known only once it is up."""
 
     withheld: list[tuple[str, str]] = []
     for scenario_id in run_scenarios:
@@ -276,6 +278,8 @@ def named_withheld(
             reason = f"runs only on API surface(s) {', '.join(sorted(scenario.api_surfaces))}"
         elif browser_selection == "withhold" and scenario.browser is not None:
             reason = "needs a browser, which this run withholds"
+        elif substrate is not None and substrate not in scenario.substrates:
+            reason = f"runs only on substrate(s) {', '.join(sorted(scenario.substrates))}"
         else:
             continue
         withheld.append((scenario_id, reason))

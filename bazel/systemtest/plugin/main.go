@@ -282,6 +282,9 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 				loaded = res
 			}()
 			wg.Wait()
+			if loadErr != nil && (waitErr == nil || errors.Is(waitErr, context.Canceled)) {
+				return nil, status.Errorf(codes.Internal, "loading Bazel OCI service images: %v", loadErr)
+			}
 			if waitErr != nil {
 				return nil, status.Errorf(codes.FailedPrecondition, "waiting for precreated Kind cluster %q: %v", clusterName, waitErr)
 			}

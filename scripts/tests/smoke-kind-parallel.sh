@@ -830,6 +830,10 @@ smoke_selection_env() {
     || printf 'SPACE_SMOKE_INCLUDE_SCENARIOS=%s\n' "$SPACE_SMOKE_INCLUDE_SCENARIOS"
   [[ -z "${SPACE_SMOKE_RUN_SCENARIOS:-}" ]] \
     || printf 'SPACE_SMOKE_RUN_SCENARIOS=%s\n' "$SPACE_SMOKE_RUN_SCENARIOS"
+  [[ -z "${SPACE_KIND_SUBSTRATE:-}" ]] \
+    || printf 'SPACE_KIND_SUBSTRATE=%s\n' "$SPACE_KIND_SUBSTRATE"
+  [[ -z "${SPACE_SMOKE_SUBSTRATE:-}" ]] \
+    || printf 'SPACE_SMOKE_SUBSTRATE=%s\n' "$SPACE_SMOKE_SUBSTRATE"
 }
 
 # The full inventory, for the coverage check: the typed runner's own
@@ -868,9 +872,9 @@ bench_env() {
     printf 'SPACE_KIND_BUILD_CACHE_REPOSITORY=%s\n' "$LAYER_CACHE"
     local name
     # The lanes' settings (README: release build, Direct substrate) too.
-    for name in SPACE_KIND_SUBSTRATE SPACE_CI_IMAGE_MIRROR \
+    for name in SPACE_CI_IMAGE_MIRROR \
         SPACE_KIND_RUST_BUILD SPACE_CONSOLE_PASSWORD SPACE_KIND_STORAGE_CREDENTIALS \
-        SPACE_SMOKE_SUBSTRATE SPACE_SMOKE_KNOWN_FAILURES; do
+        SPACE_SMOKE_KNOWN_FAILURES; do
       [[ -n "${!name:-}" ]] && printf '%s=%s\n' "$name" "${!name}"
     done
     handoff_env

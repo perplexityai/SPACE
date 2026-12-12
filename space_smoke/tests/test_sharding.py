@@ -220,3 +220,38 @@ def test_substrate_filtered_sharding_balances_direct_shards():
     assert set(seen) == expected
     assert max(shard_loads) - min(shard_loads) <= 15
 
+
+def test_named_withheld_rejects_substrate_incompatible_scenarios():
+    from space_smoke.sharding import named_withheld
+
+    k8s_only = next(
+        scenario
+        for scenario in REGISTRY
+        if "kubernetes" in scenario.substrates
+        and "direct" not in scenario.substrates
+        and "kind" in scenario.backends
+        and scenario.browser is None
+    )
+    withheld = named_withheld(
+        REGISTRY,
+        (k8s_only.id,),
+        template=None,
+        backend="kind",
+        browser_selection="run",
+        substrate="direct",
+    )
+    assert len(withheld) == 1
+    assert withheld[0][0] == k8s_only.id
+    assert "substrate" in withheld[0][1]
+
+    allowed = named_withheld(
+        REGISTRY,
+        (k8s_only.id,),
+        template=None,
+        backend="kind",
+        browser_selection="run",
+        substrate="kubernetes",
+    )
+    assert allowed == []
+
+

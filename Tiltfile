@@ -302,11 +302,18 @@ def space_image(ref, command, deps, prebuilt_tarball = False):
 # `ctr images import` without touching the host Docker daemon.
 PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") == "1"
 PREBUILT_TARBALLS_MANIFEST = os.getenv("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST", "")
+PREBUILT_TARBALLS = (
+    decode_json(read_file(PREBUILT_TARBALLS_MANIFEST))
+    if PREBUILT_SERVICE_IMAGES and PREBUILT_TARBALLS_MANIFEST else {}
+)
 SKIP_UI = os.getenv("SPACE_KIND_SKIP_UI", "0") == "1"
 NODECTL_POLL_INTERVAL_SECS = os.getenv("SPACE_KIND_NODECTL_POLL_INTERVAL_SECS", "")
 API_MAX_SURGE = os.getenv("SPACE_KIND_API_MAX_SURGE", "")
 
 def prebuilt_import_cmd(name, rust_build = ""):
+    # Weakened Safeguards Are Justified: `rust_build` is omitted only for
+    # pure-Go Kind helper images (`space-kind-sts-bridge`, `space-kind-fake-ec2`),
+    # which contain no Rust binaries and carry no `kind-rust-build` label.
     rust_flag = " --rust-build {}".format(rust_build) if rust_build else ""
     if PREBUILT_TARBALLS_MANIFEST:
         return (
@@ -452,11 +459,14 @@ space_image(
 # Kind-only: the STS bridge fixture the credential-manager authority's storage
 # exchange calls in place of AWS STS. Go, standard library only; the build runs
 # its unit tests.
+# Weakened Safeguards Are Justified: pure-Go helper image carries no Rust
+# binaries or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
+STS_BRIDGE_PREBUILT = "space-kind-sts-bridge" in PREBUILT_TARBALLS
 space_image(
     ref = "space-kind-sts-bridge:local",
     command = (
         prebuilt_import_cmd("space-kind-sts-bridge")
-        if PREBUILT_SERVICE_IMAGES else
+        if STS_BRIDGE_PREBUILT else
         " && ".join([
             BUILD_INPUTS_SNAPSHOT,
             pull_base_images("docker/Dockerfile.kind-sts-bridge"),
@@ -464,16 +474,19 @@ space_image(
         ])
     ),
     deps = ["docker/Dockerfile.kind-sts-bridge", "infra/space/kind/sts-bridge"],
-    prebuilt_tarball = PREBUILT_SERVICE_IMAGES and bool(PREBUILT_TARBALLS_MANIFEST),
+    prebuilt_tarball = STS_BRIDGE_PREBUILT,
 )
 
 # Kind-only: the fake EC2 endpoint the cluster-controller's reconcile-queue GC
 # calls in place of EC2. Go, standard library only.
+# Weakened Safeguards Are Justified: pure-Go helper image carries no Rust
+# binaries or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
+FAKE_EC2_PREBUILT = "space-kind-fake-ec2" in PREBUILT_TARBALLS
 space_image(
     ref = "space-kind-fake-ec2:local",
     command = (
         prebuilt_import_cmd("space-kind-fake-ec2")
-        if PREBUILT_SERVICE_IMAGES else
+        if FAKE_EC2_PREBUILT else
         " && ".join([
             BUILD_INPUTS_SNAPSHOT,
             pull_base_images("docker/Dockerfile.kind-fake-ec2"),
@@ -481,7 +494,7 @@ space_image(
         ])
     ),
     deps = ["docker/Dockerfile.kind-fake-ec2", "infra/space/kind/fake-ec2"],
-    prebuilt_tarball = PREBUILT_SERVICE_IMAGES and bool(PREBUILT_TARBALLS_MANIFEST),
+    prebuilt_tarball = FAKE_EC2_PREBUILT,
 )
 
 # UI: no rust, single Dockerfile. NEXT_PUBLIC_API_URL and

@@ -439,6 +439,10 @@ def inspect_tarball(tar_path: Path) -> tuple[str, dict[str, str]]:
 
 
 def _validate_prebuilt_labels(source_desc: str, labels: dict[str, str], rust_build: str | None) -> tuple[str, str, bool]:
+    # Weakened Safeguards Are Justified: `--rust-build` is optional only for
+    # pure-Go Kind helper images (`space-kind-sts-bridge`, `space-kind-fake-ec2`),
+    # which contain no Rust binaries and carry no `kind-rust-build` label.
+    # All Rust service images still pass `--rust-build` and enforce exact match.
     if rust_build:
         actual_build = (labels.get("space.pplx.net/kind-rust-build") or "").strip()
         if actual_build != rust_build:

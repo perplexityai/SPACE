@@ -703,7 +703,10 @@ func TestWaitPrecreateDone(t *testing.T) {
 	doneOK := filepath.Join(dir, "ok.done")
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		_ = os.WriteFile(doneOK, []byte("0\n"), 0o644)
+		tmp := doneOK + ".tmp"
+		if err := os.WriteFile(tmp, []byte("0\n"), 0o644); err == nil {
+			_ = os.Rename(tmp, doneOK)
+		}
 	}()
 	if err := waitPrecreateDone(context.Background(), doneOK); err != nil {
 		t.Fatalf("waitPrecreateDone(0) failed: %v", err)

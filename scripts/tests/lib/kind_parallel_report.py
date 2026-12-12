@@ -62,16 +62,6 @@ def inventory(benches: int) -> int:
         "backend": os.environ.get("SPACE_SMOKE_BACKEND", "kind"),
         "browser_selection": os.environ.get("SPACE_SMOKE_BROWSER_SCENARIOS") or "run",
     }
-    # A named run that cannot run every occurrence it names is refused here,
-    # before any bench comes up (smoke-kind-parallel.sh runs this first).
-    withheld = named_withheld(REGISTRY, named, **selection)
-    if withheld:
-        print(
-            "ERROR: these named scenarios cannot run: "
-            + "; ".join(f"{scenario_id} ({reason})" for scenario_id, reason in withheld),
-            file=sys.stderr,
-        )
-        return 2
     substrate_values = {
         value
         for variable in ("SPACE_SMOKE_SUBSTRATE", "SPACE_KIND_SUBSTRATE")
@@ -80,6 +70,18 @@ def inventory(benches: int) -> int:
     requested_substrate = (
         next(iter(substrate_values)) if len(substrate_values) == 1 else None
     )
+    # A named run that cannot run every occurrence it names is refused here,
+    # before any bench comes up (smoke-kind-parallel.sh runs this first).
+    withheld = named_withheld(
+        REGISTRY, named, substrate=requested_substrate, **selection
+    )
+    if withheld:
+        print(
+            "ERROR: these named scenarios cannot run: "
+            + "; ".join(f"{scenario_id} ({reason})" for scenario_id, reason in withheld),
+            file=sys.stderr,
+        )
+        return 2
     inventories = joint_inventories(
         REGISTRY,
         tiers=tiers,
