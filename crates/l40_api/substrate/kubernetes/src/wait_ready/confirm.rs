@@ -1,0 +1,164 @@
+//! Post-probe readiness confirmation and deferred pre-probe pod metadata persistence.
+
+use std::sync::Arc;
+
+use super::proxy_reresolve::{PostIpProxyState, is_transient_reresolve_error};
+use super::store::{ActiveExecutionStatusRow, PlacementRetryDisposition};
+use super::*;
+
+/// Candidate pod metadata observed during a readiness wait whose persistence is
+/// deferred until [`KubernetesSubstrate::probe_pod_proxy`] confirms the worker
+/// at `pod_ip` serves the target execution.
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredPodMetadata {
+    pub(crate) pod: Arc<SandboxPodView>,
+    pub(crate) pod_ip: PodIp,
+    /// `pod_uid` recorded on the active execution row when `pod` was observed,
+    /// used to reject stale UID adoption if the row moved to a different pod
+    /// while the probe was in flight.
+    pub(crate) observed_row_uid: Option<String>,
+}
+
+/// Defer pre-probe `persist_pod_metadata` writes when the wait has no caller-pinned
+/// `pod_uid` or when the active execution is in `Recovering` (recovery ownership
+/// may still be changing).
+pub(crate) fn should_defer_pre_probe_metadata(
+    target: &PodProxyWaitTarget<'_>,
+    is_recovering: bool,
+) -> bool {
+    target.pod_uid.is_none() || is_recovering
+}
+
+fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: i64) -> bool {
+    row.generation == generation
+        && !is_suspended_lifecycle(&row.lifecycle)
+        && !row.records_stopped_runtime_upgrade
+        && row.state != ActiveExecutionState::RecoveryFailed
+}
+
+fn target_uid_matches_row(row: &ActiveExecutionStatusRow, target: &PodProxyWaitTarget<'_>) -> bool {
+    let Some(expected_uid) = target.pod_uid else {
+        return true;
+    };
+    let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+    row_uid == Some(expected_uid)
+        || (row_uid.is_none() && row.state == ActiveExecutionState::Creating)
+}
+
+impl KubernetesSubstrate {
+    /// Confirm that `(sandbox_id, target.generation)` still owns the active
+    /// execution row after `probe_pod_proxy` succeeded, persisting any deferred
+    /// pre-probe metadata (for `Published`) or recording the confirmed
+    /// `NodeReported` address.
+    pub(super) async fn record_confirmed(
+        &self,
+        sandbox_id: SandboxId,
+        pod_ip: PodIp,
+        source: PodIpSource,
+        target: &PodProxyWaitTarget<'_>,
+        state: &mut PostIpProxyState,
+    ) -> Result<bool, SubstrateError> {
+        match (source, target.pod_uid) {
+            (PodIpSource::Published, _) => {
+                self.confirm_published_ownership(sandbox_id, pod_ip, target, state)
+                    .await
+            }
+            (PodIpSource::NodeReported, Some(pod_uid)) => {
+                self.store
+                    .record_confirmed_pod_ip(sandbox_id, target.generation, pod_uid, pod_ip)
+                    .await
+            }
+            (PodIpSource::NodeReported, None) => Ok(false),
+        }
+    }
+
+    async fn confirm_published_ownership(
+        &self,
+        sandbox_id: SandboxId,
+        pod_ip: PodIp,
+        target: &PodProxyWaitTarget<'_>,
+        state: &mut PostIpProxyState,
+    ) -> Result<bool, SubstrateError> {
+        let row = match self.store.active_execution_status(sandbox_id).await {
+            Ok(row) => row,
+            Err(err) if is_transient_reresolve_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let Some(row) = row.filter(|r| is_live_execution_row(r, target.generation)) else {
+            state.mark_execution_retired();
+            return Ok(false);
+        };
+        if !target_uid_matches_row(&row, target) {
+            state.mark_execution_retired();
+            return Ok(false);
+        }
+
+        let ip_str = pod_ip.to_string();
+        let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
+        if let Some(deferred) = state.take_deferred_for(pod_ip) {
+            let pod_uid = deferred.pod.uid();
+            let uid_compatible = row_uid == pod_uid
+                || row_uid.is_none()
+                || row_uid == deferred.observed_row_uid.as_deref();
+            if !uid_compatible {
+                state.clear_candidate();
+                return Ok(false);
+            }
+            let allows_placement =
+                crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
+            let node_name = assigned_pod_node_name(&deferred.pod);
+            let place_worker = allows_placement
+                && node_name.is_some()
+                && row.placed_worker_node().as_deref() != node_name;
+            let meta_matches = row_uid == pod_uid && row.pod_ip.as_deref() == Some(ip_str.as_str());
+            if meta_matches && !place_worker {
+                state.apply_confirmed_row(
+                    pod_uid.map(str::to_owned),
+                    row.placed_worker_node(),
+                    Some(row.updated_at),
+                    allows_placement,
+                );
+                return Ok(true);
+            }
+            let gf = (target.generation, row.pod_fence());
+            let pi = (&*deferred.pod, Some(ip_str.as_str()));
+            let pr = (place_worker, PlacementRetryDisposition::RetryConverges);
+            match self
+                .remember_fenced_pod_metadata(sandbox_id, gf, pi, pr)
+                .await
+            {
+                Ok((Some((_, placed)), rejected)) => {
+                    let placed_node = placed
+                        .and(node_name)
+                        .map(str::to_owned)
+                        .or_else(|| row.placed_worker_node());
+                    state.apply_confirmed_row(
+                        pod_uid.map(str::to_owned),
+                        placed_node,
+                        None,
+                        allows_placement && !rejected,
+                    );
+                    Ok(true)
+                }
+                Ok((None, _)) => {
+                    state.clear_candidate();
+                    Ok(false)
+                }
+                Err(err) if is_transient_reresolve_error(&err) => {
+                    state.restore_deferred(deferred);
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            let ip_ok = row.pod_ip.as_deref().is_none_or(|rip| rip == ip_str);
+            let uid_ok = target.pod_uid.is_some()
+                || state.tracked_uid().is_none_or(|tu| row_uid == Some(tu));
+            if !ip_ok || !uid_ok {
+                state.clear_candidate();
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+}

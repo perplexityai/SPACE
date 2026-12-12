@@ -1,9 +1,11 @@
+mod confirm;
 mod connected_command_ready;
 mod fallback_gate;
 mod proxy_reresolve;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use confirm::{DeferredPodMetadata, should_defer_pre_probe_metadata};
 pub(super) use connected_command_ready::CommandReadyPod;
 #[cfg(test)]
 pub(super) use connected_command_ready::ConnectedCommandReadiness;
@@ -674,7 +676,7 @@ impl KubernetesSubstrate {
                 .await;
             let res = match admitted {
                 Ok(Some(permit)) => self
-                    .fallback_resolve_pod_ip_for_readiness(
+                    .fallback_resolve_pod_ip_for_readiness_owned(
                         sandbox_id,
                         target,
                         crate::pod_ops::ReadinessFallbackLookup {
@@ -684,7 +686,7 @@ impl KubernetesSubstrate {
                             skipped_cached: skipped_cached.as_ref(),
                             refused_kueue_rvs: options.refused_kueue_rvs,
                         },
-                        &permit,
+                        permit,
                         observed,
                         (&mut fallback_since, &mut unseen_dispatched),
                     )
@@ -695,8 +697,9 @@ impl KubernetesSubstrate {
                         dispatched_get: false,
                     },
                     None,
+                    None,
                 )),
-                Err(()) => Ok((ReadinessFallback::DeferredInGrace, None)),
+                Err(()) => Ok((ReadinessFallback::DeferredInGrace, None, None)),
             };
             if !seen_in_store && unseen_dispatched {
                 unseen_done = true;
@@ -704,7 +707,7 @@ impl KubernetesSubstrate {
                     h.mark_unseen_get_done();
                 }
             }
-            let (outcome, persisted_state) = res?;
+            let (outcome, persisted_state, deferred_metadata) = res?;
             if let (Some(h), Some(ps)) = (handoff, persisted_state) {
                 h.set_persisted(ps);
             }
@@ -718,8 +721,11 @@ impl KubernetesSubstrate {
                 ReadinessFallback::DeferredInGrace => {}
                 ReadinessFallback::Ip(resolved, rv) => {
                     gated_since.clear();
-                    if let (Some(h), PodIpSource::Published) = (handoff, resolved.1) {
-                        h.record_live_get(rv);
+                    if let Some(h) = handoff {
+                        h.set_deferred_metadata(deferred_metadata);
+                        if resolved.1 == PodIpSource::Published {
+                            h.record_live_get(rv);
+                        }
                     }
                     return Ok(ReflectPodIpOutcome::Assigned(resolved, "fallback_get"));
                 }
@@ -861,6 +867,47 @@ impl KubernetesSubstrate {
             }
         }
         check_pod_schedulable(&pod)?;
+        if should_defer_pre_probe_metadata(target, cur_snap.is_recovering()) {
+            if let Some(pod_ip) = assigned_pod_ip(&pod)? {
+                if live_rv.is_none() {
+                    *snapshot = self.live_execution_snapshot(sandbox_id, generation).await?;
+                    let Some(fresh_snap) = snapshot_matches_target(target, snapshot) else {
+                        return Ok(None);
+                    };
+                    let ip_s = pod_ip.to_string();
+                    let stale_snap = fresh_snap.0.as_deref() != pod.uid()
+                        || fresh_snap.3.as_deref().is_some_and(|rip| rip != ip_s);
+                    cur_snap = fresh_snap;
+                    if stale_snap {
+                        match self
+                            .revalidate_wait_pod(ctx, cached_ver.clone(), (snapshot, skipped))
+                            .await?
+                        {
+                            Ok((fp, fs)) => {
+                                (live_rv, pod, cur_snap) = (Some(parse_rv(&fp)), fp, fs);
+                            }
+                            Err(step) => return Ok(step),
+                        }
+                    }
+                }
+                let Some(pod_ip) = assigned_pod_ip(&pod)? else {
+                    *skipped = skip_cached_until(cached_ver, window);
+                    return Ok(Some(Err(false)));
+                };
+                if let Some(h) = handoff {
+                    h.set_deferred_metadata(Some(DeferredPodMetadata {
+                        pod: std::sync::Arc::clone(&pod),
+                        pod_ip,
+                        observed_row_uid: cur_snap.0.clone(),
+                    }));
+                }
+                if assigned_pod_node_name(&pod).is_some() {
+                    observed.send_replace(Some((*pod).clone()));
+                }
+                return Ok(Some(Ok((pod_ip, live_rv))));
+            }
+            return Ok(Some(Err(false)));
+        }
         if let Some(mut pod_ip) = assigned_pod_ip(&pod)? {
             for is_retry in [false, true] {
                 let node_name = assigned_pod_node_name(&pod);
@@ -998,7 +1045,7 @@ impl KubernetesSubstrate {
                         };
                         let post_uid = post.0.as_deref();
                         let adoptable = post_uid.is_none()
-                            && post.5
+                            && post.is_creating()
                             && post.1 == pre_snap.1
                             && pre_snap.0.is_none()
                             && fp.uid().is_some();
@@ -1449,7 +1496,7 @@ impl KubernetesSubstrate {
                 .await
                 && timeout_at(
                     deadline,
-                    self.record_confirmed(sandbox_id, pod_ip, source, &target),
+                    self.record_confirmed(sandbox_id, pod_ip, source, &target, &mut state),
                 )
                 .await
                 .unwrap_or(Ok(false))?;
@@ -1595,27 +1642,6 @@ impl KubernetesSubstrate {
         }
     }
 
-    /// Whether the execution row records `pod_ip` for `target`, recording a
-    /// node-reported address its node has just confirmed. A row a suspend,
-    /// retire or newer pod has moved on does not take it.
-    async fn record_confirmed(
-        &self,
-        sandbox_id: SandboxId,
-        pod_ip: PodIp,
-        source: PodIpSource,
-        target: &PodProxyWaitTarget<'_>,
-    ) -> Result<bool, SubstrateError> {
-        match (source, target.pod_uid) {
-            (PodIpSource::Published, _) => Ok(true),
-            (PodIpSource::NodeReported, Some(pod_uid)) => {
-                self.store
-                    .record_confirmed_pod_ip(sandbox_id, target.generation, pod_uid, pod_ip)
-                    .await
-            }
-            (PodIpSource::NodeReported, None) => Ok(false),
-        }
-    }
-
     pub(super) async fn ensure_active_execution_pod_proxy_reachable(
         &self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -1649,7 +1675,7 @@ impl KubernetesSubstrate {
                 sandbox_id,
                 PodProxyWaitTarget {
                     pod_name: &execution.pod_name,
-                    pod_uid: None,
+                    pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
                     generation: execution.generation,
                 },
                 "wake",
@@ -1676,7 +1702,13 @@ impl KubernetesSubstrate {
         // pod given an IP on kubelet's retry, is not this wait's answer.
         if self
             .lookup_sandbox_pod(&execution.pod_name)
-            .is_some_and(|pod| assigned_pod_ip(&pod).ok().flatten().is_some())
+            .is_some_and(|pod| {
+                execution
+                    .pod_uid
+                    .as_ref()
+                    .is_none_or(|uid| pod.uid() == Some(uid.as_str()))
+                    && assigned_pod_ip(&pod).ok().flatten().is_some()
+            })
         {
             return reachable.await.map(drop);
         }
@@ -1691,8 +1723,9 @@ impl KubernetesSubstrate {
 #[derive(Clone, Copy)]
 pub(super) struct PodProxyWaitTarget<'a> {
     pub pod_name: &'a str,
-    /// Becomes the binding's `execution_object_id` when present; the wake
-    /// path passes `None` (the binding it produces is discarded).
+    /// Pins readiness matching, node-reported IP racing, and the binding's
+    /// `execution_object_id` when known; `None` only when the execution row
+    /// has not recorded a pod UID yet (for example an unmaterialized join).
     pub pod_uid: Option<&'a str>,
     pub generation: i64,
 }
