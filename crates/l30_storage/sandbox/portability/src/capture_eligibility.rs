@@ -305,23 +305,64 @@ pub fn latest_full_capture_ready(sandbox_alias: &str) -> String {
     artifact_identity_or_legacy(sandbox_alias, &exact, &legacy)
 }
 
-/// Capture-ordered counterpart of [`crate::restore_retry_source_snapshot_window`]:
-/// admits only suspend captures (or legacy rows without a recorded origin) in
-/// the pre-claim retry source window.
-pub fn restore_retry_source_capture_window(sandbox_alias: &str, snapshot_alias: &str) -> String {
+fn restore_retry_source_capture_window_with_captured(
+    sandbox_alias: &str,
+    snapshot_alias: &str,
+    captured: &str,
+) -> String {
     let suspend = ArtifactOrigin::Suspend.as_str();
+    let pin_pre_claim = restore_pin_predates_claim(sandbox_alias);
+    let post_pin_matches = snapshot_is_current_local_artifact(sandbox_alias, "post_pin");
+    let post_pin_before_claim = registered_before_restore_claim(sandbox_alias, "post_pin");
     format!(
         "(({sandbox_alias}.lifecycle_changed_at IS NULL \
            OR {snapshot_alias}.timestamp < {sandbox_alias}.lifecycle_changed_at) \
           AND ({sandbox_alias}.placement_changed_at IS NULL \
                OR {sandbox_alias}.lifecycle_changed_at IS NULL \
                OR {sandbox_alias}.placement_changed_at >= {sandbox_alias}.lifecycle_changed_at \
-               OR {snapshot_alias}.timestamp >= {sandbox_alias}.placement_changed_at) \
+               OR {captured} >= {sandbox_alias}.placement_changed_at) \
           AND COALESCE({snapshot_alias}.artifact_origin, '{suspend}') = '{suspend}' \
           AND ({sandbox_alias}.current_local_artifact_id IS NULL \
+               OR (NOT ({pin_pre_claim}) \
+                   AND {sandbox_alias}.lifecycle_changed_at IS NOT NULL \
+                   AND EXISTS (\
+                       SELECT 1 \
+                         FROM snapshots post_pin \
+                         JOIN sandbox_k8s_executions post_exec \
+                           ON post_exec.sandbox_id = {sandbox_alias}.id \
+                          AND post_exec.generation = post_pin.generation \
+                        WHERE post_pin.sandbox_id = {sandbox_alias}.id \
+                          AND {post_pin_matches} \
+                          AND NOT ({post_pin_before_claim}) \
+                          AND post_exec.created_at >= {sandbox_alias}.lifecycle_changed_at\
+                   )) \
                OR ({snapshot_alias}.local_artifact_id IS NOT NULL \
                    AND {snapshot_alias}.artifact_kind = 'full')))"
     )
+}
+
+/// Capture-ordered counterpart of [`crate::restore_retry_source_snapshot_window`]:
+/// admits only suspend captures (or legacy rows without a recorded origin) in
+/// the pre-claim retry source window. Compares `placement_changed_at` against
+/// [`capture_registered_at`] (keeping `timestamp < lifecycle_changed_at`) so
+/// post-relocation re-uploads of pre-relocation captures stay fenced, and
+/// keeps pre-claim markerless snapshots eligible when `current_local_artifact_id`
+/// is proved to belong to a post-claim execution (failing closed for pre-claim
+/// pins whose first backup registers late).
+pub fn restore_retry_source_capture_window(sandbox_alias: &str, snapshot_alias: &str) -> String {
+    let captured = capture_registered_at(snapshot_alias);
+    restore_retry_source_capture_window_with_captured(sandbox_alias, snapshot_alias, &captured)
+}
+
+/// [`restore_retry_source_capture_window`] over a `capture_order` /
+/// `capture_backups` CTE alias, which already projects `registered_at` (the
+/// value of [`capture_registered_at`]) and omits `sandbox_id` / `type`.
+pub(crate) fn restore_retry_source_capture_window_on_cte(
+    sandbox_alias: &str,
+    cte_alias: &str,
+) -> String {
+    let captured = format!("{cte_alias}.registered_at");
+    restore_retry_source_capture_window_with_captured(sandbox_alias, cte_alias, &captured)
 }
 
 /// Capture-ordered counterpart of
@@ -334,10 +375,10 @@ pub fn restore_retry_source_capture_is_current(
     let source_window = restore_retry_source_capture_window(sandbox_alias, snapshot_alias);
     let newer = format!(
         "{} AND {}",
-        restore_retry_source_capture_window(sandbox_alias, "newer"),
+        restore_retry_source_capture_window_on_cte(sandbox_alias, "newer"),
         not_failed_retry_of("me")
     );
-    let outranking = restore_retry_source_capture_window(sandbox_alias, "dom");
+    let outranking = restore_retry_source_capture_window_on_cte(sandbox_alias, "dom");
     let newest = capture_order::newest(
         "me",
         &Newest {
@@ -352,8 +393,8 @@ pub fn restore_retry_source_capture_is_current(
 }
 
 fn unordered_retry_capture_order(s: &str) -> String {
-    let win = restore_retry_source_capture_window(s, "unordered");
-    let era = restore_retry_source_capture_window(s, "era");
+    let win = restore_retry_source_capture_window_on_cte(s, "unordered");
+    let era = restore_retry_source_capture_window_on_cte(s, "era");
     let unranked = unranked_capture("retry_rank", &win);
     format!(
         "(EXISTS (SELECT 1 FROM capture_order era WHERE era.generation IS NOT NULL AND {era}) AND {unranked})"
@@ -361,9 +402,9 @@ fn unordered_retry_capture_order(s: &str) -> String {
 }
 
 fn retry_source_in_order(s: &str, unord_retry: &str, pin_pre: &str, agreed: bool) -> String {
-    let c_win = restore_retry_source_capture_window(s, "me");
-    let dom = restore_retry_source_capture_window(s, "dom");
-    let n_win = restore_retry_source_capture_window(s, "newer");
+    let c_win = restore_retry_source_capture_window_on_cte(s, "me");
+    let dom = restore_retry_source_capture_window_on_cte(s, "dom");
+    let n_win = restore_retry_source_capture_window_on_cte(s, "newer");
     let newer = format!("{n_win} AND {}", not_failed_retry_of("me"));
     let spec = Newest {
         rank: "retry_rank",
@@ -377,7 +418,7 @@ fn retry_source_in_order(s: &str, unord_retry: &str, pin_pre: &str, agreed: bool
         let snap = crate::restore_retry_source_snapshot_is_current(s, "me");
         let s_win = crate::restore_retry_source_snapshot_window(s, "k8s_tie");
         let k8s_win = k8s_ready_winner(s, "me", &format!("AND {s_win}"));
-        let p_win = restore_retry_source_capture_window(s, "cap_peer");
+        let p_win = restore_retry_source_capture_window_on_cte(s, "cap_peer");
         let no_tie = no_capture_tie("me", "retry_rank", &p_win);
         (
             format!(" AND {snap} AND {k8s_win}"),
@@ -595,7 +636,7 @@ pub fn restore_revert_forfeits_window_agreed(s: &str, retain_placement: bool) ->
     let s_retry = crate::restore_retry_source_snapshot_exists(s);
     let c_retry = retry_source_in_order(s, "flags.unord_retry", "flags.pin_pre", false);
     let pin = crate::restore_pinnable_pre_claim_capture_exists(s);
-    let pre_c = restore_retry_source_capture_window(s, "pre_sn");
+    let pre_c = restore_retry_source_capture_window_on_cte(s, "pre_sn");
     let pre_s = crate::restore_retry_source_snapshot_window(s, "pre_sn");
     let post_pre = registered_before_restore_claim(s, "post_sn");
     let prior_pre = registered_before_restore_claim(s, "prior_attempt");

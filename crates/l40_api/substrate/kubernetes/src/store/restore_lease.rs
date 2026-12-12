@@ -467,7 +467,7 @@ impl K8sStore {
         // two homes. It claims to `restoring` like the suspend path; see
         // `RestoreClaim::FreshFromStopped`.
         let restore_claim = if require_evacuation_marker {
-            restore_lease::claim_evacuation_restore(
+            restore_lease::claim_evacuation_restore_checked(
                 &self.pool,
                 sandbox_id,
                 recovery_lease_ttl_secs(),
@@ -476,7 +476,7 @@ impl K8sStore {
             )
             .await
         } else {
-            restore_lease::claim_user_restore(
+            restore_lease::claim_user_restore_checked(
                 &self.pool,
                 sandbox_id,
                 recovery_lease_ttl_secs(),
@@ -486,7 +486,7 @@ impl K8sStore {
             )
             .await
         }
-        .db_context("failed to begin sandbox restore")?;
+        .map_err(|error| restore_claim_error("failed to begin sandbox restore", error))?;
         // An owner that died before sending its Wake, or rolled its claim back
         // to `suspended` before it, leaves the guards above closed for their
         // whole window; its expired dispatch fence lets the user claim take

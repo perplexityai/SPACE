@@ -22,6 +22,7 @@ use pplx_space_sandbox_test_fixtures::{
 };
 
 mod activating_client;
+mod capture_order_selectors;
 pub(super) mod environment_placement;
 mod leftover_upgrade_pod;
 mod native_pod_failover;

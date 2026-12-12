@@ -329,6 +329,7 @@ space_rust_test(
         "src/test_substrate.rs",
         "src/tests.rs",
         "src/tests/activating_client.rs",
+        "src/tests/capture_order_selectors.rs",
         "src/tests/environment_placement.rs",
         "src/tests/leftover_upgrade_pod.rs",
         "src/tests/native_pod_failover.rs",
