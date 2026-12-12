@@ -772,6 +772,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 transition: WakeTransition::Restore as i32,
                 route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+                effective_shape: None,
             }));
         }
 

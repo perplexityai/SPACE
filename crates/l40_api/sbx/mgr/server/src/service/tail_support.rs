@@ -60,6 +60,37 @@ pub(super) fn sandbox_guest_memory(sandbox_id: &str) -> Option<pplx_space_byte_s
         .and_then(|metadata| metadata.guest_memory)
 }
 
+/// The guest shape a sandbox's activation recorded on the node.
+pub(super) fn recorded_effective_shape(sandbox_id: &str) -> Option<SandboxEffectiveShape> {
+    recorded_effective_shape_in(std::path::Path::new(CACHE_DIR), sandbox_id)
+}
+
+pub(super) fn recorded_effective_shape_in(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+) -> Option<SandboxEffectiveShape> {
+    let metadata = sandbox_artifact_metadata_in(cache_dir, sandbox_id)
+        .ok()
+        .flatten()?;
+    effective_shape(
+        metadata
+            .effective_guest_vcpu()
+            .map(|count| count.get().get()),
+        metadata
+            .guest_memory
+            .and_then(|memory| u32::try_from(memory.as_mib_floor()).ok()),
+    )
+}
+
+pub(super) fn effective_shape(
+    vcpu: Option<u32>,
+    memory_mib: Option<u32>,
+) -> Option<SandboxEffectiveShape> {
+    let vcpu = vcpu.filter(|count| *count > 0);
+    let memory_mib = memory_mib.filter(|mib| *mib > 0);
+    (vcpu.is_some() || memory_mib.is_some()).then_some(SandboxEffectiveShape { vcpu, memory_mib })
+}
+
 pub(super) fn sandbox_execution_metadata_in(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
@@ -126,17 +157,23 @@ pub(super) fn codec_environment(
     }
 }
 
+/// `guest_vcpu` is the guest's vCPU topology when it may differ from
+/// `cpu_budget` (a restore); see
+/// [`pplx_space_artifact_model::SandboxArtifactMetadata::record_guest_vcpu`].
 pub(super) fn activation_metadata_json(
     sandbox: &crate::db::SandboxRow,
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
+    guest_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
 ) -> Result<String, Status> {
     let execution = match sandbox.execution_metadata.clone() {
         Some(execution) => execution,
         None => initial_firecracker_execution_metadata()
             .map_err(|error| Status::failed_precondition(error.to_string()))?,
     };
-    sandbox_artifact_metadata_json(sandbox, execution, cpu_budget, guest_memory)
+    let mut metadata = sandbox_artifact_metadata(sandbox, execution, cpu_budget, guest_memory)?;
+    metadata.record_guest_vcpu(guest_vcpu);
+    serialize_activation_metadata(&metadata)
 }
 
 /// The sandbox's `metadata.json`, recording `execution` as its disk's.
@@ -146,6 +183,27 @@ pub(super) fn sandbox_artifact_metadata_json(
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
 ) -> Result<String, Status> {
+    serialize_activation_metadata(&sandbox_artifact_metadata(
+        sandbox,
+        execution,
+        cpu_budget,
+        guest_memory,
+    )?)
+}
+
+fn serialize_activation_metadata(
+    metadata: &pplx_space_artifact_model::SandboxArtifactMetadata,
+) -> Result<String, Status> {
+    serde_json::to_string(metadata)
+        .map_err(|error| Status::internal(format!("serialize activation metadata: {error}")))
+}
+
+fn sandbox_artifact_metadata(
+    sandbox: &crate::db::SandboxRow,
+    execution: pplx_space_execution_spec::ExecutionMetadata,
+    cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
+    guest_memory: Option<pplx_space_byte_size::MemorySize>,
+) -> Result<pplx_space_artifact_model::SandboxArtifactMetadata, Status> {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     let invalid = |error: String| Status::failed_precondition(error);
     let mut metadata = SandboxArtifactMetadata::new(
@@ -170,8 +228,7 @@ pub(super) fn sandbox_artifact_metadata_json(
     }
     metadata.cpu_budget = cpu_budget;
     metadata.guest_memory = guest_memory;
-    serde_json::to_string(&metadata)
-        .map_err(|error| Status::internal(format!("serialize activation metadata: {error}")))
+    Ok(metadata)
 }
 
 fn initial_firecracker_execution_metadata()

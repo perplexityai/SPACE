@@ -411,6 +411,7 @@ impl SandboxManagerService {
                     let sandbox = self.lookup_sandbox(&sbx_id)?;
                     let log_path = format!("{RUN_DIR}/{}/fc.log", sbx_id);
                     let namespace = format!("sns-{}", sandbox.uuid8);
+                    let effective_shape = super::tail_support::recorded_effective_shape(&sbx_id);
                     return Ok(Response::new(CreateResponse {
                         environment: None,
                         sandbox_id: sbx_id,
@@ -424,6 +425,7 @@ impl SandboxManagerService {
                         route_identity: space_api_route_identity_to_wire(
                             &sandbox.space_api_route_identity,
                         ),
+                        effective_shape,
                     }));
                 }
                 return Ok(Response::new(CreateResponse {

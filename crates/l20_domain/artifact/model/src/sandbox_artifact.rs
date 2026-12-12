@@ -27,6 +27,12 @@ pub struct SandboxArtifactMetadata {
     /// Admitted guest RAM, independent of the host cgroup overhead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_memory: Option<MemorySize>,
+    /// The guest's vCPU topology where it differs from `cpu_budget`: a
+    /// restore keeps the snapshot's vCPUs under whatever allocation it was
+    /// given. Absent means the guest runs `cpu_budget` vCPUs. Set through
+    /// [`Self::record_guest_vcpu`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_vcpu: Option<VcpuCount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_image: Option<GuestImageContract>,
 }
@@ -46,6 +52,7 @@ impl SandboxArtifactMetadata {
             content_hash,
             cpu_budget: None,
             guest_memory: None,
+            guest_vcpu: None,
             guest_image: None,
         }
     }
@@ -60,12 +67,30 @@ impl SandboxArtifactMetadata {
         self
     }
 
+    /// Records the guest's vCPU topology where it differs from `cpu_budget`,
+    /// only in a schema 2 file. A release that predates the field refuses
+    /// unknown fields in a guest-image (schema 4) file, on rollback and in a
+    /// mixed-version pool clone alike, so a schema 4 file keeps reporting
+    /// its allocation. Call after the CPU budget and guest image are set.
+    pub fn record_guest_vcpu(&mut self, guest_vcpu: Option<VcpuCount>) {
+        self.guest_vcpu = guest_vcpu.filter(|count| {
+            self.schema_version == SANDBOX_ARTIFACT_METADATA_VERSION
+                && Some(*count) != self.cpu_budget
+        });
+    }
+
+    /// The vCPUs the guest runs: its recorded topology, else its allocation.
+    pub fn effective_guest_vcpu(&self) -> Option<VcpuCount> {
+        self.guest_vcpu.or(self.cpu_budget)
+    }
+
     pub const fn schema_version(&self) -> u32 {
         self.schema_version
     }
     pub fn with_guest_image(mut self, image: GuestImageContract) -> Self {
         self.schema_version = GUEST_ARTIFACT_METADATA_VERSION;
         self.guest_image = Some(image);
+        self.guest_vcpu = None;
         self
     }
 
@@ -86,6 +111,8 @@ struct SandboxArtifactMetadataWire {
     cpu_budget: Option<VcpuCount>,
     #[serde(default)]
     guest_memory: Option<MemorySize>,
+    #[serde(default)]
+    guest_vcpu: Option<VcpuCount>,
     #[serde(default)]
     guest_image: Option<GuestImageContract>,
     #[serde(flatten)]
@@ -117,6 +144,7 @@ impl<'de> Deserialize<'de> for SandboxArtifactMetadata {
             content_hash: wire.content_hash,
             cpu_budget: wire.cpu_budget,
             guest_memory: wire.guest_memory,
+            guest_vcpu: wire.guest_vcpu,
             guest_image: wire.guest_image,
         })
     }

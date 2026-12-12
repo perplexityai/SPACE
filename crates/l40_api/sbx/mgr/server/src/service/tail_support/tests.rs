@@ -103,6 +103,51 @@ fn restore_uses_explicit_or_captured_allocation_without_inventing_legacy_evidenc
 }
 
 #[test]
+fn restore_reports_the_captured_guest_vcpus_not_the_requested_budget() {
+    use pplx_space_execution_spec::VcpuCount;
+    let captured = Some(VcpuCount::try_from_u32(2).unwrap());
+
+    let budget = super::super::create::restore_cpu_budget(Some(8), captured).unwrap();
+    let shape = super::super::create::restored_effective_shape(captured, Some(4096)).unwrap();
+
+    assert_eq!(budget.map(|cpu| cpu.get().get()), Some(8));
+    assert_eq!(shape.vcpu, Some(2));
+    assert_eq!(shape.memory_mib, Some(4096));
+}
+
+/// Later lookups read the shape back from `metadata.json`, so a restore under
+/// a different CPU budget must persist the captured vCPUs, and a legacy
+/// snapshot (no captured memory in its sidecar) the memory resolved from its
+/// memory file.
+#[test]
+fn restored_metadata_records_the_captured_guest_for_later_lookups() {
+    use pplx_space_execution_spec::VcpuCount;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let mut row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    row.template_hash = None;
+    let vcpus = |count| Some(VcpuCount::try_from_u32(count).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(&id)).unwrap();
+    let recorded = |budget, captured| {
+        let json = super::super::create::restored_activation_metadata_json(
+            &row,
+            budget,
+            captured,
+            Some(4096),
+        )
+        .unwrap();
+        std::fs::write(root.path().join(&id).join("metadata.json"), &json).unwrap();
+        (json, recorded_effective_shape_in(root.path(), &id).unwrap())
+    };
+
+    let (_, shape) = recorded(vcpus(8), vcpus(2));
+    assert_eq!(shape.vcpu, Some(2));
+    assert_eq!(shape.memory_mib, Some(4096));
+}
+
+#[test]
 fn snapshot_identity_uses_durable_binding_when_artifact_metadata_is_missing_or_stale() {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_cpu_arch::Arch;
