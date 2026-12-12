@@ -36,9 +36,8 @@ use pplx_space_sbx_mgr_client::proto::{
 use pplx_space_semver::SemVer;
 use pplx_space_state_reconciliation::NetworkPolicyTarget;
 use pplx_space_template_mgr_client::proto::{
-    CreatePoolRequest, DeleteIdleTemplateRequest, DeletePoolRequest, DeleteTemplateRequest,
-    ListTemplatesRequest, PoolStatusRequest, UpdateTemplateSettingsRequest,
-    UpdateTemplateSnapshotPolicyRequest,
+    DeleteIdleTemplateRequest, DeleteTemplateRequest, ListTemplatesRequest,
+    UpdateTemplateSettingsRequest, UpdateTemplateSnapshotPolicyRequest,
 };
 use tonic::{Code, Request};
 

@@ -144,49 +144,11 @@ pub(super) async fn refresh_template_desired_state(
         .into_iter()
         .map(|template| (template.name.clone(), template.default_auto_lifecycle))
         .collect::<BTreeMap<_, _>>();
-    let local_pools = tmpl
-        .pool_status(Request::new(PoolStatusRequest {
-            template: None,
-            omit_sandbox_counts: true,
-        }))
-        .await
-        .map(|response| {
-            response
-                .into_inner()
-                .pools
-                .into_iter()
-                .map(|pool| (pool.template.clone(), pool))
-                .collect::<BTreeMap<_, _>>()
-        })
-        .unwrap_or_default();
 
     let mut failures = 0_u64;
     for template in response.templates {
         let mut applied = false;
         if template.present == Some(false) {
-            if local_pools.contains_key(&template.template) {
-                match tmpl
-                    .delete_pool(local_manager_request(
-                        DeletePoolRequest {
-                            template: template.template.clone(),
-                        },
-                        true,
-                    ))
-                    .await
-                {
-                    Ok(_) => {
-                        applied = true;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            template = %template.template,
-                            %error,
-                            "failed to delete undesired template pool"
-                        );
-                        failures = failures.saturating_add(1);
-                    }
-                }
-            }
             if local_templates.contains_key(&template.template) {
                 match tmpl
                     .delete_template(local_manager_request(
@@ -218,29 +180,6 @@ pub(super) async fn refresh_template_desired_state(
         }
 
         if !local_templates.contains_key(&template.template) {
-            if local_pools.contains_key(&template.template) {
-                match tmpl
-                    .delete_pool(local_manager_request(
-                        DeletePoolRequest {
-                            template: template.template.clone(),
-                        },
-                        true,
-                    ))
-                    .await
-                {
-                    Ok(_) => {
-                        stats.templates_applied = stats.templates_applied.saturating_add(1);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            template = %template.template,
-                            %error,
-                            "failed to delete pool for absent local template"
-                        );
-                        failures = failures.saturating_add(1);
-                    }
-                }
-            }
             continue;
         }
 
@@ -273,59 +212,6 @@ pub(super) async fn refresh_template_desired_state(
                             "failed to apply template default auto-lifecycle policy"
                         );
                         failures = failures.saturating_add(1);
-                    }
-                }
-            }
-        }
-
-        match template.pool {
-            Some(pool) => match tmpl
-                .create_pool(local_manager_request(
-                    CreatePoolRequest {
-                        template: template.template.clone(),
-                        target_count: Some(pool.target_count),
-                        boot_mode: pool.boot_mode,
-                        vcpu: pool.vcpu,
-                        memory_mib: pool.memory_mib,
-                    },
-                    true,
-                ))
-                .await
-            {
-                Ok(_) => {
-                    applied = true;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        template = %template.template,
-                        %error,
-                        "failed to apply template pool policy"
-                    );
-                    failures = failures.saturating_add(1);
-                }
-            },
-            None => {
-                if local_pools.contains_key(&template.template) {
-                    match tmpl
-                        .delete_pool(local_manager_request(
-                            DeletePoolRequest {
-                                template: template.template.clone(),
-                            },
-                            true,
-                        ))
-                        .await
-                    {
-                        Ok(_) => {
-                            applied = true;
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                template = %template.template,
-                                %error,
-                                "failed to delete undesired template pool"
-                            );
-                            failures = failures.saturating_add(1);
-                        }
                     }
                 }
             }

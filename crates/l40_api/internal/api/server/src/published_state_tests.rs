@@ -241,9 +241,6 @@ fn template_state() -> PublishedTemplateState {
         cache_size_bytes: Some(2345),
         has_base_snapshot: true,
         base_snapshot_size_bytes: Some(5678),
-        pool_target: Some(3),
-        pool_current: 2,
-        pool_pending: 1,
         ensure_base_snapshot: Some(true),
         snapshot_vcpu: Some(2),
         snapshot_memory_mib: Some(1024),
@@ -715,9 +712,6 @@ fn worker_template_publish_strips_template_metadata() {
     assert_eq!(row["content_hash"], "sha256:abc");
     assert_eq!(row["has_base_snapshot"], true);
     assert_eq!(row["base_snapshot_size_bytes"], 5678);
-    assert_eq!(row["pool_target"], 3);
-    assert_eq!(row["pool_current"], 2);
-    assert_eq!(row["pool_pending"], 1);
 
     assert!(row["runtime"].is_null());
     assert!(row["arch"].is_null());

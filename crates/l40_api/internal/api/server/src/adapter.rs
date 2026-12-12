@@ -994,9 +994,6 @@ impl ClusterApi for ClusterApiService {
                     .as_ref()
                     .filter(|_| present)
                     .map(common_auto_lifecycle_to_proto),
-                // Always unset: node-ctl deletes a node's local pool for a
-                // template whose entry has none.
-                pool: None,
                 present: Some(present),
             });
         }

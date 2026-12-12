@@ -679,12 +679,6 @@ fn template_state_row(
         "base_snapshot_size_bytes": state.base_snapshot_size_bytes
             .map(|value| u64_to_i64(value, "base_snapshot_size_bytes"))
             .transpose()?,
-        "pool_target": state.pool_target
-            .map(|value| u32_to_i32(value, "pool_target"))
-            .transpose()?,
-        "pool_current": u32_to_i32(state.pool_current, "pool_current")?,
-        "pool_pending": u32_to_i32(state.pool_pending, "pool_pending")?,
-        "pool_sandbox_ids": &state.pool_sandbox_ids,
         "snapshots": template_snapshots_json(&state.snapshots),
         "default_auto_lifecycle_json": default_auto_lifecycle,
         "default_auto_lifecycle_authority": PolicyAuthority::from_optional_proto(state.auto_lifecycle_authority)
@@ -1397,7 +1391,6 @@ pub(super) async fn publish_sandbox_states_with_census(
                 sandbox_user: optional_trimmed(state.owner.as_deref()),
                 image_hash: optional_trimmed(state.content_hash.as_deref()),
                 snapshots_enabled: state.snapshots_enabled,
-                pool_template: optional_trimmed(state.pool_template.as_deref()),
                 failure_reason: optional_trimmed(state.failure_reason.as_deref()),
                 observed_created_at: optional_trimmed(state.created_at.as_deref()),
                 last_used_at: state

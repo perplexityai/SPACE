@@ -619,17 +619,15 @@ message GetNodeTemplateDesiredStateRequest {
   optional NodeRole role = 3;
 }
 
-message TemplatePoolPolicyState {
-  uint32 target_count = 1;
-  string boot_mode = 2;
-  optional uint32 vcpu = 3;
-  optional uint32 memory_mib = 4;
-}
+// Retired with node-local template pools; messages cannot be reserved, so do
+// not reuse this name: TemplatePoolPolicyState.
 
 message TemplateDesiredState {
   string template = 1;
   optional space.sandbox.manager.v1.AutoLifecyclePolicy default_auto_lifecycle = 2;
-  optional TemplatePoolPolicyState pool = 3;
+  // Node-local template pool policy, retired with node-local template pools.
+  reserved 3;
+  reserved "pool";
   optional bool present = 4;
 }
 
@@ -1058,7 +1056,10 @@ message PublishedSandboxState {
   optional uint64 network_rx_bytes = 13;
   bool snapshots_enabled = 14;
   optional uint64 disk_usage_bytes = 15;
-  optional string pool_template = 16;
+  // Node-local template pool membership, retired with node-local template
+  // pools.
+  reserved 16;
+  reserved "pool_template";
   optional string failure_reason = 17;
   repeated space.sandbox.manager.v1.SnapshotDetail snapshots = 18;
   optional uint32 pid = 19;
@@ -1126,10 +1127,9 @@ message PublishedTemplateState {
   // Logical expanded rootfs artifact size from build metadata or object transfer.
   optional uint64 artifact_size_bytes = 12;
   optional uint64 base_snapshot_size_bytes = 13;
-  optional uint32 pool_target = 14;
-  uint32 pool_current = 15;
-  uint32 pool_pending = 16;
-  repeated string pool_sandbox_ids = 17;
+  // Node-local template pool status, retired with node-local template pools.
+  reserved 14, 15, 16, 17;
+  reserved "pool_target", "pool_current", "pool_pending", "pool_sandbox_ids";
   repeated space.template.manager.v1.SnapshotInfo snapshots = 18;
   optional space.sandbox.manager.v1.AutoLifecyclePolicy default_auto_lifecycle = 19;
   uint64 network_policy_generation = 20;
