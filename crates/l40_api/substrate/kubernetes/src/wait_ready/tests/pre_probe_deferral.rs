@@ -565,3 +565,131 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row()
+-> Result<(), BoxError> {
+    let db = pg_test_db().await?;
+    let (pre_pod, post_pod) = ("space-sbx-wake-rep-pre", "space-sbx-wake-rep-post");
+    let (sbx_pre, sbx_post) = (SandboxId::new(), SandboxId::new());
+    for (sbx, pod, uid) in [
+        (sbx_pre, pre_pod, "orig-pre"),
+        (sbx_post, post_pod, "orig-post"),
+    ] {
+        insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+        insert_running_k8s_execution(&db.pool, sbx, 1, pod, uid, None, true).await?;
+    }
+    let rep_pre = sandbox_pod(pre_pod, "new-pre", sbx_pre, 1, "Running", Some("10.0.13.2"));
+    let (c_pre, _) = scripted_kube_client({
+        let p = rep_pre.clone();
+        move |_| pod_reply(&p)
+    });
+    let (mut sub_pre, w_pre, tx_pre) = build_reflector_substrate(db.pool.clone(), c_pre, None);
+    sub_pre.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
+    let base_rx = tx_pre.receiver_count();
+    let t0 = Instant::now();
+    let fut = sub_pre.ensure_active_execution_pod_proxy_reachable(
+        SandboxApiMetricIdentity::ecw("resume"),
+        sbx_pre,
+        t0 + Duration::from_secs(5),
+    );
+    tokio::pin!(fut);
+    while tx_pre.receiver_count() <= base_rx {
+        tokio::select! {
+            res = &mut fut => panic!("pre-IP exited early: {res:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
+    ))
+    .bind(sbx_pre)
+    .execute(&db.pool)
+    .await?;
+    apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
+    let err = fut.await.expect_err("pre-IP must fail once replaced");
+    assert!(matches!(
+        err,
+        SubstrateError::Timeout {
+            phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+            ..
+        }
+    ));
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "pre-IP burned budget: {:?}",
+        t0.elapsed()
+    );
+
+    let orig = sandbox_pod(
+        post_pod,
+        "orig-post",
+        sbx_post,
+        1,
+        "Running",
+        Some("127.0.0.1"),
+    );
+    let rep_post = sandbox_pod(
+        post_pod,
+        "new-post",
+        sbx_post,
+        1,
+        "Running",
+        Some("10.0.13.3"),
+    );
+    let (c_post, _) = scripted_kube_client({
+        let p = rep_post.clone();
+        move |_| pod_reply(&p)
+    });
+    let (mut sub_post, w_post, tx_post) = build_reflector_substrate(db.pool.clone(), c_post, None);
+    sub_post.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
+    sub_post.k8s.sandbox_proxy_port = 1;
+    apply_pod(&w_post, &tx_post, post_pod, orig);
+    let t1 = Instant::now();
+    let target = PodProxyWaitTarget {
+        pod_name: post_pod,
+        pod_uid: Some("orig-post"),
+        generation: 1,
+    };
+    let post_fut = sub_post.wait_for_pod_proxy_reachable(
+        SandboxApiMetricIdentity::ecw("resume"),
+        sbx_post,
+        target,
+        "wake",
+        t1 + Duration::from_secs(5),
+    );
+    tokio::pin!(post_fut);
+    while sub_post
+        .store
+        .active_execution_status(sbx_post)
+        .await?
+        .and_then(|r| r.pod_ip)
+        .is_none()
+    {
+        tokio::select! {
+            res = &mut post_fut => panic!("post-IP exited before IP persisted: {res:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
+    ))
+    .bind(sbx_post)
+    .execute(&db.pool)
+    .await?;
+    apply_pod(&w_post, &tx_post, post_pod, rep_post);
+    let err = post_fut.await.expect_err("post-IP must fail once replaced");
+    assert!(matches!(
+        err,
+        SubstrateError::Timeout {
+            phase: Some(WaitReadyTimeoutPhase::ProxyUnreachable),
+            ..
+        }
+    ));
+    assert!(
+        t1.elapsed() < Duration::from_secs(1),
+        "post-IP burned budget: {:?}",
+        t1.elapsed()
+    );
+    Ok(())
+}

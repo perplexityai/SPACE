@@ -440,318 +440,39 @@ impl KubernetesSubstrate {
                 .refused_kueue_rvs
                 .is_some_and(|rvs| pod.resource_version().is_some_and(|rv| rvs.contains(rv)))
         };
+        let mut last_mismatched_version: Option<PodVersion> = None;
 
         while Instant::now() < deadline {
-            let mut unverified_terminal_or_absent = false;
-            let cached_pod = self.lookup_sandbox_pod(pod_name);
-            let effective_pod =
-                prefer_newer_pod_observation(cached_pod.clone(), fallback_pod.as_ref());
-            if let (Some(cached), Some(fb)) = (cached_pod.as_ref(), fallback_pod.as_ref())
-                && !pod_is_strictly_newer(fb, cached)
-            {
-                fallback_pod = None;
-            }
-            match effective_pod {
-                Some(pod) if target.names(&pod) => {
-                    if cached_pod.is_some() {
-                        seen_in_store = true;
-                        missing_checked_alive = false;
-                    }
-                    let cur_version = pod_version(&pod);
-                    if is_terminal_or_deleting(&pod) {
-                        gated_since.clear();
-                        skipped_cached = None;
-                        unverified_terminal_or_absent =
-                            !verified_terminal_or_absent && !same_term(&checked_terminal, &pod);
-                    } else if !is_skipped_cached_pod(skipped_cached.as_ref(), &pod, Instant::now())
-                    {
-                        if is_kueue_gpu_admission_gated_unbound(&pod) {
-                            if is_refused_rv(&pod) {
-                                skipped_cached =
-                                    skip_cached_until(cur_version, (started_at, deadline));
-                                continue;
-                            }
-                            if let Some(kueue_timeout) = effective_kueue_timeout {
-                                let now = Instant::now();
-                                let since = gated_since.record_gated(pod.uid(), now);
-                                if since
-                                    .checked_add(kueue_timeout)
-                                    .is_some_and(|due| due <= deadline && now >= due)
-                                {
-                                    if let Some(kt) = kueue_timeout_from_pod(
-                                        sandbox_id,
-                                        pod_name,
-                                        &pod,
-                                        kueue_timeout,
-                                    ) {
-                                        return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
-                                    }
-                                    skipped_cached =
-                                        skip_cached_until(cur_version, (started_at, deadline));
-                                    continue;
-                                }
-                            }
-                        } else {
-                            gated_since.clear();
-                        }
-                        verified_terminal_or_absent = false;
-                        checked_terminal = None;
-                        terminal_retry_at = None;
-                        match self
-                            .step_cached_wait_pod(
-                                (sandbox_id, target, (started_at, deadline)),
-                                pod,
-                                (&mut snapshot, &mut skipped_cached),
-                                (observed, handoff),
-                            )
-                            .await?
-                        {
-                            Some(Ok((pod_ip, live_rv))) => {
-                                if let (Some(h), Some(rv)) = (handoff, live_rv) {
-                                    h.record_live_get(rv);
-                                }
-                                return Ok(ReflectPodIpOutcome::Assigned(
-                                    (pod_ip, PodIpSource::Published),
-                                    "reflector",
-                                ));
-                            }
-                            None => {
-                                observed.send_replace(None);
-                                return Ok(ReflectPodIpOutcome::TimedOut);
-                            }
-                            Some(Err(is_term)) => unverified_terminal_or_absent = is_term,
-                        }
-                    }
+        let mut unverified_terminal_or_absent = false;
+        let cached_pod = self.lookup_sandbox_pod(pod_name);
+        let effective_pod =
+            prefer_newer_pod_observation(cached_pod.clone(), fallback_pod.as_ref());
+        if let (Some(cached), Some(fb)) = (cached_pod.as_ref(), fallback_pod.as_ref())
+            && !pod_is_strictly_newer(fb, cached)
+        {
+            fallback_pod = None;
+        }
+        match effective_pod {
+            Some(pod) if target.names(&pod) => {
+                last_mismatched_version = None;
+                if cached_pod.is_some() {
+                    seen_in_store = true;
+                    missing_checked_alive = false;
                 }
-                Some(_) => {
+                let cur_version = pod_version(&pod);
+                if is_terminal_or_deleting(&pod) {
                     gated_since.clear();
-                    fallback_pod = None;
                     skipped_cached = None;
-                }
-                None if seen_in_store => {
-                    // Cache miss after a watch fault or relist is not concrete
-                    // evidence that the pod was admitted or deleted; preserve
-                    // `gated_since` and `fallback_pod` until a live
-                    // observation invalidates them.
-                    skipped_cached = None;
-                    checked_terminal = None;
                     unverified_terminal_or_absent =
-                        !verified_terminal_or_absent && !missing_checked_alive;
-                }
-                None => {
-                    // Reflector cache has not seen this pod yet; preserve any
-                    // `gated_since` state fed by fallback GET observations.
-                    skipped_cached = None;
-                }
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let skip_due = skipped_cached.as_ref().map(|(_, due)| *due);
-            let has_checkable_gated_pod = prefer_newer_pod_observation(
-                self.lookup_sandbox_pod(pod_name),
-                fallback_pod.as_ref(),
-            )
-            .is_some_and(|pod| {
-                target.names(&pod)
-                    && !is_terminal_or_deleting(&pod)
-                    && is_kueue_gpu_admission_gated_unbound(&pod)
-                    && !is_refused_rv(&pod)
-                    && gated_since.matches_uid(pod.uid())
-            });
-            let kueue_due = has_checkable_gated_pod
-                .then_some(effective_kueue_timeout)
-                .flatten()
-                .and_then(|timeout| {
-                    gated_since
-                        .since()
-                        .and_then(|since| since.checked_add(timeout))
-                })
-                .map(|due| skip_due.map_or(due, |s| due.max(s)));
-            let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
-            if unverified_terminal_or_absent {
-                next_fallback_at = Some(deadline.min(terminal_retry_at.unwrap_or(now)));
-            } else if verified_terminal_or_absent {
-                next_fallback_at = None;
-            } else if let Some(deg_due) = deg_at {
-                missing_checked_alive = false;
-                let floor = if fallback_polled {
-                    now + start_wait_poll_interval(started_at)
-                } else {
-                    now
-                };
-                if !in_degraded_mode || next_fallback_at.is_none() {
-                    in_degraded_mode = true;
-                    next_fallback_at = Some(deadline.min(deg_due.max(floor)));
-                }
-            } else {
-                in_degraded_mode = false;
-                fallback_polled = false;
-                next_fallback_at =
-                    (!seen_in_store && !unseen_done).then(|| deadline.min(unseen_fallback_at));
-            }
-            next_fallback_at = next_fallback_at.into_iter().chain(skip_due).min();
-
-            let wait_until = next_fallback_at
-                .into_iter()
-                .chain(kueue_due)
-                .fold(deadline, Instant::min);
-            if channel_closed {
-                tokio::time::sleep_until(wait_until).await;
-            } else if Instant::now() < wait_until
-                && matches!(
-                    Self::recv_relevant_pod_event(&mut rx, pod_name, wait_until).await,
-                    PodEventWake::Closed
-                )
-            {
-                channel_closed = true;
-            }
-
-            let now = Instant::now();
-            if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
-                && due <= deadline
-                && now >= due
-                && let Some(pod) = prefer_newer_pod_observation(
-                    self.lookup_sandbox_pod(pod_name),
-                    fallback_pod.as_ref(),
-                )
-                .filter(|pod| {
-                    target.names(pod)
-                        && !is_terminal_or_deleting(pod)
-                        && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
-                })
-                && is_kueue_gpu_admission_gated_unbound(&pod)
-                && !is_refused_rv(&pod)
-                && gated_since.matches_uid(pod.uid())
-            {
-                if let Some(kt) = kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+                        !verified_terminal_or_absent && !same_term(&checked_terminal, &pod);
+                } else if !is_skipped_cached_pod(skipped_cached.as_ref(), &pod, Instant::now())
                 {
-                    return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
-                }
-                fallback_pod = None;
-                skipped_cached = skip_cached_until(pod_version(&pod), (started_at, deadline));
-                continue;
-            }
-            if now >= deadline {
-                break;
-            }
-            if next_fallback_at.is_none_or(|due| now < due) {
-                continue;
-            }
-
-            let cached = self.lookup_sandbox_pod(pod_name).filter(|pod| {
-                target.names(pod)
-                    && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
-                    && !is_refused_rv(pod)
-            });
-            let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
-            let healthy_now = deg_at.is_none();
-            if cached.as_deref().is_some_and(|pod| {
-                cached_settles_pre_ip(pod, healthy_now)
-                    || (is_terminal_or_deleting(pod)
-                        && (verified_terminal_or_absent
-                            || (healthy_now && same_term(&checked_terminal, pod))))
-            }) {
-                next_fallback_at = None;
-                continue;
-            }
-            let is_term = unverified_terminal_or_absent
-                || cached.as_deref().is_some_and(|pod| {
-                    is_terminal_or_deleting(pod) && !same_term(&checked_terminal, pod)
-                });
-            if !is_term
-                && let Some(deg_due) = deg_at
-                && now < deg_due
-            {
-                in_degraded_mode = true;
-                next_fallback_at = Some(deadline.min(deg_due));
-                continue;
-            }
-
-            let fallback_deadline = kueue_due.map_or(deadline, |due| due.min(deadline));
-            let mut unseen_dispatched = false;
-            let admitted = self
-                .acquire_readiness_fallback_permit(
-                    pod_name,
-                    fallback_deadline,
-                    &mut rx,
-                    &mut channel_closed,
-                    |is_closed| {
-                        self.pre_ip_fallback_settled_or_in_grace(
-                            target,
-                            is_term,
-                            is_closed,
-                            &mut fallback_since,
-                            &skipped_cached,
-                            options.refused_kueue_rvs,
-                        )
-                    },
-                )
-                .await;
-            let res = match admitted {
-                Ok(Some(permit)) => self
-                    .fallback_resolve_pod_ip_for_readiness_owned(
-                        sandbox_id,
-                        target,
-                        crate::pod_ops::ReadinessFallbackLookup {
-                            deadline: fallback_deadline,
-                            bypass_settled_cache: false,
-                            for_terminal_or_absent: is_term,
-                            skipped_cached: skipped_cached.as_ref(),
-                            refused_kueue_rvs: options.refused_kueue_rvs,
-                        },
-                        permit,
-                        observed,
-                        (&mut fallback_since, &mut unseen_dispatched),
-                    )
-                    .await
-                    .map_err(|(e, _)| e),
-                Ok(None) => Ok((
-                    ReadinessFallback::TimedOut {
-                        dispatched_get: false,
-                    },
-                    None,
-                    None,
-                )),
-                Err(()) => Ok((ReadinessFallback::DeferredInGrace, None, None)),
-            };
-            if !seen_in_store && unseen_dispatched {
-                unseen_done = true;
-                if let Some(h) = handoff {
-                    h.mark_unseen_get_done();
-                }
-            }
-            let (outcome, persisted_state, deferred_metadata) = res?;
-            if let (Some(h), Some(ps)) = (handoff, persisted_state) {
-                h.set_persisted(ps);
-            }
-            if matches!(outcome, ReadinessFallback::DeferredInGrace) {
-                next_fallback_at = None;
-                continue;
-            }
-            fallback_polled = true;
-            let mut backoff = deadline.min(Instant::now() + start_wait_poll_interval(started_at));
-            match outcome {
-                ReadinessFallback::DeferredInGrace => {}
-                ReadinessFallback::Ip(resolved, rv) => {
-                    gated_since.clear();
-                    if let Some(h) = handoff {
-                        h.set_deferred_metadata(deferred_metadata);
-                        if resolved.1 == PodIpSource::Published {
-                            h.record_live_get(rv);
+                    if is_kueue_gpu_admission_gated_unbound(&pod) {
+                        if is_refused_rv(&pod) {
+                            skipped_cached =
+                                skip_cached_until(cur_version, (started_at, deadline));
+                            continue;
                         }
-                    }
-                    return Ok(ReflectPodIpOutcome::Assigned(resolved, "fallback_get"));
-                }
-                ReadinessFallback::PendingAlive(observed_pod) => {
-                    if let Some(pod) = observed_pod.as_ref().filter(|p| {
-                        target.names(p)
-                            && !is_terminal_or_deleting(p)
-                            && is_kueue_gpu_admission_gated_unbound(p)
-                            && !is_refused_rv(p)
-                    }) {
                         if let Some(kueue_timeout) = effective_kueue_timeout {
                             let now = Instant::now();
                             let since = gated_since.record_gated(pod.uid(), now);
@@ -759,81 +480,373 @@ impl KubernetesSubstrate {
                                 .checked_add(kueue_timeout)
                                 .is_some_and(|due| due <= deadline && now >= due)
                             {
-                                if let Some(kt) =
-                                    kueue_timeout_from_pod(sandbox_id, pod_name, pod, kueue_timeout)
-                                {
+                                if let Some(kt) = kueue_timeout_from_pod(
+                                    sandbox_id,
+                                    pod_name,
+                                    &pod,
+                                    kueue_timeout,
+                                ) {
                                     return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
                                 }
-                                fallback_pod = None;
-                            } else {
-                                fallback_pod = Some(std::sync::Arc::clone(pod));
+                                skipped_cached =
+                                    skip_cached_until(cur_version, (started_at, deadline));
+                                continue;
                             }
                         }
                     } else {
                         gated_since.clear();
-                        fallback_pod = observed_pod
-                            .filter(|pod| target.names(pod) && !is_terminal_or_deleting(pod));
-                    }
-                    if is_term {
-                        if let Some(tp) = cached.as_deref().filter(|p| is_terminal_or_deleting(p)) {
-                            checked_terminal = Some(pod_term_key(tp));
-                        } else if self.lookup_sandbox_pod(pod_name).is_none() {
-                            missing_checked_alive = true;
-                        }
-                    }
-                    if !seen_in_store && !unseen_done {
-                        unseen_fallback_at = unseen_fallback_at.max(backoff);
                     }
                     verified_terminal_or_absent = false;
+                    checked_terminal = None;
                     terminal_retry_at = None;
-                }
-                ReadinessFallback::TerminalOrAbsent => {
-                    gated_since.clear();
-                    fallback_pod = None;
-                    verified_terminal_or_absent = true;
-                    terminal_retry_at = None;
-                }
-                ReadinessFallback::TimedOut { dispatched_get } => {
-                    let now = Instant::now();
-                    if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
-                        && due <= deadline
-                        && now >= due
-                        && let Some(pod) = prefer_newer_pod_observation(
-                            self.lookup_sandbox_pod(pod_name),
-                            fallback_pod.as_ref(),
+                    match self
+                        .step_cached_wait_pod(
+                            (sandbox_id, target, (started_at, deadline)),
+                            pod,
+                            (&mut snapshot, &mut skipped_cached),
+                            (observed, handoff),
                         )
-                        .filter(|pod| {
-                            target.names(pod)
-                                && !is_terminal_or_deleting(pod)
-                                && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
-                        })
-                        && is_kueue_gpu_admission_gated_unbound(&pod)
-                        && !is_refused_rv(&pod)
-                        && gated_since.matches_uid(pod.uid())
+                        .await?
                     {
-                        if let Some(kt) =
-                            kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
-                        {
-                            return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                        Some(Ok((pod_ip, live_rv))) => {
+                            if let (Some(h), Some(rv)) = (handoff, live_rv) {
+                                h.record_live_get(rv);
+                            }
+                            return Ok(ReflectPodIpOutcome::Assigned(
+                                (pod_ip, PodIpSource::Published),
+                                "reflector",
+                            ));
                         }
-                        fallback_pod = None;
-                        skipped_cached =
-                            skip_cached_until(pod_version(&pod), (started_at, deadline));
-                    }
-                    if !dispatched_get && !kueue_due.is_some_and(|due| due < deadline) {
-                        backoff = deadline;
-                    }
-                    if !seen_in_store && !unseen_done {
-                        unseen_fallback_at = unseen_fallback_at.max(backoff);
-                    }
-                    if is_term {
-                        terminal_retry_at = Some(backoff);
+                        None => {
+                            observed.send_replace(None);
+                            return Ok(ReflectPodIpOutcome::TimedOut);
+                        }
+                        Some(Err(is_term)) => unverified_terminal_or_absent = is_term,
                     }
                 }
             }
-            snapshot = None;
-            next_fallback_at = Some(backoff);
+            Some(pod) => {
+                gated_since.clear();
+                fallback_pod = None;
+                skipped_cached = None;
+                let ver = pod_version(&pod);
+                if last_mismatched_version.as_ref() != Some(&ver) {
+                    snapshot = self
+                        .live_execution_snapshot(sandbox_id, target.generation)
+                        .await?;
+                    if snapshot_matches_target(target, &snapshot).is_none() {
+                        observed.send_replace(None);
+                        return Ok(ReflectPodIpOutcome::TimedOut);
+                    }
+                    last_mismatched_version = Some(ver);
+                }
+            }
+            None if seen_in_store => {
+                // Cache miss after a watch fault or relist is not concrete
+                // evidence that the pod was admitted or deleted; preserve
+                // `gated_since` and `fallback_pod` until a live
+                // observation invalidates them.
+                skipped_cached = None;
+                checked_terminal = None;
+                unverified_terminal_or_absent =
+                    !verified_terminal_or_absent && !missing_checked_alive;
+            }
+            None => {
+                // Reflector cache has not seen this pod yet; preserve any
+                // `gated_since` state fed by fallback GET observations.
+                skipped_cached = None;
+            }
         }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let skip_due = skipped_cached.as_ref().map(|(_, due)| *due);
+        let has_checkable_gated_pod = prefer_newer_pod_observation(
+            self.lookup_sandbox_pod(pod_name),
+            fallback_pod.as_ref(),
+        )
+        .is_some_and(|pod| {
+            target.names(&pod)
+                && !is_terminal_or_deleting(&pod)
+                && is_kueue_gpu_admission_gated_unbound(&pod)
+                && !is_refused_rv(&pod)
+                && gated_since.matches_uid(pod.uid())
+        });
+        let kueue_due = has_checkable_gated_pod
+            .then_some(effective_kueue_timeout)
+            .flatten()
+            .and_then(|timeout| {
+                gated_since
+                    .since()
+                    .and_then(|since| since.checked_add(timeout))
+            })
+            .map(|due| skip_due.map_or(due, |s| due.max(s)));
+        let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
+        if unverified_terminal_or_absent {
+            next_fallback_at = Some(deadline.min(terminal_retry_at.unwrap_or(now)));
+        } else if verified_terminal_or_absent {
+            next_fallback_at = None;
+        } else if let Some(deg_due) = deg_at {
+            missing_checked_alive = false;
+            let floor = if fallback_polled {
+                now + start_wait_poll_interval(started_at)
+            } else {
+                now
+            };
+            if !in_degraded_mode || next_fallback_at.is_none() {
+                in_degraded_mode = true;
+                next_fallback_at = Some(deadline.min(deg_due.max(floor)));
+            }
+        } else {
+            in_degraded_mode = false;
+            fallback_polled = false;
+            next_fallback_at =
+                (!seen_in_store && !unseen_done).then(|| deadline.min(unseen_fallback_at));
+        }
+        next_fallback_at = next_fallback_at.into_iter().chain(skip_due).min();
+
+        let wait_until = next_fallback_at
+            .into_iter()
+            .chain(kueue_due)
+            .fold(deadline, Instant::min);
+        if channel_closed {
+            tokio::time::sleep_until(wait_until).await;
+        } else if Instant::now() < wait_until
+            && matches!(
+                Self::recv_relevant_pod_event(&mut rx, pod_name, wait_until).await,
+                PodEventWake::Closed
+            )
+        {
+            channel_closed = true;
+        }
+
+        let now = Instant::now();
+        if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
+            && due <= deadline
+            && now >= due
+            && let Some(pod) = prefer_newer_pod_observation(
+                self.lookup_sandbox_pod(pod_name),
+                fallback_pod.as_ref(),
+            )
+            .filter(|pod| {
+                target.names(pod)
+                    && !is_terminal_or_deleting(pod)
+                    && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+            })
+            && is_kueue_gpu_admission_gated_unbound(&pod)
+            && !is_refused_rv(&pod)
+            && gated_since.matches_uid(pod.uid())
+        {
+            if let Some(kt) = kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+            {
+                return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+            }
+            fallback_pod = None;
+            skipped_cached = skip_cached_until(pod_version(&pod), (started_at, deadline));
+            continue;
+        }
+        if now >= deadline {
+            break;
+        }
+        if next_fallback_at.is_none_or(|due| now < due) {
+            continue;
+        }
+
+        let cached = self.lookup_sandbox_pod(pod_name).filter(|pod| {
+            target.names(pod)
+                && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                && !is_refused_rv(pod)
+        });
+        let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
+        let healthy_now = deg_at.is_none();
+        if cached.as_deref().is_some_and(|pod| {
+            cached_settles_pre_ip(pod, healthy_now)
+                || (is_terminal_or_deleting(pod)
+                    && (verified_terminal_or_absent
+                        || (healthy_now && same_term(&checked_terminal, pod))))
+        }) {
+            next_fallback_at = None;
+            continue;
+        }
+        let is_term = unverified_terminal_or_absent
+            || cached.as_deref().is_some_and(|pod| {
+                is_terminal_or_deleting(pod) && !same_term(&checked_terminal, pod)
+            });
+        if !is_term
+            && let Some(deg_due) = deg_at
+            && now < deg_due
+        {
+            in_degraded_mode = true;
+            next_fallback_at = Some(deadline.min(deg_due));
+            continue;
+        }
+
+        let fallback_deadline = kueue_due.map_or(deadline, |due| due.min(deadline));
+        let mut unseen_dispatched = false;
+        let admitted = self
+            .acquire_readiness_fallback_permit(
+                pod_name,
+                fallback_deadline,
+                &mut rx,
+                &mut channel_closed,
+                |is_closed| {
+                    self.pre_ip_fallback_settled_or_in_grace(
+                        target,
+                        is_term,
+                        is_closed,
+                        &mut fallback_since,
+                        &skipped_cached,
+                        options.refused_kueue_rvs,
+                    )
+                },
+            )
+            .await;
+        let res = match admitted {
+            Ok(Some(permit)) => self
+                .fallback_resolve_pod_ip_for_readiness_owned(
+                    sandbox_id,
+                    target,
+                    crate::pod_ops::ReadinessFallbackLookup {
+                        deadline: fallback_deadline,
+                        bypass_settled_cache: false,
+                        for_terminal_or_absent: is_term,
+                        skipped_cached: skipped_cached.as_ref(),
+                        refused_kueue_rvs: options.refused_kueue_rvs,
+                    },
+                    permit,
+                    observed,
+                    (&mut fallback_since, &mut unseen_dispatched),
+                )
+                .await
+                .map_err(|(e, _)| e),
+            Ok(None) => Ok((
+                ReadinessFallback::TimedOut {
+                    dispatched_get: false,
+                },
+                None,
+                None,
+            )),
+            Err(()) => Ok((ReadinessFallback::DeferredInGrace, None, None)),
+        };
+        if !seen_in_store && unseen_dispatched {
+            unseen_done = true;
+            if let Some(h) = handoff {
+                h.mark_unseen_get_done();
+            }
+        }
+        let (outcome, persisted_state, deferred_metadata) = res?;
+        if let (Some(h), Some(ps)) = (handoff, persisted_state) {
+            h.set_persisted(ps);
+        }
+        if matches!(outcome, ReadinessFallback::DeferredInGrace) {
+            next_fallback_at = None;
+            continue;
+        }
+        fallback_polled = true;
+        let mut backoff = deadline.min(Instant::now() + start_wait_poll_interval(started_at));
+        match outcome {
+            ReadinessFallback::DeferredInGrace => {}
+            ReadinessFallback::Ip(resolved, rv) => {
+                gated_since.clear();
+                if let Some(h) = handoff {
+                    h.set_deferred_metadata(deferred_metadata);
+                    if resolved.1 == PodIpSource::Published {
+                        h.record_live_get(rv);
+                    }
+                }
+                return Ok(ReflectPodIpOutcome::Assigned(resolved, "fallback_get"));
+            }
+            ReadinessFallback::PendingAlive(observed_pod) => {
+                if let Some(pod) = observed_pod.as_ref().filter(|p| {
+                    target.names(p)
+                        && !is_terminal_or_deleting(p)
+                        && is_kueue_gpu_admission_gated_unbound(p)
+                        && !is_refused_rv(p)
+                }) {
+                    if let Some(kueue_timeout) = effective_kueue_timeout {
+                        let now = Instant::now();
+                        let since = gated_since.record_gated(pod.uid(), now);
+                        if since
+                            .checked_add(kueue_timeout)
+                            .is_some_and(|due| due <= deadline && now >= due)
+                        {
+                            if let Some(kt) =
+                                kueue_timeout_from_pod(sandbox_id, pod_name, pod, kueue_timeout)
+                            {
+                                return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                            }
+                            fallback_pod = None;
+                        } else {
+                            fallback_pod = Some(std::sync::Arc::clone(pod));
+                        }
+                    }
+                } else {
+                    gated_since.clear();
+                    fallback_pod = observed_pod
+                        .filter(|pod| target.names(pod) && !is_terminal_or_deleting(pod));
+                }
+                if is_term {
+                    if let Some(tp) = cached.as_deref().filter(|p| is_terminal_or_deleting(p)) {
+                        checked_terminal = Some(pod_term_key(tp));
+                    } else if self.lookup_sandbox_pod(pod_name).is_none() {
+                        missing_checked_alive = true;
+                    }
+                }
+                if !seen_in_store && !unseen_done {
+                    unseen_fallback_at = unseen_fallback_at.max(backoff);
+                }
+                verified_terminal_or_absent = false;
+                terminal_retry_at = None;
+            }
+            ReadinessFallback::TerminalOrAbsent => {
+                gated_since.clear();
+                fallback_pod = None;
+                verified_terminal_or_absent = true;
+                terminal_retry_at = None;
+            }
+            ReadinessFallback::TimedOut { dispatched_get } => {
+                let now = Instant::now();
+                if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
+                    && due <= deadline
+                    && now >= due
+                    && let Some(pod) = prefer_newer_pod_observation(
+                        self.lookup_sandbox_pod(pod_name),
+                        fallback_pod.as_ref(),
+                    )
+                    .filter(|pod| {
+                        target.names(pod)
+                            && !is_terminal_or_deleting(pod)
+                            && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                    })
+                    && is_kueue_gpu_admission_gated_unbound(&pod)
+                    && !is_refused_rv(&pod)
+                    && gated_since.matches_uid(pod.uid())
+                {
+                    if let Some(kt) =
+                        kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+                    {
+                        return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                    }
+                    fallback_pod = None;
+                    skipped_cached =
+                        skip_cached_until(pod_version(&pod), (started_at, deadline));
+                }
+                if !dispatched_get && !kueue_due.is_some_and(|due| due < deadline) {
+                    backoff = deadline;
+                }
+                if !seen_in_store && !unseen_done {
+                    unseen_fallback_at = unseen_fallback_at.max(backoff);
+                }
+                if is_term {
+                    terminal_retry_at = Some(backoff);
+                }
+            }
+        }
+        snapshot = None;
+        next_fallback_at = Some(backoff);
+    }
 
         Ok(ReflectPodIpOutcome::TimedOut)
     }
@@ -1530,7 +1543,7 @@ impl KubernetesSubstrate {
             }
 
             let prev = (pod_ip, source);
-            while Instant::now() < deadline {
+            while !state.is_execution_retired() && Instant::now() < deadline {
                 if let Err(err) = self
                     .reresolve_post_ip_proxy_candidate(
                         sandbox_id, &target, deadline, started_at, &mut state,
@@ -1539,6 +1552,9 @@ impl KubernetesSubstrate {
                     && Instant::now() < deadline
                 {
                     return Err(err);
+                }
+                if state.is_execution_retired() {
+                    break;
                 }
                 if let Some(current) = state.candidate
                     && current != prev
@@ -1556,7 +1572,7 @@ impl KubernetesSubstrate {
                 }
             }
 
-            if Instant::now() >= deadline {
+            if state.is_execution_retired() || Instant::now() >= deadline {
                 record_pod_proxy_wait_timeout(metric_identity, sandbox_id, started_at);
                 // Pod IP was assigned but no probe through it reached a node
                 // serving this execution. Name the phase that stalled and let
