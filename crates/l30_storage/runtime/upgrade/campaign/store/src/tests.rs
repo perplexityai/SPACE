@@ -18,6 +18,7 @@ use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use super::test_support::{CampaignSeed, insert_campaign, insert_campaign_with_kind};
 use super::*;
 
+mod fences;
 mod kinds;
 mod memory_drops;
 mod operator;
@@ -36,7 +37,7 @@ const SCAN: u32 = 100;
 
 /// Insert a sandbox of `managed_by` in `lifecycle`, published by `node` with
 /// a bound execution on environment 0 when `node` is given.
-async fn insert_sandbox(
+pub(crate) async fn insert_sandbox(
     pool: &PgPool,
     managed_by: SubstrateKind,
     lifecycle: SandboxLifecycle,
@@ -74,7 +75,7 @@ async fn insert_sandbox(
 }
 
 /// A worker node whose status is reachable evidence of its environments.
-async fn node(pool: &PgPool) -> TestResult<NodeId> {
+pub(crate) async fn node(pool: &PgPool) -> TestResult<NodeId> {
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
     upsert_snapshot(pool, node, SnapshotSeed::default()).await?;

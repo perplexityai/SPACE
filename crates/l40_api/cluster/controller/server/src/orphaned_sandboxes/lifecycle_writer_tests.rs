@@ -432,6 +432,8 @@ async fn classify_orphan_waits_for_uncommitted_publish_and_defers() -> TestResul
             network_rx_bytes: None,
             disk_usage_bytes: None,
             auto_lifecycle_authority: None,
+            execution_generation: None,
+            pod_uid: None,
         }],
     )
     .await?;

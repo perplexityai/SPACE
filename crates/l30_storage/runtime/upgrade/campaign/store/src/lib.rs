@@ -92,6 +92,7 @@ use time::OffsetDateTime;
 
 mod admin;
 mod create;
+mod direct;
 mod items;
 mod nodeless_stranded;
 mod phase;
@@ -116,9 +117,12 @@ pub use phase::{
 };
 pub use pplx_space_rollout_queue::{MAX_LEASE, clamp_lease};
 pub use sandboxes::{
-    ForceRestartCandidate, ForceRestartCandidatePage, SandboxCandidate, StartedPendingTargetPage,
-    StartedPendingTargetSandbox, SubjectSandbox, force_restart_candidates, sandbox_candidates,
-    started_pending_target_sandboxes, stopped_pending_target_sandboxes, subject_sandbox,
+    ExternalOperation, ForceRestartCandidate, ForceRestartCandidatePage, LIVE_CENSUS_MAX_AGE,
+    LIVE_PLACEMENT_SETTLE, LiveExecutionEvidence, SandboxCandidate, StartedPendingTargetPage,
+    StartedPendingTargetSandbox, StoppedExecutionOwnership, SubjectSandbox,
+    external_activation_since, external_stop_since, force_restart_candidates,
+    live_execution_evidence, sandbox_candidates, started_pending_target_sandboxes,
+    stopped_execution_ownership, stopped_pending_target_sandboxes, subject_sandbox,
 };
 pub use twin_readers::{
     HOLDING_SAMPLE, KubernetesWorkerPresence, TwinReaders, WorkerTwinStatus, worker_twin_statuses,

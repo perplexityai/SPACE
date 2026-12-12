@@ -3,6 +3,7 @@
 //! finish their items ([`crate::insert_pending`], [`crate::lease_items`],
 //! [`crate::finish_item`]).
 
+mod fences;
 mod pending_target;
 
 use std::sync::LazyLock;
@@ -15,10 +16,18 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, SnapshotKind, Snap
 use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
 
+#[cfg(test)]
+pub(crate) use self::fences::{EXTERNAL_ACTIVATION_SINCE_SQL, EXTERNAL_STOP_SINCE_SQL};
+pub use self::fences::{
+    ExternalOperation, LIVE_CENSUS_MAX_AGE, LIVE_PLACEMENT_SETTLE, LiveExecutionEvidence,
+    StoppedExecutionOwnership, external_activation_since, external_stop_since,
+    stopped_execution_ownership,
+};
 pub use self::pending_target::{
     StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
     stopped_pending_target_sandboxes,
 };
+pub use crate::direct::live_execution_evidence;
 use crate::{CampaignId, ItemPhase, SubjectKind};
 
 pub(super) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
