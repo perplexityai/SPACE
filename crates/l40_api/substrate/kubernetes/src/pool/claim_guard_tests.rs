@@ -83,6 +83,7 @@ fn sample_claim(pod_name: &str, uid: Option<&str>, pod_ip: &str) -> PooledExecut
 #[case::pending_same_uid_no_ip(Some("uid-1"), Some("Pending"), None, false, true, false)]
 #[case::none_phase_same_uid(Some("uid-1"), None, None, false, true, false)]
 #[case::running_usable(Some("uid-1"), Some("Running"), Some("10.90.0.11"), false, false, true)]
+#[case::running_without_ip_falls_through(Some("uid-1"), Some("Running"), None, false, false, false)]
 #[case::unknown_phase_falls_through(Some("uid-1"), Some("Unknown"), None, false, false, false)]
 #[case::deleting_pending_authoritative(Some("uid-1"), Some("Pending"), None, true, false, true)]
 #[case::failed_terminal_authoritative(Some("uid-1"), Some("Failed"), None, false, false, true)]

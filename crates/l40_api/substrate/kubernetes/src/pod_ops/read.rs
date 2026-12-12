@@ -323,9 +323,9 @@ impl KubernetesSubstrate {
     /// while the reflector watch is healthy.
     ///
     /// Callers that require an IP-settled view even on a healthy watch (such as
-    /// warm-pool claim checks, unfenced teardown runtime probes, and legacy
-    /// wake binding) call [`Self::read_sandbox_pod_settled`] or
-    /// [`Self::resolve_pod_instance_settled`].
+    /// unfenced teardown runtime probes and legacy wake binding) call
+    /// [`Self::resolve_pod_instance_settled`]; warm-pool claim checks use
+    /// [`Self::read_pooled_claim_pod`] / [`Self::read_pooled_claim_pod_with_wait`].
     pub async fn read_sandbox_pod(
         &self,
         pod_name: &str,

@@ -37,10 +37,14 @@ pub(crate) fn pooled_claim_pod_cache_is_authoritative(
         return false;
     };
     // `phase == "Unknown"` reflects node/kubelet communication uncertainty
-    // rather than terminal pod failure; fall through to the bounded apiserver
-    // GET instead of invalidating a claimed warm-pool slot from cache.
+    // rather than terminal pod failure, and a non-deleting `Running` snapshot
+    // without a `pod_ip` is an unsettled status view; fall through to wait or
+    // the bounded apiserver GET instead of invalidating a claimed warm-pool
+    // slot from cache.
     pod.uid() == Some(expected_uid)
-        && (pod.is_deleting() || pod.phase() != Some("Unknown"))
+        && (pod.is_deleting()
+            || terminal_pod_phase(pod).is_some()
+            || (pod.phase() != Some("Unknown") && pod.pod_ip().is_some()))
         && !pooled_claim_pod_reflector_lagging(claim, pod)
 }
 

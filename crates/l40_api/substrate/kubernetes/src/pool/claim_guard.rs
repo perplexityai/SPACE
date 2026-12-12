@@ -61,6 +61,10 @@ impl PoolClaimCancelGuard {
     }
 
     pub(crate) fn track_active(&mut self, claim: &PooledExecutionClaim) {
+        debug_assert!(
+            self.active_claim.is_none(),
+            "PoolClaimCancelGuard::track_active called while a prior active claim is still tracked"
+        );
         self.active_claim = Some(HeldPoolClaim::from(claim));
     }
 
