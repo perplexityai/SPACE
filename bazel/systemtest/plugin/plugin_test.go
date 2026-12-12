@@ -167,9 +167,9 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 	provisionCalled := false
 	teardownCalled := false
 	p := &kindPlugin{
-		clusterExistsFn: func(context.Context, string) bool {
+		clusterExistsFn: func(context.Context, string) (bool, error) {
 			clusterExistsCalled = true
-			return true
+			return true, nil
 		},
 		loadImagesFn: func(context.Context, *imagesManifest) error {
 			loadCalled = true
@@ -221,7 +221,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	var teardownCluster string
 
 	p := &kindPlugin{
-		clusterExistsFn: func(context.Context, string) bool { return false },
+		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) error { return nil },
 		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
 			cancel()
@@ -264,5 +264,52 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	}
 	if teardownCluster != "space-local" {
 		t.Fatalf("expected rollback for space-local, got %q", teardownCluster)
+	}
+}
+
+func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
+
+	loadCalled := false
+	provisionCalled := false
+	teardownCalled := false
+	p := &kindPlugin{
+		clusterExistsFn: func(context.Context, string) (bool, error) {
+			return false, errors.New("docker daemon unavailable")
+		},
+		loadImagesFn: func(context.Context, *imagesManifest) error {
+			loadCalled = true
+			return nil
+		},
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string) error {
+			provisionCalled = true
+			return nil
+		},
+		teardownFn: func(context.Context, string, string, string) error {
+			teardownCalled = true
+			return nil
+		},
+	}
+
+	manifestBytes, err := json.Marshal(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+
+	_, err = p.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "docker daemon unavailable") {
+		t.Fatalf("expected Internal lookup error, got %v", err)
+	}
+	if loadCalled || provisionCalled || teardownCalled {
+		t.Fatalf("expected no side effects on cluster lookup error: load=%v provision=%v teardown=%v", loadCalled, provisionCalled, teardownCalled)
 	}
 }

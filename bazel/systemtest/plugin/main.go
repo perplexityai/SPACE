@@ -101,13 +101,13 @@ type kindPlugin struct {
 	mu sync.Mutex
 
 	// Optional test hooks; nil falls back to the real host implementations.
-	clusterExistsFn func(ctx context.Context, clusterName string) bool
+	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) error
 	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath string) error
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
-func (p *kindPlugin) clusterExists(ctx context.Context, clusterName string) bool {
+func (p *kindPlugin) clusterExists(ctx context.Context, clusterName string) (bool, error) {
 	if p.clusterExistsFn != nil {
 		return p.clusterExistsFn(ctx, clusterName)
 	}
@@ -211,7 +211,11 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			return nil, status.Errorf(codes.Internal, "writing dry-run kubeconfig: %v", err)
 		}
 	} else {
-		if p.clusterExists(ctx, clusterName) {
+		exists, err := p.clusterExists(ctx, clusterName)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "checking existing Kind clusters: %v", err)
+		}
+		if exists {
 			return nil, status.Errorf(
 				codes.FailedPrecondition,
 				"Kind cluster %q already exists; refusing to hijack or reuse an unowned cluster (delete it first with 'kind delete cluster --name %s')",
@@ -267,7 +271,8 @@ func (p *kindPlugin) GetFixtureInfo(ctx context.Context, req *systemtestpb.GetFi
 		_, err := os.Stat(state.Kubeconfig)
 		healthy = err == nil
 	} else {
-		healthy = kindClusterExists(ctx, state.ClusterName) && fileExists(state.Kubeconfig)
+		exists, err := p.clusterExists(ctx, state.ClusterName)
+		healthy = err == nil && exists && fileExists(state.Kubeconfig)
 	}
 
 	if !healthy {
@@ -558,17 +563,17 @@ func provisionKindCluster(
 	return nil
 }
 
-func kindClusterExists(ctx context.Context, clusterName string) bool {
-	out, err := exec.CommandContext(ctx, "kind", "get", "clusters").Output()
+func kindClusterExists(ctx context.Context, clusterName string) (bool, error) {
+	out, err := exec.CommandContext(ctx, "kind", "get", "clusters").CombinedOutput()
 	if err != nil {
-		return false
+		return false, fmt.Errorf("kind get clusters: %w\n%s", err, string(out))
 	}
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if strings.TrimSpace(string(line)) == clusterName {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func resolveRepoRoot(dryRun bool) (string, error) {
