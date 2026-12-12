@@ -575,14 +575,15 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
 	}
 
-	// Verify a real failure is not masked by context.Canceled in an earlier index.
+	// Verify the originating failure is not masked by a sibling killed on cancel
+	// (such as exec.CommandContext returning "signal: killed" in an earlier index).
 	rootErr := errors.New("docker load failed")
 	_, err = loadOCIImagesParallel(context.Background(), images, paths, func(ctx context.Context, img imageEntry, _ string) (string, error) {
 		if img.Tag == "space-data-plane:local" {
 			return "", rootErr
 		}
 		<-ctx.Done()
-		return "", ctx.Err()
+		return "", errors.New("signal: killed")
 	})
 	if !errors.Is(err, rootErr) {
 		t.Fatalf("got err %v, want %v", err, rootErr)

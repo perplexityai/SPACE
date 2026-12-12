@@ -614,7 +614,10 @@ func loadOCIImagesParallel(
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	errs := make([]error, len(images))
+	var (
+		firstErrOnce sync.Once
+		firstErr     error
+	)
 	rustIDs := make([]string, len(images))
 	var wg sync.WaitGroup
 	for i := range images {
@@ -623,7 +626,9 @@ func loadOCIImagesParallel(
 			defer wg.Done()
 			id, err := loadFn(loadCtx, images[idx], tarPaths[idx])
 			if err != nil {
-				errs[idx] = err
+				// Record the originating failure before cancelling sibling loads so
+				// a killed sibling (e.g. "signal: killed") cannot mask it.
+				firstErrOnce.Do(func() { firstErr = err })
 				cancel()
 				return
 			}
@@ -632,18 +637,6 @@ func loadOCIImagesParallel(
 	}
 	wg.Wait()
 
-	var firstErr error
-	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-		if !errors.Is(err, context.Canceled) {
-			return "", err
-		}
-	}
 	if firstErr != nil {
 		return "", firstErr
 	}
