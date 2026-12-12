@@ -554,6 +554,28 @@ impl KubernetesSubstrate {
                         same_uid
                     };
                     if can_retry {
+                        if super::should_defer_pre_probe_metadata(
+                            target,
+                            row.state == ActiveExecutionState::Recovering,
+                        ) {
+                            let deferred_pod = fresh_pod
+                                .as_ref()
+                                .map_or_else(|| std::sync::Arc::clone(pod), std::sync::Arc::clone);
+                            if let Some(fp) = fresh_pod.as_deref() {
+                                state.live_published = Some((Some(next.0), pod_rv(fp)));
+                            }
+                            state.candidate = Some(next);
+                            state.tracked_uid = deferred_pod.uid().map(str::to_owned);
+                            state.placed_node = row.placed_worker_node();
+                            state.known_updated_at = Some(row.updated_at);
+                            state.deferred_metadata = Some(super::DeferredPodMetadata {
+                                pod: deferred_pod,
+                                pod_ip: next.0,
+                                observed_row_uid: row.pod_uid.map(|u| u.to_string()),
+                                observed_row_updated_at: row.updated_at,
+                            });
+                            return Ok(state.clear_pending_reconfirm());
+                        }
                         let p_ref = fresh_pod.as_deref().unwrap_or(pod);
                         let p_node = super::assigned_pod_node_name(p_ref);
                         let pw = state.allows_placement
