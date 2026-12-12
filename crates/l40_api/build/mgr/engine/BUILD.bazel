@@ -284,7 +284,8 @@ space_rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     tags = [
-        "privileged",
+        "no-remote-exec",
+        "privileged-btrfs",
         "service-postgres",
     ],
     version = "0.8.2",
@@ -457,7 +458,7 @@ space_rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
     },
     tags = [
-        "privileged",
+        "privileged-rbe",
         "service-postgres",
     ],
     version = "0.8.2",

@@ -38,10 +38,14 @@ space_rust_test(
     data = [
         "src/digest_original.sql",
         "src/spelling_original.sql",
-    ] + ["//scripts:bootstrap-templates.sh"],
+    ] + [
+        "//bazel/system_tools:jq",
+        "//scripts:bootstrap-templates.sh",
+    ],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",
+        "SPACE_ITEST_EXTRA_PATH_TOOL": "$(rlocationpath //bazel/system_tools:jq)",
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/template/release/original",

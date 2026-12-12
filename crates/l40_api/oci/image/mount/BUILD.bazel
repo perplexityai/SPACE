@@ -59,6 +59,7 @@ space_rust_test(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",

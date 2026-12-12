@@ -1,0 +1,186 @@
+load("@rules_itest//:itest.bzl", "itest_service", "itest_task", "port")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+exports_files(
+    ["service_test_wrapper.sh"],
+    visibility = ["//crates:__subpackages__"],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+alias(
+    name = "postgres_all_files",
+    actual = select({
+        ":linux_x86_64": "@postgresql_linux_x86_64//:all_files",
+        ":linux_aarch64": "@postgresql_linux_aarch64//:all_files",
+        ":darwin_arm64": "@postgresql_darwin_arm64//:all_files",
+    }),
+)
+
+alias(
+    name = "postgres_initdb",
+    actual = select({
+        ":linux_x86_64": "@postgresql_linux_x86_64//:bin/initdb",
+        ":linux_aarch64": "@postgresql_linux_aarch64//:bin/initdb",
+        ":darwin_arm64": "@postgresql_darwin_arm64//:bin/initdb",
+    }),
+)
+
+alias(
+    name = "postgres_bin",
+    actual = select({
+        ":linux_x86_64": "@postgresql_linux_x86_64//:bin/postgres",
+        ":linux_aarch64": "@postgresql_linux_aarch64//:bin/postgres",
+        ":darwin_arm64": "@postgresql_darwin_arm64//:bin/postgres",
+    }),
+)
+
+alias(
+    name = "postgres_pg_isready",
+    actual = select({
+        ":linux_x86_64": "@postgresql_linux_x86_64//:bin/pg_isready",
+        ":linux_aarch64": "@postgresql_linux_aarch64//:bin/pg_isready",
+        ":darwin_arm64": "@postgresql_darwin_arm64//:bin/pg_isready",
+    }),
+)
+
+sh_binary(
+    name = "postgres_launcher",
+    srcs = ["postgres_launcher.sh"],
+    data = [":postgres_all_files"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+sh_binary(
+    name = "postgres_healthcheck",
+    srcs = ["postgres_healthcheck.sh"],
+    data = [":postgres_all_files"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+itest_service(
+    name = "redis",
+    args = [
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        port(":redis"),
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+    ],
+    autoassign_port = True,
+    exe = "@redis//:redis-server",
+    health_check = "@redis//:redis-cli",
+    health_check_args = [
+        "-h",
+        "127.0.0.1",
+        "-p",
+        port(":redis"),
+        "PING",
+    ],
+    health_check_interval = "50ms",
+    health_check_timeout = "10s",
+    hygienic = False,
+    visibility = [
+        "//crates/l10_foundation/redis/limiter:__pkg__",
+        "//crates/l30_storage/sandbox/admission/store:__pkg__",
+        "//crates/l40_api/api:__pkg__",
+        "//crates/l40_api/sandbox/admission:__pkg__",
+    ],
+)
+
+itest_service(
+    name = "postgres",
+    args = [
+        "--port",
+        port(":postgres"),
+        "--initdb",
+        "$(rlocationpath :postgres_initdb)",
+        "--postgres",
+        "$(rlocationpath :postgres_bin)",
+    ],
+    autoassign_port = True,
+    data = [
+        ":postgres_all_files",
+        ":postgres_bin",
+        ":postgres_initdb",
+        ":postgres_pg_isready",
+    ],
+    exe = ":postgres_launcher",
+    health_check = ":postgres_healthcheck",
+    health_check_args = [
+        "--port",
+        port(":postgres"),
+        "--pg-isready",
+        "$(rlocationpath :postgres_pg_isready)",
+    ],
+    health_check_interval = "100ms",
+    health_check_timeout = "30s",
+    hygienic = False,
+    visibility = ["//crates:__subpackages__"],
+)
+
+itest_task(
+    name = "postgres_setup",
+    args = [
+        "postgres://postgres@127.0.0.1:%s/postgres?sslmode=disable" % port(":postgres"),
+    ],
+    exe = "//crates/test_support/db/test/fixtures:space-nextest-postgres-setup",
+    visibility = ["//crates:__subpackages__"],
+    deps = [":postgres"],
+)
+
+itest_service(
+    name = "bare_postgres",
+    args = [
+        "--port",
+        port(":bare_postgres"),
+        "--initdb",
+        "$(rlocationpath :postgres_initdb)",
+        "--postgres",
+        "$(rlocationpath :postgres_bin)",
+    ],
+    autoassign_port = True,
+    data = [
+        ":postgres_all_files",
+        ":postgres_bin",
+        ":postgres_initdb",
+        ":postgres_pg_isready",
+    ],
+    exe = ":postgres_launcher",
+    health_check = ":postgres_healthcheck",
+    health_check_args = [
+        "--port",
+        port(":bare_postgres"),
+        "--pg-isready",
+        "$(rlocationpath :postgres_pg_isready)",
+    ],
+    health_check_interval = "100ms",
+    health_check_timeout = "30s",
+    hygienic = False,
+    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
+)

@@ -1,10 +1,12 @@
 """SPACE Rust compilation macros with per-target error policy checks."""
 
+load("@rules_itest//:itest.bzl", _service_test = "service_test")
 load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
 load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+load("@rules_shell//shell:sh_test.bzl", _sh_test = "sh_test")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
@@ -217,8 +219,249 @@ def space_rust_binary(name, **kwargs):
     _register_crate_sources()
     _space_rust_binary(name = name, **kwargs)
 
+_FIRECRACKER_EXEC_PROPERTIES = {
+    "test.workload-isolation-type": "firecracker",
+    "test.recycle-runner": "true",
+}
+
+_FIRECRACKER_DOCKER_EXEC_PROPERTIES = {
+    "test.workload-isolation-type": "firecracker",
+    "test.recycle-runner": "true",
+    "test.init-dockerd": "true",
+    "test.dockerNetwork": "on",
+}
+
+_PRIVILEGED_RBE_DEFAULT_ENV = {
+    "AWS_EC2_METADATA_DISABLED": "true",
+    "NEXTEST": "1",
+    "SPACE_CI_REQUIRE_TEST_PRIVILEGE": "1",
+}
+
+_PRIVILEGED_BTRFS_ENV_INHERIT = [
+    "SPACE_CI_REQUIRE_TEST_PRIVILEGE",
+    "SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS",
+    "SPACE_TEST_BTRFS_DIR",
+    "SPACE_NOCOW_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR",
+    "SPACE_TEST_DISK_TMPDIR",
+]
+
+def _privileged_rbe_exec_properties(tags, existing):
+    props = dict(
+        _FIRECRACKER_DOCKER_EXEC_PROPERTIES if "requires-docker" in tags else _FIRECRACKER_EXEC_PROPERTIES,
+    )
+    if existing:
+        props.update(existing)
+    return props
+
+def _privileged_rbe_env(existing):
+    env = dict(_PRIVILEGED_RBE_DEFAULT_ENV)
+    if existing:
+        env.update(existing)
+    return env
+
+def _merge_env_inherit(existing, extra):
+    merged = list(existing or [])
+    for var in extra:
+        if var not in merged:
+            merged.append(var)
+    return merged
+
+def _extra_env_inherit(tags):
+    extra = []
+    if "privileged-btrfs" in tags:
+        extra.extend(_PRIVILEGED_BTRFS_ENV_INHERIT)
+    if "requires-docker" in tags:
+        extra.append("DOCKER_HOST")
+    return extra
+
+def _with_include_ignored(args):
+    updated = list(args or [])
+    if "--include-ignored" not in updated:
+        updated.append("--include-ignored")
+    return updated
+
+def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
+    tags = list(kwargs.get("tags") or [])
+    is_priv_btrfs = "privileged-btrfs" in tags
+    raw_name = "_" + name + "_raw"
+    wrapper_name = "_" + name + "_wrapper"
+
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["tags"] = tags + ["manual"]
+    raw_kwargs["visibility"] = ["//visibility:private"]
+    raw_kwargs.pop("exec_properties", None)
+    raw_kwargs.pop("env_inherit", None)
+    _space_rust_test(name = raw_name, **raw_kwargs)
+
+    _sh_test(
+        name = wrapper_name,
+        srcs = ["//bazel/itest:service_test_wrapper.sh"],
+        data = [":" + raw_name],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        deps = ["@rules_shell//shell/runfiles"],
+    )
+
+    services = []
+    itest_env = _privileged_rbe_env(kwargs.get("env")) if is_priv_rbe else dict(kwargs.get("env") or {})
+    if is_priv_btrfs and "AWS_EC2_METADATA_DISABLED" not in itest_env:
+        itest_env["AWS_EC2_METADATA_DISABLED"] = "true"
+    if needs_pg:
+        services.append("//bazel/itest:postgres_setup")
+        itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
+        if native.package_name() == "crates/l30_storage/db/migrate":
+            services.append("//bazel/itest:bare_postgres")
+            itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
+    if needs_redis:
+        services.append("//bazel/itest:redis")
+        itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
+
+    user_args = list(kwargs.get("args") or [])
+    user_data = kwargs.get("data")
+    service_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+
+    service_kwargs = {
+        "size": kwargs.get("size") or "medium",
+    }
+    for attr_name in ("timeout", "flaky", "shard_count", "visibility", "exec_properties"):
+        if attr_name in kwargs and kwargs[attr_name] != None:
+            service_kwargs[attr_name] = kwargs[attr_name]
+    if is_priv_rbe:
+        service_kwargs["exec_properties"] = _privileged_rbe_exec_properties(
+            tags,
+            service_kwargs.get("exec_properties"),
+        )
+    merged_env_inherit = _merge_env_inherit(kwargs.get("env_inherit"), _extra_env_inherit(tags))
+    if merged_env_inherit:
+        service_kwargs["env_inherit"] = merged_env_inherit
+
+    _service_test(
+        name = name,
+        test = ":" + wrapper_name,
+        services = services,
+        data = service_data,
+        args = ["$(rlocationpath :" + raw_name + ")"] + user_args,
+        env = _prefix_manifest_dir(itest_env),
+        tags = tags,
+        **service_kwargs
+    )
+
+def _private_cgroup_ns_rust_test(name, **kwargs):
+    tags = list(kwargs.get("tags") or [])
+    raw_name = "_" + name + "_raw"
+
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["tags"] = tags + ["manual"]
+    raw_kwargs["visibility"] = ["//visibility:private"]
+    raw_kwargs.pop("exec_properties", None)
+    _space_rust_test(name = raw_name, **raw_kwargs)
+
+    user_data = kwargs.get("data")
+    wrapper_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+    wrapper_env = _privileged_rbe_env(kwargs.get("env"))
+    wrapper_env["SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS"] = "1"
+
+    wrapper_kwargs = {
+        "size": kwargs.get("size") or "medium",
+    }
+    for attr_name in ("timeout", "flaky", "shard_count", "visibility"):
+        if attr_name in kwargs and kwargs[attr_name] != None:
+            wrapper_kwargs[attr_name] = kwargs[attr_name]
+
+    _sh_test(
+        name = name,
+        srcs = ["//bazel:privileged_rbe_wrapper.sh"],
+        args = ["--private-cgroup-ns", "$(rlocationpath :" + raw_name + ")"] + _with_include_ignored(kwargs.get("args")),
+        data = wrapper_data,
+        env = _prefix_manifest_dir(wrapper_env),
+        exec_properties = _privileged_rbe_exec_properties(tags, kwargs.get("exec_properties")),
+        tags = tags,
+        deps = ["@rules_shell//shell/runfiles"],
+        **wrapper_kwargs
+    )
+
+def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_filters = None, data = None, env = None, tags = None, **kwargs):
+    """Wraps an existing Rust test binary to run privileged filters on Firecracker RBE.
+
+    Args:
+      name: Name of the wrapper test target.
+      test_target: Label of the compiled Rust test binary to invoke.
+      args: Extra arguments forwarded to the test binary.
+      default_filters: Default libtest filter patterns used when the caller does not
+        specify `--test_filter` or a positional filter.
+      data: Additional runtime data dependencies.
+      env: Additional environment variables merged with privileged RBE defaults.
+      tags: Additional Bazel tags (always includes `privileged-rbe`).
+      **kwargs: Additional `sh_test` attributes such as `size`, `timeout`, or `exec_properties`.
+    """
+    merged_tags = list(tags or [])
+    if "privileged-rbe" not in merged_tags:
+        merged_tags.append("privileged-rbe")
+    merged_data = [test_target] + list(data or [])
+    wrapper_args = []
+    for pattern in (default_filters or []):
+        wrapper_args.extend(["--default-filter", pattern])
+    wrapper_args.append("$(rlocationpath " + test_target + ")")
+    wrapper_args.extend(_with_include_ignored(args))
+    _sh_test(
+        name = name,
+        srcs = ["//bazel:privileged_rbe_wrapper.sh"],
+        args = wrapper_args,
+        data = merged_data,
+        env = _prefix_manifest_dir(_privileged_rbe_env(env)),
+        exec_properties = _privileged_rbe_exec_properties(merged_tags, kwargs.pop("exec_properties", None)),
+        tags = merged_tags,
+        deps = ["@rules_shell//shell/runfiles"],
+        **kwargs
+    )
+
 def space_rust_test(name, **kwargs):
+    """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
+
+    Args:
+      name: Name of the test target.
+      **kwargs: Additional attributes forwarded to `rust_test` and, for
+        `service-postgres` / `service-redis` / `private-cgroup-ns` targets,
+        their outer wrapper test.
+    """
     _register_crate_sources()
+    tags = list(kwargs.get("tags") or [])
+    needs_pg = "service-postgres" in tags
+    needs_redis = "service-redis" in tags
+    is_priv_rbe = "privileged-rbe" in tags
+    is_priv_btrfs = "privileged-btrfs" in tags
+    if needs_pg or needs_redis:
+        _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
+        return
+    if is_priv_rbe and "private-cgroup-ns" in tags:
+        _private_cgroup_ns_rust_test(name, **kwargs)
+        return
+    extra_env_inherit = _extra_env_inherit(tags)
+    if is_priv_rbe:
+        rbe_kwargs = dict(kwargs)
+        rbe_kwargs["args"] = _with_include_ignored(rbe_kwargs.get("args"))
+        rbe_kwargs["env"] = _prefix_manifest_dir(_privileged_rbe_env(rbe_kwargs.get("env")))
+        rbe_kwargs["exec_properties"] = _privileged_rbe_exec_properties(
+            tags,
+            rbe_kwargs.get("exec_properties"),
+        )
+        if extra_env_inherit:
+            rbe_kwargs["env_inherit"] = _merge_env_inherit(rbe_kwargs.get("env_inherit"), extra_env_inherit)
+        _space_rust_test(name = name, **rbe_kwargs)
+        return
+    if is_priv_btrfs or extra_env_inherit:
+        local_kwargs = dict(kwargs)
+        if is_priv_btrfs:
+            local_env = dict(local_kwargs.get("env") or {})
+            if "AWS_EC2_METADATA_DISABLED" not in local_env:
+                local_env["AWS_EC2_METADATA_DISABLED"] = "true"
+            local_kwargs["env"] = _prefix_manifest_dir(local_env)
+        if extra_env_inherit:
+            local_kwargs["env_inherit"] = _merge_env_inherit(local_kwargs.get("env_inherit"), extra_env_inherit)
+        _space_rust_test(name = name, **local_kwargs)
+        return
     _space_rust_test(name = name, **kwargs)
 
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a

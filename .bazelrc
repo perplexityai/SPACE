@@ -4,11 +4,15 @@ common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
 common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
+common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 
-# Default shadow CI test filter: exclude tests requiring external services
-# (Postgres/Redis), host privilege, or external host tools, while keeping
-# every target visible to `bazel build //...` without `manual` tags.
-test:ci --test_tag_filters=-external,-privileged,-service-postgres,-service-redis
+# Default shadow CI test filter: exclude tests requiring a host btrfs
+# filesystem, host gateway-traffic netns/nftables, or external host tools, while
+# keeping every target visible to `bazel build //...` without `manual` tags.
+# Postgres/Redis tests run hermetically via `rules_itest` (`//bazel/itest`), and
+# non-btrfs privileged Rust tests (`privileged-rbe`) run on BuildBuddy
+# Firecracker RBE microVMs directly in `bazel test --config=ci //...`.
+test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic
 
 # Run Clippy automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -24,39 +28,10 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 build:release --stamp
 build:release --workspace_status_command=bazel/workspace_status.sh
 
-# Service-backed Rust integration suites (Postgres / Redis) matching
-# `.config/nextest.toml` and `common-ci.yml`'s `test_services` runner.
-test:service-tests --strategy=TestRunner=local
-test:service-tests --test_env=SPACE_TEST_POSTGRES_URL
-test:service-tests --test_env=SPACE_TEST_POSTGRES_ADMIN_URL
-test:service-tests --test_env=SPACE_TEST_BARE_POSTGRES_ADMIN_URL
-test:service-tests --test_env=SPACE_TEST_POSTGRES_RAW_URL
-test:service-tests --test_env=SPACE_TEST_POSTGRES_BARE_URL
-test:service-tests --test_env=SPACE_TEST_REDIS_URL
-test:service-tests --test_env=DOCKER_HOST
-
-# Privileged Rust and gateway-traffic suites that require root, netns,
-# nftables, btrfs, or private cgroup v2 namespaces on a privileged runner.
-test:privileged-tests --strategy=TestRunner=local
-test:privileged-tests --test_env=SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
-test:privileged-tests --test_env=SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS
-test:privileged-tests --test_env=SPACE_TEST_BTRFS_DIR
-test:privileged-tests --test_env=SPACE_NOCOW_TEST_BTRFS_DIR
-test:privileged-tests --test_env=SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR
-test:privileged-tests --test_env=SPACE_TEST_POSTGRES_URL
-test:privileged-tests --test_env=SPACE_TEST_POSTGRES_ADMIN_URL
-test:privileged-tests --test_env=SPACE_TEST_BARE_POSTGRES_ADMIN_URL
-test:privileged-tests --test_env=SPACE_TEST_POSTGRES_RAW_URL
-test:privileged-tests --test_env=SPACE_TEST_POSTGRES_BARE_URL
-test:privileged-tests --test_env=SPACE_TEST_REDIS_URL
-test:privileged-tests --test_env=DOCKER_HOST
-
-# Privileged Rust suite config that also runs #[ignore]d unit/integration tests
-# (matching `cargo nextest run --run-ignored all -E 'group(privileged)'`).
-# Kept separate from `--config=privileged-tests` so non-Rust privileged targets
-# such as `//bazel:gateway_traffic_test` do not receive Rust libtest flags.
-test:privileged-rust-tests --config=privileged-tests
-test:privileged-rust-tests --test_arg=--include-ignored
+# Local (non-sandboxed) privileged Rust test suites matching
+# `.config/nextest.toml` and `common-ci.yml`.
+test:local --strategy=TestRunner=local
+test:local --test_arg=--include-ignored
 
 import %workspace%/tools/buildbuddy.bazelrc
 try-import %workspace%/.bazelrc.user

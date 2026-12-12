@@ -147,7 +147,7 @@ space_rust_test(
     crate_name = "pplx_space_node_runtime_supervisor",
     crate_root = "src/lib.rs",
     edition = "2024",
-    tags = ["privileged"],
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/atomic/file:lib",

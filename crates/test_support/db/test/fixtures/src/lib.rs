@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 pub mod plan;
 
-const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine";
+/// Default Postgres test image, pinned to an immutable multi-arch OCI index
+/// digest so container-backed tests are reproducible and Bazel-cache-safe.
+pub const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6";
 /// Default Redis test image. Mirrored on AWS's public ECR for the same reason
 /// as Postgres above: anonymous Docker Hub pulls are rate-limited per source
 /// IP, so a shared CI agent exhausts the quota and every container-backed test
@@ -156,10 +158,36 @@ pub fn physical_table(relation: &'static str) -> TestDbResult<&'static str> {
 /// anonymous Docker Hub quota shared across every job on a CI agent.
 pub fn test_image_ref(env_var: &str, default: &str) -> TestDbResult<(String, String)> {
     let image = std::env::var(env_var).unwrap_or_else(|_| default.to_string());
-    let (name, tag) = image
+    parse_image_ref(env_var, &image)
+}
+
+fn parse_image_ref(env_var: &str, image: &str) -> TestDbResult<(String, String)> {
+    let (before_digest, digest) = match image.split_once('@') {
+        Some((before, digest)) => (before, Some(digest)),
+        None => (image, None),
+    };
+    let last_slash = before_digest.rfind('/');
+    let tag_split = before_digest
         .rsplit_once(':')
-        .ok_or_else(|| format!("{env_var} must include a tag: {image}"))?;
-    Ok((name.to_string(), tag.to_string()))
+        .filter(|(prefix, _)| last_slash.is_none_or(|slash| prefix.len() > slash));
+
+    match (tag_split, digest) {
+        (Some((name, tag)), Some(digest)) if !tag.is_empty() && !digest.is_empty() => {
+            Ok((name.to_string(), format!("{tag}@{digest}")))
+        }
+        (Some((name, tag)), None) if !tag.is_empty() => Ok((name.to_string(), tag.to_string())),
+        (None, Some(digest)) => {
+            let (algorithm, hex) = digest
+                .split_once(':')
+                .filter(|(alg, hex)| !alg.is_empty() && !hex.is_empty())
+                .ok_or_else(|| format!("{env_var} must include a tag or digest: {image}"))?;
+            // `testcontainers` formats `(name, tag)` as `{name}:{tag}`, so
+            // splitting `image@sha256:hex` on the digest colon preserves the
+            // exact digest-only reference.
+            Ok((format!("{before_digest}@{algorithm}"), hex.to_string()))
+        }
+        _ => Err(format!("{env_var} must include a tag or digest: {image}").into()),
+    }
 }
 
 /// The Redis image container-backed tests should start, honoring

@@ -228,6 +228,10 @@ space_rust_test(
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/aes/gcm/stream:lib",

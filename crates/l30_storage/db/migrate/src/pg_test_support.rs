@@ -140,7 +140,7 @@ pub(crate) async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
     let setup_started = Instant::now();
     let (image_name, image_tag) = pplx_space_db_test_fixtures::test_image_ref(
         "TESTCONTAINERS_POSTGRES_IMAGE",
-        "public.ecr.aws/docker/library/postgres:16-alpine",
+        pplx_space_db_test_fixtures::DEFAULT_POSTGRES_IMAGE,
     )?;
     // Durability settings as the shared server's (`space_start_test_postgres`
     // in ci/scripts/lib/test-deps.sh): a throwaway server needs none, and

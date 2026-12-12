@@ -39,7 +39,8 @@ def main() -> int:
         if pkg_name:
             cargo_to_dir[pkg_name] = toml_path.parent.as_posix()
 
-    # 1. Verify privileged group packages match PRIVILEGED_RUST_TESTS.
+    # 1. Verify privileged group packages match PRIVILEGED_RBE_RUST_TESTS +
+    #    PRIVILEGED_BTRFS_RUST_TESTS, and verify the two lists are disjoint.
     priv_overrides = [
         o for o in nextest.get("profile", {}).get("default", {}).get("overrides", [])
         if o.get("test-group") == "privileged"
@@ -51,10 +52,21 @@ def main() -> int:
         m.split("::", 1)[0] for m in re.findall(r"binary_id\(([^)]+)\)", priv_filter)
     }
     expected_priv_dirs = {cargo_to_dir.get(p, f"<missing:{p}>") for p in priv_pkgs}
-    actual_priv_dirs = _label_packages(_extract_starlark_list(suites_text, "PRIVILEGED_RUST_TESTS"))
+    priv_rbe_targets = _extract_starlark_list(suites_text, "PRIVILEGED_RBE_RUST_TESTS")
+    priv_btrfs_targets = _extract_starlark_list(suites_text, "PRIVILEGED_BTRFS_RUST_TESTS")
+    if not priv_rbe_targets or not priv_btrfs_targets:
+        raise AssertionError(
+            "expected non-empty PRIVILEGED_RBE_RUST_TESTS and PRIVILEGED_BTRFS_RUST_TESTS"
+        )
+    overlap = set(priv_rbe_targets) & set(priv_btrfs_targets)
+    if overlap:
+        raise AssertionError(
+            f"targets listed in both PRIVILEGED_RBE_RUST_TESTS and PRIVILEGED_BTRFS_RUST_TESTS: {sorted(overlap)}"
+        )
+    actual_priv_dirs = _label_packages(priv_rbe_targets + priv_btrfs_targets)
     if expected_priv_dirs != actual_priv_dirs:
         raise AssertionError(
-            "PRIVILEGED_RUST_TESTS drift from .config/nextest.toml:\n"
+            "PRIVILEGED_RBE_RUST_TESTS + PRIVILEGED_BTRFS_RUST_TESTS drift from .config/nextest.toml:\n"
             f"  missing: {sorted(expected_priv_dirs - actual_priv_dirs)}\n"
             f"  extra:   {sorted(actual_priv_dirs - expected_priv_dirs)}"
         )
@@ -83,7 +95,8 @@ def main() -> int:
 
     print(
         f"Verified Bazel suite parity with .config/nextest.toml "
-        f"({len(actual_priv_dirs)} privileged packages, {len(actual_redis_dirs)} Redis packages, "
+        f"({len(actual_priv_dirs)} privileged packages: {len(priv_rbe_targets)} Firecracker RBE + "
+        f"{len(priv_btrfs_targets)} host-local btrfs; {len(actual_redis_dirs)} Redis packages; "
         f"{len(pg_targets)} Postgres-backed test targets)."
     )
     return 0

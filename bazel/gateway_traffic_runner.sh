@@ -1,5 +1,33 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  true
+f=; set -e
+# --- end runfiles.bash initialization v3 ---
+
+resolve_runfile() {
+  local path="$1"
+  if [[ -e "${path}" ]]; then
+    printf '%s\n' "${path}"
+    return 0
+  fi
+  if declare -F rlocation >/dev/null 2>&1; then
+    local resolved
+    resolved="$(rlocation "${path}")"
+    if [[ -n "${resolved}" && -e "${resolved}" ]]; then
+      printf '%s\n' "${resolved}"
+      return 0
+    fi
+  fi
+  echo "gateway_traffic_runner.sh: failed to resolve runfile: ${path}" >&2
+  exit 1
+}
 
 mode="run"
 gateway=""
@@ -39,11 +67,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+gateway="$(resolve_runfile "${gateway}")"
+control="$(resolve_runfile "${control}")"
 [[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
 [[ -n "$control" && -x "$control" ]] || { echo "Missing control binary: $control" >&2; exit 1; }
 
-if [[ "$python_bin" == external/* && ! -x "$python_bin" && -x "../${python_bin#external/}" ]]; then
-  python_bin="../${python_bin#external/}"
+if [[ -n "$build_git_sha_file" ]]; then
+  build_git_sha_file="$(resolve_runfile "${build_git_sha_file}")"
+fi
+
+if [[ "$python_bin" == external/* ]]; then
+  python_bin="$(resolve_runfile "${python_bin#external/}")"
 fi
 
 gateway_abs="$(realpath "$gateway")"
@@ -153,18 +187,143 @@ if [[ "$mode" == "check" ]]; then
   exit 0
 fi
 
-export NETGTW_TRAFFIC_SKIP_BUILD=1
-export NETGTW_TRAFFIC_GATEWAY="$gateway_abs"
-export NETGTW_TRAFFIC_CONTROL="$control_abs"
-
-bash scripts/netgtw/traffic/run.sh "$@"
-
 for arg in "$@"; do
   case "$arg" in
     --list|--help|-h)
-      exit 0
+      exec "$python_bin" scripts/netgtw/traffic/run.py "$@"
       ;;
   esac
 done
 
-"$python_bin" scripts/netgtw/traffic/tls-authority/run.py
+# Fail schema errors and empty selections before creating namespaces.
+"$python_bin" scripts/netgtw/traffic/run.py --list "$@"
+
+export PATH="${PATH}:/usr/sbin:/sbin"
+
+for tool in python3 uv openssl ip nft sysctl unshare mount timeout; do
+  command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
+done
+
+uv_bin="$(command -v uv)"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
+environment="${PWD}/target/gateway-traffic/venv"
+if [[ ! -x "${environment}/bin/python" ]]; then
+  "$uv_bin" venv --python python3 "$environment"
+fi
+if "$uv_bin" pip sync --offline --quiet --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt 2>/dev/null; then
+  echo "Installed the traffic harness's packages from uv's cache."
+else
+  "$uv_bin" pip sync --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt
+fi
+
+mkdir -p "${PWD}/target/gateway-traffic"
+owner="$(id -u):$(id -g)"
+
+root=()
+if [[ $(id -u) != 0 ]]; then
+  root=(sudo)
+fi
+
+relay_dir=""
+tls_identity_dir=""
+relay_pid=""
+namespace_pid=""
+cleanup_outer() {
+  local status=$?
+  trap - EXIT INT TERM
+  for child in "$namespace_pid" "$relay_pid"; do
+    if [[ -n "$child" ]]; then
+      kill "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+    fi
+  done
+  if [[ -n "$relay_dir" ]]; then
+    rm -rf -- "$relay_dir"
+  fi
+  if [[ -n "$tls_identity_dir" ]]; then
+    rm -rf -- "$tls_identity_dir"
+  fi
+  cleanup_tmp
+  exit "$status"
+}
+trap cleanup_outer EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_isolated_suite() {
+  local output
+  output="$(mktemp -d "${PWD}/target/gateway-traffic/run.XXXXXXXX")"
+  echo "Traffic artifacts: $output"
+
+  relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
+  python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
+  relay_pid=$!
+  local relay_deadline=$((SECONDS + 30))
+  until [[ -S "${relay_dir}/relay.sock" ]]; do
+    if ! kill -0 "$relay_pid" 2>/dev/null; then
+      local relay_status=0
+      wait "$relay_pid" && relay_status=0 || relay_status=$?
+      relay_pid=""
+      echo "DNS relay exited with status ${relay_status} before binding. relay.log:" >&2
+      cat "${output}/relay.log" >&2
+      exit 1
+    fi
+    if ((SECONDS >= relay_deadline)); then
+      echo "DNS relay did not bind within 30s. relay.log:" >&2
+      cat "${output}/relay.log" >&2
+      exit 1
+    fi
+    sleep 0.02
+  done
+
+  "${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
+    bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
+  namespace_pid=$!
+  wait "$namespace_pid"
+  namespace_pid=""
+
+  kill "$relay_pid" 2>/dev/null || true
+  wait "$relay_pid" 2>/dev/null || true
+  relay_pid=""
+  rm -rf -- "$relay_dir"
+  relay_dir=""
+}
+
+run_isolated_suite "$@"
+
+# Run the TLS-authority suite through the same Cargo-free prebuilt-binary path
+# while keeping the pinned test-peer identity single-sourced in
+# `scripts/netgtw/traffic/tls-authority/run.py`.
+tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
+"$python_bin" - "$tls_identity_dir" <<'PY'
+import hashlib, importlib.util, subprocess, sys, urllib.request
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "tls_authority_run",
+    Path("scripts/netgtw/traffic/tls-authority/run.py"),
+)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+identity = Path(sys.argv[1])
+for name, digest in mod.ASSETS.items():
+    with urllib.request.urlopen(f"{mod.SOURCE}/{name}", timeout=30) as response:
+        content = response.read(128 * 1024 + 1)
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError(f"public test identity checksum mismatch: {name}")
+    path = identity / name
+    path.write_bytes(content)
+    path.chmod(0o600)
+
+subprocess.run(
+    ["openssl", "x509", "-in", str(identity / "cert.pem"), "-checkend", "0", "-noout"],
+    check=True,
+)
+PY
+
+run_isolated_suite \
+  --cases scripts/netgtw/traffic/tls-authority/on \
+  --filter '*' \
+  --origin-certificate "${tls_identity_dir}/cert.pem" \
+  --origin-key "${tls_identity_dir}/key.pem"

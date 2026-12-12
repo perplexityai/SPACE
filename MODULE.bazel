@@ -26,7 +26,14 @@ archive_override(
 )
 
 bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
+bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
+
+bazel_dep(name = "protobuf", version = "34.0.bcr.1")
+
+bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
+bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
+bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
 bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
@@ -78,15 +85,6 @@ register_toolchains("@rules_rust_prost//:default_prost_toolchain")
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
-
-http_file(
-    name = "jq_linux_x86_64",
-    dev_dependency = True,
-    downloaded_file_path = "jq",
-    executable = True,
-    sha256 = "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5",
-    urls = ["https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64"],
-)
 
 http_file(
     name = "kubectl_linux_x86_64",
@@ -156,34 +154,6 @@ use_repo(
 )
 
 http_archive(
-    name = "protoc_linux_x86_64",
-    build_file_content = """
-exports_files(["bin/protoc"])
-filegroup(
-    name = "includes",
-    srcs = glob(["include/**"]),
-    visibility = ["//visibility:public"],
-)
-""",
-    sha256 = "3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8",
-    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-x86_64.zip"],
-)
-
-http_archive(
-    name = "protoc_windows_x86_64",
-    build_file_content = """
-exports_files(["bin/protoc.exe"])
-filegroup(
-    name = "includes",
-    srcs = glob(["include/**"]),
-    visibility = ["//visibility:public"],
-)
-""",
-    sha256 = "d1cede9e308cc3eb072392af1c02ccae4bdd3d2f374ec2970dbd8cdfdaa91363",
-    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-win64.zip"],
-)
-
-http_archive(
     name = "cargo_deny_linux_x86_64",
     build_file_content = """
 exports_files(["cargo-deny"])
@@ -195,17 +165,6 @@ exports_files(["cargo-deny"])
 )
 
 http_archive(
-    name = "helm_linux_x86_64",
-    build_file_content = """
-exports_files(["helm"])
-""",
-    dev_dependency = True,
-    sha256 = "961e587fc2c03807f8a99ac25ef063fa9e6915f1894729399cbb95d2a79af931",
-    strip_prefix = "linux-amd64",
-    urls = ["https://get.helm.sh/helm-v3.18.0-linux-amd64.tar.gz"],
-)
-
-http_archive(
     name = "mdbook_linux_x86_64",
     build_file_content = """
 exports_files(["mdbook"])
@@ -213,22 +172,6 @@ exports_files(["mdbook"])
     dev_dependency = True,
     sha256 = "c96bdabf3754d9e016fb803c1565a41050434479b2dc1e02a87c8d0da7524c6c",
     urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-musl.tar.gz"],
-)
-
-http_archive(
-    name = "node_linux_x86_64",
-    build_file_content = """
-exports_files(["bin/node", "bin/npm"])
-filegroup(
-    name = "npm_files",
-    srcs = glob(["bin/npm", "lib/node_modules/npm/**"]),
-    visibility = ["//visibility:public"],
-)
-""",
-    dev_dependency = True,
-    sha256 = "df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de",
-    strip_prefix = "node-v22.23.3-linux-x64",
-    urls = ["https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.xz"],
 )
 
 npm_lock = use_extension("//bazel:npm.bzl", "npm_lock", dev_dependency = True)
@@ -366,4 +309,31 @@ register_execution_platforms(
     "@platforms//host",
     "//platforms:windows_x86_64",
     dev_dependency = True,
+)
+
+http_archive(
+    name = "postgresql_linux_x86_64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
+    strip_prefix = "postgresql-16.16.0-x86_64-unknown-linux-gnu",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-x86_64-unknown-linux-gnu.tar.gz"],
+)
+
+http_archive(
+    name = "postgresql_linux_aarch64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "05f13472e1da9df11e801fc7b1ad92408ba02fb6af7f7cbaffd346934a5e5b0a",
+    strip_prefix = "postgresql-16.16.0-aarch64-unknown-linux-gnu",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-unknown-linux-gnu.tar.gz"],
+)
+
+http_archive(
+    name = "postgresql_darwin_arm64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251",
+    strip_prefix = "postgresql-16.16.0-aarch64-apple-darwin",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-apple-darwin.tar.gz"],
 )

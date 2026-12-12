@@ -314,7 +314,7 @@ space_rust_test(
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
-        "privileged",
+        "privileged-rbe",
         "service-postgres",
     ],
     visibility = ["//visibility:public"],

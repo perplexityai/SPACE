@@ -1,0 +1,27 @@
+"""BUILD file for the hermetic Linux x86_64 PostgreSQL archive."""
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "bin/initdb",
+    "bin/pg_isready",
+    "bin/postgres",
+    "bin/psql",
+])
+
+# Exclude Debian 12 system libraries that require GLIBC_2.36 so binaries
+# resolve them from the RBE container's system libraries (Ubuntu 22.04 /
+# GLIBC_2.35) instead of failing with `GLIBC_2.36 not found`.
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "WORKSPACE",
+            "lib/libcrypt.so*",
+            "lib/libexpat.so*",
+            "lib/libstdc++.so*",
+        ],
+    ),
+)

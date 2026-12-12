@@ -56,6 +56,7 @@ space_rust_test(
     crate_name = "pplx_space_spaced_guest_update",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",

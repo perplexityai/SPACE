@@ -49,7 +49,7 @@ space_rust_test(
     crate_name = "pplx_space_netns",
     crate_root = "src/lib.rs",
     edition = "2024",
-    tags = ["no-remote-exec"],
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:libc-0.2.189",

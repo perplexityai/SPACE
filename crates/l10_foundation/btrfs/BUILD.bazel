@@ -50,6 +50,10 @@ space_rust_test(
     crate_name = "pplx_space_btrfs",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:crc-3.4.0",
