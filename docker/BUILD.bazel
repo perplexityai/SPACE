@@ -523,6 +523,10 @@ filegroup(
                 "//conditions:default": [],
             }) if name == "worker_image" else []),
             driver = "tar",
+            exec_properties = {
+                "test.EstimatedCPU": "4",
+                "test.EstimatedMemory": "8GB",
+            } if name == "worker_image" else {},
             image = ":" + name + "_tarball",
             platform = select({
                 "@platforms//cpu:aarch64": "linux/arm64",
@@ -532,6 +536,16 @@ filegroup(
     )
     for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
 ]
+
+container_structure_test(
+    name = "worker_runtime_base_test",
+    timeout = "moderate",
+    configs = ["worker_runtime_base_test.yaml"],
+    driver = "tar",
+    image = "//bazel/worker:worker_runtime_base_tarball",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
 
 # ---------------------------------------------------------------------------
 # Kind shared Rust artifacts producer (`docker/Dockerfile.rust-build-kind`)

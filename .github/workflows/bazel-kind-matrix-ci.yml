@@ -152,6 +152,7 @@ jobs:
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
               --config=kind-test-hooks \
+              --remote_download_outputs=toplevel \
               --test_timeout=60,300,900,7200 \
               --test_output=streamed \
               --profile="bazel-profiles/kind-smoke-shard-${{ matrix.shard }}.profile.gz" \
@@ -273,6 +274,7 @@ jobs:
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
               --config=kind-test-hooks \
+              --remote_download_outputs=toplevel \
               --test_timeout=60,300,900,10800 \
               --test_output=streamed \
               --profile="bazel-profiles/kind-firewall-${{ matrix.scenario }}.profile.gz" \

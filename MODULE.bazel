@@ -78,7 +78,7 @@ rust.toolchain(
     edition = "2024",
     version = "1.100.0",
 )
-use_repo(rust, "rs")
+use_repo(rust, "default_rust_toolchains", "rs")
 
 register_toolchains(
     "@rs//...",
@@ -590,7 +590,14 @@ http_archive(
     build_file_content = """
 filegroup(
     name = "dist",
-    srcs = glob(["aws/dist/**"]),
+    srcs = glob(
+        ["aws/dist/**"],
+        exclude = [
+            "aws/dist/awscli/examples/**",
+            "aws/dist/awscli/topics/**",
+            "aws/dist/aws_completer",
+        ],
+    ),
     visibility = ["//visibility:public"],
 )
 """,

@@ -36,6 +36,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          save-repo-cache: "true"
       - name: Build and test
         shell: bash
         run: |
@@ -48,7 +50,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_cache_check
           )
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build --config=ci --remote_download_toplevel \
+          bazel build --config=ci --remote_download_outputs=toplevel \
             --build_event_json_file=bazel-profiles/windows-bep.json \
             //bazel:windows_guest_tests
           mapfile -t WINDOWS_GUEST_TESTS < <(
@@ -101,8 +103,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel run //bazel/gazelle:gazelle -- -mode=diff
-          bazel build --config=ci --remote_download_toplevel \
+          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
+          bazel build --config=ci --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin
           EXEC_ROOT="$(bazel info execution_root)"

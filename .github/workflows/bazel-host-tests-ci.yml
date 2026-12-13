@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --remote_download_toplevel //bazel:gateway_traffic_bins
+          bazel build --remote_download_outputs=toplevel //bazel:gateway_traffic_bins
           mkdir -p gateway-traffic-bins
           while IFS= read -r exe; do
             cp "$exe" "gateway-traffic-bins/$(basename "$exe")"

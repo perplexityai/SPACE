@@ -47,6 +47,21 @@ class WorkerLayersTest(unittest.TestCase):
                 s.linkname = "/bin/ip"
                 tf.addfile(s)
 
+                doc = tarfile.TarInfo("./usr/share/doc/iproute2/copyright")
+                doc_payload = b"license text"
+                doc.size = len(doc_payload)
+                tf.addfile(doc, io.BytesIO(doc_payload))
+
+                man = tarfile.TarInfo("./usr/share/man/man8/ip.8.gz")
+                man_payload = b"man page"
+                man.size = len(man_payload)
+                tf.addfile(man, io.BytesIO(man_payload))
+
+                ca = tarfile.TarInfo("./usr/share/ca-certificates/mozilla/root.crt")
+                ca_payload = b"cert"
+                ca.size = len(ca_payload)
+                tf.addfile(ca, io.BytesIO(ca_payload))
+
             usrmerge_layer.normalize_tar(src_tar, dst_tar)
 
             with tarfile.open(dst_tar, "r") as tf:
@@ -54,8 +69,11 @@ class WorkerLayersTest(unittest.TestCase):
                 self.assertIn("./usr/bin", names)
                 self.assertIn("./usr/bin/ip", names)
                 self.assertIn("./usr/sbin/ip", names)
+                self.assertIn("./usr/share/ca-certificates/mozilla/root.crt", names)
                 self.assertNotIn("./bin", names)
                 self.assertNotIn("./bin/ip", names)
+                self.assertNotIn("./usr/share/doc/iproute2/copyright", names)
+                self.assertNotIn("./usr/share/man/man8/ip.8.gz", names)
                 self.assertEqual(tf.extractfile("./usr/bin/ip").read(), b"elf-bytes")
                 self.assertEqual(tf.getmember("./usr/sbin/ip").linkname, "/bin/ip")
 

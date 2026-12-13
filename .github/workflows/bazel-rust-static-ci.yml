@@ -38,8 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
-          bazel test --config=ci --build_tests_only --test_tag_filters=rust-error-policy --test_output=errors //crates/... //scripts/...
-          bazel test --config=ci --test_output=errors //shim:env_contract_generated_test
+          bazel test --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract --test_output=errors \
+            //crates/... //scripts/... //shim:env_contract_generated_test
 
   rust-clippy:
     name: Bazel shadow Rust clippy & archcheck
@@ -60,8 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
-          bazel build --config=ci //bazel:windows_guest_clippy
-          bazel test --config=ci --test_output=errors //bazel:repo_structure_test
+          bazel test --config=ci --build_tests_only=false --test_output=errors \
+            //bazel:windows_guest_clippy //bazel:repo_structure_test
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash
@@ -126,5 +126,5 @@ jobs:
             echo "::warning title=archcheck::Could not read the base ${file}; ${skipped}."
           done
 
-          bazel run --config=ci --build_runfile_links --remote_download_outputs=toplevel \
+          bazel run --config=ci --remote_download_outputs=toplevel \
             //bazel:archcheck_runner -- --root "${GITHUB_WORKSPACE}" ${base_args[@]+"${base_args[@]}"}

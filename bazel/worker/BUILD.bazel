@@ -2,7 +2,7 @@ load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_foreign_cc//foreign_cc:defs.bzl", "configure_make")
-load("@rules_oci//oci:defs.bzl", "oci_image")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
@@ -250,6 +250,21 @@ oci_image(
         ":btrfs_progs_layer",
         ":aws_cli_layer",
     ],
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "worker_runtime_base_load",
+    image = ":worker_runtime_base",
+    repo_tags = ["space/worker_runtime_base:test"],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+filegroup(
+    name = "worker_runtime_base_tarball",
+    srcs = [":worker_runtime_base_load"],
+    output_group = "tarball",
+    target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
 

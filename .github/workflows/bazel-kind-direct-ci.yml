@@ -134,6 +134,7 @@ jobs:
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
               --config=kind-direct \
+              --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
               //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
