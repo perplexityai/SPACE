@@ -348,6 +348,55 @@ def _with_kind_test_hooks(name, kwargs):
         })
     return updated
 
+# Workspace libraries whose `:lib` target transitively uses
+# `//crates/l10_foundation/test/hooks:lib` (via `rpc/auth`) and is linked into
+# downstream `space_rust_test` targets. For each package here,
+# `space_rust_library(name = "lib", ...)` emits a sibling `:lib_test_hooks`
+# target wired to `//crates/l10_foundation/test/hooks:lib_test_hooks`, and
+# `space_rust_test` rewrites plain-list `deps`/`aliases` to `:lib_test_hooks`.
+# This keeps default and release `:lib`/binary builds free of `test-hooks`
+# without duplicating targets or `# keep` comments in Gazelle-managed BUILD
+# files.
+_TEST_HOOKS_LIBRARY_PACKAGES = (
+    "crates/l40_api/api",
+    "crates/l40_api/build/mgr/engine",
+    "crates/l40_api/credmgr/server",
+    "crates/l40_api/internal/api/server",
+    "crates/l40_api/rpc/auth",
+)
+
+_TEST_HOOKS_DEP_REWRITES = {
+    "//crates/l10_foundation/test/hooks:lib": "//crates/l10_foundation/test/hooks:lib_test_hooks",
+    "//crates/l40_api/api:lib": "//crates/l40_api/api:lib_test_hooks",
+    "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
+    "//crates/l40_api/credmgr/server:lib": "//crates/l40_api/credmgr/server:lib_test_hooks",
+    "//crates/l40_api/internal/api/server:lib": "//crates/l40_api/internal/api/server:lib_test_hooks",
+    "//crates/l40_api/rpc/auth:lib": "//crates/l40_api/rpc/auth:lib_test_hooks",
+}
+
+def _with_test_hooks_deps(kwargs):
+    deps = kwargs.get("deps")
+    if type(deps) != "list":
+        return kwargs
+    changed = False
+    new_deps = []
+    for dep in deps:
+        mapped = _TEST_HOOKS_DEP_REWRITES.get(dep, dep)
+        if mapped != dep:
+            changed = True
+        new_deps.append(mapped)
+    if not changed:
+        return kwargs
+    updated = dict(kwargs)
+    updated["deps"] = new_deps
+    aliases = kwargs.get("aliases")
+    if type(aliases) == "dict":
+        updated["aliases"] = {
+            _TEST_HOOKS_DEP_REWRITES.get(k, k): v
+            for k, v in aliases.items()
+        }
+    return updated
+
 def space_rust_library(name, **kwargs):
     """Declares a Rust library target with workspace lint and isolated-feature variants.
 
@@ -363,6 +412,8 @@ def space_rust_library(name, **kwargs):
             name = name + "_" + suffix,
             **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
         )
+    if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
+        _space_rust_library(name = "lib_test_hooks", **_with_test_hooks_deps(linted))
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()
@@ -576,7 +627,7 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
-    kwargs = _with_lint_config(kwargs)
+    kwargs = _with_test_hooks_deps(_with_lint_config(kwargs))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
