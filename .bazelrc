@@ -12,13 +12,10 @@ common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 build --modify_execution_info=^OCITarball$=+no-remote-cache
 
 # Enable pipelined Rust compilation (.rmeta unlocks downstream crates before
-# LLVM codegen finishes), keep exec-configuration proc-macros/build scripts
-# fast to compile, and strip DWARF debuginfo from fastbuild outputs so OCI
-# image layers and container_structure_test tarballs stay compact while all
-# fastbuild lanes (CI, release, host tests, local dev) share one remote cache.
+# LLVM codegen finishes) and keep exec-configuration proc-macros/build scripts
+# fast to compile across all build lanes.
 build --@rules_rust//rust/settings:pipelined_compilation=True
 build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
-build --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 
 # Default shadow CI test filter: exclude tests requiring a host btrfs
 # filesystem, host gateway-traffic netns/nftables, KVM/Kind, host Docker guest-
@@ -26,8 +23,11 @@ build --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 # `bazel build //...` without `manual` tags. Postgres/Redis tests run hermetically
 # via `rules_itest` (`//bazel/itest`), and non-btrfs privileged Rust tests
 # (`privileged-rbe`) run on BuildBuddy Firecracker RBE microVMs directly in
-# `bazel test --config=ci //...`.
+# `bazel test --config=ci //...`. Strip DWARF debuginfo in CI so OCI image
+# layers and container_structure_test tarballs stay compact while local `-c dbg`
+# builds preserve full debuginfo.
 build:ci --nobuild_runfile_links
+build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules
 
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
