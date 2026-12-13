@@ -4,12 +4,12 @@
 #   brew install lefthook   # or: go install github.com/evilmartians/lefthook@latest
 #   lefthook install
 #
-# Hooks run automatically on `git push`. To run manually:
-#   lefthook run pre-push
+# Hooks run automatically on `git commit` and `git push`. To run manually:
 #   lefthook run pre-commit
+#   lefthook run pre-push
 
 pre-commit:
-  parallel: false
+  parallel: true
   commands:
     rust-fmt:
       glob: "*.rs"
@@ -17,6 +17,27 @@ pre-commit:
       fail_text: |
         Rust formatting check failed.
         Run `cargo fmt --all` to fix formatting issues.
+
+    buildifier:
+      glob: "{*.bazel,*.bzl,BUILD,**/BUILD,WORKSPACE,**/WORKSPACE}"
+      run: |
+        if command -v buildifier >/dev/null 2>&1; then
+          buildifier -mode=check -lint=warn {staged_files}
+        else
+          set --
+          for f in {staged_files}; do set -- "$@" "$PWD/$f"; done
+          bazel run --ui_event_filters=-info,-stdout,-stderr --noshow_progress @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$@"
+        fi
+      fail_text: |
+        Buildifier formatting/lint check failed.
+        Run `buildifier -mode=fix -lint=fix <files>` (or `bazel run @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix <abs-paths>`).
+
+    shell-syntax:
+      glob: "*.sh"
+      run: for f in {staged_files}; do bash -n "$f" || exit 1; done
+      fail_text: |
+        Shell syntax check failed (`bash -n`).
+        Fix the syntax error(s) above before committing.
 
 pre-push:
   parallel: false
@@ -57,3 +78,23 @@ pre-push:
       fail_text: |
         Go vet found issues in the shim.
         Fix the vet warnings above before pushing.
+
+    gazelle-diff:
+      only:
+        - run: |
+            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || true)"
+            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|BUILD|WORKSPACE)$|\.(rs|go|py|bazel|bzl)$'
+      run: bazel run //bazel/gazelle:gazelle -- -mode=diff
+      fail_text: |
+        Gazelle detected BUILD.bazel drift.
+        Run `bazel run //bazel/gazelle:gazelle` to update generated BUILD files.
+
+    repo-structure-test:
+      only:
+        - run: |
+            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || true)"
+            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(ARCHITECTURE\.toml|architecture-baseline\.toml|Cargo\.toml|Cargo\.lock)$|\.rs$|^db/'
+      run: bazel test //bazel:repo_structure_test
+      fail_text: |
+        Repository structure check failed.
+        Run `bazel test //bazel:repo_structure_test` (or `cargo arch`) to inspect violations.

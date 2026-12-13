@@ -97,27 +97,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
-      - name: Check Gazelle diff and Buildifier formatting
+      - name: Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel build --config=ci --remote_download_toplevel \
-            --build_event_json_file=bazel-profiles/buildifier-bep.json \
-            @buildifier_prebuilt//:buildifier
-          BUILDIFIER="$(
-            jq -rs '
+            --build_event_json_file=bazel-profiles/lint-tools-bep.json \
+            @buildifier_prebuilt//:buildifier \
+            //bazel:lefthook_bin
+          resolve_bep_tool() {
+            local suffix="$1"
+            jq -rs --arg suffix "$suffix" '
               (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
               def expand:
                 . as $id | ($sets[$id] // {}) |
-                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
-              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
-            ' bazel-profiles/buildifier-bep.json | head -n 1
-          )"
+                ((.files[]? | (.uri | sub("^file://"; ""))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null and (.id.targetCompleted.label | endswith($suffix))) |
+                .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' bazel-profiles/lint-tools-bep.json | head -n 1
+          }
+          BUILDIFIER="$(resolve_bep_tool ":buildifier")"
+          LEFTHOOK="$(resolve_bep_tool "//bazel:lefthook_bin")"
           : "${BUILDIFIER:?missing buildifier output}"
-          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
-            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
+          : "${LEFTHOOK:?missing lefthook_bin output}"
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TOOL_DIR"' EXIT
+          ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
+          "$LEFTHOOK" validate
+          PATH="$TOOL_DIR:$PATH" "$LEFTHOOK" run pre-commit \
+            --all-files --no-auto-install --no-tty \
+            --command buildifier --command shell-syntax
 
   windows-guest:
     name: Bazel shadow Windows guest tests

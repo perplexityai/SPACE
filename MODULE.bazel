@@ -125,6 +125,42 @@ http_file(
     urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-arm64"],
 )
 
+http_file(
+    name = "lefthook_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "1e3fa8e82f7088a3a80811d32c2aeab3867b010c0fc184ef29cea8973a2caab4",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_x86_64"],
+)
+
+http_file(
+    name = "lefthook_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "260f8579a3e616a748b480dc2af7730d0436a835fe657fb9e42c9bc34b252395",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_aarch64"],
+)
+
+http_file(
+    name = "lefthook_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "f76e07a5794decab594d5aa7f3b64b80228c2d5ff29e90dd341ab10a263c6ad0",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_arm64"],
+)
+
+http_file(
+    name = "lefthook_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "c219124f3f00cb8fb522b2557166d9297850006636558c95efbeb3776ac1e3c7",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
+)
+
 bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
 use_repo(bazel_lib_toolchains, "coreutils_toolchains")
 

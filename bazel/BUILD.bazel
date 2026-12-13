@@ -499,3 +499,26 @@ py_test(
         "@rules_python//python/runfiles",
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Lefthook binary (used by `.github/workflows/bazel-ci.yml` lint job)
+# ---------------------------------------------------------------------------
+
+alias(
+    name = "lefthook_bin",
+    actual = select({
+        ":linux_x86_64": "@lefthook_linux_x86_64//file",
+        ":linux_aarch64": "@lefthook_linux_aarch64//file",
+        ":darwin_arm64": "@lefthook_darwin_arm64//file",
+        ":darwin_x86_64": "@lefthook_darwin_x86_64//file",
+        "//conditions:default": "@lefthook_linux_x86_64//file",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)

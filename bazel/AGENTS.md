@@ -96,5 +96,9 @@ This file defines repository-wide contracts for Bazel rules, `BUILD.bazel` files
   (`bazel run //bazel/gazelle:gazelle -- -mode=diff`). Avoid `# keep` or broad
   `# gazelle:ignore` directives without a documented reason, and keep targets
   alongside their sources.
+- Local git hooks are configured in `lefthook.yaml` (enable with
+  `lefthook install`) and verified in CI by `Bazel shadow lint`
+  (`lefthook validate` and
+  `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
 - When upgrading Bazel, rulesets, or BCR modules, drop patches fixed upstream
   and verify any remaining patches still apply cleanly.
