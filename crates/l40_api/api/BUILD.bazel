@@ -881,6 +881,7 @@ space_rust_test(
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
+    shard_count = 4,
     tags = [
         "service-postgres",
         "service-redis",

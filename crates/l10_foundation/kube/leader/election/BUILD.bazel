@@ -46,7 +46,7 @@ space_rust_test(
     crate_name = "pplx_space_kube_leader_election",
     crate_root = "src/lib.rs",
     edition = "2024",
-    tags = ["exclusive"],
+    tags = ["exclusive-if-local"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/durations:lib",

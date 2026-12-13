@@ -28,12 +28,33 @@
 //! local `Visit` impl instead of converting.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
+
+/// Prevent `tracing-core`'s single-dispatcher callsite interest fast path from
+/// poisoning newly registered callsites under parallel `libtest` execution.
+///
+/// With at most one live `Dispatch` in the process, `tracing-core`'s
+/// `Rebuilder::JustOne` evaluates a newly reached callsite against only the
+/// calling thread's default dispatcher. A sibling test thread with no
+/// subscriber can therefore cache `Interest::never()` process-wide while
+/// another thread holds a `tracing::subscriber::set_default` guard. Keeping
+/// two inert `NoSubscriber` dispatchers alive ensures `Rebuilder::Read` /
+/// `Rebuilder::Write` always combine interest across all live dispatchers
+/// under `LOCKED_DISPATCHERS`.
+pub fn ensure_scoped_capture_safe() {
+    static INERT_DISPATCHERS: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+    let _ = INERT_DISPATCHERS.get_or_init(|| {
+        [
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()),
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()),
+        ]
+    });
+}
 
 /// One event's fields, in emission order, as rendered `(name, value)` pairs.
 ///
@@ -84,6 +105,7 @@ pub struct CapturedEventsLayer {
 impl CapturedEventsLayer {
     /// Capture every event's fields, unfiltered.
     pub fn new() -> Self {
+        ensure_scoped_capture_safe();
         Self {
             events: CapturedEvents::default(),
             target: None,

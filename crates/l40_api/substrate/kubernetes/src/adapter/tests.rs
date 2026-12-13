@@ -48,6 +48,7 @@ async fn poll_suspend_responses(
     let generation = ExecutionGeneration::new(1).unwrap();
     let mut responses = std::collections::VecDeque::from(responses);
     let capture = SuspendDiagnosticCapture::default();
+    pplx_space_observability::test_capture::ensure_scoped_capture_safe();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let result = poll_generation_suspend(
@@ -350,6 +351,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
 async fn generation_suspend_reason_change_logs_are_rate_limited_and_capped() {
     for reasoned in [false, true] {
         let capture = SuspendDiagnosticCapture::default();
+        pplx_space_observability::test_capture::ensure_scoped_capture_safe();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let mut attempts = 0;

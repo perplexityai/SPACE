@@ -615,6 +615,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/cluster/controller/server",
     },
+    shard_count = 4,
     tags = ["service-postgres"],
     visibility = ["//visibility:public"],
     deps = [

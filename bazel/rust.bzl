@@ -511,6 +511,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     raw_kwargs["visibility"] = ["//visibility:private"]
     raw_kwargs.pop("exec_properties", None)
     raw_kwargs.pop("env_inherit", None)
+    raw_kwargs.pop("shard_count", None)
     _space_rust_test(name = raw_name, **raw_kwargs)
 
     _sh_test(
