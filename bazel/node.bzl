@@ -1,4 +1,4 @@
-"""Bazel-native Starlark rules for Node.js tests, TypeScript checks, and Next.js builds."""
+"""Bazel-native Starlark rules for Node.js tests and TypeScript checks."""
 
 def _node_test_impl(ctx):
     node_bin = ctx.executable._node
@@ -69,7 +69,6 @@ chmod -R u+w "$WORK_ROOT"
 tar -xf "$NM_TAR" -C "$PKG_DIR"
 
 export HOME="$HOME_DIR"
-export NEXT_TELEMETRY_DISABLED=1
 export PATH="$PKG_DIR/node_modules/.bin:$NODE_DIR:$PATH"
 cd "$PKG_DIR"
 exec {cmd} {args} "$@"
@@ -124,91 +123,6 @@ node_test = rule(
             default = "",
             doc = "Repo-relative working directory for the Node package.",
         ),
-        "_node": attr.label(
-            default = "@node_linux_x86_64//:bin/node",
-            allow_single_file = True,
-            executable = True,
-            cfg = "exec",
-        ),
-    },
-)
-
-def _next_build_impl(ctx):
-    node_bin = ctx.executable._node
-    nm_tar = ctx.file.node_modules
-    out_tar = ctx.outputs.out
-    workdir = ctx.attr.workdir
-
-    manifest = ctx.actions.declare_file(ctx.label.name + ".inputs.manifest")
-    ctx.actions.write(
-        output = manifest,
-        content = "\n".join(sorted([f.path for f in ctx.files.srcs])) + "\n",
-    )
-
-    script = """
-set -euo pipefail
-SRC_ROOT="$PWD"
-TMP_ROOT="$(mktemp -d)"
-cleanup() {{ chmod -R u+w "$TMP_ROOT" 2>/dev/null || true; rm -rf "$TMP_ROOT" 2>/dev/null || true; }}
-trap cleanup EXIT
-
-WORK_ROOT="$TMP_ROOT/work"
-PKG_DIR="$WORK_ROOT/{workdir}"
-HOME_DIR="$TMP_ROOT/home"
-mkdir -p "$PKG_DIR" "$HOME_DIR"
-
-while IFS= read -r rel; do
-  [[ -n "$rel" ]] || continue
-  mkdir -p "$WORK_ROOT/$(dirname "$rel")"
-  cp -RL "$SRC_ROOT/$rel" "$WORK_ROOT/$rel"
-done < "{manifest}"
-chmod -R u+w "$WORK_ROOT"
-tar -xf "$SRC_ROOT/{nm_tar}" -C "$PKG_DIR"
-
-NODE_DIR="$(cd "$(dirname "$SRC_ROOT/{node_bin}")" && pwd)"
-export HOME="$HOME_DIR"
-export NEXT_TELEMETRY_DISABLED=1
-export PATH="$PKG_DIR/node_modules/.bin:$NODE_DIR:$PATH"
-
-(cd "$PKG_DIR" && next build)
-if tar --version 2>/dev/null | grep -qi gnu; then
-  tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -cf "$SRC_ROOT/{out_tar}" -C "$PKG_DIR/.next" .
-else
-  tar -cf "$SRC_ROOT/{out_tar}" -C "$PKG_DIR/.next" .
-fi
-""".format(
-        workdir = workdir,
-        manifest = manifest.path,
-        nm_tar = nm_tar.path,
-        node_bin = node_bin.path,
-        out_tar = out_tar.path,
-    )
-
-    ctx.actions.run_shell(
-        inputs = depset(ctx.files.srcs + [nm_tar, manifest]),
-        tools = [node_bin],
-        outputs = [out_tar],
-        command = script,
-        mnemonic = "NextBuild",
-        progress_message = "Building Next.js app %{label}",
-        use_default_shell_env = True,
-    )
-
-    return [DefaultInfo(files = depset([out_tar]))]
-
-next_build = rule(
-    implementation = _next_build_impl,
-    attrs = {
-        "node_modules": attr.label(
-            allow_single_file = [".tar"],
-            mandatory = True,
-        ),
-        "out": attr.output(mandatory = True),
-        "srcs": attr.label_list(
-            allow_files = True,
-            mandatory = True,
-        ),
-        "workdir": attr.string(mandatory = True),
         "_node": attr.label(
             default = "@node_linux_x86_64//:bin/node",
             allow_single_file = True,

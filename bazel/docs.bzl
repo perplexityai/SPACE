@@ -115,7 +115,6 @@ cp "$WORK_DIR/target/docs/diagram/metafile.json" "$SRC_ROOT/{out_meta}"
         command = script,
         mnemonic = "DocsMermaidBundle",
         progress_message = "Bundling offline Mermaid diagram runtime %{label}",
-        use_default_shell_env = True,
     )
 
     return [DefaultInfo(files = depset([out_js, out_licenses, out_meta]))]
@@ -197,7 +196,6 @@ pack_tar "$WORK_DIR/target/docs/guide" "$SRC_ROOT/{out_tar}"
         command = script,
         mnemonic = "DocsGuideBuild",
         progress_message = "Building SPACE Guide %{label}",
-        use_default_shell_env = True,
     )
 
     return [DefaultInfo(files = depset([out_tar]))]
@@ -265,7 +263,6 @@ pack_tar "$WORK_DIR/target/docs/api" "$SRC_ROOT/{out_tar}"
         command = script,
         mnemonic = "DocsApiReferenceBuild",
         progress_message = "Building SPACE API Reference %{label}",
-        use_default_shell_env = True,
     )
 
     return [DefaultInfo(files = depset([out_tar]))]
@@ -342,7 +339,6 @@ pack_tar "$WORK_DIR/target/docs/site" "$SRC_ROOT/{out_tar}"
         command = script,
         mnemonic = "DocsSiteAssemble",
         progress_message = "Assembling SPACE documentation site %{label}",
-        use_default_shell_env = True,
     )
 
     return [DefaultInfo(files = depset([out_tar]))]
