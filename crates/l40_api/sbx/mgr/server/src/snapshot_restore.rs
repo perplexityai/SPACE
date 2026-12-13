@@ -1903,6 +1903,7 @@ async fn restore_pull_metadata_from_uri_as_new_at_destination(
         },
         destination,
         None,
+        InPlaceArtifactPolicy::AllowDisk,
         || Ok(()),
     )
     .await
@@ -1933,6 +1934,7 @@ where
         latest,
         destination,
         expected_local_artifact_id,
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint,
         before_in_place_overwrite,
     )
     .await
@@ -2039,12 +2041,39 @@ pub(crate) fn validate_in_place_suspended_restore_metadata(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InPlaceArtifactPolicy {
+    AllowDisk,
+    RequireSuspendedCheckpoint,
+}
+
+/// Validates metadata for an in-place restore according to the operation policy.
+/// Suspended checkpoint restores reject `ArtifactKind::Disk` even when
+/// unpinned (preventing encrypted disk restores from removing
+/// `snapshot/snapshot.luks` and falling back to retained instance VM memory);
+/// restore-as-new retries allow disk artifacts while keeping the pin check.
+pub(crate) fn validate_in_place_restore_metadata(
+    meta: &crate::snapshot_upload::SnapshotMeta,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    policy: InPlaceArtifactPolicy,
+) -> Result<(), RestoreError> {
+    match policy {
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint => {
+            validate_in_place_suspended_restore_metadata(meta, expected_local_artifact_id)
+        }
+        InPlaceArtifactPolicy::AllowDisk => {
+            validate_suspended_restore_pin(meta, expected_local_artifact_id)
+        }
+    }
+}
+
 async fn restore_pull_metadata_from_source_for_identity<F>(
     sandbox_id: &str,
     expected_source_sandbox_id: &str,
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
     expected_local_artifact_id: Option<LocalArtifactId>,
+    in_place_artifact_policy: InPlaceArtifactPolicy,
     before_in_place_overwrite: F,
 ) -> Result<RestoreMetadataStaged, RestoreError>
 where
@@ -2190,7 +2219,11 @@ where
     let stripped_send_source = meta.rootfs_send_source_id.take().is_some();
     validate_restore_metadata_identity(&meta, sandbox_id, expected_source_sandbox_id)?;
     if scoped_metadata_dir.is_some() {
-        validate_in_place_suspended_restore_metadata(&meta, expected_local_artifact_id)?;
+        validate_in_place_restore_metadata(
+            &meta,
+            expected_local_artifact_id,
+            in_place_artifact_policy,
+        )?;
     } else {
         validate_suspended_restore_pin(&meta, expected_local_artifact_id)?;
     }
@@ -3023,6 +3056,27 @@ async fn run_staging_transfers(
     pull_results.into_iter().collect()
 }
 
+fn full_codec_artifact_destinations(
+    stage: &RestoreMetadataStaged,
+) -> Vec<(SnapshotArtifact, PathBuf)> {
+    let snapshot_dir = &stage.snapshot_dir;
+    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
+    let runtime_dir = runtime_staging_dir.as_deref().unwrap_or(snapshot_dir);
+    let include_runtime_state =
+        crate::snapshot_upload::artifact_kind_from_meta(&stage.meta) == ArtifactKind::Full;
+    full_codec_artifacts(include_runtime_state)
+        .into_iter()
+        .map(|(artifact, local_name)| {
+            let dest_dir = if artifact == SnapshotArtifact::Rootfs {
+                snapshot_dir
+            } else {
+                runtime_dir
+            };
+            (artifact, dest_dir.join(local_name))
+        })
+        .collect()
+}
+
 /// Restore-side staging for the historical rootfs codec. Full artifacts pull
 /// vmstate, memory, and rootfs; disk artifacts pull only rootfs. Both reflink
 /// the rootfs into the instance directory.
@@ -3036,26 +3090,16 @@ async fn stage_full_codec_artifacts(
     let sandbox_id = identity.sandbox_id;
     let config = &stage.config;
     let snapshot_dir = &stage.snapshot_dir;
-    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
-    let runtime_dir = runtime_staging_dir.as_deref().unwrap_or(snapshot_dir);
     let instance_rootfs = stage.instance_dir.join("rootfs.ext4");
     let instance_rootfs = instance_rootfs.as_path();
     let transfer_scope_id = stage.transfer_scope_id;
-    let include_runtime_state =
-        crate::snapshot_upload::artifact_kind_from_meta(&stage.meta) == ArtifactKind::Full;
-    let artifacts = full_codec_artifacts(include_runtime_state);
-    let pulls = artifacts
+    let pulls = full_codec_artifact_destinations(stage)
         .into_iter()
-        .map(|(artifact, local_name)| -> BoxFuture<'_, _> {
-            let dest_dir = if artifact == SnapshotArtifact::Rootfs {
-                snapshot_dir
-            } else {
-                runtime_dir
-            };
+        .map(|(artifact, dest_path)| -> BoxFuture<'_, _> {
             Box::pin(pull_artifact(
                 identity,
                 config,
-                dest_dir.join(local_name),
+                dest_path,
                 artifact,
                 transfer_scope_id,
             ))

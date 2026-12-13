@@ -2681,8 +2681,12 @@ fn validate_in_place_suspended_restore_metadata_rejects_unpinned_encrypted_disk(
     meta.artifact_kind = Some(ArtifactKind::Disk);
     meta.local_artifact_id = Some(LocalArtifactId::new());
 
-    let err = validate_in_place_suspended_restore_metadata(&meta, None)
-        .expect_err("unpinned in-place suspend restore must reject encrypted Disk metadata");
+    let err = validate_in_place_restore_metadata(
+        &meta,
+        None,
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint,
+    )
+    .expect_err("unpinned in-place suspend restore must reject encrypted Disk metadata");
     assert!(matches!(
         err,
         RestoreError::SuspendedRestoreArtifactUnsuitable {
@@ -2691,6 +2695,11 @@ fn validate_in_place_suspended_restore_metadata_rejects_unpinned_encrypted_disk(
         }
     ));
     assert!(err.is_artifact_pin_refusal());
+
+    // Interrupted disk restore-as-new retries also use the canonical in-place
+    // metadata path with AllowDisk; they must remain allowed when unpinned.
+    validate_in_place_restore_metadata(&meta, None, InPlaceArtifactPolicy::AllowDisk)
+        .expect("in-place restore-as-new retry must still allow Disk metadata");
 }
 
 #[tokio::test]
@@ -2710,23 +2719,6 @@ async fn in_place_restage_keeps_runtime_files_outside_canonical_snapshot_until_p
     std::fs::write(canonical_snapshot.join("memory"), b"memory-A").unwrap();
     std::fs::write(canonical_snapshot.join("snapshot.json"), b"{\"a\":1}").unwrap();
 
-    // Mid-restage: canonical runtime files are cleared and B's files land only
-    // in the hidden staging directory. If sbx-mgr is killed here and rolled
-    // back to a base worker, canonical snapshot/ has no vmstate/memory to adopt.
-    remove_stale_checkpoint_runtime_files(&canonical_snapshot)
-        .await
-        .unwrap();
-    std::fs::write(staging_snapshot.join("snapshot.json"), b"{\"b\":2}").unwrap();
-    std::fs::write(staging_snapshot.join("memory"), b"memory-B").unwrap();
-    std::fs::write(staging_snapshot.join("vmstate"), b"vmstate-B").unwrap();
-
-    assert!(!canonical_snapshot.join("vmstate").exists());
-    assert!(!canonical_snapshot.join("memory").exists());
-    assert!(!canonical_snapshot.join("snapshot.luks").exists());
-    assert!(!canonical_snapshot.join("cow.luks").exists());
-
-    // Publication moves B's runtime files and sidecar into canonical snapshot/
-    // only after rootfs preparation completes, then removes the staging root.
     let stage = RestoreMetadataStaged {
         sandbox_dir,
         snapshot_dir: canonical_snapshot.clone(),
@@ -2740,6 +2732,42 @@ async fn in_place_restage_keeps_runtime_files_outside_canonical_snapshot_until_p
         filesystem_scope_id: None,
         in_place_runtime_staging_root: Some(staging_root.clone()),
     };
+
+    // Mid-restage: canonical runtime files are cleared and production full-codec
+    // staging destinations route B's runtime files into the hidden staging dir
+    // while rootfs.ext4 targets canonical snapshot/. If sbx-mgr is killed here
+    // and rolled back to a base worker, canonical snapshot/ has no vmstate/memory.
+    remove_stale_checkpoint_runtime_files(&canonical_snapshot)
+        .await
+        .unwrap();
+    std::fs::write(staging_snapshot.join("snapshot.json"), b"{\"b\":2}").unwrap();
+    let destinations = full_codec_artifact_destinations(&stage);
+    for (artifact, dest_path) in &destinations {
+        let payload = match artifact {
+            SnapshotArtifact::VmState => {
+                assert_eq!(dest_path, &staging_snapshot.join("vmstate"));
+                b"vmstate-B".as_slice()
+            }
+            SnapshotArtifact::Memory => {
+                assert_eq!(dest_path, &staging_snapshot.join("memory"));
+                b"memory-B".as_slice()
+            }
+            SnapshotArtifact::Rootfs => {
+                assert_eq!(dest_path, &canonical_snapshot.join("rootfs.ext4"));
+                b"rootfs-B".as_slice()
+            }
+            other => panic!("unexpected full-codec artifact: {other:?}"),
+        };
+        std::fs::write(dest_path, payload).unwrap();
+    }
+
+    assert!(!canonical_snapshot.join("vmstate").exists());
+    assert!(!canonical_snapshot.join("memory").exists());
+    assert!(!canonical_snapshot.join("snapshot.luks").exists());
+    assert!(!canonical_snapshot.join("cow.luks").exists());
+
+    // Publication moves B's runtime files and sidecar into canonical snapshot/
+    // only after rootfs preparation completes, then removes the staging root.
     publish_in_place_runtime_staging(&stage).await.unwrap();
 
     assert_eq!(
