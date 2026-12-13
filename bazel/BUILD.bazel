@@ -13,6 +13,7 @@ load(
     "MAIN_CI_BUNDLE_IMAGES",
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
+load("//bazel:pytest.bzl", "space_py_test")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -34,6 +35,7 @@ exports_files([
     "requirements_test.txt",
     "rust_suites.bzl",
     "verify_kind_artifacts.py",
+    "verify_oci_image.py",
     "verify_suite_parity.py",
 ])
 
@@ -78,6 +80,30 @@ py_binary(
     name = "guest_update_catalog",
     srcs = ["guest_update_catalog.py"],
     visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "verify_oci_image",
+    srcs = ["verify_oci_image.py"],
+    main = "verify_oci_image.py",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+space_py_test(
+    name = "verify_oci_image_test",
+    size = "small",
+    srcs = [
+        "verify_oci_image.py",
+        "verify_oci_image_test.py",
+    ],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 _WINDOWS_GUEST_TARGETS = [

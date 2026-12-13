@@ -21,7 +21,7 @@ env:
 jobs:
   main-artifacts:
     name: Bazel shadow Main CI artifacts
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
     # Non-blocking during the Bazel shadow CI rollout while verifying stamped
     # Main CI artifact parity (`--config=release`); remove once Bazel replaces
@@ -37,7 +37,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel test --config=ci --config=release --build_tests_only=false --test_output=errors \
+          # Clippy and rustfmt aspects are already enforced by Bazel Rust Static CI
+          # and Bazel Shadow CI; disable them here so stamped OCI image builds do
+          # not configure redundant aspect applications across every Rust binary.
+          bazel test --config=ci --config=release \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --build_tests_only=false --test_output=errors \
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test
