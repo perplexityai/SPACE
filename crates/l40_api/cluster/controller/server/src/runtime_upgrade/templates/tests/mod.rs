@@ -420,8 +420,14 @@ impl Fixture {
 
     /// Ticks until every dispatch has finished.
     async fn tick(&self, reconciler: &Reconciler) {
-        reconciler.tick().await;
+        let _ = self.tick_report(reconciler).await;
+    }
+
+    /// Ticks until every dispatch has finished and returns the tick report.
+    async fn tick_report(&self, reconciler: &Reconciler) -> super::super::TickReport {
+        let report = reconciler.tick().await;
         reconciler.settle().await;
+        report
     }
 }
 
@@ -728,6 +734,152 @@ async fn a_paused_campaign_stays_paused() -> TestResult {
     }
     assert_eq!(fixture.phase(campaign).await?, "paused");
     assert_eq!(fixture.counts(campaign).await?, before);
+    Ok(())
+}
+
+/// A rolling template campaign twins releases newest `version_created_at` first.
+#[tokio::test(flavor = "multi_thread")]
+async fn rolling_campaign_twins_newest_version_created_at_first() -> TestResult {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    fixture.template("app").await?;
+    let (r1, h1) = fixture.release("app", 1, None).await?;
+    let (r2, h2) = fixture.release("app", 2, None).await?;
+    let (r3, h3) = fixture.release("app", 3, None).await?;
+    // Make r2 newest, r1 middle, r3 oldest (deliberately out of UUID order).
+    for (id, secs_ago) in [(r2, 10.0_f64), (r1, 100.0), (r3, 200.0)] {
+        sqlx::query(
+            "UPDATE template_releases
+             SET created_at = now() - make_interval(secs => $2)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(secs_ago)
+        .execute(fixture.pool())
+        .await?;
+    }
+    fixture.set_default(fixture.e1).await?;
+    let campaign = fixture.campaign(CampaignPhase::Rolling, 1).await?;
+    let reconciler = fixture.reconciler();
+
+    // Tick 1 twins only r2 (newest).
+    fixture.tick(&reconciler).await;
+    assert!(fixture.twin("app", &h2).await?.is_some());
+    assert!(fixture.twin("app", &h1).await?.is_none());
+    assert!(fixture.twin("app", &h3).await?.is_none());
+
+    // Tick 2 twins r1 (second newest).
+    fixture.tick(&reconciler).await;
+    assert!(fixture.twin("app", &h1).await?.is_some());
+    assert!(fixture.twin("app", &h3).await?.is_none());
+
+    // Tick 3 twins r3 (oldest).
+    fixture.tick(&reconciler).await;
+    assert!(fixture.twin("app", &h3).await?.is_some());
+    assert_eq!(fixture.counts(campaign).await?.done, 3);
+    Ok(())
+}
+
+/// Resumed and re-created template campaigns fast-complete or skip already-twinned
+/// releases without consuming wave slots or burning reconciler ticks.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_and_recreated_campaigns_skip_already_twinned_without_burning_ticks() -> TestResult
+{
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    fixture.template("svc").await?;
+    let mut all = Vec::new();
+    for byte in 1..=4u8 {
+        all.push(fixture.release("svc", byte, None).await?);
+    }
+    fixture.set_default(fixture.e1).await?;
+
+    // 1. Resumed rolling campaign: run 1 tick (twins 1 release so done == 1),
+    //    pause, pre-twin 2 of the remaining 3 pending releases into E1, then
+    //    resume with per_cluster = 1.
+    let resumed = fixture.campaign(CampaignPhase::Rolling, 1).await?;
+    let reconciler = fixture.reconciler();
+    let tick1 = fixture.tick_report(&reconciler).await;
+    assert_eq!(tick1.leased, 1);
+    assert_eq!(fixture.counts(resumed).await?.done, 1);
+    store::pause_campaign(
+        &Db::from(fixture.pool().clone()),
+        resumed,
+        &PhaseChange::default(),
+    )
+    .await?;
+    let driver = fixture.driver();
+    let helper = Campaign {
+        id: resumed,
+        from: fixture.e0,
+        to: fixture.e1,
+        kind: CampaignKind::Templates,
+        phase: CampaignPhase::Rolling,
+        max_in_flight_per_node: 1,
+        max_in_flight_per_cluster: 1,
+        failure_budget: 1,
+        include_running: false,
+        generation: 0,
+    };
+    // Pre-twin the 2 oldest pending releases (all[0], all[1]); leave all[2] untwinned
+    // (all[3] was the newest and already twinned on tick 1).
+    for (id, _) in &all[..2] {
+        assert!(matches!(
+            driver.move_release(&helper, *id).await,
+            Ok(Moved::Done)
+        ));
+    }
+    store::resume_campaign(
+        &Db::from(fixture.pool().clone()),
+        resumed,
+        &PhaseChange::default(),
+        false,
+    )
+    .await?;
+    // One single tick fast-completes the 2 already-twinned pending items AND
+    // leases & twins all[2] immediately!
+    let report = fixture.tick_report(&reconciler).await;
+    assert_eq!(
+        report.leased, 1,
+        "only the 1 untwinned release took a wave slot"
+    );
+    assert!(fixture.twin("svc", &all[2].1).await?.is_some());
+    assert_eq!(fixture.counts(resumed).await?.done, 4);
+    for (id, _) in &all[..2] {
+        let item = store::test_support::item(fixture.pool(), resumed, *id)
+            .await?
+            .expect("item exists");
+        assert_eq!((item.phase.as_str(), item.attempts), ("done", 0));
+    }
+    // Next tick completes the drained resumed campaign.
+    fixture.tick(&reconciler).await;
+    assert_eq!(fixture.phase(resumed).await?, "completed");
+
+    // 2. Re-created campaign when ALL 4 releases are already twinned: completes
+    //    on tick 1 without inserting or leasing any item (even in canary mode).
+    let recreated_done = fixture.campaign(CampaignPhase::Canary, 1).await?;
+    let report = fixture.tick_report(&reconciler).await;
+    assert_eq!((report.inserted, report.leased), (0, 0));
+    assert_eq!(fixture.phase(recreated_done).await?, "completed");
+
+    // 3. Re-created canary campaign with 4 already-twinned + 1 new untwinned:
+    //    tick 1 skips the 4 already-twinned releases and immediately twins the 1
+    //    untwinned release as the canary.
+    let (r5, h5) = fixture.release("svc", 5, None).await?;
+    let recreated_canary = fixture.campaign(CampaignPhase::Canary, 1).await?;
+    let report = fixture.tick_report(&reconciler).await;
+    assert_eq!((report.inserted, report.leased), (1, 1));
+    assert!(fixture.twin("svc", &h5).await?.is_some());
+    assert_eq!(
+        fixture.counts(recreated_canary).await?,
+        ItemCounts {
+            done: 1,
+            ..ItemCounts::default()
+        }
+    );
+    let _ = r5;
     Ok(())
 }
 
