@@ -8,11 +8,17 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
+  packages: read
+
+env:
+  # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
+  # ungated on PRs/forks so runs pull cached RBE artifacts without write access.
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
   diff-gate:
@@ -45,18 +51,25 @@ jobs:
     # smoke target proves parity with main-ci.yml's guest_kernel job.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-      # ungated on this shadow workflow so runs pull cached RBE artifacts without write access.
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-      BB_READ_ONLY: "1"
-      BAZEL_REMOTE_EXEC: "1"
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-buildbuddy
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if ! printf '%s' "$GHCR_TOKEN" |
+            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
+          fi
 
       - name: Run guest-kernel unit and shadow smoke tests
         env:

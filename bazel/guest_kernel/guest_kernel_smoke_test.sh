@@ -13,6 +13,10 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
   { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
 # --- end runfiles.bash initialization v3 ---
 
+# Keep host PATH out of Bazel's remote cache key (`env_inherit`), while still
+# finding standard Linux and macOS/Homebrew Docker/GNU tools when executed.
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:/usr/local/bin:/opt/homebrew/bin"
+
 hash_file="$(rlocation "${INPUT_HASH_RLOCATION:?INPUT_HASH_RLOCATION must be set}")"
 if [[ ! -f "${hash_file}" ]]; then
   echo "ERROR: input_hash file not found at ${hash_file}" >&2
