@@ -567,7 +567,14 @@ http_archive(
     build_file_content = """
 filegroup(
     name = "dist",
-    srcs = glob(["aws/dist/**"]),
+    srcs = glob(
+        ["aws/dist/**"],
+        exclude = [
+            "aws/dist/awscli/examples/**",
+            "aws/dist/awscli/topics/**",
+            "aws/dist/aws_completer",
+        ],
+    ),
     visibility = ["//visibility:public"],
 )
 """,
