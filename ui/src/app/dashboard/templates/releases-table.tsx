@@ -1,7 +1,5 @@
-'use client';
-
 import { useMemo } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Button, Input, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import { DeleteOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';

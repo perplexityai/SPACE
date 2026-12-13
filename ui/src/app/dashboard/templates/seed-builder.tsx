@@ -1,7 +1,5 @@
-'use client';
-
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, App, Button, Modal, Select, Space, Typography } from 'antd';
 import { adminApi } from '@/lib/api';
 import { idempotencyKey, postPublicOperation } from '@/lib/public-api';

@@ -1,7 +1,5 @@
-'use client';
-
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
 import {

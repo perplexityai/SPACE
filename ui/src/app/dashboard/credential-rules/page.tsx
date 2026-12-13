@@ -1,7 +1,5 @@
-'use client';
-
 import { useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import {
   Alert,
   Card,

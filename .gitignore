@@ -1,7 +1,7 @@
 /target/
 /ui/node_modules/
 /docs/api/node_modules/
-/ui/.next/
+/ui/dist/
 /ui/tsconfig.tsbuildinfo
 # Claude Code per-session runtime state (NOT shared project config in
 # .claude/settings.json, .claude/agents/, .claude/commands/, etc.).

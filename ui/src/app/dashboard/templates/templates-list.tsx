@@ -1,7 +1,5 @@
-'use client';
-
 import { useMemo } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Button, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography, theme } from 'antd';
 import { CheckCircleFilled, ClockCircleOutlined, DeleteOutlined, SyncOutlined } from '@ant-design/icons';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';

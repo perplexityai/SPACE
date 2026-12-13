@@ -1,11 +1,9 @@
-'use client';
-
 import { useEffect, useId, useRef, useState } from 'react';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { Cluster, Organization } from '@/lib/types';
 import { isManagingOrgAdmin } from '@/lib/userRoles';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Table, Button, Form, Input, Select, Typography, Space, Popconfirm, Modal, App, Tag } from 'antd';
 import { PlusOutlined, DeleteOutlined, ClusterOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';

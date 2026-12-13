@@ -1,5 +1,3 @@
-'use client';
-
 import { useEffect, useRef, useState } from 'react';
 
 const normalized = (search: string) => new URLSearchParams(search).toString();

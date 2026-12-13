@@ -1,10 +1,8 @@
-'use client';
-
 // Cards built from the admin debug route and the operations log: where the
 // sandbox runs and ran, what happened to it, and what it was given.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Card, Descriptions, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import {
   ClusterOutlined,

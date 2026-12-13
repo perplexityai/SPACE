@@ -1,8 +1,5 @@
-'use client';
-
 import { useEffect, useRef, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
-import Link from 'next/link';
+import { Link, useLocation, useParams } from 'wouter';
 import { adminApi } from '@/lib/api';
 import { loadFailureFrom, type LoadFailure } from '@/lib/load-failure';
 import LoadFailureResult from '@/components/load-failure-result';
@@ -30,7 +27,7 @@ const LOOSE_EMAIL = /^[^@\s]+@[^@\s]+$/;
 
 export default function UserDetailPage() {
   const { message, modal } = App.useApp();
-  const router = useRouter();
+  const [, setLocation] = useLocation();
   const { id } = useParams<{ id: string }>();
   const { user: currentUser, cluster, authMode } = useAuth();
   const [user, setUser] = useState<AdminUser | null>(null);
@@ -179,7 +176,7 @@ export default function UserDetailPage() {
     try {
       await adminApi.delete(`/v1/users/${user.id}`);
       message.success('User deleted');
-      router.push('/dashboard/users');
+      setLocation('/dashboard/users');
     } catch (err: unknown) {
       message.error(userDeleteFailureMessage(err));
     }
