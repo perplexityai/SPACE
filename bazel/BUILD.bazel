@@ -353,6 +353,25 @@ alias(
 )
 
 alias(
+    name = "grpcurl_bin",
+    actual = select({
+        ":linux_x86_64": "@grpcurl_linux_x86_64//:grpcurl",
+        ":linux_aarch64": "@grpcurl_linux_arm64//:grpcurl",
+        ":darwin_arm64": "@grpcurl_osx_arm64//:grpcurl",
+        ":darwin_x86_64": "@grpcurl_osx_x86_64//:grpcurl",
+        "//conditions:default": "@grpcurl_linux_x86_64//:grpcurl",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
     name = "cargo_vet_bin",
     actual = select({
         ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",

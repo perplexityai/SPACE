@@ -776,10 +776,9 @@ oci_image(
 
 pkg_tar(
     name = "kind_seed_publish_grpcurl_layer",
-    srcs = ["@grpcurl_linux_x86_64//:grpcurl"],
+    srcs = ["//bazel:grpcurl_bin"],
     mode = "0755",
     package_dir = "/usr/local/bin",
-    target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
 pkg_tar(
@@ -787,7 +786,6 @@ pkg_tar(
     srcs = ["//:proto_inputs"],
     package_dir = "/opt/space/proto",
     strip_prefix = "/proto",
-    target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
 pkg_tar(
@@ -798,7 +796,6 @@ pkg_tar(
     ],
     mode = "0755",
     package_dir = "/opt/space/bin",
-    target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
 expand_template(
@@ -983,6 +980,11 @@ _py_test(
     ] + select({
         "@platforms//cpu:aarch64": ["arm64"],
         "@platforms//cpu:x86_64": ["amd64"],
+    }) + [
+        "--rust-build",
+    ] + select({
+        "//bazel:kind_test_hooks_enabled": ["test-hooks"],
+        "//conditions:default": ["release"],
     }),
     data = [":kind_rust_artifacts_image"],
     main = "//bazel:verify_kind_artifacts.py",

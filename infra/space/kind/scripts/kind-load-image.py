@@ -39,6 +39,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -134,7 +135,10 @@ def resolve(ref: str) -> tuple[str, str]:
     return image["Id"], config
 
 
-def content_ref(image: str, config: str) -> str:
+def content_ref(image: str, config: str, tag_salt: str = "") -> str:
+    if tag_salt:
+        salted = hashlib.sha256(f"{hex_digest(config)}:{tag_salt}".encode("utf-8")).hexdigest()
+        return f"{image}:tilt-{salted[:16]}"
     return f"{image}:tilt-{hex_digest(config)[:16]}"
 
 
@@ -307,6 +311,11 @@ def load(args: argparse.Namespace) -> int:
     tar_path: Path | None = None
     source_tag = ""
     build_label = args.build_ref or ""
+    tag_salt = ""
+    if args.tag_salt_file:
+        tag_salt = Path(args.tag_salt_file).read_text(encoding="utf-8").strip()
+        if not tag_salt:
+            raise SystemExit(f"kind-load: tag salt file {args.tag_salt_file} is empty")
     if args.tarball_manifest:
         manifest = json.loads(Path(args.tarball_manifest).read_text(encoding="utf-8"))
         tar_entry = manifest.get(args.image)
@@ -316,11 +325,11 @@ def load(args: argparse.Namespace) -> int:
             )
         tar_path = Path(tar_entry)
         source_tag, config = resolve_tarball(tar_path, args.image)
-        ref = content_ref(args.image, config)
+        ref = content_ref(args.image, config, tag_salt=tag_salt)
         build_label = f"tarball:{tar_path.name}"
     else:
         image_id, config = resolve(args.build_ref)
-        ref = content_ref(args.image, config)
+        ref = content_ref(args.image, config, tag_salt=tag_salt)
         run(["docker", "tag", image_id, ref])
     nodes = kind_nodes(args.cluster)
     constraints = placement()
@@ -375,6 +384,11 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON map of image name to Docker-save tarball path for direct ctr import",
     )
     parser.add_argument("--ref-file", required=True, help="where Tilt reads the reference to deploy")
+    parser.add_argument(
+        "--tag-salt-file",
+        default="",
+        help="optional file whose trimmed content is mixed into the :tilt-<hash> tag",
+    )
     args = parser.parse_args(argv)
     try:
         return load(args)

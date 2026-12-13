@@ -318,7 +318,7 @@ _KIND_TEST_HOOKS_EXTRA_FEATURES = {
 }
 
 _KIND_TEST_HOOKS_EXTRA_DEPS = {
-    ("crates/l40_api/node/ctl/server", "lib"): ["@crates//:libc-0.2.189"],
+    ("crates/l40_api/node/ctl/server", "lib"): ["@crates//:libc"],
 }
 
 def _with_kind_test_hooks(name, kwargs):
@@ -374,9 +374,18 @@ _TEST_HOOKS_DEP_REWRITES = {
     "//crates/l40_api/rpc/auth:lib": "//crates/l40_api/rpc/auth:lib_test_hooks",
 }
 
-def _with_test_hooks_deps(kwargs):
+def _with_test_hooks_deps(kwargs, strict = False):
     deps = kwargs.get("deps")
+    if deps == None:
+        return kwargs
     if type(deps) != "list":
+        # Starlark select() values are opaque in legacy macros and cannot be
+        # element-wise rewritten. Fail loudly when generating a `:lib_test_hooks`
+        # variant (where skipping would silently drop test-hooks), while letting
+        # `space_rust_test` targets with OS-conditional deps (e.g. jemallocator)
+        # pass through unchanged.
+        if strict:
+            fail("_with_test_hooks_deps requires a plain list for deps (select() is not supported); got {}".format(type(deps)))
         return kwargs
     changed = False
     new_deps = []
@@ -413,7 +422,12 @@ def space_rust_library(name, **kwargs):
             **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
         )
     if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
-        _space_rust_library(name = "lib_test_hooks", **_with_test_hooks_deps(linted))
+        test_hooks_kwargs = dict(_with_test_hooks_deps(linted, strict = True))
+        tags = list(test_hooks_kwargs.get("tags") or [])
+        if "manual" not in tags:
+            tags.append("manual")
+        test_hooks_kwargs["tags"] = tags
+        _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()

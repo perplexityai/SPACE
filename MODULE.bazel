@@ -587,6 +587,36 @@ exports_files(["grpcurl"], visibility = ["//visibility:public"])
 )
 
 http_archive(
+    name = "grpcurl_linux_arm64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "grpcurl_osx_x86_64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "246a6669e58c282dcaf0e9dcb06dd1c8681833d59df24eb83d3123ec64c2d2e5",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "grpcurl_osx_arm64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "d8391485e99a728a3a4e82af3fd621f9fdea0c417a74e5122803ad20b207b623",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_arm64.tar.gz"],
+)
+
+http_archive(
     name = "e2fsprogs_src",
     build_file_content = """
 filegroup(

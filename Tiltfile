@@ -284,12 +284,13 @@ update_settings(max_parallel_updates = MAX_PARALLEL_UPDATES)
 # build tags $SPACE_BUILD_REF, `<name>:tilt-build-<time>-<nonce>`.
 IMAGE_BUILDS = []
 
-def space_image(ref, command, deps, prebuilt_tarball = False):
+def space_image(ref, command, deps, prebuilt_tarball = False, tag_salt_file = ""):
     IMAGE_BUILDS.append({
         "ref": ref,
         "command": command,
         "deps": deps,
         "prebuilt_tarball": prebuilt_tarball,
+        "tag_salt_file": tag_salt_file,
     })
 
 # Optional Bazel-native mode: when SPACE_KIND_PREBUILT_SERVICE_IMAGES=1, the
@@ -306,7 +307,12 @@ def space_image(ref, command, deps, prebuilt_tarball = False):
 PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") == "1"
 PREBUILT_TARBALLS_MANIFEST = os.getenv("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST", "")
 PREBUILT_TARBALLS = (
-    decode_json(read_file(PREBUILT_TARBALLS_MANIFEST))
+    decode_json(local([
+        "python3",
+        "-c",
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); print(p.read_text() if p.is_file() else '{}')",
+        PREBUILT_TARBALLS_MANIFEST,
+    ], quiet = True))
     if PREBUILT_SERVICE_IMAGES and PREBUILT_TARBALLS_MANIFEST else {}
 )
 PREBUILT_WORKER_TARBALL = PREBUILT_SERVICE_IMAGES and "space-worker" in PREBUILT_TARBALLS
@@ -457,13 +463,24 @@ def seed_image_build(command):
 
 SEED_PUBLISH_PREBUILT = "space-seed-publish" in PREBUILT_TARBALLS
 SEED_INFRA_HOST_PATH = "/var/lib/space-seed"
+SEED_STAGE_GENERATION_FILE = "{}/image-refs/{}/space-seed-publish.generation".format(
+    os.getenv("SPACE_TILT_STATE_DIR", "") or os.getenv("HOME", "") + "/.space-devbox/kind", KIND_CLUSTER)
+SEED_STAGE_CMD = (
+    'SPACE_SEED_OUTPUT_DIR="$seed_dir" KIND_CLUSTER={} SPACE_SEED_INFRA_HOST_PATH={} ' +
+    'SPACE_SEED_GENERATION_FILE="{}" bash infra/space/kind/scripts/stage-seed-on-infra.sh'
+).format(KIND_CLUSTER, SEED_INFRA_HOST_PATH, SEED_STAGE_GENERATION_FILE)
 
 # Weakened Safeguards Are Justified: pure helper image carries no Rust binaries
 # or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
 space_image(
     ref = "space-seed-publish:local",
     command = (
-        prebuilt_import_cmd("space-seed-publish")
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            SEED_STAGE_CMD,
+            prebuilt_import_cmd("space-seed-publish"),
+        ])
         if SEED_PUBLISH_PREBUILT else
         " && ".join([
             BUILD_INPUTS_SNAPSHOT,
@@ -475,6 +492,7 @@ space_image(
     ),
     deps = SEED_IMAGE_DEPS,
     prebuilt_tarball = SEED_PUBLISH_PREBUILT,
+    tag_salt_file = SEED_STAGE_GENERATION_FILE if SEED_PUBLISH_PREBUILT else "",
 )
 
 # Kind-only: the STS bridge fixture the credential-manager authority's storage
@@ -763,8 +781,7 @@ local_resource(
         " && ".join([
             RUST_ARTIFACT_BUILD,
             SEED_BUILD,
-            'SPACE_SEED_OUTPUT_DIR="$seed_dir" KIND_CLUSTER={} SPACE_SEED_INFRA_HOST_PATH={} bash infra/space/kind/scripts/stage-seed-on-infra.sh'.format(
-                KIND_CLUSTER, SEED_INFRA_HOST_PATH),
+            SEED_STAGE_CMD,
         ])
         if SEED_PUBLISH_PREBUILT else
         " && ".join([
@@ -1164,6 +1181,8 @@ for image in IMAGE_BUILDS:
             "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
             "--build-ref \"$SPACE_BUILD_REF\" --ref-file '{}'"
         ).format(KIND_CLUSTER, name, ref_file)
+    if image.get("tag_salt_file"):
+        load_cmd += " --tag-salt-file '{}'".format(image["tag_salt_file"])
     custom_build(
         ref = image["ref"],
         command = " && ".join([
