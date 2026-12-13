@@ -122,6 +122,51 @@ and Bazel CI workflows in SPACE.
 - **Module upgrades**: When upgrading Bazel, rulesets, or BCR modules, drop
   patches fixed upstream and verify any remaining patches still apply cleanly.
 
+## CI Performance and Cache-Correctness Rules
+
+- **Opt out of monolithic `repo-cache` on lightweight/static lanes**: Do not
+  attach the ~4 GB `bazel-repo-contents-cache` archive to every shadow workflow.
+  Pass `repo-cache: "false"` to `./.github/actions/setup-buildbuddy` on static,
+  vetting, and RBE-only lanes where downloading and restoring the tarball on
+  4-core runners costs more than fetching needed repo rules; keep `repo-cache`
+  only where local builds genuinely need it, and preserve
+  `BAZEL_REPO_CONTENTS_CACHE` across `sudo` whenever a job runs Bazel via
+  `sudo`.
+- **Opt out of global lint aspects on non-lint jobs and preserve Skyframe**:
+  Because `clippy_checks` and `rustfmt_checks` are enabled via `common`
+  aspects, pass `--output_groups=-clippy_checks,-rustfmt_checks` on non-lint
+  jobs (with an inline note that `bazel-rust-static-ci.yml` enforces them). In
+  `rust-clippy`, keep consecutive invocations on the exact same flags
+  (`--config=ci --config=clippy`)—building `//crates/...` (including
+  `rust_test` targets) and `//bazel:windows_guest_clippy` before running
+  `bazel test --test_tag_filters=repo-structure //bazel:repo_structure_test`—so
+  Skyframe's analysis cache is reused without flag-mismatch invalidations.
+- **Keep compilation remote for host-only / privileged Rust tests**: Keep
+  `Rustc`/`Clippy`/`Rustfmt` actions on RBE (via
+  `--modify_execution_info=^(Rustc|Clippy|Rustfmt)$=-no-remote-exec` and
+  local `TestRunner` execution, rather than forcing local compilation), align
+  RBE cache keys with `--config=ci`, and avoid `--build_tests_only=false` when
+  filtering with `--test_tag_filters`.
+- **Verify OCI images directly from `oci_image` layouts**: Use
+  `space_oci_image_test` (`bazel/verify_oci_image.py`) against `oci_image`
+  layouts rather than assembling multi-GB `OCITarball` archives or loading
+  tarballs into a Docker daemon in CI. Layer replay must match OCI spec
+  semantics: a directory header replaces a lower-layer symlink, whereas child
+  paths without a directory header traverse parent symlinks.
+- **Hash permission/metadata dependencies on remote-cached actions**: Any
+  remote-cached action whose output depends on file permissions (`chmod`) or
+  host metadata must include those attributes in its action inputs (or mark
+  host-probing actions local `no-cache`/`no-remote` when probing host-side
+  attributes).
+- **Overlap Kind/Firecracker setup with builds and calibrate shard weights**:
+  For smoke matrix jobs, pre-install observability (`--observability`) during
+  background cluster pre-creation so Helm/image setup overlaps with Bazel
+  builds, and keep `space_smoke/sharding.py` duration hints calibrated to
+  measured multi-run medians.
+- **Separate `queue_wait` from `active_runtime` when benchmarking**: Always
+  split GitHub Actions concurrency/runner `queue_wait` from `active_runtime` so
+  queueing delays do not skew before/after CI comparisons.
+
 ## Common commands
 
 ```bash
