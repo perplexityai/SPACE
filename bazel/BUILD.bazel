@@ -2,6 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
@@ -286,6 +287,20 @@ py_test(
 # ---------------------------------------------------------------------------
 # Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
 # ---------------------------------------------------------------------------
+
+# Build setting for Kind test-hooks Rust builds (`--config=kind-test-hooks`).
+# Default is False so normal and release builds never compile test-only hooks.
+bool_flag(
+    name = "kind_test_hooks",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "kind_test_hooks_enabled",
+    flag_values = {":kind_test_hooks": "true"},
+    visibility = ["//visibility:public"],
+)
 
 config_setting(
     name = "linux_x86_64",

@@ -582,17 +582,32 @@ pkg_tar(
     package_dir = "/artifacts/etc",
 )
 
+expand_template(
+    name = "kind_rust_artifacts_image_labels",
+    out = "kind_rust_artifacts_image.labels",
+    substitutions = select({
+        "//bazel:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+        },
+    }),
+    template = [
+        "org.opencontainers.image.title=space-rust-build-kind",
+        "org.opencontainers.image.description=SPACE Rust build artifacts for the local kind stack: the union of every production artifact set from one build.",
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
+        "",
+    ],
+)
+
 oci_image(
     name = "kind_rust_artifacts_image",
     architecture = select({
         "@platforms//cpu:aarch64": "arm64",
         "@platforms//cpu:x86_64": "amd64",
     }),
-    labels = {
-        "org.opencontainers.image.description": "SPACE Rust build artifacts for the local kind stack: the union of every production artifact set from one build.",
-        "org.opencontainers.image.title": "space-rust-build-kind",
-        "space.pplx.net/kind-rust-build": "release",
-    },
+    labels = ":kind_rust_artifacts_image_labels",
     os = "linux",
     target_compatible_with = ["@platforms//os:linux"],
     tars = [
@@ -618,7 +633,7 @@ filegroup(
 )
 
 # ---------------------------------------------------------------------------
-# Kind-ready OCI service images (`:local` tags with `kind-rust-build=release`)
+# Kind-ready OCI service images (`:local` tags with `kind-rust-build`)
 # ---------------------------------------------------------------------------
 
 pkg_tar(
@@ -632,17 +647,31 @@ expand_template(
     name = "kind_key_broker_image_labels",
     out = "kind_key_broker_image.labels",
     stamp = -1,
-    stamp_substitutions = {
-        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
-    },
-    substitutions = {
-        "{STABLE_GIT_SHA}": "unknown",
-    },
+    stamp_substitutions = select({
+        "//bazel:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+    }),
+    substitutions = select({
+        "//bazel:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+    }),
     template = [
         "org.opencontainers.image.title=space-kind-key-broker",
         "org.opencontainers.image.description=Local-only SPACE intermediate-key broker fixture for the kind stack.",
         "org.opencontainers.image.revision={STABLE_GIT_SHA}",
-        "space.pplx.net/kind-rust-build=release",
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
         "",
     ],
 )
@@ -745,13 +774,90 @@ oci_image(
     visibility = ["//visibility:public"],
 )
 
+pkg_tar(
+    name = "kind_seed_publish_grpcurl_layer",
+    srcs = ["@grpcurl_linux_x86_64//:grpcurl"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+pkg_tar(
+    name = "kind_seed_publish_proto_layer",
+    srcs = ["//:proto_inputs"],
+    package_dir = "/opt/space/proto",
+    strip_prefix = "/proto",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+pkg_tar(
+    name = "kind_seed_publish_scripts_layer",
+    srcs = [
+        "//:infra/space/kind/scripts/seed-publish-entry.sh",
+        "//scripts:lib/manifest_execution_to_proto.py",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+expand_template(
+    name = "kind_seed_publish_image_labels",
+    out = "kind_seed_publish_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-seed-publish",
+        "org.opencontainers.image.description=SPACE local kind seed template publisher (S3 upload + ClusterApi release registration).",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_seed_publish_image",
+    base = "@oci_python_3_14_slim",
+    entrypoint = ["/opt/space/bin/seed-publish-entry.sh"],
+    labels = ":kind_seed_publish_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":etc_build_git_sha_layer",
+        "//bazel/worker:aws_cli_layer",
+        ":kind_seed_publish_grpcurl_layer",
+        ":kind_seed_publish_proto_layer",
+        ":kind_seed_publish_scripts_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+expand_template(
+    name = "kind_service_image_rust_build_label",
+    out = "kind_service_image_rust_build.labels",
+    substitutions = select({
+        "//bazel:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+        },
+    }),
+    template = [
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
+        "",
+    ],
+)
+
 [
     oci_image(
         name = "kind_" + svc + "_image",
         base = ":" + svc + "_image",
-        labels = {
-            "space.pplx.net/kind-rust-build": "release",
-        },
+        labels = ":kind_service_image_rust_build_label",
         target_compatible_with = _LINUX_AMD64_ONLY,
         visibility = ["//visibility:public"],
     )
@@ -787,8 +893,18 @@ oci_image(
         ("key_broker", "space-kind-key-broker:local"),
         ("sts_bridge", "space-kind-sts-bridge:local"),
         ("fake_ec2", "space-kind-fake-ec2:local"),
+        ("seed_publish", "space-seed-publish:local"),
     ]
 ]
+
+container_structure_test(
+    name = "kind_seed_publish_image_test",
+    timeout = "moderate",
+    configs = ["kind_seed_publish_image_test.yaml"],
+    driver = "tar",
+    image = ":kind_seed_publish_tarball",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
 
 filegroup(
     name = "kind_service_image_tarballs",
@@ -798,6 +914,7 @@ filegroup(
         ":kind_data_plane_tarball",
         ":kind_fake_ec2_tarball",
         ":kind_key_broker_tarball",
+        ":kind_seed_publish_tarball",
         ":kind_sts_bridge_tarball",
         ":kind_worker_tarball",
         "//crates/l50_app/spaced/guest/cli:spaced",
@@ -806,6 +923,30 @@ filegroup(
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
+
+_KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE = """
+set -euo pipefail
+sha() {{ $(COREUTILS_BIN) sha256sum "$$1" | $(COREUTILS_BIN) cut -d ' ' -f1; }}
+cat > $@ <<EOF
+{{
+  "rust_build": "{rust_build}",
+  "guest_bins": {{
+    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
+    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+  }},
+  "images": [
+    {{"tag": "space-api:local", "rlocation": "$(rlocationpath :kind_api_tarball)", "sha256": "$$(sha $(execpath :kind_api_tarball))"}},
+    {{"tag": "space-data-plane:local", "rlocation": "$(rlocationpath :kind_data_plane_tarball)", "sha256": "$$(sha $(execpath :kind_data_plane_tarball))"}},
+    {{"tag": "space-cluster-controller:local", "rlocation": "$(rlocationpath :kind_cluster_controller_tarball)", "sha256": "$$(sha $(execpath :kind_cluster_controller_tarball))"}},
+    {{"tag": "space-worker:local", "rlocation": "$(rlocationpath :kind_worker_tarball)", "sha256": "$$(sha $(execpath :kind_worker_tarball))"}},
+    {{"tag": "space-kind-key-broker:local", "rlocation": "$(rlocationpath :kind_key_broker_tarball)", "sha256": "$$(sha $(execpath :kind_key_broker_tarball))"}},
+    {{"tag": "space-kind-sts-bridge:local", "rlocation": "$(rlocationpath :kind_sts_bridge_tarball)", "sha256": "$$(sha $(execpath :kind_sts_bridge_tarball))"}},
+    {{"tag": "space-kind-fake-ec2:local", "rlocation": "$(rlocationpath :kind_fake_ec2_tarball)", "sha256": "$$(sha $(execpath :kind_fake_ec2_tarball))"}},
+    {{"tag": "space-seed-publish:local", "rlocation": "$(rlocationpath :kind_seed_publish_tarball)", "sha256": "$$(sha $(execpath :kind_seed_publish_tarball))"}}
+  ]
+}}
+EOF
+"""
 
 genrule(
     name = "kind_service_images_manifest",
@@ -817,32 +958,15 @@ genrule(
         ":kind_key_broker_tarball",
         ":kind_sts_bridge_tarball",
         ":kind_fake_ec2_tarball",
+        ":kind_seed_publish_tarball",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
     outs = ["kind_service_images.manifest.json"],
-    cmd = """
-set -euo pipefail
-sha() { $(COREUTILS_BIN) sha256sum "$$1" | $(COREUTILS_BIN) cut -d ' ' -f1; }
-cat > $@ <<EOF
-{
-  "rust_build": "release",
-  "guest_bins": {
-    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
-    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
-  },
-  "images": [
-    {"tag": "space-api:local", "rlocation": "$(rlocationpath :kind_api_tarball)", "sha256": "$$(sha $(execpath :kind_api_tarball))"},
-    {"tag": "space-data-plane:local", "rlocation": "$(rlocationpath :kind_data_plane_tarball)", "sha256": "$$(sha $(execpath :kind_data_plane_tarball))"},
-    {"tag": "space-cluster-controller:local", "rlocation": "$(rlocationpath :kind_cluster_controller_tarball)", "sha256": "$$(sha $(execpath :kind_cluster_controller_tarball))"},
-    {"tag": "space-worker:local", "rlocation": "$(rlocationpath :kind_worker_tarball)", "sha256": "$$(sha $(execpath :kind_worker_tarball))"},
-    {"tag": "space-kind-key-broker:local", "rlocation": "$(rlocationpath :kind_key_broker_tarball)", "sha256": "$$(sha $(execpath :kind_key_broker_tarball))"},
-    {"tag": "space-kind-sts-bridge:local", "rlocation": "$(rlocationpath :kind_sts_bridge_tarball)", "sha256": "$$(sha $(execpath :kind_sts_bridge_tarball))"},
-    {"tag": "space-kind-fake-ec2:local", "rlocation": "$(rlocationpath :kind_fake_ec2_tarball)", "sha256": "$$(sha $(execpath :kind_fake_ec2_tarball))"}
-  ]
-}
-EOF
-""",
+    cmd = select({
+        "//bazel:kind_test_hooks_enabled": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "test-hooks"),
+        "//conditions:default": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "release"),
+    }),
     target_compatible_with = _LINUX_AMD64_ONLY,
     toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
     visibility = ["//visibility:public"],

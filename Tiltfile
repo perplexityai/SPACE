@@ -455,16 +455,26 @@ def seed_image_build(command):
     return ('SPACE_SEED_OUTPUT_DIR="$seed_dir" bash infra/space/kind/scripts/build-seed.sh --read-lock -- ' +
             command + ' --build-context seed="$seed_dir" .')
 
+SEED_PUBLISH_PREBUILT = "space-seed-publish" in PREBUILT_TARBALLS
+SEED_INFRA_HOST_PATH = "/var/lib/space-seed"
+
+# Weakened Safeguards Are Justified: pure helper image carries no Rust binaries
+# or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
 space_image(
     ref = "space-seed-publish:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.seed-publish"),
-        RUST_ARTIFACT_BUILD,
-        SEED_BUILD,
-        seed_image_build(image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF"),
-    ]),
+    command = (
+        prebuilt_import_cmd("space-seed-publish")
+        if SEED_PUBLISH_PREBUILT else
+        " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.seed-publish"),
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            seed_image_build(image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF"),
+        ])
+    ),
     deps = SEED_IMAGE_DEPS,
+    prebuilt_tarball = SEED_PUBLISH_PREBUILT,
 )
 
 # Kind-only: the STS bridge fixture the credential-manager authority's storage
@@ -749,15 +759,28 @@ local_resource(
 # own final image, and reuses unchanged layers from the local build cache.
 local_resource(
     "seed-artifacts",
-    cmd = " && ".join([
-        RUST_ARTIFACT_BUILD,
-        SEED_BUILD,
-        pull_base_images("docker/Dockerfile.seed-publish"),
-        seed_image_build(runtime_image_build("space-seed-publish") + " -t space-seed-publish:prewarm"),
-    ]),
+    cmd = (
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            'SPACE_SEED_OUTPUT_DIR="$seed_dir" KIND_CLUSTER={} SPACE_SEED_INFRA_HOST_PATH={} bash infra/space/kind/scripts/stage-seed-on-infra.sh'.format(
+                KIND_CLUSTER, SEED_INFRA_HOST_PATH),
+        ])
+        if SEED_PUBLISH_PREBUILT else
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            pull_base_images("docker/Dockerfile.seed-publish"),
+            seed_image_build(runtime_image_build("space-seed-publish") + " -t space-seed-publish:prewarm"),
+        ])
+    ),
     deps = SEED_IMAGE_DEPS,
     allow_parallel = True,
-    resource_deps = ["rust-artifacts"],
+    resource_deps = (
+        ["rust-artifacts", "label-kind-infra"]
+        if SEED_PUBLISH_PREBUILT else
+        ["rust-artifacts"]
+    ),
     labels = ["build"],
 )
 
@@ -1094,11 +1117,19 @@ k8s_resource(
 # seed publish: uploads the locally built production seed to the object store and
 # registers the release through the real ClusterApi RPCs. Workers then pull
 # it via template-manager prefetch → volume-manager — the production path.
-deploy_yaml(helm_release("space", "infra/space/kind/charts/space-seed-publish"))
+deploy_yaml(helm_release(
+    "space",
+    "infra/space/kind/charts/space-seed-publish",
+    set = ["seedHostPath=" + SEED_INFRA_HOST_PATH] if SEED_PUBLISH_PREBUILT else [],
+))
 k8s_resource(
     "space-seed-publish",
     labels = ["bootstrap"],
-    resource_deps = ["space-internal-api", "space-object-store-bucket-init"],
+    resource_deps = (
+        ["seed-artifacts", "space-internal-api", "space-object-store-bucket-init"]
+        if SEED_PUBLISH_PREBUILT else
+        ["space-internal-api", "space-object-store-bucket-init"]
+    ),
 )
 
 # ── Image delivery ───────────────────────────────────────────────────────────

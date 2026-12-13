@@ -577,6 +577,16 @@ filegroup(
 )
 
 http_archive(
+    name = "grpcurl_linux_x86_64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_x86_64.tar.gz"],
+)
+
+http_archive(
     name = "e2fsprogs_src",
     build_file_content = """
 filegroup(

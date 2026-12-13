@@ -96,6 +96,7 @@ exports_files(
         "pnpm-workspace.yaml",
         "pyproject.toml",
         "rust-toolchain.toml",
+        "infra/space/kind/scripts/seed-publish-entry.sh",
         "uv.lock",
     ],
     visibility = ["//visibility:public"],
