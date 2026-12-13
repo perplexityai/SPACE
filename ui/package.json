@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --port 3000",
     "build": "vite build",
-    "test": "node --experimental-strip-types --test src/lib/*.test.mjs",
+    "test": "node --experimental-strip-types --test src/lib/*.test.ts",
     "start": "node server.js"
   },
   "dependencies": {

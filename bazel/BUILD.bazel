@@ -2,7 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
@@ -13,7 +13,6 @@ load(
     "MAIN_CI_BUNDLE_IMAGES",
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
-load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -38,32 +37,40 @@ exports_files([
     "verify_suite_parity.py",
 ])
 
+js_binary(
+    name = "vite_build_runner",
+    entry_point = "vite_build.ts",
+    node_options = ["--experimental-strip-types"],
+    patch_node_fs = False,
+    visibility = ["//visibility:public"],
+)
+
 exports_files(
     ["privileged_rbe_wrapper.sh"],
     visibility = ["//crates:__subpackages__"],
 )
 
-resolved_protoc(
+alias(
     name = "protoc",
+    actual = "//bazel/core:protoc",
     visibility = ["//visibility:public"],
 )
 
 alias(
     name = "protoc_includes",
-    actual = "@protobuf//:well_known_type_protos",
+    actual = "//bazel/core:protoc_includes",
     visibility = ["//visibility:public"],
 )
 
-protoc_include_dir(
+alias(
     name = "protoc_include_dir",
-    srcs = ["@protobuf//:well_known_type_protos"],
+    actual = "//bazel/core:protoc_include_dir",
     visibility = ["//visibility:public"],
 )
 
-protoc_vars(
+alias(
     name = "protoc_vars",
-    include_dir = ":protoc_include_dir",
-    protoc = ":protoc",
+    actual = "//bazel/core:protoc_vars",
     visibility = ["//visibility:public"],
 )
 
@@ -288,17 +295,17 @@ py_test(
 # Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
 # ---------------------------------------------------------------------------
 
-# Build setting for Kind test-hooks Rust builds (`--config=kind-test-hooks`).
-# Default is False so normal and release builds never compile test-only hooks.
-bool_flag(
+# Build setting aliases for backward compatibility; canonical targets live in
+# `//bazel/core` so downstream Bzlmod consumers do not load dev dependencies.
+alias(
     name = "kind_test_hooks",
-    build_setting_default = False,
+    actual = "//bazel/core:kind_test_hooks",
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+alias(
     name = "kind_test_hooks_enabled",
-    flag_values = {":kind_test_hooks": "true"},
+    actual = "//bazel/core:kind_test_hooks_enabled",
     visibility = ["//visibility:public"],
 )
 
@@ -414,11 +421,11 @@ genrule(
     name = "docs_runner_tool_paths",
     srcs = [
         ":mdbook_bin",
-        "//docs/api:node_modules/esbuild",
+        "//:node_modules/esbuild",
         "@rules_nodejs//nodejs:current_node_runtime",
     ],
     outs = ["docs_runner_tool_paths.txt"],
-    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //docs/api:node_modules/esbuild)' > $@",
+    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //:node_modules/esbuild)' > $@",
 )
 
 py_binary(
@@ -427,10 +434,10 @@ py_binary(
     data = [
         ":docs_runner_tool_paths",
         ":mdbook_bin",
-        "//docs/api:node_modules/esbuild",
-        "//docs/api:node_modules/markdown-it",
-        "//docs/api:node_modules/mermaid",
-        "//docs/api:node_modules/redoc",
+        "//:node_modules/esbuild",
+        "//:node_modules/markdown-it",
+        "//:node_modules/mermaid",
+        "//:node_modules/redoc",
         "@rules_nodejs//nodejs:current_node_runtime",
     ],
     main = "docs_runner.py",

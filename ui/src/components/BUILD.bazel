@@ -1,0 +1,25 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "components",
+    srcs = [
+        "api-key-columns.tsx",
+        "auto-lifecycle.tsx",
+        "drain-preview.tsx",
+        "drain-progress.tsx",
+        "load-failure-result.tsx",
+        "network-policy-designer.tsx",
+        "network-policy-generation-tag.tsx",
+        "snapshot-rollback.tsx",
+        "typed-confirm-modal.tsx",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@ant-design/icons",
+        "//:node_modules/@types/react",
+        "//:node_modules/antd",
+        "//:node_modules/react",
+        "//:node_modules/wouter",
+        "//ui/src/lib",
+    ],
+)

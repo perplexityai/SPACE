@@ -18,7 +18,7 @@ space_rust_library(
         "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
         "//crates/l40_api/rpc/auth:lib": "pplx_space_rpc_auth",
     },
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "aws-ecr",
         "datadog",
@@ -76,7 +76,7 @@ space_rust_test(
         "//crates/l40_api/rpc/auth:lib": "pplx_space_rpc_auth",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "aws-ecr",
         "datadog",
@@ -88,7 +88,7 @@ space_rust_test(
     ],
     crate_name = "pplx_space_build_mgr_server",
     crate_root = "src/lib.rs",
-    data = ["//:db_inputs"],
+    data = ["//db:inputs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/server",

@@ -1,0 +1,35 @@
+# SQLx migration catalogs kept in a dedicated package free of dev_dependency
+# loads so downstream Bzlmod consumers building @space//crates/... do not
+# evaluate the root BUILD.bazel package.
+# gazelle:ignore
+
+load("//bazel:migrations.bzl", "assert_migration_filenames")
+
+assert_migration_filenames(files = ["db/" + path for path in glob(["*/*.sql"])])
+
+exports_files(
+    [
+        "README.md",
+        "postgres/20261002070625_baseline.up.sql",
+        "runtime-manager/20261012064915_artifact_operations.up.sql",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
+filegroup(
+    name = "inputs",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "postgres_migrations",
+    srcs = glob(["postgres/*.sql"]),
+    visibility = [
+        "//:__pkg__",
+        "//bazel:__pkg__",
+    ],
+)

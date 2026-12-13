@@ -181,11 +181,15 @@ def _link_docs_api_node_modules(esbuild_rlocs: str, work_dir: Path) -> None:
     if rf is None:
         raise RuntimeError(f"Unable to initialize Bazel runfiles for {esbuild_rlocs}")
     esbuild_rloc = next(
-        (tok for tok in esbuild_rlocs.split() if tok.endswith("/docs/api/node_modules/esbuild")),
+        (
+            tok
+            for tok in esbuild_rlocs.split()
+            if tok.endswith("/node_modules/esbuild") and ".aspect_rules_js" not in tok
+        ),
         "",
     )
     if not esbuild_rloc:
-        raise FileNotFoundError(f"Failed to locate docs/api/node_modules/esbuild in: {esbuild_rlocs}")
+        raise FileNotFoundError(f"Failed to locate node_modules/esbuild in: {esbuild_rlocs}")
     resolved = rf.Rlocation(esbuild_rloc)
     if not resolved or not Path(resolved).exists():
         raise FileNotFoundError(f"Failed to resolve runfile: {esbuild_rloc}")

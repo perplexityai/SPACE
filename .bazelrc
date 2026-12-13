@@ -80,7 +80,7 @@ build:kind-direct --config=kind
 # (matching `kind-ci.yml` and `kind-firewall-rules-ci.yml`) without altering
 # default `--config=release` or `--config=kind` builds.
 build:kind-test-hooks --config=kind
-build:kind-test-hooks --//bazel:kind_test_hooks=true
+build:kind-test-hooks --//bazel/core:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` and `common-ci.yml`.

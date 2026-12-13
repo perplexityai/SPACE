@@ -45,7 +45,7 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_sqlite",
     crate_root = "src/lib.rs",
-    data = ["//:db_inputs"],
+    data = ["//db:inputs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/sqlite",

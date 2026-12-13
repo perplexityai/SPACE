@@ -7,7 +7,7 @@ load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin"
 load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
 
 _KIND_RUST_BUILD = select({
-    "//bazel:kind_test_hooks_enabled": "test-hooks",
+    "//bazel/core:kind_test_hooks_enabled": "test-hooks",
     "//conditions:default": "release",
 })
 

@@ -1,0 +1,12 @@
+# Hand-written filegroup for shim test fixtures so Rust crates can depend on
+# testdata without loading `//shim` (which loads Go and dev-only test rules).
+# gazelle:ignore
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

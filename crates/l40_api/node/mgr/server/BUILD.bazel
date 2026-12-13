@@ -171,7 +171,7 @@ space_rust_library(
         "src/fixtures/live_inbound_reply_chain.json",
         "src/fixtures/live_pre_tproxy_guardrails_chain.json",
         "src/fixtures/namespace_rules.json",
-        "//:nftables_inputs",
+        "//docker/space/nftables:srcs",
     ],
     crate_features = [
         "datadog",
@@ -528,7 +528,7 @@ space_rust_test(
         "src/fixtures/live_inbound_reply_chain.json",
         "src/fixtures/live_pre_tproxy_guardrails_chain.json",
         "src/fixtures/namespace_rules.json",
-        "//:nftables_inputs",
+        "//docker/space/nftables:srcs",
     ],
     crate_features = [
         "datadog",
@@ -552,7 +552,7 @@ space_rust_test(
         "src/fixtures/live_inbound_reply_chain.json",
         "src/fixtures/live_pre_tproxy_guardrails_chain.json",
         "src/fixtures/namespace_rules.json",
-    ] + ["//:nftables_inputs"],
+    ] + ["//docker/space/nftables:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/mgr/server",
@@ -734,7 +734,7 @@ space_rust_binary(
         "src/fixtures/live_inbound_reply_chain.json",
         "src/fixtures/live_pre_tproxy_guardrails_chain.json",
         "src/fixtures/namespace_rules.json",
-        "//:nftables_inputs",
+        "//docker/space/nftables:srcs",
     ],
     crate_features = [
         "datadog",

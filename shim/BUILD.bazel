@@ -28,9 +28,9 @@ diff_test(
     tags = ["env-contract"],
 )
 
-filegroup(
+alias(
     name = "testdata",
-    srcs = glob(["testdata/**"]),
+    actual = "//shim/testdata:srcs",
     visibility = ["//visibility:public"],
 )
 
@@ -189,8 +189,9 @@ go_test(
         "tracing_fixture_test.go",
         "tracing_test.go",
     ],
-    data = glob(["testdata/**"]) + [
+    data = [
         "//crates/l40_api/sandbox/pod/fixtures:runtime_upgrade_snapshots",  # keep
+        "//shim/testdata:srcs",  # keep
     ],
     embed = [":shim_lib"],
     pure = "on",

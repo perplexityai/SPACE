@@ -1,13 +1,17 @@
 """SPACE Rust compilation macros with per-target error policy checks."""
 
 load("@crates//:defs.bzl", _lint_config = "lint_config")
-load("@rules_itest//:itest.bzl", _service_test = "service_test")
 load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
 load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
-load("@rules_shell//shell:sh_test.bzl", _sh_test = "sh_test")
+load(
+    "@space_dev_test_rules//:defs.bzl",
+    _DEV_TEST_RULES_ENABLED = "ENABLED",
+    _service_test = "service_test",
+    _sh_test = "sh_test",
+)
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
@@ -327,7 +331,7 @@ def _with_kind_test_hooks(name, kwargs):
         updated = dict(kwargs)
         base_features = [f for f in list(kwargs.get("crate_features") or []) if f != "test-hooks"]
         updated["crate_features"] = base_features + select({
-            "//bazel:kind_test_hooks_enabled": ["test-hooks"],
+            "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
             "//conditions:default": [],
         })
         return updated
@@ -338,12 +342,12 @@ def _with_kind_test_hooks(name, kwargs):
     updated = dict(kwargs)
     if extra_features:
         updated["crate_features"] = (kwargs.get("crate_features") or []) + select({
-            "//bazel:kind_test_hooks_enabled": extra_features,
+            "//bazel/core:kind_test_hooks_enabled": extra_features,
             "//conditions:default": [],
         })
     if extra_deps:
         updated["deps"] = (kwargs.get("deps") or []) + select({
-            "//bazel:kind_test_hooks_enabled": extra_deps,
+            "//bazel/core:kind_test_hooks_enabled": extra_deps,
             "//conditions:default": [],
         })
     return updated
@@ -501,6 +505,8 @@ def _with_include_ignored(args):
     return updated
 
 def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
+    if not _DEV_TEST_RULES_ENABLED:
+        return
     tags = list(kwargs.get("tags") or [])
     is_priv_btrfs = "privileged-btrfs" in tags
     raw_name = "_" + name + "_raw"
@@ -568,6 +574,8 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     )
 
 def _private_cgroup_ns_rust_test(name, **kwargs):
+    if not _DEV_TEST_RULES_ENABLED:
+        return
     tags = list(kwargs.get("tags") or [])
     raw_name = "_" + name + "_raw"
 
@@ -615,6 +623,8 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_fi
       tags: Additional Bazel tags (always includes `privileged-rbe`).
       **kwargs: Additional `sh_test` attributes such as `size`, `timeout`, or `exec_properties`.
     """
+    if not _DEV_TEST_RULES_ENABLED:
+        return
     merged_tags = list(tags or [])
     if "privileged-rbe" not in merged_tags:
         merged_tags.append("privileged-rbe")

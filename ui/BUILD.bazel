@@ -1,11 +1,51 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
+
+# gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
 
 exports_files([
-    "src/lib/drain-preview.ts",
+    "index.html",
+    "package.json",
+    "package-lock.json",
+    "server.js",
+    "tsconfig.json",
 ])
 
-js_library(
+ts_config(
+    name = "tsconfig",
+    src = "tsconfig.json",
+    visibility = ["//ui:__subpackages__"],
+)
+
+alias(
     name = "drain_preview",
-    srcs = ["src/lib/drain-preview.ts"],
+    actual = "//ui/src/lib",
     visibility = ["//scripts/console-loop:__subpackages__"],
+)
+
+space_ts_bundler_config(
+    name = "vite_config",
+    srcs = ["vite.config.ts"],
+    tsconfig_types = ["node"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/@vitejs/plugin-react",
+        "//:node_modules/vite",
+    ],
+)
+
+space_vite_build(
+    name = "dist",
+    srcs = [
+        "index.html",
+        "tsconfig.json",
+        ":vite_config",
+        "//:node_modules",
+        "//:package_json",
+        "//ui/src",
+        "//ui/src:globals_css",
+        "//ui/src/app/dashboard/sandboxes:inventory_css",
+    ] + glob(["public/**"]),
+    visibility = ["//visibility:public"],
 )
