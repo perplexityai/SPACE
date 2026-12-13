@@ -64,11 +64,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --remote_download_outputs=toplevel //bazel:gateway_traffic_bins
+          bep_json="$(mktemp)"
+          trap 'rm -f "${bep_json}"' EXIT
+          # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here so gateway-traffic only builds runtime binaries.
+          bazel build \
+            --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --remote_download_outputs=toplevel \
+            --build_event_json_file="${bep_json}" \
+            //bazel:gateway_traffic_bins
+          mapfile -t GATEWAY_TRAFFIC_BINS < <(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' "${bep_json}" | sort -u
+          )
+          if (( ${#GATEWAY_TRAFFIC_BINS[@]} == 0 )); then
+            echo "::error::missing gateway_traffic_bins outputs"
+            exit 1
+          fi
           mkdir -p gateway-traffic-bins
-          while IFS= read -r exe; do
+          for exe in "${GATEWAY_TRAFFIC_BINS[@]}"; do
             cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
-          done < <(bazel cquery --output=files //bazel:gateway_traffic_bins)
+          done
           chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
       - name: Install Gateway traffic host dependencies
         shell: bash
@@ -138,13 +159,17 @@ jobs:
           mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here while clearing test:ci's -privileged-btrfs filter so all 9 privileged btrfs tests run.
           sudo --preserve-env="${preserve_vars}" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
             sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
               env "PATH=${runner_path}" \
               bazel test \
+                --config=ci \
                 --config=local \
+                --output_groups=-clippy_checks,-rustfmt_checks \
+                --test_tag_filters= \
                 --local_test_jobs=4 \
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
