@@ -48,7 +48,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_cache_check
           )
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build --config=ci --remote_download_toplevel \
+          bazel build --config=ci --remote_download_outputs=toplevel \
             --build_event_json_file=bazel-profiles/windows-bep.json \
             //bazel:windows_guest_tests
           mapfile -t WINDOWS_GUEST_TESTS < <(
@@ -70,14 +70,14 @@ jobs:
           done
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
       - name: Upload Bazel profiles
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bazel-profiles-${{ github.run_id }}-${{ github.run_attempt }}
           path: bazel-profiles/
@@ -102,12 +102,12 @@ jobs:
         run: |
           set -euo pipefail
           bazel run //bazel/gazelle:gazelle -- -mode=diff
-          bazel build --config=ci --remote_download_toplevel \
+          bazel build --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin
           EXEC_ROOT="$(bazel info execution_root)"
-          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
-          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --output=files //bazel:lefthook_bin | head -n 1)"
           test -x "$BUILDIFIER"
           test -x "$LEFTHOOK"
           TOOL_DIR="$(mktemp -d)"
@@ -134,7 +134,7 @@ jobs:
     continue-on-error: true
     steps:
       - name: Download cross-compiled Windows guest test binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.bazel.outputs.windows_guest_tests_artifact }}
           path: windows-guest-tests

@@ -58,15 +58,15 @@ build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
 # Bazel-native Kind systemtest lanes: build optimized OCI service images and
 # Rust artifacts on RBE, then run the `rules_systemtest` Kind fixture + smoke
-# suites locally against the host KVM/Docker daemon. Download top-level outputs
-# as actions complete (instead of deferring to a serial `stage remote inputs`
-# pass under `--remote_download_outputs=minimal`).
+# suites locally against the host KVM/Docker daemon. CI workflows pass
+# `--remote_download_outputs=toplevel` explicitly so it overrides
+# `--config=bb-workflow`'s `minimal` setting without duplicate-config warnings.
+# `test` inherits `build` in Bazel, so `build:kind-*` already applies to
+# `bazel test` and expands `test:kind`.
 build:kind --config=release
 build:kind --config=kind-release
-build:kind --remote_download_outputs=toplevel
 test:kind --strategy=TestRunner=local
 build:kind-direct --config=kind
-test:kind-direct --config=kind
 
 # Kind test-hooks lane: enables workspace `test-hooks` features in Kind Rust
 # binaries and labels OCI service images with `kind-rust-build=test-hooks`
@@ -74,8 +74,6 @@ test:kind-direct --config=kind
 # default `--config=release` or `--config=kind` builds.
 build:kind-test-hooks --config=kind
 build:kind-test-hooks --//bazel:kind_test_hooks=true
-test:kind-test-hooks --config=kind
-test:kind-test-hooks --//bazel:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` and `common-ci.yml`.
