@@ -504,6 +504,21 @@ def _with_include_ignored(args):
         updated.append("--include-ignored")
     return updated
 
+_RAW_BINARY_EXCLUDED_TAGS = (
+    "local",
+    "no-remote",
+    "no-remote-exec",
+)
+
+def _raw_test_binary_tags(tags):
+    # Execution-locality tags belong on the outer test runner target, not on
+    # the private manual `_<name>_raw` rust_test binary, so compiling and
+    # linking the test binary remains eligible for RBE.
+    raw_tags = [tag for tag in tags if tag not in _RAW_BINARY_EXCLUDED_TAGS]
+    if "manual" not in raw_tags:
+        raw_tags.append("manual")
+    return raw_tags
+
 def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
     if not _DEV_TEST_RULES_ENABLED:
         return
@@ -513,7 +528,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     wrapper_name = "_" + name + "_wrapper"
 
     raw_kwargs = dict(kwargs)
-    raw_kwargs["tags"] = tags + ["manual"]
+    raw_kwargs["tags"] = _raw_test_binary_tags(tags)
     raw_kwargs["visibility"] = ["//visibility:private"]
     raw_kwargs.pop("exec_properties", None)
     raw_kwargs.pop("env_inherit", None)
@@ -580,7 +595,7 @@ def _private_cgroup_ns_rust_test(name, **kwargs):
     raw_name = "_" + name + "_raw"
 
     raw_kwargs = dict(kwargs)
-    raw_kwargs["tags"] = tags + ["manual"]
+    raw_kwargs["tags"] = _raw_test_binary_tags(tags)
     raw_kwargs["visibility"] = ["//visibility:private"]
     raw_kwargs.pop("exec_properties", None)
     _space_rust_test(name = raw_name, **raw_kwargs)

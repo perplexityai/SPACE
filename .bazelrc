@@ -11,6 +11,10 @@ common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 # Avoid uploading/downloading large uncompressed Docker-save tarballs through remote CAS.
 build --modify_execution_info=^OCITarball$=+no-remote-cache
 
+# `no-remote-exec` on Rust tests restricts host-only test execution (`TestRunner`),
+# not Rust compilation or linting; keep `Rustc`, `Clippy`, and `Rustfmt` eligible for RBE.
+build --modify_execution_info=^(Rustc|Clippy|Rustfmt)$=-no-remote-exec
+
 # Enable pipelined Rust compilation (.rmeta unlocks downstream crates before
 # LLVM codegen finishes) and keep exec-configuration proc-macros/build scripts
 # fast to compile across all build lanes.
