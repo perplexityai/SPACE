@@ -97,25 +97,29 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
-      - name: Check Gazelle diff and Buildifier formatting
+      - name: Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p bazel-profiles
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel build --config=ci --remote_download_toplevel \
-            --build_event_json_file=bazel-profiles/buildifier-bep.json \
-            @buildifier_prebuilt//:buildifier
-          BUILDIFIER="$(
-            jq -rs '
-              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
-              def expand:
-                . as $id | ($sets[$id] // {}) |
-                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
-              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
-            ' bazel-profiles/buildifier-bep.json | head -n 1
-          )"
-          : "${BUILDIFIER:?missing buildifier output}"
+            @buildifier_prebuilt//:buildifier \
+            //bazel:lefthook_bin
+          EXEC_ROOT="$(bazel info execution_root)"
+          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          test -x "$BUILDIFIER"
+          test -x "$LEFTHOOK"
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TOOL_DIR"' EXIT
+          ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
+          "$LEFTHOOK" validate
+          PATH="$TOOL_DIR:$PATH" "$LEFTHOOK" run pre-commit \
+            --all-files --no-auto-install --no-stage-fixed --no-tty \
+            --fail-on-changes \
+            --command buildifier --command shell-syntax
+          git diff --exit-code -- \
+            '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' '*.sh'
           git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
             xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
 
