@@ -188,14 +188,22 @@ export default function OperationsPage() {
     { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={STATE_COLORS[v] ?? 'default'}>{v}</Tag> },
     { title: 'Target', render: (_, op) => targetLink(op) },
     {
-      title: 'Org', dataIndex: 'org_id', width: 150,
-      render: (v: string | null) => (v ? <Link href={`/dashboard/orgs/${v}`}>{orgNames.get(v) ?? v}</Link> : '—'),
+      title: 'Org', dataIndex: 'org_id', width: 175,
+      render: (v: string | null) => (v ? (
+        <Link href={`/dashboard/orgs/${v}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+          {orgNames.get(v) ?? v}
+        </Link>
+      ) : '—'),
     },
     { title: 'Via', dataIndex: 'api_product', width: 80, render: (v: string | null) => v || '—' },
     {
       title: <Tooltip title="The user the operation was recorded for. Creates through the admin API record the sandbox owner.">Recorded for</Tooltip>,
-      dataIndex: 'actor_user_id', width: 220,
-      render: (v: string | null, op) => (v ? <Link href={`/dashboard/users/${v}`}>{op.actor_email ?? actorEmails[v] ?? v}</Link> : '—'),
+      dataIndex: 'actor_user_id', width: 250,
+      render: (v: string | null, op) => (v ? (
+        <Link href={`/dashboard/users/${v}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+          {op.actor_email ?? actorEmails[v] ?? v}
+        </Link>
+      ) : '—'),
     },
     { title: 'Attempts', dataIndex: 'attempts', width: 85 },
     { title: 'Result', render: (_, op) => resultCell(op) },

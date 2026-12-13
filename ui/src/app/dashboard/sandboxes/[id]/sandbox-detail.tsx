@@ -1727,8 +1727,17 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
             <Descriptions.Item label="Runtime">{sandbox.runtime || 'fc'}</Descriptions.Item>
             <Descriptions.Item label="spaced">{spacedVersionDisplay(sandbox)}</Descriptions.Item>
             <Descriptions.Item label="Node">{nodeDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Image hash" contentStyle={{ fontFamily: 'monospace', fontSize: 12 }}>
-              {sandbox.image_hash || '—'}
+            <Descriptions.Item label="Image hash">
+              {sandbox.image_hash ? (
+                <Text
+                  code
+                  copyable={{ text: sandbox.image_hash }}
+                  ellipsis={{ tooltip: sandbox.image_hash }}
+                  style={{ fontSize: 12, maxWidth: '100%' }}
+                >
+                  {sandbox.image_hash}
+                </Text>
+              ) : '—'}
             </Descriptions.Item>
             <Descriptions.Item label="PID">{sandbox.pid ?? '—'}</Descriptions.Item>
             <Descriptions.Item label="Disk usage">{formatBytes(sandbox.disk_usage_bytes)}</Descriptions.Item>

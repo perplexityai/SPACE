@@ -692,6 +692,31 @@ export function listSections<T extends { resource_type?: string }>(
   return splitNodeReported(rows);
 }
 
+// Rows shown in the Sandboxes list's Template tooltip. Always lead with the
+// full template name so clamped long names remain readable even when a content
+// hash is present.
+export function templateTooltipRows(
+  templateName: string,
+  contentHash: string | null | undefined,
+  releaseTags: string[] | null | undefined,
+): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [
+    { label: 'Template', value: templateName },
+  ];
+  if (contentHash) {
+    rows.push({ label: 'Content hash', value: contentHash });
+  }
+  const contentDigest = contentHash ? contentHash.replace(/^sha256:/, '') : null;
+  const visibleTags = (releaseTags ?? []).filter((tag) => {
+    if (tag.startsWith('sha256:') || /^[a-f0-9]{64}$/i.test(tag)) return false;
+    return !contentDigest || tag.replace(/^sha256:/, '') !== contentDigest;
+  });
+  if (visibleTags.length > 0) {
+    rows.push({ label: 'Release tags', value: visibleTags.join(', ') });
+  }
+  return rows;
+}
+
 // The template filter's options. `admin` is the admin template list, every
 // template the server knows, or null when it could not be read; the options
 // are then only the templates of the loaded rows and of the operator's own

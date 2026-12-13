@@ -62,16 +62,21 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'template_name',
-      width: 180,
+      width: 260,
       defaultSortOrder: 'ascend' as const,
       filters: releaseTemplateFilters,
       filterSearch: true,
       onFilter: (value: unknown, record: TemplateRelease) => record.template_name === String(value),
       sorter: (a: TemplateRelease, b: TemplateRelease) => a.template_name.localeCompare(b.template_name),
       render: (value: string, record: TemplateRelease) => (
-        <Space size={4} wrap={false}>
-          <Link href={templateHref(value, 'releases')} style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>{value}</Link>
-          <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+        <Space orientation="vertical" size={0} style={{ width: '100%' }}>
+          <Link
+            href={templateHref(value, 'releases')}
+            style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+          >
+            {value}
+          </Link>
+          <Text type="secondary" style={{ fontSize: 12 }}>
             ({record.runtime || '—'})
           </Text>
         </Space>
@@ -80,7 +85,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     {
       title: 'Tags',
       dataIndex: 'tags',
-      width: 320,
+      width: 250,
       filters: releaseTagFilters,
       filterSearch: true,
       onFilter: (value, record) =>
@@ -90,7 +95,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     {
       title: 'Hash',
       dataIndex: 'content_hash',
-      width: 130,
+      width: 120,
       render: (value: string, record) => (
         <Space size={4}>
           <Tooltip title={value}>
@@ -117,7 +122,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     {
       title: 'Warm Pool',
       dataIndex: 'warm_pools',
-      width: 230,
+      width: 185,
       filters: supportsClusterPools ? [
         { text: 'Enabled', value: 'enabled' },
         { text: 'Disabled', value: 'disabled' },
