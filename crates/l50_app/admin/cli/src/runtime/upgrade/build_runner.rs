@@ -26,7 +26,7 @@ use super::{
     },
     records::{PendingBuildJob, parse_duration_arg},
     render_output,
-    state::{StateFileLock, UpgradeState},
+    state::{ClusterIdentity, StateFileLock, UpgradeState},
 };
 use crate::admin_client::{AdminClient, CliError};
 
@@ -437,19 +437,50 @@ async fn probe_reservation(
     }
 }
 
-fn save_pending_job(
-    store: &UpgradeStateStore,
+async fn verify_cluster_identity(ctx: &BuildRunnerContext<'_>) -> Result<(), CliError> {
+    let (status, body) = send_before_deadline(
+        ctx.client,
+        ctx.client.http.get(ctx.client.admin_url("/cluster")),
+        ctx.deadline,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(api_error(status, body));
+    }
+    let live: ClusterIdentity = decode(&body, "cluster")?;
+    let expected = ctx.store.cluster();
+    if live.id != expected.id {
+        return Err(live
+            .mismatch(ctx.store.path(), expected.id, Some(expected.name.clone()))
+            .into());
+    }
+    Ok(())
+}
+
+async fn save_verified_state(
+    ctx: &BuildRunnerContext<'_>,
+    state: &UpgradeState,
+    held_lock: Option<&StateFileLock>,
+) -> Result<(), CliError> {
+    verify_cluster_identity(ctx).await?;
+    Ok(ctx.store.save(state, held_lock)?)
+}
+
+async fn save_pending_job(
+    ctx: &BuildRunnerContext<'_>,
     held_lock: Option<&StateFileLock>,
     job: &PendingBuildJob,
 ) -> Result<(), CliError> {
+    verify_cluster_identity(ctx).await?;
     if held_lock.is_none() {
-        return Ok(store.update(|s| s.upsert_pending_build(job.clone()))?);
+        return Ok(ctx.store.update(|s| s.upsert_pending_build(job.clone()))?);
     }
-    let mut state = store
+    let mut state = ctx
+        .store
         .load_with_lock(held_lock)?
-        .unwrap_or_else(|| UpgradeState::new(store.cluster()));
+        .unwrap_or_else(|| UpgradeState::new(ctx.store.cluster()));
     state.upsert_pending_build(job.clone());
-    Ok(store.save(&state, held_lock)?)
+    Ok(ctx.store.save(&state, held_lock)?)
 }
 
 async fn submit_job(
@@ -471,7 +502,7 @@ async fn submit_job(
             Ok(outcome) => outcome,
             Err(err) => {
                 job.error = Some(err.to_string());
-                save_pending_job(ctx.store, held_lock, job)?;
+                save_pending_job(ctx, held_lock, job).await?;
                 return Err(err);
             }
         };
@@ -481,14 +512,14 @@ async fn submit_job(
             return Err(CliError::Decode("template mismatch".into()));
         }
         job.job_id = Some(env.job_id);
-        save_pending_job(ctx.store, held_lock, job)?;
+        save_pending_job(ctx, held_lock, job).await?;
         return Ok(env.job_id);
     }
     // Never adopt `details.job_id` from a 409 `OutcomeUnknown` response: the
     // server records `MaybeAccepted { job_id }` both when job persistence failed
     // and when an older builder did not acknowledge `--environment`.
     job.error = Some(body.clone());
-    save_pending_job(ctx.store, held_lock, job)?;
+    save_pending_job(ctx, held_lock, job).await?;
     Err(api_error(status, body))
 }
 
@@ -552,7 +583,7 @@ async fn drive_to_completion(
             }
             state.release_environments.insert(release_id, target_env);
             state.pending_builds.retain(|e| e.idempotency_key != key);
-            ctx.store.save(&state, lock.as_ref())?;
+            save_verified_state(ctx, &state, lock.as_ref()).await?;
         }
         return Ok(release_id);
     }
@@ -564,7 +595,7 @@ async fn drive_to_completion(
             .any(|e| e.idempotency_key == key && e.job_id == Some(job_id))
     {
         state.upsert_pending_build(job.clone());
-        ctx.store.save(&state, lock.as_ref())?;
+        save_verified_state(ctx, &state, lock.as_ref()).await?;
     }
     let error = final_env
         .error
@@ -626,13 +657,13 @@ async fn settle_pending_builds(
                 match probe_reservation(ctx, Some(ctx.poll_interval), &job).await? {
                     KeyProbeOutcome::NotSubmitted => {
                         state.pending_builds.retain(|e| e.idempotency_key != key);
-                        ctx.store.save(&state, lock.as_ref())?;
+                        save_verified_state(ctx, &state, lock.as_ref()).await?;
                         continue;
                     }
                     KeyProbeOutcome::Accepted(accepted_id) => {
                         job.job_id = Some(accepted_id);
                         state.upsert_pending_build(job.clone());
-                        ctx.store.save(&state, lock.as_ref())?;
+                        save_verified_state(ctx, &state, lock.as_ref()).await?;
                     }
                     KeyProbeOutcome::Unresolved(unverified_id) => {
                         return Err(CliError::Argument(format!(
@@ -754,7 +785,13 @@ async fn clear_pending_builds(
                         "build {job_id} succeeded; run --settle-pending to record its release before clearing, or pass --clear-pending --force to discard"
                     )));
                 }
-            } else if status != 404 {
+            } else if status == 404 {
+                if !force {
+                    return Err(CliError::Argument(format!(
+                        "build {job_id} returned 404 (pruned or unknown); check template releases or run --settle-pending, or pass --clear-pending --force to discard"
+                    )));
+                }
+            } else {
                 return Err(api_error(status, body));
             }
         }
@@ -765,7 +802,7 @@ async fn clear_pending_builds(
     let cleared_count = state.pending_builds.len();
     if !ctx.dry_run && cleared_count > 0 {
         state.pending_builds.clear();
-        ctx.store.save(&state, lock.as_ref())?;
+        save_verified_state(ctx, &state, lock.as_ref()).await?;
     }
     Ok((cleared_count, unverified_count))
 }
@@ -906,7 +943,7 @@ async fn run_build(
             )));
         } else {
             state.upsert_pending_build(job.clone());
-            ctx.store.save(&state, lock.as_ref())?;
+            save_verified_state(ctx, &state, lock.as_ref()).await?;
             (lock, job, false)
         }
     };
