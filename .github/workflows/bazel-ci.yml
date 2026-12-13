@@ -101,27 +101,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p bazel-profiles
           bazel run //bazel/gazelle:gazelle -- -mode=diff
           bazel build --config=ci --remote_download_toplevel \
-            --build_event_json_file=bazel-profiles/lint-tools-bep.json \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin
-          resolve_bep_tool() {
-            local suffix="$1"
-            jq -rs --arg suffix "$suffix" '
-              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
-              def expand:
-                . as $id | ($sets[$id] // {}) |
-                ((.files[]? | (.uri | sub("^file://"; ""))), (.fileSets[]?.id | expand));
-              .[] | select(.completed != null and (.id.targetCompleted.label | endswith($suffix))) |
-                .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
-            ' bazel-profiles/lint-tools-bep.json | head -n 1
-          }
-          BUILDIFIER="$(resolve_bep_tool ":buildifier")"
-          LEFTHOOK="$(resolve_bep_tool "//bazel:lefthook_bin")"
-          : "${BUILDIFIER:?missing buildifier output}"
-          : "${LEFTHOOK:?missing lefthook_bin output}"
+          EXEC_ROOT="$(bazel info execution_root)"
+          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          test -x "$BUILDIFIER"
+          test -x "$LEFTHOOK"
           TOOL_DIR="$(mktemp -d)"
           trap 'rm -rf "$TOOL_DIR"' EXIT
           ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
