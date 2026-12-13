@@ -474,7 +474,8 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
 /// When a sealed refusal for an older pod UID wins the wake race after a
 /// same-name replacement has already taken over on an undrained node, wake
 /// readiness must not query the replacement node's drain state and classify it
-/// as an orphaned seal; it returns a retryable non-orphaned `NodeSealed`.
+/// as an orphaned seal; it returns a retryable `Unavailable` so the caller
+/// reselects the active execution.
 #[tokio::test(flavor = "current_thread")]
 async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
 -> Result<(), BoxError> {
@@ -554,33 +555,30 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
 
     let err = fut
         .await
-        .expect_err("stale sealed refusal should return retryable NodeSealed");
+        .expect_err("stale sealed refusal should return retryable Unavailable");
     assert!(
-        matches!(
-            err,
-            SubstrateError::NodeSealed {
-                orphaned: false,
-                ..
-            }
-        ),
-        "expected non-orphaned retryable NodeSealed after ownership moved, got {err:?}"
+        matches!(err, SubstrateError::Unavailable { .. }),
+        "expected retryable Unavailable after ownership moved, got {err:?}"
     );
     // Single-snapshot classification: matching active execution on an undrained
-    // node reports orphaned, while a stale UID or generation returns false.
-    assert!(
+    // node reports Some(true), while a stale UID returns None.
+    assert_eq!(
         sub.store
             .note_sealed_refusal_for_execution(sbx, 1, Some(new_uid), "node activations are sealed")
-            .await
+            .await,
+        Some(true)
     );
-    assert!(
-        !sub.store
+    assert_eq!(
+        sub.store
             .note_sealed_refusal_for_execution(sbx, 1, Some(old_uid), "node activations are sealed")
-            .await
+            .await,
+        None
     );
-    assert!(
-        !sub.store
+    assert_eq!(
+        sub.store
             .note_sealed_refusal_for_execution(sbx, 2, Some(new_uid), "node activations are sealed")
-            .await
+            .await,
+        None
     );
     Ok(())
 }
@@ -734,11 +732,19 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     Ok(())
 }
 
+/// Covers both recovery deferral paths in `reresolve_post_ip_proxy_candidate`:
+/// 1. `same_ip_published_upgrade`: `NodeReported -> Published` at the same IP
+///    with a current fence enters the early `Recovering` branch.
+/// 2. `retry_after_fence_mismatch`: already `Published` at the same IP with an
+///    untracked UID and stale fence skips the early branch, hits a fence
+///    mismatch on `persist_at`, and defers on the retry `Recovering` guard.
 #[rstest::rstest]
-#[case::stale_fence(true)]
-#[case::current_fence(false)]
+#[case::same_ip_published_upgrade(PodIpSource::NodeReported, true, false)]
+#[case::retry_after_fence_mismatch(PodIpSource::Published, false, true)]
 #[tokio::test(flavor = "current_thread")]
 async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
+    #[case] initial_source: PodIpSource,
+    #[case] track_uid: bool,
     #[case] stale_fence: bool,
 ) -> Result<(), BoxError> {
     let db = pg_test_db().await?;
@@ -775,17 +781,17 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     let ip = PodIp::parse(ip_s)?;
     let target = PodProxyWaitTarget {
         pod_name,
-        pod_uid: Some(uid),
+        pod_uid: track_uid.then_some(uid),
         generation: 1,
     };
     let handoff = PreIpHandoff::default();
     handoff.set_persisted(ReadinessPersistedState(
         Some("worker-1".to_string()),
-        Some(uid.to_string()),
+        track_uid.then(|| uid.to_string()),
         Some(row_ts),
         false,
     ));
-    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::NodeReported), &handoff);
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, initial_source), &handoff);
     let now = Instant::now();
     sub.reresolve_post_ip_proxy_candidate(
         sbx,

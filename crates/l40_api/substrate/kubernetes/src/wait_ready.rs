@@ -1752,7 +1752,7 @@ impl KubernetesSubstrate {
         // Read the expected active execution identity and its home node's drain
         // state in one Postgres snapshot so placement moving between reads
         // cannot classify a healthy replacement node as having an orphaned seal.
-        let orphaned = self
+        match self
             .store
             .note_sealed_refusal_for_execution(
                 sandbox_id,
@@ -1760,8 +1760,16 @@ impl KubernetesSubstrate {
                 execution.pod_uid.as_ref().map(PodUid::as_str),
                 &node_said,
             )
-            .await;
-        Err(sealed_wake_refusal(orphaned, &node_said))
+            .await
+        {
+            Some(orphaned) => Err(sealed_wake_refusal(orphaned, &node_said)),
+            None => Err(SubstrateError::Unavailable {
+                message: format!(
+                    "sandbox {sandbox_id}'s execution pod {} is no longer active; retry",
+                    execution.pod_name
+                ),
+            }),
+        }
     }
 }
 
