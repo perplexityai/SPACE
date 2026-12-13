@@ -124,6 +124,7 @@ docs_mermaid_bundle = rule(
     attrs = {
         "node_modules": attr.label(
             allow_single_file = [".tar"],
+            cfg = "exec",
             mandatory = True,
         ),
         "srcs": attr.label_list(
@@ -207,6 +208,7 @@ docs_guide = rule(
         "mermaid_bundle": attr.label(mandatory = True),
         "node_modules": attr.label(
             allow_single_file = [".tar"],
+            cfg = "exec",
             mandatory = True,
         ),
         "out": attr.output(mandatory = True),
@@ -282,6 +284,7 @@ docs_api_reference = rule(
     attrs = {
         "node_modules": attr.label(
             allow_single_file = [".tar"],
+            cfg = "exec",
             mandatory = True,
         ),
         "openapi_spec": attr.label(
@@ -461,6 +464,7 @@ docs_guide_test = rule(
         "mermaid_bundle": attr.label(mandatory = True),
         "node_modules": attr.label(
             allow_single_file = [".tar"],
+            cfg = "exec",
             mandatory = True,
         ),
         "repo_inputs": attr.label_list(

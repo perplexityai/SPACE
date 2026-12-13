@@ -435,11 +435,11 @@
   "moduleExtensions": {
     "//bazel:npm.bzl%npm_lock": {
       "general": {
-        "bzlTransitiveDigest": "0iJjtofi1/xxHtq1X3vz39kcRijVOnFtzxYBuMxcDYc=",
+        "bzlTransitiveDigest": "jmWPnFhhReFeeyZFCbqvEgXzNCKaMn19ihShi9pVThE=",
         "usagesDigest": "821JsnAV1NoWuqnAaNYOS5Rsblfemg7WBiFg6lqxIWQ=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
-          "npm_ui": {
+          "npm_ui_linux_x86_64": {
             "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
             "attributes": {
               "lockfile": "@@//ui:package-lock.json",
@@ -448,7 +448,40 @@
               "libc": "glibc"
             }
           },
-          "npm_console_loop": {
+          "npm_ui_linux_aarch64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//ui:package-lock.json",
+              "os": "linux",
+              "cpu": "arm64",
+              "libc": "glibc"
+            }
+          },
+          "npm_ui_darwin_arm64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//ui:package-lock.json",
+              "os": "darwin",
+              "cpu": "arm64",
+              "libc": ""
+            }
+          },
+          "npm_ui_darwin_x86_64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//ui:package-lock.json",
+              "os": "darwin",
+              "cpu": "x64",
+              "libc": ""
+            }
+          },
+          "npm_ui": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_hub_repo",
+            "attributes": {
+              "base_name": "npm_ui"
+            }
+          },
+          "npm_console_loop_linux_x86_64": {
             "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
             "attributes": {
               "lockfile": "@@//scripts/console-loop:package-lock.json",
@@ -457,13 +490,79 @@
               "libc": "glibc"
             }
           },
-          "npm_docs_api": {
+          "npm_console_loop_linux_aarch64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//scripts/console-loop:package-lock.json",
+              "os": "linux",
+              "cpu": "arm64",
+              "libc": "glibc"
+            }
+          },
+          "npm_console_loop_darwin_arm64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//scripts/console-loop:package-lock.json",
+              "os": "darwin",
+              "cpu": "arm64",
+              "libc": ""
+            }
+          },
+          "npm_console_loop_darwin_x86_64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//scripts/console-loop:package-lock.json",
+              "os": "darwin",
+              "cpu": "x64",
+              "libc": ""
+            }
+          },
+          "npm_console_loop": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_hub_repo",
+            "attributes": {
+              "base_name": "npm_console_loop"
+            }
+          },
+          "npm_docs_api_linux_x86_64": {
             "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
             "attributes": {
               "lockfile": "@@//docs:api/package-lock.json",
               "os": "linux",
               "cpu": "x64",
               "libc": "glibc"
+            }
+          },
+          "npm_docs_api_linux_aarch64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//docs:api/package-lock.json",
+              "os": "linux",
+              "cpu": "arm64",
+              "libc": "glibc"
+            }
+          },
+          "npm_docs_api_darwin_arm64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//docs:api/package-lock.json",
+              "os": "darwin",
+              "cpu": "arm64",
+              "libc": ""
+            }
+          },
+          "npm_docs_api_darwin_x86_64": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_repo",
+            "attributes": {
+              "lockfile": "@@//docs:api/package-lock.json",
+              "os": "darwin",
+              "cpu": "x64",
+              "libc": ""
+            }
+          },
+          "npm_docs_api": {
+            "repoRuleId": "@@//bazel:npm.bzl%_npm_lock_hub_repo",
+            "attributes": {
+              "base_name": "npm_docs_api"
             }
           }
         }

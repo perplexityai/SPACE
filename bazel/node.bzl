@@ -108,6 +108,7 @@ node_test = rule(
         ),
         "node_modules": attr.label(
             allow_single_file = [".tar"],
+            cfg = "exec",
             doc = "Optional node_modules.tar archive produced by npm_lock.",
         ),
         "srcs": attr.label_list(

@@ -144,25 +144,89 @@ _npm_lock_repo = repository_rule(
     },
 )
 
+_PLATFORMS = (
+    ("linux_x86_64", "linux", "x64", "glibc", "@platforms//os:linux", "@platforms//cpu:x86_64"),
+    ("linux_aarch64", "linux", "arm64", "glibc", "@platforms//os:linux", "@platforms//cpu:aarch64"),
+    ("darwin_arm64", "darwin", "arm64", "", "@platforms//os:osx", "@platforms//cpu:arm64"),
+    ("darwin_x86_64", "darwin", "x64", "", "@platforms//os:osx", "@platforms//cpu:x86_64"),
+)
+
+def _npm_lock_hub_repo_impl(repository_ctx):
+    base_name = repository_ctx.attr.base_name
+    config_settings = []
+    actual_entries = []
+    compat_entries = []
+    for suffix, _, _, _, os_constraint, cpu_constraint in _PLATFORMS:
+        config_settings.append("""\
+config_setting(
+    name = "{suffix}",
+    constraint_values = [
+        "{os_constraint}",
+        "{cpu_constraint}",
+    ],
+)""".format(
+            suffix = suffix,
+            os_constraint = os_constraint,
+            cpu_constraint = cpu_constraint,
+        ))
+        actual_entries.append('        ":{suffix}": "@{base}_{suffix}//:node_modules.tar",'.format(
+            suffix = suffix,
+            base = base_name,
+        ))
+        compat_entries.append('        ":{suffix}": [],'.format(suffix = suffix))
+
+    actual_entries.append('        "//conditions:default": "@{base}_linux_x86_64//:node_modules.tar",'.format(
+        base = base_name,
+    ))
+    compat_entries.append('        "//conditions:default": ["@platforms//:incompatible"],')
+
+    build_content = "\n\n".join(config_settings) + """
+
+alias(
+    name = "node_modules.tar",
+    actual = select({{
+{actual}
+    }}),
+    target_compatible_with = select({{
+{compat}
+    }}),
+    visibility = ["//visibility:public"],
+)
+""".format(
+        actual = "\n".join(actual_entries),
+        compat = "\n".join(compat_entries),
+    )
+
+    repository_ctx.file("BUILD.bazel", content = build_content, executable = False)
+
+_npm_lock_hub_repo = repository_rule(
+    implementation = _npm_lock_hub_repo_impl,
+    attrs = {
+        "base_name": attr.string(mandatory = True),
+    },
+)
+
 _lockfile_tag = tag_class(
     attrs = {
-        "cpu": attr.string(default = "x64"),
-        "libc": attr.string(default = "glibc"),
         "lockfile": attr.label(allow_single_file = True, mandatory = True),
         "name": attr.string(mandatory = True),
-        "os": attr.string(default = "linux"),
     },
 )
 
 def _npm_lock_ext_impl(module_ctx):
     for mod in module_ctx.modules:
         for tag in mod.tags.lockfile:
-            _npm_lock_repo(
+            for suffix, target_os, target_cpu, target_libc, _, _ in _PLATFORMS:
+                _npm_lock_repo(
+                    name = "%s_%s" % (tag.name, suffix),
+                    lockfile = tag.lockfile,
+                    os = target_os,
+                    cpu = target_cpu,
+                    libc = target_libc,
+                )
+            _npm_lock_hub_repo(
                 name = tag.name,
-                lockfile = tag.lockfile,
-                os = tag.os,
-                cpu = tag.cpu,
-                libc = tag.libc,
+                base_name = tag.name,
             )
 
 npm_lock = module_extension(
