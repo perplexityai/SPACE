@@ -115,7 +115,7 @@ def _init_synthetic_git_repo(work_dir: Path, env: dict[str, str]) -> str:
     exclude = work_dir / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     with exclude.open("a", encoding="utf-8") as fh:
-        fh.write("target/\ndocs/api/node_modules/\n**/__pycache__/\n")
+        fh.write("target/\ndocs/api/node_modules\n**/__pycache__/\n")
 
     _git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "add", "-A")
     _git(
@@ -147,27 +147,77 @@ def _pack_deterministic_tar(src_dir: Path, dest_tar: Path) -> None:
     with tarfile.open(dest_tar, "w") as tf:
         for entry in entries:
             arcname = "./" + entry.relative_to(src_dir).as_posix()
-            ti = tf.gettarinfo(str(entry), arcname=arcname)
+            real_entry = entry.resolve() if entry.is_symlink() and entry.is_file() else entry
+            ti = tf.gettarinfo(str(real_entry), arcname=arcname)
             ti.uid = 0
             ti.gid = 0
             ti.uname = ""
             ti.gname = ""
             ti.mtime = 0
-            if entry.is_file() and not entry.is_symlink():
-                with entry.open("rb") as fh:
+            if real_entry.is_file() and not real_entry.is_symlink():
+                with real_entry.open("rb") as fh:
                     tf.addfile(ti, fh)
             else:
                 tf.addfile(ti)
 
 
-def _make_python_shim(tmp_root: Path) -> Path:
+def _resolve_node_runtime(node_runtime_rlocs: str) -> tuple[Path, Path | None]:
+    node_bin: Path | None = None
+    npm_path: Path | None = None
+    for rloc in node_runtime_rlocs.split():
+        resolved = _resolve_tool(rloc)
+        name = resolved.name.lower()
+        if name in {"node", "node.exe"}:
+            node_bin = resolved
+        elif "npm" in name:
+            npm_path = resolved
+    if node_bin is None:
+        raise FileNotFoundError(f"Failed to locate node binary in runtime: {node_runtime_rlocs}")
+    return node_bin, npm_path
+
+
+def _link_docs_api_node_modules(esbuild_rlocs: str, work_dir: Path) -> None:
+    rf = runfiles.Create()
+    if rf is None:
+        raise RuntimeError(f"Unable to initialize Bazel runfiles for {esbuild_rlocs}")
+    esbuild_rloc = next(
+        (tok for tok in esbuild_rlocs.split() if tok.endswith("/docs/api/node_modules/esbuild")),
+        "",
+    )
+    if not esbuild_rloc:
+        raise FileNotFoundError(f"Failed to locate docs/api/node_modules/esbuild in: {esbuild_rlocs}")
+    resolved = rf.Rlocation(esbuild_rloc)
+    if not resolved or not Path(resolved).exists():
+        raise FileNotFoundError(f"Failed to resolve runfile: {esbuild_rloc}")
+    nm_dir = Path(resolved).parent.resolve()
+    dest = work_dir / "docs" / "api" / "node_modules"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    dest.symlink_to(nm_dir)
+
+
+def _make_shims(tmp_root: Path, node_bin: Path, npm_path: Path | None) -> Path:
     shim_dir = tmp_root / "bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
     py_exe = Path(sys.executable).resolve()
-    shim = shim_dir / "python3"
-    if shim.exists() or shim.is_symlink():
-        shim.unlink()
-    shim.symlink_to(py_exe)
+    py_shim = shim_dir / "python3"
+    if py_shim.exists() or py_shim.is_symlink():
+        py_shim.unlink()
+    py_shim.symlink_to(py_exe)
+
+    if npm_path is not None:
+        npm_shim = shim_dir / "npm"
+        if npm_shim.exists() or npm_shim.is_symlink():
+            npm_shim.unlink()
+        if npm_path.suffix == ".js":
+            npm_shim.write_text(
+                f'#!/bin/sh\nexec "{node_bin}" "{npm_path}" "$@"\n',
+                encoding="utf-8",
+            )
+            npm_shim.chmod(0o755)
+        else:
+            npm_shim.symlink_to(npm_path)
     return shim_dir
 
 
@@ -197,9 +247,9 @@ def main() -> int:
         extra_args = extra_args[1:]
 
     tool_rlocs = _load_tool_rlocs()
-    node_rloc = tool_rlocs["node"]
+    node_runtime_rlocs = tool_rlocs["node_runtime"]
     mdbook_rloc = tool_rlocs["mdbook"]
-    nm_rloc = tool_rlocs["node_modules"]
+    esbuild_rloc = tool_rlocs["esbuild"]
 
     pairs = _load_input_pairs(args.repo_inputs, args.manifest)
 
@@ -209,14 +259,13 @@ def main() -> int:
         home_dir = tmp_root / "home"
         home_dir.mkdir(parents=True, exist_ok=True)
         env = _clean_git_env(home_dir)
-        shim_dir = _make_python_shim(tmp_root)
+        node_bin, npm_path = _resolve_node_runtime(node_runtime_rlocs)
+        shim_dir = _make_shims(tmp_root, node_bin, npm_path)
         py_bin = Path(sys.executable).resolve()
 
         if args.mode == "mermaid-bundle":
-            node_bin = _resolve_tool(node_rloc)
-            nm_tar = _resolve_tool(nm_rloc)
             _stage_inputs(work_dir, pairs)
-            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            _link_docs_api_node_modules(esbuild_rloc, work_dir)
             (work_dir / "target" / "docs" / "diagram").mkdir(parents=True, exist_ok=True)
             _run_checked([str(node_bin), "docs/book/bundle-mermaid.mjs"], work_dir, env)
             shutil.copy2(work_dir / "target/docs/diagram/mermaid.min.js", args.out_js)
@@ -229,8 +278,7 @@ def main() -> int:
 
         if args.mode == "guide":
             mdbook_bin = _resolve_tool(mdbook_rloc)
-            nm_tar = _resolve_tool(nm_rloc)
-            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            _link_docs_api_node_modules(esbuild_rloc, work_dir)
             diagram_dir = work_dir / "target" / "docs" / "diagram"
             diagram_dir.mkdir(parents=True, exist_ok=True)
             for diag in args.diagrams:
@@ -244,9 +292,7 @@ def main() -> int:
             return 0
 
         if args.mode == "api-reference":
-            node_bin = _resolve_tool(node_rloc)
-            nm_tar = _resolve_tool(nm_rloc)
-            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            _link_docs_api_node_modules(esbuild_rloc, work_dir)
             env["PATH"] = os.pathsep.join(
                 [str(shim_dir), str(node_bin.parent), str(py_bin.parent), env.get("PATH", "")]
             )
@@ -267,10 +313,8 @@ def main() -> int:
             return 0
 
         if args.mode == "guide-test":
-            node_bin = _resolve_tool(node_rloc)
             mdbook_bin = _resolve_tool(mdbook_rloc)
-            nm_tar = _resolve_tool(nm_rloc)
-            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            _link_docs_api_node_modules(esbuild_rloc, work_dir)
             _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
             diagram_dir = work_dir / "target" / "docs" / "diagram"
             diagram_dir.mkdir(parents=True, exist_ok=True)

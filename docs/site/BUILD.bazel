@@ -1,5 +1,5 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
-load("//bazel:node.bzl", "node_test")
 load("//bazel:pytest.bzl", "space_py_test")
 
 # gazelle:python_generation_mode package
@@ -41,15 +41,12 @@ space_py_test(
     deps = [":site"],
 )
 
-node_test(
+js_test(
     name = "theme_test",
     timeout = "short",
-    srcs = ["test_theme.cjs"],
     data = ["theme/system-theme.js"],
-    test_args = [
-        "--test",
-        "docs/site/test_theme.cjs",
-    ],
+    entry_point = "test_theme.cjs",
+    node_options = ["--test"],
 )
 
 py_binary(

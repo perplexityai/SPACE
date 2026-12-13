@@ -8,22 +8,12 @@ load(
 )
 
 exports_files([
-    "api/package-lock.json",
     "configuration.md",
 ])
 
 filegroup(
     name = "srcs",
     srcs = [
-        "api/build.mjs",
-        "api/index.md",
-        "api/package.json",
-        "api/package-lock.json",
-        "api/redoc-options.json",
-        "api/reference.css",
-        "api/reference-theme.js",
-        "api/schema-catalog.mjs",
-        "api/schema-navigation.js",
         "architecture.md",
         "base-snapshots.md",
         "book/LICENSE-mdBook.txt",
@@ -94,6 +84,7 @@ filegroup(
         "using-api.md",
         "versioning.md",
         "warm-pools.md",
+        "//docs/api:srcs",
         "//docs/site:srcs",
     ],
     visibility = ["//visibility:public"],
@@ -110,8 +101,8 @@ genrule(
 docs_mermaid_bundle(
     name = "mermaid_bundle",
     srcs = [
-        "api/package.json",
         "book/bundle-mermaid.mjs",
+        "//docs/api:package.json",
     ],
     visibility = ["//visibility:public"],
 )

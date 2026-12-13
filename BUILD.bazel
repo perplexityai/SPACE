@@ -18,8 +18,14 @@
 # gazelle:python_manifest_file_name gazelle_python.yaml
 # gazelle:python_skip_empty_init true
 # gazelle:map_kind py_test space_py_test //bazel:pytest.bzl
+# gazelle:ts_enabled false
+# gazelle:map_kind ts_library space_ts_library //bazel:ts.bzl
+# gazelle:map_kind ts_test space_ts_test //bazel:ts.bzl
 
+load("@npm//:defs.bzl", "npm_link_all_packages")
 load("//bazel:migrations.bzl", "assert_migration_filenames")
+
+npm_link_all_packages(name = "node_modules")
 
 exports_files(
     [
@@ -85,6 +91,9 @@ exports_files(
         "infra/space/kind/scripts/test-hook-features.sh",
         "infra/space/kind/scripts/up.sh",
         "infra/space/kind/scripts/wait-node-publication.sh",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
         "pyproject.toml",
         "rust-toolchain.toml",
         "uv.lock",

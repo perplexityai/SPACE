@@ -1,6 +1,8 @@
 target
 .venv
 .cache
+node_modules
 ui/node_modules
 ui/.next
 docs/api/node_modules
+scripts/console-loop/node_modules

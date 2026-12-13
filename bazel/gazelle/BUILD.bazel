@@ -30,6 +30,7 @@ gazelle_binary(
         "@gazelle//language/go",
         "@gazelle_py//py",
         "@gazelle_rs//rs",
+        "@gazelle_ts//ts",
     ],
 )
 

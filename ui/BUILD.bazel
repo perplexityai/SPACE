@@ -1,4 +1,11 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+
 exports_files([
-    "package-lock.json",
     "src/lib/drain-preview.ts",
 ])
+
+js_library(
+    name = "drain_preview",
+    srcs = ["src/lib/drain-preview.ts"],
+    visibility = ["//scripts/console-loop:__subpackages__"],
+)
