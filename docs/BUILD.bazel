@@ -1,3 +1,4 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load(
     "//bazel:docs.bzl",
     "docs_api_reference",
@@ -90,11 +91,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-genrule(
+run_binary(
     name = "openapi_spec",
     outs = ["m1_openapi.json"],
-    cmd = "$(execpath //crates/l40_api/api:example_m1_openapi) > $@",
-    tools = ["//crates/l40_api/api:example_m1_openapi"],
+    args = ["$(execpath m1_openapi.json)"],
+    mnemonic = "OpenApiSpec",
+    progress_message = "Generating M1 OpenAPI spec %{label}",
+    tool = "//crates/l40_api/public/api/http:example_m1_openapi",
     visibility = ["//visibility:public"],
 )
 

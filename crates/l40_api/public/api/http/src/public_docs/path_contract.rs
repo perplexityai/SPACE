@@ -491,7 +491,7 @@ pub(super) fn insert_path_parameters(spec: &mut Value) {
     }
 }
 
-pub(super) fn path_parameter_names(path: &str) -> impl Iterator<Item = &str> {
+pub fn path_parameter_names(path: &str) -> impl Iterator<Item = &str> {
     path.split('{')
         .skip(1)
         .filter_map(|suffix| suffix.split_once('}').map(|(parameter, _suffix)| parameter))
