@@ -27,6 +27,14 @@ kind_cluster(
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],
+    # Disable the local OTel observability stack (Prometheus/Tempo/Loki) on the
+    # direct-substrate Kind lane to avoid pulling and deploying unused telemetry
+    # pods. All three telemetry_mode="otel" scenarios
+    # (local.btrfs_send_restore_pulls_parent_template,
+    # local.leader_election_brownout_keeps_one_leader, and
+    # local.telemetry_reaches_local_backends) are kubernetes-only and do not run
+    # on substrate="direct"; they remain covered in
+    # .github/workflows/kind-ci.yml with SPACE_KIND_TELEMETRY_MODE=otel.
     telemetry_mode = "off",
     visibility = ["//visibility:public"],
 )

@@ -44,6 +44,9 @@ if [[ -n "${SPACE_SMOKE_BIN:-}" ]]; then
     if [[ "${SPACE_SMOKE_BIN}" == */* ]]; then
       SPACE_SMOKE_BIN="${PWD}/${SPACE_SMOKE_BIN}"
     elif resolved_smoke_bin="$(command -v "${SPACE_SMOKE_BIN}" 2>/dev/null)"; then
+      if [[ "${resolved_smoke_bin}" != /* ]]; then
+        resolved_smoke_bin="${PWD}/${resolved_smoke_bin}"
+      fi
       SPACE_SMOKE_BIN="${resolved_smoke_bin}"
     fi
   fi
