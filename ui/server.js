@@ -171,7 +171,13 @@ function writeRawResponseHead(socket, statusCode, statusMessage, rawHeaders, for
   for (let i = 0; i < rawHeaders.length; i += 2) {
     const key = rawHeaders[i];
     const value = rawHeaders[i + 1];
-    if (forceClose && key.toLowerCase() === 'connection') continue;
+    const lower = key.toLowerCase();
+    if (
+      forceClose &&
+      (lower === 'connection' || lower === 'transfer-encoding' || lower === 'trailer')
+    ) {
+      continue;
+    }
     lines.push(`${key}: ${value}`);
   }
   if (forceClose) lines.push('Connection: close');
@@ -190,18 +196,27 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
     timeout: PROXY_TIMEOUT_MS,
   });
 
-  let upgraded = false;
+  let settled = false;
+  let activeUpstreamRes = null;
+  let activeUpstreamSocket = null;
 
-  const onClientCloseBeforeUpgrade = () => {
-    if (!upgraded) upstreamReq.destroy();
+  const destroyUpstream = () => {
+    if (!upstreamReq.destroyed) upstreamReq.destroy();
+    if (activeUpstreamRes && !activeUpstreamRes.destroyed) activeUpstreamRes.destroy();
+    if (activeUpstreamSocket && !activeUpstreamSocket.destroyed) activeUpstreamSocket.destroy();
   };
-  clientSocket.once('close', onClientCloseBeforeUpgrade);
-  clientSocket.once('error', onClientCloseBeforeUpgrade);
+
+  const cleanup = () => {
+    destroyUpstream();
+    if (!clientSocket.destroyed) clientSocket.destroy();
+  };
+
+  clientSocket.on('error', cleanup);
+  clientSocket.on('close', destroyUpstream);
 
   upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
-    upgraded = true;
-    clientSocket.off('close', onClientCloseBeforeUpgrade);
-    clientSocket.off('error', onClientCloseBeforeUpgrade);
+    settled = true;
+    activeUpstreamSocket = upstreamSocket;
 
     if (clientSocket.destroyed) {
       upstreamSocket.destroy();
@@ -211,13 +226,7 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
     upstreamSocket.setTimeout(PROXY_TIMEOUT_MS);
     clientSocket.setTimeout(PROXY_TIMEOUT_MS);
 
-    const cleanup = () => {
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-      if (!clientSocket.destroyed) clientSocket.destroy();
-    };
-
     upstreamSocket.on('error', cleanup);
-    clientSocket.on('error', cleanup);
     upstreamSocket.on('timeout', cleanup);
     clientSocket.on('timeout', cleanup);
 
@@ -235,9 +244,8 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
   });
 
   upstreamReq.on('response', (upstreamRes) => {
-    upgraded = true;
-    clientSocket.off('close', onClientCloseBeforeUpgrade);
-    clientSocket.off('error', onClientCloseBeforeUpgrade);
+    settled = true;
+    activeUpstreamRes = upstreamRes;
 
     if (clientSocket.destroyed) {
       upstreamRes.destroy();
@@ -251,9 +259,7 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
       upstreamRes.rawHeaders,
       true,
     );
-    upstreamRes.on('error', () => {
-      if (!clientSocket.destroyed) clientSocket.destroy();
-    });
+    upstreamRes.on('error', cleanup);
     upstreamRes.pipe(clientSocket);
   });
 
@@ -262,7 +268,7 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
   });
 
   upstreamReq.on('error', () => {
-    if (!upgraded && !clientSocket.destroyed) {
+    if (!settled && !clientSocket.destroyed) {
       clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
   });
@@ -345,6 +351,9 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {
+    if (!socket.destroyed) socket.destroy();
+  });
   const proxyRoute = matchProxyRoute(req.url);
   if (!proxyRoute || !proxyRoute.ws) {
     socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
