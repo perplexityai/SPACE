@@ -555,6 +555,7 @@ sh_test(
         "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
         "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
     },
+    tags = ["repo-structure"],
     deps = ["@rules_shell//shell/runfiles"],
 )
 

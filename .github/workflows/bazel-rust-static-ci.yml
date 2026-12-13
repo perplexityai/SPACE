@@ -22,7 +22,7 @@ env:
 jobs:
   rust-format:
     name: Bazel shadow Rust format
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 15
     # Non-blocking during the Bazel shadow CI rollout while verifying rustfmt,
     # Rust error policy, and env-contract parity; remove once Bazel replaces
@@ -33,6 +33,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Check Rust formatting, error policy, and generated env contract
         shell: bash
         run: |
@@ -43,7 +45,7 @@ jobs:
 
   rust-clippy:
     name: Bazel shadow Rust clippy & archcheck
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     # Non-blocking during the Bazel shadow CI rollout while verifying workspace
     # Clippy, Windows guest Clippy, and archcheck parity; remove once Bazel
@@ -52,16 +54,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Run workspace Clippy, isolated-feature Clippy, Windows guest Clippy, and hermetic archcheck
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
-          bazel test --config=ci --build_tests_only=false --test_output=errors \
-            //bazel:windows_guest_clippy //bazel:repo_structure_test
+          bazel build --config=ci --config=clippy \
+            //crates/... //scripts:env_contract_generator \
+            //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
+          bazel test --config=ci --config=clippy \
+            --test_tag_filters=repo-structure --test_output=errors \
+            //bazel:repo_structure_test
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash
