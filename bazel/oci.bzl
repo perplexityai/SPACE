@@ -1,6 +1,7 @@
 """Hermetic Bazel rules for SPACE OCI images and release artifacts."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
 
 # Build py_binary targets with rules_python's shell bootstrap so launchers
@@ -76,3 +77,64 @@ guest_update_catalog_dir = rule(
     },
     doc = "Generate the stamped guest-update descriptor, payload, and catalog tree.",
 )
+
+def space_oci_image_test(
+        name,
+        image,
+        configs,
+        platform = None,
+        args = None,
+        size = "small",
+        timeout = "short",
+        **kwargs):
+    """Verify an oci_image layout directly against container-structure-test YAML specs.
+
+    Consumes the `oci_image` layout directory directly via `//bazel:verify_oci_image.py`
+    without assembling an uncompressed Docker-save tarball (`oci_load`) or extracting
+    layer payloads. Supports `metadataTest`, `fileExistenceTests`, and `fileContentTests`.
+
+    Args:
+      name: Test target name.
+      image: Label of the `oci_image` target to verify.
+      configs: List (or `select(...)` resolving to a list) of YAML spec labels.
+      platform: Optional expected OCI platform string (e.g. `"linux/amd64"`).
+      args: Optional extra CLI args (supports `select(...)`, e.g. for `--platform`).
+      size: Bazel test size (defaults to `"small"`).
+      timeout: Bazel test timeout (defaults to `"short"`).
+      **kwargs: Additional keyword arguments forwarded to `py_test`.
+    """
+    configs_group = "_" + name + "_configs"
+    native.filegroup(
+        name = configs_group,
+        srcs = configs,
+    )
+    test_args = [
+        "--image",
+        "$(rlocationpath {})".format(image),
+    ]
+    if platform != None:
+        test_args = test_args + ["--platform", platform]
+    if args != None:
+        test_args = test_args + args
+    test_args = test_args + [
+        "--configs",
+        "$(rlocationpaths :{})".format(configs_group),
+    ]
+
+    py_test(
+        name = name,
+        size = size,
+        timeout = timeout,
+        srcs = ["//bazel:verify_oci_image.py"],
+        args = test_args,
+        data = [
+            image,
+            ":" + configs_group,
+        ],
+        main = "//bazel:verify_oci_image.py",
+        deps = [
+            "@pip//pyyaml",
+            "@rules_python//python/runfiles",
+        ],
+        **kwargs
+    )
