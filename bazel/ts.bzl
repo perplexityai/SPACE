@@ -36,7 +36,7 @@ def space_ts_library(
     js_library(
         name = name,
         srcs = srcs,
-        data = [":" + typecheck_name],
+        data = [":" + typecheck_name + "_typecheck"],
         types = srcs,
         visibility = visibility,
         deps = deps,
@@ -72,7 +72,7 @@ def space_ts_test(
     )
 
     test_data = [
-        ":" + typecheck_name,
+        ":" + typecheck_name + "_typecheck",
         package_json,
     ] + list(srcs) + list(deps) + list(data)
 
