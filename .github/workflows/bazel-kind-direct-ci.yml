@@ -40,6 +40,7 @@ jobs:
             infra/space/kind/*
             infra/space/observability/*
             scripts/tests/smoke-kind-*.sh
+            scripts/tests/lib/bootstrap-kind-stack.sh
             scripts/tests/lib/kind-typed-shard.sh
             scripts/lib/space-smoke-prereqs.sh
             examples/first_sandbox.py
