@@ -82,7 +82,7 @@ pre-push:
     gazelle-diff:
       only:
         - run: |
-            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || true)"
+            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
             [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|BUILD|WORKSPACE)$|\.(rs|go|py|bazel|bzl)$'
       run: bazel run //bazel/gazelle:gazelle -- -mode=diff
       fail_text: |
@@ -92,7 +92,7 @@ pre-push:
     repo-structure-test:
       only:
         - run: |
-            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || true)"
+            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
             [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(ARCHITECTURE\.toml|architecture-baseline\.toml|Cargo\.toml|Cargo\.lock)$|\.rs$|^db/'
       run: bazel test //bazel:repo_structure_test
       fail_text: |
