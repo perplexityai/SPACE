@@ -113,7 +113,6 @@ docs_mermaid_bundle(
         "api/package.json",
         "book/bundle-mermaid.mjs",
     ],
-    node_modules = "@npm_docs_api//:node_modules.tar",
     visibility = ["//visibility:public"],
 )
 
@@ -121,7 +120,6 @@ docs_guide(
     name = "guide",
     out = "guide.tar",
     mermaid_bundle = ":mermaid_bundle",
-    node_modules = "@npm_docs_api//:node_modules.tar",
     repo_inputs = ["//:docs_repo_inputs"],
     visibility = ["//visibility:public"],
 )
@@ -129,7 +127,6 @@ docs_guide(
 docs_api_reference(
     name = "api_reference",
     out = "api_reference.tar",
-    node_modules = "@npm_docs_api//:node_modules.tar",
     openapi_spec = ":openapi_spec",
     repo_inputs = ["//:docs_repo_inputs"],
     visibility = ["//visibility:public"],
@@ -149,7 +146,6 @@ docs_guide_test(
     timeout = "short",
     guide = ":guide",
     mermaid_bundle = ":mermaid_bundle",
-    node_modules = "@npm_docs_api//:node_modules.tar",
     repo_inputs = ["//:docs_repo_inputs"],
 )
 

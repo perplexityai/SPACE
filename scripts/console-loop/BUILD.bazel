@@ -7,27 +7,10 @@ exports_files([
 
 filegroup(
     name = "srcs",
-    srcs = glob(
-        ["**"],
-        exclude = [
-            "BUILD.bazel",
-            ".env",
-            ".env.*",
-            ".*.env",
-            ".*.local.*",
-            "**/.env",
-            "**/.env.*",
-            "**/.*.env",
-            "**/.*.local.*",
-            "*.env",
-            "**/*.env",
-            "*.local.*",
-            "**/*.local.*",
-            "dist/**",
-            "node_modules/**",
-            "out/**",
-        ],
-    ),
+    srcs = [
+        "package.json",
+        "tsconfig.json",
+    ] + sorted(glob(["src/**/*.ts"])),
     visibility = ["//visibility:public"],
 )
 

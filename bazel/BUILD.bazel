@@ -373,25 +373,6 @@ alias(
 )
 
 alias(
-    name = "npm_files",
-    actual = select({
-        ":linux_x86_64": "@node_linux_x86_64//:npm_files",
-        ":linux_aarch64": "@node_linux_aarch64//:npm_files",
-        ":darwin_arm64": "@node_darwin_arm64//:npm_files",
-        ":darwin_x86_64": "@node_darwin_x86_64//:npm_files",
-        "//conditions:default": "@node_linux_x86_64//:npm_files",
-    }),
-    target_compatible_with = select({
-        ":linux_x86_64": [],
-        ":linux_aarch64": [],
-        ":darwin_arm64": [],
-        ":darwin_x86_64": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-    visibility = ["//visibility:public"],
-)
-
-alias(
     name = "mdbook_bin",
     actual = select({
         ":linux_x86_64": "@mdbook_linux_x86_64//:mdbook",
@@ -408,6 +389,36 @@ alias(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     visibility = ["//visibility:public"],
+)
+
+exports_files([
+    "docs_guide_test.sh",
+    "node_test_runner.sh",
+])
+
+genrule(
+    name = "docs_runner_tool_paths",
+    outs = ["docs_runner_tool_paths.txt"],
+    cmd = "printf 'node=%s\\nmdbook=%s\\nnode_modules=%s\\n' '$(rlocationpath :node_bin)' '$(rlocationpath :mdbook_bin)' '$(rlocationpath @npm_docs_api//:node_modules.tar)' > $@",
+    tools = [
+        ":mdbook_bin",
+        ":node_bin",
+        "@npm_docs_api//:node_modules.tar",
+    ],
+)
+
+py_binary(
+    name = "docs_runner",
+    srcs = ["docs_runner.py"],
+    data = [
+        ":docs_runner_tool_paths",
+        ":mdbook_bin",
+        ":node_bin",
+        "@npm_docs_api//:node_modules.tar",
+    ],
+    main = "docs_runner.py",
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 cargo_deny_test(

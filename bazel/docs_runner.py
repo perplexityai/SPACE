@@ -1,0 +1,296 @@
+"""Hermetic runner for SPACE documentation builds and guide tests."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from python.runfiles import runfiles
+
+
+def _load_tool_rlocs() -> dict[str, str]:
+    paths_file = _resolve_tool("_main/bazel/docs_runner_tool_paths.txt")
+    mapping: dict[str, str] = {}
+    for line in paths_file.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        key, val = line.split("=", 1)
+        mapping[key] = val
+    return mapping
+
+
+def _resolve_tool(rloc: str) -> Path:
+    rf = runfiles.Create()
+    if rf is None:
+        raise RuntimeError(f"Unable to initialize Bazel runfiles for {rloc}")
+    resolved = rf.Rlocation(rloc)
+    if not resolved or not Path(resolved).exists():
+        raise FileNotFoundError(f"Failed to resolve runfile: {rloc}")
+    return Path(resolved).resolve()
+
+
+def _strip_bazel_out_prefix(path: str) -> str:
+    parts = Path(path).parts
+    if len(parts) >= 4 and parts[0] == "bazel-out" and parts[2] == "bin":
+        return str(Path(*parts[3:]))
+    return path
+
+
+def _copy_writable(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst, follow_symlinks=True)
+    mode = dst.stat().st_mode
+    dst.chmod(mode | stat.S_IWUSR)
+
+
+def _stage_inputs(work_dir: Path, pairs: list[tuple[str, Path]]) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    for rel, src in pairs:
+        _copy_writable(src, work_dir / rel)
+
+
+def _load_input_pairs(
+    repo_inputs: list[str],
+    manifest: str | None,
+) -> list[tuple[str, Path]]:
+    pairs: list[tuple[str, Path]] = []
+    if manifest:
+        for line in Path(manifest).read_text(encoding="utf-8").splitlines():
+            if not line:
+                continue
+            rel, src = line.split("\t", 1)
+            pairs.append((rel, Path(src)))
+    for item in repo_inputs:
+        if not item:
+            continue
+        pairs.append((_strip_bazel_out_prefix(item), Path(item).resolve()))
+    return pairs
+
+
+def _clean_git_env(home_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in list(env.keys()):
+        if key in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "PYTHONSAFEPATH",
+        } or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
+    env["HOME"] = str(home_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _init_synthetic_git_repo(work_dir: Path, env: dict[str, str]) -> str:
+    def _git(*args: str, extra_env: dict[str, str] | None = None) -> str:
+        run_env = env if extra_env is None else {**env, **extra_env}
+        res = subprocess.run(
+            ["git", *args],
+            cwd=work_dir,
+            env=run_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    _git("init", "-q")
+    _git("config", "user.name", "SPACE Docs")
+    _git("config", "user.email", "docs@space.local")
+    _git("config", "core.autocrlf", "false")
+    _git("config", "gc.auto", "0")
+    _git("config", "maintenance.auto", "false")
+
+    exclude = work_dir / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as fh:
+        fh.write("target/\ndocs/api/node_modules/\n**/__pycache__/\n")
+
+    _git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "add", "-A")
+    _git(
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "commit",
+        "-q",
+        "-m",
+        "bazel docs snapshot",
+        extra_env={
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+        },
+    )
+    return _git("rev-parse", "HEAD")
+
+
+def _extract_tar(tar_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "r") as tf:
+        tf.extractall(dest_dir)
+
+
+def _pack_deterministic_tar(src_dir: Path, dest_tar: Path) -> None:
+    dest_tar.parent.mkdir(parents=True, exist_ok=True)
+    entries = sorted(src_dir.rglob("*"), key=lambda p: p.relative_to(src_dir).as_posix())
+    with tarfile.open(dest_tar, "w") as tf:
+        for entry in entries:
+            arcname = "./" + entry.relative_to(src_dir).as_posix()
+            ti = tf.gettarinfo(str(entry), arcname=arcname)
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            ti.mtime = 0
+            if entry.is_file() and not entry.is_symlink():
+                with entry.open("rb") as fh:
+                    tf.addfile(ti, fh)
+            else:
+                tf.addfile(ti)
+
+
+def _make_python_shim(tmp_root: Path) -> Path:
+    shim_dir = tmp_root / "bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = Path(sys.executable).resolve()
+    shim = shim_dir / "python3"
+    if shim.exists() or shim.is_symlink():
+        shim.unlink()
+    shim.symlink_to(py_exe)
+    return shim_dir
+
+
+def _run_checked(cmd: list[str], cwd: Path, env: dict[str, str]) -> None:
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=["mermaid-bundle", "guide", "api-reference", "site", "guide-test"],
+    )
+    parser.add_argument("--output", help="Output tar file path")
+    parser.add_argument("--out-js", help="Output mermaid.min.js path")
+    parser.add_argument("--out-licenses", help="Output MERMAID-LICENSES.txt path")
+    parser.add_argument("--out-meta", help="Output metafile.json path")
+    parser.add_argument("--openapi-spec", help="OpenAPI JSON path")
+    parser.add_argument("--guide", help="Guide tar path")
+    parser.add_argument("--api-reference", help="API reference tar path")
+    parser.add_argument("--diagrams", nargs="*", default=[], help="Mermaid bundle files")
+    parser.add_argument("--manifest", help="Tab-separated repo_rel<TAB>src_path manifest")
+    parser.add_argument("--repo-inputs", nargs="*", default=[], help="Repo-relative input files")
+    args, extra_args = parser.parse_known_args()
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+
+    tool_rlocs = _load_tool_rlocs()
+    node_rloc = tool_rlocs["node"]
+    mdbook_rloc = tool_rlocs["mdbook"]
+    nm_rloc = tool_rlocs["node_modules"]
+
+    pairs = _load_input_pairs(args.repo_inputs, args.manifest)
+
+    with tempfile.TemporaryDirectory(prefix="space-docs-") as tmp_str:
+        tmp_root = Path(tmp_str)
+        work_dir = tmp_root / "repo"
+        home_dir = tmp_root / "home"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        env = _clean_git_env(home_dir)
+        shim_dir = _make_python_shim(tmp_root)
+        py_bin = Path(sys.executable).resolve()
+
+        if args.mode == "mermaid-bundle":
+            node_bin = _resolve_tool(node_rloc)
+            nm_tar = _resolve_tool(nm_rloc)
+            _stage_inputs(work_dir, pairs)
+            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            (work_dir / "target" / "docs" / "diagram").mkdir(parents=True, exist_ok=True)
+            _run_checked([str(node_bin), "docs/book/bundle-mermaid.mjs"], work_dir, env)
+            shutil.copy2(work_dir / "target/docs/diagram/mermaid.min.js", args.out_js)
+            shutil.copy2(work_dir / "target/docs/diagram/MERMAID-LICENSES.txt", args.out_licenses)
+            shutil.copy2(work_dir / "target/docs/diagram/metafile.json", args.out_meta)
+            return 0
+
+        _stage_inputs(work_dir, pairs)
+        commit = _init_synthetic_git_repo(work_dir, env)
+
+        if args.mode == "guide":
+            mdbook_bin = _resolve_tool(mdbook_rloc)
+            nm_tar = _resolve_tool(nm_rloc)
+            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            diagram_dir = work_dir / "target" / "docs" / "diagram"
+            diagram_dir.mkdir(parents=True, exist_ok=True)
+            for diag in args.diagrams:
+                src = Path(diag).resolve()
+                shutil.copy2(src, diagram_dir / src.name)
+            env["PATH"] = os.pathsep.join(
+                [str(mdbook_bin.parent), str(shim_dir), str(py_bin.parent), env.get("PATH", "")]
+            )
+            _run_checked([str(py_bin), "docs/book/build.py"], work_dir, env)
+            _pack_deterministic_tar(work_dir / "target/docs/guide", Path(args.output))
+            return 0
+
+        if args.mode == "api-reference":
+            node_bin = _resolve_tool(node_rloc)
+            nm_tar = _resolve_tool(nm_rloc)
+            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            env["PATH"] = os.pathsep.join(
+                [str(shim_dir), str(node_bin.parent), str(py_bin.parent), env.get("PATH", "")]
+            )
+            _run_checked(
+                [str(node_bin), "docs/api/build.mjs", str(Path(args.openapi_spec).resolve())],
+                work_dir,
+                env,
+            )
+            _pack_deterministic_tar(work_dir / "target/docs/api", Path(args.output))
+            return 0
+
+        if args.mode == "site":
+            _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
+            _extract_tar(Path(args.api_reference).resolve(), work_dir / "target/docs/api")
+            env["PATH"] = os.pathsep.join([str(shim_dir), str(py_bin.parent), env.get("PATH", "")])
+            _run_checked([str(py_bin), "docs/site/build.py", commit], work_dir, env)
+            _pack_deterministic_tar(work_dir / "target/docs/site", Path(args.output))
+            return 0
+
+        if args.mode == "guide-test":
+            node_bin = _resolve_tool(node_rloc)
+            mdbook_bin = _resolve_tool(mdbook_rloc)
+            nm_tar = _resolve_tool(nm_rloc)
+            _extract_tar(nm_tar, work_dir / "docs" / "api")
+            _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
+            diagram_dir = work_dir / "target" / "docs" / "diagram"
+            diagram_dir.mkdir(parents=True, exist_ok=True)
+            for diag in args.diagrams:
+                src = Path(diag).resolve()
+                shutil.copy2(src, diagram_dir / src.name)
+            env["PATH"] = os.pathsep.join(
+                [
+                    str(mdbook_bin.parent),
+                    str(node_bin.parent),
+                    str(shim_dir),
+                    str(py_bin.parent),
+                    env.get("PATH", ""),
+                ]
+            )
+            _run_checked([str(py_bin), "docs/book/test.py", *extra_args], work_dir, env)
+            return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
