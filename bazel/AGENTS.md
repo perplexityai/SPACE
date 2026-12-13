@@ -148,3 +148,11 @@ bazel test --config=ci //bazel:main_ci_artifact_tests
 # Run Bazel-native Kind direct smoke test (requires host KVM and Docker)
 bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
 ```
+
+## Reference docs
+
+- [`bazel/systemtest/README.md`](./systemtest/README.md) — Bazel-native Kind
+  cluster fixtures, OCI verification, `--config=kind-test-hooks`, CI lanes, and
+  troubleshooting.
+- [`bazel/PERF_NOTES.md`](./PERF_NOTES.md) — Measured OCI image sizes,
+  `container_structure_test` scaling, RBE sizing, and rejected experiments.
