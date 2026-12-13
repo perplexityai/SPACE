@@ -92,6 +92,8 @@ runs:
       # Weakened Safeguards Are Justified: gate must fail open if Bazel setup fails transiently.
       continue-on-error: true
       uses: ./.github/actions/setup-buildbuddy
+      with:
+        repo-cache: "false"
 
     - name: Evaluate impacted targets with bazel-diff
       id: run-gate

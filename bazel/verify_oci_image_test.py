@@ -591,3 +591,72 @@ fileContentTests:
         encoding="utf-8",
     )
     assert verify_oci_image(image, [spec]) == []
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        "sha256:../../etc/passwd",
+        "../foo:deadbeef",
+        "sha256:../secret",
+        "sha256:abc/def",
+        "..:deadbeef",
+        "no-colon-digest",
+        "sha256:not-hex!",
+        "SHA256:deadbeef",
+    ],
+)
+def test_rejects_invalid_or_traversal_digest(tmp_path: Path, bad_digest: str) -> None:
+    image = tmp_path / "img"
+    image.mkdir(parents=True, exist_ok=True)
+    (image / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n', encoding="utf-8")
+    (image / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
+    (image / "index.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": bad_digest,
+                        "size": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = tmp_path / "spec.yaml"
+    spec.write_text('schemaVersion: "2.0.0"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid OCI digest"):
+        verify_oci_image(image, [spec])
+
+
+def test_symlinked_blob_in_runfiles_still_loads(tmp_path: Path) -> None:
+    layer = _make_layer([{"name": "etc/hello.txt", "data": "hello\n"}])
+    external_blobs = tmp_path / "external_blobs"
+    external_blobs.mkdir()
+    image = _make_oci_image(tmp_path / "img", config_obj={}, layers=[layer])
+
+    # Simulate Bazel runfiles where blobs inside `blobs/sha256/` are symlinks
+    # to files stored outside `image/blobs`.
+    for blob in (image / "blobs" / "sha256").iterdir():
+        target = external_blobs / blob.name
+        target.write_bytes(blob.read_bytes())
+        blob.unlink()
+        blob.symlink_to(target)
+
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileContentTests:
+  - name: "symlinked blob readable"
+    path: "/etc/hello.txt"
+    expectedContents:
+      - "^hello$"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []
+

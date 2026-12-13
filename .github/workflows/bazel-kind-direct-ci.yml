@@ -75,8 +75,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-buildbuddy
-
       - name: Log in to GHCR
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         env:
@@ -125,6 +123,47 @@ jobs:
           source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
 
+      - name: Start background Kind cluster and seed builder preparation
+        env:
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+          rm -f "${precreate_done}" "${precreate_done}.tmp"
+
+          # Overlap Kind node image ensure + cluster creation and seed-builder
+          # warmup with setup-buildbuddy and the single `bazel test` build phase.
+          bash ci/scripts/background-step.sh start kind-precreate bash -c '
+            set -euo pipefail
+            precreate_done="$1"
+            exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
+            trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
+            bash infra/space/kind/scripts/kind-node-image.sh ensure
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
+            bash infra/space/kind/scripts/prepare-cluster.sh
+            t2=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
+          ' _ "${precreate_done}"
+
+          bash ci/scripts/background-step.sh start seed-builder bash -c '
+            set -euo pipefail
+            exec >bazel-kind-diagnostics/seed-builder.log 2>&1
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: build-seed.sh --builder-only ==="
+            bash infra/space/kind/scripts/build-seed.sh --builder-only
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: finished ($((t1 - t0))s) ==="
+          '
+
+      - uses: ./.github/actions/setup-buildbuddy
+
       - name: Run Bazel-native Kind Direct systemtest
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
@@ -142,26 +181,6 @@ jobs:
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
-          rm -f "${precreate_done}" "${precreate_done}.tmp"
-
-          # Overlap Kind node image ensure + cluster/observability creation with
-          # the single `bazel test` build phase. The systemtest plugin waits for
-          # `precreate_done` in parallel with verifying/loading OCI tarballs so
-          # Bazel only builds once without re-stamping or double-staging outputs.
-          (
-            set -euo pipefail
-            rc=0
-            trap 'rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"' EXIT
-            t0=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
-            bash infra/space/kind/scripts/kind-node-image.sh ensure
-            t1=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
-            bash infra/space/kind/scripts/prepare-cluster.sh
-            t2=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
-          ) >bazel-kind-diagnostics/precreate-cluster.log 2>&1 &
-          prep_pid=$!
 
           test_rc=0
           SPACE_KIND_PRECREATED_CLUSTER=1 \
@@ -173,8 +192,15 @@ jobs:
               --profile=bazel-profiles/kind-direct.profile.gz \
               //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
 
+          seed_rc=0
+          bash ci/scripts/background-step.sh wait seed-builder || seed_rc=$?
+          if (( seed_rc != 0 )); then
+            echo "::warning::Background seed-builder warmup exited ${seed_rc}; main seed build ran its own path"
+            tail -n 80 bazel-kind-diagnostics/seed-builder.log || true
+          fi
+
           prep_rc=0
-          wait "${prep_pid}" || prep_rc=$?
+          bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
           if (( prep_rc != 0 )); then
             echo "::error::Background Kind cluster preparation failed (exit ${prep_rc})"
             tail -n 120 bazel-kind-diagnostics/precreate-cluster.log || true
@@ -195,7 +221,7 @@ jobs:
             fi
           done
           if [[ "${{ job.status }}" == "failure" ]]; then
-            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/seed-builder.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
               if [[ -f "$f" ]]; then
                 echo "=== tail -n 120 $f ==="
                 tail -n 120 "$f" || true

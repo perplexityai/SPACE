@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -51,6 +52,7 @@ _SUPPORTED_METADATA_KEYS = frozenset(
     }
 )
 _MAX_SYMLINK_HOPS = 40
+_OCI_DIGEST_RE = re.compile(r"^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-fA-F0-9]+$")
 
 
 @dataclass(slots=True)
@@ -120,13 +122,30 @@ def normalize_path(name: str) -> str:
 
 
 def _blob_path(image_dir: Path, digest: str) -> Path:
-    if ":" not in digest:
+    if not isinstance(digest, str) or not _OCI_DIGEST_RE.fullmatch(digest):
         raise ValueError(f"invalid OCI digest '{digest}'")
     algo, hex_digest = digest.split(":", 1)
-    path = image_dir / "blobs" / algo / hex_digest
-    if not path.is_file():
-        raise FileNotFoundError(f"OCI blob missing for digest '{digest}': {path}")
-    return path
+    blobs_root = (image_dir / "blobs").resolve()
+    candidate = Path(os.path.normpath(str(blobs_root / algo / hex_digest)))
+    try:
+        candidate.relative_to(blobs_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"OCI blob path for digest '{digest}' escapes '{blobs_root}'"
+        ) from exc
+    if candidate == blobs_root:
+        raise ValueError(f"invalid OCI digest '{digest}'")
+    if not candidate.is_symlink():
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(blobs_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"OCI blob path for digest '{digest}' escapes '{blobs_root}'"
+            ) from exc
+    if not candidate.is_file():
+        raise FileNotFoundError(f"OCI blob missing for digest '{digest}': {candidate}")
+    return candidate
 
 
 def _parse_platform(platform: str) -> tuple[str, str, str | None]:

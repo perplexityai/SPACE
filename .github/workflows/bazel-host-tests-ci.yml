@@ -49,7 +49,7 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_gateway != 'false')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
     # traffic parity on the host runner; remove once Bazel replaces the legacy
@@ -60,6 +60,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Build Gateway traffic binaries
         shell: bash
         run: |
@@ -130,7 +132,7 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
     # Non-blocking during the Bazel shadow CI rollout while verifying host-local
     # btrfs privileged Rust test parity; non-btrfs privileged tests run on
@@ -141,6 +143,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Install privileged btrfs test host dependencies
         shell: bash
         run: |

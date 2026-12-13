@@ -88,7 +88,7 @@ jobs:
 
   lint:
     name: Bazel shadow lint (Gazelle & Buildifier)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     continue-on-error: true
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
@@ -99,6 +99,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)
         shell: bash
         run: |
@@ -158,7 +160,7 @@ jobs:
   bazel-diff-base-hashes:
     name: Publish bazel-diff base hashes
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-16core
     timeout-minutes: 15
     # Weakened Safeguards Are Justified: cache publication is an optimization; PR gates fail open on cache miss.
     continue-on-error: true
@@ -169,6 +171,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - uses: ./.github/actions/bazel-diff-gate
         with:
           mode: publish
