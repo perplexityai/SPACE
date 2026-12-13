@@ -23,7 +23,7 @@ space_rust_library(
     },
     compile_data = [
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
-        "//shim:testdata",
+        "//shim/testdata:srcs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_sandbox_pod",
@@ -83,7 +83,7 @@ space_rust_test(
     },
     compile_data = [
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
-        "//shim:testdata",
+        "//shim/testdata:srcs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_sandbox_pod",
@@ -91,7 +91,7 @@ space_rust_test(
     data = [
         "src/tests.rs",
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
-        "//shim:testdata",
+        "//shim/testdata:srcs",
     ],
     edition = "2024",
     env = {

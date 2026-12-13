@@ -262,7 +262,7 @@ space_rust_library(
         "src/public_template_operations/fixtures/delete-template.json",
         "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
         "src/routes/public_docs/openapi-3.1-schema.json",
-        "//:firecracker_recipes",
+        "//templates/firecracker/recipes:srcs",
     ],
     crate_features = [
         "datadog",
@@ -841,7 +841,7 @@ space_rust_test(
         "src/public_template_operations/fixtures/delete-template.json",
         "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
         "src/routes/public_docs/openapi-3.1-schema.json",
-        "//:firecracker_recipes",
+        "//templates/firecracker/recipes:srcs",
     ],
     crate_features = [
         "datadog",
@@ -862,7 +862,7 @@ space_rust_test(
         "src/public_template_operations/fixtures/delete-template.json",
         "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
         "src/routes/public_docs/openapi-3.1-schema.json",
-    ] + ["//:firecracker_recipes"],
+    ] + ["//templates/firecracker/recipes:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/api",
@@ -1167,7 +1167,7 @@ space_rust_binary(
         "src/public_template_operations/fixtures/delete-template.json",
         "src/routes/public_docs/compatibility/m1_openapi_baseline.json",
         "src/routes/public_docs/openapi-3.1-schema.json",
-        "//:firecracker_recipes",
+        "//templates/firecracker/recipes:srcs",
     ],
     crate_features = [
         "datadog",

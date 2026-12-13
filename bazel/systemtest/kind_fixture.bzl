@@ -3,9 +3,9 @@
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest_fixture_rule")
 
 def with_kind_rust_build_env(base_env):
-    """Returns a configurable env dict setting SPACE_KIND_RUST_BUILD from //bazel:kind_test_hooks."""
+    """Returns a configurable env dict setting SPACE_KIND_RUST_BUILD from //bazel/core:kind_test_hooks."""
     return select({
-        "//bazel:kind_test_hooks_enabled": dict(base_env, SPACE_KIND_RUST_BUILD = "test-hooks"),
+        "//bazel/core:kind_test_hooks_enabled": dict(base_env, SPACE_KIND_RUST_BUILD = "test-hooks"),
         "//conditions:default": dict(base_env, SPACE_KIND_RUST_BUILD = "release"),
     })
 

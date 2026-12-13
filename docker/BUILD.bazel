@@ -600,7 +600,7 @@ expand_template(
     name = "kind_rust_artifacts_image_labels",
     out = "kind_rust_artifacts_image.labels",
     substitutions = select({
-        "//bazel:kind_test_hooks_enabled": {
+        "//bazel/core:kind_test_hooks_enabled": {
             "{KIND_RUST_BUILD}": "test-hooks",
         },
         "//conditions:default": {
@@ -662,7 +662,7 @@ expand_template(
     out = "kind_key_broker_image.labels",
     stamp = -1,
     stamp_substitutions = select({
-        "//bazel:kind_test_hooks_enabled": {
+        "//bazel/core:kind_test_hooks_enabled": {
             "{KIND_RUST_BUILD}": "test-hooks",
             "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
         },
@@ -672,7 +672,7 @@ expand_template(
         },
     }),
     substitutions = select({
-        "//bazel:kind_test_hooks_enabled": {
+        "//bazel/core:kind_test_hooks_enabled": {
             "{KIND_RUST_BUILD}": "test-hooks",
             "{STABLE_GIT_SHA}": "unknown",
         },
@@ -851,7 +851,7 @@ expand_template(
     name = "kind_service_image_rust_build_label",
     out = "kind_service_image_rust_build.labels",
     substitutions = select({
-        "//bazel:kind_test_hooks_enabled": {
+        "//bazel/core:kind_test_hooks_enabled": {
             "{KIND_RUST_BUILD}": "test-hooks",
         },
         "//conditions:default": {
@@ -975,7 +975,7 @@ genrule(
     ],
     outs = ["kind_service_images.manifest.json"],
     cmd = select({
-        "//bazel:kind_test_hooks_enabled": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "test-hooks"),
+        "//bazel/core:kind_test_hooks_enabled": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "test-hooks"),
         "//conditions:default": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "release"),
     }),
     target_compatible_with = _LINUX_AMD64_ONLY,
@@ -997,7 +997,7 @@ _py_test(
     }) + [
         "--rust-build",
     ] + select({
-        "//bazel:kind_test_hooks_enabled": ["test-hooks"],
+        "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
         "//conditions:default": ["release"],
     }),
     data = [":kind_rust_artifacts_image"],

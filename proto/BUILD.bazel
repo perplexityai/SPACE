@@ -1,0 +1,24 @@
+# Protobuf definitions kept in a dedicated package free of dev_dependency
+# loads so downstream Bzlmod consumers building @space//crates/... do not
+# evaluate the root BUILD.bazel package.
+# gazelle:ignore
+
+exports_files(
+    [
+        "execution/v1/execution.proto",
+        "execution/v1/fixtures/e0.canonical",
+        "execution/v1/fixtures/e0.json",
+        "node/api/v1/native_file_access.proto",
+        "node/runtime/manager/v1/manager.proto",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

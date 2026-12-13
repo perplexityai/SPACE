@@ -5,6 +5,7 @@ module(
 )
 
 bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
 bazel_dep(name = "platforms", version = "1.1.0")
@@ -17,7 +18,6 @@ bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
 bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
 bazel_dep(name = "bazel_lib", version = "3.7.0", dev_dependency = True)
-bazel_dep(name = "bazel_skylib", version = "1.9.2", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
 bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
 bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
@@ -408,13 +408,13 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
-    build_script_data = ["//bazel:protoc_include_dir"],
+    build_script_data = ["//bazel/core:protoc_include_dir"],
     build_script_env = {
         "PROTOC": "$${pwd}/$(PROTOC)",
         "PROTOC_INCLUDE": "$${pwd}/$(PROTOC_INCLUDE)",
     },
-    build_script_toolchains = ["//bazel:protoc_vars"],
-    build_script_tools = ["//bazel:protoc"],
+    build_script_toolchains = ["//bazel/core:protoc_vars"],
+    build_script_tools = ["//bazel/core:protoc"],
     crate = "open-feature-flagd",
     repositories = ["space_crates"],
 )
@@ -438,6 +438,9 @@ use_repo(crate, crates = "space_crates")
 inject_repo(crate, "aws-lc")
 
 include("//bazel:crates.MODULE.bazel")
+
+dev_test_rules = use_extension("//bazel:dev_test_rules.bzl", "dev_test_rules")
+use_repo(dev_test_rules, "space_dev_test_rules")
 
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")

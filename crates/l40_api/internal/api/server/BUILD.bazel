@@ -117,7 +117,7 @@ space_rust_library(
         "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
         "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
     },
-    compile_data = ["//:proto_inputs"],
+    compile_data = ["//proto:srcs"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -384,7 +384,7 @@ space_rust_test(
         "//crates/test_support/node/api/sim:lib": "pplx_space_node_api_sim",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = ["//:proto_inputs"],
+    compile_data = ["//proto:srcs"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -399,7 +399,7 @@ space_rust_test(
     data = glob([
         "src/**/*.snap",
         "tests/**/*.snap",
-    ]) + ["//:proto_inputs"],
+    ]) + ["//proto:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/internal/api/server",
@@ -592,7 +592,7 @@ space_rust_test(
         "//crates/test_support/node/api/sim:lib": "pplx_space_node_api_sim",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    compile_data = ["//:proto_inputs"],
+    compile_data = ["//proto:srcs"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -607,7 +607,7 @@ space_rust_test(
     data = glob([
         "src/**/*.snap",
         "tests/**/*.snap",
-    ]) + ["//:proto_inputs"],
+    ]) + ["//proto:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/internal/api/server",

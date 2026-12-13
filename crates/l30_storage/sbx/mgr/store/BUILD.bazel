@@ -119,7 +119,7 @@ space_rust_library(
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
         "//crates/l30_storage/sbx/mgr/migrations:lib": "pplx_space_sbx_mgr_migrations",
     },
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "default",
         "test-support",
@@ -344,7 +344,7 @@ space_rust_test(
         "//crates/l30_storage/sbx/mgr/migrations:lib": "pplx_space_sbx_mgr_migrations",
     },
     args = ["--test-threads=1"],
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "default",
         "test-support",
@@ -353,7 +353,7 @@ space_rust_test(
     crate_root = "src/lib.rs",
     data = glob(["src/db/**"]) + [
         "src/db.rs",
-        "//:db_inputs",
+        "//db:inputs",
     ],
     edition = "2024",
     env = {

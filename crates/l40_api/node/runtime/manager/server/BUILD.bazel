@@ -44,7 +44,7 @@ space_rust_library(
         "//crates/l40_api/node/runtime/core:lib": "pplx_space_node_runtime_core",
         "//crates/l40_api/node/runtime/manager/client:lib": "pplx_space_node_runtime_manager_client",
     },
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -161,7 +161,7 @@ space_rust_test(
         "//crates/l40_api/node/runtime/core:lib": "pplx_space_node_runtime_core",
         "//crates/l40_api/node/runtime/manager/client:lib": "pplx_space_node_runtime_manager_client",
     },
-    compile_data = ["//:db_inputs"],
+    compile_data = ["//db:inputs"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -171,7 +171,7 @@ space_rust_test(
     ],
     crate_name = "pplx_space_node_runtime_manager",
     crate_root = "src/lib.rs",
-    data = ["//:db_inputs"],
+    data = ["//db:inputs"],
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {

@@ -1,0 +1,45 @@
+# Core non-dev Bazel targets needed by downstream Bzlmod consumers (protoc
+# toolchain wrappers and workspace build settings). Kept free of any
+# dev_dependency = True loads.
+# gazelle:ignore
+
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
+
+resolved_protoc(
+    name = "protoc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_includes",
+    actual = "@protobuf//:well_known_type_protos",
+    visibility = ["//visibility:public"],
+)
+
+protoc_include_dir(
+    name = "protoc_include_dir",
+    srcs = ["@protobuf//:well_known_type_protos"],
+    visibility = ["//visibility:public"],
+)
+
+protoc_vars(
+    name = "protoc_vars",
+    include_dir = ":protoc_include_dir",
+    protoc = ":protoc",
+    visibility = ["//visibility:public"],
+)
+
+# Build setting for Kind test-hooks Rust builds (`--config=kind-test-hooks`).
+# Default is False so normal and release builds never compile test-only hooks.
+bool_flag(
+    name = "kind_test_hooks",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "kind_test_hooks_enabled",
+    flag_values = {":kind_test_hooks": "true"},
+    visibility = ["//visibility:public"],
+)

@@ -247,7 +247,7 @@ space_rust_library(
     },
     compile_data = [
         "src/service/template_apps/observe.sh",
-        "//:proto_inputs",
+        "//proto:srcs",
     ],
     crate_features = [
         "datadog",
@@ -744,7 +744,7 @@ space_rust_test(
     args = ["--test-threads=1"],
     compile_data = [
         "src/service/template_apps/observe.sh",
-        "//:proto_inputs",
+        "//proto:srcs",
     ],
     crate_features = [
         "datadog",
@@ -754,7 +754,7 @@ space_rust_test(
     ],
     crate_name = "pplx_space_sbx_mgr",
     crate_root = "src/lib.rs",
-    data = glob(["src/**/*.snap"]) + ["src/service/template_apps/observe.sh"] + ["//:proto_inputs"],
+    data = glob(["src/**/*.snap"]) + ["src/service/template_apps/observe.sh"] + ["//proto:srcs"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",

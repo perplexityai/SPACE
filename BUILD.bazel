@@ -28,7 +28,6 @@
 
 load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@npm//:defs.bzl", "npm_link_all_packages")
-load("//bazel:migrations.bzl", "assert_migration_filenames")
 
 npm_link_all_packages(name = "node_modules")
 
@@ -120,17 +119,15 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-assert_migration_filenames(files = glob(["db/*/*.sql"]))
-
-filegroup(
+alias(
     name = "db_inputs",
-    srcs = glob(["db/**"]),
+    actual = "//db:inputs",
     visibility = ["//visibility:public"],
 )
 
-filegroup(
+alias(
     name = "postgres_migrations",
-    srcs = glob(["db/postgres/*.sql"]),
+    actual = "//db:postgres_migrations",
     visibility = ["//bazel:__pkg__"],
 )
 
@@ -149,20 +146,12 @@ filegroup(
         "README.md",
         "SECURITY.md",
         "crates/AGENTS.md",
-        "db/README.md",
-        "db/postgres/20261002070625_baseline.up.sql",
-        "db/runtime-manager/20261012064915_artifact_operations.up.sql",
         "examples/first_sandbox.py",
         "infra/space/kind/README.md",
         "infra/space/kind/scripts/host-udev-mask.sh",
         "infra/space/kind/scripts/install-fc-vendor.sh",
         "infra/space/kind/scripts/install-prereqs.sh",
         "infra/space/kind/scripts/up.sh",
-        "proto/execution/v1/execution.proto",
-        "proto/execution/v1/fixtures/e0.canonical",
-        "proto/execution/v1/fixtures/e0.json",
-        "proto/node/api/v1/native_file_access.proto",
-        "proto/node/runtime/manager/v1/manager.proto",
         "templates/cloud-hypervisor/windows/README.md",
         "//ci:check-scopes/README.md",
         "//ci:guest-update-required-since",
@@ -185,7 +174,15 @@ filegroup(
         "//crates/l50_app/admin/cli:README.md",
         "//crates/l50_app/ssh/cli:src/main.rs",
         "//crates/tools/archcheck:README.md",
+        "//db:README.md",
+        "//db:postgres/20261002070625_baseline.up.sql",
+        "//db:runtime-manager/20261012064915_artifact_operations.up.sql",
         "//docs:srcs",
+        "//proto:execution/v1/execution.proto",
+        "//proto:execution/v1/fixtures/e0.canonical",
+        "//proto:execution/v1/fixtures/e0.json",
+        "//proto:node/api/v1/native_file_access.proto",
+        "//proto:node/runtime/manager/v1/manager.proto",
         "//scripts:benchmarks/README.md",
         "//scripts:build-guide-docs.sh",
         "//scripts/console-loop:README.md",
@@ -208,9 +205,9 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-filegroup(
+alias(
     name = "proto_inputs",
-    srcs = glob(["proto/**"]),
+    actual = "//proto:srcs",
     visibility = ["//visibility:public"],
 )
 
