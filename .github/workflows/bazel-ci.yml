@@ -152,3 +152,21 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  bazel-diff-base-hashes:
+    name: Publish bazel-diff base hashes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Weakened Safeguards Are Justified: cache publication is an optimization; PR gates fail open on cache miss.
+    continue-on-error: true
+    env:
+      BB_READ_ONLY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: publish

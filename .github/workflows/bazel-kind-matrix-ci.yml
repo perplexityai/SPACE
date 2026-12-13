@@ -33,9 +33,34 @@ env:
   BAZEL_REMOTE_EXEC: "1"
 
 jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run_smoke: ${{ fromJSON(steps.gate.outputs.groups_json).run_smoke }}
+      run_firewall: ${{ fromJSON(steps.gate.outputs.groups_json).run_firewall }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            run_smoke=//bazel/systemtest:kind_smoke_shard_*_test
+            run_firewall=//bazel/systemtest:kind_firewall_rules_*_test
+          extra-fail-open-paths: |
+            infra/space/kind/scripts/*
+            scripts/lib/space-smoke-prereqs.sh
+
   kind-smoke:
     name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
+    needs: [diff-gate]
     if: >-
+      needs.diff-gate.outputs.run_smoke == 'true' &&
       github.repository == 'perplexityai/SPACE' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
@@ -206,7 +231,9 @@ jobs:
 
   kind-firewall-rules-smoke:
     name: Kind Firewall Rules (${{ matrix.scenario }}, Bazel systemtest shadow)
+    needs: [diff-gate]
     if: >-
+      needs.diff-gate.outputs.run_firewall == 'true' &&
       github.repository == 'perplexityai/SPACE' &&
       (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))

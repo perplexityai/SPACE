@@ -94,3 +94,74 @@ tarball linearly once per `fileExistenceTest` entry:
   duplicates >11 GB across jobs and exceeds GitHub Actions' 10 GB cache
   eviction cap. Share a single cache key across jobs and save the cache only on
   `main` pushes in the primary job.
+
+## Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)
+
+### Head-to-head benchmark (`bazel-diff` v83.0.0 vs. `target-determinator` v0.34.1)
+
+Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
+(the same runner class used by GitHub Actions `ubuntu-24.04` pre-flight jobs):
+
+| Tool & mode | Measured result on SPACE `main` (`ae8fd88`, 4 vCPU / 7.8 GiB RAM) | Verdict |
+| --- | --- | --- |
+| `Tinder/bazel-diff` v83.0.0 (`bazel-diff-rust-linux-amd64`, `--partialGraph` + `--baseHashes` + `--seed-filepaths`) | **~0.5 s** incremental head hash + impacted-target diff on source-only PRs (no `bazel query` invocation when cached `base_pg.json` hits) | **Adopted** for the 4 `no-remote-exec` CI workflows |
+| `bazel-contrib/target-determinator` v0.34.1 | **OOMs** on 4 vCPU / 7.8 GiB RAM while analyzing 746,894 configured targets and fetching ~12 GiB of external repositories | **Rejected** — requires full configured-graph analysis and exceeds 4-core runner memory |
+
+### How the `--partialGraph` + `--seed-filepaths` gate works
+
+1. **Base hash publication (`push` to `main`).** The `bazel-diff-base-hashes`
+   job in [`.github/workflows/bazel-ci.yml`](../.github/workflows/bazel-ci.yml)
+   runs `bazel-diff-rust-linux-amd64` v83.0.0 (SHA-256 verified) with
+   `--partialGraph` and `-s .github/actions/bazel-diff-gate/seed-filepaths.txt`
+   (`.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`,
+   `MODULE.bazel.lock`) and saves `base_pg.json` to `actions/cache` under
+   `bazel-diff-v83-${{ github.sha }}`.
+2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s).** Each of the 4
+   `no-remote-exec` workflows invokes
+   [`.github/actions/bazel-diff-gate/action.yml`](../.github/actions/bazel-diff-gate/action.yml)
+   before provisioning heavy 16-core or host-privileged runners:
+   - [`.github/workflows/bazel-kind-direct-ci.yml`](../.github/workflows/bazel-kind-direct-ci.yml):
+     `//bazel/systemtest:kind_direct_smoke_test`
+   - [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml):
+     `//bazel/systemtest:kind_smoke_shard_*_test` (`run_smoke`) and
+     `//bazel/systemtest:kind_firewall_rules_*_test` (`run_firewall`)
+   - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
+     `//bazel/guest_kernel:guest_kernel_smoke_test`,
+     `//scripts/tests:test_firecracker_kernel_build`, and
+     `//ci/scripts:test_guest_kernel_ci`
+   - [`.github/workflows/bazel-host-tests-ci.yml`](../.github/workflows/bazel-host-tests-ci.yml):
+     `//bazel:privileged_btrfs_rust_tests` + `//bazel:run_privileged_test`
+     (`run_btrfs`), and `//bazel:gateway_traffic_bins` +
+     `//bazel:gateway_traffic_test` (`run_gateway`)
+3. **Why RBE-cached lanes are intentionally NOT gated.** Standard Bazel lanes
+   (`bazel-ci.yml` `bazel test --config=ci //...` and `lint`) already rely on
+   BuildBuddy RBE action and test caching (~98–99% cache hit rate on warm PRs)
+   and execute in parallel on remote workers. Adding a pre-flight `bazel-diff`
+   gate to RBE-cached lanes saves negligible wall time while introducing an
+   extra serial step before remote execution starts. Only `no-remote-exec`
+   host/KVM/Kind lanes — which must boot local clusters, kernels, or btrfs
+   fixtures on dedicated runners even when nothing in their transitive graph
+   changed — benefit materially from pre-flight target-impact gating.
+
+### Fail-open invariants
+
+The gate is strictly fail-open so a tooling or cache issue can never silently
+skip a required test:
+
+- **Non-PR events always run.** `push`, `merge_group`, `schedule`, and
+  `workflow_dispatch` emit `should_run=true` immediately without downloading or
+  invoking `bazel-diff`.
+- **Global config and workflow edits always run.** If `git diff --name-only
+  "$BASE_SHA...HEAD"` touches `.github/workflows/bazel-*.yml`,
+  `.github/actions/bazel-diff-gate/**`, `.github/actions/setup-buildbuddy/**`,
+  `.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel.lock`,
+  or workflow-specific host setup scripts (`extra-fail-open-paths`), the
+  precheck fails open immediately with zero Bazel startup cost, eliminating
+  `.bazelrc` and runner-script false negatives.
+- **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
+  cached, the gate computes `BASE_SHA` hashes in a temporary detached git
+  worktree (seeded by any fallback `bazel-diff-v83-` cache entry if present).
+- **Fail open on any error.** Shallow git history, missing base commit,
+  download/checksum failure, Bazel setup failure, or any non-zero `bazel-diff`
+  exit emits `should_run=true` (and `"true"` for every group) with a workflow
+  warning.

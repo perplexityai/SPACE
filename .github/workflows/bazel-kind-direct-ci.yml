@@ -19,8 +19,31 @@ env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            should_run=//bazel/systemtest:kind_direct_smoke_test
+          extra-fail-open-paths: |
+            infra/space/kind/scripts/*
+            scripts/lib/space-smoke-prereqs.sh
+
   kind-direct-shadow:
     name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/5)
+    needs: [diff-gate]
+    if: needs.diff-gate.outputs.should_run == 'true'
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 120
     strategy:
