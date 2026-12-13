@@ -29,10 +29,15 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'template_name',
-      width: 180,
+      width: 240,
       render: (value: string, record: WarmPoolPolicy) => (
-        <Space size={4}>
-          <Link href={templateHref(value, 'pool')} style={{ fontWeight: 600 }}>{value}</Link>
+        <Space orientation="vertical" size={0} style={{ width: '100%' }}>
+          <Link
+            href={templateHref(value, 'pool')}
+            style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+          >
+            {value}
+          </Link>
           <Text type="secondary" style={{ fontSize: 12 }}>({record.runtime})</Text>
         </Space>
       ),

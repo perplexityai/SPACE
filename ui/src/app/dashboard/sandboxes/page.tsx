@@ -1629,7 +1629,12 @@ function SandboxesPage() {
         </Link>
       ),
     },
-    { title: 'Runtime', dataIndex: 'runtime', width: 76, render: (v: string) => v || 'fc' },
+    {
+      title: 'Runtime',
+      dataIndex: 'runtime',
+      width: 92,
+      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{v || 'fc'}</span>,
+    },
     {
       title: 'State',
       dataIndex: 'status',
@@ -1650,15 +1655,30 @@ function SandboxesPage() {
     {
       title: 'Template',
       dataIndex: 'template',
-      width: 120,
+      width: 185,
       render: (v: string, record) => {
         if (!v) return '—';
         const contentHash = record.content_hash || record.image_hash;
-        return contentHash ? (
-          <Tooltip title={templateTooltip(record, contentHash)}>
-            <span style={{ cursor: 'help' }}>{v}</span>
+        const label = (
+          <span
+            style={{
+              cursor: contentHash ? 'help' : undefined,
+              display: '-webkit-box',
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+            }}
+          >
+            {v}
+          </span>
+        );
+        return (
+          <Tooltip title={contentHash ? templateTooltip(record, contentHash) : v}>
+            {label}
           </Tooltip>
-        ) : v;
+        );
       },
     },
     {
@@ -1727,9 +1747,27 @@ function SandboxesPage() {
     {
       title: 'Org',
       dataIndex: 'org_id',
-      width: 130,
-      ellipsis: true,
-      render: (orgId: string | null) => (orgId ? <Link href={`/dashboard/orgs/${orgId}`}>{orgNames.get(orgId) ?? orgId}</Link> : '—'),
+      width: 145,
+      ellipsis: { showTitle: false },
+      render: (orgId: string | null) => {
+        if (!orgId) return '—';
+        const name = orgNames.get(orgId) ?? orgId;
+        return (
+          <Tooltip title={name}>
+            <Link
+              href={`/dashboard/orgs/${orgId}`}
+              style={{
+                display: 'block',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {name}
+            </Link>
+          </Tooltip>
+        );
+      },
     },
     {
       title: 'User',
