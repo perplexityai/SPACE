@@ -1,4 +1,5 @@
 exports_files([
+    "aws-lc-windows-clang-cl.patch",
     "rules-rs-cfg-and-optional-deps.patch",
     "rules-systemtest-env-inherit.patch",
     "rules-systemtest-src-runner.patch",
