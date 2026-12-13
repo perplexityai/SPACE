@@ -7,13 +7,14 @@ flag, the caller's own local configuration. So a deployment with no flag
 backend at all is a supported configuration; it just cannot change a flag
 without a redeploy.
 
-Three deployment shapes are supported:
+Four deployment shapes are supported:
 
 | Shape | Cargo features | Runtime configuration | Who it is for |
 | -- | -- | -- | -- |
 | No provider | `--no-default-features` | none | a deployment whose flags are fixed at build time |
-| flagd, via OpenFeature | `flagd` | `SPACE_FLAGD_ENABLED=true`, plus `FLAGD_*` | an OSS SPACE cluster |
-| Eppo | `eppo` (default) | `EPPO_SDK_KEY` | deployments using Eppo |
+| OpenFeature (injected provider) | `openfeature` (default) | injected in `main` via `OpenFeatureProvider::new` | deployments supplying their own OpenFeature provider |
+| flagd, via OpenFeature | `flagd` | `SPACE_FLAGD_ENABLED=true`, plus `FLAGD_*` | an OSS SPACE cluster using flagd |
+| Eppo | `eppo` | `EPPO_SDK_KEY` | deployments using Eppo |
 
 The crate builds and passes its tests in each. Nothing in the evaluation path
 names a vendor: `FeatureFlagProvider` carries plain scalars and one typed read
