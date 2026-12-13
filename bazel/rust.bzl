@@ -398,7 +398,7 @@ def _with_test_hooks_deps(kwargs):
     return updated
 
 def space_rust_library(name, **kwargs):
-    """Declares a Rust library target with workspace lint and isolated-feature variants.
+    """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
     Args:
       name: Name of the library target.
