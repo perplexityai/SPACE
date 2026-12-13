@@ -9,7 +9,9 @@ For the underlying Kind cluster topology and Tilt-based inner loop, see
 [Local SPACE on KinD](../../infra/space/kind/README.md) and
 [Install and configure locally](../../docs/installation.md). For the typed
 smoke scenario inventory itself, see
-[Native API smoke coverage](../../docs/native-api-hardening.md).
+[Native API smoke coverage](../../docs/native-api-hardening.md). For measured
+OCI/RBE build performance findings and rejected experiments, see
+[`bazel/PERF_NOTES.md`](../PERF_NOTES.md).
 
 ## Architecture overview
 
