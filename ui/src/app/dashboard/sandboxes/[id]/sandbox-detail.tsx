@@ -1853,7 +1853,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
         <ExecCard sandbox={sandbox} />
 
-        <TerminalCard sandbox={sandbox} ownOrg={ownOrg} />
+        <TerminalCard key={sandbox.id} sandbox={sandbox} ownOrg={ownOrg} />
 
       </Space>
 

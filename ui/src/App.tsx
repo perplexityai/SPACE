@@ -33,17 +33,17 @@ export default function App() {
               <Switch>
                 <Route path="/dashboard" component={DashboardPage} />
                 <Route path="/dashboard/orgs" component={OrgsPage} />
-                <Route path="/dashboard/orgs/:id" component={OrgDetailPage} />
+                <Route path="/dashboard/orgs/:id">{(params) => <OrgDetailPage key={params.id} />}</Route>
                 <Route path="/dashboard/users" component={UsersPage} />
-                <Route path="/dashboard/users/:id" component={UserDetailPage} />
+                <Route path="/dashboard/users/:id">{(params) => <UserDetailPage key={params.id} />}</Route>
                 <Route path="/dashboard/api-keys" component={ApiKeysPage} />
                 <Route path="/dashboard/sandboxes" component={SandboxesPage} />
-                <Route path="/dashboard/sandboxes/:id" component={SandboxDetailRoute} />
+                <Route path="/dashboard/sandboxes/:id">{(params) => <SandboxDetailRoute key={params.id} />}</Route>
                 <Route path="/dashboard/credential-rules" component={CredentialRulesPage} />
                 <Route path="/dashboard/templates" component={TemplatesPageRoute} />
-                <Route path="/dashboard/templates/:name" component={TemplateDetailRoute} />
+                <Route path="/dashboard/templates/:name">{(params) => <TemplateDetailRoute key={params.name} />}</Route>
                 <Route path="/dashboard/nodes" component={NodesPage} />
-                <Route path="/dashboard/nodes/:id" component={NodeDetailPage} />
+                <Route path="/dashboard/nodes/:id">{(params) => <NodeDetailPage key={params.id} />}</Route>
                 <Route path="/dashboard/operations" component={OperationsPage} />
                 <Route path="/dashboard/audit" component={AuditPage} />
                 <Route>

@@ -106,6 +106,8 @@ function joinTargetPath(target, rawUrl) {
 
 function proxyHttpRequest(req, res, target) {
   const client = target.protocol === 'https:' ? https : http;
+  let activeUpstreamRes = null;
+
   const upstreamReq = client.request(
     {
       protocol: target.protocol,
@@ -117,7 +119,19 @@ function proxyHttpRequest(req, res, target) {
       timeout: PROXY_TIMEOUT_MS,
     },
     (upstreamRes) => {
+      activeUpstreamRes = upstreamRes;
       res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+
+      upstreamRes.on('close', () => {
+        if (!upstreamRes.complete && !res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      });
+
       upstreamRes.pipe(res);
     },
   );
@@ -130,13 +144,25 @@ function proxyHttpRequest(req, res, target) {
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Bad Gateway');
-    } else {
-      res.end();
+    } else if (!res.destroyed) {
+      res.destroy();
     }
   });
 
   req.on('aborted', () => {
     upstreamReq.destroy();
+    if (activeUpstreamRes && !activeUpstreamRes.destroyed) {
+      activeUpstreamRes.destroy();
+    }
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      upstreamReq.destroy();
+      if (activeUpstreamRes && !activeUpstreamRes.destroyed) {
+        activeUpstreamRes.destroy();
+      }
+    }
   });
 
   req.pipe(upstreamReq);
@@ -230,7 +256,7 @@ const server = http.createServer((req, res) => {
   }
 
   const staticFile = resolveStaticFile(req.url);
-  if (staticFile) {
+  if (staticFile && staticFile.fullPath !== indexTemplatePath) {
     const ext = path.extname(staticFile.fullPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const isImmutable =
