@@ -386,8 +386,6 @@ space_rust_library(
         "@crates//:percent-encoding-2.3.2",
         "@crates//:prost-types-0.14.4",
         "@crates//:rand-0.10.2",
-        "@crates//:regex-1.13.1",
-        "@crates//:schemars-1.2.2",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:sha2-0.11.0",
