@@ -1,0 +1,68 @@
+name: Bazel Rust Static CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazel-rust-static-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+
+jobs:
+  rust-format:
+    name: Bazel shadow Rust format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Non-blocking during the Bazel shadow CI rollout while verifying rustfmt,
+    # Rust error policy, and env-contract parity; remove once Bazel replaces
+    # `rust-static-ci.yml`.
+    continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Check Rust formatting, error policy, and generated env contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+          bazel test --config=ci --build_tests_only --test_tag_filters=rust-error-policy --test_output=errors //crates/... //scripts/...
+          bazel test --config=ci --test_output=errors //shim:env_contract_generated_test
+
+  rust-clippy:
+    name: Bazel shadow Rust clippy & archcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Non-blocking during the Bazel shadow CI rollout while verifying workspace
+    # Clippy, Windows guest Clippy, and archcheck parity; remove once Bazel
+    # replaces `rust-static-ci.yml`.
+    continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+      - name: Run workspace Clippy, Windows guest Clippy, and archcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator
+          bazel build --config=ci //bazel:windows_guest_clippy
+          bazel test --config=ci --test_output=errors //bazel:repo_structure_test

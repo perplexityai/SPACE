@@ -32,6 +32,9 @@ common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_defaul
 # Check Rust formatting without compiling crates or running Clippy.
 build:rustfmt --output_groups=rustfmt_checks,-clippy_checks
 
+# Run Clippy without rustfmt or linking final binaries.
+build:clippy --output_groups=clippy_checks,-rustfmt_checks
+
 # Deployable release builds stamp STABLE_GIT_SHA and STABLE_BUILD_TIME into
 # go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
 # OCI image metadata without busting normal or shadow CI caches.

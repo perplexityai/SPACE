@@ -139,6 +139,7 @@ def _emit_error_policy_test(name, visibility, srcs):
         name = name + "_error_policy_test",
         srcs = srcs,
         size = "small",
+        tags = ["rust-error-policy"],
         visibility = visibility,
     )
 
