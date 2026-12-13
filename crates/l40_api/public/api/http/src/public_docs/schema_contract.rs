@@ -331,7 +331,7 @@ fn add_unknown_data_plane_frame_variant(schemas: &mut Map<String, Value>) {
 }
 
 /// Collects every `#/components/schemas/` name referenced anywhere in `value`.
-pub(super) fn collect_component_schema_references(value: &Value, names: &mut BTreeSet<String>) {
+pub fn collect_component_schema_references(value: &Value, names: &mut BTreeSet<String>) {
     match value {
         Value::Object(object) => {
             if let Some(name) = object

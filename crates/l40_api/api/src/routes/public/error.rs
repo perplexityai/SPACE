@@ -4,9 +4,11 @@
 //! convert their own store errors.
 
 pub use pplx_space_public_api_http::{
-    PublicApiError, error_contract, normalize_public_error_response, public_route_not_found,
-    with_retry_after_hint,
+    PublicApiError, normalize_public_error_response, public_route_not_found, with_retry_after_hint,
 };
+
+#[cfg(test)]
+pub(crate) use pplx_space_public_api_http::error_contract;
 
 /// A retryable-contention response for `error`, or `None` if it is a real
 /// failure. Logged here so a bounded lock wait lands at `warn` rather than the

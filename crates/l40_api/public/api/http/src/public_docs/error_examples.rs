@@ -12,7 +12,7 @@ use pplx_space_public_api::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::routes::public::error::error_contract;
+use crate::error::error_contract;
 
 const EXAMPLE_NOTE: &str = "Illustrative, not exhaustive. Messages can change. Use the returned retryable flag, not this example, to decide whether to retry.";
 
