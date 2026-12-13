@@ -141,7 +141,7 @@ jobs:
             bash infra/space/kind/scripts/kind-node-image.sh ensure
             t1=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
-            bash infra/space/kind/scripts/prepare-cluster.sh
+            bash infra/space/kind/scripts/prepare-cluster.sh --observability
             t2=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
           ) >bazel-kind-diagnostics/precreate-cluster.log 2>&1 &
