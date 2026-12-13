@@ -3,6 +3,10 @@
 load("@rules_rust//rust:defs.bzl", "rust_clippy")
 load("@with_cfg.bzl", "with_cfg")
 
+# Keep pipelined_compilation disabled inside the Windows MSVC transition:
+# rules_rust pipelined compilation (.rmeta) fails crate resolution (E0463) on
+# Windows MSVC rust_test/rust_clippy targets under experimental_use_cc_common_link,
+# while Linux/host builds benefit from pipelined_compilation=True globally.
 def _configure_windows_guest(builder):
     return (
         builder.set(
@@ -12,6 +16,10 @@ def _configure_windows_guest(builder):
             .set(
             Label("@rules_rust//rust/settings:experimental_use_cc_common_link"),
             True,
+        )
+            .set(
+            Label("@rules_rust//rust/settings:pipelined_compilation"),
+            False,
         )
             .extend(
             "action_env",
