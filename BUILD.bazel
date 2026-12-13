@@ -351,8 +351,12 @@ filegroup(
 
 filegroup(
     name = "firecracker_kernel",
-    srcs = glob(["templates/firecracker/kernel/**"]),
+    srcs = glob(
+        ["templates/firecracker/kernel/**"],
+        exclude = ["templates/firecracker/kernel/output/**"],
+    ),
     visibility = [
+        "//bazel/guest_kernel:__pkg__",
         "//ci/scripts:__pkg__",
         "//scripts/tests:__pkg__",
     ],

@@ -44,7 +44,7 @@ spec:
     # replaces them one at a time instead of taking every replica down at once.
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
+      maxSurge: {{ if kindIs "string" .Values.rollingUpdate.maxSurge }}{{ .Values.rollingUpdate.maxSurge | quote }}{{ else }}{{ .Values.rollingUpdate.maxSurge | int }}{{ end }}
       maxUnavailable: 0
     {{- else }}
     type: Recreate

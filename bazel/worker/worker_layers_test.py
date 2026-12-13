@@ -1,0 +1,85 @@
+"""Unit tests for worker OCI layer helpers."""
+
+from __future__ import annotations
+
+import io
+import os
+import tarfile
+import tempfile
+import unittest
+
+import node_identities_layer
+import usrmerge_layer
+
+
+class WorkerLayersTest(unittest.TestCase):
+    def test_rewrite_path_usrmerge(self) -> None:
+        self.assertEqual(usrmerge_layer.rewrite_path("./bin/ip"), "./usr/bin/ip")
+        self.assertEqual(usrmerge_layer.rewrite_path("./sbin/tc"), "./usr/sbin/tc")
+        self.assertEqual(
+            usrmerge_layer.rewrite_path("./lib/x86_64-linux-gnu/liblzo2.so.2"),
+            "./usr/lib/x86_64-linux-gnu/liblzo2.so.2",
+        )
+        self.assertEqual(
+            usrmerge_layer.rewrite_path("./etc/ssl/certs"),
+            "./etc/ssl/certs",
+        )
+        self.assertEqual(usrmerge_layer.rewrite_path("./bin/"), "./usr/bin")
+
+    def test_normalize_tar_preserves_files_and_rewrites_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_tar = os.path.join(tmp, "in.tar")
+            dst_tar = os.path.join(tmp, "out.tar")
+            with tarfile.open(src_tar, "w") as tf:
+                d = tarfile.TarInfo("./bin/")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+
+                f = tarfile.TarInfo("./bin/ip")
+                payload = b"elf-bytes"
+                f.size = len(payload)
+                f.mode = 0o755
+                tf.addfile(f, io.BytesIO(payload))
+
+                s = tarfile.TarInfo("./sbin/ip")
+                s.type = tarfile.SYMTYPE
+                s.linkname = "/bin/ip"
+                tf.addfile(s)
+
+            usrmerge_layer.normalize_tar(src_tar, dst_tar)
+
+            with tarfile.open(dst_tar, "r") as tf:
+                names = tf.getnames()
+                self.assertIn("./usr/bin", names)
+                self.assertIn("./usr/bin/ip", names)
+                self.assertIn("./usr/sbin/ip", names)
+                self.assertNotIn("./bin", names)
+                self.assertNotIn("./bin/ip", names)
+                self.assertEqual(tf.extractfile("./usr/bin/ip").read(), b"elf-bytes")
+                self.assertEqual(tf.getmember("./usr/sbin/ip").linkname, "/bin/ip")
+
+    def test_parse_identities(self) -> None:
+        sample = '''
+SPACE_BUILDCLIENTS_GROUP=space-buildclients
+SPACE_GROUP_SPECS="
+space-buildclients:990
+space-sidecarclients:991
+"
+SPACE_USER_SPECS="
+volmgr:space-volmgr:992:$SPACE_BUILDCLIENTS_GROUP
+"
+'''
+        groups, users = node_identities_layer.parse_node_identities(sample)
+        self.assertEqual(
+            groups,
+            [("space-buildclients", 990), ("space-sidecarclients", 991)],
+        )
+        self.assertEqual(
+            users,
+            [("space-volmgr", 992, "space-buildclients")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

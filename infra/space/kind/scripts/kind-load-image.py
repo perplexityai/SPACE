@@ -244,11 +244,84 @@ def placement() -> list[dict] | None:
     return constraints if isinstance(constraints, list) else None
 
 
+def resolve_tarball(tar_path: Path, image: str) -> tuple[str, str]:
+    """Read (source_tag, config_digest) from a Docker-save image tarball."""
+    with tarfile.open(tar_path, "r") as archive:
+        manifest_member = next(
+            (m for m in archive.getmembers() if m.name.lstrip("./") == "manifest.json"),
+            None,
+        )
+        if manifest_member is None:
+            raise SystemExit(f"kind-load: {tar_path} has no manifest.json")
+        extracted = archive.extractfile(manifest_member)
+        if extracted is None:
+            raise SystemExit(f"kind-load: could not read manifest.json in {tar_path}")
+        entries = json.loads(extracted.read().decode("utf-8"))
+        if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+            raise SystemExit(f"kind-load: invalid manifest.json in {tar_path}")
+        config_ref = str(entries[0].get("Config") or "")
+        repo_tags = entries[0].get("RepoTags") or []
+    digest = Path(config_ref).name.removesuffix(".json")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(
+            f"kind-load: could not determine config digest from {tar_path} (Config={config_ref!r})"
+        )
+    source_tag = str(repo_tags[0]) if repo_tags else f"{image}:local"
+    return source_tag, f"sha256:{digest}"
+
+
+def import_tarball_to_node(node: str, tar_path: Path, source_tag: str, ref: str) -> None:
+    """Stream a Docker-save tarball directly into a Kind node's containerd store."""
+    with tar_path.open("rb") as fh:
+        proc = subprocess.run(
+            [
+                "docker", "exec", "-i", node,
+                "ctr", "--namespace=k8s.io", "images", "import",
+                "--digests", "--all-platforms", "-",
+            ],
+            stdin=fh,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    imported_ref = ""
+    for line in proc.stdout.splitlines():
+        match = re.match(r"unpacking\s+(\S+)\s+\(", line.strip())
+        if match:
+            imported_ref = match.group(1)
+            break
+    if not imported_ref:
+        imported_ref = source_tag if "/" in source_tag else f"docker.io/library/{source_tag}"
+    target_ref = ref if "/" in ref else f"docker.io/library/{ref}"
+    if imported_ref != target_ref:
+        run([
+            "docker", "exec", node,
+            "ctr", "--namespace=k8s.io", "images", "tag",
+            "--force", imported_ref, target_ref,
+        ])
+
+
 def load(args: argparse.Namespace) -> int:
     started = time.monotonic()
-    image_id, config = resolve(args.build_ref)
-    ref = content_ref(args.image, config)
-    run(["docker", "tag", image_id, ref])
+    tar_path: Path | None = None
+    source_tag = ""
+    build_label = args.build_ref or ""
+    if args.tarball_manifest:
+        manifest = json.loads(Path(args.tarball_manifest).read_text(encoding="utf-8"))
+        tar_entry = manifest.get(args.image)
+        if not tar_entry:
+            raise SystemExit(
+                f"kind-load: image {args.image!r} not found in tarball manifest {args.tarball_manifest}"
+            )
+        tar_path = Path(tar_entry)
+        source_tag, config = resolve_tarball(tar_path, args.image)
+        ref = content_ref(args.image, config)
+        build_label = f"tarball:{tar_path.name}"
+    else:
+        image_id, config = resolve(args.build_ref)
+        ref = content_ref(args.image, config)
+        run(["docker", "tag", image_id, ref])
     nodes = kind_nodes(args.cluster)
     constraints = placement()
     if not constraints:
@@ -265,12 +338,19 @@ def load(args: argparse.Namespace) -> int:
     if missing:
         log(f"{ref}: loading onto {', '.join(missing)}")
         load_started = time.monotonic()
-        status = subprocess.run(
-            ["kind", "load", "docker-image", "--name", args.cluster, "--nodes", ",".join(missing), ref]
-        ).returncode
-        if status:
-            log(f"{ref}: kind load failed with status {status}")
-            return status
+        if tar_path is not None:
+            with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+                list(pool.map(
+                    lambda node: import_tarball_to_node(node, tar_path, source_tag, ref),
+                    missing,
+                ))
+        else:
+            status = subprocess.run(
+                ["kind", "load", "docker-image", "--name", args.cluster, "--nodes", ",".join(missing), ref]
+            ).returncode
+            if status:
+                log(f"{ref}: kind load failed with status {status}")
+                return status
         log(f"{ref}: loaded onto {len(missing)} node(s) in {time.monotonic() - load_started:.1f} s")
     path = Path(args.ref_file)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,7 +358,7 @@ def load(args: argparse.Namespace) -> int:
     # The build reference names this invocation: kind-bringup-timeline.py
     # counts each load once by it.
     log(f"{ref}: on {len(targets)} of {len(nodes)} nodes, {len(missing)} loaded, "
-        f"in {time.monotonic() - started:.1f} s (build {args.build_ref})")
+        f"in {time.monotonic() - started:.1f} s (build {build_label})")
     return 0
 
 
@@ -288,7 +368,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cluster", required=True)
     parser.add_argument("--image", required=True, help="the repository, e.g. space-api")
-    parser.add_argument("--build-ref", required=True, help="the reference the build tagged")
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--build-ref", help="the reference the build tagged")
+    source_group.add_argument(
+        "--tarball-manifest",
+        help="JSON map of image name to Docker-save tarball path for direct ctr import",
+    )
     parser.add_argument("--ref-file", required=True, help="where Tilt reads the reference to deploy")
     args = parser.parse_args(argv)
     try:

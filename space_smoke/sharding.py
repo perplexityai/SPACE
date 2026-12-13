@@ -210,14 +210,16 @@ def joint_inventories(
     backend: str,
     browser_selection: str,
     run_scenarios: tuple[str, ...] = (),
+    substrate: str | None = None,
 ) -> dict[str, tuple[Scenario[Any], ...]]:
     """Each joint surface's eligible inventory, as a sharded `--all` pass filters it.
 
     The tiers and extra scenarios, or with `run_scenarios` exactly those, in
     that order and as often as listed, whatever their tier but not whatever
-    their templates; then the surface, the backend and browser withholding; mode-dependent skips come after the
-    partition. Every pass of a sharded run partitions these, and so does
-    anything that checks the run's coverage
+    their templates; then the surface, the backend, browser withholding, and
+    (when known ahead of sharding) the substrate; mode-dependent skips come
+    after the partition. Every pass of a sharded run partitions these, and so
+    does anything that checks the run's coverage
     (scripts/tests/lib/kind_parallel_report.py).
     """
 
@@ -239,6 +241,7 @@ def joint_inventories(
             if surface in scenario.api_surfaces
             and backend in scenario.backends
             and (browser_selection != "withhold" or scenario.browser is None)
+            and (substrate is None or substrate in scenario.substrates)
         )
         for surface in JOINT_SURFACES
     }
@@ -251,12 +254,14 @@ def named_withheld(
     template: str | None,
     backend: str,
     browser_selection: str,
+    substrate: str | None = None,
 ) -> list[tuple[str, str]]:
     """Each occurrence in `run_scenarios` that no joint surface's inventory
     holds (`joint_inventories`), with why: an unknown ID, a template it
-    doesn't apply to, another backend, a surface no sharded run covers, or
-    browser withholding. A named run that withholds any did not run what it
-    named. Mode-dependent skips are a bench's, known only once it is up."""
+    doesn't apply to, another backend, a surface no sharded run covers,
+    browser withholding, or an incompatible substrate. A named run that
+    withholds any did not run what it named. Mode-dependent skips are a
+    bench's, known only once it is up."""
 
     withheld: list[tuple[str, str]] = []
     for scenario_id in run_scenarios:
@@ -273,6 +278,8 @@ def named_withheld(
             reason = f"runs only on API surface(s) {', '.join(sorted(scenario.api_surfaces))}"
         elif browser_selection == "withhold" and scenario.browser is not None:
             reason = "needs a browser, which this run withholds"
+        elif substrate is not None and substrate not in scenario.substrates:
+            reason = f"runs only on substrate(s) {', '.join(sorted(scenario.substrates))}"
         else:
             continue
         withheld.append((scenario_id, reason))

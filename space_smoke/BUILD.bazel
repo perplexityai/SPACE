@@ -272,5 +272,9 @@ py_binary(
     deps = [
         ":space_smoke",
         "@pip//e2b",  # keep
+        "@pip//opentelemetry_exporter_otlp_proto_grpc",  # keep
+        "@pip//opentelemetry_sdk",  # keep
+        "@pip//python_dateutil",  # keep
+        "@pip//typing_extensions",  # keep
     ],
 )

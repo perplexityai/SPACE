@@ -410,10 +410,7 @@ genrule(
 
 pkg_tar(
     name = "worker_etc_layer",
-    srcs = [
-        ":runtime_supervisor_compatibility",
-        "//infra/space/identity:node-identities.sh",
-    ],
+    srcs = [":runtime_supervisor_compatibility"],
     mode = "0644",
     package_dir = "/opt/space/etc",
 )
@@ -425,25 +422,18 @@ pkg_tar(
     strip_prefix = "/templates/firecracker/recipes",
 )
 
-# Note on host-OS base layer parity: docker/Dockerfile.worker:49-114 installs
-# OS-level apt packages (containerd, iproute2, nftables, btrfs-progs, e2fsprogs,
-# cryptsetup-bin, dmsetup, kmod, procps, aws-cli) and runs groupadd/useradd
-# using /opt/space/etc/node-identities.sh. This target packages all Bazel-built
-# SPACE binaries, scripts, compatibility identity, guest-update bundle/catalog,
-# node-identities.sh, nftables configs, and Firecracker recipes hermetically on
-# @oci_ubuntu_24_04; switching `base` to a pre-baked worker-runtime base image
-# provides full production OS tool parity without running apt-get inside Bazel
-# actions.
+# Full production worker image built hermetically on //bazel/worker:worker_runtime_base
+# (pinned Ubuntu 24.04 apt runtime tools via rules_distroless, SPACE unix identities
+# from node-identities.sh, e2fsprogs v1.47.4, btrfs-progs v7.3, and aws-cli 2.27.41).
 oci_image(
     name = "worker_image",
-    base = "@oci_ubuntu_24_04",
+    base = "//bazel/worker:worker_runtime_base",
     env = {
         "PATH": "/opt/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     },
     labels = ":worker_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":ca_certificates_layer",
         ":worker_bins_layer",
         ":worker_guest_bins_layer",
         ":worker_guest_update_layer",
@@ -527,6 +517,7 @@ filegroup(
         ),
         container_structure_test(
             name = name + "_test",
+            timeout = "long" if name == "worker_image" else "moderate",
             configs = [name + "_test.yaml"] + (select({
                 ":stamped": ["worker_image_release_test.yaml"],
                 "//conditions:default": [],
@@ -671,6 +662,89 @@ oci_image(
     visibility = ["//visibility:public"],
 )
 
+pkg_tar(
+    name = "kind_sts_bridge_bins_layer",
+    srcs = ["//infra/space/kind/sts-bridge:space-kind-sts-bridge"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+expand_template(
+    name = "kind_sts_bridge_image_labels",
+    out = "kind_sts_bridge_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-kind-sts-bridge",
+        "org.opencontainers.image.description=Local-only SPACE STS bridge fixture for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_sts_bridge_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-kind-sts-bridge"],
+    exposed_ports = [
+        "8080/tcp",
+        "8443/tcp",
+    ],
+    labels = ":kind_sts_bridge_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_sts_bridge_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "kind_fake_ec2_bins_layer",
+    srcs = ["//infra/space/kind/fake-ec2:space-kind-fake-ec2"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+expand_template(
+    name = "kind_fake_ec2_image_labels",
+    out = "kind_fake_ec2_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-kind-fake-ec2",
+        "org.opencontainers.image.description=Local-only SPACE fake EC2 endpoint for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_fake_ec2_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-kind-fake-ec2"],
+    exposed_ports = ["8443/tcp"],
+    labels = ":kind_fake_ec2_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_fake_ec2_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
 [
     oci_image(
         name = "kind_" + svc + "_image",
@@ -685,6 +759,7 @@ oci_image(
         "api",
         "cluster_controller",
         "data_plane",
+        "worker",
     ]
 ]
 
@@ -708,7 +783,10 @@ oci_image(
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
+        ("worker", "space-worker:local"),
         ("key_broker", "space-kind-key-broker:local"),
+        ("sts_bridge", "space-kind-sts-bridge:local"),
+        ("fake_ec2", "space-kind-fake-ec2:local"),
     ]
 ]
 
@@ -718,8 +796,12 @@ filegroup(
         ":kind_api_tarball",
         ":kind_cluster_controller_tarball",
         ":kind_data_plane_tarball",
+        ":kind_fake_ec2_tarball",
         ":kind_key_broker_tarball",
-        ":kind_rust_artifacts_tarball",
+        ":kind_sts_bridge_tarball",
+        ":kind_worker_tarball",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
@@ -728,11 +810,15 @@ filegroup(
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
-        ":kind_rust_artifacts_tarball",
         ":kind_api_tarball",
         ":kind_data_plane_tarball",
         ":kind_cluster_controller_tarball",
+        ":kind_worker_tarball",
         ":kind_key_broker_tarball",
+        ":kind_sts_bridge_tarball",
+        ":kind_fake_ec2_tarball",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
     outs = ["kind_service_images.manifest.json"],
     cmd = """
@@ -741,12 +827,18 @@ sha() { $(COREUTILS_BIN) sha256sum "$$1" | $(COREUTILS_BIN) cut -d ' ' -f1; }
 cat > $@ <<EOF
 {
   "rust_build": "release",
+  "guest_bins": {
+    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
+    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+  },
   "images": [
-    {"tag": "space-rust-build-kind:local", "rlocation": "$(rlocationpath :kind_rust_artifacts_tarball)", "sha256": "$$(sha $(execpath :kind_rust_artifacts_tarball))"},
     {"tag": "space-api:local", "rlocation": "$(rlocationpath :kind_api_tarball)", "sha256": "$$(sha $(execpath :kind_api_tarball))"},
     {"tag": "space-data-plane:local", "rlocation": "$(rlocationpath :kind_data_plane_tarball)", "sha256": "$$(sha $(execpath :kind_data_plane_tarball))"},
     {"tag": "space-cluster-controller:local", "rlocation": "$(rlocationpath :kind_cluster_controller_tarball)", "sha256": "$$(sha $(execpath :kind_cluster_controller_tarball))"},
-    {"tag": "space-kind-key-broker:local", "rlocation": "$(rlocationpath :kind_key_broker_tarball)", "sha256": "$$(sha $(execpath :kind_key_broker_tarball))"}
+    {"tag": "space-worker:local", "rlocation": "$(rlocationpath :kind_worker_tarball)", "sha256": "$$(sha $(execpath :kind_worker_tarball))"},
+    {"tag": "space-kind-key-broker:local", "rlocation": "$(rlocationpath :kind_key_broker_tarball)", "sha256": "$$(sha $(execpath :kind_key_broker_tarball))"},
+    {"tag": "space-kind-sts-bridge:local", "rlocation": "$(rlocationpath :kind_sts_bridge_tarball)", "sha256": "$$(sha $(execpath :kind_sts_bridge_tarball))"},
+    {"tag": "space-kind-fake-ec2:local", "rlocation": "$(rlocationpath :kind_fake_ec2_tarball)", "sha256": "$$(sha $(execpath :kind_fake_ec2_tarball))"}
   ]
 }
 EOF

@@ -27,16 +27,28 @@ kind_cluster(
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],
-    telemetry_mode = "otel",
+    # Disable the local OTel observability stack (Prometheus/Tempo/Loki) on the
+    # direct-substrate Kind lane to avoid pulling and deploying unused telemetry
+    # pods. All three telemetry_mode="otel" scenarios
+    # (local.btrfs_send_restore_pulls_parent_template,
+    # local.leader_election_brownout_keeps_one_leader, and
+    # local.telemetry_reaches_local_backends) are kubernetes-only and do not run
+    # on substrate="direct"; they remain covered in
+    # .github/workflows/kind-ci.yml with SPACE_KIND_TELEMETRY_MODE=otel.
+    telemetry_mode = "off",
     visibility = ["//visibility:public"],
 )
 
 sh_binary(
     name = "kind_direct_smoke_inner",
     srcs = ["kind_direct_smoke_test.sh"],
-    data = ["//docker:kind_service_images_manifest"],
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
     env = {
         "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
     },
     target_compatible_with = [
         "@platforms//os:linux",
@@ -51,12 +63,14 @@ systemtest(
     env = {
         "SKIP_BOOTSTRAP": "1",
         "SPACE_CI_IMAGE_MIRROR": "ghcr",
+        "SPACE_KIND_API_MAX_SURGE": "100%",
         "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
-        "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+        "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
         "SPACE_KIND_RUST_BUILD": "release",
+        "SPACE_KIND_SKIP_UI": "1",
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
         "SPACE_KIND_SUBSTRATE": "direct",
-        "SPACE_KIND_TELEMETRY_MODE": "otel",
+        "SPACE_KIND_TELEMETRY_MODE": "off",
         "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
         "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
         "SPACE_SMOKE_SUBSTRATE": "direct",
@@ -67,6 +81,7 @@ systemtest(
         "HOME",
         "PATH",
         "SPACE_KIND_PRECREATED_CLUSTER",
+        "SPACE_KIND_PRECREATE_DONE_FILE",
         "SPACE_KIND_SKIP_TEARDOWN",
         "SPACE_REPO_ROOT",
         "SPACE_SMOKE_SHARD",
@@ -84,5 +99,6 @@ systemtest(
     test = ":kind_direct_smoke_inner",
     test_env = {
         "IMAGES_MANIFEST_RLOCATION": "_main/docker/kind_service_images.manifest.json",
+        "SPACE_SMOKE_BIN_RLOCATION": "_main/space_smoke/space_smoke_bin",
     },
 )
