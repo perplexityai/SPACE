@@ -4,6 +4,7 @@
 # gazelle:exclude infra
 # gazelle:exclude scripts/generate-env-contract.rs
 # gazelle:exclude target
+# Exclude Vite build output directory (generated assets, no source files).
 # gazelle:exclude ui/dist
 # gazelle:exclude ui/node_modules
 # gazelle:rust_edition 2024
@@ -23,11 +24,20 @@
 # gazelle:map_kind ts_test space_ts_test //bazel:ts.bzl
 # gazelle:map_kind ts_bundler_config space_ts_bundler_config //bazel:ts.bzl
 # gazelle:ts_bundler_config_pattern vite.config.* vite_config
+# gazelle:ts_resolve_global process //:node_modules/@types/node
 
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@npm//:defs.bzl", "npm_link_all_packages")
 load("//bazel:migrations.bzl", "assert_migration_filenames")
 
 npm_link_all_packages(name = "node_modules")
+
+js_library(
+    name = "package_json",
+    srcs = ["package.json"],
+    types = ["package.json"],
+    visibility = ["//visibility:public"],
+)
 
 exports_files(
     [

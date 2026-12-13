@@ -3,13 +3,17 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 
-def _default_ts_package_root():
+def _is_ui_package():
     pkg = native.package_name()
-    if pkg == "ui" or pkg.startswith("ui/"):
-        return "//ui"
+    return pkg == "ui" or pkg.startswith("ui/")
+
+def _default_tsconfig():
+    pkg = native.package_name()
+    if _is_ui_package():
+        return "//ui:tsconfig"
     if pkg == "scripts/console-loop" or pkg.startswith("scripts/console-loop/"):
-        return "//scripts/console-loop"
-    fail("Cannot infer TypeScript package root for //%s; pass tsconfig and package_json explicitly" % pkg)
+        return "//scripts/console-loop:tsconfig"
+    fail("Cannot infer tsconfig for //%s; pass tsconfig explicitly" % pkg)
 
 def _dedup(items):
     seen = {}
@@ -20,8 +24,8 @@ def _dedup(items):
             out.append(item)
     return out
 
-def _ui_root_dir(pkg_root):
-    if pkg_root != "//ui":
+def _ui_root_dir():
+    if not _is_ui_package():
         return None
     pkg = native.package_name()
     if pkg == "ui":
@@ -29,23 +33,19 @@ def _ui_root_dir(pkg_root):
     rel = pkg.removeprefix("ui/")
     return "/".join([".."] * len(rel.split("/")))
 
-def _ui_extra_typecheck_deps(pkg_root, srcs):
-    if pkg_root != "//ui":
+def _ui_extra_typecheck_deps(srcs):
+    if not _is_ui_package():
         return []
     pkg = native.package_name()
     extra = [
         "//:node_modules/@types/react",
         "//:node_modules/@types/react-dom",
-        "//ui:node_modules/vite",
+        "//:node_modules/vite",
     ]
     if pkg.startswith("ui/src/"):
         extra.append("//ui/src:vite_env")
-    has_tsx = any([s.endswith(".tsx") for s in srcs])
-    if has_tsx:
-        extra.extend([
-            "//ui:node_modules/react",
-            "//ui:node_modules/@types/react",
-        ])
+    if any([s.endswith(".tsx") for s in srcs]):
+        extra.append("//:node_modules/react")
     return extra
 
 def space_ts_library(
@@ -53,7 +53,7 @@ def space_ts_library(
         srcs,
         deps = [],
         tsconfig = None,
-        package_json = None,
+        package_json = "//:package_json",
         visibility = None,
         **kwargs):
     """Typechecks TypeScript sources via aspect_rules_ts and exports runtime sources.
@@ -68,24 +68,27 @@ def space_ts_library(
         **kwargs: Additional arguments forwarded to ts_project (tsconfig_types is accepted for gazelle_ts and ignored).
     """
     kwargs.pop("tsconfig_types", None)
-    pkg_root = _default_ts_package_root() if (tsconfig == None or package_json == None) else None
     if tsconfig == None:
-        tsconfig = pkg_root + ":tsconfig"
-    if package_json == None:
-        package_json = pkg_root + ":package_json"
+        tsconfig = _default_tsconfig()
 
-    extra_deps = _ui_extra_typecheck_deps(pkg_root, srcs)
+    is_ui = _is_ui_package()
+    root_dir = _ui_root_dir()
+    extra_deps = _ui_extra_typecheck_deps(srcs)
     all_deps = _dedup(list(deps) + extra_deps + [package_json])
 
     typecheck_name = name + "_typecheck"
     ts_project(
         name = typecheck_name,
         srcs = srcs,
-        allow_js = pkg_root == "//ui",
+        allow_js = is_ui,
         no_emit = True,
-        root_dir = _ui_root_dir(pkg_root),
+        root_dir = root_dir,
         tsconfig = tsconfig,
-        validate = pkg_root != "//ui",
+        # aspect_rules_ts's validate_tsconfig_dirs rejects ".." in root_dir, but
+        # ui/src/... subpackages share //ui:tsconfig (noEmit + raw .ts/.tsx
+        # cross-package imports) and must set root_dir to the ui/ package root
+        # to avoid TS6059. Keep validate=True whenever root_dir has no "..".
+        validate = not (root_dir and ".." in root_dir),
         visibility = visibility,
         deps = all_deps,
         **kwargs
@@ -104,7 +107,7 @@ def space_ts_bundler_config(
         srcs,
         deps = [],
         tsconfig = None,
-        package_json = None,
+        package_json = "//:package_json",
         visibility = None,
         **kwargs):
     """Typechecks TypeScript bundler/tooling configs (e.g. vite.config.ts) via aspect_rules_ts.
@@ -134,13 +137,13 @@ def space_ts_test(
         deps = [],
         data = [],
         tsconfig = None,
-        package_json = None,
+        package_json = "//:package_json",
         **kwargs):
-    """Typechecks and runs Node.js TypeScript/ESM tests via aspect_rules_ts and aspect_rules_js.
+    """Typechecks and runs Node.js TypeScript tests via aspect_rules_ts and aspect_rules_js.
 
     Args:
         name: Target name for the test or test_suite.
-        srcs: TypeScript or ESM test entry point files.
+        srcs: TypeScript test entry point files.
         deps: Library and npm dependencies.
         data: Runtime data dependencies for the tests.
         tsconfig: Label of the ts_config target.
@@ -148,28 +151,26 @@ def space_ts_test(
         **kwargs: Additional arguments forwarded to js_test (tsconfig_types is accepted for gazelle_ts and ignored).
     """
     kwargs.pop("tsconfig_types", None)
-    pkg_root = _default_ts_package_root() if (tsconfig == None or package_json == None) else None
     if tsconfig == None:
-        tsconfig = pkg_root + ":tsconfig"
-    if package_json == None:
-        package_json = pkg_root + ":package_json"
+        tsconfig = _default_tsconfig()
 
-    ts_srcs = [s for s in srcs if s.endswith(".ts") or s.endswith(".tsx")]
-    test_data = [package_json] + list(srcs) + list(deps) + list(data)
-
-    if ts_srcs:
-        typecheck_name = name + "_typecheck"
-        extra_deps = _ui_extra_typecheck_deps(pkg_root, ts_srcs)
-        ts_project(
-            name = typecheck_name,
-            srcs = ts_srcs,
-            allow_js = pkg_root == "//ui",
-            no_emit = True,
-            tsconfig = tsconfig,
-            validate = pkg_root != "//ui",
-            deps = _dedup(list(deps) + extra_deps + [package_json]),
-        )
-        test_data = [":" + typecheck_name + "_typecheck"] + test_data
+    is_ui = _is_ui_package()
+    root_dir = _ui_root_dir()
+    typecheck_name = name + "_typecheck"
+    extra_deps = _ui_extra_typecheck_deps(srcs)
+    ts_project(
+        name = typecheck_name,
+        srcs = srcs,
+        allow_js = is_ui,
+        no_emit = True,
+        root_dir = root_dir,
+        tsconfig = tsconfig,
+        # Same as space_ts_library: aspect_rules_ts rejects ".." in root_dir
+        # when validate=True, which ui/src/... subpackages need for //ui:tsconfig.
+        validate = not (root_dir and ".." in root_dir),
+        deps = _dedup(list(deps) + extra_deps + [package_json]),
+    )
+    test_data = [":" + typecheck_name + "_typecheck", package_json] + list(srcs) + list(deps) + list(data)
 
     if len(srcs) == 1:
         js_test(
@@ -190,10 +191,8 @@ def space_ts_test(
             src.rsplit("/", 1)[-1]
                 .replace(".test.tsx", "")
                 .replace(".test.ts", "")
-                .replace(".test.mjs", "")
                 .replace(".tsx", "")
                 .replace(".ts", "")
-                .replace(".mjs", "")
                 .replace("-", "_")
         )
         tname = name + "_" + stem
@@ -230,9 +229,11 @@ def space_vite_build(
     js_run_binary(
         name = name,
         srcs = srcs,
+        args = [out_dir],
         chdir = native.package_name(),
         mnemonic = "ViteBuild",
         out_dirs = [out_dir],
+        patch_node_fs = False,
         tool = "//bazel:vite_build_runner",
         visibility = visibility,
     )

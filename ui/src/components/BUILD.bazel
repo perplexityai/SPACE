@@ -15,10 +15,11 @@ space_ts_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
-        "//ui:node_modules/@ant-design/icons",
-        "//ui:node_modules/antd",
-        "//ui:node_modules/react",
-        "//ui:node_modules/wouter",
+        "//:node_modules/@ant-design/icons",
+        "//:node_modules/@types/react",
+        "//:node_modules/antd",
+        "//:node_modules/react",
+        "//:node_modules/wouter",
         "//ui/src/lib",
     ],
 )

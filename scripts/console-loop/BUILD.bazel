@@ -1,8 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
-load("@npm//:defs.bzl", "npm_link_all_packages")
-
-npm_link_all_packages(name = "node_modules")
 
 exports_files([
     "README.md",
@@ -10,13 +6,6 @@ exports_files([
     "package-lock.json",
     "tsconfig.json",
 ])
-
-js_library(
-    name = "package_json",
-    srcs = ["package.json"],
-    types = ["package.json"],
-    visibility = ["//scripts/console-loop:__subpackages__"],
-)
 
 ts_config(
     name = "tsconfig",

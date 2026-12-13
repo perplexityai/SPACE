@@ -41,7 +41,9 @@ exports_files([
 
 js_binary(
     name = "vite_build_runner",
-    entry_point = "vite_build.mjs",
+    entry_point = "vite_build.ts",
+    node_options = ["--experimental-strip-types"],
+    patch_node_fs = False,
     visibility = ["//visibility:public"],
 )
 
@@ -421,11 +423,11 @@ genrule(
     name = "docs_runner_tool_paths",
     srcs = [
         ":mdbook_bin",
-        "//docs/api:node_modules/esbuild",
+        "//:node_modules/esbuild",
         "@rules_nodejs//nodejs:current_node_runtime",
     ],
     outs = ["docs_runner_tool_paths.txt"],
-    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //docs/api:node_modules/esbuild)' > $@",
+    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //:node_modules/esbuild)' > $@",
 )
 
 py_binary(
@@ -434,10 +436,10 @@ py_binary(
     data = [
         ":docs_runner_tool_paths",
         ":mdbook_bin",
-        "//docs/api:node_modules/esbuild",
-        "//docs/api:node_modules/markdown-it",
-        "//docs/api:node_modules/mermaid",
-        "//docs/api:node_modules/redoc",
+        "//:node_modules/esbuild",
+        "//:node_modules/markdown-it",
+        "//:node_modules/mermaid",
+        "//:node_modules/redoc",
         "@rules_nodejs//nodejs:current_node_runtime",
     ],
     main = "docs_runner.py",

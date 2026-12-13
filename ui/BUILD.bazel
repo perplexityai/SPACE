@@ -1,23 +1,7 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
-load("@npm//:defs.bzl", "npm_link_all_packages")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
 
-# gazelle:ts_npm_link_pattern //ui:node_modules/{pkg}
-# gazelle:ts_resolve_global process //ui:node_modules/@types/node
-# gazelle:resolve ts react //ui:node_modules/react
-# gazelle:resolve_regexp ts ^react-dom(/.*)?$ //ui:node_modules/react-dom
-# gazelle:resolve_regexp ts ^antd(/.*)?$ //ui:node_modules/antd
-# gazelle:resolve ts @ant-design/icons //ui:node_modules/@ant-design/icons
-# gazelle:resolve_regexp ts ^@xterm/xterm(/.*)?$ //ui:node_modules/@xterm/xterm
-# gazelle:resolve ts @xterm/addon-fit //ui:node_modules/@xterm/addon-fit
-# gazelle:resolve ts @xterm/addon-web-links //ui:node_modules/@xterm/addon-web-links
-# gazelle:resolve ts wouter //ui:node_modules/wouter
-# gazelle:resolve ts vite //ui:node_modules/vite
-# gazelle:resolve ts @vitejs/plugin-react //ui:node_modules/@vitejs/plugin-react
 # gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
-
-npm_link_all_packages(name = "node_modules")
 
 exports_files([
     "index.html",
@@ -26,13 +10,6 @@ exports_files([
     "server.js",
     "tsconfig.json",
 ])
-
-js_library(
-    name = "package_json",
-    srcs = ["package.json"],
-    types = ["package.json"],
-    visibility = ["//ui:__subpackages__"],
-)
 
 ts_config(
     name = "tsconfig",
@@ -52,9 +29,9 @@ space_ts_bundler_config(
     tsconfig_types = ["node"],
     visibility = ["//visibility:public"],
     deps = [
-        "//ui:node_modules/@types/node",
-        "//ui:node_modules/@vitejs/plugin-react",
-        "//ui:node_modules/vite",
+        "//:node_modules/@types/node",
+        "//:node_modules/@vitejs/plugin-react",
+        "//:node_modules/vite",
     ],
 )
 
@@ -62,10 +39,10 @@ space_vite_build(
     name = "dist",
     srcs = [
         "index.html",
-        "package.json",
         "tsconfig.json",
-        ":node_modules",
         ":vite_config",
+        "//:node_modules",
+        "//:package_json",
         "//ui/src",
         "//ui/src:globals_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",

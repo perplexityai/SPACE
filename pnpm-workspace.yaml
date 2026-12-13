@@ -1,6 +1,1 @@
-packages:
-  - docs/api
-  - scripts/console-loop
-  - ui
-
 allowBuilds: {}

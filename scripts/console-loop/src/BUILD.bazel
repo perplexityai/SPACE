@@ -1,8 +1,5 @@
 load("//bazel:ts.bzl", "space_ts_library", "space_ts_test")
 
-# gazelle:ts_npm_link_pattern //scripts/console-loop:node_modules/{pkg}
-# gazelle:resolve ts playwright //scripts/console-loop:node_modules/playwright
-
 space_ts_library(
     name = "src",
     srcs = [
@@ -24,8 +21,8 @@ space_ts_library(
     tsconfig_types = ["node"],
     visibility = ["//visibility:public"],
     deps = [
-        "//scripts/console-loop:node_modules/@types/node",
-        "//scripts/console-loop:node_modules/playwright",
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright",
     ],
 )
 
@@ -39,6 +36,6 @@ space_ts_test(
     tsconfig_types = ["node"],
     deps = [
         ":src",
-        "//scripts/console-loop:node_modules/@types/node",
+        "//:node_modules/@types/node",
     ],
 )

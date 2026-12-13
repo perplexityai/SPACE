@@ -12,7 +12,7 @@ js_library(
     srcs = ["vite-env.d.ts"],
     types = ["vite-env.d.ts"],
     visibility = ["//ui:__subpackages__"],
-    deps = ["//ui:node_modules/vite"],
+    deps = ["//:node_modules/vite"],
 )
 
 space_ts_library(
@@ -24,9 +24,11 @@ space_ts_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
-        "//ui:node_modules/react",
-        "//ui:node_modules/react-dom",
-        "//ui:node_modules/wouter",
+        "//:node_modules/@types/react",
+        "//:node_modules/@types/react-dom",
+        "//:node_modules/react",
+        "//:node_modules/react-dom",
+        "//:node_modules/wouter",
         "//ui/src/app/dashboard",
         "//ui/src/app/dashboard/api-keys",
         "//ui/src/app/dashboard/audit",
