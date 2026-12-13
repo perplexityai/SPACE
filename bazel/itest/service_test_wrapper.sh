@@ -99,6 +99,7 @@ if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" ]]; then
   export PATH="${PATH}:/usr/sbin:/sbin"
 fi
 
+exec_args=("$@")
 shard_args=()
 total_shards="${TEST_TOTAL_SHARDS:-1}"
 if [[ "${total_shards}" =~ ^[0-9]+$ ]] && (( total_shards > 1 )); then
@@ -106,25 +107,91 @@ if [[ "${total_shards}" =~ ^[0-9]+$ ]] && (( total_shards > 1 )); then
   if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
     touch "${TEST_SHARD_STATUS_FILE}"
   fi
-  list_args=(--list --format=terse)
+  exec_args=()
+  list_filter_args=()
+  list_pos_args=()
+  after_double_dash=0
+  raw_args=("$@")
+  i=0
+  while (( i < ${#raw_args[@]} )); do
+    arg="${raw_args[$i]}"
+    if (( after_double_dash )); then
+      list_pos_args+=("${arg}")
+    else
+      case "${arg}" in
+        --)
+          after_double_dash=1
+          ;;
+        --skip)
+          list_filter_args+=("${arg}")
+          if (( i + 1 < ${#raw_args[@]} )); then
+            i=$(( i + 1 ))
+            list_filter_args+=("${raw_args[$i]}")
+          fi
+          ;;
+        --skip=*|--exact)
+          list_filter_args+=("${arg}")
+          ;;
+        --ignored|--include-ignored)
+          list_filter_args+=("${arg}")
+          exec_args+=("${arg}")
+          ;;
+        --test-threads|--color|--format|--logfile|--shuffle-seed|-Z)
+          exec_args+=("${arg}")
+          if (( i + 1 < ${#raw_args[@]} )); then
+            i=$(( i + 1 ))
+            exec_args+=("${raw_args[$i]}")
+          fi
+          ;;
+        -*)
+          exec_args+=("${arg}")
+          ;;
+        *)
+          list_pos_args+=("${arg}")
+          ;;
+      esac
+    fi
+    i=$(( i + 1 ))
+  done
   if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
-    list_args+=("${TESTBRIDGE_TEST_ONLY}")
+    list_pos_args+=("${TESTBRIDGE_TEST_ONLY}")
+  fi
+  list_args=(--list --format=terse)
+  if (( ${#list_filter_args[@]} > 0 )); then
+    list_args+=("${list_filter_args[@]}")
+  fi
+  if (( ${#list_pos_args[@]} > 0 )); then
+    list_args+=(-- "${list_pos_args[@]}")
   fi
   test_list="$("${test_bin}" "${list_args[@]}")"
+  sorted_tests="$(printf '%s\n' "${test_list}" | sed -n 's/: test$//p' | LC_ALL=C sort)"
   shard_tests=()
   test_idx=0
-  while IFS= read -r test_name; do
-    if (( test_idx % total_shards == shard_index )); then
-      shard_tests+=("${test_name}")
-    fi
-    test_idx=$(( test_idx + 1 ))
-  done < <(printf '%s\n' "${test_list}" | sed -n 's/: test$//p' | LC_ALL=C sort)
+  if [[ -n "${sorted_tests}" ]]; then
+    while IFS= read -r test_name; do
+      if (( test_idx % total_shards == shard_index )); then
+        shard_tests+=("${test_name}")
+      fi
+      test_idx=$(( test_idx + 1 ))
+    done <<< "${sorted_tests}"
+  fi
   if (( ${#shard_tests[@]} == 0 )); then
     exit 0
   fi
   shard_args=(--exact "${shard_tests[@]}")
 elif [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
   shard_args=("${TESTBRIDGE_TEST_ONLY}")
+fi
+
+cmd_args=()
+if (( ${#extra_args[@]} > 0 )); then
+  cmd_args+=("${extra_args[@]}")
+fi
+if (( ${#exec_args[@]} > 0 )); then
+  cmd_args+=("${exec_args[@]}")
+fi
+if (( ${#shard_args[@]} > 0 )); then
+  cmd_args+=("${shard_args[@]}")
 fi
 
 if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
@@ -171,16 +238,8 @@ if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
     fi
   fi
 
-  if (( ${#shard_args[@]} > 0 )); then
-    "${staged_bin}" "${extra_args[@]}" "$@" "${shard_args[@]}"
-    exit $?
-  fi
-  "${staged_bin}" "${extra_args[@]}" "$@"
+  "${staged_bin}" "${cmd_args[@]+"${cmd_args[@]}"}"
   exit $?
 fi
 
-if (( ${#shard_args[@]} > 0 )); then
-  exec "${test_bin}" "${extra_args[@]}" "$@" "${shard_args[@]}"
-fi
-
-exec "${test_bin}" "${extra_args[@]}" "$@"
+exec "${test_bin}" "${cmd_args[@]+"${cmd_args[@]}"}"
