@@ -37,6 +37,7 @@ pub(super) async fn stage_btrfs_send_restore(
     config: &SnapshotUploadConfig,
     sidecar_path: &Path,
     snapshot_dir: &Path,
+    runtime_dir: &Path,
     artifact_kind: ArtifactKind,
     transfer_scope_id: Option<pplx_space_snapshot_model::TransferScopeId>,
     target: pplx_space_node_mgr_client::execution_fence::InstanceTarget,
@@ -87,10 +88,15 @@ pub(super) async fn stage_btrfs_send_restore(
     let mut rootfs_pulls = Vec::with_capacity(1);
     let mut runtime_pulls = Vec::with_capacity(2);
     for (artifact, local_name) in btrfs_restore_artifacts(artifact_kind) {
+        let dest_dir = if artifact == SnapshotArtifact::RootfsBtrfsSend {
+            snapshot_dir
+        } else {
+            runtime_dir
+        };
         let pull: BoxFuture<'_, _> = Box::pin(pull_artifact(
             identity,
             config,
-            snapshot_dir.join(local_name),
+            dest_dir.join(local_name),
             artifact,
             transfer_scope_id,
         ));

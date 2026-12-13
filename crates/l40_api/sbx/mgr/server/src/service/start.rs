@@ -1246,6 +1246,53 @@ impl SandboxManagerService {
         })
     }
 
+    pub(super) fn record_started_checkpoint_artifact(
+        &self,
+        sandbox_id: &str,
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        local_artifact_id: LocalArtifactId,
+    ) {
+        let mut guard = self
+            .started_checkpoint_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            sandbox_id.to_string(),
+            super::StartedCheckpointArtifact {
+                execution_generation,
+                activation_attempt_id,
+                local_artifact_id,
+            },
+        );
+    }
+
+    pub(super) fn clear_started_checkpoint_artifact(&self, sandbox_id: &str) {
+        let mut guard = self
+            .started_checkpoint_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(sandbox_id);
+    }
+
+    fn started_checkpoint_artifact_matches(
+        &self,
+        sandbox_id: &str,
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        expected_artifact: LocalArtifactId,
+    ) -> bool {
+        let guard = self
+            .started_checkpoint_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(sandbox_id).is_some_and(|recorded| {
+            recorded.local_artifact_id == expected_artifact
+                && recorded.execution_generation == execution_generation
+                && recorded.activation_attempt_id == activation_attempt_id
+        })
+    }
+
     async fn restore_suspended_checkpoint_start(
         &self,
         req: &StartRequest,
@@ -1625,6 +1672,18 @@ impl SandboxManagerService {
                 // A non-blocking restore returns `Ok` once the VM has loaded
                 // its snapshot, so a later finalizer failure keeps the touch.
                 drop(lease);
+            }
+        }
+        if result.is_ok() {
+            if let Some(loaded_artifact_id) = sandbox.current_local_artifact_id {
+                self.record_started_checkpoint_artifact(
+                    &sandbox.id,
+                    ctx.space_api_route_identity.execution_generation,
+                    ctx.space_api_route_identity.activation_attempt_id,
+                    loaded_artifact_id,
+                );
+            } else {
+                self.clear_started_checkpoint_artifact(&sandbox.id);
             }
         }
         match &result {
@@ -2035,10 +2094,7 @@ impl SandboxManagerService {
                     "restore retry targets a different execution",
                 ));
             }
-            if start_ctx
-                .restore_target
-                .expected_suspended_artifact()
-                .is_some()
+            if let Some(expected_artifact) = start_ctx.restore_target.expected_suspended_artifact()
             {
                 let execution_matches = start_ctx
                     .space_api_route_identity
@@ -2054,9 +2110,15 @@ impl SandboxManagerService {
                     (Some(_), None) => false,
                     (None, _) => true,
                 };
-                if !execution_matches || !attempt_matches {
+                let artifact_matches = self.started_checkpoint_artifact_matches(
+                    &sandbox.id,
+                    sandbox.space_api_route_identity.execution_generation,
+                    sandbox.space_api_route_identity.activation_attempt_id,
+                    expected_artifact,
+                );
+                if !execution_matches || !attempt_matches || !artifact_matches {
                     return Err(Status::failed_precondition(
-                        "pinned restore retry does not match the started runtime's restore execution identity",
+                        "pinned restore retry cannot verify that the started runtime loaded the requested checkpoint artifact",
                     ));
                 }
             }

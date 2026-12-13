@@ -2543,4 +2543,117 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
     service.activation_seal.assert_quiesced();
 }
 
+#[tokio::test]
+async fn already_staged_shortcut_restages_when_sqlite_pin_was_superseded() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let snapshot_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::write(snapshot_dir.join("vmstate"), b"vmstate-B").unwrap();
+    std::fs::write(snapshot_dir.join("memory"), b"memory-B").unwrap();
+
+    let artifact_a = LocalArtifactId::new();
+    let artifact_b = LocalArtifactId::new();
+    let uri_a = "s3://bucket/prefix/a";
+    let mut provenance = RestoredSnapshotProvenance {
+        storage_uri: Some(uri_a.to_string()),
+        local_artifact_id: Some(artifact_a.to_string()),
+    };
+
+    // Request A staged A earlier, then Request B superseded SQLite to pin B.
+    // The shortcut must check the current SQLite pin (B) and restage A instead
+    // of launching B.
+    let restaged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let restaged_cb = std::sync::Arc::clone(&restaged);
+    let result = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        cache_dir.path(),
+        SuspendRestorePlacement::SourceNode,
+        Some(uri_a),
+        Some(artifact_b),
+        Some(artifact_a),
+        &mut provenance,
+        move |_, uri| {
+            let restaged_cb = std::sync::Arc::clone(&restaged_cb);
+            let snapshot_dir = snapshot_dir.clone();
+            async move {
+                restaged_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(uri.as_deref(), Some(uri_a));
+                Ok(crate::snapshot_restore::RestorePrepared {
+                    snapshot_dir,
+                    storage_uri: uri_a.to_string(),
+                    local_artifact_id: Some(artifact_a),
+                    artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Full),
+                    artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend),
+                })
+            }
+        },
+    )
+    .await
+    .expect("superseded pin should restage expected artifact A");
+
+    assert!(restaged.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(result.and_then(|s| s.local_artifact_id), Some(artifact_a));
+}
+
+#[tokio::test]
+async fn unpinned_encrypted_disk_restore_is_refused_before_mutating_retained_encrypted_backing() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let sandbox_dir = cache_dir.path().join(&sandbox_id);
+    let snapshot_dir = sandbox_dir.join(LOCAL_SNAPSHOT_DIR);
+    let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    // Retained encrypted backing from checkpoint A in instance/.
+    std::fs::write(instance_dir.join("snapshot.luks"), b"luks-A").unwrap();
+    std::fs::write(instance_dir.join("cow.luks"), b"cow-A").unwrap();
+
+    let mut disk_meta: crate::snapshot_upload::SnapshotMeta =
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "sandbox_id": sandbox_id,
+            "size_bytes": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "encrypted": true,
+            "artifact_kind": "disk",
+            "local_artifact_id": LocalArtifactId::new().to_string(),
+            "source": {
+                "runtime": "fc",
+                "template_id": "base"
+            }
+        }))
+        .unwrap();
+    disk_meta.encrypted = true;
+    disk_meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
+
+    let mut provenance = RestoredSnapshotProvenance::default();
+    let err = stage_remote_suspend_restore_if_needed(
+        &sandbox_id,
+        cache_dir.path(),
+        SuspendRestorePlacement::RemoteOnly,
+        Some("s3://bucket/prefix/disk-b"),
+        None,
+        None,
+        &mut provenance,
+        move |_, _| {
+            let disk_meta = disk_meta.clone();
+            async move {
+                crate::snapshot_restore::validate_in_place_suspended_restore_metadata(
+                    &disk_meta, None,
+                )?;
+                unreachable!("disk-only metadata must be rejected before staging")
+            }
+        },
+    )
+    .await
+    .expect_err("unpinned encrypted disk restore must be refused before mutating checkpoint");
+
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        std::fs::read(instance_dir.join("snapshot.luks")).unwrap(),
+        b"luks-A"
+    );
+}
+
 mod encrypted_cold_start;

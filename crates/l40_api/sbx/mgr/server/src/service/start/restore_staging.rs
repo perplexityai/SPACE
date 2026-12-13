@@ -308,10 +308,21 @@ where
     }
     let local_snapshot_unusable =
         pending || !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
+    let staged_pin_still_current = match (
+        expected_local_artifact_id,
+        restored_snapshot.local_artifact_id.as_deref(),
+    ) {
+        (Some(expected), Some(staged)) => {
+            local_artifact_id == Some(expected) && staged == expected.to_string()
+        }
+        (Some(_), None) => false,
+        (None, Some(staged)) => {
+            local_artifact_id.is_none_or(|current| current.to_string() == staged)
+        }
+        (None, None) => true,
+    };
     if !local_snapshot_unusable
-        && expected_local_artifact_id.is_none_or(|expected| {
-            restored_snapshot.local_artifact_id.as_deref() == Some(&expected.to_string())
-        })
+        && staged_pin_still_current
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
