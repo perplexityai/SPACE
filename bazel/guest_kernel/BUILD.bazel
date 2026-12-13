@@ -11,8 +11,11 @@ py_binary(
 # Computes the exact 16-character SHA-256 input hash used by
 # templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
 # executable bit, and format: v1) without requiring git, host tools, or network
-# access. `no-remote-exec` preserves real POSIX executable bits on source files
-# (Bazel REAPI marks remote-execution inputs executable, which alters the hash).
+# access. `no-remote` + `no-cache` disables remote execution (REAPI marks remote
+# inputs executable, which alters the hash) and both local and remote action
+# caching (Bazel's action cache keys source files by content digest, not file
+# mode), so this ~30ms action always reflects real POSIX executable bits and
+# invalidates `:guest_kernel_smoke_test`'s remote cache on any chmod-only edit.
 run_binary(
     name = "input_hash",
     srcs = ["//:firecracker_kernel"],
@@ -22,7 +25,10 @@ run_binary(
         "$(execpath input_hash.txt)",
         "$(execpaths //:firecracker_kernel)",
     ],
-    execution_requirements = {"no-remote-exec": "1"},
+    execution_requirements = {
+        "no-cache": "1",
+        "no-remote": "1",
+    },
     tool = ":input_hash_tool",
     visibility = ["//visibility:public"],
 )
