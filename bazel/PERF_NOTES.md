@@ -33,8 +33,9 @@ tarball linearly once per `fileExistenceTest` entry:
 
 - **Strip debug info on fastbuild Rust binaries (`-Cstrip=debuginfo`).**
   Directly shrinks the ~1.92 GiB (~80%) fastbuild binary layers.
-- **Split static base checks into a separate `worker_runtime_base_test`.**
-  Verifying `//bazel/worker:worker_runtime_base` independently keeps base-layer
+- **Split static base checks into a separate `worker_runtime_base_test`
+  (in-flight in PR #3147, not yet on `main`).** Verifying
+  `//bazel/worker:worker_runtime_base` independently keeps base-layer
   assertions cached across Rust edits and cuts the number of `fileExistenceTests`
   re-scanning the full `:worker_image_tarball`.
 - **Prune unused base-layer files.** Removing doc/man/locale trees and AWS CLI

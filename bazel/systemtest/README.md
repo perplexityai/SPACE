@@ -249,8 +249,10 @@ targets:
 Bazel provides standalone hermetic verification targets for OCI image contents
 and artifact layout (which run on RBE with no Docker daemon required). These
 checks are separate `bazel test` targets rather than prerequisites that gate
-Kind cluster startup; run them directly using the verification command in
-[Running locally](#running-locally) (or via `//bazel:main_ci_artifact_tests`).
+Kind cluster startup; run all three directly using the verification command in
+[Running locally](#running-locally) (`//bazel:main_ci_artifact_tests` includes
+`//docker:worker_image_test`, while `//docker:kind_seed_publish_image_test` and
+`//docker:kind_artifacts_test` are run separately).
 
 ### `container-structure-test` (`driver = "tar"`)
 
