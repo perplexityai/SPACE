@@ -165,6 +165,13 @@ impl PostIpProxyState {
         self.deferred_metadata = None;
     }
 
+    pub(super) fn deferred_pod_uid_for(&self, pod_ip: PodIp) -> Option<&str> {
+        self.deferred_metadata
+            .as_ref()
+            .filter(|d| d.pod_ip == pod_ip)
+            .and_then(|d| d.pod.uid())
+    }
+
     pub(super) fn take_deferred_for(
         &mut self,
         pod_ip: PodIp,
@@ -339,8 +346,8 @@ impl KubernetesSubstrate {
             && state.allows_placement
             && node.is_some()
             && state.placed_node.as_deref() != node;
-        let ip_changed =
-            settled && pub_ip.is_some_and(|ip| state.candidate.is_none_or(|(cur, _)| cur != ip));
+        let ip_changed = settled
+            && pub_ip.is_some_and(|ip| state.candidate != Some((ip, PodIpSource::Published)));
         let mut unpersisted_updated_at = None;
         if need_place || ip_changed {
             let mut place_fence = None;

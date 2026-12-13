@@ -440,7 +440,7 @@ impl KubernetesSubstrate {
                 .refused_kueue_rvs
                 .is_some_and(|rvs| pod.resource_version().is_some_and(|rv| rvs.contains(rv)))
         };
-        let mut last_mismatched_version: Option<PodVersion> = None;
+        let mut mismatched_pod_recheck: Option<(PodVersion, Instant)> = None;
 
         while Instant::now() < deadline {
         let mut unverified_terminal_or_absent = false;
@@ -454,7 +454,7 @@ impl KubernetesSubstrate {
         }
         match effective_pod {
             Some(pod) if target.names(&pod) => {
-                last_mismatched_version = None;
+                mismatched_pod_recheck = None;
                 if cached_pod.is_some() {
                     seen_in_store = true;
                     missing_checked_alive = false;
@@ -530,7 +530,11 @@ impl KubernetesSubstrate {
                 fallback_pod = None;
                 skipped_cached = None;
                 let ver = pod_version(&pod);
-                if last_mismatched_version.as_ref() != Some(&ver) {
+                let now = Instant::now();
+                if mismatched_pod_recheck
+                    .as_ref()
+                    .is_none_or(|(checked, due)| *checked != ver || now >= *due)
+                {
                     snapshot = self
                         .live_execution_snapshot(sandbox_id, target.generation)
                         .await?;
@@ -538,7 +542,8 @@ impl KubernetesSubstrate {
                         observed.send_replace(None);
                         return Ok(ReflectPodIpOutcome::TimedOut);
                     }
-                    last_mismatched_version = Some(ver);
+                    mismatched_pod_recheck =
+                        Some((ver, Instant::now() + start_wait_poll_interval(started_at)));
                 }
             }
             None if seen_in_store => {
@@ -547,6 +552,7 @@ impl KubernetesSubstrate {
                 // `gated_since` and `fallback_pod` until a live
                 // observation invalidates them.
                 skipped_cached = None;
+                mismatched_pod_recheck = None;
                 checked_terminal = None;
                 unverified_terminal_or_absent =
                     !verified_terminal_or_absent && !missing_checked_alive;
@@ -555,6 +561,7 @@ impl KubernetesSubstrate {
                 // Reflector cache has not seen this pod yet; preserve any
                 // `gated_since` state fed by fallback GET observations.
                 skipped_cached = None;
+                mismatched_pod_recheck = None;
             }
         }
 
@@ -563,6 +570,7 @@ impl KubernetesSubstrate {
             break;
         }
         let skip_due = skipped_cached.as_ref().map(|(_, due)| *due);
+        let mismatch_due = mismatched_pod_recheck.as_ref().map(|(_, due)| *due);
         let has_checkable_gated_pod = prefer_newer_pod_observation(
             self.lookup_sandbox_pod(pod_name),
             fallback_pod.as_ref(),
@@ -610,6 +618,7 @@ impl KubernetesSubstrate {
         let wait_until = next_fallback_at
             .into_iter()
             .chain(kueue_due)
+            .chain(mismatch_due)
             .fold(deadline, Instant::min);
         if channel_closed {
             tokio::time::sleep_until(wait_until).await;
@@ -1503,8 +1512,14 @@ impl KubernetesSubstrate {
         loop {
             connect_attempts += 1;
             let connect_started_at = Instant::now();
+            let probe_target = PodProxyWaitTarget {
+                pod_uid: target
+                    .pod_uid
+                    .or_else(|| state.deferred_pod_uid_for(pod_ip)),
+                ..target
+            };
             let serves = self
-                .probe_pod_proxy(sandbox_id, pod_ip, source, &target, deadline)
+                .probe_pod_proxy(sandbox_id, pod_ip, source, &probe_target, deadline)
                 .instrument(tracing::info_span!(
                     "substrate.k8s.connect_pod_proxy",
                     sandbox_id = %sandbox_id,
@@ -1734,24 +1749,18 @@ impl KubernetesSubstrate {
         {
             return reachable.await.map(drop);
         }
-        // Only classify the refusal against Postgres drain state when the
-        // refused execution still owns the sandbox; if ownership has moved
-        // (successor generation, different pod UID, or retired), do not query
-        // the replacement node's drain state or emit orphaned-seal guidance.
-        let still_active = match self.store.active_execution_status(sandbox_id).await {
-            Ok(Some(row)) => {
-                row.generation == execution.generation
-                    && execution
-                        .pod_uid
-                        .as_ref()
-                        .is_none_or(|uid| row.pod_uid.as_ref() == Some(uid))
-            }
-            Ok(None) | Err(_) => false,
-        };
-        if !still_active {
-            return Err(sealed_wake_refusal(false, &node_said));
-        }
-        let orphaned = self.store.note_sealed_refusal(sandbox_id, &node_said).await;
+        // Read the expected active execution identity and its home node's drain
+        // state in one Postgres snapshot so placement moving between reads
+        // cannot classify a healthy replacement node as having an orphaned seal.
+        let orphaned = self
+            .store
+            .note_sealed_refusal_for_execution(
+                sandbox_id,
+                execution.generation,
+                execution.pod_uid.as_ref().map(PodUid::as_str),
+                &node_said,
+            )
+            .await;
         Err(sealed_wake_refusal(orphaned, &node_said))
     }
 }
