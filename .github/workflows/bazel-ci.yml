@@ -115,8 +115,12 @@ jobs:
           ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
           "$LEFTHOOK" validate
           PATH="$TOOL_DIR:$PATH" "$LEFTHOOK" run pre-commit \
-            --all-files --no-auto-install --no-tty \
+            --all-files --no-auto-install --no-stage-fixed --no-tty \
+            --fail-on-changes \
             --command buildifier --command shell-syntax
+          git diff --exit-code
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
 
   windows-guest:
     name: Bazel shadow Windows guest tests

@@ -13,23 +13,25 @@ pre-commit:
   commands:
     rust-fmt:
       glob: "*.rs"
-      run: cargo fmt --all -- --check
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
       fail_text: |
-        Rust formatting check failed.
-        Run `cargo fmt --all` to fix formatting issues.
+        Rust formatting failed.
+        Run `cargo fmt --all` to inspect formatting issues.
 
     buildifier:
       glob: "{*.bazel,*.bzl,BUILD,**/BUILD,WORKSPACE,**/WORKSPACE}"
       run: |
         if command -v buildifier >/dev/null 2>&1; then
-          buildifier -mode=check -lint=warn {staged_files}
+          buildifier -mode=fix -lint=fix {staged_files}
         else
           set --
           for f in {staged_files}; do set -- "$@" "$PWD/$f"; done
-          bazel run --ui_event_filters=-info,-stdout,-stderr --noshow_progress @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$@"
+          bazel run --ui_event_filters=-info,-stdout,-stderr --noshow_progress @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix "$@"
         fi
+      stage_fixed: true
       fail_text: |
-        Buildifier formatting/lint check failed.
+        Buildifier auto-fix/lint check failed.
         Run `buildifier -mode=fix -lint=fix <files>` (or `bazel run @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix <abs-paths>`).
 
     shell-syntax:
