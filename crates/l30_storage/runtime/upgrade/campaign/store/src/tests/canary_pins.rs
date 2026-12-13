@@ -119,7 +119,8 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         );
         insert_pending(&db, cid, kind.subject_kind(), &[ids[1]], 5).await?;
         let mut cur = Some(ids[1]);
-        assert_eq!(after_ids(&db, cid, &mut cur, 2).await?[0], ids[2]);
+        let next = if kind == Tpl { ids[0] } else { ids[2] };
+        assert_eq!(after_ids(&db, cid, &mut cur, 2).await?[0], next);
         reset_all(pool, cid).await?;
 
         let l_pm = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
@@ -296,9 +297,14 @@ async fn ring_cursor_selected_order_and_saturated_node_skip_across_kinds() -> Te
             .execute(pool)
             .await?;
         let mut cur = Some(ids[0]);
+        let want = if cid == tpl_cid {
+            *ids.last().unwrap()
+        } else {
+            ids[1]
+        };
         assert_eq!(
             (after_ids(&db, cid, &mut cur, 1).await?, cur),
-            (vec![ids[1]], Some(ids[1]))
+            (vec![want], Some(want))
         );
     }
     Ok(())

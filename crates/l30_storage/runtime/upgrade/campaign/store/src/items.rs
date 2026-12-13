@@ -481,7 +481,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
                 canary,
                 per_node: u64::try_from(per_node).unwrap_or(0),
                 effective_per_cluster,
-                failure_budget: u64::try_from(failure_budget).unwrap_or(0),
+                failure_budget,
             },
             Pacing {
                 canary,
@@ -523,7 +523,8 @@ impl ClaimStore for Claiming<'_, '_, '_> {
         header: &LeaseHeader,
         scan_limit: u32,
     ) -> Result<Candidates<uuid::Uuid, Option<NodeId>>, LeaseError> {
-        let (in_flight, pending, last_scanned, examined_full_page) = if header.kind.paces_per_node() {
+        let (in_flight, pending, last_scanned, examined_full_page) = if header.kind.paces_per_node()
+        {
             let node_after = self
                 .ring_cursor
                 .then(|| self.after.unwrap_or_else(uuid::Uuid::nil));
