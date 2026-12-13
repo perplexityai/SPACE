@@ -336,3 +336,85 @@ def test_multi_config_and_unsupported_section(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="unsupported spec section"):
         verify_oci_image(image, [cmd_spec])
+
+
+def test_deferred_and_missing_hardlinks(tmp_path: Path) -> None:
+    forward_layer = _make_layer(
+        [
+            {"name": "usr/bin/alias", "kind": "hardlink", "linkname": "usr/bin/real"},
+            {"name": "usr/bin/real", "data": "real-binary", "mode": 0o755},
+        ]
+    )
+    image = _make_oci_image(tmp_path / "forward", config_obj={}, layers=[forward_layer])
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileExistenceTests:
+  - name: "forward hardlink exists with target perms"
+    path: "/usr/bin/alias"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+fileContentTests:
+  - name: "forward hardlink reads target bytes"
+    path: "/usr/bin/alias"
+    expectedContents:
+      - "^real-binary$"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []
+
+    missing_layer = _make_layer(
+        [
+            {"name": "usr/bin/broken", "kind": "hardlink", "linkname": "usr/bin/nope"},
+        ]
+    )
+    broken_image = _make_oci_image(
+        tmp_path / "broken", config_obj={}, layers=[missing_layer]
+    )
+    with pytest.raises(ValueError, match="unresolved hardlink target"):
+        verify_oci_image(broken_image, [spec])
+
+
+def test_hardlink_replaces_directory(tmp_path: Path) -> None:
+    layer0 = _make_layer(
+        [
+            {"name": "opt/app/old_dir/child.txt", "data": "child-data", "mode": 0o755},
+            {"name": "opt/app/old_dir/other.txt", "data": "other-data", "mode": 0o644},
+        ]
+    )
+    layer1 = _make_layer(
+        [
+            {
+                "name": "opt/app/old_dir",
+                "kind": "hardlink",
+                "linkname": "opt/app/old_dir/child.txt",
+            },
+        ]
+    )
+    image = _make_oci_image(tmp_path / "img", config_obj={}, layers=[layer0, layer1])
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileExistenceTests:
+  - name: "replaced path is now regular file with target perms"
+    path: "/opt/app/old_dir"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "old child removed"
+    path: "/opt/app/old_dir/child.txt"
+    shouldExist: false
+  - name: "old sibling removed"
+    path: "/opt/app/old_dir/other.txt"
+    shouldExist: false
+fileContentTests:
+  - name: "hardlink preserved target content from replaced subtree"
+    path: "/opt/app/old_dir"
+    expectedContents:
+      - "^child-data$"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []

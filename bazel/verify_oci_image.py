@@ -224,6 +224,27 @@ def _member_kind(member: tarfile.TarInfo) -> str | None:
     return None
 
 
+def _apply_hardlink(
+    entries: dict[str, FsEntry], norm: str, existing_target: FsEntry
+) -> None:
+    prev = entries.get(norm)
+    if prev is not None and prev.kind == "dir" and existing_target.kind != "dir":
+        _remove_subtree(entries, norm, keep_root=False)
+    entries[norm] = FsEntry(
+        path=norm,
+        kind=existing_target.kind,
+        mode=existing_target.mode,
+        uid=existing_target.uid,
+        gid=existing_target.gid,
+        linkname=existing_target.linkname,
+        layer_path=existing_target.layer_path,
+        layer_mode=existing_target.layer_mode,
+        member_name=existing_target.member_name,
+        offset_data=existing_target.offset_data,
+        size=existing_target.size,
+    )
+
+
 def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
     """Replay OCI image layers in order, applying OCI whiteouts and overrides."""
     entries: dict[str, FsEntry] = {
@@ -261,6 +282,7 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
         for target in explicit_whiteouts:
             _remove_subtree(entries, target, keep_root=False)
 
+        deferred_hardlinks: list[tuple[str, str]] = []
         for norm, member in layer_members:
             if norm != "/":
                 _ensure_parent_dirs(entries, norm)
@@ -269,27 +291,9 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 link_target = normalize_path(member.linkname)
                 existing_target = entries.get(link_target)
                 if existing_target is not None:
-                    entries[norm] = FsEntry(
-                        path=norm,
-                        kind=existing_target.kind,
-                        mode=existing_target.mode,
-                        uid=existing_target.uid,
-                        gid=existing_target.gid,
-                        linkname=existing_target.linkname,
-                        layer_path=existing_target.layer_path,
-                        layer_mode=existing_target.layer_mode,
-                        member_name=existing_target.member_name,
-                        offset_data=existing_target.offset_data,
-                        size=existing_target.size,
-                    )
+                    _apply_hardlink(entries, norm, existing_target)
                 else:
-                    entries[norm] = FsEntry(
-                        path=norm,
-                        kind="file",
-                        mode=member.mode & 0o7777,
-                        uid=member.uid,
-                        gid=member.gid,
-                    )
+                    deferred_hardlinks.append((norm, link_target))
                 continue
 
             kind = _member_kind(member)
@@ -313,6 +317,25 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 offset_data=member.offset_data if kind == "file" else 0,
                 size=member.size if kind == "file" else 0,
             )
+
+        while deferred_hardlinks:
+            remaining: list[tuple[str, str]] = []
+            progressed = False
+            for norm, link_target in deferred_hardlinks:
+                existing_target = entries.get(link_target)
+                if existing_target is not None:
+                    _apply_hardlink(entries, norm, existing_target)
+                    progressed = True
+                else:
+                    remaining.append((norm, link_target))
+            if not progressed:
+                unresolved = ", ".join(
+                    f"{norm} -> {target}" for norm, target in remaining
+                )
+                raise ValueError(
+                    f"unresolved hardlink target(s) in layer '{layer_path.name}': {unresolved}"
+                )
+            deferred_hardlinks = remaining
 
     return entries
 
