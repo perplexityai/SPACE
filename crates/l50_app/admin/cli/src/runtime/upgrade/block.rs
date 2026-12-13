@@ -161,20 +161,22 @@ impl AdminClient {
         let cluster = self.fetch_cluster_identity().await?;
         let policy = self.fetch_upgrade_policy().await?;
         validate_block_default_guard(&environments, &policy)?;
-        validate_active_target_default(args.target, &policy, "blocking")
-            .map_err(CliError::Argument)?;
         let store =
             UpgradeStateStore::new(args.state_file.as_deref(), cluster.clone(), args.dry_run)?;
         let state_path_display = store.path().display().to_string();
         let lock = store.lock_for_capture()?;
         let existing_state = store.load_with_lock(lock.as_ref())?;
-        if let Some(saved_target) = existing_state.as_ref().and_then(|s| s.target_environment)
-            && environments.contains(&saved_target)
+        let saved_target = existing_state.as_ref().and_then(|s| s.target_environment);
+        if let Some(st) = saved_target
+            && environments.contains(&st)
         {
             return Err(CliError::Argument(format!(
-                "environment {saved_target} is bound as the upgrade target in rollback state file {state_path_display}; refusing to block it"
+                "environment {st} is bound as the upgrade target in rollback state file {state_path_display}; refusing to block it"
             )));
         }
+        let effective_target = args.target.or(saved_target);
+        validate_active_target_default(effective_target, &policy, "blocking")
+            .map_err(CliError::Argument)?;
         let population = self.fetch_upgrade_population().await?;
         let unattributed = UnattributedPopulationSummary::from_population(&population);
         let template_campaigns = self.fetch_unfinished_campaigns().await?;
@@ -186,16 +188,11 @@ impl AdminClient {
             &unattributed,
             &template_campaigns,
         );
+        let (unattr_sbx, unattr_rel) = unattributed.counts();
         let missing_strand: Vec<_> = plans
             .iter()
             .filter(|p| p.outcome == BlockEnvironmentOutcome::RequiresStrand)
-            .map(|p| {
-                let (unattr_sbx, unattr_rel) = unattributed.counts();
-                format!(
-                    "blocking {} requires --strand ({} bound runnable sandbox(es), {} bound in-use release(s), {} unattributed runnable sandbox(es), {} unattributed in-use release(s), {} unfinished template campaign(s))",
-                    p.environment_ref, p.bound.runnable_sandboxes, p.bound.template_releases_in_use, unattr_sbx, unattr_rel, p.unfinished_template_campaigns.len(),
-                )
-            })
+            .map(|p| format!("blocking {} requires --strand ({} bound runnable sandbox(es), {} bound in-use release(s), {unattr_sbx} unattributed runnable sandbox(es), {unattr_rel} unattributed in-use release(s), {} unfinished template campaign(s))", p.environment_ref, p.bound.runnable_sandboxes, p.bound.template_releases_in_use, p.unfinished_template_campaigns.len()))
             .collect();
         let (mut warnings, mut write_failures, mut state_capture, mut expected_generation) =
             (Vec::new(), Vec::new(), None, policy.generation);
@@ -222,15 +219,10 @@ impl AdminClient {
             });
             if !args.dry_run {
                 let bh = captured_baseline.then_some((&mut state_doc, &store, lock.as_ref()));
-                (
-                    expected_generation,
-                    write_failures,
-                    any_committed,
-                    unconfirmed_envs,
-                ) = self
+                let r = self
                     .apply_environment_blocks(
                         &mut plans,
-                        args.target,
+                        effective_target,
                         &args.reason,
                         args.strand,
                         &policy,
@@ -238,6 +230,12 @@ impl AdminClient {
                         bh,
                     )
                     .await?;
+                (
+                    expected_generation,
+                    write_failures,
+                    any_committed,
+                    unconfirmed_envs,
+                ) = r;
             }
         } else if !args.dry_run {
             mark_remaining_unattempted(
@@ -251,20 +249,17 @@ impl AdminClient {
             if args.dry_run || !missing_strand.is_empty() {
                 environments.clone()
             } else {
-                dedup_environments(
-                    &plans
-                        .iter()
-                        .filter(|p| {
-                            matches!(
-                                p.outcome,
-                                BlockEnvironmentOutcome::AlreadyBlocked
-                                    | BlockEnvironmentOutcome::BlockedCleanly
-                                    | BlockEnvironmentOutcome::BlockedWithStrand
-                            )
-                        })
-                        .map(|p| p.environment_ref)
-                        .collect::<Vec<_>>(),
-                )
+                use BlockEnvironmentOutcome::{AlreadyBlocked, BlockedCleanly, BlockedWithStrand};
+                plans
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.outcome,
+                            AlreadyBlocked | BlockedCleanly | BlockedWithStrand
+                        )
+                    })
+                    .map(|p| p.environment_ref)
+                    .collect()
             };
         let has_confirmed_blocks = !args.dry_run
             && missing_strand.is_empty()
@@ -383,7 +378,7 @@ impl AdminClient {
         if let Some(lp) = live_policy.as_ref() {
             collect_block_node_failures(
                 &confirmed_blocked,
-                args.target,
+                effective_target,
                 has_confirmed_blocks,
                 &nodes,
                 lp,
@@ -703,9 +698,9 @@ impl AdminClient {
                     let live = self.fetch_upgrade_policy().await?;
                     let pages = self.fetch_upgrade_node_pages().await?;
                     let (snap, now, inst) = self.fetch_upgrade_node_timings().await?;
+                    let confirm = self.fetch_upgrade_policy().await?;
                     self.verify_cluster_unchanged(cluster, "block verification")
                         .await?;
-                    let confirm = self.fetch_upgrade_policy().await?;
                     let policy = if confirm.generation != live.generation {
                         confirm
                     } else {
@@ -750,15 +745,15 @@ impl AdminClient {
                 && !nodes.lagging_nodes.is_empty()
                 && nodes.scan_consistent()
                 && verified_block
+                && let Some(d) = deadline
             {
-                reconcile_nudged = true;
-                let ids: Vec<Uuid> = nodes.lagging_nodes.iter().map(|n| n.node_id).collect();
-                if let Some(d) = deadline {
-                    let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                    if !rem.is_zero()
-                        && tokio::time::timeout(rem, self.nudge_runtime_reconcile(&ids, warnings))
-                            .await
-                            .is_err()
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                if !rem.is_zero() {
+                    reconcile_nudged = true;
+                    let ids: Vec<Uuid> = nodes.lagging_nodes.iter().map(|n| n.node_id).collect();
+                    if tokio::time::timeout(rem, self.nudge_runtime_reconcile(&ids, warnings))
+                        .await
+                        .is_err()
                     {
                         warnings
                             .push("nodes:reconcile nudge timed out within --wait-timeout".into());

@@ -90,6 +90,7 @@ struct BlockMock {
     cluster_id: &'static str,
     fail_409_strand: bool,
     fail_500: Option<&'static str>,
+    default_env: Option<&'static str>,
     puts: usize,
     cordons: Vec<String>,
 }
@@ -101,11 +102,11 @@ fn block_router(state: SharedMock) -> Router {
         }))
         .route("/admin/api/v1/runtime-environments", get(|State(m): State<SharedMock>| async move {
             let g = m.lock().await;
-            Json(json!({"generation": g.generation, "default_environment_ref": E1, "legacy_unbound_allowed": false, "environments": [{"environment_ref": E0, "state": g.e0_state, "is_default": false}, {"environment_ref": E1, "state": "allowed", "is_default": true}]}))
+            let def = g.default_env.unwrap_or(E1);
+            Json(json!({"generation": g.generation, "default_environment_ref": def, "legacy_unbound_allowed": false, "environments": [{"environment_ref": E0, "state": g.e0_state, "is_default": false}, {"environment_ref": def, "state": "allowed", "is_default": true}]}))
         }))
         .route("/admin/api/v1/runtime-environments/{env}/state", put(|State(m): State<SharedMock>, Path(env): Path<String>| async move {
-            let mut g = m.lock().await;
-            g.puts += 1;
+            let mut g = m.lock().await; g.puts += 1;
             if std::mem::take(&mut g.fail_412) {
                 g.generation += 1;
                 if std::mem::take(&mut g.switch_cluster_on_412) { g.cluster_id = "01900000-0000-7000-8000-00000000c1b0"; g.e0_state = "allowed"; }
@@ -113,8 +114,7 @@ fn block_router(state: SharedMock) -> Router {
             }
             if std::mem::take(&mut g.fail_409_strand) { return (StatusCode::CONFLICT, Json(json!({"error": "pass strand: true", "at_risk": {}}))).into_response(); }
             if g.fail_500 == Some(env.as_str()) { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ack lost"); }
-            g.e0_state = "blocked";
-            g.generation += 1;
+            (g.e0_state, g.generation) = ("blocked", g.generation + 1);
             let ng = g.generation;
             if g.reallow { g.e0_state = "allowed"; g.generation += 1; } else { for n in &mut g.nodes { if n.applied_gen + 1 == ng { n.current = false; } } }
             Json(json!({"generation": ng, "environment_ref": env, "state": "blocked"})).into_response()
@@ -283,5 +283,9 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         { let mut g = mock.lock().await; (g.e0_state, g.fail_500) = ("deprecated", Some(E2)); g.cordons.clear(); g.nodes[0].cordoned = Some(false); }
         let u500 = run_gate_raw(&c, &blk(&format!("--environment {E2} --cordon-lagging {base}"))).await.0;
         assert!(u500["environments"][1]["outcome"] == "failed" && u500["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("observed live policy")) && !has_fail(&u500, "another policy write") && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
+        let puts_before = { let mut g = mock.lock().await; (g.e0_state, g.fail_500, g.default_env) = ("deprecated", None, Some(E2)); g.puts };
+        assert!(matches!(run_raw(&c, &blk("--wait-timeout 0s --reason r")).await.unwrap_err(), CliError::Argument(_)) && mock.lock().await.puts == puts_before);
+        mock.lock().await.default_env = None;
+        assert!(run_raw(&c, &blk("--wait-timeout 0s --reason r --report-only --json")).await.is_ok() && mock.lock().await.puts == puts_before + 1);
     }).await;
 }
