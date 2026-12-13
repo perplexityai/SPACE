@@ -18,7 +18,7 @@ if (fs.lstatSync(indexPath).isSymbolicLink()) {
   fs.writeFileSync(indexPath, indexContents);
 }
 
-const require = createRequire(path.resolve('..', 'package.json'));
+const require = createRequire(path.resolve('index.html'));
 const viteEntry: string = require.resolve('vite');
 const vite = (await import(pathToFileURL(viteEntry).href)) as ViteModule;
 await vite.build({ build: { outDir } });
