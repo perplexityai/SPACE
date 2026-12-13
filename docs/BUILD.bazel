@@ -16,7 +16,6 @@ filegroup(
     srcs = [
         "architecture.md",
         "base-snapshots.md",
-        "bazel-kind-tests.md",
         "book/LICENSE-mdBook.txt",
         "book/SUMMARY.md",
         "book/book.toml",
