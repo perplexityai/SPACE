@@ -39,5 +39,6 @@ jobs:
           set -euo pipefail
           # `//bazel:cargo_deny_test` carries the `no-cache` tag so advisory
           # freshness is preserved while both vetting suites run in parallel.
+          # Weakened Safeguards Are Justified: cargo_deny_test and cargo_vet_test run prebuilt cargo_deny_bin and cargo_vet_bin binaries with no Rust sources to lint; Rust Clippy and rustfmt coverage is enforced in bazel-rust-static-ci.yml.
           bazel test --config=ci --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks --test_output=errors \
             //bazel:cargo_deny_test //bazel:cargo_vet_test
