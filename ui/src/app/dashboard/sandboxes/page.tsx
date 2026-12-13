@@ -1,10 +1,7 @@
-'use client';
-
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
 import { lookupScopeText, orgOptionLabels, parseOrgParam, scopedRefreshKey } from '@/lib/org-filter';
-import { usePathname, useSearchParams } from 'next/navigation';
 import {
   STORED_LIFECYCLE_FILTER_STATES,
   bringUpAction,
@@ -771,8 +768,8 @@ function SandboxesPage() {
   // navigation cycle (no refetch, no re-render of the route tree) and to keep
   // the browser history clean — filter twiddling shouldn't pile up entries
   // the user has to step through.
-  const searchParams = useSearchParams();
-  const pathname = usePathname();
+  const [searchParams] = useSearchParams();
+  const [pathname] = useLocation();
 
   // Only what the list can apply is taken from the link; the rest is listed
   // in a notice, and the rewritten URL drops it.

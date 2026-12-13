@@ -1,8 +1,6 @@
-'use client';
-
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, App, Button, Checkbox, Modal, Popconfirm, Space, Table, Typography } from 'antd';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';

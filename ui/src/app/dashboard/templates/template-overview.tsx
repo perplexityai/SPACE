@@ -1,12 +1,10 @@
-'use client';
-
 import { Button, Descriptions, Space, Switch, Tag, Tooltip, Typography, theme } from 'antd';
 import { CheckCircleFilled, ClockCircleOutlined } from '@ant-design/icons';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import { disabledAutoLifecycle, summarizeAutoLifecycle } from '@/components/auto-lifecycle';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { visibleTemplateTags } from '@/lib/template-list';
 import type { Template, TemplateRelease } from '@/lib/types';
 import { templateHref } from './links';

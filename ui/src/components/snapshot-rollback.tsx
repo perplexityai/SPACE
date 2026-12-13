@@ -1,5 +1,3 @@
-'use client';
-
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { App, Button, Popconfirm, Space, Tooltip, Typography } from 'antd';
 import { RollbackOutlined } from '@ant-design/icons';

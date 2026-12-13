@@ -1,5 +1,3 @@
-'use client';
-
 import { WarningOutlined } from '@ant-design/icons';
 import { Tag, Tooltip } from 'antd';
 import { networkPolicyTagText } from '@/lib/network-policy';
