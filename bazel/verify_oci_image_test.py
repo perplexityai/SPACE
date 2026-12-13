@@ -484,9 +484,8 @@ def test_upper_layer_under_symlinked_parent(tmp_path: Path) -> None:
     )
     layer1 = _make_layer(
         [
-            # Directory header over an existing directory symlink must preserve the symlink.
-            {"name": "bin", "kind": "dir", "mode": 0o755},
-            # Writing through `/bin` must update `/usr/bin/tool` rather than landing beside `/bin`.
+            # Writing through `/bin` without a `bin/` directory header must update
+            # `/usr/bin/tool` rather than landing beside `/bin`.
             {"name": "bin/tool", "data": "v2-new", "mode": 0o755},
             # Hardlink whose source and destination both traverse `/bin`.
             {"name": "bin/tool-link", "kind": "hardlink", "linkname": "bin/tool"},
@@ -540,6 +539,54 @@ fileContentTests:
     path: "/run/fresh.pid"
     expectedContents:
       - "^456$"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []
+
+
+def test_directory_header_replaces_symlink(tmp_path: Path) -> None:
+    layer0 = _make_layer(
+        [
+            {"name": "usr/bin/tool", "data": "v1", "mode": 0o755},
+            {"name": "bin", "kind": "symlink", "linkname": "usr/bin", "mode": 0o777},
+        ]
+    )
+    layer1 = _make_layer(
+        [
+            {"name": "bin", "kind": "dir", "mode": 0o755},
+            {"name": "bin/tool", "data": "v2", "mode": 0o755},
+        ]
+    )
+    image = _make_oci_image(tmp_path / "img", config_obj={}, layers=[layer0, layer1])
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileExistenceTests:
+  - name: "bin replaced with real directory"
+    path: "/bin"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+  - name: "new tool exists in real /bin directory"
+    path: "/bin/tool"
+    shouldExist: true
+  - name: "lower-layer canonical tool still exists"
+    path: "/usr/bin/tool"
+    shouldExist: true
+fileContentTests:
+  - name: "/bin/tool has v2 content"
+    path: "/bin/tool"
+    expectedContents:
+      - "^v2$"
+    excludedContents:
+      - "^v1$"
+  - name: "/usr/bin/tool retains v1 content"
+    path: "/usr/bin/tool"
+    expectedContents:
+      - "^v1$"
+    excludedContents:
+      - "^v2$"
 """,
         encoding="utf-8",
     )

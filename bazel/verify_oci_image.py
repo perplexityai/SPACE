@@ -358,14 +358,6 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 continue
 
             prev = entries.get(norm)
-            if (
-                kind == "dir"
-                and prev is not None
-                and prev.kind == "symlink"
-            ):
-                resolved_prev = resolve_fs_path(entries, norm, follow_final=True)
-                if resolved_prev is not None and resolved_prev.kind == "dir":
-                    continue
             if prev is not None and prev.kind == "dir" and kind != "dir":
                 _remove_subtree(entries, norm, keep_root=False)
 
