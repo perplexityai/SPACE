@@ -353,6 +353,63 @@ alias(
     }),
 )
 
+alias(
+    name = "node_bin",
+    actual = select({
+        ":linux_x86_64": "@node_linux_x86_64//:bin/node",
+        ":linux_aarch64": "@node_linux_aarch64//:bin/node",
+        ":darwin_arm64": "@node_darwin_arm64//:bin/node",
+        ":darwin_x86_64": "@node_darwin_x86_64//:bin/node",
+        "//conditions:default": "@node_linux_x86_64//:bin/node",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "npm_files",
+    actual = select({
+        ":linux_x86_64": "@node_linux_x86_64//:npm_files",
+        ":linux_aarch64": "@node_linux_aarch64//:npm_files",
+        ":darwin_arm64": "@node_darwin_arm64//:npm_files",
+        ":darwin_x86_64": "@node_darwin_x86_64//:npm_files",
+        "//conditions:default": "@node_linux_x86_64//:npm_files",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "mdbook_bin",
+    actual = select({
+        ":linux_x86_64": "@mdbook_linux_x86_64//:mdbook",
+        ":linux_aarch64": "@mdbook_linux_aarch64//:mdbook",
+        ":darwin_arm64": "@mdbook_darwin_arm64//:mdbook",
+        ":darwin_x86_64": "@mdbook_darwin_x86_64//:mdbook",
+        "//conditions:default": "@mdbook_linux_x86_64//:mdbook",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
 cargo_deny_test(
     name = "cargo_deny_test",
     size = "medium",

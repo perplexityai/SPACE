@@ -131,7 +131,7 @@ docs_mermaid_bundle = rule(
             mandatory = True,
         ),
         "_node": attr.label(
-            default = "@node_linux_x86_64//:bin/node",
+            default = "//bazel:node_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
@@ -215,7 +215,7 @@ docs_guide = rule(
             mandatory = True,
         ),
         "_mdbook": attr.label(
-            default = "@mdbook_linux_x86_64//:mdbook",
+            default = "//bazel:mdbook_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
@@ -224,6 +224,7 @@ docs_guide = rule(
 )
 
 def _docs_api_reference_impl(ctx):
+    py_runtime = ctx.toolchains[_PY_TOOLCHAIN].py3_runtime
     node_bin = ctx.executable._node
     nm_tar = ctx.file.node_modules
     openapi_spec = ctx.file.openapi_spec
@@ -242,8 +243,12 @@ WORK_DIR="$TMP_ROOT/repo"
 stage_repo_git "$SRC_ROOT" "$SRC_ROOT/{manifest}" "$WORK_DIR" "$TMP_ROOT/home"
 tar -xf "$SRC_ROOT/{nm_tar}" -C "$WORK_DIR/docs/api"
 
+PYTHON_BIN="$SRC_ROOT/{python_bin}"
 NODE_BIN="$SRC_ROOT/{node_bin}"
-export PATH="$(cd "$(dirname "$NODE_BIN")" && pwd):$PATH"
+SHIM_BIN="$TMP_ROOT/bin"
+mkdir -p "$SHIM_BIN"
+ln -sf "$PYTHON_BIN" "$SHIM_BIN/python3"
+export PATH="$SHIM_BIN:$(cd "$(dirname "$NODE_BIN")" && pwd):$(cd "$(dirname "$PYTHON_BIN")" && pwd):$PATH"
 
 (cd "$WORK_DIR" && "$NODE_BIN" docs/api/build.mjs "$SRC_ROOT/{openapi_spec}")
 pack_tar "$WORK_DIR/target/docs/api" "$SRC_ROOT/{out_tar}"
@@ -251,6 +256,7 @@ pack_tar "$WORK_DIR/target/docs/api" "$SRC_ROOT/{out_tar}"
         helpers = _GIT_STAGE_FUNC,
         manifest = manifest.path,
         nm_tar = nm_tar.path,
+        python_bin = py_runtime.interpreter.path,
         node_bin = node_bin.path,
         openapi_spec = openapi_spec.path,
         out_tar = out_tar.path,
@@ -258,7 +264,10 @@ pack_tar "$WORK_DIR/target/docs/api" "$SRC_ROOT/{out_tar}"
 
     ctx.actions.run_shell(
         inputs = depset(ctx.files.repo_inputs + [nm_tar, openapi_spec, manifest]),
-        tools = [node_bin],
+        tools = depset(
+            [node_bin, py_runtime.interpreter],
+            transitive = [py_runtime.files],
+        ),
         outputs = [out_tar],
         command = script,
         mnemonic = "DocsApiReferenceBuild",
@@ -269,6 +278,7 @@ pack_tar "$WORK_DIR/target/docs/api" "$SRC_ROOT/{out_tar}"
 
 docs_api_reference = rule(
     implementation = _docs_api_reference_impl,
+    toolchains = [_PY_TOOLCHAIN],
     attrs = {
         "node_modules": attr.label(
             allow_single_file = [".tar"],
@@ -284,7 +294,7 @@ docs_api_reference = rule(
             mandatory = True,
         ),
         "_node": attr.label(
-            default = "@node_linux_x86_64//:bin/node",
+            default = "//bazel:node_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
@@ -458,19 +468,19 @@ docs_guide_test = rule(
             mandatory = True,
         ),
         "_mdbook": attr.label(
-            default = "@mdbook_linux_x86_64//:mdbook",
+            default = "//bazel:mdbook_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
         ),
         "_node": attr.label(
-            default = "@node_linux_x86_64//:bin/node",
+            default = "//bazel:node_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
         ),
         "_npm_files": attr.label(
-            default = "@node_linux_x86_64//:npm_files",
+            default = "//bazel:npm_files",
             allow_files = True,
         ),
     },

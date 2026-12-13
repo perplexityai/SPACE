@@ -124,7 +124,7 @@ node_test = rule(
             doc = "Repo-relative working directory for the Node package.",
         ),
         "_node": attr.label(
-            default = "@node_linux_x86_64//:bin/node",
+            default = "//bazel:node_bin",
             allow_single_file = True,
             executable = True,
             cfg = "exec",
