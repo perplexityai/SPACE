@@ -36,6 +36,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          save-repo-cache: "true"
       - name: Build and test
         shell: bash
         run: |
@@ -101,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel run //bazel/gazelle:gazelle -- -mode=diff
+          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
           bazel build --config=ci --remote_download_toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin

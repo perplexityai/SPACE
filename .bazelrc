@@ -11,6 +11,15 @@ common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 # Avoid uploading/downloading large uncompressed Docker-save tarballs through remote CAS.
 build --modify_execution_info=^OCITarball$=+no-remote-cache
 
+# Enable pipelined Rust compilation (.rmeta unlocks downstream crates before
+# LLVM codegen finishes), keep exec-configuration proc-macros/build scripts
+# fast to compile, and strip DWARF debuginfo from fastbuild outputs so OCI
+# image layers and container_structure_test tarballs stay compact while all
+# fastbuild lanes (CI, release, host tests, local dev) share one remote cache.
+build --@rules_rust//rust/settings:pipelined_compilation=True
+build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
+build --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
+
 # Default shadow CI test filter: exclude tests requiring a host btrfs
 # filesystem, host gateway-traffic netns/nftables, KVM/Kind, host Docker guest-
 # kernel builds, or external host tools, while keeping every target visible to
@@ -50,10 +59,8 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=off
 build:kind-release --@rules_rust//rust/settings:codegen_units=32
-build:kind-release --@rules_rust//rust/settings:pipelined_compilation=True
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=2
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
-build:kind-release --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
 build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
 # Bazel-native Kind systemtest lanes: build optimized OCI service images and

@@ -596,6 +596,7 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        "//docker:worker_runtime_base_test",
         "//shim:shim_elf_test",
     ],
 )
