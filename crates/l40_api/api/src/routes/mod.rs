@@ -234,12 +234,41 @@ impl AppState {
             crate::tls_interception_exemptions::TlsInterceptionExemptions,
         >,
     ) -> Result<Self, AppStateError> {
+        Self::from_pools_with_lifecycle_and_feature_flags(
+            pool,
+            credentials_pool,
+            drain_signal,
+            shutdown_token,
+            task_tracker,
+            route_ed25519_authority,
+            tls_interception_exemptions,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn from_pools_with_lifecycle_and_feature_flags(
+        pool: impl Into<Db>,
+        credentials_pool: pplx_space_postgres_pool::CredentialsPool,
+        drain_signal: pplx_space_service_lifecycle::DrainSignal,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+        route_ed25519_authority: Option<
+            std::sync::Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
+        >,
+        tls_interception_exemptions: Option<
+            crate::tls_interception_exemptions::TlsInterceptionExemptions,
+        >,
+        feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
+    ) -> Result<Self, AppStateError> {
         let route_signing = route_ed25519_authority.is_some();
         let federated_identity = crate::federated_identity::FederatedIdentityConfig::from_env(
             cfg!(feature = "federated-identity"),
         )?;
         let egress_profiles = crate::egress_profiles::from_env()?;
-        let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
+        let feature_flags =
+            feature_flags.unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
         let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;

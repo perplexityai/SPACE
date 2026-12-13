@@ -26,4 +26,6 @@ pub mod volume;
 // without pulling in this full crate (which depends on sbx-mgr).
 pub use pplx_space_template_mgr_client::{GRPC_REQUEST_TIMEOUT, SOCKET_PATH, connect, proto};
 
-pub use run::{RunTemplateMgrError, SERVICE_NAME, TemplateMgrRunConfig, run};
+pub use run::{
+    RunTemplateMgrError, SERVICE_NAME, TemplateMgrExtensions, TemplateMgrRunConfig, run, run_with,
+};

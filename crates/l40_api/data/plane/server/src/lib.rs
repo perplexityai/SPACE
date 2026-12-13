@@ -452,11 +452,47 @@ pub enum RunDataPlaneError {
     Serve(#[source] std::io::Error),
 }
 
+/// Optional integrations a private `main` installs at startup. Each is off by
+/// default, so [`run`] — which uses [`DataPlaneExtensions::default`] — behaves
+/// exactly as a process with none installed.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct DataPlaneExtensions {
+    feature_flags: Option<FeatureFlagClient>,
+}
+
+impl DataPlaneExtensions {
+    /// Use `feature_flags` instead of constructing the default client from the
+    /// environment via [`FeatureFlagClient::from_env`].
+    pub fn with_feature_flags(mut self, feature_flags: FeatureFlagClient) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+}
+
+impl std::fmt::Debug for DataPlaneExtensions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DataPlaneExtensions")
+            .field("feature_flags", &self.feature_flags.is_some())
+            .finish()
+    }
+}
+
 /// Serve until `stop.shutdown` is cancelled, then drain. `stop.forced`, a
 /// second stop signal, ends the drain the way its deadline does, so a process
 /// waiting on a stream without a deadline can still be stopped.
 pub async fn run(
     config: DataPlaneConfig,
+    stop: pplx_space_service_lifecycle::shutdown::StopTokens,
+) -> Result<(), RunDataPlaneError> {
+    run_with(config, DataPlaneExtensions::default(), stop).await
+}
+
+/// [`run`] with optional integrations installed.
+pub async fn run_with(
+    config: DataPlaneConfig,
+    extensions: DataPlaneExtensions,
     stop: pplx_space_service_lifecycle::shutdown::StopTokens,
 ) -> Result<(), RunDataPlaneError> {
     config.validate()?;
@@ -477,9 +513,10 @@ pub async fn run(
             config.native_upload_admission.as_ref(),
         ))),
     };
-    let cluster_api = connect_cluster_api_clients_for_startup(&shutdown_token)
-        .await
-        .map_err(RunDataPlaneError::ConnectClusterApi)?;
+    let cluster_api =
+        connect_cluster_api_clients_for_startup(&shutdown_token, extensions.feature_flags)
+            .await
+            .map_err(RunDataPlaneError::ConnectClusterApi)?;
     let attached_streams = Arc::new(AttachedStreamLimiter::new(
         config.max_attached_streams,
         config.max_attached_streams_per_org,
@@ -595,6 +632,7 @@ fn data_plane_listener(listener: tokio::net::TcpListener) -> DataPlaneListener {
 
 async fn connect_cluster_api_clients_for_startup(
     shutdown_token: &CancellationToken,
+    feature_flags: Option<FeatureFlagClient>,
 ) -> Result<ClusterApiClients, ConnectClusterApiError> {
     let discovery = EndpointDiscovery::from_env();
     let service_client =
@@ -604,7 +642,7 @@ async fn connect_cluster_api_clients_for_startup(
             pplx_space_node_api_client::cluster::connect_from_env_with_discovery(discovery).await,
         );
         let feature_flags = if endpoint_slice_client.is_some() {
-            FeatureFlagClient::from_env()
+            feature_flags.unwrap_or_else(FeatureFlagClient::from_env)
         } else {
             FeatureFlagClient::disabled()
         };

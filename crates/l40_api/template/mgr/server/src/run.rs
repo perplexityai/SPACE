@@ -77,6 +77,36 @@ struct ServiceRuntime {
     service_mutex: Option<ServiceMutex>,
 }
 
+/// Optional integrations a private `main` installs at startup. Each is off by
+/// default, so [`run`] — which uses [`TemplateMgrExtensions::default`] —
+/// behaves exactly as a process with none installed.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct TemplateMgrExtensions {
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
+}
+
+impl TemplateMgrExtensions {
+    /// Use `feature_flags` instead of constructing the default client from the
+    /// environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub fn with_feature_flags(
+        mut self,
+        feature_flags: pplx_space_feature_flags::FeatureFlagClient,
+    ) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+}
+
+impl std::fmt::Debug for TemplateMgrExtensions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TemplateMgrExtensions")
+            .field("feature_flags", &self.feature_flags.is_some())
+            .finish()
+    }
+}
+
 /// Run from a synchronous host until `shutdown_token` fires or startup fails.
 /// Telemetry must already be initialized by the caller. Flushes telemetry before
 /// destroying the runtime, then releases service ownership, so detached recovery
@@ -87,12 +117,35 @@ pub fn run(
     runtime: tokio::runtime::Runtime,
     telemetry: pplx_space_service_host::TelemetryGuard,
 ) -> Result<(), RunTemplateMgrError> {
+    run_with(
+        config,
+        TemplateMgrExtensions::default(),
+        shutdown_token,
+        runtime,
+        telemetry,
+    )
+}
+
+/// [`run`] with optional integrations installed.
+pub fn run_with(
+    config: TemplateMgrRunConfig,
+    extensions: TemplateMgrExtensions,
+    shutdown_token: CancellationToken,
+    runtime: tokio::runtime::Runtime,
+    telemetry: pplx_space_service_host::TelemetryGuard,
+) -> Result<(), RunTemplateMgrError> {
     let mut service = ServiceRuntime {
         runtime,
         service_mutex: None,
     };
     service.runtime.block_on(async {
-        let result = run_service(config, shutdown_token, &mut service.service_mutex).await;
+        let result = run_service(
+            config,
+            extensions.feature_flags,
+            shutdown_token,
+            &mut service.service_mutex,
+        )
+        .await;
         pplx_space_service_host::shutdown_telemetry(telemetry).await;
         result
     })
@@ -100,6 +153,7 @@ pub fn run(
 
 async fn run_service(
     config: TemplateMgrRunConfig,
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
     shutdown_token: CancellationToken,
     service_mutex: &mut Option<ServiceMutex>,
 ) -> Result<(), RunTemplateMgrError> {
@@ -173,7 +227,9 @@ async fn run_service(
         .map_err(RunTemplateMgrError::InitializeService)?
         .with_rootfs_backing_policy(backing_policy)
         .with_production_hash_algorithm(production_hash_algorithm)
-        .with_feature_flags(pplx_space_feature_flags::FeatureFlagClient::from_env());
+        .with_feature_flags(
+            feature_flags.unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env),
+        );
 
     // Before any background job resumes and before the socket binds, so
     // nothing in this process can own a staging dir yet. Build-manager's

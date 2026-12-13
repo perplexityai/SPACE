@@ -403,6 +403,7 @@ fn build_if_enabled<T, E>(
     if enabled { build().map(Some) } else { Ok(None) }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_reconcilers(
     pool: PgPool,
     credentials_pool: pplx_space_postgres_pool::CredentialsPool,
@@ -410,6 +411,7 @@ pub async fn run_reconcilers(
     tls_interception_exemptions: Option<TlsInterceptionExemptions>,
     egress_profiles: EgressProfiles,
     firewall_rules: Option<crate::firewall_rules_rollout::Config>,
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
     shutdown_token: CancellationToken,
 ) -> Result<ShutdownOutcome, ReconcilerRuntimeError> {
     // Share substrate clients/caches across all reconcilers in this binary so
@@ -423,7 +425,8 @@ pub async fn run_reconcilers(
         public_operation_dispatcher::ReconcilerConfig::from_env();
     let retention_config = snapshot_retention_sweeper::ReconcilerConfig::from_env();
     // One SDK cache/poller shared by every flag consumer in this binary.
-    let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
+    let feature_flags =
+        feature_flags.unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
     let native_public_operation_executor =
         build_if_enabled(public_operation_dispatcher_config.enabled, || {
             public_operation_dispatcher::NativePublicOperationExecutor::new(

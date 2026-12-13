@@ -44,4 +44,4 @@ pub(crate) use pplx_space_sbx_mgr_store::{
     auto_lifecycle, db, endpoint_proof, restore_operation, state,
 };
 use pplx_space_sbx_mgr_vm_diagnostics::vm_diagnostics;
-pub use run::{RunSbxMgrError, SERVICE_NAME, SbxMgrRunConfig, run};
+pub use run::{RunSbxMgrError, SERVICE_NAME, SbxMgrExtensions, SbxMgrRunConfig, run, run_with};
