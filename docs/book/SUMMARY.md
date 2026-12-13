@@ -26,4 +26,5 @@
   - [Versioning and compatibility](versioning.md)
   - [Development workflow](development.md)
   - [Native API smoke coverage](native-api-hardening.md)
+  - [Bazel Kind tests](bazel-kind-tests.md)
   - [Contributing](contributing.md)
