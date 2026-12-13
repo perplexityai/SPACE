@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 
@@ -16,6 +17,14 @@ genrule(
     outs = ["env_contract_bazel_generated.go"],
     cmd = "$(execpath //scripts:env_contract_generator) > $@",
     tools = ["//scripts:env_contract_generator"],
+)
+
+diff_test(
+    name = "env_contract_generated_test",
+    size = "small",
+    failure_message = "Environment contract is stale; run bash scripts/generate-env-contract.sh",
+    file1 = "env_contract_generated.go",
+    file2 = ":generated_env_contract",
 )
 
 filegroup(

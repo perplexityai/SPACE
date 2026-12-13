@@ -139,6 +139,7 @@ def _emit_error_policy_test(name, visibility, srcs):
         name = name + "_error_policy_test",
         srcs = srcs,
         size = "small",
+        tags = ["rust-error-policy"],
         visibility = visibility,
     )
 
@@ -233,9 +234,93 @@ def _with_lint_config(kwargs):
     updated["lint_config"] = lint_config
     return updated
 
+# Isolated-feature library and unit-test variants matching the
+# `--no-default-features` Clippy checks in `ci/scripts/run-rust-checks.sh`.
+# Emitting these variants in `bazel/rust.bzl` avoids duplicating
+# Gazelle-managed targets in `crates/*/BUILD.bazel`, keeps every variant
+# non-manual so `bazel build --config=ci --config=clippy //crates/...` and
+# `bazel test --config=ci //...` cover them automatically, and enforces
+# feature isolation by omitting optional deps belonging to excluded features.
+_ISOLATED_FEATURE_VARIANTS = {
+    ("crates/l10_foundation/feature/flags", "lib"): (
+        (
+            "no_default_features",
+            [],
+            (
+                "//crates/l10_foundation/env/vars:lib",
+                "@crates//:eppo-",
+                "@crates//:open-feature-",
+                "@crates//:thiserror-",
+                "@crates//:tokio-",
+            ),
+        ),
+    ),
+    ("crates/l10_foundation/feature/flags", "unit_test"): (
+        (
+            "no_default_features",
+            [],
+            (
+                "//crates/l10_foundation/env/vars:lib",
+                "@crates//:eppo-",
+                "@crates//:open-feature-",
+                "@crates//:thiserror-",
+            ),
+        ),
+    ),
+    ("crates/l10_foundation/job/id", "lib"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+        ("feature_rusqlite", ["pplx-space-sql-codec", "rusqlite"], ("@crates//:serde-",)),
+    ),
+    ("crates/l10_foundation/job/id", "unit_test"): (
+        ("feature_serde", ["serde"], ()),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+        ("feature_rusqlite", ["pplx-space-sql-codec", "rusqlite"], ("@crates//:serde-",)),
+    ),
+    ("crates/l20_domain/accounts", "lib"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+    ),
+    ("crates/l20_domain/accounts", "unit_test"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+    ),
+}
+
+def _with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes):
+    updated = dict(kwargs)
+    updated["crate_features"] = list(features)
+    deps = kwargs.get("deps")
+    if type(deps) == "list" and excluded_dep_prefixes:
+        updated["deps"] = [
+            dep
+            for dep in deps
+            if not _starts_with_any(dep, excluded_dep_prefixes)
+        ]
+    aliases = kwargs.get("aliases")
+    if type(aliases) == "dict" and excluded_dep_prefixes:
+        updated["aliases"] = {
+            k: v
+            for k, v in aliases.items()
+            if not _starts_with_any(k, excluded_dep_prefixes)
+        }
+    return updated
+
 def space_rust_library(name, **kwargs):
+    """Declares a Rust library target with workspace lint and isolated-feature variants.
+
+    Args:
+      name: Name of the library target.
+      **kwargs: Additional attributes forwarded to `rust_library`.
+    """
     _register_crate_sources()
-    _space_rust_library(name = name, **_with_lint_config(kwargs))
+    linted = _with_lint_config(kwargs)
+    _space_rust_library(name = name, **linted)
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
+        _space_rust_library(
+            name = name + "_" + suffix,
+            **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
+        )
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()
@@ -486,6 +571,11 @@ def space_rust_test(name, **kwargs):
         _space_rust_test(name = name, **local_kwargs)
         return
     _space_rust_test(name = name, **kwargs)
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
+        _space_rust_test(
+            name = name + "_" + suffix,
+            **_with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes)
+        )
 
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
 # rule, so it cannot supply inherit_attrs to a symbolic macro.
