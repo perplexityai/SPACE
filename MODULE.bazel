@@ -71,7 +71,7 @@ rust.toolchain(
     edition = "2024",
     version = "1.100.0",
 )
-use_repo(rust, "rs")
+use_repo(rust, "default_rust_toolchains", "rs")
 
 register_toolchains(
     "@rs//...",
