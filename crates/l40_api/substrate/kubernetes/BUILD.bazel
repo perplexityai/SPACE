@@ -443,6 +443,7 @@ space_rust_test(
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
+    shard_count = 4,
     tags = ["service-postgres"],
     visibility = ["//visibility:public"],
     deps = [

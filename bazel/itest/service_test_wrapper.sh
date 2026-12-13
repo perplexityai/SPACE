@@ -99,6 +99,34 @@ if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" ]]; then
   export PATH="${PATH}:/usr/sbin:/sbin"
 fi
 
+shard_args=()
+total_shards="${TEST_TOTAL_SHARDS:-1}"
+if [[ "${total_shards}" =~ ^[0-9]+$ ]] && (( total_shards > 1 )); then
+  shard_index="${TEST_SHARD_INDEX:-0}"
+  if [[ -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
+    touch "${TEST_SHARD_STATUS_FILE}"
+  fi
+  list_args=(--list --format=terse)
+  if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+    list_args+=("${TESTBRIDGE_TEST_ONLY}")
+  fi
+  test_list="$("${test_bin}" "${list_args[@]}")"
+  shard_tests=()
+  test_idx=0
+  while IFS= read -r test_name; do
+    if (( test_idx % total_shards == shard_index )); then
+      shard_tests+=("${test_name}")
+    fi
+    test_idx=$(( test_idx + 1 ))
+  done < <(printf '%s\n' "${test_list}" | sed -n 's/: test$//p' | LC_ALL=C sort)
+  if (( ${#shard_tests[@]} == 0 )); then
+    exit 0
+  fi
+  shard_args=(--exact "${shard_tests[@]}")
+elif [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+  shard_args=("${TESTBRIDGE_TEST_ONLY}")
+fi
+
 if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
   make_traversable() {
     local dir="$1"
@@ -143,16 +171,16 @@ if [[ "${SPACE_CI_REQUIRE_TEST_PRIVILEGE:-}" == "1" && "$(id -u)" -eq 0 ]]; then
     fi
   fi
 
-  if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
-    "${staged_bin}" "${extra_args[@]}" "$@" "${TESTBRIDGE_TEST_ONLY}"
+  if (( ${#shard_args[@]} > 0 )); then
+    "${staged_bin}" "${extra_args[@]}" "$@" "${shard_args[@]}"
     exit $?
   fi
   "${staged_bin}" "${extra_args[@]}" "$@"
   exit $?
 fi
 
-if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
-  exec "${test_bin}" "${extra_args[@]}" "$@" "${TESTBRIDGE_TEST_ONLY}"
+if (( ${#shard_args[@]} > 0 )); then
+  exec "${test_bin}" "${extra_args[@]}" "$@" "${shard_args[@]}"
 fi
 
 exec "${test_bin}" "${extra_args[@]}" "$@"
