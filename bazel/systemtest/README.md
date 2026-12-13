@@ -262,7 +262,7 @@ hermetically (including on RBE, with no Docker daemon required).
   `/usr/local/aws-cli/v2/2.27.41/dist/aws`, network/storage utilities (`ip`,
   `tc`, `nft`, `containerd`, `cryptsetup`, `dmsetup`, `modprobe`, `sysctl`),
   and `/etc/passwd` + `/etc/group`.
-- **`docker/kind_seed_publish_image_test.yaml`
+- **[`docker/kind_seed_publish_image_test.yaml`](../../docker/kind_seed_publish_image_test.yaml)
   (`//docker:kind_seed_publish_image_test`).** Verifies the
   `/opt/space/bin/seed-publish-entry.sh` entrypoint, OCI labels,
   `manifest_execution_to_proto.py`, `/usr/local/bin/grpcurl`, both the
@@ -291,7 +291,7 @@ symlink path alone can pass even if the target is missing.
 
 ### `bazel/verify_kind_artifacts.py`
 
-`//docker:kind_rust_artifacts_image_test` runs
+`//docker:kind_artifacts_test` runs
 [`bazel/verify_kind_artifacts.py`](../verify_kind_artifacts.py) against
 `//docker:kind_rust_artifacts_image`. It inspects the OCI directory layout
 (`index.json`, manifest blob, config blob, and every layer tar) to verify:
@@ -377,12 +377,16 @@ running Bazel twice.
    ```bash
    bazel test \
      //docker:worker_image_test \
-     //docker:kind_rust_artifacts_image_test
+     //docker:kind_seed_publish_image_test \
+     //docker:kind_artifacts_test
    ```
 
 5. **Debugging flags:**
-   - `SPACE_SYSTEMTEST_DRY_RUN=1`: verifies fixture wiring and environment
-     injection without running the smoke suite.
+   - `--test_env=SPACE_SYSTEMTEST_DRY_RUN=1` (for example,
+     `bazel test --test_env=SPACE_SYSTEMTEST_DRY_RUN=1 //bazel/systemtest:kind_direct_smoke_test`):
+     verifies fixture wiring and environment injection without running the
+     Kind cluster setup or smoke suite. Pass it via `--test_env` because
+     `SPACE_SYSTEMTEST_DRY_RUN` is not in `env_inherit`.
    - `SPACE_KIND_SKIP_TEARDOWN=1`: leaves the Kind cluster running after the
      test exits so you can inspect pods and logs with `kubectl --context
      kind-space-local`. Tear it down afterward with
