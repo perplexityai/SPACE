@@ -63,10 +63,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel test --config=ci --config=clippy --build_tests_only=false \
-            --test_tag_filters=repo-structure --test_output=errors \
+          bazel build --config=ci --config=clippy \
             //crates/... //scripts:env_contract_generator \
-            //bazel:isolated_feature_clippy //bazel:windows_guest_clippy \
+            //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
+          bazel test --config=ci --config=clippy \
+            --test_tag_filters=repo-structure --test_output=errors \
             //bazel:repo_structure_test
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
