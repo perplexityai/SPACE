@@ -1,0 +1,22 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("//bazel:ts.bzl", "space_ts_library")
+
+js_library(
+    name = "inventory_css",
+    srcs = ["inventory.module.css"],
+    visibility = ["//ui:__subpackages__"],
+)
+
+space_ts_library(
+    name = "sandboxes",
+    srcs = ["page.tsx"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/@ant-design/icons",
+        "//ui:node_modules/antd",
+        "//ui:node_modules/react",
+        "//ui:node_modules/wouter",
+        "//ui/src/components",
+        "//ui/src/lib",
+    ],
+)

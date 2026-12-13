@@ -1,0 +1,14 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "users",
+    srcs = ["page.tsx"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/@ant-design/icons",
+        "//ui:node_modules/antd",
+        "//ui:node_modules/react",
+        "//ui:node_modules/wouter",
+        "//ui/src/lib",
+    ],
+)

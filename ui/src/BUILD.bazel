@@ -1,0 +1,48 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("//bazel:ts.bzl", "space_ts_library")
+
+js_library(
+    name = "globals_css",
+    srcs = ["app/globals.css"],
+    visibility = ["//ui:__subpackages__"],
+)
+
+js_library(
+    name = "vite_env",
+    srcs = ["vite-env.d.ts"],
+    types = ["vite-env.d.ts"],
+    visibility = ["//ui:__subpackages__"],
+    deps = ["//ui:node_modules/vite"],
+)
+
+space_ts_library(
+    name = "src",
+    srcs = [
+        "App.tsx",
+        "main.tsx",
+        "vite-env.d.ts",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/react",
+        "//ui:node_modules/react-dom",
+        "//ui:node_modules/wouter",
+        "//ui/src/app/dashboard",
+        "//ui/src/app/dashboard/api-keys",
+        "//ui/src/app/dashboard/audit",
+        "//ui/src/app/dashboard/credential-rules",
+        "//ui/src/app/dashboard/nodes",
+        "//ui/src/app/dashboard/nodes/[id]",
+        "//ui/src/app/dashboard/operations",
+        "//ui/src/app/dashboard/orgs",
+        "//ui/src/app/dashboard/orgs/[id]",
+        "//ui/src/app/dashboard/sandboxes",
+        "//ui/src/app/dashboard/sandboxes/[id]",
+        "//ui/src/app/dashboard/templates",
+        "//ui/src/app/dashboard/templates/[name]",
+        "//ui/src/app/dashboard/users",
+        "//ui/src/app/dashboard/users/[id]",
+        "//ui/src/app/login",
+        "//ui/src/lib",
+    ],
+)

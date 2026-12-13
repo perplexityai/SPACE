@@ -1,0 +1,13 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "login",
+    srcs = ["page.tsx"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/antd",
+        "//ui:node_modules/react",
+        "//ui:node_modules/wouter",
+        "//ui/src/lib",
+    ],
+)

@@ -1,0 +1,22 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "[id]",
+    srcs = [
+        "page.tsx",
+        "sandbox-detail.tsx",
+        "sandbox-insight.tsx",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/@ant-design/icons",
+        "//ui:node_modules/@xterm/addon-fit",
+        "//ui:node_modules/@xterm/addon-web-links",
+        "//ui:node_modules/@xterm/xterm",
+        "//ui:node_modules/antd",
+        "//ui:node_modules/react",
+        "//ui:node_modules/wouter",
+        "//ui/src/components",
+        "//ui/src/lib",
+    ],
+)

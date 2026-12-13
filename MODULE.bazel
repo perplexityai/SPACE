@@ -341,6 +341,10 @@ npm.npm_exclude_package_contents(
 npm.npm_translate_lock(
     name = "npm",
     pnpm_lock = "//:pnpm-lock.yaml",
+    public_hoist_packages = {
+        "@types/react": [""],
+        "@types/react-dom": [""],
+    },
     verify_node_modules_ignored = "//:.bazelignore",
 )
 use_repo(npm, "npm")

@@ -1,0 +1,34 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "templates",
+    srcs = [
+        "links.ts",
+        "node-availability-table.tsx",
+        "page.tsx",
+        "releases-table.tsx",
+        "seed-builder.tsx",
+        "spaced-versions.tsx",
+        "system-template-rebuild.tsx",
+        "system-templates.tsx",
+        "template-actions.tsx",
+        "template-builds.tsx",
+        "template-cells.tsx",
+        "template-overview.tsx",
+        "template-pool.tsx",
+        "templates-list.tsx",
+        "use-latest-builds.ts",
+        "use-templates-data.ts",
+        "use-url-view.ts",
+        "warm-pool-policies-table.tsx",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ui:node_modules/@ant-design/icons",
+        "//ui:node_modules/antd",
+        "//ui:node_modules/react",
+        "//ui:node_modules/wouter",
+        "//ui/src/components",
+        "//ui/src/lib",
+    ],
+)

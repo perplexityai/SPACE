@@ -2,6 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
@@ -37,6 +38,12 @@ exports_files([
     "verify_kind_artifacts.py",
     "verify_suite_parity.py",
 ])
+
+js_binary(
+    name = "vite_build_runner",
+    entry_point = "vite_build.mjs",
+    visibility = ["//visibility:public"],
+)
 
 exports_files(
     ["privileged_rbe_wrapper.sh"],

@@ -1,6 +1,5 @@
 load("//bazel:ts.bzl", "space_ts_library", "space_ts_test")
 
-# gazelle:ts_enabled true
 # gazelle:ts_npm_link_pattern //scripts/console-loop:node_modules/{pkg}
 # gazelle:resolve ts playwright //scripts/console-loop:node_modules/playwright
 

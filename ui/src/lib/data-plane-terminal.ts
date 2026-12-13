@@ -1,7 +1,7 @@
-import { adminApi, api } from '@/lib/api';
-import { isMissingRoute } from '@/lib/admin-fallback';
-import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import { terminalInputFrames } from '@/lib/terminal-input';
+import { adminApi, api } from './api';
+import { isMissingRoute } from './admin-fallback';
+import { publicSandboxIdFromAny } from './sandbox-id';
+import { terminalInputFrames } from './terminal-input';
 
 type DataPlaneAttachInfo = {
   url: string;
