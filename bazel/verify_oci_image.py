@@ -35,6 +35,21 @@ _SUPPORTED_TOP_LEVEL_KEYS = frozenset(
         "fileContentTests",
     }
 )
+_SUPPORTED_METADATA_KEYS = frozenset(
+    {
+        "workdir",
+        "user",
+        "entrypoint",
+        "cmd",
+        "exposedPorts",
+        "unexposedPorts",
+        "volumes",
+        "unmountedVolumes",
+        "envVars",
+        "unboundEnvVars",
+        "labels",
+    }
+)
 _MAX_SYMLINK_HOPS = 40
 
 
@@ -245,6 +260,44 @@ def _apply_hardlink(
     )
 
 
+def _resolve_parent_path(entries: dict[str, FsEntry], path: str) -> str:
+    """Resolve symlinks in parent directory components, leaving the final basename unresolved.
+
+    Matches containerd `applyNaive` semantics so upper-layer entries under a
+    symlinked parent (for example `/bin -> usr/bin` with member `/bin/tool`)
+    update `/usr/bin/tool` rather than landing beside the symlink.
+    """
+    norm = normalize_path(path)
+    if norm == "/":
+        return "/"
+    parent = posixpath.dirname(norm)
+    base = posixpath.basename(norm)
+
+    parts = [p for p in parent.split("/") if p and p != "."]
+    cur = "/"
+    hops = 0
+    while parts:
+        part = parts.pop(0)
+        if part == "..":
+            cur = posixpath.dirname(cur)
+            continue
+        nxt = "/" + part if cur == "/" else cur + "/" + part
+        entry = entries.get(nxt)
+        if entry is not None and entry.kind == "symlink":
+            hops += 1
+            if hops > _MAX_SYMLINK_HOPS:
+                raise ValueError(f"symlink loop while resolving parent of '{norm}'")
+            target = entry.linkname
+            if target.startswith("/"):
+                cur = "/"
+            target_parts = [p for p in target.split("/") if p and p != "."]
+            parts = target_parts + parts
+            continue
+        cur = nxt
+
+    return "/" + base if cur == "/" else cur + "/" + base
+
+
 def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
     """Replay OCI image layers in order, applying OCI whiteouts and overrides."""
     entries: dict[str, FsEntry] = {
@@ -253,7 +306,7 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
 
     for layer_path in layer_paths:
         layer_mode = _detect_tar_mode(layer_path)
-        opaque_dirs: list[str] = []
+        opaque_markers: list[str] = []
         explicit_whiteouts: list[str] = []
         layer_members: list[tuple[str, tarfile.TarInfo]] = []
 
@@ -263,7 +316,7 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 base = posixpath.basename(norm)
                 parent = posixpath.dirname(norm)
                 if base == ".wh..wh..opq":
-                    opaque_dirs.append(parent)
+                    opaque_markers.append(norm)
                     continue
                 if base.startswith(".wh."):
                     target_name = base[len(".wh.") :]
@@ -277,23 +330,27 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 layer_members.append((norm, member))
 
         # Per OCI image-spec, whiteouts in layer N apply only to layers < N.
-        for opaque_dir in opaque_dirs:
-            _remove_subtree(entries, opaque_dir, keep_root=True)
+        for marker in opaque_markers:
+            resolved_dir = posixpath.dirname(_resolve_parent_path(entries, marker))
+            _remove_subtree(entries, resolved_dir, keep_root=True)
         for target in explicit_whiteouts:
-            _remove_subtree(entries, target, keep_root=False)
+            resolved_target = _resolve_parent_path(entries, target)
+            _remove_subtree(entries, resolved_target, keep_root=False)
 
         deferred_hardlinks: list[tuple[str, str]] = []
-        for norm, member in layer_members:
+        for raw_norm, member in layer_members:
+            norm = _resolve_parent_path(entries, raw_norm)
             if norm != "/":
                 _ensure_parent_dirs(entries, norm)
 
             if member.islnk():
-                link_target = normalize_path(member.linkname)
+                raw_link_target = normalize_path(member.linkname)
+                link_target = _resolve_parent_path(entries, raw_link_target)
                 existing_target = entries.get(link_target)
                 if existing_target is not None:
                     _apply_hardlink(entries, norm, existing_target)
                 else:
-                    deferred_hardlinks.append((norm, link_target))
+                    deferred_hardlinks.append((norm, raw_link_target))
                 continue
 
             kind = _member_kind(member)
@@ -301,6 +358,14 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
                 continue
 
             prev = entries.get(norm)
+            if (
+                kind == "dir"
+                and prev is not None
+                and prev.kind == "symlink"
+            ):
+                resolved_prev = resolve_fs_path(entries, norm, follow_final=True)
+                if resolved_prev is not None and resolved_prev.kind == "dir":
+                    continue
             if prev is not None and prev.kind == "dir" and kind != "dir":
                 _remove_subtree(entries, norm, keep_root=False)
 
@@ -321,13 +386,14 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
         while deferred_hardlinks:
             remaining: list[tuple[str, str]] = []
             progressed = False
-            for norm, link_target in deferred_hardlinks:
+            for norm, raw_link_target in deferred_hardlinks:
+                link_target = _resolve_parent_path(entries, raw_link_target)
                 existing_target = entries.get(link_target)
                 if existing_target is not None:
                     _apply_hardlink(entries, norm, existing_target)
                     progressed = True
                 else:
-                    remaining.append((norm, link_target))
+                    remaining.append((norm, raw_link_target))
             if not progressed:
                 unresolved = ", ".join(
                     f"{norm} -> {target}" for norm, target in remaining
@@ -415,6 +481,12 @@ def _port_present(port: str, exposed_ports: set[str]) -> bool:
 def _verify_metadata(
     config: dict[str, Any], metadata: dict[str, Any], errors: list[str]
 ) -> None:
+    if not isinstance(metadata, dict):
+        raise ValueError("metadataTest: expected a YAML mapping")
+    unknown_keys = sorted(set(metadata.keys()) - _SUPPORTED_METADATA_KEYS)
+    if unknown_keys:
+        raise ValueError(f"metadataTest: unsupported key(s) {unknown_keys}")
+
     img_cfg = config.get("config") or {}
 
     if "workdir" in metadata:
@@ -463,6 +535,11 @@ def _verify_metadata(
             errors.append(
                 f"metadataTest.volumes: volume {vol!r} not found (found {sorted(volumes)})"
             )
+    for vol in metadata.get("unmountedVolumes") or []:
+        if vol in volumes:
+            errors.append(
+                f"metadataTest.unmountedVolumes: volume {vol!r} unexpectedly mounted"
+            )
 
     env_map = _parse_env(img_cfg.get("Env"))
     for check in metadata.get("envVars") or []:
@@ -475,6 +552,12 @@ def _verify_metadata(
             errors.append(
                 f"metadataTest.envVars[{key!r}]: value {env_map[key]!r} "
                 f"does not match {expected!r} (isRegex={is_regex})"
+            )
+    for check in metadata.get("unboundEnvVars") or []:
+        key = check["key"] if isinstance(check, dict) else str(check)
+        if key in env_map:
+            errors.append(
+                f"metadataTest.unboundEnvVars: env var {key!r} unexpectedly set to {env_map[key]!r}"
             )
 
     labels = img_cfg.get("Labels") or {}

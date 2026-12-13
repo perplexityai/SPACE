@@ -90,9 +90,11 @@ and Bazel CI workflows in SPACE.
   enforces TypeScript typechecking.
 - **OCI layers and structure tests**: Build image layers with `rules_pkg`
   (`pkg_tar`, `pkg_mkdirs`) and `rules_oci` (`oci_image`, `oci_load`), and cover
-  every published image with `container_structure_test` (`driver = "tar"`).
-  Verify both symlinks and their target binaries/paths — and check
-  `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
+  every published image with `space_oci_image_test` (`bazel/oci.bzl`) for direct
+  OCI layout verification against `schemaVersion: "2.0.0"` specs (use
+  `container_structure_test` only if a spec requires `commandTests` or other
+  runtime checks). Verify both symlinks and their target binaries/paths — and
+  check `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
   `/usr/local/bin/aws` never dangle.
 
 ## CI workflows, BuildBuddy auth, and local hooks

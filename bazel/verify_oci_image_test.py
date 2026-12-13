@@ -418,3 +418,129 @@ fileContentTests:
         encoding="utf-8",
     )
     assert verify_oci_image(image, [spec]) == []
+
+
+def test_metadata_unknown_key_and_negative_assertions(tmp_path: Path) -> None:
+    image = _make_oci_image(
+        tmp_path / "img",
+        config_obj={
+            "Volumes": {"/var/lib/space": {}},
+            "Env": ["MODE=prod"],
+        },
+        layers=[],
+    )
+
+    ok_spec = tmp_path / "ok.yaml"
+    ok_spec.write_text(
+        """
+schemaVersion: "2.0.0"
+metadataTest:
+  unmountedVolumes: ["/tmp/unused"]
+  unboundEnvVars:
+    - key: "DEBUG"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [ok_spec]) == []
+
+    fail_spec = tmp_path / "fail.yaml"
+    fail_spec.write_text(
+        """
+schemaVersion: "2.0.0"
+metadataTest:
+  unmountedVolumes: ["/var/lib/space"]
+  unboundEnvVars:
+    - key: "MODE"
+""",
+        encoding="utf-8",
+    )
+    errors = verify_oci_image(image, [fail_spec])
+    assert len(errors) == 2
+    assert any("metadataTest.unmountedVolumes" in e for e in errors)
+    assert any("metadataTest.unboundEnvVars" in e for e in errors)
+
+    unknown_spec = tmp_path / "unknown.yaml"
+    unknown_spec.write_text(
+        """
+schemaVersion: "2.0.0"
+metadataTest:
+  unsupportedField: true
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="metadataTest: unsupported key"):
+        verify_oci_image(image, [unknown_spec])
+
+
+def test_upper_layer_under_symlinked_parent(tmp_path: Path) -> None:
+    layer0 = _make_layer(
+        [
+            {"name": "usr/bin/tool", "data": "v1-old", "mode": 0o755},
+            {"name": "usr/bin/obsolete", "data": "bye", "mode": 0o755},
+            {"name": "bin", "kind": "symlink", "linkname": "usr/bin", "mode": 0o777},
+            {"name": "run/stale.pid", "data": "123", "mode": 0o644},
+            {"name": "var/run", "kind": "symlink", "linkname": "/run"},
+        ]
+    )
+    layer1 = _make_layer(
+        [
+            # Directory header over an existing directory symlink must preserve the symlink.
+            {"name": "bin", "kind": "dir", "mode": 0o755},
+            # Writing through `/bin` must update `/usr/bin/tool` rather than landing beside `/bin`.
+            {"name": "bin/tool", "data": "v2-new", "mode": 0o755},
+            # Hardlink whose source and destination both traverse `/bin`.
+            {"name": "bin/tool-link", "kind": "hardlink", "linkname": "bin/tool"},
+            # Explicit whiteout through `/bin` must remove `/usr/bin/obsolete`.
+            {"name": "bin/.wh.obsolete", "data": ""},
+            # Opaque whiteout through `/var/run` must clear `/run`.
+            {"name": "var/run/.wh..wh..opq", "data": ""},
+            {"name": "var/run/fresh.pid", "data": "456", "mode": 0o644},
+        ]
+    )
+    image = _make_oci_image(tmp_path / "img", config_obj={}, layers=[layer0, layer1])
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileExistenceTests:
+  - name: "usrmerge symlink preserved"
+    path: "/bin"
+    shouldExist: true
+    permissions: "Lrwxrwxrwx"
+  - name: "canonical path updated"
+    path: "/usr/bin/tool"
+    shouldExist: true
+  - name: "symlinked path sees updated file"
+    path: "/bin/tool"
+    shouldExist: true
+  - name: "hardlink landed in canonical dir"
+    path: "/usr/bin/tool-link"
+    shouldExist: true
+  - name: "whiteout through symlink removed canonical file"
+    path: "/usr/bin/obsolete"
+    shouldExist: false
+  - name: "opaque whiteout through symlink removed stale target"
+    path: "/run/stale.pid"
+    shouldExist: false
+  - name: "new file through symlink landed in canonical target"
+    path: "/run/fresh.pid"
+    shouldExist: true
+fileContentTests:
+  - name: "canonical tool has v2 content"
+    path: "/usr/bin/tool"
+    expectedContents:
+      - "^v2-new$"
+    excludedContents:
+      - "v1-old"
+  - name: "hardlink has v2 content"
+    path: "/usr/bin/tool-link"
+    expectedContents:
+      - "^v2-new$"
+  - name: "fresh pid readable at canonical path"
+    path: "/run/fresh.pid"
+    expectedContents:
+      - "^456$"
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []
