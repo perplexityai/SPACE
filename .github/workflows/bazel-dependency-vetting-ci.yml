@@ -31,9 +31,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Run cargo-deny and cargo-vet
         shell: bash
         run: |
           set -euo pipefail
-          bazel test --cache_test_results=no --test_output=errors //bazel:cargo_deny_test
-          bazel test --test_output=errors //bazel:cargo_vet_test
+          # `//bazel:cargo_deny_test` carries the `no-cache` tag so advisory
+          # freshness is preserved while both vetting suites run in parallel.
+          bazel test --config=ci --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks --test_output=errors \
+            //bazel:cargo_deny_test //bazel:cargo_vet_test

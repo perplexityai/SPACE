@@ -47,6 +47,39 @@ windows_guest_genrule, _windows_guest_genrule_internal = _configure_windows_gues
     with_cfg(native.genrule),
 )
 
-windows_guest_clippy, _windows_guest_clippy_internal = _configure_windows_guest(
+# with_cfg returns (macro, internal_rule); Bazel requires the internal rule to
+# be bound at top level even though only the macro is called below.
+# buildifier: disable=unused-variable
+_windows_guest_clippy_rule, _windows_guest_clippy_internal = _configure_windows_guest(
     with_cfg(rust_clippy),
 )
+
+def _clippy_output_group_impl(ctx):
+    files = ctx.attr.src[DefaultInfo].files
+    return [
+        DefaultInfo(files = files),
+        OutputGroupInfo(clippy_checks = files),
+    ]
+
+_clippy_output_group = rule(
+    implementation = _clippy_output_group_impl,
+    attrs = {
+        "src": attr.label(mandatory = True),
+    },
+)
+
+def windows_guest_clippy(name, visibility = None, testonly = False, **kwargs):
+    """Run Clippy on Windows guest targets and expose results in both default and clippy_checks output groups."""
+    inner_name = "_{}_inner".format(name)
+    _windows_guest_clippy_rule(
+        name = inner_name,
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _clippy_output_group(
+        name = name,
+        src = ":" + inner_name,
+        testonly = testonly,
+        visibility = visibility,
+    )
