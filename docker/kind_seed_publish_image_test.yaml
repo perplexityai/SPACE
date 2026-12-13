@@ -28,6 +28,10 @@ fileExistenceTests:
   - name: "aws cli"
     path: "/usr/local/bin/aws"
     shouldExist: true
+  - name: "aws cli binary"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/aws"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
   - name: "cluster.proto"
     path: "/opt/space/proto/node/api/v1/cluster.proto"
     shouldExist: true

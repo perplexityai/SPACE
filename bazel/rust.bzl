@@ -362,6 +362,7 @@ _TEST_HOOKS_LIBRARY_PACKAGES = (
     "crates/l40_api/build/mgr/engine",
     "crates/l40_api/credmgr/server",
     "crates/l40_api/internal/api/server",
+    "crates/l40_api/public/operation/engine",
     "crates/l40_api/rpc/auth",
 )
 
@@ -371,6 +372,7 @@ _TEST_HOOKS_DEP_REWRITES = {
     "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
     "//crates/l40_api/credmgr/server:lib": "//crates/l40_api/credmgr/server:lib_test_hooks",
     "//crates/l40_api/internal/api/server:lib": "//crates/l40_api/internal/api/server:lib_test_hooks",
+    "//crates/l40_api/public/operation/engine:lib": "//crates/l40_api/public/operation/engine:lib_test_hooks",
     "//crates/l40_api/rpc/auth:lib": "//crates/l40_api/rpc/auth:lib_test_hooks",
 }
 
