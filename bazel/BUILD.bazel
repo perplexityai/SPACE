@@ -353,6 +353,57 @@ alias(
     }),
 )
 
+alias(
+    name = "mdbook_bin",
+    actual = select({
+        ":linux_x86_64": "@mdbook_linux_x86_64//:mdbook",
+        ":linux_aarch64": "@mdbook_linux_aarch64//:mdbook",
+        ":darwin_arm64": "@mdbook_darwin_arm64//:mdbook",
+        ":darwin_x86_64": "@mdbook_darwin_x86_64//:mdbook",
+        "//conditions:default": "@mdbook_linux_x86_64//:mdbook",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+exports_files([
+    "docs_guide_test.sh",
+])
+
+genrule(
+    name = "docs_runner_tool_paths",
+    srcs = [
+        ":mdbook_bin",
+        "//docs/api:node_modules/esbuild",
+        "@rules_nodejs//nodejs:current_node_runtime",
+    ],
+    outs = ["docs_runner_tool_paths.txt"],
+    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //docs/api:node_modules/esbuild)' > $@",
+)
+
+py_binary(
+    name = "docs_runner",
+    srcs = ["docs_runner.py"],
+    data = [
+        ":docs_runner_tool_paths",
+        ":mdbook_bin",
+        "//docs/api:node_modules/esbuild",
+        "//docs/api:node_modules/markdown-it",
+        "//docs/api:node_modules/mermaid",
+        "//docs/api:node_modules/redoc",
+        "@rules_nodejs//nodejs:current_node_runtime",
+    ],
+    main = "docs_runner.py",
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 cargo_deny_test(
     name = "cargo_deny_test",
     size = "medium",

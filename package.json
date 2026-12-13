@@ -1,0 +1,9 @@
+{
+  "name": "space-workspace",
+  "private": true,
+  "pnpm": {
+    "overrides": {
+      "lodash-es": "4.18.1"
+    }
+  }
+}

@@ -317,3 +317,10 @@ space_rust_test(
         "//conditions:default": [],
     }),
 )
+
+exports_files(
+    [
+        "src/runtime_inventory.rs",
+    ],
+    visibility = ["//:__pkg__"],
+)

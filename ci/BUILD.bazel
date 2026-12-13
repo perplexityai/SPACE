@@ -1,6 +1,7 @@
 exports_files(
     [
         "Dockerfile.ci",
+        "check-scopes/README.md",
         "check-scopes/rust.skip",
         "guest-update-required-since",
         "kind-console-paths.txt",

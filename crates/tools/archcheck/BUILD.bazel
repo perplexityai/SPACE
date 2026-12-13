@@ -161,3 +161,10 @@ space_rust_test(
         "@crates//:tempfile-3.27.0",
     ],
 )
+
+exports_files(
+    [
+        "README.md",
+    ],
+    visibility = ["//:__pkg__"],
+)
