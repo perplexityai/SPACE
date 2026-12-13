@@ -169,7 +169,7 @@ def _library_impl(name, visibility, srcs, **kwargs):
         name = name,
         visibility = visibility,
         srcs = srcs,
-        **_with_manifest_dir(kwargs, "rustc_env"),
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 def _binary_impl(name, visibility, srcs, **kwargs):
@@ -178,14 +178,14 @@ def _binary_impl(name, visibility, srcs, **kwargs):
         name = name,
         visibility = visibility,
         srcs = srcs,
-        **_with_manifest_dir(kwargs, "rustc_env"),
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 def _test_impl(name, visibility, **kwargs):
     _rust_test(
         name = name,
         visibility = visibility,
-        **_with_manifest_dir(kwargs, "rustc_env"),
+        **_with_manifest_dir(kwargs, "rustc_env")
     )
 
 _space_rust_library = macro(
@@ -427,7 +427,7 @@ def space_rust_library(name, **kwargs):
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
             name = name + "_" + suffix,
-            **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes),
+            **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
         )
     if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
         test_hooks_kwargs = dict(_with_test_hooks_deps(linted, strict = True))
@@ -570,7 +570,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         args = ["$(rlocationpath :" + raw_name + ")"] + user_args,
         env = _prefix_manifest_dir(itest_env),
         tags = tags,
-        **service_kwargs,
+        **service_kwargs
     )
 
 def _private_cgroup_ns_rust_test(name, **kwargs):
@@ -606,7 +606,7 @@ def _private_cgroup_ns_rust_test(name, **kwargs):
         exec_properties = _privileged_rbe_exec_properties(tags, kwargs.get("exec_properties")),
         tags = tags,
         deps = ["@rules_shell//shell/runfiles"],
-        **wrapper_kwargs,
+        **wrapper_kwargs
     )
 
 def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_filters = None, data = None, env = None, tags = None, **kwargs):
@@ -643,7 +643,7 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_fi
         exec_properties = _privileged_rbe_exec_properties(merged_tags, kwargs.pop("exec_properties", None)),
         tags = merged_tags,
         deps = ["@rules_shell//shell/runfiles"],
-        **kwargs,
+        **kwargs
     )
 
 def space_rust_test(name, **kwargs):
@@ -696,7 +696,7 @@ def space_rust_test(name, **kwargs):
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_test(
             name = name + "_" + suffix,
-            **_with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes),
+            **_with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes)
         )
 
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
@@ -709,7 +709,7 @@ def space_rust_proc_macro(name, srcs, visibility = None, version = _WORKSPACE_VE
         srcs = srcs,
         version = version,
         visibility = visibility,
-        **_with_manifest_dir(_with_lint_config(kwargs), "rustc_env"),
+        **_with_manifest_dir(_with_lint_config(kwargs), "rustc_env")
     )
 
 # @rules_rs//rs:cargo_build_script.bzl exports a Starlark wrapper function
@@ -719,5 +719,5 @@ def space_cargo_build_script(name, visibility = None, version = _WORKSPACE_VERSI
         name = name,
         version = version,
         visibility = visibility,
-        **_with_manifest_dir(kwargs, "build_script_env"),
+        **_with_manifest_dir(kwargs, "build_script_env")
     )
