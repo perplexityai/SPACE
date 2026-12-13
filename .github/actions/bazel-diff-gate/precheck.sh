@@ -52,7 +52,7 @@ if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
   emit_fail_open "base commit ${base_sha} unavailable in local git history"
 fi
 
-if ! diff_output="$(git diff --name-only "${base_sha}...HEAD" 2>/dev/null)"; then
+if ! diff_output="$(git diff --no-renames --name-only "${base_sha}...HEAD" 2>/dev/null)"; then
   emit_fail_open "git diff against ${base_sha} failed"
 fi
 
@@ -69,6 +69,7 @@ fail_open_patterns=(
   "tools/buildbuddy.bazelrc"
   "tools/ci/bazel.sh"
   ".bazelversion"
+  "MODULE.bazel"
   "MODULE.bazel.lock"
 )
 

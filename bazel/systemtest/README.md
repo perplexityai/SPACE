@@ -348,11 +348,14 @@ build phase by setting `SPACE_KIND_PRECREATED_CLUSTER=1` and
 while verifying and loading OCI tarballs, cutting wall-clock time without
 running Bazel twice.
 
-Both Kind workflows (along with the guest-kernel and host-test `no-remote-exec`
-lanes) also run a lightweight `diff-gate` pre-flight job backed by
-`Tinder/bazel-diff` (`--partialGraph` + `--seed-filepaths`) so PRs that do not
-impact their transitive Bazel targets skip heavy 16-core runner provisioning;
-see [Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)](../PERF_NOTES.md#target-impact-gating-for-no-remote-exec-workflows-bazel-diff)
+`bazel-kind-direct-ci.yml` (along with the PR-triggered guest-kernel and
+host-test `no-remote-exec` lanes) also runs a lightweight `diff-gate`
+pre-flight job backed by `Tinder/bazel-diff` (`--partialGraph` +
+`--seed-filepaths`) so PRs that do not impact their transitive Bazel targets
+skip heavy 16-core runner provisioning (`bazel-kind-matrix-ci.yml` currently
+triggers only on `push`/`schedule`/`workflow_dispatch` and omits `diff-gate`
+until `pull_request` triggers are added); see
+[Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)](../PERF_NOTES.md#target-impact-gating-for-no-remote-exec-workflows-bazel-diff)
 in `bazel/PERF_NOTES.md`.
 
 ### Running locally

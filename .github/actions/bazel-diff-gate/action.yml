@@ -77,6 +77,8 @@ runs:
     - name: Restore cached bazel-diff base hashes
       id: restore-base
       if: inputs.mode == 'gate' && steps.precheck.outputs.skip_diff != 'true'
+      # Weakened Safeguards Are Justified: cache restore is an optimization; transient errors fall back to the detached worktree or fail open.
+      continue-on-error: true
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-diff-cache/base_pg.json

@@ -1,4 +1,5 @@
 .bazelrc
 tools/buildbuddy.bazelrc
 .bazelversion
+MODULE.bazel
 MODULE.bazel.lock
