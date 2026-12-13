@@ -1,9 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import net from 'node:net';
 import path from 'node:path';
-import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,10 +18,10 @@ const adminApiOrigin = process.env.NEXT_PUBLIC_ADMIN_API_URL || apiOrigin;
 const dataPlaneOrigin = process.env.NEXT_PUBLIC_DATA_PLANE_URL || defaultDataPlaneUrl;
 
 const PROXY_ROUTES = [
-  { prefix: '/api', target: new URL(apiOrigin) },
-  { prefix: '/auth', target: new URL(apiOrigin) },
-  { prefix: '/admin', target: new URL(adminApiOrigin) },
-  { prefix: '/v1/sessions', target: new URL(dataPlaneOrigin) },
+  { prefix: '/api', target: new URL(apiOrigin), ws: false },
+  { prefix: '/auth', target: new URL(apiOrigin), ws: false },
+  { prefix: '/admin', target: new URL(adminApiOrigin), ws: false },
+  { prefix: '/v1/sessions', target: new URL(dataPlaneOrigin), ws: true },
 ];
 
 const MIME_TYPES = {
@@ -72,11 +70,11 @@ const indexHtml = fs
   );
 const indexHtmlBuffer = Buffer.from(indexHtml, 'utf8');
 
-function matchProxyTarget(rawUrl) {
+function matchProxyRoute(rawUrl) {
   const pathname = (rawUrl || '/').split('?')[0];
   for (const route of PROXY_ROUTES) {
     if (pathname === route.prefix || pathname.startsWith(`${route.prefix}/`)) {
-      return route.target;
+      return route;
     }
   }
   return null;
@@ -168,49 +166,108 @@ function proxyHttpRequest(req, res, target) {
   req.pipe(upstreamReq);
 }
 
+function writeRawResponseHead(socket, statusCode, statusMessage, rawHeaders, forceClose = false) {
+  const lines = [`HTTP/1.1 ${statusCode} ${statusMessage || http.STATUS_CODES[statusCode] || ''}`.trimEnd()];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const key = rawHeaders[i];
+    const value = rawHeaders[i + 1];
+    if (forceClose && key.toLowerCase() === 'connection') continue;
+    lines.push(`${key}: ${value}`);
+  }
+  if (forceClose) lines.push('Connection: close');
+  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+}
+
 function proxyUpgradeRequest(req, clientSocket, head, target) {
-  const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
-  const upstreamSocket =
-    target.protocol === 'https:'
-      ? tls.connect({ host: target.hostname, port, servername: target.hostname })
-      : net.connect({ host: target.hostname, port });
+  const client = target.protocol === 'https:' ? https : http;
+  const upstreamReq = client.request({
+    protocol: target.protocol,
+    hostname: target.hostname,
+    port: target.port || (target.protocol === 'https:' ? 443 : 80),
+    method: req.method || 'GET',
+    path: joinTargetPath(target, req.url),
+    headers: buildForwardedHeaders(req, target),
+    timeout: PROXY_TIMEOUT_MS,
+  });
 
-  upstreamSocket.setTimeout(PROXY_TIMEOUT_MS);
-  clientSocket.setTimeout(PROXY_TIMEOUT_MS);
+  let upgraded = false;
 
-  const cleanup = () => {
-    if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-    if (!clientSocket.destroyed) clientSocket.destroy();
+  const onClientCloseBeforeUpgrade = () => {
+    if (!upgraded) upstreamReq.destroy();
   };
+  clientSocket.once('close', onClientCloseBeforeUpgrade);
+  clientSocket.once('error', onClientCloseBeforeUpgrade);
 
-  upstreamSocket.on('error', cleanup);
-  clientSocket.on('error', cleanup);
-  upstreamSocket.on('timeout', cleanup);
+  upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+    upgraded = true;
+    clientSocket.off('close', onClientCloseBeforeUpgrade);
+    clientSocket.off('error', onClientCloseBeforeUpgrade);
 
-  const onConnect = () => {
-    const headers = buildForwardedHeaders(req, target);
-    const requestLines = [
-      `${req.method || 'GET'} ${joinTargetPath(target, req.url)} HTTP/${req.httpVersion || '1.1'}`,
-    ];
-    for (const [key, value] of Object.entries(headers)) {
-      if (value === undefined) continue;
-      if (Array.isArray(value)) {
-        for (const v of value) requestLines.push(`${key}: ${v}`);
-      } else {
-        requestLines.push(`${key}: ${value}`);
-      }
+    if (clientSocket.destroyed) {
+      upstreamSocket.destroy();
+      return;
     }
-    upstreamSocket.write(`${requestLines.join('\r\n')}\r\n\r\n`);
+
+    upstreamSocket.setTimeout(PROXY_TIMEOUT_MS);
+    clientSocket.setTimeout(PROXY_TIMEOUT_MS);
+
+    const cleanup = () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+
+    upstreamSocket.on('error', cleanup);
+    clientSocket.on('error', cleanup);
+    upstreamSocket.on('timeout', cleanup);
+    clientSocket.on('timeout', cleanup);
+
+    writeRawResponseHead(
+      clientSocket,
+      upstreamRes.statusCode || 101,
+      upstreamRes.statusMessage || 'Switching Protocols',
+      upstreamRes.rawHeaders,
+    );
+    if (upstreamHead && upstreamHead.length > 0) clientSocket.write(upstreamHead);
     if (head && head.length > 0) upstreamSocket.write(head);
+
     upstreamSocket.pipe(clientSocket);
     clientSocket.pipe(upstreamSocket);
-  };
+  });
 
-  if (target.protocol === 'https:') {
-    upstreamSocket.once('secureConnect', onConnect);
-  } else {
-    upstreamSocket.once('connect', onConnect);
-  }
+  upstreamReq.on('response', (upstreamRes) => {
+    upgraded = true;
+    clientSocket.off('close', onClientCloseBeforeUpgrade);
+    clientSocket.off('error', onClientCloseBeforeUpgrade);
+
+    if (clientSocket.destroyed) {
+      upstreamRes.destroy();
+      return;
+    }
+
+    writeRawResponseHead(
+      clientSocket,
+      upstreamRes.statusCode || 502,
+      upstreamRes.statusMessage || '',
+      upstreamRes.rawHeaders,
+      true,
+    );
+    upstreamRes.on('error', () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
+    upstreamRes.pipe(clientSocket);
+  });
+
+  upstreamReq.on('timeout', () => {
+    upstreamReq.destroy(new Error('Upstream upgrade timeout'));
+  });
+
+  upstreamReq.on('error', () => {
+    if (!upgraded && !clientSocket.destroyed) {
+      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    }
+  });
+
+  upstreamReq.end();
 }
 
 function resolveStaticFile(rawUrl) {
@@ -243,9 +300,9 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const proxyTarget = matchProxyTarget(req.url);
-  if (proxyTarget) {
-    proxyHttpRequest(req, res, proxyTarget);
+  const proxyRoute = matchProxyRoute(req.url);
+  if (proxyRoute) {
+    proxyHttpRequest(req, res, proxyRoute.target);
     return;
   }
 
@@ -270,7 +327,11 @@ const server = http.createServer((req, res) => {
       res.end();
       return;
     }
-    fs.createReadStream(staticFile.fullPath).pipe(res);
+    const stream = fs.createReadStream(staticFile.fullPath);
+    stream.on('error', () => {
+      if (!res.destroyed) res.destroy();
+    });
+    stream.pipe(res);
     return;
   }
 
@@ -284,12 +345,12 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('upgrade', (req, socket, head) => {
-  const proxyTarget = matchProxyTarget(req.url);
-  if (!proxyTarget) {
-    socket.destroy();
+  const proxyRoute = matchProxyRoute(req.url);
+  if (!proxyRoute || !proxyRoute.ws) {
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     return;
   }
-  proxyUpgradeRequest(req, socket, head, proxyTarget);
+  proxyUpgradeRequest(req, socket, head, proxyRoute.target);
 });
 
 server.requestTimeout = 0;
