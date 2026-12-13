@@ -469,18 +469,27 @@ impl K8sStore {
     /// execution identity (`generation`, `pod_uid`) and the sandbox's home
     /// node drain state in one Postgres snapshot so placement moving between
     /// reads cannot classify a replacement node as having an orphaned seal.
+    ///
+    /// Returns `None` when the `(generation, pod_uid)` execution is no longer
+    /// active (stale ownership), or `Some(orphaned)` when it is still active
+    /// (or when the lookup failed and callers must fall back conservatively).
     pub(crate) async fn note_sealed_refusal_for_execution(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
         pod_uid: Option<&str>,
         node_said: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let row = pplx_space_sandbox_store::row_reads::home_node_drain_for_active_execution(
             &self.pool, sandbox_id, generation, pod_uid,
         )
         .await;
-        Self::classify_sealed_refusal_row(sandbox_id, node_said, row)
+        match row {
+            Ok(None) => None,
+            other => Some(Self::classify_sealed_refusal_row(
+                sandbox_id, node_said, other,
+            )),
+        }
     }
 
     fn classify_sealed_refusal_row(
