@@ -20,8 +20,35 @@ env:
   BB_READ_ONLY: "1"
 
 jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
+      run_gateway: ${{ fromJSON(steps.gate.outputs.groups_json).run_gateway }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test
+            run_gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test
+          extra-fail-open-paths: |
+            ci/scripts/with-nocow-test-filesystem.sh
+            ci/scripts/ensure-uv.sh
+
   gateway-traffic:
     name: Bazel shadow Gateway traffic
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_gateway != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
@@ -78,6 +105,10 @@ jobs:
 
   privileged-btrfs-rust:
     name: Bazel shadow privileged btrfs Rust tests
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-blocking during the Bazel shadow CI rollout while verifying host-local

@@ -5,10 +5,6 @@ on:
     branches:
       - main
   pull_request:
-    paths:
-      - "templates/firecracker/kernel/**"
-      - "bazel/guest_kernel/**"
-      - ".github/workflows/bazel-guest-kernel-ci.yml"
   workflow_dispatch:
 
 concurrency:
@@ -19,8 +15,30 @@ permissions:
   contents: read
 
 jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+
   guest-kernel-shadow:
     name: Guest Kernel Smoke (Bazel shadow)
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     # Shadow lane: non-blocking during migration while the Bazel guest-kernel
