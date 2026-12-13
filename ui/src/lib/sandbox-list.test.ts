@@ -32,6 +32,7 @@ import {
   showsOlderFormat,
   splitNodeReported,
   templateFilterOptions,
+  templateTooltipRows,
   type ListLoad,
   type ListScope,
   type SandboxListFilters,
@@ -979,4 +980,25 @@ test('without the admin template list the options are partial, and a typed name 
   // Not one the server would refuse, nor one already listed.
   assert.equal(templateFilterOptions({ admin: null, loaded: [], own: [], selected: null, typed: 'two words' }).typed, null);
   assert.equal(templateFilterOptions({ admin: null, loaded: ['seed'], own: [], selected: null, typed: 'seed' }).typed, null);
+});
+
+test('template tooltip always leads with the full template name alongside hash and visible tags', () => {
+  const longName = 'example-long-template-name-for-clamped-sandboxes-column-v2026-12';
+  const digest = 'a'.repeat(64);
+  assert.deepEqual(
+    templateTooltipRows(longName, `sha256:${digest}`, ['latest', 'v2026-12', `sha256:${digest}`, digest]),
+    [
+      { label: 'Template', value: longName },
+      { label: 'Content hash', value: `sha256:${digest}` },
+      { label: 'Release tags', value: 'latest, v2026-12' },
+    ],
+  );
+  // Without visible tags, still keep Template and Content hash.
+  assert.deepEqual(
+    templateTooltipRows(longName, `sha256:${digest}`, [`sha256:${digest}`]),
+    [
+      { label: 'Template', value: longName },
+      { label: 'Content hash', value: `sha256:${digest}` },
+    ],
+  );
 });

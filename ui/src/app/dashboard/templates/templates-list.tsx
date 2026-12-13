@@ -199,9 +199,22 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         const currentTags = row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [];
         const others = row.tagged.filter((entry) => entry.release.id !== row.current!.id);
         return (
-          <Space size={4} wrap>
+          <Space size={4} wrap style={{ maxWidth: '100%' }}>
             {currentTags.slice(0, 3).map((tag) => (
-              <Tag key={tag} color={tag === LATEST_TAG ? 'green' : 'blue'} style={{ marginInlineEnd: 0 }}>{tag}</Tag>
+              <Tooltip key={tag} title={tag}>
+                <Tag
+                  color={tag === LATEST_TAG ? 'green' : 'blue'}
+                  style={{
+                    marginInlineEnd: 0,
+                    maxWidth: 195,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    verticalAlign: 'bottom',
+                  }}
+                >
+                  {tag}
+                </Tag>
+              </Tooltip>
             ))}
             {currentTags.length > 3 ? <Text type="secondary" style={{ fontSize: 12 }}>+{currentTags.length - 3}</Text> : null}
             <Tooltip title={row.current.content_hash}><code style={{ fontSize: 12 }}>{shortHash(row.current.content_hash)}</code></Tooltip>
