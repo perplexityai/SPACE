@@ -523,6 +523,10 @@ filegroup(
                 "//conditions:default": [],
             }) if name == "worker_image" else []),
             driver = "tar",
+            exec_properties = {
+                "test.EstimatedCPU": "4",
+                "test.EstimatedMemory": "8GB",
+            } if name == "worker_image" else {},
             image = ":" + name + "_tarball",
             platform = select({
                 "@platforms//cpu:aarch64": "linux/arm64",

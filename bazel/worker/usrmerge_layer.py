@@ -15,6 +15,25 @@ import tarfile
 
 _USRMERGE_PREFIXES = ("bin", "sbin", "lib", "lib64")
 
+# Documentation, man pages, locales, and packaging metadata that are never read
+# at runtime by worker services (matching slim container hygiene while keeping
+# every runtime binary, shared library, config file, and CA bundle intact).
+_PRUNED_PREFIXES = (
+    "./usr/share/doc/",
+    "./usr/share/man/",
+    "./usr/share/info/",
+    "./usr/share/locale/",
+    "./usr/share/lintian/",
+    "./usr/share/bash-completion/",
+    "./var/lib/apt/lists/",
+)
+
+
+def is_pruned_path(path: str) -> bool:
+    """Return True if a normalized merged-usr tar path should be pruned."""
+    normalized = path.rstrip("/") + "/"
+    return any(normalized.startswith(prefix) for prefix in _PRUNED_PREFIXES)
+
 
 def rewrite_path(path: str) -> str:
     """Rewrite leading bin/sbin/lib/lib64 paths into usr/."""
@@ -37,7 +56,7 @@ def normalize_tar(src_path: str, dst_path: str) -> None:
     ):
         for member in src.getmembers():
             new_name = rewrite_path(member.name)
-            if new_name in (".", "./"):
+            if new_name in (".", "./") or is_pruned_path(new_name):
                 continue
             if member.isdir() and new_name in seen:
                 continue
