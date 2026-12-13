@@ -85,6 +85,7 @@ runs:
           bazel-diff-v83-
 
     - name: Setup Bazel for bazel-diff query fallback
+      id: setup-bazel
       if: inputs.mode == 'gate' && steps.precheck.outputs.skip_diff != 'true'
       # Weakened Safeguards Are Justified: gate must fail open if Bazel setup fails transiently.
       continue-on-error: true
@@ -112,6 +113,7 @@ runs:
         PRECHECK_SHOULD_RUN: ${{ steps.precheck.outputs.should_run }}
         PRECHECK_GROUPS_JSON: ${{ steps.precheck.outputs.groups_json }}
         PRECHECK_REASON: ${{ steps.precheck.outputs.reason }}
+        SETUP_BAZEL_OUTCOME: ${{ steps.setup-bazel.outcome }}
         GATE_SHOULD_RUN: ${{ steps.run-gate.outputs.should_run }}
         GATE_GROUPS_JSON: ${{ steps.run-gate.outputs.groups_json }}
         GATE_REASON: ${{ steps.run-gate.outputs.reason }}
@@ -134,6 +136,11 @@ runs:
           should_run="${PRECHECK_SHOULD_RUN:-true}"
           groups_json="${PRECHECK_GROUPS_JSON:-$(build_all_true_json)}"
           reason="${PRECHECK_REASON:-fail-open in precheck}"
+        elif [[ -n "${SETUP_BAZEL_OUTCOME}" && "${SETUP_BAZEL_OUTCOME}" != "success" && "${SETUP_BAZEL_OUTCOME}" != "skipped" ]]; then
+          echo "::warning::setup-buildbuddy outcome was '${SETUP_BAZEL_OUTCOME}'; failing gate open"
+          should_run="true"
+          groups_json="$(build_all_true_json)"
+          reason="fail-open: setup-buildbuddy outcome=${SETUP_BAZEL_OUTCOME}"
         else
           should_run="${GATE_SHOULD_RUN:-true}"
           groups_json="${GATE_GROUPS_JSON:-$(build_all_true_json)}"

@@ -52,8 +52,13 @@ if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
   emit_fail_open "base commit ${base_sha} unavailable in local git history"
 fi
 
-if ! mapfile -t changed_files < <(git diff --name-only "${base_sha}...HEAD" 2>/dev/null); then
+if ! diff_output="$(git diff --name-only "${base_sha}...HEAD" 2>/dev/null)"; then
   emit_fail_open "git diff against ${base_sha} failed"
+fi
+
+changed_files=()
+if [[ -n "${diff_output}" ]]; then
+  mapfile -t changed_files <<< "${diff_output}"
 fi
 
 fail_open_patterns=(
@@ -62,6 +67,7 @@ fail_open_patterns=(
   ".github/actions/setup-buildbuddy/*"
   ".bazelrc"
   "tools/buildbuddy.bazelrc"
+  "tools/ci/bazel.sh"
   ".bazelversion"
   "MODULE.bazel.lock"
 )

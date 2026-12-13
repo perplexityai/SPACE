@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - id: gate
         uses: ./.github/actions/bazel-diff-gate
@@ -60,7 +60,8 @@ jobs:
     name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
     needs: [diff-gate]
     if: >-
-      needs.diff-gate.outputs.run_smoke == 'true' &&
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_smoke != 'false') &&
       github.repository == 'perplexityai/SPACE' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
@@ -233,7 +234,8 @@ jobs:
     name: Kind Firewall Rules (${{ matrix.scenario }}, Bazel systemtest shadow)
     needs: [diff-gate]
     if: >-
-      needs.diff-gate.outputs.run_firewall == 'true' &&
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_firewall != 'false') &&
       github.repository == 'perplexityai/SPACE' &&
       (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))

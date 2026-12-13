@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - id: gate
         uses: ./.github/actions/bazel-diff-gate
@@ -43,7 +43,9 @@ jobs:
   kind-direct-shadow:
     name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/5)
     needs: [diff-gate]
-    if: needs.diff-gate.outputs.should_run == 'true'
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 120
     strategy:

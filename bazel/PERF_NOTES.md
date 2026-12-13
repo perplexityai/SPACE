@@ -154,8 +154,8 @@ skip a required test:
 - **Global config and workflow edits always run.** If `git diff --name-only
   "$BASE_SHA...HEAD"` touches `.github/workflows/bazel-*.yml`,
   `.github/actions/bazel-diff-gate/**`, `.github/actions/setup-buildbuddy/**`,
-  `.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel.lock`,
-  or workflow-specific host setup scripts (`extra-fail-open-paths`), the
+  `.bazelrc`, `tools/buildbuddy.bazelrc`, `tools/ci/bazel.sh`, `.bazelversion`,
+  `MODULE.bazel.lock`, or workflow-specific host setup scripts (`extra-fail-open-paths`), the
   precheck fails open immediately with zero Bazel startup cost, eliminating
   `.bazelrc` and runner-script false negatives.
 - **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
