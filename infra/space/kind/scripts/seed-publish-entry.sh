@@ -85,11 +85,11 @@ cluster_api() {
 # ── Wait for the object store and the cluster API ────────────────────────────
 log "waiting for object store at $SPACE_OBJECT_STORE_ENDPOINT (bucket $SPACE_OBJECT_STORE_BUCKET)"
 for attempt in $(seq 1 90); do
-  if aws --endpoint-url "$SPACE_OBJECT_STORE_ENDPOINT" \
-       s3 ls "s3://${SPACE_OBJECT_STORE_BUCKET}" >/dev/null 2>&1; then
+  if err=$(aws --endpoint-url "$SPACE_OBJECT_STORE_ENDPOINT" \
+       s3 ls "s3://${SPACE_OBJECT_STORE_BUCKET}" 2>&1); then
     break
   fi
-  [[ "$attempt" == 90 ]] && die "object store bucket not reachable after 90 attempts"
+  [[ "$attempt" == 90 ]] && die "object store bucket not reachable after 90 attempts: $err"
   sleep 2
 done
 

@@ -1,104 +1,150 @@
 # Bazel — Agent Instructions
 
-This file defines repository-wide contracts for Bazel rules, `BUILD.bazel` files,
-`MODULE.bazel`, and Bazel CI workflows under SPACE.
+Repository-wide contracts for Bazel rules, `BUILD.bazel` files, `MODULE.bazel`,
+and Bazel CI workflows in SPACE.
 
 ## Dependencies and ecosystem reuse
 
-- **Check BCR first**: Before adding an `http_archive` or `http_file`, check the
-  Bazel Central Registry (BCR) for an existing `bazel_dep` module. Prefer
-  upstream modules and minimal patches over forks or vendored copies, and use
-  `http_file` rather than `http_archive` for single files.
-- **Pin every external artifact**: Every `http_archive`, `http_file`, `oci_pull`,
-  and prebuilt binary must be pinned by `sha256` / `integrity` or an image
-  digest — never mutable tags or branches.
-- **Consult upstream rulesets first**: Before writing custom Starlark rules or
-  glue scripts, check BCR and upstream building blocks (`rules_rust`, `rules_rs`,
-  `rules_shell`, `rules_python`, `rules_oci`, `rules_itest`, `rules_systemtest`,
-  `aspect_rules_lint`, `bazel_skylib`, and `bazel_lib` helpers such as
-  `run_binary`, `copy_file`, `write_file`, `expand_template`, `diff_test`, and
-  `pkg_tar`).
+- **Prefer native Bazel rulesets over wrapper scripts**: Use typed upstream
+  rules (`rules_rs` / `rules_rust`, `rules_oci`, `rules_pkg`, `rules_python`,
+  `rules_nodejs`, `aspect_rules_js`, `aspect_rules_ts`, `rules_shell`,
+  `rules_itest`, `rules_systemtest`, `container_structure_test`, `bazel_skylib`,
+  `bazel_lib`) rather than shelling out to `cargo`, `docker`, `npm`, or manual
+  binary wrapper scripts.
+- **Check BCR first**: Before adding `http_archive` or `http_file`, check the
+  Bazel Central Registry (BCR) for a `bazel_dep`. Prefer upstream modules and
+  minimal patches over forks or vendored copies, and use `http_file` for single
+  files.
+- **Pin every external artifact**: Pin every `http_archive`, `http_file`,
+  `oci.pull`, `rules_nodejs` toolchain, `pnpm-lock.yaml`,
+  `requirements_test.txt`, and `Cargo.lock` / `rules_rs` crate lock by exact
+  version plus `sha256`, `integrity`, or image digest — never mutable tags or
+  branches.
 
 ## Rules, macros, and shell
 
-- **Bazel-native over huge bash scripts**: Prefer typed native rules (`sh_test`,
-  `sh_binary`, `py_test`, `rust_test`, `run_binary`, `rules_oci`, `rules_itest`,
-  `rules_systemtest`, etc.) over `genrule` shell or large wrapper scripts. Do not
-  write huge bash scripts; keep shell glue minimal and idiomatic.
-- **No inline bash in Starlark**: Never synthesize shell scripts inside `.bzl`
-  files via `ctx.actions.write`. Put executable logic in separate checked-in
-  `.sh` scripts (passing `shellcheck`) and wire them through `sh_test` /
-  `sh_binary` with `args` or `env`.
-- **Standard runfiles resolution**: Always resolve runtime paths with
-  `@rules_shell//shell/runfiles` (the standard `runfiles.bash` v3 boilerplate,
-  `rlocation`, and `$(rlocationpath ...)` / `$(rlocationpaths ...)`) rather
-  than hand-rolled `realpath` or `short_path` lookups, so targets work under
-  `--nobuild_runfile_links` and remote execution. Do not pass Bazel-managed
-  test variables (`TEST_TMPDIR`, `TEST_UNDECLARED_OUTPUTS_DIR`, `RUNFILES_DIR`)
-  through `env` or `env_inherit`.
-- **Avoid redundant wrappers**: Do not add a custom rule or macro for a single
-  call site. Reuse existing macros, `config_setting`s, and platforms instead of
-  declaring duplicates.
+- **Bazel-native actions over bash**: Prefer typed rules (`sh_test`,
+  `sh_binary`, `py_test`, `rust_test`, `run_binary`, `copy_file`, `write_file`,
+  `expand_template`, `diff_test`, `pkg_tar`) over `genrule` or large shell
+  wrappers.
+- **No inline bash in Starlark**: Put executable shell logic in checked-in `.sh`
+  files (passing `bash -n` and `shellcheck`) wired through `sh_test` /
+  `sh_binary` with `args` or `env` — never synthesize scripts via
+  `ctx.actions.write` in `.bzl` files.
+- **Standard runfiles resolution**: Resolve runtime paths with
+  `@rules_shell//shell/runfiles` (`runfiles.bash` v3 boilerplate, `rlocation`,
+  and `$(rlocationpath ...)` / `$(rlocationpaths ...)`) so targets work under
+  `--nobuild_runfile_links` and remote execution. Leave Bazel-managed test
+  variables (`TEST_TMPDIR`, `TEST_UNDECLARED_OUTPUTS_DIR`, `RUNFILES_DIR`) out
+  of `env` and `env_inherit`.
+- **Reuse existing abstractions**: Reuse macros in `bazel/*.bzl`, existing
+  `config_setting`s, and `//platforms:*` instead of adding single-call-site
+  wrappers.
 
-## Hermeticity, cache correctness, and RBE
+## Hermeticity, caching, and cross-compilation
 
-- **Hermetic and RBE-first**: Default to hermetic, reproducible actions and
-  remote Linux execution. Locally, `--config=ci` applies only the CI test tag
-  filters; remote execution and remote caching are supplied by
-  `tools/ci/bazel.sh` (`--config=bb-workflow` with `BB_RO_KEY` / `BB_RW_KEY`).
-- **No host leakage**: Never depend on host tools (`PATH`, `/usr/...`, `/opt/...`,
-  `$HOME`), `use_default_shell_env = True`, `env_inherit`, or unset
-  `--action_env` flags that inherit client environment state. Never write
-  outside declared outputs or into the source tree or host caches (`CARGO_HOME`,
-  `GOCACHE`, etc.).
-- **Deterministic, cache-friendly actions**: Avoid embedded timestamps,
-  hostnames, absolute paths, unordered iteration, volatile inputs (`.git/`,
-  over-broad `glob(["**"])`), or `--stamp` on non-release targets. Avoid
-  unnecessary configuration transitions (`transition`, `cfg`, `--platforms`
-  splits) that duplicate the target graph.
-- **Never mask hermeticity bugs with escape tags**: Do not add `local`,
-  `no-sandbox`, `no-remote`, `no-remote-exec`, `no-cache`, or `requires-network`
-  to work around a fixable sandbox or dependency issue. Opt out only when
-  strictly unavoidable (such as live external advisory feeds or host Docker,
-  KVM, or btrfs privileges), explain the limitation in a comment, and isolate
-  those targets with semantic tags (for example `external` or `privileged`) and
-  `--test_tag_filters`.
-- **No `manual` tags on public targets**: Never tag public targets `manual`.
-  `bazel build //...` must validate every public target in the repository.
-  Private helper targets created by macros that a public test depends on (for
-  example, raw test helpers wrapped by a public test target) should remain
-  `manual` so wildcard `bazel test //...` does not invoke them directly.
+- **Hermetic and Linux RBE-first**: Default to reproducible actions that
+  cross-compile on BuildBuddy Linux RBE rather than relying on macOS or host-OS
+  workarounds. Locally, `--config=ci` applies only `--nobuild_runfile_links` and
+  CI test tag filters; `tools/ci/bazel.sh` adds `--config=bb-workflow` for RBE
+  and remote caching.
+- **No host leakage**: Never depend on host tools (`PATH`, `/usr/...`,
+  `/opt/...`, `$HOME`), `use_default_shell_env = True`, `env_inherit`, or unset
+  `--action_env` flags. Never write outside declared outputs or into the source
+  tree or host caches (`CARGO_HOME`, `GOCACHE`, etc.).
+- **Cache-deterministic actions**: Avoid embedded timestamps, hostnames,
+  absolute paths, unordered iteration, volatile inputs (`.git/`, over-broad
+  `glob(["**"])`), and unnecessary configuration transitions (`transition`,
+  `cfg`, `--platforms` splits). Never pass `--stamp` into non-release build or
+  test targets; reserve `--config=release` (`--stamp` +
+  `bazel/workspace_status.sh`) for deployable release builds.
+- **Do not mask hermeticity bugs with escape tags**: Avoid `local`,
+  `no-sandbox`, `no-remote`, `no-remote-exec`, `no-cache`, and
+  `requires-network`. Opt out only when a host boundary is unavoidable (host
+  Docker, KVM, btrfs, or live external advisory feeds), document why in a
+  comment, and isolate those targets with semantic tags (`external`,
+  `privileged-btrfs`, `kind-direct`, `kind-smoke`, `kind-firewall-rules`, etc.)
+  filtered by `--test_tag_filters`.
+- **Maximize cross-compilation**: Pin archives for all published target
+  platforms in `MODULE.bazel` and wire them through `config_setting` +
+  `select()` on `@platforms//os:*` and `@platforms//cpu:*` instead of adding
+  single-OS or single-CPU `target_compatible_with` locks.
 
-## Cross-compilation and multi-platform support
+## Target hygiene, OCI images, and language rules
 
-- **Maximize cross-compilation**: Avoid single-OS or single-CPU
-  `target_compatible_with` locks whenever multi-platform tool archives or
-  cross-toolchains are available.
-- **Platform selection**: Pin archives for all published target platforms in
-  `MODULE.bazel` and wire them through `config_setting` + `select()` aliases
-  (`@platforms//os:*`, `@platforms//cpu:*`). Cross-compile binaries on RBE for
-  downstream integration and system tests.
+- **No `manual` on public targets**: Keep every public target buildable via
+  `bazel build //...`. Restrict `manual` to private macro-generated helper
+  targets wrapped by a public target or compiled only under a dedicated config
+  (such as internal `lib_test_hooks` variants).
+- **Rust macros and test-hooks graph**: Use `bazel/rust.bzl` macros
+  (`space_rust_library`, `space_rust_binary`, `space_rust_test`) so lint config
+  and `rust_error_policy_test` stay attached. When adding `--config=kind-test-hooks`
+  crate variants (`_TEST_HOOKS_LIBRARY_PACKAGES` / `_TEST_HOOKS_DEP_REWRITES` in
+  `bazel/rust.bzl`), rewrite every intermediate library crate that re-exports or
+  shares types from a test-hooks crate to prevent crate-diamond `E0308` type
+  mismatches.
+- **JS/TS and pnpm**: Use `rules_nodejs`, `aspect_rules_js`, `aspect_rules_ts`,
+  root `pnpm-workspace.yaml` / `pnpm-lock.yaml`, and `gazelle_ts` instead of
+  manual Node downloads or raw `npm` scripts. Always wire `_typecheck` outputs
+  into `space_ts_library` and `space_ts_test` (`bazel/ts.bzl`) so `bazel test`
+  enforces TypeScript typechecking.
+- **OCI layers and structure tests**: Build image layers with `rules_pkg`
+  (`pkg_tar`, `pkg_mkdirs`) and `rules_oci` (`oci_image`, `oci_load`), and cover
+  every published image with `container_structure_test` (`driver = "tar"`).
+  Verify both symlinks and their target binaries/paths — and check
+  `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
+  `/usr/local/bin/aws` never dangle.
 
-## CI workflows and remote cache
+## CI workflows, BuildBuddy auth, and local hooks
 
-- **Independent workflows**: Split independent Bazel CI lanes into separate
-  top-level workflows under `.github/workflows/` rather than chaining unrelated
-  jobs into one workflow.
-- **Ungated PR cache**: Keep PR and fork workflows ungated with read-only
-  remote cache access (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) so external
-  contributors get cache hits. Reserve `BB_RW_KEY` for `main` pushes only.
-
-## Gazelle, Buildifier, and upgrades
-
-- Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files clean under
-  `buildifier -mode=check -lint=warn`.
-- Let Gazelle own generated `BUILD.bazel` files
-  (`bazel run //bazel/gazelle:gazelle -- -mode=diff`). Avoid `# keep` or broad
-  `# gazelle:ignore` directives without a documented reason, and keep targets
-  alongside their sources.
-- Local git hooks are configured in `lefthook.yaml` (enable with
-  `lefthook install`) and verified in CI by `Bazel shadow lint`
-  (`lefthook validate` and
+- **Independent CI workflows**: Keep independent Bazel CI lanes in separate
+  top-level `.github/workflows/bazel-*.yml` workflows rather than chaining
+  unrelated jobs into one workflow.
+- **Fork-safe remote cache**: Keep PR and fork workflows ungated on top-level
+  `vars.BB_RO_KEY` (with `BB_READ_ONLY: "1"` on read-only lanes) so external
+  contributors get remote cache hits. Bind `environment: ci` and
+  `secrets.BB_RW_KEY` only on `push` to `refs/heads/main` in
+  `perplexityai/SPACE`.
+- **Buildifier**: Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files
+  clean under `buildifier -mode=check -lint=warn`.
+- **Gazelle**: Let Gazelle (`//bazel/gazelle:gazelle`, configured for Go,
+  Python, Rust, and TypeScript) own generated `BUILD.bazel` files. Avoid
+  `# keep` or broad `# gazelle:ignore` directives without a documented reason,
+  and keep targets alongside their sources.
+- **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
+  `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
+  checks shell syntax (`bash -n`), while `pre-push` runs Gazelle drift,
+  `repo_structure_test`, and Rust/Go static checks. `Bazel shadow lint` enforces
+  zero drift in CI (`lefthook validate` and
   `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
-- When upgrading Bazel, rulesets, or BCR modules, drop patches fixed upstream
-  and verify any remaining patches still apply cleanly.
+- **Module upgrades**: When upgrading Bazel, rulesets, or BCR modules, drop
+  patches fixed upstream and verify any remaining patches still apply cleanly.
+
+## Common commands
+
+```bash
+# Full shadow CI build + test lane (runs Clippy and rustfmt aspects by default)
+bazel test --config=ci --build_tests_only=false --test_output=errors //...
+
+# Regenerate or verify Gazelle-managed BUILD.bazel files (Go, Python, Rust, TS)
+bazel run //bazel/gazelle:gazelle
+bazel run //bazel/gazelle:gazelle -- -mode=diff
+
+# Check Bazel formatting with Buildifier
+bazel run @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$PWD/MODULE.bazel" "$PWD/bazel/BUILD.bazel"
+
+# Check Rust formatting without compiling crates or running Clippy
+bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+
+# Run Clippy without rustfmt or linking final binaries
+bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
+
+# Run repository architecture checks (archcheck)
+bazel test --config=ci //bazel:repo_structure_test
+
+# Run OCI container-structure tests
+bazel test --config=ci //bazel:main_ci_artifact_tests
+
+# Run Bazel-native Kind direct smoke test (requires host KVM and Docker)
+bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
+```

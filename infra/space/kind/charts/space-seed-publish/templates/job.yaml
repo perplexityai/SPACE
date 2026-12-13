@@ -68,6 +68,11 @@ spec:
             - name: publication-token
               mountPath: /var/run/space-publication
               readOnly: true
+            {{- if .Values.seedHostPath }}
+            - name: seed-artifacts
+              mountPath: /opt/space/seed
+              readOnly: true
+            {{- end }}
       volumes:
         - name: rpc-ca
           secret:
@@ -81,3 +86,9 @@ spec:
                   path: cluster-api.token
                   audience: space-cluster-api
                   expirationSeconds: 3600
+        {{- if .Values.seedHostPath }}
+        - name: seed-artifacts
+          hostPath:
+            path: {{ .Values.seedHostPath | quote }}
+            type: Directory
+        {{- end }}

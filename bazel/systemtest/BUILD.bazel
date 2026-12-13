@@ -4,7 +4,12 @@
 
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
-load(":kind_fixture.bzl", "kind_cluster")
+load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
+
+_KIND_RUST_BUILD = select({
+    "//bazel:kind_test_hooks_enabled": "test-hooks",
+    "//conditions:default": "release",
+})
 
 systemtest_plugin(
     name = "kind_plugin",
@@ -19,7 +24,7 @@ kind_cluster(
     images_manifest = "//docker:kind_service_images_manifest",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = "release",
+    rust_build = _KIND_RUST_BUILD,
     startup_timeout_s = 1800,
     storage_credentials = "static",
     substrate = "direct",
@@ -60,13 +65,12 @@ sh_binary(
 systemtest(
     name = "kind_direct_smoke_test",
     timeout = "eternal",
-    env = {
+    env = with_kind_rust_build_env({
         "SKIP_BOOTSTRAP": "1",
         "SPACE_CI_IMAGE_MIRROR": "ghcr",
         "SPACE_KIND_API_MAX_SURGE": "100%",
         "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
         "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
-        "SPACE_KIND_RUST_BUILD": "release",
         "SPACE_KIND_SKIP_UI": "1",
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
         "SPACE_KIND_SUBSTRATE": "direct",
@@ -75,7 +79,7 @@ systemtest(
         "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
         "SPACE_SMOKE_SUBSTRATE": "direct",
         "SPACE_SMOKE_TIERS": "routine",
-    },
+    }),
     env_inherit = [
         "DOCKER_HOST",
         "HOME",
@@ -109,7 +113,7 @@ kind_cluster(
     images_manifest = "//docker:kind_service_images_manifest",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = "release",
+    rust_build = _KIND_RUST_BUILD,
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
@@ -127,7 +131,7 @@ kind_cluster(
     images_manifest = "//docker:kind_service_images_manifest",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = "release",
+    rust_build = _KIND_RUST_BUILD,
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
@@ -170,7 +174,6 @@ _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
     "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
     "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
-    "SPACE_KIND_RUST_BUILD": "release",
     "SPACE_KIND_SKIP_UI": "1",
     "SPACE_KIND_STORAGE_CREDENTIALS": "exchange",
     "SPACE_KIND_SUBSTRATE": "kubernetes",
@@ -201,10 +204,10 @@ _KIND_SMOKE_SHARD_COUNT = 14
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
         timeout = "eternal",
-        env = dict(
+        env = with_kind_rust_build_env(dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
-        ),
+        )),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_cluster"],
         tags = [
@@ -225,26 +228,25 @@ _KIND_SMOKE_SHARD_COUNT = 14
     )
 ]
 
-# Release-compatible firewall-rules Kind scenarios.
-# `local.firewall_rules_rollout_proves_and_adopts` is omitted here because it
-# requires `test_hooks` (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`),
-# which are not compiled into the `rust_build = "release"` binaries used by
-# this Bazel shadow lane.
+# Full 4-scenario firewall-rules Kind matrix matching `kind-firewall-rules-ci.yml`.
+# `local.firewall_rules_rollout_proves_and_adopts` requires `--config=kind-test-hooks`
+# (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`).
 _KIND_FIREWALL_RULES_SCENARIOS = {
     "controller_and_wakeup_faults_are_safe": "local.firewall_rules_controller_and_wakeup_faults_are_safe",
     "node_manager_crashes_are_safe": "local.firewall_rules_node_manager_crashes_are_safe",
     "refused_install_stops_rollout": "local.firewall_rules_refused_install_stops_rollout",
+    "rollout_proves_and_adopts": "local.firewall_rules_rollout_proves_and_adopts",
 }
 
 [
     systemtest(
         name = "kind_firewall_rules_{}_test".format(short_name),
         timeout = "eternal",
-        env = dict(
+        env = with_kind_rust_build_env(dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SCENARIO = scenario,
             SPACE_KIND_TELEMETRY_MODE = "off",
-        ),
+        )),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_no_telemetry_cluster"],
         tags = [

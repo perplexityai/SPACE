@@ -2,6 +2,7 @@
 # managed by Gazelle live under bazel/).
 # gazelle:ignore
 
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
@@ -287,6 +288,20 @@ py_test(
 # Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
 # ---------------------------------------------------------------------------
 
+# Build setting for Kind test-hooks Rust builds (`--config=kind-test-hooks`).
+# Default is False so normal and release builds never compile test-only hooks.
+bool_flag(
+    name = "kind_test_hooks",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "kind_test_hooks_enabled",
+    flag_values = {":kind_test_hooks": "true"},
+    visibility = ["//visibility:public"],
+)
+
 config_setting(
     name = "linux_x86_64",
     constraint_values = [
@@ -335,6 +350,25 @@ alias(
         ":darwin_x86_64": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
+)
+
+alias(
+    name = "grpcurl_bin",
+    actual = select({
+        ":linux_x86_64": "@grpcurl_linux_x86_64//:grpcurl",
+        ":linux_aarch64": "@grpcurl_linux_arm64//:grpcurl",
+        ":darwin_arm64": "@grpcurl_osx_arm64//:grpcurl",
+        ":darwin_x86_64": "@grpcurl_osx_x86_64//:grpcurl",
+        "//conditions:default": "@grpcurl_linux_x86_64//:grpcurl",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
 )
 
 alias(

@@ -46,6 +46,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True, type=Path)
     parser.add_argument("--arch", required=True, choices=["amd64", "arm64"])
+    parser.add_argument("--rust-build", required=True, choices=["release", "test-hooks"])
     args = parser.parse_args()
 
     index = json.loads((args.image / "index.json").read_text(encoding="utf-8"))
@@ -65,9 +66,9 @@ def main() -> int:
     labels = (config.get("config") or {}).get("Labels") or {}
     if labels.get("org.opencontainers.image.title") != "space-rust-build-kind":
         raise AssertionError(f"unexpected title label: {labels!r}")
-    if labels.get("space.pplx.net/kind-rust-build") != "release":
+    if labels.get("space.pplx.net/kind-rust-build") != args.rust_build:
         raise AssertionError(
-            f"unexpected space.pplx.net/kind-rust-build label: {labels!r}"
+            f"expected space.pplx.net/kind-rust-build={args.rust_build!r}, got labels: {labels!r}"
         )
 
     paths: set[str] = set()

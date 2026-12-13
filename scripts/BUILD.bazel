@@ -28,6 +28,7 @@ exports_files(
         "k8s/node-manager-runtime-supervisor.sh",
         "k8s/sandbox-manager-start.sh",
         "k8s/stage-guest-kernel.sh",
+        "lib/manifest_execution_to_proto.py",
         "lib/migration-base.sh",
         "lib/space-loop-devices.sh",
         "lib/space-smoke-prereqs.sh",
