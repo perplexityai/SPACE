@@ -3311,6 +3311,7 @@ mod kubernetes_tests {
         let activation_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let event_capture = SandboxEventCapture::default();
         let subscriber = tracing_subscriber::registry().with(event_capture.clone());
+        pplx_space_observability::test_capture::ensure_scoped_capture_safe();
         let event_guard = tracing::subscriber::set_default(subscriber);
 
         // Act.
@@ -4481,6 +4482,7 @@ mod kubernetes_tests {
         let follower_waiting = Arc::new(tokio::sync::Notify::new());
         let _tracing = {
             use tracing_subscriber::layer::SubscriberExt as _;
+            pplx_space_observability::test_capture::ensure_scoped_capture_safe();
             tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanOpened {
                 span_name: "substrate.restore_waiter.wait",
                 entered: Arc::clone(&follower_waiting),
@@ -5336,6 +5338,7 @@ mod kubernetes_tests {
         let takeover_join_waiting = Arc::new(tokio::sync::Notify::new());
         let _tracing = {
             use tracing_subscriber::layer::SubscriberExt as _;
+            pplx_space_observability::test_capture::ensure_scoped_capture_safe();
             tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanOpened {
                 span_name: "substrate.restore_waiter.wait",
                 entered: Arc::clone(&takeover_join_waiting),
