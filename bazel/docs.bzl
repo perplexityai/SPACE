@@ -486,6 +486,7 @@ docs_guide_test = rule(
         "_npm_files": attr.label(
             default = "//bazel:npm_files",
             allow_files = True,
+            cfg = "exec",
         ),
     },
 )
