@@ -9,7 +9,6 @@ def space_ts_library(
         deps = [],
         tsconfig = "//scripts/console-loop:tsconfig",
         package_json = "//scripts/console-loop:package_json",
-        tsconfig_types = None,
         visibility = None,
         **kwargs):
     """Typechecks TypeScript sources via aspect_rules_ts and exports runtime sources.
@@ -20,11 +19,10 @@ def space_ts_library(
         deps: Library and npm dependencies.
         tsconfig: Label of the ts_config target.
         package_json: Label of the js_library providing package.json.
-        tsconfig_types: Ambient type names emitted by gazelle_ts (managed via tsconfig).
         visibility: Bazel visibility list.
-        **kwargs: Additional arguments forwarded to ts_project.
+        **kwargs: Additional arguments forwarded to ts_project (tsconfig_types is accepted for gazelle_ts and ignored).
     """
-    _ = tsconfig_types
+    kwargs.pop("tsconfig_types", None)
     typecheck_name = name + "_typecheck"
     ts_project(
         name = typecheck_name,
@@ -51,7 +49,6 @@ def space_ts_test(
         data = [],
         tsconfig = "//scripts/console-loop:tsconfig",
         package_json = "//scripts/console-loop:package_json",
-        tsconfig_types = None,
         **kwargs):
     """Typechecks and runs Node.js TypeScript tests via aspect_rules_ts and aspect_rules_js.
 
@@ -62,10 +59,9 @@ def space_ts_test(
         data: Runtime data dependencies for the tests.
         tsconfig: Label of the ts_config target.
         package_json: Label of the js_library providing package.json.
-        tsconfig_types: Ambient type names emitted by gazelle_ts (managed via tsconfig).
-        **kwargs: Additional arguments forwarded to js_test.
+        **kwargs: Additional arguments forwarded to js_test (tsconfig_types is accepted for gazelle_ts and ignored).
     """
-    _ = tsconfig_types
+    kwargs.pop("tsconfig_types", None)
     typecheck_name = name + "_typecheck"
     ts_project(
         name = typecheck_name,
