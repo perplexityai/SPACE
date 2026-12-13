@@ -40,7 +40,11 @@ else
   error "set exactly one of SMOKE_SHARD and SMOKE_SCENARIO"
 fi
 
-for tool in aws curl jq uv; do
+required_tools=(aws curl jq)
+if [[ -z "${SPACE_SMOKE_BIN:-}" ]]; then
+  required_tools+=(uv)
+fi
+for tool in "${required_tools[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || error "the typed Kind smoke needs $tool"
 done
 install -d -m 0700 "$SPACE_SMOKE_KIND_COLD_RECEIPTS"
