@@ -112,10 +112,13 @@ if [[ -n "${nm_rloc}" ]]; then
   fi
   nm_tar="$(resolve_runfile "${nm_rloc}")"
   tar -xf "${nm_tar}" -C "${pkg_dir}"
-  path_prefix="${pkg_dir}/node_modules/.bin:${path_prefix}"
+  path_prefix="${path_prefix}:${pkg_dir}/node_modules/.bin"
 fi
 
 export HOME="${home_dir}"
 export PATH="${path_prefix}:${PATH}"
 cd "${pkg_dir}"
+if [[ "${cmd}" == "node" ]]; then
+  exec "${node_bin}" "${test_args[@]}"
+fi
 exec "${cmd}" "${test_args[@]}"

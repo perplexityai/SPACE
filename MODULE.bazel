@@ -277,7 +277,12 @@ exports_files(["mdbook"])
 http_archive(
     name = "node_linux_x86_64",
     build_file_content = """
-exports_files(["bin/node"])
+exports_files(["bin/node", "bin/npm"])
+filegroup(
+    name = "npm_files",
+    srcs = glob(["bin/npm", "lib/node_modules/npm/**"]),
+    visibility = ["//visibility:public"],
+)
 """,
     dev_dependency = True,
     sha256 = "df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de",
@@ -288,7 +293,12 @@ exports_files(["bin/node"])
 http_archive(
     name = "node_linux_aarch64",
     build_file_content = """
-exports_files(["bin/node"])
+exports_files(["bin/node", "bin/npm"])
+filegroup(
+    name = "npm_files",
+    srcs = glob(["bin/npm", "lib/node_modules/npm/**"]),
+    visibility = ["//visibility:public"],
+)
 """,
     dev_dependency = True,
     sha256 = "a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f",
@@ -299,7 +309,12 @@ exports_files(["bin/node"])
 http_archive(
     name = "node_darwin_arm64",
     build_file_content = """
-exports_files(["bin/node"])
+exports_files(["bin/node", "bin/npm"])
+filegroup(
+    name = "npm_files",
+    srcs = glob(["bin/npm", "lib/node_modules/npm/**"]),
+    visibility = ["//visibility:public"],
+)
 """,
     dev_dependency = True,
     sha256 = "72d5d8832b41c9d9646197af614ffd751406ea4d215060eb91b98864e1919a3e",
@@ -310,7 +325,12 @@ exports_files(["bin/node"])
 http_archive(
     name = "node_darwin_x86_64",
     build_file_content = """
-exports_files(["bin/node"])
+exports_files(["bin/node", "bin/npm"])
+filegroup(
+    name = "npm_files",
+    srcs = glob(["bin/npm", "lib/node_modules/npm/**"]),
+    visibility = ["//visibility:public"],
+)
 """,
     dev_dependency = True,
     sha256 = "ac41874c3352937119cfec39e1a98c578fe58ce8a86d7e785b89a4706015f305",

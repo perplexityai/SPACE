@@ -112,6 +112,7 @@ def docs_guide_test(name, guide, mermaid_bundle, repo_inputs, **kwargs):
         ] + ["$(rlocationpaths %s)" % r for r in repo_inputs],
         data = [
             "//bazel:docs_runner",
+            "//bazel:npm_files",
             guide,
             mermaid_bundle,
         ] + list(repo_inputs),
