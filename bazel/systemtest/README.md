@@ -246,8 +246,11 @@ targets:
 
 ## Artifact and OCI image verification
 
-Before any Kind cluster starts, Bazel verifies OCI image contents and layout
-hermetically (including on RBE, with no Docker daemon required).
+Bazel provides standalone hermetic verification targets for OCI image contents
+and artifact layout (which run on RBE with no Docker daemon required). These
+checks are separate `bazel test` targets rather than prerequisites that gate
+Kind cluster startup; run them directly using the verification command in
+[Running locally](#running-locally) (or via `//bazel:main_ci_artifact_tests`).
 
 ### `container-structure-test` (`driver = "tar"`)
 
@@ -331,7 +334,10 @@ Two independent shadow workflows run the Bazel Kind lanes on
     and `workflow_dispatch`.
   - `kind-firewall-rules-smoke`: per-scenario firewall-rules matrix
     (`//bazel/systemtest:kind_firewall_rules_<scenario>_test`,
-    `telemetry_mode="off"`) on nightly schedule and `workflow_dispatch`.
+    `telemetry_mode="off"`) on nightly schedule and `workflow_dispatch`
+    (`run_kind_firewall_rules` defaults to `false`, so enable
+    `run_kind_firewall_rules=true` when manually dispatching the firewall
+    matrix).
 
 Both workflows overlap Kind node-image preparation (`kind-node-image.sh ensure`
 and `prepare-cluster.sh`) in a background subshell with the single `bazel test`
@@ -348,6 +354,15 @@ running Bazel twice.
    ```bash
    bash infra/space/kind/scripts/install-prereqs.sh
    bash infra/space/kind/scripts/install-fc-vendor.sh
+   ```
+
+   > **Warning:** `host-udev-mask.sh` persistently masks matching host udev
+   > rules in `/etc/udev/rules.d` (linking them to `/dev/null`), which prevents
+   > later LVM or md RAID auto-activation on the host. Run SPACE in a dedicated
+   > VM if the host uses LVM or md RAID — see the host udev and dedicated-VM
+   > guidance in [`docs/installation.md`](../../docs/installation.md).
+
+   ```bash
    sudo bash infra/space/kind/scripts/host-udev-mask.sh
    ```
 
