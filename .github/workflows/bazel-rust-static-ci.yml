@@ -17,6 +17,7 @@ concurrency:
 
 env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
 
 jobs:
   rust-format:
@@ -27,9 +28,6 @@ jobs:
     # Rust error policy, and env-contract parity; remove once Bazel replaces
     # `rust-static-ci.yml`.
     continue-on-error: true
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
-    env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,18 +49,82 @@ jobs:
     # Clippy, Windows guest Clippy, and archcheck parity; remove once Bazel
     # replaces `rust-static-ci.yml`.
     continue-on-error: true
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
-    env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
-      - name: Run workspace Clippy, Windows guest Clippy, and archcheck
+      - name: Run workspace Clippy, isolated-feature Clippy, Windows guest Clippy, and hermetic archcheck
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator
+          bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
           bazel build --config=ci //bazel:windows_guest_clippy
           bazel test --config=ci --test_output=errors //bazel:repo_structure_test
+      - name: Run base-aware archcheck against comparison base
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          base_dir="$(mktemp -d)"
+          trap 'rm -rf "${base_dir}"' EXIT
+
+          base_args=()
+          missing=()
+          base_copy() {
+            local flag="$1"
+            local path="$2"
+            local out="${base_dir}/archcheck-base-${path}"
+            if ! git cat-file -e "${base}:${path}" 2>/dev/null; then
+              echo "archcheck: ${base} has no ${path}; comparing with an empty one"
+              : >"${out}"
+              base_args+=("--${flag}" "${out}")
+            elif git show "${base}:${path}" >"${out}"; then
+              echo "archcheck: comparing with ${path} from ${base}"
+              base_args+=("--${flag}" "${out}")
+            else
+              missing+=("${path}")
+            fi
+          }
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            base_cmd=(bash ci/scripts/resolve-migration-base.sh "" "${PULL_REQUEST_HEAD}")
+          else
+            base_cmd=(bash ci/scripts/resolve-migration-base.sh "${MERGE_GROUP_BASE}" "")
+          fi
+
+          if base="$("${base_cmd[@]}")"; then
+            base_copy base-baseline architecture-baseline.toml
+            if ((${#missing[@]} == 0)); then
+              if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${base}" HEAD \
+                >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
+                cat "${base_dir}/archcheck-renames.stderr" >&2
+                base_args+=(--renames "${base_dir}/archcheck-renames")
+                if grep -q "rename detection was skipped" "${base_dir}/archcheck-renames.stderr"; then
+                  echo "::warning title=archcheck::git skipped rename detection since ${base} for too many files; no_new_entries counts an entry moved with its file as new."
+                fi
+              else
+                cat "${base_dir}/archcheck-renames.stderr" >&2
+                echo "::warning title=archcheck::Could not list the renames since ${base}; no_new_entries counts an entry moved with its file as new."
+              fi
+            fi
+            base_copy base-architecture ARCHITECTURE.toml
+          else
+            missing=(architecture-baseline.toml ARCHITECTURE.toml)
+          fi
+
+          for file in ${missing[@]+"${missing[@]}"}; do
+            case "${file}" in
+              architecture-baseline.toml) skipped="no_new_entries and no_raised_caps are skipped, and crate_names.no_new allows only the crates listed when it was added" ;;
+              ARCHITECTURE.toml) skipped="crate_names.policy_changed, layers.policy_changed and the layers.placement check for new or changed unmoved entries are skipped, and a pattern_ratchet instance the base baseline has no table for counts as new" ;;
+            esac
+            echo "::warning title=archcheck::Could not read the base ${file}; ${skipped}."
+          done
+
+          bazel run --config=ci --build_runfile_links --remote_download_outputs=toplevel \
+            //bazel:archcheck_runner -- --root "${GITHUB_WORKSPACE}" ${base_args[@]+"${base_args[@]}"}

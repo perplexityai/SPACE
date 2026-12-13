@@ -398,8 +398,49 @@ cargo_vet_test(
 )
 
 # ---------------------------------------------------------------------------
+# Isolated-feature Rust Clippy targets (`run-rust-checks.sh` parity)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "isolated_feature_clippy",
+    testonly = True,
+    srcs = [
+        "//crates/l10_foundation/feature/flags:lib_no_default_features",
+        "//crates/l10_foundation/feature/flags:unit_test_no_default_features",
+        "//crates/l10_foundation/job/id:lib_feature_rusqlite",
+        "//crates/l10_foundation/job/id:lib_feature_serde",
+        "//crates/l10_foundation/job/id:lib_feature_sqlx",
+        "//crates/l10_foundation/job/id:unit_test_feature_rusqlite",
+        "//crates/l10_foundation/job/id:unit_test_feature_serde",
+        "//crates/l10_foundation/job/id:unit_test_feature_sqlx",
+        "//crates/l20_domain/accounts:lib_feature_serde",
+        "//crates/l20_domain/accounts:lib_feature_sqlx",
+        "//crates/l20_domain/accounts:unit_test_feature_serde",
+        "//crates/l20_domain/accounts:unit_test_feature_sqlx",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
 # Repository structure check (`rust-static-ci.yml` archcheck parity)
 # ---------------------------------------------------------------------------
+
+sh_binary(
+    name = "archcheck_runner",
+    srcs = ["archcheck_runner.sh"],
+    args = [
+        "$(rlocationpath //crates/tools/archcheck)",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
+    ],
+    data = [
+        "//crates/tools/archcheck",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
 
 sh_test(
     name = "repo_structure_test",
