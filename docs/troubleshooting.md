@@ -257,7 +257,39 @@ A v2 drain doesn't move a stopped sandbox, and never terminates a node that hold
 
 A drain suspends a running sandbox the way an idle auto-pause does, and restores nothing. A client brings it back as it would after an idle suspend. A native client whose sandbox's policy doesn't wake on access, which is the native create's default, gets `409` `sandbox is suspended, not running` with a `wake` detail naming `POST /v1/sandboxes/{id}:wake`, and calls `:wake`. An ECW (E2B) client reconnects with `connect`. Either restores the sandbox on another node while the node is still draining, drained or terminating; after an undrain the node is schedulable again, and the restore may land on it. The first wake is placed without the drain's evacuation tolerations.
 
-The first release drains clean nodes only. A node whose preview lists a quarantined sandbox, a sandbox whose cleanup failed, or a phantom holder (a sandbox the control plane places on the node though the node doesn't host it) won't reach `:terminate`: resolve those first. A preview skips node-manager's orphan inventory, which a drain call reads, so a drain can find more node-wide blockers than its preview listed.
+The first release drains clean nodes only. A node whose preview lists a quarantined sandbox, a sandbox whose cleanup failed, or a phantom holder (a sandbox the control plane places on the node though the node doesn't host it) won't reach `:terminate`: resolve those first. The quick preview used by `:drain` skips both node-manager's orphan inventory and the on-disk snapshot check. The full `drain-v2-preview` includes both, comparing every sandbox's snapshot directory with its local artifact registry. A live drain makes that comparison only for otherwise finished rows.
+
+**Snapshot inventory over budget.** The check counts every named snapshot row
+per sandbox, including backed-up captures. Exceeding 4,096 rows or 16 MiB of
+raw row data (not snapshot bytes) returns `Unavailable` with `inventory exceeds
+its item or byte budget`. Full preview reports `node_read_failed` in `reasons`;
+a live drain keeps the sandbox pending for recheck. Neither retrying nor
+`:undrain` reduces the count.
+
+`ListSnapshots` uses the same bounded read. For a registered user snapshot
+whose exact name you know independently, first verify a durable copy elsewhere
+and obtain approval for local removal under the retention policy. On the node,
+`space-sbxmgr snapshots <sandbox-uuid> --delete <name>` targets that snapshot
+and its row without listing the rest. Respect refusals and recheck the inventory.
+Never delete in bulk or edit SQLite to clear a drain. If you can't safely get
+within both limits, keep the node and the data: the reader needs to check the
+complete inventory in bounded pages.
+
+**External waits that may need intervention.** For these preview codes, read
+the corresponding `drain.pending[].reason` during a live drain:
+
+- `lifecycle_settling` can mean suspend publication needs recovery or the
+  retained filesystem may be the only copy. An older backup doesn't cover it.
+  Preserve the filesystem and [investigate the interrupted suspend](#a-sandbox-quarantined-after-an-interrupted-suspend).
+- For `recheck_required` with user snapshots missing from the registry, waiting
+  won't register them. If draining, call `:undrain` before the termination fence
+  and wait for `drain_engine` to clear, not just the phase. The seal refuses
+  adoption for a sandbox without a VM, not uploads of registered artifacts.
+  On that node, use sandbox-manager's `EnqueueArtifactBackup` with the sandbox
+  ID, exact `snapshot_name` and matching `expected_artifact_kind` (disk for
+  `d-`, full for `f-`) to adopt each missing user capture. Verify the catalog
+  shows each returned `local_artifact_id` backed up and ready before previewing
+  and draining again.
 
 Once the controller asks the node to evacuate, a drain whose node has reported no further sandbox evacuated for 15 minutes is stalled: `drain_last_error` starts `the drain is stalled`, and `node_drain.v2.stalled` reads 1 for the node. The 15 minutes count from the later of the last evacuation and the first evacuating tick whose report the controller stored (the report's `evacuate_asked_at`; a failed or aborted evacuating call stamps nothing), so a hold shortened into the past doesn't stall the drain at once. The console shows it stalled from `evacuated_grew_at` plus 15 minutes. The mark changes nothing else, and it clears once the node reports another sandbox evacuated or the drain finishes. Before its deadline a drain is never stalled, however long it holds. A sandbox that never becomes durable keeps its wakes getting the 503.
 
