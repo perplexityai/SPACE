@@ -576,3 +576,69 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
     tx2.rollback().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receipts() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let (na, nb, nc) = (node(pool).await?, node(pool).await?, node(pool).await?);
+
+    for &kind in K::ALL {
+        let cid = seed_cmp(pool, (1, 2, 2, 2), kind, Rolling).await?;
+        let sp = [na, nb, nc].map(|n| (n, 1, Stopped));
+        let ids = if kind.paces_per_node() {
+            sorted_sbx(pool, &sp).await?
+        } else {
+            let mut v = vec![Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+            v.sort_unstable();
+            v
+        };
+        insert_pending(&db, cid, kind.subject_kind(), &ids, 5).await?;
+
+        // 1. Rolling Retry("") -> Release("busy") writes UNSTARTED_PREFIX and must clear started=FALSE
+        // so pausing and resuming into Canary leases an untouched subject first.
+        let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l1[0], &ItemOutcome::Retry(ItemError::new(""))).await?);
+        let l2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l2[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
+        pause_campaign(&db, cid, &PhaseChange::default()).await?;
+        resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
+
+        let untouched = if kind == Tpl { ids[2] } else { ids[0] };
+        let got = lease_items(&db, cid, LEASE, 3).await?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].subject_id, untouched,
+            "{kind:?}: unstarted release after empty retry must not pin canary"
+        );
+        reset_all(pool, cid).await?;
+
+        // 2. Adjacent control: Retry with non-empty error -> Release("busy") preserves started=TRUE.
+        let l3 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l3[0], &ItemOutcome::Retry(ItemError::new("rpc err"))).await?);
+        let l4 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l4[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
+        assert_eq!(
+            sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
+            vec![ids[1]],
+            "{kind:?}: non-empty retry + release must stay pinned"
+        );
+        reset_all(pool, cid).await?;
+
+        // 3. Adjacent control: committed receipt (mark_leased_partial_move) + Release("held") preserves started=TRUE.
+        let l5 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        let mut tx = pool.begin().await?;
+        assert!(mark_leased_partial_move(&mut *tx, &l5[0]).await?);
+        tx.commit().await?;
+        assert!(finish_item(pool, &l5[0], &ItemOutcome::Release(ItemError::new("held"))).await?);
+        assert_eq!(
+            sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
+            vec![ids[1]],
+            "{kind:?}: committed receipt + release must stay pinned"
+        );
+        reset_all(pool, cid).await?;
+    }
+    Ok(())
+}

@@ -902,6 +902,7 @@ pub async fn finish_item_phase(
                      )),
                      FALSE
                  )
+                 WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN FALSE
                  ELSE COALESCE(
                      started
                      OR $27
