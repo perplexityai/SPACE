@@ -419,3 +419,160 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let (na, nb, nc) = (node(pool).await?, node(pool).await?, node(pool).await?);
+
+    // Simulates an older admin binary's retry_failed (resets phase/attempts without touching started).
+    let old_admin_retry_to_canary = async |cid: CampaignId| -> TestResult {
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET phase = 'pending', attempts = 0 WHERE campaign_id = $1 AND phase = 'failed'"
+        ))
+        .bind(cid)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_campaigns SET phase = 'canary' WHERE id = $1"
+        ))
+        .bind(cid)
+        .execute(pool)
+        .await?;
+        Ok(())
+    };
+
+    for &kind in K::ALL {
+        let cid = seed_cmp(pool, (1, 2, 1, 1), kind, Canary).await?;
+        let sp = [na, nb, nc].map(|n| (n, 1, Stopped));
+        let ids = if kind.paces_per_node() {
+            sorted_sbx(pool, &sp).await?
+        } else {
+            let mut v = vec![Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+            v.sort_unstable();
+            v
+        };
+        insert_pending(&db, cid, kind.subject_kind(), &ids, 5).await?;
+
+        // Partial rollback / rollback+roll-forward: HEAD Retry (sets started=TRUE) -> HEAD ordinary Failed
+        // -> old-admin retry_failed must NOT leave ids[1] pinned ahead of untouched subjects on any lease path.
+        let l_r = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l_r[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
+        let l_f = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l_f[0], &ItemOutcome::Failed(ItemError::new("boom"))).await?);
+        pause_campaign(&db, cid, &PhaseChange::default()).await?;
+        old_admin_retry_to_canary(cid).await?;
+
+        let first_expected = if kind == Tpl { ids[2] } else { ids[0] };
+        let after_expected = if kind == Tpl { ids[0] } else { ids[2] };
+        let first = lease_items(&db, cid, LEASE, 3).await?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].subject_id, first_expected, "{kind:?}: lease_items");
+        assert!(
+            finish_item(
+                pool,
+                &first[0],
+                &ItemOutcome::Release(ItemError::new("rel"))
+            )
+            .await?
+        );
+
+        let mut cur = Some(ids[1]);
+        assert_eq!(
+            after_ids(&db, cid, &mut cur, 3).await?,
+            vec![after_expected],
+            "{kind:?}: lease_items_after"
+        );
+        reset_all(pool, cid).await?;
+
+        // Final-attempt redrive_expired without receipt -> old-admin retry_failed also stays unpinned.
+        let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(l_exp[0].subject_id)
+        .execute(pool)
+        .await?;
+        assert_eq!(redrive_expired(pool, cid, 1).await?.failed, 1);
+        pause_campaign(&db, cid, &PhaseChange::default()).await?;
+        old_admin_retry_to_canary(cid).await?;
+        assert_eq!(
+            sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
+            vec![ids[0]],
+            "{kind:?}: lease_selected_items after redrive_expired"
+        );
+        reset_all(pool, cid).await?;
+
+        // Negative control: committed receipt + Failed -> old-admin retry_failed STILL stays pinned.
+        if kind != K::SandboxMemoryDrops {
+            let l_pm = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+            let mut tx = pool.begin().await?;
+            assert!(mark_leased_partial_move(&mut *tx, &l_pm[0]).await?);
+            tx.commit().await?;
+            assert!(
+                finish_item(
+                    pool,
+                    &l_pm[0],
+                    &ItemOutcome::Failed(ItemError::new("partial"))
+                )
+                .await?
+            );
+            pause_campaign(&db, cid, &PhaseChange::default()).await?;
+            old_admin_retry_to_canary(cid).await?;
+            let mut cur = Some(ids[1]);
+            assert_eq!(
+                after_ids(&db, cid, &mut cur, 3).await?,
+                vec![ids[1]],
+                "{kind:?}: committed receipt must stay pinned"
+            );
+            reset_all(pool, cid).await?;
+        }
+    }
+
+    // Negative receipt guard control on SandboxMemoryDrops: unreceipted old-admin-retried failure does
+    // not block mark_leased_partial_move on another canary item, while a committed receipt still pins
+    // r_ids[0] and blocks mark_leased_partial_move on another in-flight rolling lease (r_ids[2]).
+    let rc = seed_cmp(pool, (1, 2, 3, 3), K::SandboxMemoryDrops, Rolling).await?;
+    let mut r_ids = vec![Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    r_ids.sort_unstable();
+    insert_pending(&db, rc, SubjectKind::Sandbox, &r_ids, 5).await?;
+    let l_keep = lease_selected_items(&db, rc, &[r_ids[0]], LEASE, 1).await?;
+    let l_fail = lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1).await?;
+    let l_other = lease_selected_items(&db, rc, &[r_ids[2]], LEASE, 1).await?;
+    assert!(
+        finish_item(
+            pool,
+            &l_fail[0],
+            &ItemOutcome::Failed(ItemError::new("boom"))
+        )
+        .await?
+    );
+    pause_campaign(&db, rc, &PhaseChange::default()).await?;
+    old_admin_retry_to_canary(rc).await?;
+
+    let mut tx1 = db.begin().await?;
+    assert!(mark_leased_partial_move(&mut tx1, &l_keep[0]).await?);
+    tx1.commit().await?;
+    assert!(
+        finish_item(
+            pool,
+            &l_keep[0],
+            &ItemOutcome::Retry(ItemError::new("after"))
+        )
+        .await?
+    );
+
+    assert!(
+        lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1)
+            .await?
+            .is_empty()
+    );
+    let mut tx2 = db.begin().await?;
+    assert!(!mark_leased_partial_move(&mut tx2, &l_other[0]).await?);
+    tx2.rollback().await?;
+    Ok(())
+}

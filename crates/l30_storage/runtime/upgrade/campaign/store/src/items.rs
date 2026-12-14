@@ -873,10 +873,8 @@ pub async fn finish_item_phase(
     let pm = partial_move_error(outcome);
     let ur = unstarted_release_error(outcome);
     let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
-    let sets_started = matches!(
-        outcome,
-        ItemOutcome::Done | ItemOutcome::Retry(_) | ItemOutcome::Failed(_)
-    );
+    let sets_started = matches!(outcome, ItemOutcome::Done | ItemOutcome::Retry(_));
+    let is_failed = matches!(outcome, ItemOutcome::Failed(_));
     let preserve_target_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
         !(TARGET_RECEIPT_EXACT.contains(&s)
             || TARGET_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p)))
@@ -890,18 +888,33 @@ pub async fn finish_item_phase(
          SET phase = CASE WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
                            AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
                           THEN $15 ELSE $5 END,
-             started = COALESCE(
-                 started
-                 OR $27
-                 OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
-                     AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
-                 OR ($11 IS NOT NULL AND last_error IS NOT NULL
-                     AND (last_error = $9
-                          OR starts_with(last_error, $10)
-                          OR last_error = ANY($21)
-                          OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p)))),
-                 FALSE
-             ),
+             started = CASE
+                 WHEN $28 THEN COALESCE(
+                     (last_error IS NOT NULL AND (
+                         last_error = $9
+                         OR starts_with(last_error, $10)
+                         OR last_error = ANY($21)
+                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
+                     ))
+                     OR ($6 IS NOT NULL AND (
+                         $6 = ANY($21)
+                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with($6, p))
+                     )),
+                     FALSE
+                 )
+                 ELSE COALESCE(
+                     started
+                     OR $27
+                     OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
+                         AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
+                     OR ($11 IS NOT NULL AND last_error IS NOT NULL
+                         AND (last_error = $9
+                              OR starts_with(last_error, $10)
+                              OR last_error = ANY($21)
+                              OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p)))),
+                     FALSE
+                 )
+             END,
              last_error = CASE
                  WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
                   AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
@@ -947,6 +960,7 @@ pub async fn finish_item_phase(
     .bind(NODELESS_RECEIPT_EXACT)
     .bind(NODELESS_RECEIPT_PREFIXES)
     .bind(sets_started)
+    .bind(is_failed)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))
@@ -982,7 +996,15 @@ pub async fn redrive_expired(
                  WHEN last_error = ANY($12)
                    OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p)) THEN last_error
                  WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
-             started = TRUE,
+             started = CASE
+                 WHEN attempts >= $2
+                  AND NOT (last_error IS NOT NULL AND (
+                      last_error = $7
+                      OR starts_with(last_error, $8)
+                      OR last_error = ANY($12)
+                      OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p))
+                  )) THEN FALSE
+                 ELSE TRUE END,
              lease_token = NULL, lease_expires_at = NULL
          WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
          RETURNING phase"
