@@ -7,14 +7,13 @@ use std::time::Duration;
 
 #[test]
 fn incomplete_device_setup_is_discovered_without_a_cow_marker() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let sys_block = root.path().join("sys-block");
     let mapper_dir = root.path().join("mapper");
     std::fs::create_dir(&sys_block).unwrap();
     let id = "018f03b0-1832-7000-8000-000000000001";
     let real_cache = root.path().join("real-cache");
     std::fs::create_dir(&real_cache).unwrap();
-    let real_cache = real_cache.canonicalize().unwrap();
     let cache = root.path().join("cache");
     std::os::unix::fs::symlink(&real_cache, &cache).unwrap();
     let probe = |id| super::host_device_stack_exists(&sys_block, &mapper_dir, &cache, id);
@@ -156,7 +155,7 @@ fn device_scan_rescans_attributes_of_devices_being_removed() {
         unrelated(),
     ];
     for case in cases {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_dirs::tempdir();
         let sys_block = root.path().join("sys-block");
         let mapper_dir = root.path().join("mapper");
         std::fs::create_dir_all(&mapper_dir).unwrap();
@@ -346,7 +345,7 @@ chmod: changing permissions of '/tmp/cache/instance': Operation not permitted";
 /// skips the teardown and strands the mapper plus both loop devices.
 #[test]
 fn rootfs_device_stack_is_detected_for_both_plaintext_and_encrypted_cows() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = crate::test_dirs::tempdir();
     let instance = dir.path().join("instance");
     std::fs::create_dir_all(&instance).expect("create instance dir");
 
@@ -390,7 +389,7 @@ fn failed_device_teardown_preserves_artifacts_for_retry() {
     {
         let sandbox_id = "018f03b0-1832-7000-8000-000000000001";
         let mapper = format!("sbxroot-{sandbox_id}");
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_dirs::tempdir();
         let instance = root.path().join("instance");
         let run = root.path().join("run");
         let gateway = root.path().join("gateway");
@@ -499,7 +498,7 @@ fn failed_device_teardown_preserves_artifacts_for_retry() {
 #[test]
 fn teardown_drains_snapshot_binds_before_device_release_or_recursive_removal() {
     for fail_at in [Some(2), None] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_dirs::tempdir();
         let jail = directory.path().join("jail");
         let snapshot = jail.join("root/encsnap/memory");
         let instance = directory.path().join("instance");
@@ -575,7 +574,7 @@ fn teardown_preserves_backing_files_below_stacked_directory_binds() {
         )
         .unwrap();
         for relative in ["encsnap", "state/encsnap"] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::test_dirs::tempdir();
             let jail = directory.path().join("jail");
             let target = jail.join("root").join(relative);
             let instance = directory.path().join("instance");
@@ -621,7 +620,7 @@ fn teardown_preserves_backing_files_below_stacked_directory_binds() {
 
 #[test]
 fn stale_jail_removal_failure_refuses_reuse() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let stale = root.path().join("jail-root");
     std::fs::write(&stale, b"must not be reused").unwrap();
     let error = super::cleanup_jail_root(stale.to_str().unwrap(), |_| Ok(false), || Ok(Vec::new()))
@@ -682,7 +681,7 @@ fn stale_mount_cleanup_drains_stacks_and_bounds_failures() {
 
 #[test]
 fn encrypted_bind_failure_preserves_stale_jail_contents() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let jail = root.path().join("jail");
     std::fs::create_dir_all(jail.join("encsnap")).unwrap();
     let snapshot = jail.join("encsnap/memory");
@@ -732,7 +731,7 @@ fn jail_cleanup_removes_planted_symlinks_without_following_them() {
     }
     for name in super::JAIL_BIND_NAMES {
         for target in [Target::Loop, Target::Missing, Target::Outside] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::test_dirs::tempdir();
             let jail = temp.path().join("jail");
             let instance = temp.path().join("instance");
             let outside = temp.path().join("outside");

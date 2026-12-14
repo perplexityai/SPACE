@@ -44,7 +44,7 @@ pub(crate) fn document(generation: u64) -> String {
 
 /// A store with the `accepted` generation, if any.
 pub(crate) fn store(accepted: Option<u64>) -> (TempDir, Arc<FirewallAssignments>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let store = FirewallAssignments::open(&dir.path().join("assignment.json")).unwrap();
     if let Some(generation) = accepted {
         accept(&store, generation);
@@ -459,7 +459,7 @@ pub(crate) struct FakeHost {
 impl FakeHost {
     pub(crate) fn new(fault: Option<Fault>) -> Arc<Self> {
         Arc::new(Self {
-            links: tempfile::tempdir().unwrap(),
+            links: crate::test_dirs::tempdir(),
             fault: Mutex::new(fault),
             scratch_fault: Mutex::default(),
             trials: Mutex::default(),

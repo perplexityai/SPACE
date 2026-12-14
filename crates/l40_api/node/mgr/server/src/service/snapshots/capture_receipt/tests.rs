@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn receipt_pins_its_directory_and_rejects_other_identities_or_symlinks() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let sandbox = SandboxId::new();
     let artifact = LocalArtifactId::new();
     let path = root
@@ -45,7 +45,7 @@ async fn receipt_pins_its_directory_and_rejects_other_identities_or_symlinks() {
 
 #[tokio::test]
 async fn producer_admission_is_exclusive_and_explicit_settlement_records_refusal() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let sandbox = SandboxId::new();
     let artifact = LocalArtifactId::new();
     let path = root
@@ -74,7 +74,7 @@ async fn producer_admission_is_exclusive_and_explicit_settlement_records_refusal
 
 #[test]
 fn failed_capture_cannot_be_retried_or_reclassified_as_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let sandbox = SandboxId::new();
     let artifact = LocalArtifactId::new();
     let path = root
@@ -103,7 +103,7 @@ fn failed_capture_cannot_be_retried_or_reclassified_as_refused() {
 
 #[test]
 fn abandoning_a_receipt_does_not_publish_refusal_from_drop() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let sandbox = SandboxId::new();
     let artifact = LocalArtifactId::new();
     let path = root

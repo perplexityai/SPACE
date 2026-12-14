@@ -68,7 +68,7 @@ async fn policy_service(
     NodeManagerService,
     Arc<RecordingNodeStatusDirtySink>,
 ) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let mut service = service_for_unit_tests().await;
     let marks = Arc::new(RecordingNodeStatusDirtySink::default());
     service.pool = crate::slot_pool::NetworkPool::open_in_memory_with_node_status_sink_for_test(
@@ -321,7 +321,7 @@ async fn applied_policy_survives_restart_and_absence_restores_startup_settings()
 
 #[test]
 fn verified_default_is_adopted_after_restart() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let path = root.path().join("execution-policy.json");
     let record = PolicyRecord {
         schema_version: RECORD_SCHEMA_VERSION,
@@ -534,7 +534,7 @@ fn record_a_restart_would_refuse_is_never_written() {
     // The guard compares against the limit it's given, so a small one stands
     // in for `MAX_RECORD_BYTES` without encoding an 8 MiB record.
     const MAX_BYTES: u64 = 4 * 1024;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let path = root.path().join("execution-policy.json");
     let executing = (0..MAX_BYTES / 64)
         .map(|index| format!("sha256:{index:064x}").parse().unwrap())
@@ -556,7 +556,7 @@ fn record_a_restart_would_refuse_is_never_written() {
 
 #[test]
 fn linked_record_is_not_followed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let elsewhere = root.path().join("elsewhere.json");
     let record = PolicyRecord {
         schema_version: RECORD_SCHEMA_VERSION,
@@ -778,7 +778,7 @@ async fn slow_default_verification_refuses_the_default_but_still_narrows() {
 
 #[test]
 fn a_superseded_application_changes_neither_policy_nor_verdict() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let state =
         ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
     let later = Arc::new(

@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let snapshots = root.path().join("snapshots");
     std::fs::create_dir(&snapshots).unwrap();
     for name in [
@@ -74,8 +74,8 @@ fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
 #[test]
 fn plaintext_load_rejects_replaced_source_and_safely_retries_existing_destination() {
     use std::os::unix::fs::symlink;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let temp = crate::test_dirs::tempdir();
+    let root = temp.path();
     let source = root.join("snapshot");
     let jail = root.join("jail");
     std::fs::create_dir(&source).unwrap();
@@ -116,8 +116,8 @@ fn plaintext_load_rejects_replaced_source_and_safely_retries_existing_destinatio
 
 #[test]
 fn disk_snapshot_source_is_readable_by_the_shared_cache_group() {
-    let temp = tempfile::tempdir().unwrap();
-    let instance = temp.path().canonicalize().unwrap().join("instance");
+    let temp = crate::test_dirs::tempdir();
+    let instance = temp.path().join("instance");
     std::fs::create_dir(&instance).unwrap();
     let rootfs = instance.join("rootfs.ext4");
     std::fs::write(&rootfs, b"disk").unwrap();
@@ -141,7 +141,7 @@ fn disk_snapshot_source_is_readable_by_the_shared_cache_group() {
 #[test]
 fn encrypted_load_rejects_links_before_changing_ownership() {
     use std::os::unix::fs::{MetadataExt, symlink};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_dirs::tempdir();
     let victim = temp.path().join("victim");
     std::fs::write(&victim, b"outside").unwrap();
     let original = std::fs::metadata(&victim).unwrap();
@@ -179,8 +179,8 @@ fn encrypted_load_rejects_links_before_changing_ownership() {
 fn encrypted_bind_target_is_pinned_inside_the_jail() {
     use std::os::unix::fs::{MetadataExt, symlink};
 
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let temp = crate::test_dirs::tempdir();
+    let root = temp.path();
     let (volume, jail, outside) = (root.join("volume"), root.join("jail"), root.join("outside"));
     for dir in [&volume, &jail, &outside] {
         std::fs::create_dir(dir).unwrap();
@@ -304,7 +304,7 @@ fn snapshot_dispatch_uses_the_recorded_boot_contract() {
 // pause or resume at its deadline instead of holding the VM gate forever.
 #[tokio::test]
 async fn a_firecracker_that_never_answers_fails_a_pause_state_change_at_its_deadline() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::test_dirs::tempdir();
     let socket = directory.path().join("firecracker.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let silent = tokio::spawn(async move {
@@ -782,8 +782,8 @@ async fn load_snapshot_refuses_invalid_requests_before_staging_the_jail() {
 /// itself, where they are.
 #[test]
 fn instance_restore_replaces_only_the_instance() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let temp = crate::test_dirs::tempdir();
+    let root = temp.path();
     std::fs::create_dir(root.join("instance")).unwrap();
     std::fs::write(root.join("instance/rootfs.ext4"), "booted").unwrap();
     let preserved = "d-operation-runtime-upgrade-019a0000-0000-7000-8000-000000000001";
@@ -799,7 +799,7 @@ fn instance_restore_replaces_only_the_instance() {
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join("rootfs.ext4"), name).unwrap();
     }
-    let sandbox = super::super::trusted_paths::open_directory(&root).unwrap();
+    let sandbox = super::super::trusted_paths::open_directory(root).unwrap();
 
     restore_instance_snapshot_in(
         &sandbox,
@@ -899,7 +899,7 @@ async fn abandoned_capture_handler_finishes_queued_running_and_stopping_attempts
         if phase == "fence_refused" {
             fence.execution_id = uuid::Uuid::now_v7().to_string();
         }
-        let cache = tempfile::tempdir().unwrap();
+        let cache = crate::test_dirs::tempdir();
         let artifact = LocalArtifactId::new();
         let staging = cache
             .path()
@@ -1072,7 +1072,7 @@ async fn cloud_hypervisor_pre_capture_refusal_never_stops_the_runtime() {
     let mut service = service_for_unit_tests().await;
     let sandbox = SandboxId::new();
     let artifact = pplx_space_snapshot_model::LocalArtifactId::new();
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let staging = root
         .path()
         .join(sandbox.to_string())
