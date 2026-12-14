@@ -81,6 +81,19 @@ version = "0.8.2"
                 ip_info.mode = 0o755
                 tf.addfile(ip_info, io.BytesIO(ip_data))
 
+                # Debian alternatives targets (mawk -> awk/nawk, which.debianutils -> which)
+                mawk_info = tarfile.TarInfo("./usr/bin/mawk")
+                mawk_data = b"ELF-mawk"
+                mawk_info.size = len(mawk_data)
+                mawk_info.mode = 0o755
+                tf.addfile(mawk_info, io.BytesIO(mawk_data))
+
+                which_info = tarfile.TarInfo("./usr/bin/which.debianutils")
+                which_data = b"#!/bin/sh\n"
+                which_info.size = len(which_data)
+                which_info.mode = 0o755
+                tf.addfile(which_info, io.BytesIO(which_data))
+
                 # Pruned doc file
                 doc_info = tarfile.TarInfo("./usr/share/doc/sudo/README")
                 doc_data = b"docs"
@@ -111,6 +124,24 @@ version = "0.8.2"
             self.assertEqual((staging / "bin").readlink().as_posix(), "usr/bin")
             self.assertTrue((staging / "usr/bin/ip").is_file())
             self.assertFalse((staging / "usr/share/doc/sudo/README").exists())
+
+            # Debian update-alternatives symlinks created for present targets
+            self.assertEqual(
+                (staging / "usr/bin/awk").readlink().as_posix(),
+                "/etc/alternatives/awk",
+            )
+            self.assertEqual(
+                (staging / "etc/alternatives/awk").readlink().as_posix(),
+                "/usr/bin/mawk",
+            )
+            self.assertEqual(
+                (staging / "usr/bin/which").readlink().as_posix(),
+                "/etc/alternatives/which",
+            )
+            self.assertEqual(
+                (staging / "etc/alternatives/which").readlink().as_posix(),
+                "/usr/bin/which.debianutils",
+            )
 
             # Critical metadata recorded accurately
             self.assertEqual(meta["usr/bin/sudo"].mode, 0o4755)

@@ -487,6 +487,16 @@ MASKED_SYSTEMD_UNITS = (
     "update-notifier-download.service",
 )
 
+# Standard Debian update-alternatives symlinks normally created by package
+# postinst scripts (rules_distroless unpacks .deb data without running postinst).
+_DEBIAN_ALTERNATIVES: tuple[tuple[str, str, str], ...] = (
+    ("awk", "usr/bin/awk", "/usr/bin/mawk"),
+    ("nawk", "usr/bin/nawk", "/usr/bin/mawk"),
+    ("which", "usr/bin/which", "/usr/bin/which.debianutils"),
+    ("pager", "usr/bin/pager", "/usr/bin/more"),
+    ("rmt", "usr/sbin/rmt", "/usr/sbin/rmt-tar"),
+)
+
 
 @dataclass
 class InodeMeta:
@@ -788,6 +798,7 @@ def populate_overlay(
         "var/lib/systemd",
         "usr/local/bin",
         "usr/local/sbin",
+        "etc/alternatives",
         "etc/spaced",
         "etc/ssh",
         "etc/ssh/sshd_config.d",
@@ -815,6 +826,13 @@ def populate_overlay(
     _mkdir(staging, meta, "home/user/.ssh", mode=0o700, uid=2000, gid=2000)
     _mkdir(staging, meta, "home/user/workspace", mode=0o755, uid=2000, gid=2000)
     _mkdir(staging, meta, "etc/sudoers.d", mode=0o750, uid=0, gid=0)
+
+    # 2b. Debian update-alternatives symlinks (awk, which, pager, rmt).
+    for alt_name, link_rel, target in _DEBIAN_ALTERNATIVES:
+        target_disk = staging / target.lstrip("/")
+        if target_disk.exists() or target_disk.is_symlink():
+            _symlink(staging, meta, f"etc/alternatives/{alt_name}", target)
+            _symlink(staging, meta, link_rel, f"/etc/alternatives/{alt_name}")
 
     # 3. Account databases & NSS / PAM / shells / timezone.
     _write_file(staging, meta, "etc/passwd", _ETC_PASSWD, mode=0o644)

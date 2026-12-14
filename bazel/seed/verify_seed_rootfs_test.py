@@ -46,6 +46,11 @@ def _stat_inode(debugfs_bin: str, rootfs: str, path: str) -> dict[str, str]:
 
 class VerifySeedRootfsTest(unittest.TestCase):
     def setUp(self) -> None:
+        if "TEST_SRCDIR" not in os.environ and not os.environ.get("SEED_ROOTFS"):
+            self.skipTest(
+                "requires Bazel-built seed rootfs "
+                "(run via bazel test //bazel/seed:verify_seed_rootfs_test)"
+            )
         self.rootfs = os.environ["SEED_ROOTFS"]
         self.debugfs = os.environ["DEBUGFS_BIN"]
         self.e2fsck = os.environ["E2FSCK_BIN"]
@@ -104,6 +109,12 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/lib64",
             "/usr/bin/bash",
             "/usr/bin/sh",
+            "/usr/bin/awk",
+            "/usr/bin/nawk",
+            "/usr/bin/which",
+            "/usr/bin/pager",
+            "/usr/sbin/rmt",
+            "/etc/alternatives/awk",
             "/usr/bin/tar",
             "/usr/bin/python3",
             "/usr/bin/sleep",
