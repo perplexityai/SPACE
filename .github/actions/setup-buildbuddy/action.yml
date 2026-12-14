@@ -15,24 +15,60 @@ runs:
     - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
       with:
         bazelisk-cache: true
-        # Bazel 9 caches reproducible repo rules in --repo_contents_cache
-        # (cached separately below); skip restoring the redundant legacy
-        # repository-cache (~2.4 GB).
+        # Manage --repository_cache (tiny BCR-only cache below) and
+        # --repo_contents_cache explicitly so neither archive bloats with
+        # downloaded source tarballs or stale repos across lockfile bumps.
         repository-cache: false
+    # Bazel 9's --repo_contents_cache only caches reproducible repo rule
+    # outputs, not Bzlmod registry files (MODULE.bazel, source.json,
+    # bazel_registry.json). Restore a tiny (~250 KB) BCR-only
+    # --repository_cache on all jobs, populated from MODULE.bazel.lock and
+    # saved BEFORE any bazel command runs so large archive downloads never
+    # enter the saved cache.
+    - id: bcr-cache-restore-save
+      if: ${{ inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-bcr-cache
+        key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
+    - id: bcr-cache-populate
+      if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 "${{ github.action_path }}/populate_bcr_cache.py" \
+          "${{ github.workspace }}/MODULE.bazel.lock" \
+          "${{ runner.temp }}/bazel-bcr-cache"
+    - if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && steps.bcr-cache-populate.outcome == 'success' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-bcr-cache
+        key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
+    - if: ${{ !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-bcr-cache
+        key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
+        restore-keys: |
+          bazel-bcr-cache-v1-
+    # Omit restore-keys on the saving step: Bazel's --repo_contents_cache GC
+    # (5m idle delay, 14d max age) never triggers on ephemeral CI runners, so
+    # restoring an older lockfile's cache before saving causes unbounded
+    # multi-GB growth across lockfile bumps.
     - if: ${{ inputs.repo-cache == 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
-        restore-keys: |
-          bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-
+        key: bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
     - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
         restore-keys: |
-          bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-
+          bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-
     - shell: bash
       env:
         REPO_CACHE: ${{ inputs.repo-cache }}
@@ -40,6 +76,8 @@ runs:
         set -euo pipefail
         echo "BAZEL_REAL=$(command -v bazel)" >> "$GITHUB_ENV"
         mkdir -p "$RUNNER_TEMP/space-ci-bin"
+        echo "BAZEL_REPOSITORY_CACHE=$RUNNER_TEMP/bazel-bcr-cache" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/bazel-bcr-cache"
         if [[ "$REPO_CACHE" == "true" ]]; then
           echo "BAZEL_REPO_CONTENTS_CACHE=$RUNNER_TEMP/bazel-repo-contents-cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/bazel-repo-contents-cache"
