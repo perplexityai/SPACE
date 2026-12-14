@@ -13,7 +13,9 @@ use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError;
 use aws_smithy_types::retry::ErrorKind;
 use pplx_space_accounts::OrgId;
-use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier, volume_wrap_aad};
+use pplx_space_byok_model::{
+    KekProvider, MasterKeyIdentifier, sandbox_from_artifact_wrap_aad, volume_wrap_aad,
+};
 use pplx_space_host_layout::paths;
 use pplx_space_host_layout::{identities::user_names, identities::users};
 use pplx_space_postgres_pool::{Db, DbError};
@@ -377,6 +379,41 @@ impl CredentialManagerService {
             ))),
         }
     }
+
+    async fn authorize_artifact_context(
+        &self,
+        caller: ResolvedCaller,
+        org: OrgId,
+        aad: &[u8],
+    ) -> Result<Option<SandboxId>, Status> {
+        let identity = match caller {
+            ResolvedCaller::K8sJwt(identity) => identity,
+            // Local authority access is governed by the Unix peer allowlist.
+            ResolvedCaller::UdsPeer(_) => return Ok(None),
+            ResolvedCaller::Plaintext => {
+                return Err(Status::permission_denied(
+                    "artifact keys require an authenticated worker identity",
+                ));
+            }
+        };
+
+        // Existing artifact wraps already authenticate this sandbox ID. Using
+        // those exact bytes prevents a caller from naming an assigned sandbox
+        // while unwrapping a key sealed for a different one.
+        let sandbox = sandbox_from_artifact_wrap_aad(org, aad)
+            .ok_or_else(|| Status::invalid_argument("aad must identify a sandbox artifact"))?;
+        let scope = SandboxOwnerScope::KubernetesNode {
+            name: identity.node().node_name().clone(),
+            uid: identity.node().node_uid().clone(),
+        };
+        self.credential_store()?
+            .sandbox_owner(sandbox, scope)
+            .await
+            .map_err(|e| credential_store_error_to_status("sandbox owner lookup failed", e))?
+            .filter(|owner| owner.org_id == org)
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        Ok(Some(sandbox))
+    }
 }
 
 #[tonic::async_trait]
@@ -481,7 +518,7 @@ impl CredentialManager for CredentialManagerService {
         &self,
         request: Request<IssueDekRequest>,
     ) -> Result<Response<IssueDekResponse>, Status> {
-        self.authorize_caller(
+        let caller = self.authorize_caller(
             &request,
             "IssueDek",
             ALLOW_ISSUE_DEK,
@@ -490,6 +527,9 @@ impl CredentialManager for CredentialManagerService {
         let req = request.into_inner();
 
         let org = parse_organization_id(&req.organization_id)?;
+        let sandbox = self
+            .authorize_artifact_context(caller, org, &req.aad)
+            .await?;
         let provider: KekProvider = req
             .provider
             .parse()
@@ -505,7 +545,7 @@ impl CredentialManager for CredentialManagerService {
             wrapped_dek,
         } = self
             .key_wrapper
-            .generate_and_wrap_dek(org, None, provider, &master_key, spec, &req.aad)
+            .generate_and_wrap_dek(org, sandbox, provider, &master_key, spec, &req.aad)
             .await
             .map_err(wrap_error_to_status)?;
 
@@ -519,7 +559,7 @@ impl CredentialManager for CredentialManagerService {
         &self,
         request: Request<UnwrapDekRequest>,
     ) -> Result<Response<UnwrapDekResponse>, Status> {
-        self.authorize_caller(
+        let caller = self.authorize_caller(
             &request,
             "UnwrapDek",
             ALLOW_UNWRAP_DEK,
@@ -528,6 +568,9 @@ impl CredentialManager for CredentialManagerService {
         let req = request.into_inner();
 
         let org = parse_organization_id(&req.organization_id)?;
+        let sandbox = self
+            .authorize_artifact_context(caller, org, &req.aad)
+            .await?;
         let provider: KekProvider = req
             .provider
             .parse()
@@ -539,7 +582,14 @@ impl CredentialManager for CredentialManagerService {
 
         let plaintext_dek = self
             .key_wrapper
-            .unwrap_dek(org, None, provider, &master_key, &req.wrapped_dek, &req.aad)
+            .unwrap_dek(
+                org,
+                sandbox,
+                provider,
+                &master_key,
+                &req.wrapped_dek,
+                &req.aad,
+            )
             .await
             .map_err(unwrap_error_to_status)?;
 

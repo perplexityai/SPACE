@@ -1,4 +1,6 @@
 use super::*;
+use pplx_space_accounts::OrgId;
+use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
 fn org() -> OrgId {
@@ -10,29 +12,8 @@ fn sbx(last: &str) -> SandboxId {
     )
 }
 
-#[test]
-fn wrap_aad_is_deterministic_and_prefixed() {
-    let a = wrap_aad(org(), &sbx("a2"));
-    let b = wrap_aad(org(), &sbx("a2"));
-    assert_eq!(a, b, "same inputs must produce the same AAD");
-    assert_eq!(&a[..WRAP_AAD_PREFIX.len()], WRAP_AAD_PREFIX);
-    assert_eq!(a.len(), WRAP_AAD_PREFIX.len() + 1 + 16 + 16);
-}
-
-#[test]
-fn wrap_aad_differs_per_sandbox() {
-    assert_ne!(wrap_aad(org(), &sbx("a2")), wrap_aad(org(), &sbx("aa")));
-}
-
-/// `wrap_aad` intentionally does NOT bind `artifact_id`: every
-/// artifact already has its own DEK (fresh `IssueDek` per push),
-/// so cross-artifact swap protection comes from key isolation,
-/// not from the AAD. A wrap from one artifact can be supplied at
-/// pull time even when the caller has lost the original
-/// `artifact_id` — important because cluster-api's sidecar
-/// persists the wrap but not the artifact_id. This compile-time
-/// check pins the signature so a future change can't quietly
-/// re-add the binding.
+// The stored wrap-AAD format is covered by byok-model. This layer binds
+// each file's role so files sharing an artifact key cannot be swapped.
 #[test]
 fn entry_aad_differs_per_role_and_extends_wrap_aad() {
     let base = wrap_aad(org(), &sbx("a2"));
