@@ -216,6 +216,7 @@ pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Er
             fence: row.fence,
             dispatched_at: row.dispatched_at,
             terminated_observed_at: row.terminated_observed_at,
+            terminated_observed_instance: row.terminated_observed_instance,
             decrement_capacity: row.decrement_capacity,
             last_error: row.last_error,
             db_now: row.db_now,

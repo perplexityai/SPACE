@@ -495,15 +495,13 @@ async fn terminated_is_recorded_once_on_the_asked_instance() -> TestDbResult<()>
     .bind(node_id)
     .execute(pool)
     .await?;
-    let listed_stamp = || async {
-        let listed = list_v2_node_rows(pool).await?;
-        TestDbResult::Ok(
-            listed
-                .iter()
-                .find(|row| row.id == node_id)
-                .expect("the v2 node")
-                .terminated_observed_at,
-        )
+    let listed = || async {
+        let row = list_v2_node_rows(pool)
+            .await?
+            .into_iter()
+            .find(|row| row.id == node_id)
+            .expect("the v2 node");
+        TestDbResult::Ok((row.terminated_observed_at, row.terminated_observed_instance))
     };
     let backdate = || async {
         sqlx::query(sql!(
@@ -532,22 +530,24 @@ async fn terminated_is_recorded_once_on_the_asked_instance() -> TestDbResult<()>
         status_of(pool, node_id).await?.terminated_observed_at,
         Some(1)
     );
-    assert_eq!(listed_stamp().await?, Some(1));
+    assert_eq!(listed().await?, (Some(1), Some("i-0000000a".into())));
 
     // Once fenced on another instance, the fence is the one asked about: the
     // record about the recorded instance no longer counts, and a record
     // about the fence replaces it.
-    set(
-        pool,
-        node_id,
-        Some("terminating"),
-        serde_json::json!({"terminate_instance": "i-0000000c"}),
-    )
-    .await?;
+    let fence = || {
+        set(
+            pool,
+            node_id,
+            Some("terminating"),
+            serde_json::json!({"terminate_instance": "i-0000000c"}),
+        )
+    };
+    fence().await?;
     assert_eq!(
-        listed_stamp().await?,
-        None,
-        "a record about another instance"
+        listed().await?,
+        (None, Some("i-0000000a".into())),
+        "a new fence does not inherit the other instance's observation"
     );
     assert!(!record_v2_terminated_observed(pool, node_id, generation, "i-0000000a").await?);
     assert!(record_v2_terminated_observed(pool, node_id, generation, "i-0000000c").await?);
@@ -557,7 +557,7 @@ async fn terminated_is_recorded_once_on_the_asked_instance() -> TestDbResult<()>
         replaced.terminated_observed_instance.as_deref(),
         Some("i-0000000c")
     );
-    assert!(listed_stamp().await?.is_some());
+    assert_eq!(listed().await?.0, replaced.terminated_observed_at);
 
     // A record without an instance, written before the key existed, counts
     // as it always did, and a new record keeps its time.
@@ -569,16 +569,21 @@ async fn terminated_is_recorded_once_on_the_asked_instance() -> TestDbResult<()>
     .bind(node_id)
     .execute(pool)
     .await?;
-    assert_eq!(
-        listed_stamp().await?,
-        Some(1),
-        "a record without an instance"
-    );
+    assert_eq!(listed().await?, (Some(1), None), "no inferred instance");
     assert!(record_v2_terminated_observed(pool, node_id, generation, "i-0000000c").await?);
+    let named = status_of(pool, node_id).await?;
+    assert_eq!(named.terminated_observed_at, Some(1));
     assert_eq!(
-        status_of(pool, node_id).await?.terminated_observed_at,
-        Some(1)
+        named.terminated_observed_instance.as_deref(),
+        Some("i-0000000c")
     );
+
+    // Even the same fence in a later drain must get its own observation.
+    start(pool, node_id, 0).await?;
+    fence().await?;
+    assert_ne!(generation_of(pool, node_id).await?, generation);
+    assert!(!record_v2_terminated_observed(pool, node_id, generation, "i-0000000c").await?);
+    assert_eq!(listed().await?, (None, None));
     Ok(())
 }
 
