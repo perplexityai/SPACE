@@ -432,6 +432,22 @@ async fn partial_move_receipts_canary_serialization_and_finality() -> TestResult
     resume_campaign(&sdb, tpl, &chg, true).await?;
     let tp2 = probe(&db.pool, tpl, TemplateRelease, None).await?;
     assert_eq!(tp2.subject_ids, vec![t_b]);
+
+    // Plain receipt-free retries (started=true, no receipt) must not block mark_leased_partial_move
+    // when a rolling campaign re-enters canary, while a committed receipt still does.
+    let rc = camp(&db.pool, MemDrops, Rolling, 66, 4).await?;
+    let [r_a, r_b] = [0x91, 0x92].map(Uuid::from_u128);
+    enq(&sdb, rc, Sandbox, &[r_a, r_b], 3).await?;
+    let rl = lease(&db, rc).await?;
+    assert!(finish_item(&db.pool, &rl[0], &out(1, "rpc timeout")).await?);
+    assert!(finish_item(&db.pool, &rl[1], &out(1, "rpc timeout")).await?);
+    pause_campaign(&sdb, rc, &chg).await?;
+    resume_campaign(&sdb, rc, &chg, false).await?;
+    let r_can = pick(&sdb, rc, r_a).await?;
+    assert!(stamp(&sdb, Some((rc, MemDrops)), &r_can).await?);
+    assert!(finish_item(&db.pool, &r_can, &out(1, "after drop")).await?);
+    let r_other = pick(&sdb, rc, r_b).await?;
+    assert!(!stamp(&sdb, Some((rc, MemDrops)), &r_other).await?);
     Ok(())
 }
 
