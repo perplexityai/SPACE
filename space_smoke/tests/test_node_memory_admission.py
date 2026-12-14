@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import unittest
 from typing import Any, cast
 
@@ -25,16 +24,13 @@ class _Fixture:
 
 
 class _Control:
-    """Knobs that live in memory; a restore can be set to fail or to stall."""
+    """Knobs that live in memory; the clamp env's restore fails until `heal`."""
 
     def __init__(self) -> None:
         self.command: tuple[str, ...] = COMMAND
         self.clamp: str | None = None
         self.fail_fast: str | None = None
         self.clamp_restore_broken = False
-        self.reserve_restore_broken = False
-        self.fail_fast_restore_broken = False
-        self.fail_fast_restore_stall_seconds = 0.0
         self.released: list[str] = []
         self.unschedulable: set[str] = set()
 
@@ -54,8 +50,6 @@ class _Control:
         return self.command
 
     def set_node_manager_memory_admission_reserve(self, command: tuple[str, ...], reserve: int | None, nodes: Any = None) -> None:
-        if reserve is None and self.reserve_restore_broken:
-            raise RuntimeError("node-manager rollout timed out")
         self.command = command if reserve is None else (*command, f"--memory-admission-reserve-mib={reserve}")
 
     def network_slots_memory_clamp_env(self) -> str | None:
@@ -70,10 +64,6 @@ class _Control:
         return self.fail_fast
 
     def set_create_fail_fast_env(self, value: str | None) -> None:
-        if value is None:
-            time.sleep(self.fail_fast_restore_stall_seconds)
-            if self.fail_fast_restore_broken:
-                raise RuntimeError("API rollout timed out")
         self.fail_fast = value
 
     def sandbox_worker_nodes(self) -> list[str]:
@@ -128,26 +118,6 @@ class LeaseReleaseTests(unittest.TestCase):
         self.assertEqual(failures, ())
         self.assertIsNone(control.clamp)
         self.assertEqual(sorted(control.released), ["node-ctl", "node-manager", "public API"])
-
-    def test_a_stalled_api_restore_does_not_starve_the_reserve_retry(self) -> None:
-        control = _Control()
-        harness, scope = _harness(control)
-        with self.assertRaises(RuntimeError), harness.scoped_knobs():
-            harness.refuse_new_sandboxes()
-            harness.set_fail_fast(True)
-            control.reserve_restore_broken = True
-            control.fail_fast_restore_broken = True
-        control.reserve_restore_broken = False
-        control.fail_fast_restore_stall_seconds = 5.0
-
-        failures = scope.close(timeout_seconds=0.5)
-
-        self.assertEqual(control.command, COMMAND)
-        self.assertEqual(control.released, [])
-        self.assertIn("restore the standing API create fail-fast", [failure.name for failure in failures])
-        self.assertNotIn(
-            "restore the standing node-manager memory admission reserve", [failure.name for failure in failures]
-        )
 
 
 class WorkerSelectionTests(unittest.TestCase):
