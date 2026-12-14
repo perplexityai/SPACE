@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "95174955dd6e46a277f0866d447e9613f0e1be66";
+const SCRIPT_SHA1: &str = "b523ecc8ae9fdf573c3859b4ca490c8e1dd17ea8";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -1052,6 +1052,139 @@ async fn separate_memory_scope_uses_its_own_cutoff() -> TestResult {
         )
         .await?,
         ReserveVerdict::Stale
+    );
+    Ok(())
+}
+
+/// Joining a sandbox that already holds a live pending entry must still enforce
+/// the memory cap when the joining owner raises the sandbox's weight, without
+/// writing the refused owner; joining at the same or lower weight still fast-paths.
+#[tokio::test]
+async fn joining_sandbox_with_higher_memory_enforces_memory_cap() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, _) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let shared = SandboxId::new();
+    let other = SandboxId::new();
+
+    // Reserve `shared` at 1024 MiB and `other` at 2048 MiB under a 4096 MiB cap.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-1"),
+            Some(2),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 1024,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(other, "other-1"),
+            Some(2),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 2048,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Joining `shared` with 3072 MiB would push total to 2048 + 3072 = 5120 > 4096:
+    // must refuse and leave `shared` at 1024 MiB without adding `owner-over`.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-over"),
+            Some(2),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 3072,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::RefusedMemory
+    );
+    assert_eq!(set.read_with_memory(&ids).await?.memory_mib(&shared), Some(1024));
+    assert_eq!(set.owners(shared).await?.owners, ["alpha|owner-1"]);
+
+    // Joining `shared` with 2048 MiB fits (2048 + 2048 == 4096) even though the
+    // count cap of 2 is already full (joining does not add a third sandbox).
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-fit"),
+            Some(2),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 2048,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Renewed
+    );
+    assert_eq!(set.read_with_memory(&ids).await?.memory_mib(&shared), Some(2048));
+
+    // Joining at the same or lower weight still renews immediately.
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-lower"),
+            Some(2),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 1024,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Renewed
     );
     Ok(())
 }

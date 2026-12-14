@@ -53,14 +53,24 @@ local function touch(key, ttl, grace)
 end
 
 -- Whether `id` holds an entry for `sandbox` whose expiry is after `after`
--- (any entry, when `after` is nil).
-local function holds_any(id, sandbox, after)
+-- (any entry, when `after` is nil), and the matching `sandbox|owner` entries.
+local function live_sandbox_entries(id, sandbox, after)
   local from = '-inf'
   if after then from = '(' .. after end
+  local out = {}
+  local found = false
   for _, e in ipairs(redis.call('ZRANGEBYSCORE', members_key(id), from, '+inf')) do
-    if entry_sandbox(e) == sandbox then return true end
+    if entry_sandbox(e) == sandbox then
+      out[e] = true
+      found = true
+    end
   end
-  return false
+  return found, out
+end
+
+local function holds_any(id, sandbox, after)
+  local found = live_sandbox_entries(id, sandbox, after)
+  return found
 end
 
 -- Drop `entries` from `id`'s set, then, once per sandbox they were for, the
@@ -242,14 +252,20 @@ if op == 'reserve' then
   local stored_mem = memory_cap > 0 and incoming_mem or nil
   -- Join a sandbox that already counts: another attempt's entry for it is
   -- still live now. One that lapsed after the read may have freed the slot a
-  -- sibling has since taken, so it rechecks the cap.
-  if holds_any(client, sandbox, now) then
-    add_member(client, sandbox, owner, now + ttl, ttl, grace, stored_mem)
-    return { 'renewed', 0 }
+  -- sibling has since taken, so it rechecks the cap. When a memory cap applies
+  -- and the joining owner increases the sandbox's weight, enforce the memory
+  -- cap before writing the new owner.
+  local already_live, current_entries = live_sandbox_entries(client, sandbox, now)
+  if already_live then
+    local current_mem = memory_cap > 0 and (live_memory_mib(current_entries) or fallback_mem) or 0
+    if memory_cap == 0 or incoming_mem <= current_mem then
+      add_member(client, sandbox, owner, now + ttl, ttl, grace, stored_mem)
+      return { 'renewed', 0 }
+    end
   end
   local pending, pending_entries = pending_members(selected_ids(mode, listed, cutoff), cutoff, sandbox)
   local total = visible + #pending
-  local count_refused = cap > 0 and total >= cap
+  local count_refused = (not already_live) and cap > 0 and total >= cap
   local memory_refused = false
   local total_mem = visible_mem + incoming_mem
   local mem_pending, mem_entries = pending, pending_entries
@@ -269,6 +285,9 @@ if op == 'reserve' then
   end
   if not count_refused and not memory_refused then
     add_member(client, sandbox, owner, now + ttl, ttl, grace, stored_mem)
+    if already_live then
+      return { 'renewed', 0 }
+    end
     return { 'admitted', total + 1 }
   end
   if count_refused then
@@ -284,6 +303,9 @@ if op == 'reserve' then
   local mem_read_arg = separate_mem_scope and ARGV[19] or ARGV[12]
   local mem_read = {}
   for _, member in ipairs(split(mem_read_arg)) do mem_read[member] = true end
+  if already_live and not mem_read[sandbox] then
+    return { 'retry', total }
+  end
   for _, member in ipairs(mem_pending) do
     if not mem_read[member] then
       return { 'retry', total }
