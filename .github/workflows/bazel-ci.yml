@@ -13,7 +13,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: bazel-shadow-ci-${{ github.ref }}
+  group: bazel-shadow-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
