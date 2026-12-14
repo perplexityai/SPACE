@@ -722,11 +722,19 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         .execute(pool)
         .await?;
 
-        // 1. Rolling Retry("") -> Release("busy") writes UNSTARTED_PREFIX and must clear started=FALSE
-        // so pausing and resuming into Canary leases an untouched subject first.
+        // 1. Stale started=TRUE with last_error=NULL (left by an older writer) -> Release("busy")
+        // writes UNSTARTED_PREFIX and must clear started=FALSE so Canary leases an untouched subject first.
         let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         assert!(finish_item(pool, &l1[0], &ItemOutcome::Retry(ItemError::new(""))).await?);
         let l2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET started = TRUE, last_error = NULL
+             WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(ids[1])
+        .execute(pool)
+        .await?;
         assert!(finish_item(pool, &l2[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
