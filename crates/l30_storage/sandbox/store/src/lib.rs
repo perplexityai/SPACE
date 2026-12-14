@@ -685,8 +685,8 @@ pub async fn any_undescribed_artifact_owner(
 }
 
 /// Whether the applicable suspend restore paths agree on one durable
-/// capture at usable locations. A former host can ask after Start preserved
-/// a full pin; evaluate that pin as if suspended. An in-flight newer suspend
+/// capture at usable locations. For a former host, evaluate a full pin on
+/// a started or paused row as if suspended. An in-flight newer suspend
 /// can still need the local copy. This is a point read, not a retention fence.
 pub async fn durably_restorable(
     executor: impl Executor<'_>,

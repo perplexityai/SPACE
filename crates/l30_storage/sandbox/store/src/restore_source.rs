@@ -334,9 +334,10 @@ pub(crate) fn restore_selection_join(
 /// An existing claim keeps its cutoff, even when a later branch has published
 /// a different pin. An evacuation uses NewestFull on every attempt; once
 /// claimed, disposal also needs its pre-claim source, not just a later
-/// publication that the evacuation could now load. Start can preserve a
-/// full pin: for a former host checking its cache, ask how that pinned row
-/// would restore if suspended now. It isn't itself eligible for a user wake.
+/// publication that the evacuation could now load. Activation can preserve
+/// a full pin on a started or paused row. For a former host checking its
+/// cache, ask how that row would restore if suspended now, without making
+/// it eligible for a suspend restore.
 pub(super) async fn durable_restore_source(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -357,14 +358,14 @@ pub(super) async fn durable_restore_source(
         let retry = read(SuspendRestoreSnapshot::RestoreRetrySource);
         sql!(format!(
             "WITH target AS MATERIALIZED (
-                   SELECT id, CASE WHEN lifecycle = 'started' THEN 'suspended' ELSE lifecycle END AS lifecycle,
+                   SELECT id, CASE WHEN lifecycle IN ('started', 'paused') THEN 'suspended' ELSE lifecycle END AS lifecycle,
                           managed_by = $2 AS direct, placement_changed_at, current_local_artifact_id,
                           current_local_artifact_kind, evacuation_restore_target,
                           CASE WHEN lifecycle = 'restoring' THEN lifecycle_changed_at
                                ELSE statement_timestamp() END AS lifecycle_changed_at
                      FROM sandboxes WHERE id = $1 AND (
                          lifecycle IN ('suspended', 'restoring')
-                         OR (lifecycle = 'started' AND current_local_artifact_id IS NOT NULL
+                         OR (lifecycle IN ('started', 'paused') AND current_local_artifact_id IS NOT NULL
                              AND current_local_artifact_kind = 'full'))
              ), sources AS (
                    {fresh} WHERE NOT target.direct AND target.lifecycle = 'suspended'
