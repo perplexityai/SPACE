@@ -82,10 +82,9 @@ actions:
           # merge_with_base merges origin/main into the PR branch (making main parent 2), while
           # merge-queue commits have origin/main as an ancestor.
           head_sha="$(git rev-parse HEAD)"
-          base_ref="origin/${GIT_REPO_DEFAULT_BRANCH:-main}"
-          if ! git rev-parse --verify "${base_ref}" >/dev/null 2>&1; then
-            git fetch --no-tags origin "${GIT_REPO_DEFAULT_BRANCH:-main}"
-          fi
+          default_branch="${GIT_REPO_DEFAULT_BRANCH:-main}"
+          base_ref="refs/remotes/origin/${default_branch}"
+          git fetch --no-tags origin "refs/heads/${default_branch}:${base_ref}"
           base="$(git merge-base "${base_ref}" HEAD)"
           if [[ "${base}" == "${head_sha}" ]]; then
             echo "archcheck: HEAD is on ${base_ref}; skipping base-aware PR comparison."
