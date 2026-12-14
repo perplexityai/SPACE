@@ -1,0 +1,138 @@
+"""Unit tests for the hermetic Firecracker seed rootfs builder."""
+
+from __future__ import annotations
+
+import io
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import build_seed_rootfs
+
+
+class BuildSeedRootfsTest(unittest.TestCase):
+    def test_rewrite_usrmerge_path(self) -> None:
+        self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./bin/ip"), "./usr/bin/ip")
+        self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./sbin/tc"), "./usr/sbin/tc")
+        self.assertEqual(
+            build_seed_rootfs.rewrite_usrmerge_path("./lib/x86_64-linux-gnu/libc.so.6"),
+            "./usr/lib/x86_64-linux-gnu/libc.so.6",
+        )
+        self.assertEqual(
+            build_seed_rootfs.rewrite_usrmerge_path("./lib64/ld-linux-x86-64.so.2"),
+            "./usr/lib64/ld-linux-x86-64.so.2",
+        )
+        self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./etc/sudoers"), "./etc/sudoers")
+
+    def test_parse_workspace_version_and_compat_family(self) -> None:
+        cargo_toml = """
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.8.2"
+"""
+        version = build_seed_rootfs.parse_workspace_version(cargo_toml)
+        self.assertEqual(version, "0.8.2")
+        self.assertEqual(build_seed_rootfs.spaced_compatibility_family(version), "0.8")
+        self.assertEqual(build_seed_rootfs.spaced_compatibility_family("0.0.7"), "0.0.7")
+        self.assertEqual(build_seed_rootfs.spaced_compatibility_family("1.4.2-rc.1"), "1")
+
+    def test_extract_overlay_and_debugfs_fixups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apt_tar = tmp_path / "apt.tar"
+            with tarfile.open(apt_tar, "w") as tf:
+                # Setuid sudo binary
+                sudo_info = tarfile.TarInfo("./usr/bin/sudo")
+                sudo_data = b"ELF-sudo"
+                sudo_info.size = len(sudo_data)
+                sudo_info.mode = 0o4755
+                sudo_info.uid = 0
+                sudo_info.gid = 0
+                tf.addfile(sudo_info, io.BytesIO(sudo_data))
+
+                # Unpatched /etc/sudoers (mode 0644 in deb before postinst)
+                sudoers_info = tarfile.TarInfo("./etc/sudoers")
+                sudoers_data = b"root ALL=(ALL:ALL) ALL\n"
+                sudoers_info.size = len(sudoers_data)
+                sudoers_info.mode = 0o644
+                tf.addfile(sudoers_info, io.BytesIO(sudoers_data))
+
+                # Top-level usrmerge symlink from base-files (must not become self-symlink)
+                lib_sym = tarfile.TarInfo("./lib")
+                lib_sym.type = tarfile.SYMTYPE
+                lib_sym.linkname = "./usr/lib"
+                tf.addfile(lib_sym)
+
+                # Library under /lib that must be merged into /usr/lib
+                libc_info = tarfile.TarInfo("./lib/x86_64-linux-gnu/libc.so.6")
+                libc_data = b"ELF-libc"
+                libc_info.size = len(libc_data)
+                libc_info.mode = 0o755
+                tf.addfile(libc_info, io.BytesIO(libc_data))
+
+                # Legacy /bin/ip path that must be merged into /usr/bin/ip
+                ip_info = tarfile.TarInfo("./bin/ip")
+                ip_data = b"ELF-ip"
+                ip_info.size = len(ip_data)
+                ip_info.mode = 0o755
+                tf.addfile(ip_info, io.BytesIO(ip_data))
+
+                # Pruned doc file
+                doc_info = tarfile.TarInfo("./usr/share/doc/sudo/README")
+                doc_data = b"docs"
+                doc_info.size = len(doc_data)
+                tf.addfile(doc_info, io.BytesIO(doc_data))
+
+            spaced = tmp_path / "spaced"
+            spaced.write_bytes(b"ELF-spaced")
+            spaced_svc = tmp_path / "spaced-svc"
+            spaced_svc.write_bytes(b"ELF-spaced-svc")
+
+            staging = tmp_path / "staging"
+            staging.mkdir()
+            meta: dict[str, build_seed_rootfs.InodeMeta] = {}
+
+            build_seed_rootfs.extract_tar_usrmerge(apt_tar, staging, meta)
+            build_seed_rootfs.populate_overlay(
+                staging,
+                meta,
+                spaced_bin=spaced,
+                spaced_svc_bin=spaced_svc,
+                spaced_version="0.8.2",
+                spaced_compat_family="0.8",
+            )
+
+            # Usrmerge symlink intact and /bin/ip moved to /usr/bin/ip
+            self.assertTrue((staging / "bin").is_symlink())
+            self.assertEqual((staging / "bin").readlink().as_posix(), "usr/bin")
+            self.assertTrue((staging / "usr/bin/ip").is_file())
+            self.assertFalse((staging / "usr/share/doc/sudo/README").exists())
+
+            # Critical metadata recorded accurately
+            self.assertEqual(meta["usr/bin/sudo"].mode, 0o4755)
+            self.assertEqual(meta["etc/sudoers"].mode, 0o440)
+            self.assertEqual(meta["etc/sudoers.d/user"].mode, 0o440)
+            self.assertEqual(meta["etc/shadow"].mode, 0o640)
+            self.assertEqual(meta["etc/shadow"].gid, 42)
+            self.assertEqual(meta["home/user"].uid, 2000)
+            self.assertEqual(meta["home/user"].gid, 2000)
+            self.assertEqual(meta["tmp"].mode, 0o1777)
+
+            fixups = build_seed_rootfs.generate_debugfs_fixups(staging, meta)
+            joined = "\n".join(fixups)
+            self.assertIn('sif "/usr/bin/sudo" mode 0104755', joined)
+            self.assertIn('sif "/etc/sudoers" mode 0100440', joined)
+            self.assertIn('sif "/etc/shadow" gid 42', joined)
+            self.assertIn('sif "/etc/shadow" mode 0100640', joined)
+            self.assertIn('sif "/home/user" uid 2000', joined)
+            self.assertIn('sif "/home/user" gid 2000', joined)
+            self.assertIn("mknod vsock c 10 241", joined)
+            self.assertIn("sif /dev/vsock mode 020666", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

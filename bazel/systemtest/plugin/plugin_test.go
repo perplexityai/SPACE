@@ -137,6 +137,31 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		}
 	}
 
+	_, seedEnv, err := buildProvisionPlan(provisionConfig{
+		ClusterName:  "space-local",
+		Substrate:    "direct",
+		RustBuild:    "release",
+		StorageCreds: "static",
+		SeedRootfs: &seedRootfsPaths{
+			RootfsPath:  "/abs/rootfs.ext4",
+			DebugfsPath: "/abs/debugfs",
+			E2fsckPath:  "/abs/e2fsck",
+		},
+		PrecreatedCluster: true,
+	})
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(SeedRootfs) failed: %v", err)
+	}
+	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS"]; got != "/abs/rootfs.ext4" {
+		t.Fatalf("SPACE_KIND_PREBUILT_SEED_ROOTFS = %q, want /abs/rootfs.ext4", got)
+	}
+	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_DEBUGFS"]; got != "/abs/debugfs" {
+		t.Fatalf("SPACE_KIND_PREBUILT_SEED_DEBUGFS = %q, want /abs/debugfs", got)
+	}
+	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_E2FSCK"]; got != "/abs/e2fsck" {
+		t.Fatalf("SPACE_KIND_PREBUILT_SEED_E2FSCK = %q, want /abs/e2fsck", got)
+	}
+
 	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustSHA: "abc"}); err == nil {
 		t.Fatal("expected error when PrebuiltRustImageID is empty")
 	}
@@ -274,7 +299,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -323,7 +348,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:abc"}, nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -383,7 +408,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -443,7 +468,7 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:loaded"}, nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _ string, _ bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
@@ -709,6 +734,7 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 		t.Fatalf("write fake spaced-svc: %v", err)
 	}
 	var sawSeedGuestBinDir string
+	var sawSeedRootfs *seedRootfsPaths
 	pExists := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
@@ -720,12 +746,18 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 				},
 				SpacedPath:    spacedSrc,
 				SpacedSvcPath: spacedSvcSrc,
+				SeedRootfs: &seedRootfsPaths{
+					RootfsPath:  "/abs/rootfs.ext4",
+					DebugfsPath: "/abs/debugfs",
+					E2fsckPath:  "/abs/e2fsck",
+				},
 			}, nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir string, precreated bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
 			sawPrecreated = precreated
 			sawTarballsManifest = tarballsManifest
 			sawSeedGuestBinDir = seedGuestBinDir
+			sawSeedRootfs = seedRootfs
 			return false, writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\n"))
 		},
 	}
@@ -746,6 +778,9 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	}
 	if sawSeedGuestBinDir == "" {
 		t.Fatal("expected seedGuestBinDir to propagate to provisionFn")
+	}
+	if sawSeedRootfs == nil || sawSeedRootfs.RootfsPath != "/abs/rootfs.ext4" {
+		t.Fatalf("expected seedRootfs to propagate to provisionFn, got %#v", sawSeedRootfs)
 	}
 	for name, want := range map[string]string{"spaced": "spaced-bin", "spaced-svc": "spaced-svc-bin"} {
 		st, err := os.Lstat(filepath.Join(sawSeedGuestBinDir, name))

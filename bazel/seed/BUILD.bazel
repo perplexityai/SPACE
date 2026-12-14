@@ -1,0 +1,118 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:select_file.bzl", "select_file")
+load("@rules_distroless//distroless:defs.bzl", "cacerts")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:pytest.bzl", "space_py_test")
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+# Expose individual hermetic e2fsprogs v1.47.4 binaries for both the seed
+# rootfs builder action and Kind runtime SSH key injection (build-seed.sh).
+[
+    select_file(
+        name = tool,
+        srcs = "//bazel/worker:e2fsprogs",
+        subpath = "e2fsprogs/sbin/" + tool,
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        visibility = ["//visibility:public"],
+    )
+    for tool in (
+        "debugfs",
+        "dumpe2fs",
+        "e2fsck",
+        "mke2fs",
+        "resize2fs",
+        "tune2fs",
+    )
+]
+
+cacerts(
+    name = "seed_cacerts",
+    package = "@seed_noble_apt//ca-certificates/amd64:data",
+)
+
+py_binary(
+    name = "build_seed_rootfs_bin",
+    srcs = ["build_seed_rootfs.py"],
+    main = "build_seed_rootfs.py",
+)
+
+# Hermetic Firecracker seed rootfs (Ubuntu 24.04 noble + spaced + systemd).
+# Built unprivileged with hermetic e2fsprogs (mke2fs -d + debugfs -w) so it
+# runs cleanly in Bazel sandboxes and BuildBuddy RBE without root or Docker.
+run_binary(
+    name = "rootfs",
+    srcs = [
+        ":debugfs",
+        ":dumpe2fs",
+        ":e2fsck",
+        ":mke2fs",
+        ":resize2fs",
+        ":seed_cacerts",
+        ":tune2fs",
+        "//:Cargo.toml",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "@seed_noble_apt//:flat",
+    ],
+    outs = ["rootfs.ext4"],
+    args = [
+        "--apt-tar",
+        "$(execpath @seed_noble_apt//:flat)",
+        "--cacerts-tar",
+        "$(execpath :seed_cacerts)",
+        "--cargo-toml",
+        "$(execpath //:Cargo.toml)",
+        "--spaced",
+        "$(execpath //crates/l50_app/spaced/guest/cli:spaced)",
+        "--spaced-svc",
+        "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)",
+        "--e2fsprogs-bin",
+        "$(execpath :mke2fs)",
+        "--e2fsprogs-bin",
+        "$(execpath :debugfs)",
+        "--e2fsprogs-bin",
+        "$(execpath :e2fsck)",
+        "--e2fsprogs-bin",
+        "$(execpath :resize2fs)",
+        "--e2fsprogs-bin",
+        "$(execpath :dumpe2fs)",
+        "--e2fsprogs-bin",
+        "$(execpath :tune2fs)",
+        "--output",
+        "$(execpath rootfs.ext4)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":build_seed_rootfs_bin",
+    visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "build_seed_rootfs_test",
+    size = "small",
+    srcs = [
+        "build_seed_rootfs.py",
+        "build_seed_rootfs_test.py",
+    ],
+    imports = ["."],
+)
+
+space_py_test(
+    name = "verify_seed_rootfs_test",
+    size = "medium",
+    srcs = ["verify_seed_rootfs_test.py"],
+    data = [
+        ":debugfs",
+        ":e2fsck",
+        ":rootfs",
+    ],
+    env = {
+        "SEED_ROOTFS": "$(rootpath :rootfs)",
+        "DEBUGFS_BIN": "$(rootpath :debugfs)",
+        "E2FSCK_BIN": "$(rootpath :e2fsck)",
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)

@@ -615,6 +615,55 @@ apt.install(
 )
 use_repo(apt, "worker_noble_apt")
 
+# Hermetic Firecracker seed rootfs packages (Ubuntu 24.04 noble) via rules_distroless.
+apt.install(
+    dependency_set = "seed_noble_apt",
+    packages = [
+        "base-files",
+        "base-passwd",
+        "bash",
+        "ca-certificates",
+        "coreutils",
+        "curl",
+        "dash",
+        "diffutils",
+        "findutils",
+        "grep",
+        "gzip",
+        "hostname",
+        "iproute2",
+        "iputils-ping",
+        "kmod",
+        "libc-bin",
+        "libpam-modules",
+        "libpam-modules-bin",
+        "libpam-runtime",
+        "login",
+        "mawk",
+        "mount",
+        "ncurses-base",
+        "netbase",
+        "openssh-client",
+        "openssh-server",
+        "passwd",
+        "procps",
+        "python3",
+        "sed",
+        "sudo",
+        "systemd",
+        "systemd-sysv",
+        "tar",
+        "tzdata",
+        "util-linux",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+)
+use_repo(apt, "seed_noble_apt")
+
 http_archive(
     name = "aws_cli_linux_x86_64",
     build_file_content = """

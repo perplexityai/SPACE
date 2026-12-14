@@ -925,6 +925,9 @@ filegroup(
         ":kind_seed_publish_tarball",
         ":kind_sts_bridge_tarball",
         ":kind_worker_tarball",
+        "//bazel/seed:debugfs",
+        "//bazel/seed:e2fsck",
+        "//bazel/seed:rootfs",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
@@ -942,6 +945,12 @@ cat > $@ <<EOF
   "guest_bins": {{
     "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
     "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+  }},
+  "seed_rootfs": {{
+    "rootfs": "$(rlocationpath //bazel/seed:rootfs)",
+    "debugfs": "$(rlocationpath //bazel/seed:debugfs)",
+    "e2fsck": "$(rlocationpath //bazel/seed:e2fsck)",
+    "sha256": "$$(sha $(execpath //bazel/seed:rootfs))"
   }},
   "images": [
     {{"tag": "space-api:local", "rlocation": "$(rlocationpath :kind_api_tarball)", "sha256": "$$(sha $(execpath :kind_api_tarball))"}},
@@ -968,6 +977,9 @@ genrule(
         ":kind_sts_bridge_tarball",
         ":kind_fake_ec2_tarball",
         ":kind_seed_publish_tarball",
+        "//bazel/seed:debugfs",
+        "//bazel/seed:e2fsck",
+        "//bazel/seed:rootfs",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
