@@ -635,10 +635,19 @@ async fn ensure_existing_directory(path: &Path) -> Result<(), Status> {
     if metadata.file_type().is_dir() {
         return Ok(());
     }
-    Err(Status::failed_precondition(format!(
+    // The path's kind refuses the request; the reason tells it from a hop's
+    // FAILED_PRECONDITION, as `map_io_error` does for ENOTDIR.
+    let mut status = Status::failed_precondition(format!(
         "path exists but is not a directory: {}",
         path.display()
-    )))
+    ));
+    status.metadata_mut().insert(
+        pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static(
+            pplx_space_guest_process::status::GUEST_PATH_REFUSED,
+        ),
+    );
+    Err(status)
 }
 
 #[cfg(test)]
