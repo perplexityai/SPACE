@@ -3,6 +3,12 @@ build:bb-workflow --build_metadata=ROLE=CI
 build:bb-workflow --build_metadata=VISIBILITY=PUBLIC
 build:bb-workflow --config=rbe
 
+# Isolate non-default-branch BuildBuddy Workflows runs (pull requests including
+# fork PRs, merge-queue branches, and manual dispatches) into a separate remote
+# cache instance so RBE action cache writes cannot pollute `main`'s cache.
+build:bb-workflow-pr --remote_instance_name=pr
+build:bb-workflow-pr --noremote_upload_local_results
+
 build:rbe --extra_execution_platforms=//platforms:buildbuddy_linux_x86_64
 build:rbe --platforms=//platforms:buildbuddy_linux_x86_64
 build:rbe --bes_backend=grpcs://remote.buildbuddy.io
