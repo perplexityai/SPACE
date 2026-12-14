@@ -471,8 +471,8 @@ fn unknown_for<'a>(
 }
 
 /// The v2 loop's authority: EC2 and Auto Scaling, with the `aws`
-/// terminator, or none, which leaves a node `terminating` unfenced and reads
-/// every instance unknown.
+/// terminator, or none, which writes no new fence and reads every instance
+/// unknown. That does not invalidate a named observation for an existing fence.
 pub enum V2Terminator {
     Ec2 {
         ec2: pplx_space_aws_client::ec2::Client,

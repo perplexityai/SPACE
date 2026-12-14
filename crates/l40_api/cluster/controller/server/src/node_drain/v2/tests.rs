@@ -833,15 +833,34 @@ fn ec2_states_read_as_evidence() {
 
 /// With new v2 drains not admitted, the loop still owns the persisted ones:
 /// it drains a draining node to `drained` and cancels an undrained one. With
-/// no terminator that terminates, it never fences a `terminating` node,
-/// which waits unfenced with the refusal as its error.
+/// no AWS authority it cannot fence or dispatch, but a termination already
+/// recorded by name for the fence still permits cleanup. An unnamed stamp
+/// cannot establish termination when the authority answers unknown.
 #[tokio::test]
 async fn the_loop_owns_persisted_drains_without_terminating() {
     let draining = node(Some("draining"), Some(5));
     let undrained = node(None, Some(5));
     let terminating = node(Some("terminating"), Some(5));
+    let observed = |dispatched| V2Node {
+        terminated_observed_at: Some(DB_NOW),
+        terminated_observed_instance: Some(INSTANCE.to_owned()),
+        ..fenced(dispatched)
+    };
+    let unconfirmed = observed(false);
+    let dispatched = observed(true);
+    let unnamed = V2Node {
+        terminated_observed_at: Some(DB_NOW),
+        ..fenced(false)
+    };
     let sink = FakeSink {
-        nodes: vec![draining.clone(), undrained.clone(), terminating.clone()],
+        nodes: vec![
+            draining.clone(),
+            undrained.clone(),
+            terminating.clone(),
+            unconfirmed.clone(),
+            dispatched.clone(),
+            unnamed,
+        ],
         responses: HashMap::from([
             ((draining.id, false), Ok(response(5, &[]))),
             ((undrained.id, true), Ok(cancelled(5))),
@@ -852,13 +871,18 @@ async fn the_loop_owns_persisted_drains_without_terminating() {
     assert_eq!(report.drained, [draining.id]);
     assert_eq!(report.cancelled, [undrained.id]);
     assert!(report.fenced.is_empty());
+    assert!(report.dispatched.is_empty());
+    assert_eq!(report.let_go, [unconfirmed.id]);
+    assert_eq!(report.deleted, [dispatched.id]);
     let calls = sink.calls();
     assert!(
         calls.contains(&format!("error {} {NOT_AWS_TERMINATOR}", terminating.id)),
         "{calls:?}"
     );
     assert!(
-        !calls.iter().any(|call| call.starts_with("fence ")),
+        !calls.iter().any(|call| call.starts_with("fence ")
+            || call.starts_with("dispatched ")
+            || call.starts_with("observed ")),
         "{calls:?}"
     );
 }
@@ -1288,8 +1312,8 @@ async fn a_cordon_on_another_machine_stops_the_terminate_and_the_cancel() {
     }
 }
 
-/// Under a terminator that isn't `aws` a terminating node isn't called and
-/// isn't fenced: it waits for an operator, and says why.
+/// Without `aws`, an unfenced terminating node gets no call or fence:
+/// it waits for an operator, and says why.
 #[tokio::test]
 async fn a_terminating_node_waits_without_a_terminating_authority() {
     let terminating = node(Some("terminating"), Some(5));
@@ -1694,6 +1718,7 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         name: &'static str,
         evidence: InstanceEvidence,
         observed: bool,
+        named: bool,
         node_present: bool,
         delete: Option<TerminatedDelete>,
         looks_up: bool,
@@ -1703,6 +1728,7 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         name,
         evidence,
         observed: false,
+        named: true,
         node_present: false,
         delete: None,
         looks_up: true,
@@ -1761,6 +1787,14 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
             )
         },
         Case {
+            observed: true,
+            named: false,
+            ..case(
+                "not listed after an unnamed legacy termination",
+                InstanceEvidence::NotListed,
+            )
+        },
+        Case {
             looks_up: false,
             deletes: None,
             ..case(
@@ -1773,7 +1807,8 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         let name = case.name;
         let node = V2Node {
             terminated_observed_at: case.observed.then_some(DB_NOW),
-            terminated_observed_instance: case.observed.then(|| INSTANCE.to_owned()),
+            terminated_observed_instance: (case.observed && case.named)
+                .then(|| INSTANCE.to_owned()),
             ..fenced(true)
         };
         let k8s_name = node.k8s_node_name.clone().unwrap();
