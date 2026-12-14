@@ -28,8 +28,6 @@ jobs:
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
-    env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +35,8 @@ jobs:
       - uses: ./.github/actions/setup-buildbuddy
       - name: Build and verify stamped Main CI OCI images and shim artifact
         shell: bash
+        env:
+          BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
