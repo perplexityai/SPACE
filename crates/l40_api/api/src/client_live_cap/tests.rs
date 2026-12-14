@@ -754,12 +754,19 @@ async fn swap_preserves_pending_memory_weight() -> TestResult {
         .expect("3072 MiB admitted");
     reservation.swap(adopted).await;
 
-    // 3072 + 1025 = 4097 > 4096 -> must still refuse (if swap had lost the
-    // memory weight, fallback 1024 + 1025 = 2049 would have admitted).
-    cap.precheck_with_memory(&alpha, SandboxId::new(), Some(1025))
+    // `adopted` now holds the pending reservation (so checking `adopted` itself
+    // counts 0 other MiB + 3072 <= 4096; a no-op swap would still count
+    // `planned`'s 3072 MiB and refuse 3072 + 3072 > 4096).
+    cap.precheck_with_memory(&alpha, adopted, Some(3072))
         .await
-        .expect_err("swapped sandbox must retain its 3072 MiB weight");
-    cap.precheck_with_memory(&alpha, SandboxId::new(), Some(1024))
+        .expect("adopted must now hold the swapped pending reservation");
+    // `planned` is no longer pending, so `adopted`'s 3072 MiB counts against it
+    // (3072 + 1025 = 4097 > 4096 refuses; a no-op swap would exclude `planned`
+    // as already pending, and a dropped weight would fall back to 1024 + 1025).
+    cap.precheck_with_memory(&alpha, planned, Some(1025))
+        .await
+        .expect_err("swapped sandbox must retain its 3072 MiB weight under adopted");
+    cap.precheck_with_memory(&alpha, planned, Some(1024))
         .await
         .expect("3072 + 1024 == 4096 fits");
     Ok(())
