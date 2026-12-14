@@ -2442,15 +2442,25 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
 /// The row accounts for the cache directory, not a snapshot written before
 /// its publication failed. A durable pin doesn't cover that snapshot either.
 #[rstest::rstest]
+#[case::unregistered(SandboxState::Suspended, false)]
+#[case::unreadable(SandboxState::Suspended, true)]
+#[case::running(SandboxState::Started, false)]
 #[tokio::test]
-async fn a_tracked_cache_must_account_for_its_snapshots(#[values(false, true)] unreadable: bool) {
+async fn a_tracked_cache_must_account_for_its_snapshots(
+    #[case] state: SandboxState,
+    #[case] unreadable: bool,
+) {
     use crate::proto::DrainPendingReason;
     use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as Page;
     use pplx_space_rpc_contracts::drain_node_signals::*;
 
     let conn = crate::db::test_conn();
     let id = pplx_space_sandbox_model::SandboxId::new().to_string();
-    insert_suspended_row(&conn, &id, FULL_ARTIFACT, true);
+    if state == SandboxState::Started {
+        insert_encrypted_sandbox(&conn, &id, state);
+    } else {
+        insert_suspended_row(&conn, &id, FULL_ARTIFACT, true);
+    }
     let dir = tempfile::tempdir().unwrap();
     let inventory = orphan_inventory(Page {
         orphaned_cache_dirs: vec![format!("/cache/{id}")],
@@ -2481,8 +2491,23 @@ async fn a_tracked_cache_must_account_for_its_snapshots(#[values(false, true)] u
             std::future::ready(Ok(None)),
         )
         .await;
-    let drain = || service.drain_node(drain_request(7, EVACUATE));
-    let report = drained(drain().await.unwrap(), 7);
+    if state == SandboxState::Started {
+        // Full evidence sees the exception before the suspend. Neither the
+        // cheap preview nor the live pass inventories this moving row yet.
+        let full = preview.unwrap().into_inner().report.unwrap();
+        assert!(
+            full.pending.iter().any(|entry| {
+                entry.sandbox_id == id && entry.reason_code() == DrainPendingReason::RecheckRequired
+            }),
+            "{full:?}"
+        );
+        let live = preview_then_drain(&service, DrainScans::default()).await;
+        assert_eq!(kinds(&live.pending), [kind(&id, WireWait::Moving, true)]);
+        assert_eq!(live.pending[0].reason_code(), DrainPendingReason::DrainWork);
+        return;
+    }
+    let drain = |generation| service.drain_node(drain_request(generation, EVACUATE));
+    let report = drained(drain(7).await.unwrap(), 7);
     assert_eq!(
         kinds(&report.pending),
         [kind(&id, WireWait::External, false)],
@@ -2507,6 +2532,8 @@ async fn a_tracked_cache_must_account_for_its_snapshots(#[values(false, true)] u
         let preview = preview.unwrap().into_inner();
         assert!(preview.full_evidence.unwrap().findings.is_empty());
         assert_eq!(preview.report.unwrap(), report);
+        // Adoption by name needs an unsealed node for a row without a VM.
+        service.cancel_drain(7).unwrap();
         insert_named_artifact(
             &service.db.lock().unwrap(),
             &id,
@@ -2515,7 +2542,7 @@ async fn a_tracked_cache_must_account_for_its_snapshots(#[values(false, true)] u
             snapshot.to_str().unwrap(),
             true,
         );
-        let confirmed = drained(drain().await.unwrap(), 7);
+        let confirmed = drained(drain(8).await.unwrap(), 8);
         assert!(
             finished(&confirmed) && confirmed.evacuated.len() == 1,
             "{confirmed:?}"
@@ -4747,11 +4774,12 @@ fn delete_sandbox(conn: &crate::db::Connection, sandbox_id: &str) {
 /// sandbox, kind and `running`.
 type Item = (Option<String>, Option<String>, Option<(WireWait, bool)>);
 
-fn items(blocked: &[DrainBlocked], pending: &[DrainPending]) -> Vec<Item> {
-    let mut items: Vec<_> = blocked
+fn items(report: &DrainReport) -> Vec<Item> {
+    let mut items: Vec<_> = report
+        .blocked
         .iter()
         .map(|entry| (None, Some(entry.reason.clone()), None))
-        .chain(pending.iter().map(|entry| {
+        .chain(report.pending.iter().map(|entry| {
             (
                 Some(entry.sandbox_id.clone()),
                 None,
@@ -4763,11 +4791,9 @@ fn items(blocked: &[DrainBlocked], pending: &[DrainPending]) -> Vec<Item> {
     items
 }
 
-/// Preview `service`, then drain it under 7, evacuating, over the same rows
-/// and scans, ending that drain before any work it
-/// started runs; answer the preview's items once they are the drain call's,
-/// sorted. The pending entries' reasons and stamps must match too.
-async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) -> Vec<Item> {
+/// Compare a cheap preview to a live pass over the same rows and scans,
+/// cancelling before the work it started runs. Return the live report.
+async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) -> DrainReport {
     let preview = service
         .finish_preview(scans.clone(), work_of(service))
         .unwrap();
@@ -4790,9 +4816,8 @@ async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) 
         by_sandbox(&drain.pending),
         "a preview reports what the drain call does"
     );
-    let preview = items(&preview.blocked, &preview.pending);
-    assert_eq!(preview, items(&drain.blocked, &drain.pending));
-    preview
+    assert_eq!(items(&preview), items(&drain));
+    drain
 }
 
 /// Every status a row can be in, a row and a warm-pool member each, and
@@ -4837,14 +4862,15 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
     }
     // Unlike an ordinary failed row, this one retains the only filesystem
     // after a failed suspend, even with no VM or artifact left to upload.
-    for pool in [None, Some("seed")] {
+    let retained_ids = [None, Some("seed")].map(|pool| {
         let retained = insert_in_status(&conn, S::Failed.into());
         crate::db::set_pool_template(&conn, &retained, pool).unwrap();
         crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure(
             &conn, &retained,
         );
         expected.push(pending(&retained, WireWait::External, false));
-    }
+        retained
+    });
     let encrypted = pplx_space_sandbox_model::SandboxId::new().to_string();
     insert_encrypted_sandbox(&conn, &encrypted, S::Stopped);
     expected.push(pending(&encrypted, WireWait::External, false));
@@ -4863,7 +4889,15 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
     };
     expected.sort();
     let service = SandboxManagerService::for_test(conn);
-    assert_eq!(preview_then_drain(&service, scans).await, expected);
+    let report = preview_then_drain(&service, scans).await;
+    assert_eq!(items(&report), expected);
+    for id in retained_ids {
+        let entry = report.pending.iter().find(|p| p.sandbox_id == id).unwrap();
+        assert_eq!(
+            entry.reason_code(),
+            crate::proto::DrainPendingReason::LifecycleSettling
+        );
+    }
 
     // A node whose snapshots need file-backed memory refuses every suspend.
     let conn = crate::db::test_conn();
@@ -4876,13 +4910,11 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
             ..Default::default()
         },
     );
+    let report = preview_then_drain(&service, DrainScans::default()).await;
     assert_eq!(
-        preview_then_drain(&service, DrainScans::default()).await,
+        items(&report),
         [pending(&refused, WireWait::External, true)]
     );
-    let report = service
-        .finish_preview(DrainScans::default(), work_of(&service))
-        .unwrap();
     assert!(
         report.pending[0].reason.ends_with(
             "can't be made durable: snapshot restore requires file-backed memory; set \

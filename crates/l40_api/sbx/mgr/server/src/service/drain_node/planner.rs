@@ -583,15 +583,18 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    /// The stage of the sandbox `row` reads, from its row (its lifecycle,
-    /// pin and suspend refusal), the drain's action `running` for it, its
-    /// pin while that has no durable copy (`pending_pin`), whether that
-    /// pin's upload job is queued or running, and whether the drain holds.
+    /// The sandbox's stage depends on its row (lifecycle, erase safety, pin
+    /// and suspend refusal), the drain's `running` action, any pin without a
+    /// durable copy (`pending_pin`), whether its upload job is queued or
+    /// running, and whether the drain holds.
     ///
-    /// A warm-pool member and a stopped, quarantined or failed-cleanup row
-    /// are what the drain doesn't drive. For any other, a running suspend or
-    /// publication is the stage whatever else the row reads, then a refused
-    /// suspend, then the hold: a held sandbox is held
+    /// A failed cleanup or a retained filesystem that may be the only copy
+    /// takes precedence over running work. A pending suspend publication
+    /// waits for the drain's own suspend if it is running, otherwise for
+    /// recovery. The drain leaves pool members, stopped and quarantined
+    /// sandboxes to others. For remaining rows a running suspend or
+    /// publication takes precedence over a refused suspend, then the hold:
+    /// a held sandbox is held
     /// whatever its pin's upload does, and that upload is driven meanwhile,
     /// as it is for a VM whose suspend is refused, since no suspend of the
     /// drain's replaces the pin. A VM the drain suspends doesn't upload its
