@@ -356,6 +356,12 @@ pub(super) async fn nodeless_candidates(
             (false, None) => head(NODELESS_ROLLING_FIRST),
         }
     };
-    let (inf, p) = q.fetch_one((&mut *tx).into_sqlx()).await?;
+    let (inf, mut p) = q.fetch_one((&mut *tx).into_sqlx()).await?;
+    if sel.is_none() && h.canary && !is_templates {
+        match after {
+            Some(cur) => p.sort_by_key(|&id| (id <= cur, id)),
+            None => p.sort(),
+        }
+    }
     Ok(pack(inf, p, lim))
 }

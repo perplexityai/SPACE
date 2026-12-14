@@ -157,7 +157,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                      OR (rec.starting_rec AND (s.id IS NULL OR (s.managed_by = $2 AND (s.lifecycle = ANY($28)
                          OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))) AS nodeless
              ) ts
-             WHERE (NOT $24 OR pw.started OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
+             WHERE (NOT $24 OR ((pw.started OR pw.last_error IS NOT NULL) AND (pw.last_error IS NULL OR NOT starts_with(pw.last_error, $11))))
                AND (ts.nodeless OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {node_evidence} AND COALESCE(ifn.items, 0) < cg.max_in_flight_per_node AND NOT (o.node_id = ANY($14))))
                AND (((rec.settled_rec OR rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))
                    OR (s.id IS NOT NULL AND s.managed_by = $2 AND s.lifecycle = ANY($3) AND (

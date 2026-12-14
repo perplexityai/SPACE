@@ -140,6 +140,40 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
         reset_all(pool, cid).await?;
 
+        // retry_failed clears `started` on ordinary failures so untouched subjects can lease,
+        // while preserving `started` on failed items carrying a progress receipt.
+        let l_fail = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_fail[0],
+                &ItemOutcome::Failed(ItemError::new("boom"))
+            )
+            .await?
+        );
+        pause_campaign(&db, cid, &PhaseChange::default()).await?;
+        resume_campaign(&db, cid, &PhaseChange::default(), true).await?;
+        assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
+        reset_all(pool, cid).await?;
+        if kind != K::SandboxMemoryDrops {
+            let l_pmf = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+            let mut tx = pool.begin().await?;
+            assert!(mark_leased_partial_move(&mut *tx, &l_pmf[0]).await?);
+            tx.commit().await?;
+            assert!(
+                finish_item(
+                    pool,
+                    &l_pmf[0],
+                    &ItemOutcome::Failed(ItemError::new("partial"))
+                )
+                .await?
+            );
+            pause_campaign(&db, cid, &PhaseChange::default()).await?;
+            resume_campaign(&db, cid, &PhaseChange::default(), true).await?;
+            assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
+            reset_all(pool, cid).await?;
+        }
+
         let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         sqlx::query(sql!("UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"))
             .bind(cid)

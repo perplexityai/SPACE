@@ -53,7 +53,7 @@ pub(crate) const PENDING_NODELESS_FIRST: &str = sql!(
          JOIN LATERAL (SELECT 1 FROM runtime_upgrade_items i WHERE i.campaign_id = oac.id AND i.phase = $4 AND i.subject_id = pw.subject_id AND i.subject_kind = $2 AND i.lease_expires_at > clock_timestamp() LIMIT 1) held ON TRUE),
      window_summary AS (
          SELECT EXISTS (SELECT 1 FROM campaign_gate) AS gate_open, COALESCE((SELECT cg.remaining_cluster_slots FROM campaign_gate cg), 0)::bigint AS remaining_cluster_slots,
-                count(*)::bigint AS probed_count, (array_agg(pw.subject_id))[count(*)] AS last_probed FROM pending_window pw),
+                count(*)::bigint AS probed_count, (array_agg(pw.subject_id ORDER BY pw.subject_id DESC))[1] AS last_probed FROM pending_window pw),
      available_subjects AS (SELECT pw.subject_id, pw.has_partial_move FROM pending_window pw WHERE NOT EXISTS (SELECT 1 FROM held_subjects hs WHERE hs.subject_id = pw.subject_id))
      SELECT ws.gate_open, ws.remaining_cluster_slots, ws.probed_count, ws.last_probed, av.subject_id, COALESCE(av.has_partial_move, false) AS has_partial_move
      FROM window_summary ws LEFT JOIN available_subjects av ON TRUE"
@@ -84,7 +84,7 @@ pub(crate) const PENDING_NODELESS_AFTER: &str = sql!(
          JOIN LATERAL (SELECT 1 FROM runtime_upgrade_items i WHERE i.campaign_id = oac.id AND i.phase = $4 AND i.subject_id = pw.subject_id AND i.subject_kind = $2 AND i.lease_expires_at > clock_timestamp() LIMIT 1) held ON TRUE),
      window_summary AS (
          SELECT EXISTS (SELECT 1 FROM campaign_gate) AS gate_open, COALESCE((SELECT cg.remaining_cluster_slots FROM campaign_gate cg), 0)::bigint AS remaining_cluster_slots,
-                count(*)::bigint AS probed_count, (array_agg(pw.subject_id))[count(*)] AS last_probed FROM pending_window pw),
+                count(*)::bigint AS probed_count, (array_agg(pw.subject_id ORDER BY pw.subject_id DESC))[1] AS last_probed FROM pending_window pw),
      available_subjects AS (SELECT pw.subject_id, pw.has_partial_move FROM pending_window pw WHERE NOT EXISTS (SELECT 1 FROM held_subjects hs WHERE hs.subject_id = pw.subject_id))
      SELECT ws.gate_open, ws.remaining_cluster_slots, ws.probed_count, ws.last_probed, av.subject_id, COALESCE(av.has_partial_move, false) AS has_partial_move
      FROM window_summary ws LEFT JOIN available_subjects av ON TRUE"

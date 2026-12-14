@@ -493,14 +493,24 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     let t_k8s = insert_sandbox(pool, k8s, Stopped, Some(node_a)).await?;
     let t_space = insert_sandbox(pool, SubstrateKind::Space, Stopped, Some(node_a)).await?;
     let t_space_settled = insert_sandbox(pool, SubstrateKind::Space, Stopped, Some(node_a)).await?;
+    let t_unstarted = insert_sandbox(pool, k8s, Started, Some(node_a)).await?;
+    sqlx::query(set_env)
+        .bind(t_unstarted)
+        .bind(&env1)
+        .execute(pool)
+        .await?;
     insert_pending(
         &store_db,
         campaign,
         Sbx,
-        &[t_k8s, t_space, t_space_settled],
+        &[t_k8s, t_space, t_space_settled, t_unstarted],
         MAX_ATTEMPTS,
     )
     .await?;
+    let u1 = lease_1(t_unstarted).await;
+    assert!(finish_item(pool, &u1, &retry("")).await?);
+    let u2 = lease_1(t_unstarted).await;
+    assert!(finish_item(pool, &u2, &ItemOutcome::Release(ItemError::new("busy"))).await?);
     let cleanup = format!(
         "{}err",
         crate::sandboxes::TARGET_START_FAILED_CLEANUP_PREFIX
@@ -523,7 +533,7 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
         cross.contains(&(t_k8s, true))
             && cross
                 .iter()
-                .all(|i| i.0 != t_space && i.0 != t_space_settled)
+                .all(|i| i.0 != t_space && i.0 != t_space_settled && i.0 != t_unstarted)
     );
     pause_campaign(&store_db, campaign, &PhaseChange::default()).await?;
     assert!(!started_q(&[], None, 10).await?.gate_open);
