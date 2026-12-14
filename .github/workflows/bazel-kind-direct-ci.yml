@@ -163,6 +163,8 @@ jobs:
           '
 
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
 
       - name: Run Bazel-native Kind Direct systemtest
         env:

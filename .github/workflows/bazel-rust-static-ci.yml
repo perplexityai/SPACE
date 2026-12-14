@@ -46,7 +46,11 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rustfmt-build.profile.gz --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+          # `service_test` wrappers (`itest-wrapper`) do not provide CrateInfo for
+          # rustfmt/clippy aspects; skipping them avoids loading @rules_itest,
+          # Go/nogo, and compiling gazelle go_repository_tools on Rust lint lanes.
+          bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rustfmt-build.profile.gz --config=ci --config=rustfmt \
+            --build_tag_filters=-itest-wrapper //crates/... //scripts:env_contract_generator
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-format-test.profile.gz --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract --test_output=errors \
             //crates/... //scripts/... //shim:env_contract_generated_test
       - name: Upload Bazel profiles
@@ -85,7 +89,11 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
+          # `service_test` wrappers (`itest-wrapper`) do not provide CrateInfo for
+          # rustfmt/clippy aspects; skipping them avoids loading @rules_itest,
+          # Go/nogo, and compiling gazelle go_repository_tools on Rust lint lanes.
           bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-clippy-build.profile.gz --config=ci --config=clippy \
+            --build_tag_filters=-itest-wrapper \
             //crates/... //scripts:env_contract_generator \
             //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \

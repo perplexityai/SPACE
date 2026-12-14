@@ -577,6 +577,10 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     if merged_env_inherit:
         service_kwargs["env_inherit"] = merged_env_inherit
 
+    service_tags = list(tags)
+    if "itest-wrapper" not in service_tags:
+        service_tags.append("itest-wrapper")
+
     _service_test(
         name = name,
         test = ":" + wrapper_name,
@@ -584,7 +588,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         data = service_data,
         args = ["$(rlocationpath :" + raw_name + ")"] + user_args,
         env = _prefix_manifest_dir(itest_env),
-        tags = tags,
+        tags = service_tags,
         **service_kwargs
     )
 
