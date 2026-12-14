@@ -15,9 +15,9 @@
 //!
 //! The seal is in one of three states: unsealed, sealed under a generation, or
 //! unknown, when the startup read failed. The unread row may seal a node
-//! already reported drained, so VM activations and seal-dependent writers
-//! get a retryable `Unavailable` ([`ACTIVATION_SEAL_UNREADABLE_MARKER`]).
-//! Drain-compatible work can still finish. [`ActivationSeal::recover`] retries
+//! already reported drained, so only work allowed on a sealed node can
+//! proceed. Other writers and VM activations get a retryable `Unavailable`
+//! ([`ACTIVATION_SEAL_UNREADABLE_MARKER`]). [`ActivationSeal::recover`] retries
 //! the read with bounded backoff, off the async runtime and without the
 //! state lock, so admissions are refused, not blocked, meanwhile. It
 //! then publishes what it read under the state lock, only while the seal is
@@ -103,8 +103,7 @@ pub(crate) enum SealRefusal {
         activation: &'static str,
         sandbox_id: String,
     },
-    /// A writer whose rule depends on the unreadable seal, not an unreadable
-    /// sandbox row. Retry once the seal is known.
+    /// A writer not known to be safe under seal. Retry once the seal is known.
     #[error(
         "{}; refusing the {work} of sandbox {sandbox_id}",
         ACTIVATION_SEAL_UNREADABLE_MARKER
@@ -128,12 +127,10 @@ pub(crate) enum SealRefusal {
         generation: u64,
     },
     /// Another node-local writer, `work` naming it, on a node sealed under
-    /// `generation`: a producer for a sandbox without a VM, or the idle
-    /// auto-stop, each of which would leave the sandbox without a VM there.
-    /// Refused here until the undrain.
+    /// `generation`: a producer for a sandbox without a VM, an idle auto-stop,
+    /// or a first materialization.
     #[error(
-        "{} (generation {generation}); refusing the {work} of sandbox {sandbox_id}, which \
-         would leave it without a VM",
+        "{} (generation {generation}); refusing the {work} of sandbox {sandbox_id}",
         ACTIVATIONS_SEALED_MARKER
     )]
     Writer {

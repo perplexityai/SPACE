@@ -30,8 +30,11 @@ pub mod wake_signals {
     /// Each refusal comes before the step it refuses changes anything, and
     /// the node refuses the same work until the drain is cancelled.
     ///
+    /// - A first materialization on this node: a fresh Create or a restore
+    ///   with no local sandbox row, including a runtime upgrade's stage.
+    ///   This applies even when the request won't launch a VM.
     /// - A VM activation (a cold boot, a restore from a snapshot, or a
-    ///   resume), or a runtime upgrade's stage or fence of a sandbox that has
+    ///   resume), or a runtime upgrade's fence of a sandbox that has
     ///   no VM on the node and isn't stopped: the same work lands on another
     ///   node once the drain has made the sandbox durable, so a caller
     ///   answers it as retryable.

@@ -3,6 +3,7 @@ use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::*;
 use crate::service::tests::service_tests::service_with_runtime_probe;
+use crate::service::write_gate::{UnlockedWriter, WriteAdmission};
 use crate::state::SandboxStatus;
 
 /// The reclamation fences wait rather than discarding a finished transfer.
@@ -436,7 +437,7 @@ fn insert_restoring_row(conn: &crate::db::Connection, sandbox_id: &str) {
 
 /// A `restoring` row as the cross-node restore inserts it, staging
 /// `operation`.
-fn insert_remote_restoring_row(
+pub(in crate::service) fn insert_remote_restoring_row(
     conn: &crate::db::Connection,
     sandbox_id: &str,
     operation: &crate::restore_operation::RemoteRestoreOperation,
@@ -1816,9 +1817,17 @@ fn generation(value: i64) -> pplx_space_sandbox_model::ExecutionGeneration {
     pplx_space_sandbox_model::ExecutionGeneration::new(value).unwrap()
 }
 
+fn first_materialization(service: &SandboxManagerService, id: &str) -> WriteAdmission {
+    service
+        .write_gate
+        .admit(id, UnlockedWriter::FirstMaterialization)
+        .unwrap()
+}
+
 /// A staging path that `remote_restore_metadata_staging_dir` never produces, so
 /// scope cleanup refuses it before any volume-manager or node-manager call.
-const UNOWNED_STAGING_DIR: &str = "/space/cache/restore-staging/not-owned-by-this-scope";
+pub(in crate::service) const UNOWNED_STAGING_DIR: &str =
+    "/space/cache/restore-staging/not-owned-by-this-scope";
 
 /// Persist the row an interrupted remote restore leaves behind: `restoring`,
 /// remote origin, metadata staging, no runtime fields and no artifact.
@@ -1905,6 +1914,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: None,
                 activation_attempt_id: None,
+                first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
@@ -1929,6 +1939,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 storage_uri: Some("not a storage uri"),
                 execution_generation: None,
                 activation_attempt_id: None,
+                first_materialization: Some(&first_materialization(&service, &valid_id)),
                 recovery: None,
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
@@ -2068,6 +2079,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
+                first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
@@ -2106,6 +2118,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
             storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
             execution_generation: Some(generation(7)),
             activation_attempt_id: Some(attempt(1)),
+            first_materialization: Some(&first_materialization(&service, &sandbox_id)),
             recovery: None,
             restore_artifact_as_new: None,
             target: CrossNodeRestoreTarget::SuspendedCheckpoint,
@@ -2285,6 +2298,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
+                first_materialization: Some(&first_materialization(&service, &sandbox_id)),
                 recovery: None,
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,

@@ -49,7 +49,7 @@ use super::validation::{
     TemplateRuntimeDefaults, optional_positive_or_default,
     reject_incompatible_template_spaced_compatibility,
 };
-use super::write_gate::{DrainCompatible, UnlockedWriter};
+use super::write_gate::{DrainCompatible, UnlockedWriter, WriteAdmission};
 use super::{
     CACHE_DIR, DEFAULT_BLOCKING_READY_TIMEOUT_SECS, RUN_DIR, RouteStreamEpochIdentity,
     SandboxManagerService,
@@ -1064,12 +1064,13 @@ impl SandboxManagerService {
         }))
     }
 
-    /// The caller holds first-materialization admission for a missing row.
-    /// An artifact retry with an existing Restoring row needs no new admission.
+    /// Without a first-materialization admission an artifact retry can only
+    /// resume the row it finds under the staging lock.
     async fn materialize_missing_checkpoint_restore(
         &self,
         sandbox_id: &str,
         ctx: &mut StartSandboxContext,
+        first_materialization: Option<&WriteAdmission>,
     ) -> Result<StartSandboxLookup, Status> {
         // Even without a URI in the request, resolve the latest ready backup from
         // cluster-api: run_cross_node_restore with a None URI performs the
@@ -1109,6 +1110,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                first_materialization,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
                 target: ctx.restore_target,
@@ -1387,16 +1389,20 @@ impl SandboxManagerService {
                 // Counted until the stage returns: it adopts the row only
                 // once it has pulled the metadata, so until then a drain has
                 // no row to find.
-                let _stage = self
+                let stage = self
                     .write_gate
                     .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
-                self.materialize_missing_checkpoint_restore(&sandbox_id, &mut start_ctx)
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.start.runtime_upgrade_stage",
-                        sandbox_id = %sandbox_id
-                    ))
-                    .await
-                    .map(drop)
+                self.materialize_missing_checkpoint_restore(
+                    &sandbox_id,
+                    &mut start_ctx,
+                    Some(&stage),
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.start.runtime_upgrade_stage",
+                    sandbox_id = %sandbox_id
+                ))
+                .await
+                .map(drop)
             }
         }
     }
@@ -1419,6 +1425,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
                 target: ctx.restore_target,
@@ -2061,7 +2068,7 @@ impl SandboxManagerService {
         // Count a first pull through the request, even for a stopped target
         // that never launches. A retry of an adopted Restoring row below
         // already keeps drain pending and must be able to settle under seal.
-        let (mut start_lookup, _materialization) = match start_target {
+        let (mut start_lookup, materialization) = match start_target {
             StartSandboxTarget::Local(start_lookup) => (*start_lookup, None),
             StartSandboxTarget::MissingCheckpointRestore {
                 sandbox_id: restore_sandbox_id,
@@ -2070,7 +2077,11 @@ impl SandboxManagerService {
                     .write_gate
                     .admit(&restore_sandbox_id, UnlockedWriter::FirstMaterialization)?;
                 let lookup = self
-                    .materialize_missing_checkpoint_restore(&restore_sandbox_id, &mut start_ctx)
+                    .materialize_missing_checkpoint_restore(
+                        &restore_sandbox_id,
+                        &mut start_ctx,
+                        Some(&stage),
+                    )
                     .instrument(tracing::info_span!(
                         "sbxmgr.start.cross_node_restore",
                         sandbox_id = %restore_sandbox_id
@@ -2088,7 +2099,11 @@ impl SandboxManagerService {
         if interrupted_restore_action == InterruptedRestoreAction::RematerializeArtifact {
             let restore_sandbox_id = start_lookup.sandbox.id.clone();
             start_lookup = self
-                .materialize_missing_checkpoint_restore(&restore_sandbox_id, &mut start_ctx)
+                .materialize_missing_checkpoint_restore(
+                    &restore_sandbox_id,
+                    &mut start_ctx,
+                    materialization.as_ref(),
+                )
                 .instrument(tracing::info_span!(
                     "sbxmgr.start.cross_node_restore_retry",
                     sandbox_id = %restore_sandbox_id

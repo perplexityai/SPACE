@@ -34,8 +34,9 @@
 //! an artifact producer in flight until it ends, which keeps a drain pending.
 //!
 //! A restart can follow the last clean drain report. Until the seal reads,
-//! refuse every writer whose rule depends on it, without consulting the
-//! sandbox's row. Always-admitted work reads neither the seal nor the row.
+//! admit only what a sealed node would admit. A row-dependent rule needs
+//! positive evidence from the row; always-admitted work reads neither the
+//! seal nor the row.
 
 use std::sync::Arc;
 
@@ -293,18 +294,19 @@ pub(crate) enum Reader {
     Test,
 }
 
-/// What the seal does to a class of writer.
+/// What the seal does to a class of writer. An unknown seal applies the
+/// same restrictions as a sealed node, but refusals are retryable here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SealRule {
     /// Always admitted; neither the seal nor the row is read.
     Admit,
-    /// Refused, as [`Refused`] says, while the node is known sealed and the
+    /// Refused, as [`Refused`] says, while the node is sealed and the
     /// sandbox has no VM.
     RefuseSealedWithoutVm(Refused),
-    /// Refused while the node is known sealed and the sandbox has no VM and
+    /// Refused while the node is sealed and the sandbox has no VM and
     /// isn't stopped.
     RefuseSealedWithoutVmUnlessStopped(Refused),
-    /// Refused while the node is known sealed; the row isn't read.
+    /// Refused while the node is sealed; the row isn't read.
     RefuseSealed(Refused),
 }
 
@@ -376,7 +378,7 @@ impl NodeWriter {
     }
 }
 
-/// What a rule reads of a sandbox's row, and only on a node known sealed.
+/// What a rule reads of a sandbox's row when the seal is sealed or unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Residency {
     /// `started` or `paused`, no cleanup owning the row.
@@ -398,9 +400,9 @@ impl Residency {
 }
 
 /// `writer`'s admission for `sandbox_id` on the seal as `reading` stands,
-/// reading the sandbox's row through `residency` only when the node is
-/// known sealed and the rule needs it: whether it counts in flight, or its
-/// refusal. A row that can't be read refuses it as retryable.
+/// reading the sandbox's row through `residency` only when the rule needs
+/// it. An unreadable seal takes precedence over an unreadable row so the
+/// caller knows to retry here while the seal recovers.
 fn decide(
     writer: NodeWriter,
     sandbox_id: &str,
@@ -409,39 +411,37 @@ fn decide(
 ) -> Result<bool, SealRefusal> {
     let generation = match reading {
         SealReading::Unsealed => return Ok(writer.counted()),
-        SealReading::Sealed { generation } => generation,
-        SealReading::Unknown => {
-            let refused = match writer.rule() {
-                SealRule::Admit => return Ok(writer.counted()),
-                SealRule::RefuseSealed(refused)
-                | SealRule::RefuseSealedWithoutVm(refused)
-                | SealRule::RefuseSealedWithoutVmUnlessStopped(refused) => refused,
-            };
-            return Err(SealRefusal::WriterUnreadable {
-                work: refused.work(),
-                sandbox_id: sandbox_id.to_owned(),
-            });
-        }
+        SealReading::Sealed { generation } => Some(generation),
+        SealReading::Unknown => None,
     };
-    let refused = match writer.rule() {
+    let rule = writer.rule();
+    let refused = match rule {
         SealRule::Admit => return Ok(writer.counted()),
         SealRule::RefuseSealed(refused) => refused,
-        SealRule::RefuseSealedWithoutVm(refused) => match residency() {
+        SealRule::RefuseSealedWithoutVm(refused)
+        | SealRule::RefuseSealedWithoutVmUnlessStopped(refused) => match residency() {
             Ok(Residency::WithVm) => return Ok(writer.counted()),
-            Ok(Residency::Stopped | Residency::WithoutVm) => refused,
-            Err(error) => return Err(refused.row_unreadable(sandbox_id, error)),
-        },
-        SealRule::RefuseSealedWithoutVmUnlessStopped(refused) => match residency() {
-            Ok(Residency::WithVm | Residency::Stopped) => return Ok(writer.counted()),
-            Ok(Residency::WithoutVm) => refused,
-            Err(error) => return Err(refused.row_unreadable(sandbox_id, error)),
+            Ok(Residency::Stopped)
+                if matches!(rule, SealRule::RefuseSealedWithoutVmUnlessStopped(_)) =>
+            {
+                return Ok(writer.counted());
+            }
+            Err(error) if generation.is_some() => {
+                return Err(refused.row_unreadable(sandbox_id, error));
+            }
+            Ok(Residency::Stopped | Residency::WithoutVm) | Err(_) => refused,
         },
     };
-    Err(refused.sealed(sandbox_id, generation))
+    Err(match generation {
+        Some(generation) => refused.sealed(sandbox_id, generation),
+        None => SealRefusal::WriterUnreadable {
+            work: refused.work(),
+            sandbox_id: sandbox_id.to_owned(),
+        },
+    })
 }
 
-/// What deciding a writer reads: the seal, and the sandbox's row on a node
-/// known sealed.
+/// What deciding a writer reads: the seal and, when needed, the sandbox's row.
 #[derive(Clone)]
 struct Admission {
     seal: Arc<ActivationSeal>,
