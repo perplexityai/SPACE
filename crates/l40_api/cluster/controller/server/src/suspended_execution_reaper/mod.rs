@@ -131,8 +131,8 @@ pub struct ReconcilerConfig {
     /// Upper bound on candidates scanned (and therefore pods checked and
     /// rows retired) per tick.
     pub batch_size: u32,
-    /// When true (the default), candidates are classified and reported via
-    /// logs/metrics/events but nothing is written.
+    /// When true (the default), report candidates through logs and metrics
+    /// without writes or sandbox events.
     pub dry_run: bool,
 }
 
@@ -486,12 +486,15 @@ pub struct TickReport {
     pub pod_lingering: u32,
     pub pod_terminal_failed: u32,
     pub pod_unknown: u32,
+    /// Confirmed pod deletions, independent of the later retire transaction.
     pub terminal_deleted: u32,
     pub terminal_cleanup_skipped: u32,
     pub terminal_cleanup_skip_reasons: TerminalPodCleanupSkipCounts,
     /// Live transactions refused by the freshness or exact-pin check.
     pub snapshot_not_current: u32,
-    /// Committed retirements in live mode; scan and pod matches in dry-run.
+    /// Dry-run rows that passed the scan and pod checks, not the locked checks.
+    pub dry_run_candidates: u32,
+    /// Live retirements that committed.
     pub retired: u32,
     pub raced: u32,
 }
@@ -591,7 +594,6 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
             Mode::Live
         };
         for candidate in candidates {
-            let mut terminal_pod_deleted_by_reaper = false;
             match self.presence.check_pod(&candidate.pod_name).await {
                 PodPresenceStatus::Present => {
                     // A Running pod under a suspended lifecycle is either
@@ -618,7 +620,14 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                     {
                         TerminalPodCleanupOutcome::ReadyToRetire => {}
                         TerminalPodCleanupOutcome::DeletedAndReadyToRetire => {
-                            terminal_pod_deleted_by_reaper = true;
+                            report.terminal_deleted += 1;
+                            OutcomeEvent::suspended_execution_reap(
+                                ReapOutcome::DeletedTerminalPod,
+                                mode,
+                            )
+                            .sandbox_id(candidate.sandbox_id)
+                            .pod_name(&candidate.pod_name)
+                            .info();
                         }
                         TerminalPodCleanupOutcome::Skipped(reason) => {
                             OutcomeEvent::suspended_execution_reap(ReapOutcome::Skipped, mode)
@@ -667,14 +676,13 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
             }
 
             if self.config.dry_run {
-                OutcomeEvent::suspended_execution_reap(ReapOutcome::RetiredStaleExecution, mode)
+                report.dry_run_candidates += 1;
+                OutcomeEvent::suspended_execution_reap(ReapOutcome::DryRunCandidate, mode)
                     .sandbox_id(candidate.sandbox_id)
                     .pod_name(&candidate.pod_name)
                     .generation(candidate.generation)
                     .detail(format!("execution_state={}", candidate.execution_state))
                     .info();
-                emit_retire_event(&candidate, Some("dry_run"));
-                report.retired += 1;
                 continue;
             }
 
@@ -689,17 +697,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                     .generation(candidate.generation)
                     .detail(format!("execution_state={}", candidate.execution_state))
                     .info();
-                    emit_retire_event(&candidate, None);
-                    if terminal_pod_deleted_by_reaper {
-                        report.terminal_deleted += 1;
-                        OutcomeEvent::suspended_execution_reap(
-                            ReapOutcome::DeletedTerminalPod,
-                            mode,
-                        )
-                        .sandbox_id(candidate.sandbox_id)
-                        .pod_name(&candidate.pod_name)
-                        .info();
-                    }
+                    emit_retire_event(&candidate);
                     report.retired += 1;
                 }
                 Ok(RetireOutcome::SkippedSnapshotNotCurrent) => {
@@ -735,10 +733,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
     }
 }
 
-/// Emit the `execution_retired` sandbox event for one candidate. `result`
-/// is `Some("dry_run")` for observation-only sweeps, `None` for live
-/// retirements.
-fn emit_retire_event(candidate: &StaleExecutionCandidate, result: Option<&'static str>) {
+fn emit_retire_event(candidate: &StaleExecutionCandidate) {
     let mut details = SandboxEventDetails::default()
         .reason("stale_suspended_execution")
         .operation("suspended_execution_reap")
@@ -755,9 +750,6 @@ fn emit_retire_event(candidate: &StaleExecutionCandidate, result: Option<&'stati
     }
     if let Some(artifact_id) = candidate.current_local_artifact_id {
         details = details.local_artifact_id(artifact_id.to_string());
-    }
-    if let Some(result) = result {
-        details = details.result(result);
     }
     SandboxEvent::new(
         candidate.sandbox_id,

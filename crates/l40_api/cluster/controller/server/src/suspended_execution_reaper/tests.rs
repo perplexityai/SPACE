@@ -12,7 +12,7 @@
 //! - T6 `t6_list_error_yields_empty_report`
 //! - T7 `t7_cursor_advances_and_wraps_across_ticks`
 //! - T8 `t8_terminal_succeeded_pod_is_deleted_then_retired_live`
-//! - T9 `t9_terminal_deleted_requires_successful_retire`
+//! - T9 `t9_terminal_deletion_counts_even_when_retirement_is_refused`
 //! - T10 `t10_terminal_succeeded_pod_is_verified_but_not_deleted_in_dry_run`
 //! - T11 `t11_terminal_succeeded_cleanup_skip_blocks_retire`
 //! - T12 `t12_terminal_failed_pod_is_audit_only`
@@ -311,10 +311,14 @@ async fn t2_missing_pod_candidates_retired_live() {
 #[tokio::test(flavor = "current_thread")]
 async fn t3_dry_run_counts_but_never_writes() {
     let sink = FakeSink::new(Some(SandboxId::new()));
-    sink.push_page(Some(vec![candidate("pod-a")]));
-    let mut reconciler = Reconciler::new(test_config(true), FakePresence::all_missing(), sink);
+    sink.push_page(Some(vec![candidate("pod-a"), candidate("pod-present")]));
+    let presence =
+        FakePresence::all_missing().with_status("pod-present", PodPresenceStatus::Present);
+    let mut reconciler = Reconciler::new(test_config(true), presence, sink);
     let report = reconciler.tick().await;
-    assert_eq!(report.retired, 1);
+    assert_eq!(report.scanned, 2);
+    assert_eq!(report.retired, 0);
+    assert_eq!(report.dry_run_candidates, 1);
     assert!(
         reconciler.sink.retire_calls().is_empty(),
         "dry-run must never call retire_stale_execution"
@@ -415,21 +419,27 @@ async fn t8_terminal_succeeded_pod_is_deleted_then_retired_live() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn t9_terminal_deleted_requires_successful_retire() {
-    let sink = FakeSink::new(Some(SandboxId::new()));
-    let terminal = candidate("pod-terminal");
-    sink.push_page(Some(vec![terminal.clone()]));
-    sink.set_retire_outcome(RetireOutcome::SkippedRaced);
-    let presence = FakePresence::all_missing()
-        .with_status("pod-terminal", PodPresenceStatus::TerminalSucceeded);
+async fn t9_terminal_deletion_counts_even_when_retirement_is_refused() {
+    for (outcome, raced, snapshot_not_current) in [
+        (RetireOutcome::SkippedRaced, 1, 0),
+        (RetireOutcome::SkippedSnapshotNotCurrent, 0, 1),
+    ] {
+        let sink = FakeSink::new(Some(SandboxId::new()));
+        let terminal = candidate("pod-terminal");
+        sink.push_page(Some(vec![terminal.clone()]));
+        sink.set_retire_outcome(outcome);
+        let presence = FakePresence::all_missing()
+            .with_status("pod-terminal", PodPresenceStatus::TerminalSucceeded);
 
-    let mut reconciler = Reconciler::new(test_config(false), presence, sink);
-    let report = reconciler.tick().await;
+        let mut reconciler = Reconciler::new(test_config(false), presence, sink);
+        let report = reconciler.tick().await;
 
-    assert_eq!(report.terminal_deleted, 0);
-    assert_eq!(report.raced, 1);
-    assert_eq!(report.retired, 0);
-    assert_eq!(reconciler.sink.retire_calls(), vec![terminal]);
+        assert_eq!(report.terminal_deleted, 1, "{outcome:?}");
+        assert_eq!(report.raced, raced);
+        assert_eq!(report.snapshot_not_current, snapshot_not_current);
+        assert_eq!(report.retired, 0);
+        assert_eq!(reconciler.sink.retire_calls(), vec![terminal]);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -444,7 +454,8 @@ async fn t10_terminal_succeeded_pod_is_verified_but_not_deleted_in_dry_run() {
     let report = reconciler.tick().await;
 
     assert_eq!(report.terminal_deleted, 0);
-    assert_eq!(report.retired, 1);
+    assert_eq!(report.retired, 0);
+    assert_eq!(report.dry_run_candidates, 1);
     assert!(reconciler.sink.retire_calls().is_empty());
     assert_eq!(
         reconciler.presence.terminal_cleanup_calls(),

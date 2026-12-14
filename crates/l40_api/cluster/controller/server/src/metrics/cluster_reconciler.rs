@@ -27,6 +27,9 @@
 //!   never disagree. `outcome:gave_up_*` and `to_lifecycle:failed` are two
 //!   equivalent ways to ask "what did the platform give up on?".
 //!
+//! The suspended-execution reaper reports a dry-run observation rather
+//! than predicting a state change. See [`ReapOutcome`].
+//!
 //! Every [`OutcomeEvent`] emission produces BOTH one
 //! `cluster_reconciler.outcome` counter increment and exactly one tracing
 //! event with `target: "cluster_reconciler"` carrying the same tag values
@@ -465,21 +468,28 @@ impl LostStartedOutcome {
 /// (`loop:suspended_execution_reaper, sweep:main`). No lifecycle transition:
 /// the sandbox stays `suspended`; this loop retires the stale execution row
 /// and placement bookkeeping. `from_lifecycle` is always `suspended`.
+///
+/// During rollout or rollback, count only `retired_stale_execution` with
+/// `mode:live` as a commit. Older controllers use that outcome with
+/// `mode:dry_run` for `dry_run_candidate` and report `deleted_terminal_pod`
+/// only when retirement commits, so mixed deletion counts are a lower bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapOutcome {
-    /// The stale execution row was retired and placement cleared.
+    /// Passed the scan and pod checks in dry-run; no transaction was attempted.
+    DryRunCandidate,
+    /// The stale execution retirement and placement cleanup committed.
     RetiredStaleExecution,
-    /// A terminal `Succeeded` carrier pod was deleted and confirmed absent
-    /// before the retire (emitted alongside the same row's
-    /// `retired_stale_execution`).
+    /// The reaper deleted a terminal pod and confirmed its absence before
+    /// attempting retirement. Both outcomes can refer to the same candidate.
     DeletedTerminalPod,
-    /// Left alone this tick; `reason` carries the guard that refused.
+    /// The execution was not retired; `reason` carries the guard that refused.
     Skipped,
 }
 
 impl ReapOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::DryRunCandidate => "dry_run_candidate",
             Self::RetiredStaleExecution => "retired_stale_execution",
             Self::DeletedTerminalPod => "deleted_terminal_pod",
             Self::Skipped => OUTCOME_SKIPPED,
