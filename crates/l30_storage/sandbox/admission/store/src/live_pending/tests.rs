@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "06eee2e3a8d2f1375f9239b38d09becb68ec26be";
+const SCRIPT_SHA1: &str = "95174955dd6e46a277f0866d447e9613f0e1be66";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -930,6 +930,128 @@ async fn releasing_second_owner_keeps_first_owners_memory_weight() -> TestResult
         )
         .await?,
         ReserveVerdict::RefusedMemory
+    );
+    Ok(())
+}
+
+/// When count and memory resolve to different scopes, each scope must be
+/// evaluated at its own read cutoff so a reservation expiring between the count
+/// read and the memory read is not re-included in `mem_pending` and does not
+/// trigger a spurious `Retry`.
+#[tokio::test]
+async fn separate_memory_scope_uses_its_own_cutoff() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, _) = isolated(&url)?;
+    let alpha = id("alpha");
+    let count_ids = CountedIds::AllExcept(vec![id("listed")]);
+    let mem_ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let timing = PendingTiming {
+        ttl: Duration::from_secs(10),
+        grace: Duration::from_secs(60),
+    };
+
+    // Reserve a 3072 MiB pending entry for `alpha` expiring around `now + 10s`.
+    let expiring = SandboxId::new();
+    let initial = set.read_with_memory(&mem_ids).await?;
+    let base_secs: f64 = initial.cutoff.parse()?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &mem_ids,
+            &initial,
+            &member(expiring, "expiring-owner"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 3072,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            timing,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Count read cutoff is BEFORE `expiring`'s expiry (so `expiring` is live
+    // there), while the separate memory read cutoff is AFTER `expiring`'s
+    // expiry (so `expiring` is absent from `mem_read.members`). Both cutoffs
+    // are within `grace`.
+    let count_read = PendingRead {
+        cutoff: format!("{:.6}", base_secs - 5.0),
+        members: HashSet::from([expiring]),
+        memory_mib: HashMap::new(),
+    };
+    let mem_read = PendingRead {
+        cutoff: format!("{:.6}", base_secs + 15.0),
+        members: HashSet::new(),
+        memory_mib: HashMap::new(),
+    };
+
+    // With separate cutoffs, `mem_pending` uses `mem_read.cutoff` and does not
+    // resurrect `expiring`, so 2048 visible + 2048 incoming == 4096 admits.
+    // Reusing `count_read.cutoff` for the memory scope would resurrect `expiring`
+    // and return `Retry`.
+    assert_eq!(
+        set.reserve_with_memory(
+            &count_ids,
+            &count_read,
+            &member(SandboxId::new(), "incoming"),
+            Some(5),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 2048,
+                incoming_mib: 2048,
+                fallback_mib: 1024,
+                scope: Some(MemoryCapScope {
+                    ids: &mem_ids,
+                    read: &mem_read,
+                }),
+            }),
+            timing,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // A stale memory cutoff must still be rejected even when the count cutoff
+    // is fresh.
+    let stale_mem_read = PendingRead {
+        cutoff: "1.000000".into(),
+        members: HashSet::new(),
+        memory_mib: HashMap::new(),
+    };
+    let fresh_count_read = set.read(&count_ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &count_ids,
+            &fresh_count_read,
+            &member(SandboxId::new(), "stale-check"),
+            Some(5),
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 4096,
+                visible_mib: 0,
+                incoming_mib: 1024,
+                fallback_mib: 1024,
+                scope: Some(MemoryCapScope {
+                    ids: &mem_ids,
+                    read: &stale_mem_read,
+                }),
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Stale
     );
     Ok(())
 }

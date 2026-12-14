@@ -217,11 +217,11 @@ if op == 'reserve' then
   -- visible count, ttl, grace, the sandboxes the read returned (','-joined),
   -- optional memory_cap_mib (0 = unset), visible_memory_mib,
   -- incoming_memory_mib, fallback_memory_mib, and optional separate memory
-  -- scope mem_mode, mem_listed, mem_read (when count and memory use different
-  -- client buckets).
+  -- scope mem_mode, mem_listed, mem_read, mem_cutoff (when count and memory
+  -- use different client buckets).
   -- Returns { verdict, total }: 'admitted', 'renewed', 'refused',
   -- 'refused_memory', 'retry' (the read missed members that would decide a
-  -- refusal) or 'stale' (the cutoff is older than the grace).
+  -- refusal) or 'stale' (a cutoff is older than the grace).
   local mode, listed = ARGV[2], split(ARGV[3])
   local cutoff = tonumber(ARGV[4])
   local client, sandbox, owner = ARGV[5], ARGV[6], ARGV[7]
@@ -233,7 +233,8 @@ if op == 'reserve' then
   local fallback_mem = tonumber(ARGV[16]) or 0
   local mem_mode = ARGV[17]
   local separate_mem_scope = mem_mode ~= nil and mem_mode ~= ''
-  if now - cutoff > grace then
+  local mem_cutoff = (separate_mem_scope and tonumber(ARGV[20])) or cutoff
+  if now - cutoff > grace or now - mem_cutoff > grace then
     return { 'stale', 0 }
   end
   prune(client, now - grace)
@@ -255,8 +256,8 @@ if op == 'reserve' then
   if memory_cap > 0 then
     if separate_mem_scope then
       mem_pending, mem_entries = pending_members(
-        selected_ids(mem_mode, split(ARGV[18]), cutoff),
-        cutoff,
+        selected_ids(mem_mode, split(ARGV[18]), mem_cutoff),
+        mem_cutoff,
         sandbox
       )
     end

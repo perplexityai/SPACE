@@ -291,15 +291,11 @@ impl LivePendingSet {
             .map(SandboxId::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let cutoff = memory
-            .and_then(|check| check.scope)
-            .map(|scope| earlier_cutoff(&read.cutoff, &scope.read.cutoff))
-            .unwrap_or(read.cutoff.as_str());
         let mut args = vec![
             "reserve".into(),
             mode.into(),
             listed,
-            cutoff.into(),
+            read.cutoff.clone(),
             member.client.as_str().into(),
             member.sandbox.to_string(),
             member.owner.into(),
@@ -326,6 +322,7 @@ impl LivePendingSet {
                 args.push(mem_mode.into());
                 args.push(mem_listed);
                 args.push(mem_read_members);
+                args.push(scope.read.cutoff.clone());
             }
         }
         let (verdict, _total): (String, i64) = self.invoke(args).await?;
@@ -445,12 +442,5 @@ impl PendingMembers for LivePendingSet {
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
         Box::pin(async move { Ok(self.swap_in_redis(member, to, timing).await?) })
-    }
-}
-
-fn earlier_cutoff<'a>(a: &'a str, b: &'a str) -> &'a str {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(ta), Ok(tb)) if tb < ta => b,
-        _ => a,
     }
 }
