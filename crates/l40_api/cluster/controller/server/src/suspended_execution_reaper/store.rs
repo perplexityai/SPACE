@@ -82,9 +82,10 @@ impl RetireSink for ExecutionDbStore {
     ///    check verified missing.
     /// 3. Invalidate open port-exposure observations (the node state they
     ///    described died with the pod).
-    /// 4. Recheck snapshot freshness. Any pin needs a durable full suspend
-    ///    backup captured by the execution retired in step 2, or all steps
-    ///    roll back.
+    /// 4. Recheck freshness. Any pin needs a durable full suspend backup
+    ///    matching step 2's generation and the first-registration cutoff,
+    ///    or the transaction rolls back. Neither check dates the capture
+    ///    to a specific suspend.
     /// 5. Mark the sandbox unplaced, preserving the wake-affinity pin:
     ///    `target_node_id` is backfilled from `active_node_id` when unset
     ///    so `COALESCE(target_node_id, active_node_id)` is unchanged.
