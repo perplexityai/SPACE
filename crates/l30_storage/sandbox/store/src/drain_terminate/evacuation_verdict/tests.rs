@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::restore_source::{SuspendRestoreSnapshot, suspend_restore_storage_uri};
+use crate::restore_source::{RestoreSourceMode, RestoreSourcePlacement, select_restore_source};
 
 /// Where the row is placed, relative to the draining node: its
 /// `active_node_id` and its `target_node_id` ([`Home::nodes`]).
@@ -151,7 +151,9 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         active_node_id,
         target_node_id,
         runs_on_named_other_node: cell.runs_elsewhere,
-        reported_restorable: cell.reported_durable,
+        pin_agrees_with_history: true,
+        unordered: false,
+        newer_upload: false,
         reported_after_placement: cell.after_placement,
         fresh_pick: cell.wake_selects.then(reported_pick),
         retry_pick: cell.wake_selects.then(reported_pick),
@@ -440,8 +442,8 @@ fn each_hold_reason() {
                 Some(reported_pick()),
             ),
             format!(
-                "a wake could load more than one capture taken at the same time, so it may \
-                 not restore the reported artifact {REPORTED}"
+                "different captures of the same rank registered at the same time; a wake's \
+                 tiebreaker cannot prove the reported artifact {REPORTED} safe to discard"
             ),
         ),
         (
@@ -879,8 +881,15 @@ async fn verdict(
 /// `lifecycle_changed_at` moved to now by the trigger, the placement clock
 /// left, the restore marker cleared), the claim rolled back.
 async fn wake_loads(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>, Option<String>)> {
-    let fresh =
-        suspend_restore_storage_uri(pool, id, SuspendRestoreSnapshot::PlacementFresh).await?;
+    let fresh = select_restore_source(
+        pool,
+        id,
+        RestoreSourceMode::PlacementFresh,
+        RestoreSourcePlacement::Any,
+    )
+    .await?
+    .selected()
+    .map(|source| source.storage_connection_string);
     let mut tx = pool.begin().await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'restoring', evacuation_restore_target = NULL
@@ -889,31 +898,23 @@ async fn wake_loads(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>,
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    let retry =
-        suspend_restore_storage_uri(&mut *tx, id, SuspendRestoreSnapshot::RestoreRetrySource)
-            .await?;
+    let retry = select_restore_source(
+        &mut *tx,
+        id,
+        RestoreSourceMode::Retry,
+        RestoreSourcePlacement::Any,
+    )
+    .await?
+    .selected()
+    .map(|source| source.storage_connection_string);
     tx.rollback().await?;
     Ok((fresh, retry))
 }
 
-/// A suspended row's reported artifact X is released exactly when both
-/// user-wake selectors, on the same rows, load X; each case reads the
-/// verdict and both selectors. The row is placed an hour ago and its pin
-/// varies (here, elsewhere, none). Released: X marked, newest, after the
-/// placement; X newest and unmarked; X with a newer failed retry of itself.
-/// Released only while pinned elsewhere, X ready beside the Y both
-/// selectors load ([`ReleaseReason::ReportedCopyDurable`]): a newer marked
-/// Y, and the evacuation-restore marker with a newer Y; pinned here or
-/// nowhere they hold. Held, naming X, wherever pinned: a marked Y older
-/// than X (the
-/// selectors disagree); X before the placement (neither loads it); a newer
-/// upload in flight (the retry selector loads nothing); X unknown to the
-/// catalog while a marked Y is ready, which the base verdict released; X
-/// behind an orphaned location; the evacuation-restore marker with X not
-/// the newest, and with a newer upload in flight (the retry selector loads
-/// nothing); X and another capture Y ready at exactly the same time,
-/// marked or not, where the real order can't say which a wake loads; X
-/// selected at a location the wake would refuse as no storage URI.
+/// Compare a sealed report to both production restore modes, including
+/// retries of the same bytes, pins, placement, and unorderable local copies.
+/// Only a row homed elsewhere with both copies proven can release a report
+/// the wake doesn't load, and not when only its pin makes that capture win.
 #[tokio::test(flavor = "current_thread")]
 async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -927,7 +928,12 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
     const NEWER: i64 = 300;
     let uri = |name: &str| format!("s3://test-bucket/verdict/{name}?region=us-east-1");
     for case in [
+        "an older generation uploads last",
         "X marked, newest",
+        "X pinned before placement",
+        "X pinned, newer upload in flight",
+        "X deleting",
+        "X without a location",
         "X unmarked, newest",
         "X with a newer failed retry of itself",
         "a newer marked Y",
@@ -953,10 +959,59 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
             let x = Uuid::now_v7();
             let y = Uuid::now_v7();
             let (released, loads) = match case {
-                "X marked, newest" => {
+                "an older generation uploads last" => {
+                    snapshot_at(pool, id, y, "ready", 1200, &uri("y-initial"), false).await?;
                     snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
-                    mark(pool, id, x).await?;
+                    snapshot_at(pool, id, y, "ready", NEWER, &uri("y"), false).await?;
+                    sqlx::query(sql!(
+                        "UPDATE snapshots
+                            SET generation = CASE WHEN local_artifact_id = $2 THEN 2 ELSE 1 END
+                          WHERE sandbox_id = $1"
+                    ))
+                    .bind(id)
+                    .bind(x)
+                    .execute(pool)
+                    .await?;
+                    if home == Some(node) {
+                        assert!(matches!(
+                            verdict(pool, node, id, y).await?,
+                            EvacuationVerdict::Holds(_)
+                        ));
+                    }
                     (true, (Some(uri("x")), Some(uri("x"))))
+                }
+                "X marked, newest"
+                | "X pinned before placement"
+                | "X pinned, newer upload in flight" => {
+                    let age = if case == "X pinned before placement" {
+                        BEFORE_PLACEMENT
+                    } else {
+                        AFTER_PLACEMENT
+                    };
+                    snapshot_at(pool, id, x, "ready", age, &uri("x"), false).await?;
+                    mark(pool, id, x).await?;
+                    let uploading = case == "X pinned, newer upload in flight";
+                    if uploading {
+                        snapshot_at(pool, id, y, "creating", NEWER, &uri("y"), false).await?;
+                    }
+                    (!uploading, (Some(uri("x")), Some(uri("x"))))
+                }
+                "X deleting" | "X without a location" => {
+                    let state = if case == "X deleting" {
+                        "deleting"
+                    } else {
+                        "ready"
+                    };
+                    let snap = full_snapshot(pool, id, x, state, AFTER_PLACEMENT).await?;
+                    if state == "ready" {
+                        sqlx::query(sql!(
+                            "DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1"
+                        ))
+                        .bind(snap)
+                        .execute(pool)
+                        .await?;
+                    }
+                    (false, (None, None))
                 }
                 "X unmarked, newest" => {
                     snapshot_at(pool, id, y, "ready", BEFORE_PLACEMENT, &uri("y"), false).await?;
@@ -979,7 +1034,7 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false).await?;
                     snapshot_at(pool, id, x, "ready", NEWER, &uri("x"), false).await?;
                     mark(pool, id, y).await?;
-                    (false, (Some(uri("y")), Some(uri("x"))))
+                    (false, (Some(uri("y")), Some(uri("y"))))
                 }
                 "X before the placement" => {
                     snapshot_at(pool, id, x, "ready", BEFORE_PLACEMENT, &uri("x"), false).await?;
@@ -1020,8 +1075,10 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     let ys = snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false)
                         .await?;
                     same_time(pool, ys, xs).await?;
-                    // The real order can't tell them apart: either may load.
-                    (false, (None, None))
+                    // The UUID tiebreak is deterministic, but does not prove
+                    // which of the two captures contains the last writes.
+                    let winner = if x > y { "x" } else { "y" };
+                    (false, (Some(uri(winner)), Some(uri(winner))))
                 }
                 "X marked, ready at the same time as an unmarked Y" => {
                     let xs = snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false)
@@ -1030,9 +1087,7 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                         .await?;
                     same_time(pool, ys, xs).await?;
                     mark(pool, id, x).await?;
-                    // The placement-fresh selector takes the marked X; the
-                    // retry window takes either.
-                    (false, (Some(uri("x")), None))
+                    (true, (Some(uri("x")), Some(uri("x"))))
                 }
                 "X selected, its location no storage URI" => {
                     snapshot_at(
@@ -1066,24 +1121,6 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     (false, (Some(uri("y")), Some(uri("y"))))
                 }
             };
-            if case.contains("at the same time") {
-                // The fixture is a real tie: the newest ready full snapshots
-                // of the sandbox are exactly X and Y, at one timestamp.
-                let mut newest: Vec<Uuid> = sqlx::query_scalar(sql!(
-                    "SELECT local_artifact_id FROM snapshots
-                      WHERE sandbox_id = $1 AND type = 'full' AND state = 'ready'
-                        AND timestamp = (SELECT MAX(timestamp) FROM snapshots
-                                          WHERE sandbox_id = $1 AND type = 'full'
-                                            AND state = 'ready')"
-                ))
-                .bind(id)
-                .fetch_all(pool)
-                .await?;
-                newest.sort();
-                let mut tied = vec![x, y];
-                tied.sort();
-                assert_eq!(newest, tied, "{case}: the fixture must tie X and Y");
-            }
             let copy_kept = home == Some(other)
                 && matches!(
                     case,
@@ -1092,6 +1129,20 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
             let base = case;
             let case = format!("{case}, home {home:?}");
             let answer = verdict(pool, node, id, x).await?;
+            if matches!(
+                base,
+                "X pinned before placement"
+                    | "X pinned, newer upload in flight"
+                    | "X deleting"
+                    | "X without a location"
+                    | "X selected, its location no storage URI"
+            ) {
+                assert_eq!(
+                    crate::durably_restorable(pool, id).await?,
+                    released,
+                    "{case}"
+                );
+            }
             match (released, copy_kept) {
                 (true, _) => assert_eq!(
                     answer,
@@ -1112,12 +1163,11 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                 assert!(reason.contains(&x.to_string()), "{case}: {reason}");
             }
             if base == "a marked Y older than X" {
-                // The placement-fresh selector loads Y and the retry window
-                // X: the mismatch names Y, then the listed copy's first gap.
+                // Both paths load Y. A pin alone doesn't supersede X.
                 let gap = if home == Some(node) {
                     "the row is still placed for this node"
                 } else if home.is_some() {
-                    "the wake's selectors would restore different captures"
+                    "the pin alone does not prove the reported copy superseded"
                 } else {
                     "the row has no home on another node"
                 };
@@ -1130,31 +1180,14 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     "{case}"
                 );
             }
-            let loaded = wake_loads(pool, id).await?;
-            if case.contains("at the same time") {
-                // A tie: the real selection returns one of the tied rows,
-                // which one unspecified; `None` in `loads` marks the
-                // selector that may return either.
-                for (got, want) in [(&loaded.0, &loads.0), (&loaded.1, &loads.1)] {
-                    match want {
-                        Some(want) => assert_eq!(got.as_ref(), Some(want), "{case}"),
-                        None => assert!(
-                            got.as_deref() == Some(uri("x").as_str())
-                                || got.as_deref() == Some(uri("y").as_str()),
-                            "{case}: {got:?}"
-                        ),
-                    }
-                }
-            } else {
-                assert_eq!(loaded, loads, "{case}");
-            }
+            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
             if base == "X selected, its location no storage URI" {
                 let EvacuationVerdict::Holds(reason) = &answer else {
                     panic!("{case}: {answer:?}");
                 };
                 assert!(reason.contains("isn't a storage URI"), "{case}: {reason}");
             }
-            if case.contains("at the same time") {
+            if base == "X and Y unmarked, ready at the same time" {
                 let EvacuationVerdict::Holds(reason) = &answer else {
                     panic!("{case}: {answer:?}");
                 };
@@ -1450,22 +1483,13 @@ async fn copy_kept_row(pool: &PgPool, home: Option<NodeId>) -> TestResult<(Sandb
 /// shape. Held, each for the reason the verdict gives first: X absent; X on
 /// another sandbox only; X not ready, failed, of a non-full kind or type;
 /// X only behind an orphaned or a malformed location; Y tied with another
-/// capture; Y without artifact identity; Y of a non-full kind; the
-/// selectors on different captures; Y at a location a wake refuses; no Y at
+/// capture; Y without artifact identity; Y of a non-full kind;
+/// Y winning only by pin; Y at a location a wake refuses; no Y at
 /// all; either pointer on the draining node (a failed wake's revert leaves
 /// its target there); no home; a home with no Kubernetes mapping, even with
 /// an execution history naming another node; a home under the draining
 /// node's name; a draining node with no name; an active execution, stale,
 /// unbound or on a third node.
-///
-/// Not built, as the real selectors can't reach it: both selectors on one
-/// capture at different locations without a tie (one location per snapshot,
-/// `idx_snapshot_storage_locations_snapshot_id_unique`, and both take their
-/// newest candidate, so a second snapshot of the capture at another location
-/// is either newer for both or tied), and an agreed Y not newer than a
-/// ready X (the retry window admits every ready full snapshot at or after
-/// the placement clock and takes the newest, so X loses to Y only by being
-/// older or before the clock). The verdict compares no timestamp either way.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -1495,7 +1519,7 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
         "Y tied",
         "Y without artifact identity",
         "Y of a non-full kind",
-        "the selectors on different captures",
+        "Y wins only by pin",
         "Y at a location a wake refuses",
         "no Y",
         "target on the draining node",
@@ -1641,8 +1665,7 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
                 Err("is a storage URI a wake accepts")
             }
             "Y tied" => {
-                // Unmarked, Y and Z ready at one timestamp: neither selector
-                // can say which a wake loads.
+                // The deterministic winner doesn't prove supersession.
                 sqlx::query(sql!(
                     "UPDATE sandboxes SET current_local_artifact_id = NULL,
                             current_local_artifact_kind = NULL,
@@ -1696,12 +1719,9 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
                     "no artifact identity"
                 })
             }
-            "the selectors on different captures" => {
-                // The placement-fresh selector takes the marked Y; the
-                // retry window takes the newer unmarked W.
+            "Y wins only by pin" => {
                 snapshot_at(pool, id, Uuid::now_v7(), "ready", NEWER, &uri("w"), false).await?;
-                loads = Some((Some(uri("y")), Some(uri("w"))));
-                Err("different captures")
+                Err("pin alone")
             }
             "Y at a location a wake refuses" => {
                 sqlx::query(sql!(
