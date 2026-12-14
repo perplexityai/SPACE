@@ -60,6 +60,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Build Gateway traffic binaries
         shell: bash
         run: |
@@ -141,6 +143,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Install privileged btrfs test host dependencies
         shell: bash
         run: |
