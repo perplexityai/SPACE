@@ -13,9 +13,9 @@
 # Non-default feature configurations, each pinned to the one package whose
 # dependency boundary it proves. Additional to the workspace suite in
 # run_test_checks, never a narrowing of it: that suite stays workspace-wide and
-# selector-free. Concretely, this re-runs the crate's own tests under a second
-# feature set, picks up the ones gated on `cfg(not(feature = "eppo"))` that exist
-# only there, and then asserts dependency-graph properties that no amount of
+# selector-free. Concretely, this re-runs the crate's own tests under additional
+# feature sets, picks up the feature-gated tests that exist only under those
+# configurations, and then asserts dependency-graph properties that no amount of
 # compiling or testing can establish. Deliberately uncounted: the exact split
 # has already drifted twice as tests were added on either side, and a number
 # here has nothing enforcing it.

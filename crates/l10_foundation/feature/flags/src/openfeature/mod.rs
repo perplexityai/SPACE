@@ -4,7 +4,7 @@
 //! This module is vendor-neutral twice over. SPACE's own evaluation surface
 //! names no vendor, and OpenFeature's provider SPI names no backend, so
 //! installing this adapter buys every backend with an OpenFeature provider
-//! rather than one. [`flagd`] is the reference backend and the one an OSS
+//! rather than one. `flagd` is the reference backend and the one an OSS
 //! deployment is expected to run; nothing here depends on it.
 //!
 //! ```no_run
