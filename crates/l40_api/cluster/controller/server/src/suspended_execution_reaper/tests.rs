@@ -775,9 +775,10 @@ mod postgres_backed {
             .await?;
         }
         if spec.durable_suspend_snapshot {
-            let (snapshot_id, location_id, _) = insert_snapshot(
+            let (snapshot_id, location_id) = insert_snapshot(
                 pool,
                 spec.sandbox_id,
+                LocalArtifactId::new(),
                 ArtifactOrigin::Suspend,
                 spec.lifecycle_age_secs.saturating_sub(60),
                 spec.snapshot_state,
@@ -813,6 +814,7 @@ mod postgres_backed {
             insert_snapshot(
                 pool,
                 spec.sandbox_id,
+                LocalArtifactId::new(),
                 ArtifactOrigin::Stop,
                 spec.lifecycle_age_secs.saturating_sub(90),
                 SnapshotState::Ready,
@@ -823,18 +825,18 @@ mod postgres_backed {
         Ok(())
     }
 
-    /// Register a full snapshot of a fresh artifact with its storage
-    /// location, taken `snapshot_age_secs` ago.
+    /// Register one full backup attempt and its storage location, dating
+    /// the registration `snapshot_age_secs` ago.
     async fn insert_snapshot(
         pool: &PgPool,
         sandbox_id: SandboxId,
+        artifact_id: LocalArtifactId,
         artifact_origin: ArtifactOrigin,
         snapshot_age_secs: i64,
         state: SnapshotState,
         generation: Option<ExecutionGeneration>,
-    ) -> TestResult<(SnapshotId, Uuid, LocalArtifactId)> {
+    ) -> TestResult<(SnapshotId, Uuid)> {
         let snapshot_id = SnapshotId::new();
-        let artifact_id = LocalArtifactId::new();
         let snapshot = NewSnapshot::new(
             snapshot_id,
             sandbox_id,
@@ -863,7 +865,7 @@ mod postgres_backed {
             pplx_space_snapshot_test_fixtures::DbTime::seconds_ago(snapshot_age_secs),
         )
         .await?;
-        Ok((snapshot_id, location_id, artifact_id))
+        Ok((snapshot_id, location_id))
     }
 
     /// The execution `spec` seeded, at its generation.
@@ -1167,33 +1169,63 @@ mod postgres_backed {
     /// vouch for an unavailable, mismatched or prior-cycle pin.
     #[tokio::test(flavor = "current_thread")]
     async fn r7_unproven_pin_blocks_retirement() -> TestResult {
+        use ArtifactOrigin::{Stop, Suspend};
+        use SnapshotState::{Creating, Deleting, Failed, Ready};
+
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
         let node_id = NodeId::new();
         let store = ExecutionDbStore::new(db.pool.clone());
-        for (state, origin, offset, orphaned) in [
-            (SnapshotState::Creating, ArtifactOrigin::Suspend, 30, false),
-            (SnapshotState::Deleting, ArtifactOrigin::Suspend, 30, false),
-            (SnapshotState::Ready, ArtifactOrigin::Suspend, 30, true),
-            (SnapshotState::Ready, ArtifactOrigin::Stop, 30, false),
-            (SnapshotState::Ready, ArtifactOrigin::Suspend, -30, false),
+        let previous = ExecutionGeneration::new(1)?;
+        let current = ExecutionGeneration::new(2)?;
+        // Attempts share the pin's identity. Offsets are seconds from suspend.
+        for (attempts, origin, orphaned, generation) in [
+            (&[][..], Suspend, false, Some(current)),
+            (&[(Creating, 30)], Suspend, false, Some(current)),
+            (&[(Deleting, 30)], Suspend, false, Some(current)),
+            (&[(Ready, 30)], Suspend, true, Some(current)),
+            (&[(Ready, 30)], Stop, false, Some(current)),
+            (&[(Ready, -30)], Suspend, false, Some(current)),
+            (&[(Failed, -30), (Ready, 30)], Suspend, false, Some(current)),
+            // First registration after the cutoff does not date the capture.
+            // Seed catalog state here, not the backup RPC's admission policy.
+            (&[(Ready, 30)], Suspend, false, None),
+            (&[(Ready, 30)], Suspend, false, Some(previous)),
         ] {
             let id = SandboxId::new();
-            let spec = StaleSandboxSpec::stale(id, node_id);
+            let spec = StaleSandboxSpec {
+                generation: current.get(),
+                durable_suspend_snapshot: false,
+                ..StaleSandboxSpec::stale(id, node_id)
+            };
             insert_stale_sandbox(&db.pool, &spec).await?;
-            let observed = candidate_for(&spec);
-            let (snapshot, location, pin) = insert_snapshot(
+            insert_snapshot(
                 &db.pool,
                 id,
-                origin,
-                spec.lifecycle_age_secs - offset,
-                state,
-                None,
+                LocalArtifactId::new(),
+                Suspend,
+                spec.lifecycle_age_secs - 60,
+                Ready,
+                Some(current),
             )
             .await?;
-            if orphaned {
-                assert!(orphan_fork_copy_location(&db.pool, snapshot, location).await?);
+            let observed = candidate_for(&spec);
+            let pin = LocalArtifactId::new();
+            for &(state, offset) in attempts {
+                let (snapshot, location) = insert_snapshot(
+                    &db.pool,
+                    id,
+                    pin,
+                    origin,
+                    spec.lifecycle_age_secs - offset,
+                    state,
+                    generation,
+                )
+                .await?;
+                if orphaned {
+                    assert!(orphan_fork_copy_location(&db.pool, snapshot, location).await?);
+                }
             }
             // The pin can change between the scan and the locked recheck.
             set_current_local_artifact(
@@ -1206,18 +1238,24 @@ mod postgres_backed {
             assert_eq!(
                 store.retire_stale_execution(&observed).await?,
                 RetireOutcome::SkippedSnapshotNotCurrent,
-                "{state:?} {origin:?} at suspend + {offset}s, orphaned={orphaned}"
+                "{attempts:?} {origin:?}, orphaned={orphaned}, generation={generation:?}"
             );
             assert!(execution(&db.pool, &spec).await?.active);
             let row = sandbox_store::get(&db.pool, id).await?.expect("sandbox");
+            assert_eq!(row.placement, "on_node");
             assert_eq!(row.active_node_id, Some(node_id));
             assert_eq!(row.current_local_artifact_id, Some(pin));
+            assert_eq!(row.current_local_artifact_kind.as_deref(), Some("full"));
+            assert_eq!(
+                row.current_local_artifact_origin.as_deref(),
+                Some("suspend")
+            );
         }
         Ok(())
     }
 
     /// A later registration would win by both generation and timestamp if
-    /// cleanup erased the operator's choice.
+    /// cleanup erased the choice recorded by the restore pin store.
     #[tokio::test(flavor = "current_thread")]
     async fn r12_retirement_preserves_the_pinned_restore_source() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
@@ -1231,9 +1269,11 @@ mod postgres_backed {
         };
         insert_stale_sandbox(&db.pool, &spec).await?;
         aged::placement_changed_ago(&db.pool, id, Duration::from_hours(4)).await?;
-        let (a, _, pin) = insert_snapshot(
+        let pin = LocalArtifactId::new();
+        let (a, _) = insert_snapshot(
             &db.pool,
             id,
+            pin,
             ArtifactOrigin::Suspend,
             spec.lifecycle_age_secs - 60,
             SnapshotState::Ready,
@@ -1251,9 +1291,10 @@ mod postgres_backed {
             )
             .await?
         );
-        let (b, _, _) = insert_snapshot(
+        let (b, _) = insert_snapshot(
             &db.pool,
             id,
+            LocalArtifactId::new(),
             ArtifactOrigin::Suspend,
             spec.lifecycle_age_secs - 90,
             SnapshotState::Ready,
