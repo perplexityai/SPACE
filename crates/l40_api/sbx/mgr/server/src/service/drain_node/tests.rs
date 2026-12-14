@@ -21,9 +21,11 @@ const FULL_ARTIFACT: &str = "01939e3e-9001-7000-8000-000000000001";
 const DISK_ARTIFACT: &str = "01939e3e-9002-7000-8000-000000000001";
 
 fn row(id: &str, lifecycle: impl Into<SandboxStatus>) -> DrainRow {
+    let lifecycle = lifecycle.into();
     DrainRow {
         sandbox_id: id.to_owned(),
-        lifecycle: lifecycle.into(),
+        lifecycle,
+        erase_safety: crate::db::sandbox_erase_safety(lifecycle, None, None),
         pool_member: false,
         pin: None,
         suspend_refusal: None,
@@ -229,8 +231,8 @@ fn every_lifecycle_plans_as_the_drain_table_says() {
         assert_eq!(subject_actions, expect_actions, "{state}: actions");
 
         // A warm-pool member in this status waits for its eviction while it
-        // may still hold a VM, and a failed cleanup waits as a resident's
-        // does.
+        // may still hold a VM, except that a failed cleanup or unpublished
+        // suspend waits as a resident's does.
         let member = DrainRow {
             pool_member: true,
             ..row("subject", status)
@@ -248,6 +250,8 @@ fn every_lifecycle_plans_as_the_drain_table_says() {
             waits(&member_plan),
             if cleanup_failed {
                 expect(&[("subject", "settle:cleanup_failed")])
+            } else if status.is_unowned(S::Suspending) {
+                expect(&[("subject", "settle:suspending")])
             } else if holds_vm {
                 expect(&[("subject", "warm_pool_eviction")])
             } else {
@@ -2308,12 +2312,13 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
 /// A row that changes between the drain's read and its artifact lock is
 /// demoted: read again under the lock, a suspended row that took a snapshot
 /// whose backup hasn't completed, and a failed row that gained an artifact
-/// without one, are pending, not finished. A row that didn't change stays
-/// finished.
+/// without one, are pending, not finished. So is a failed row whose only
+/// change is that it now needs its filesystem. An unchanged row stays finished.
 #[tokio::test]
 async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let conn = crate::db::test_conn();
     insert_finished_rows(&conn);
+    let retained = insert_in_status(&conn, SandboxState::Failed.into());
     let service = SandboxManagerService::for_test(conn);
     let read = |service: &SandboxManagerService| service.read_plan_reads().unwrap();
     let unchanged = read(&service);
@@ -2328,7 +2333,9 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let mut demoted = plan(&stale.rows, &stale.inputs);
     {
         let db = service.db.lock().unwrap();
-        // Each row takes a snapshot whose backup hasn't completed.
+        crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure(
+            &db, &retained,
+        );
         let late = pplx_space_snapshot_model::LocalArtifactId::new().to_string();
         insert_named_artifact(&db, "sbx-a", &late, "late-a", "/tmp/a-late", false);
         insert_named_artifact(&db, "sbx-f", NAMED_ARTIFACT, "late", "/tmp/f", false);
@@ -2346,6 +2353,7 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     assert_eq!(
         pending,
         [
+            (retained.as_str(), "recheck".to_owned(), why.to_owned()),
             ("sbx-a", "recheck".to_owned(), why.to_owned()),
             ("sbx-f", "recheck".to_owned(), why.to_owned()),
         ]
@@ -2429,6 +2437,90 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
         .finish_drain(7, &first, DrainScans::default(), work_of(&service))
         .await;
     assert!(finished(&report), "{report:?}");
+}
+
+/// The row accounts for the cache directory, not a snapshot written before
+/// its publication failed. A durable pin doesn't cover that snapshot either.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tracked_cache_must_account_for_its_snapshots(#[values(false, true)] unreadable: bool) {
+    use crate::proto::DrainPendingReason;
+    use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as Page;
+    use pplx_space_rpc_contracts::drain_node_signals::*;
+
+    let conn = crate::db::test_conn();
+    let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+    insert_suspended_row(&conn, &id, FULL_ARTIFACT, true);
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = orphan_inventory(Page {
+        orphaned_cache_dirs: vec![format!("/cache/{id}")],
+        complete: true,
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..Page::default()
+    });
+    let mut options = SandboxManagerServiceOptions::for_test_in(dir.path());
+    options.node_manager = inventory.connector();
+    let service = SandboxManagerService::new_with_options(conn, options);
+    let snapshots = service.cache_root().join(&id).join("snapshots");
+    let name = "f-manual-20260101T000000Z";
+    let snapshot = snapshots.join(name);
+    if unreadable {
+        std::fs::create_dir_all(snapshots.parent().unwrap()).unwrap();
+        std::fs::write(&snapshots, b"not a directory").unwrap();
+    } else {
+        std::fs::create_dir_all(&snapshot).unwrap();
+        for file in ["memory", "vmstate"] {
+            std::fs::write(snapshot.join(file), b"state").unwrap();
+        }
+    }
+
+    let preview = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await;
+    let drain = || service.drain_node(drain_request(7, EVACUATE));
+    let report = drained(drain().await.unwrap(), 7);
+    assert_eq!(
+        kinds(&report.pending),
+        [kind(&id, WireWait::External, false)],
+        "{report:?}; {preview:?}"
+    );
+    assert_eq!(
+        report.pending[0].reason_code(),
+        DrainPendingReason::RecheckRequired
+    );
+    assert!(report.evacuated.is_empty() && report.blocked.is_empty());
+    if unreadable {
+        let error = preview.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            error
+                .metadata()
+                .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            PREVIEW_NODE_READ_FAILED
+        );
+    } else {
+        let preview = preview.unwrap().into_inner();
+        assert!(preview.full_evidence.unwrap().findings.is_empty());
+        assert_eq!(preview.report.unwrap(), report);
+        insert_named_artifact(
+            &service.db.lock().unwrap(),
+            &id,
+            NAMED_ARTIFACT,
+            name,
+            snapshot.to_str().unwrap(),
+            true,
+        );
+        let confirmed = drained(drain().await.unwrap(), 7);
+        assert!(
+            finished(&confirmed) && confirmed.evacuated.len() == 1,
+            "{confirmed:?}"
+        );
+    }
 }
 
 /// Failures are kept under the generation they happened in: a later drain
@@ -4742,6 +4834,16 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
         } else if may_hold_vm(status) {
             expected.push(pending(&member, WireWait::External, running));
         }
+    }
+    // Unlike an ordinary failed row, this one retains the only filesystem
+    // after a failed suspend, even with no VM or artifact left to upload.
+    for pool in [None, Some("seed")] {
+        let retained = insert_in_status(&conn, S::Failed.into());
+        crate::db::set_pool_template(&conn, &retained, pool).unwrap();
+        crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure(
+            &conn, &retained,
+        );
+        expected.push(pending(&retained, WireWait::External, false));
     }
     let encrypted = pplx_space_sandbox_model::SandboxId::new().to_string();
     insert_encrypted_sandbox(&conn, &encrypted, S::Stopped);
