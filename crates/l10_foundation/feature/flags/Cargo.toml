@@ -17,18 +17,22 @@ workspace = true
 # rather than broken. A tally owned by the providers could not have said that —
 # a provider-free deployment emits no provider telemetry by construction.
 [features]
-default = ["eppo"]
+default = ["openfeature"]
 eppo = ["dep:eppo"]
-# The OpenFeature adapter is vendor-neutral: it takes any OpenFeature provider.
-# `flagd` adds the reference backend on top and is the one an OSS deployment
-# turns on; enabling it alone is enough, it pulls `openfeature` with it.
+# The OpenFeature adapter is vendor-neutral: it takes any OpenFeature provider
+# and is enabled by default so custom service entrypoints can inject one without
+# linking a vendor SDK. `flagd` adds the reference backend on top; enabling it
+# alone is enough, it pulls `openfeature` with it.
 openfeature = [
     "dep:open-feature",
     "dep:tokio",
     "dep:thiserror",
+]
+flagd = [
+    "openfeature",
+    "dep:open-feature-flagd",
     "dep:pplx-space-env-vars",
 ]
-flagd = ["openfeature", "dep:open-feature-flagd"]
 
 [dependencies]
 eppo = { workspace = true, optional = true }

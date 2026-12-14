@@ -43,7 +43,32 @@ if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]]; then
   emit_fail_open "non-pull_request event (${GITHUB_EVENT_NAME:-unknown})"
 fi
 
-base_sha="${PR_BASE_SHA:-}"
+base_sha=""
+diff_range=""
+base_parent=""
+head_parent=""
+extra_parents=""
+if read -r base_parent head_parent extra_parents < <(git show -s --format=%P HEAD 2>/dev/null || true); then
+  if [[ -n "${base_parent}" && -n "${head_parent}" && -z "${extra_parents}" ]]; then
+    use_synthetic_base="true"
+    if [[ -n "${PR_HEAD_SHA:-}" ]]; then
+      resolved_pr_head="$(git rev-parse --verify "${PR_HEAD_SHA}^{commit}" 2>/dev/null || true)"
+      if [[ -z "${resolved_pr_head}" || "${head_parent}" != "${resolved_pr_head}" ]]; then
+        use_synthetic_base="false"
+      fi
+    fi
+    if [[ "${use_synthetic_base}" == "true" ]]; then
+      base_sha="${base_parent}"
+      diff_range="${base_sha}..HEAD"
+    fi
+  fi
+fi
+
+if [[ -z "${base_sha}" ]]; then
+  base_sha="${PR_BASE_SHA:-}"
+  diff_range="${base_sha}...HEAD"
+fi
+
 if [[ -z "${base_sha}" ]]; then
   emit_fail_open "missing pull_request base SHA"
 fi
@@ -52,7 +77,7 @@ if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
   emit_fail_open "base commit ${base_sha} unavailable in local git history"
 fi
 
-if ! diff_output="$(git diff --no-renames --name-only "${base_sha}...HEAD" 2>/dev/null)"; then
+if ! diff_output="$(git diff --no-renames --name-only "${diff_range}" 2>/dev/null)"; then
   emit_fail_open "git diff against ${base_sha} failed"
 fi
 
