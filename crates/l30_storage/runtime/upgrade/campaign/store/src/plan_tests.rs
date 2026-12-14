@@ -184,15 +184,16 @@ async fn explain_slice(
             !tree.contains("Seq Scan on runtime_upgrade_items"),
             "{lbl} ({mode}):{tree}"
         );
+        let is_tgt = lbl.contains("_pending_target ");
         if *can {
-            let ok_idx = if lbl.starts_with("templates canary") {
+            let ok_idx = if lbl.starts_with("templates canary") || is_tgt {
                 tree.contains("idx_runtime_upgrade_items_started_canary")
             } else {
                 uses_ordered_started_canary_index(&tree)
             };
             assert!(ok_idx, "{lbl} ({mode}):{tree}");
         }
-        let ok = rows > 0.0 && rows <= *max_r && (!*can || rep <= MAX_CANARY_REP);
+        let ok = rows > 0.0 && rows <= *max_r && (!*can || is_tgt || rep <= MAX_CANARY_REP);
         assert!(ok, "{lbl} ({mode}): rows={rows}/{max_r} rep={rep}:{tree}");
         out.push(Measured(lbl, mode, p.blocks_touched(), tree));
     }
@@ -232,13 +233,13 @@ fn cases(fx: &Fixture) -> Vec<Case> {
     );
     let tt = "uuid, text, text[], text, text, text, text, text, text, text, text, text, \
               text, uuid[], text[], text, text, text, bigint, text, text, text, text";
-    let t_pfx = |lcs: &str| {
+    let t_pfx = |cid: CampaignId, lcs: &str| {
         format!(
             "'{}', '{}', {lcs}, 'stopped', 'disk', 'stop', 'disk', 'sandbox', 'pending', 'ready', \
              '{u_p}', 'in_flight', 'completed', ARRAY[]::uuid[], ARRAY['canary','rolling'], \
              'canary', 'done', 'failed', {lim}, '{TARGET_START_SETTLED}', \
              '{TARGET_START_SETTLED_PREFIX}', '{TARGET_STARTING}', '{TARGET_STARTING_PREFIX}'",
-            rs.0.0,
+            cid.0,
             SubstrateKind::Kubernetes.as_str(),
         )
     };
@@ -262,14 +263,18 @@ fn cases(fx: &Fixture) -> Vec<Case> {
         (r5, "", TEMPLATES_CANARY_FIRST, TEMPLATES_CANARY_AFTER),
         (tt, tg_tl, spt, spt),
         (tt, tg_tl, spt, spt),
+        (tt, tg_tl, spt, spt),
+        (tt, tg_tl, spt, spt),
     ];
     let a0 = format!("'{}', '{p}', {lim}, '{inf}', 32", rt_id.0);
     let a1 = format!("'{}', '{p}', {lim}, '{inf}', 32", rs.0.0);
     let a2 = format!("'{}', '{p}', {lim}, '{inf}', 1", ct_id.0);
     let a3 = format!("'{}', '{p}', {lim}, '{inf}', 1", cs.0.0);
     let a4 = format!("'{}', '{p}', {lim}, '{inf}', 1", ct_tpl_id.0);
-    let a5 = t_pfx("ARRAY['stopped','started','paused']");
-    let a6 = t_pfx("ARRAY['stopped']");
+    let a5 = t_pfx(rs.0, "ARRAY['stopped','started','paused']");
+    let a6 = t_pfx(rs.0, "ARRAY['stopped']");
+    let a7 = t_pfx(cs.0, "ARRAY['stopped','started','paused']");
+    let a8 = t_pfx(cs.0, "ARRAY['stopped']");
     let arg_f = [
         (&a0, "", false, MAX_BOUNDED_ROWS),
         (&a1, &*nbr_tl, false, MAX_BOUNDED_ROWS),
@@ -278,6 +283,8 @@ fn cases(fx: &Fixture) -> Vec<Case> {
         (&a4, "", true, MAX_BOUNDED_ROWS),
         (&a5, &*st_tl, false, MAX_TARGET_ROWS),
         (&a6, &*sp_tl, false, MAX_TARGET_ROWS),
+        (&a7, &*st_tl, true, MAX_TARGET_ROWS),
+        (&a8, &*sp_tl, true, MAX_TARGET_ROWS),
     ];
     let specs = [
         ("nodeless rolling first page", 0, None),
@@ -297,6 +304,8 @@ fn cases(fx: &Fixture) -> Vec<Case> {
         ("started_pending_target target tail", 5, Some(rs.4)),
         ("stopped_pending_target first page", 6, None),
         ("stopped_pending_target target tail", 6, Some(rs.5)),
+        ("started_pending_target canary first page", 7, None),
+        ("stopped_pending_target canary first page", 8, None),
     ];
     specs
         .into_iter()
