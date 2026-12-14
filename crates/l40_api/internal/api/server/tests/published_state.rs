@@ -1848,6 +1848,8 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
             network_rx_bytes: None,
             disk_usage_bytes: None,
             auto_lifecycle_authority: None,
+            execution_generation: None,
+            pod_uid: None,
         }],
     )
     .await?;
@@ -2314,6 +2316,110 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     // A mismatched execution identity must not finalize: lifecycle stays
     // `suspending` and the execution stays owned (`active`).
     insta::assert_yaml_snapshot!(sandbox_execution_row(&db.pool, sandbox_id).await?);
+
+    let started_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, started_id, node_id, "started").await?;
+    insert_k8s_execution(&db.pool, started_id, 2, "running", Some("100.64.0.32")).await?;
+    for (generation, expected) in [(1, "started"), (2, "stopped")] {
+        let mut report = published_sandbox_state(started_id, "stopped");
+        report.execution_generation = Some(generation);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[report]).await?;
+        tx.commit().await?;
+        assert_eq!(sandbox_lifecycle(&db.pool, started_id).await?, expected);
+    }
+
+    let retired_stopping_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, retired_stopping_id, node_id, "stopping").await?;
+    let mut mixed_case_stop = published_sandbox_state(retired_stopping_id, " STOPPED ");
+    mixed_case_stop.execution_generation = Some(1);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[mixed_case_stop]).await?;
+    tx.commit().await?;
+    assert_eq!(
+        sandbox_lifecycle(&db.pool, retired_stopping_id).await?,
+        "stopped"
+    );
+
+    let quarantined_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, quarantined_id, node_id, "started").await?;
+    insert_k8s_execution(&db.pool, quarantined_id, 2, "running", Some("100.64.0.33")).await?;
+    let mut stale_quarantine = quarantined_sandbox_state(quarantined_id);
+    stale_quarantine.quarantine_reason_code =
+        Some(SandboxQuarantineReasonCode::PauseFailed.to_string());
+    stale_quarantine.execution_generation = Some(1);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[stale_quarantine]).await?;
+    tx.commit().await?;
+    assert_eq!(
+        sandbox_lifecycle(&db.pool, quarantined_id).await?,
+        "started"
+    );
+
+    let mut quarantined = quarantined_sandbox_state(quarantined_id);
+    quarantined.quarantine_reason_code = Some(SandboxQuarantineReasonCode::PauseFailed.to_string());
+    quarantined.execution_generation = Some(2);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[quarantined]).await?;
+    tx.commit().await?;
+    assert_eq!(
+        sandbox_lifecycle(&db.pool, quarantined_id).await?,
+        "quarantined"
+    );
+    for (generation, expected) in [(1, "quarantined"), (2, "started")] {
+        let mut report = published_sandbox_state(quarantined_id, "started");
+        report.execution_generation = Some(generation);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[report]).await?;
+        tx.commit().await?;
+        assert_eq!(sandbox_lifecycle(&db.pool, quarantined_id).await?, expected);
+    }
+
+    let retired_quarantine_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, retired_quarantine_id, node_id, "stopped").await?;
+    insert_k8s_execution(
+        &db.pool,
+        retired_quarantine_id,
+        1,
+        "running",
+        Some("100.64.0.34"),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'replaced', terminated_at = NOW()
+          WHERE sandbox_id = $1 AND generation = 1",
+    )
+    .bind(retired_quarantine_id)
+    .execute(&db.pool)
+    .await?;
+    insert_k8s_execution(
+        &db.pool,
+        retired_quarantine_id,
+        2,
+        "running",
+        Some("100.64.0.35"),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'stopped', terminated_at = NOW()
+          WHERE sandbox_id = $1 AND generation = 2",
+    )
+    .bind(retired_quarantine_id)
+    .execute(&db.pool)
+    .await?;
+    for (generation, expected) in [(1, "stopped"), (2, "quarantined")] {
+        let mut report = quarantined_sandbox_state(retired_quarantine_id);
+        report.execution_generation = Some(generation);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[report]).await?;
+        tx.commit().await?;
+        assert_eq!(
+            sandbox_lifecycle(&db.pool, retired_quarantine_id).await?,
+            expected
+        );
+    }
     Ok(())
 }
 

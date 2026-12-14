@@ -365,6 +365,8 @@ async fn insert_observed(
             network_rx_bytes: None,
             disk_usage_bytes: None,
             auto_lifecycle_authority: None,
+            execution_generation: None,
+            pod_uid: None,
         }],
     )
     .await?;

@@ -97,15 +97,37 @@ pub async fn mark_published_quarantined(
                  SET lifecycle = 'quarantined'
                  FROM jsonb_to_recordset($1::jsonb) AS input(
                      sandbox_id UUID,
-                     from_lifecycle TEXT
+                     from_lifecycle TEXT,
+                     execution_generation BIGINT,
+                     pod_uid TEXT
                  )
                  WHERE s.id = input.sandbox_id
                    AND s.active_node_id = $2
                    AND s.lifecycle = input.from_lifecycle
+                   AND NOT (
+                       s.managed_by = $3
+                       AND EXISTS (
+                           SELECT 1
+                             FROM (
+                                 SELECT e.generation, NULLIF(BTRIM(e.pod_uid), '') AS pod_uid
+                                   FROM sandbox_k8s_executions e
+                                  WHERE e.sandbox_id = s.id
+                                  ORDER BY e.active DESC, e.generation DESC
+                                  LIMIT 1
+                             ) latest
+                            WHERE (input.execution_generation IS NOT NULL AND latest.generation <> input.execution_generation)
+                               OR (
+                                   NULLIF(BTRIM(input.pod_uid), '') IS NOT NULL
+                                   AND latest.pod_uid IS NOT NULL
+                                   AND latest.pod_uid <> NULLIF(BTRIM(input.pod_uid), '')
+                               )
+                       )
+                   )
                  RETURNING s.id"
     ))
     .bind(Json(claimed))
     .bind(node_id)
+    .bind(SubstrateKind::Kubernetes)
     .fetch_all(executor.into_sqlx())
     .await?)
 }
@@ -1016,6 +1038,16 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                AND nfos.facet = $3
                AND nfos.element = removed_elements.element
          ),
+         cleared_guest_execution AS (
+             UPDATE node_facet_observed_status nfos
+                SET observed_payload = nfos.observed_payload - $6::TEXT,
+                    updated_at = NOW()
+               FROM removed
+              WHERE nfos.node_id = $1
+                AND nfos.facet = $5
+                AND nfos.element = removed.sandbox_id::TEXT
+                AND nfos.observed_payload ? $6::TEXT
+         ),
          deleted_conditions AS (
              DELETE FROM node_facet_conditions nfc
              USING removed_elements
@@ -1080,6 +1112,8 @@ where
     .bind(locked_candidate_ids)
     .bind(network_policy_facet)
     .bind(SubstrateKind::Space)
+    .bind(pplx_space_sandbox_teardown::observed_states::FACET_SANDBOX_INVENTORY)
+    .bind(pplx_space_sandbox_teardown::observed_states::SANDBOX_GUEST_EXECUTION_KEY)
     .execute(tx.into_sqlx())
     .await?;
     Ok(())

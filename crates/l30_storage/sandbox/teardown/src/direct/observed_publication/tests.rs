@@ -138,6 +138,15 @@ async fn degraded_observations_are_fenced_on_placement() -> TestDbResult<()> {
         stored(pool, rowless).await?,
         Some((placement.publisher, None, false))
     );
+    let rowless_observed_fresh: bool = sqlx::query_scalar(sql!(
+        "SELECT observed_at > NOW() - INTERVAL '1 minute' AND observed_at <= NOW()
+           FROM sandbox_observed_states
+          WHERE sandbox_id = $1"
+    ))
+    .bind(rowless)
+    .fetch_one(pool)
+    .await?;
+    assert!(rowless_observed_fresh);
     assert_eq!(stored(pool, placement.elsewhere).await?, None);
     assert_eq!(stored(pool, placement.routed_away).await?, None);
 
@@ -248,6 +257,8 @@ fn published(sandbox_id: SandboxId, status: &str) -> PublishedObservedState<'_> 
         network_rx_bytes: Some(2222),
         disk_usage_bytes: Some(4096),
         auto_lifecycle_authority: None,
+        execution_generation: None,
+        pod_uid: None,
     }
 }
 
@@ -345,5 +356,78 @@ async fn published_observations_write_only_what_changed_on_the_placed_node() -> 
     .fetch_one(pool)
     .await?;
     assert_eq!(disk_usage_bytes, Some(4096));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deleting_observations_clears_guest_execution_confirmation() -> TestDbResult<()> {
+    use crate::observed_states::{
+        FACET_SANDBOX_INVENTORY, SANDBOX_GUEST_EXECUTION_KEY, clear_failed_observation, delete,
+        delete_absent_on_node,
+    };
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let placement = placement(pool).await?;
+    let node_id = placement.publisher;
+    let sbx = placement.routed;
+
+    let guest_execution = async || -> TestDbResult<Option<serde_json::Value>> {
+        Ok(sqlx::query_scalar(sql!(
+            "SELECT observed_payload -> $3
+               FROM node_facet_observed_status
+              WHERE node_id = $1 AND facet = $2 AND element = $4"
+        ))
+        .bind(node_id)
+        .bind(FACET_SANDBOX_INVENTORY)
+        .bind(SANDBOX_GUEST_EXECUTION_KEY)
+        .bind(sbx.to_string())
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+    };
+
+    // Undegraded terminal publish records guest_execution confirmation.
+    publish(pool, node_id, &[published(sbx, "stopped")]).await?;
+    assert_eq!(
+        guest_execution().await?.and_then(|v| v
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)),
+        Some("stopped".to_owned())
+    );
+
+    // Explicit absence deletes the observation and clears its confirmation; a later
+    // degraded terminal status-only publish must not resurrect the old confirmation.
+    assert_eq!(delete_absent_on_node(pool, node_id, &[sbx]).await?, 1);
+    assert_eq!(stored(pool, sbx).await?, None);
+    assert_eq!(guest_execution().await?, None);
+    write_degraded_observed_states(pool, node_id, &[degraded(sbx, Some("stopped"))]).await?;
+    assert_eq!(
+        stored(pool, sbx).await?,
+        Some((node_id, Some("stopped".to_owned()), false))
+    );
+    assert_eq!(guest_execution().await?, None);
+
+    // Unconditional delete and clear_failed_observation also clear confirmation.
+    publish(pool, node_id, &[published(sbx, "stopped")]).await?;
+    assert!(guest_execution().await?.is_some());
+    delete(pool, sbx).await?;
+    assert_eq!(guest_execution().await?, None);
+
+    publish(
+        pool,
+        node_id,
+        &[PublishedObservedState {
+            pid: None,
+            ..published(sbx, "failed")
+        }],
+    )
+    .await?;
+    assert!(guest_execution().await?.is_some());
+    let mut tx = pool.begin().await?;
+    clear_failed_observation(&mut *tx, sbx).await?;
+    tx.commit().await?;
+    assert_eq!(guest_execution().await?, None);
     Ok(())
 }

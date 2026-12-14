@@ -5718,6 +5718,8 @@ async fn insert_connect_route_observed_state(
                     network_rx_bytes: None,
                     disk_usage_bytes: None,
                     auto_lifecycle_authority: None,
+                    execution_generation: None,
+                    pod_uid: None,
                 },
             ],
         )

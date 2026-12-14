@@ -472,6 +472,8 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
                 network_rx_bytes: None,
                 disk_usage_bytes: None,
                 auto_lifecycle_authority: None,
+                execution_generation: None,
+                pod_uid: None,
             },
         ],
     )
