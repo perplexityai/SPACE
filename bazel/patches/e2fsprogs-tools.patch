@@ -1,0 +1,398 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index af46cca..c21269b 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -257,6 +257,13 @@ write_file(
+         "  default-profile)",
+         "    \"${gawk}\" -f \"$4\" < \"$5\" > \"${output}\"",
+         "    ;;",
++        "  command-table)",
++        "    LC_ALL=C sed -f \"$4\" \"$7\" | LC_ALL=C \"${gawk}\" -f \"$5\" \"rootname=$6\" \"outfile=${output}\" -",
++        "    if grep -q '^#__ERROR_IN_FILE' \"${output}\"; then",
++        "      rm -f \"${output}\"",
++        "      exit 1",
++        "    fi",
++        "    ;;",
+         "  *)",
+         "    echo \"unknown generation mode: ${mode}\" >&2",
+         "    exit 2",
+@@ -346,6 +353,59 @@ e2fsprogs_generate(
+     runner = ":generate",
+ )
+ 
++e2fsprogs_generate(
++    name = "ss_err_h",
++    awk = "lib/et/et_h.awk",
++    input = "lib/ss/ss_err.et",
++    mode = "error-table",
++    out = "generated/lib/ss/ss_err.h",
++    output_function = "ss_err.h",
++    runner = ":generate",
++)
++
++e2fsprogs_generate(
++    name = "ss_err_c",
++    awk = "lib/et/et_c.awk",
++    input = "lib/ss/ss_err.et",
++    mode = "error-table",
++    out = "generated/lib/ss/ss_err.c",
++    output_function = "ss_err.c",
++    runner = ":generate",
++)
++
++e2fsprogs_generate(
++    name = "std_rqs_c",
++    awk = "lib/ss/ct_c.awk",
++    input = "lib/ss/std_rqs.ct",
++    mode = "command-table",
++    out = "generated/lib/ss/std_rqs.c",
++    rootname = "std_rqs",
++    runner = ":generate",
++    sed = "lib/ss/ct_c.sed",
++)
++
++e2fsprogs_generate(
++    name = "debug_cmds_c",
++    awk = "lib/ss/ct_c.awk",
++    input = "debugfs/debug_cmds.ct",
++    mode = "command-table",
++    out = "generated/debugfs/debug_cmds.c",
++    rootname = "debug_cmds",
++    runner = ":generate",
++    sed = "lib/ss/ct_c.sed",
++)
++
++e2fsprogs_generate(
++    name = "extent_cmds_c",
++    awk = "lib/ss/ct_c.awk",
++    input = "debugfs/extent_cmds.ct",
++    mode = "command-table",
++    out = "generated/debugfs/extent_cmds.c",
++    rootname = "extent_cmds",
++    runner = ":generate",
++    sed = "lib/ss/ct_c.sed",
++)
++
+ cc_library(
+     name = "headers",
+     hdrs = glob([
+@@ -361,6 +421,7 @@ cc_library(
+         ":blkid_types_h",
+         ":prof_err_h",
+         ":ext2_types_h",
++        ":ss_err_h",
+         ":uuid_h",
+         ":uuid_types_h",
+     ],
+@@ -369,6 +430,7 @@ cc_library(
+         "generated/lib",
+         "generated/lib/blkid",
+         "generated/lib/ext2fs",
++        "generated/lib/ss",
+         "generated/lib/support",
+         "generated/lib/uuid",
+         "lib",
+@@ -449,6 +511,7 @@ cc_library(
+         "lib/ext2fs/dir_iterate.c",
+         "lib/ext2fs/dirblock.c",
+         "lib/ext2fs/dirhash.c",
++        "lib/ext2fs/dupfs.c",
+         "lib/ext2fs/expanddir.c",
+         "lib/ext2fs/ext_attr.c",
+         "lib/ext2fs/extent.c",
+@@ -538,6 +601,58 @@ alias(
+     visibility = ["//visibility:public"],
+ )
+ 
++cc_library(
++    name = "ss",
++    srcs = [
++        ":ss_err_c",
++        ":std_rqs_c",
++        "lib/ss/data.c",
++        "lib/ss/error.c",
++        "lib/ss/execute_cmd.c",
++        "lib/ss/get_readline.c",
++        "lib/ss/help.c",
++        "lib/ss/invocation.c",
++        "lib/ss/list_rqs.c",
++        "lib/ss/listen.c",
++        "lib/ss/pager.c",
++        "lib/ss/parse.c",
++        "lib/ss/prompt.c",
++        "lib/ss/request_tbl.c",
++        "lib/ss/requests.c",
++    ],
++    copts = COMMON_COPTS,
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
++cc_library(
++    name = "debugfs_journal",
++    srcs = [
++        "debugfs/journal.c",
++        "e2fsck/recovery.c",
++        "e2fsck/revoke.c",
++    ],
++    hdrs = [
++        "debugfs/journal.h",
++        "e2fsck/e2fsck.h",
++        "e2fsck/jfs_user.h",
++    ],
++    copts = COMMON_COPTS + ["-DDEBUGFS"],
++    includes = [
++        "debugfs",
++        "e2fsck",
++    ],
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    deps = [
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
+ cc_binary(
+     name = "mkfs.ext4",
+     srcs = [
+@@ -575,6 +690,148 @@ copy_file(
+     visibility = ["//visibility:public"],
+ )
+ 
++cc_binary(
++    name = "e2fsck",
++    srcs = [
++        "e2fsck/badblocks.c",
++        "e2fsck/dirinfo.c",
++        "e2fsck/dx_dirinfo.c",
++        "e2fsck/e2fsck.c",
++        "e2fsck/e2fsck.h",
++        "e2fsck/ea_refcount.c",
++        "e2fsck/ehandler.c",
++        "e2fsck/encrypted_files.c",
++        "e2fsck/extents.c",
++        "e2fsck/jfs_user.h",
++        "e2fsck/journal.c",
++        "e2fsck/logfile.c",
++        "e2fsck/message.c",
++        "e2fsck/mtrace.h",
++        "e2fsck/pass1.c",
++        "e2fsck/pass1b.c",
++        "e2fsck/pass2.c",
++        "e2fsck/pass3.c",
++        "e2fsck/pass4.c",
++        "e2fsck/pass5.c",
++        "e2fsck/problem.c",
++        "e2fsck/problem.h",
++        "e2fsck/problemP.h",
++        "e2fsck/quota.c",
++        "e2fsck/readahead.c",
++        "e2fsck/recovery.c",
++        "e2fsck/region.c",
++        "e2fsck/rehash.c",
++        "e2fsck/revoke.c",
++        "e2fsck/sigcatcher.c",
++        "e2fsck/super.c",
++        "e2fsck/unix.c",
++        "e2fsck/util.c",
++    ],
++    copts = COMMON_COPTS,
++    includes = ["e2fsck"],
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
++cc_binary(
++    name = "resize2fs",
++    srcs = [
++        "resize/extent.c",
++        "resize/main.c",
++        "resize/online.c",
++        "resize/resize2fs.c",
++        "resize/resize2fs.h",
++        "resize/resource_track.c",
++        "resize/sim_progress.c",
++    ],
++    copts = COMMON_COPTS,
++    includes = ["resize"],
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
++cc_binary(
++    name = "dumpe2fs",
++    srcs = [
++        "misc/dumpe2fs.c",
++    ],
++    copts = COMMON_COPTS,
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
++cc_binary(
++    name = "tune2fs",
++    srcs = [
++        "misc/tune2fs.c",
++        "misc/util.c",
++    ],
++    copts = COMMON_COPTS,
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":debugfs_journal",
++        ":e2fsprogs_libs",
++        ":headers",
++    ],
++)
++
++cc_binary(
++    name = "debugfs",
++    srcs = [
++        ":debug_cmds_c",
++        ":extent_cmds_c",
++        "debugfs/debugfs.c",
++        "debugfs/debugfs.h",
++        "debugfs/do_journal.c",
++        "debugfs/do_orphan.c",
++        "debugfs/dump.c",
++        "debugfs/extent_inode.c",
++        "debugfs/filefrag.c",
++        "debugfs/htree.c",
++        "debugfs/icheck.c",
++        "debugfs/logdump.c",
++        "debugfs/ls.c",
++        "debugfs/lsdel.c",
++        "debugfs/ncheck.c",
++        "debugfs/quota.c",
++        "debugfs/set_fields.c",
++        "debugfs/unused.c",
++        "debugfs/util.c",
++        "debugfs/xattrs.c",
++        "debugfs/zap.c",
++        "misc/create_inode.c",
++        "misc/create_inode_libarchive.c",
++        "misc/e2freefrag.c",
++    ],
++    copts = COMMON_COPTS + ["-DDEBUGFS"],
++    includes = [
++        "debugfs",
++        "e2fsck",
++        "misc",
++    ],
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++    visibility = ["//visibility:public"],
++    deps = [
++        ":debugfs_journal",
++        ":e2fsprogs_libs",
++        ":headers",
++        ":ss",
++    ],
++)
++
+ write_file(
+     name = "mkfs_ext4_test_script",
+     out = "mkfs_ext4_test.sh",
+@@ -610,3 +867,56 @@ sh_test(
+     data = [":mkfs_ext4.stripped"],
+     target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
+ )
++
++write_file(
++    name = "e2fsprogs_tools_test_script",
++    out = "e2fsprogs_tools_test.sh",
++    content = [
++        "#!/bin/sh",
++        "set -eu",
++        "mkfs=\"$1\"",
++        "e2fsck=\"$2\"",
++        "resize2fs=\"$3\"",
++        "dumpe2fs=\"$4\"",
++        "tune2fs=\"$5\"",
++        "debugfs=\"$6\"",
++        "\"${e2fsck}\" -V",
++        "\"${dumpe2fs}\" -V",
++        "\"${debugfs}\" -V",
++        "img=\"${TEST_TMPDIR}/tools_test.ext4\"",
++        "dd if=/dev/zero of=\"${img}\" bs=1024 count=8192 2>/dev/null",
++        "\"${mkfs}\" -F \"${img}\"",
++        "\"${dumpe2fs}\" -h \"${img}\" | grep -q 'Filesystem state:'",
++        "\"${tune2fs}\" -L bcr_test \"${img}\"",
++        "\"${tune2fs}\" -l \"${img}\" | grep -q 'bcr_test'",
++        "\"${e2fsck}\" -fn \"${img}\"",
++        "dd if=/dev/zero bs=1024 count=4096 >> \"${img}\" 2>/dev/null",
++        "\"${resize2fs}\" -f \"${img}\"",
++        "\"${e2fsck}\" -fn \"${img}\"",
++        "\"${debugfs}\" -R 'stat /' \"${img}\" | grep -q 'Inode: 2'",
++    ],
++    is_executable = True,
++)
++
++sh_test(
++    name = "e2fsprogs_tools_test",
++    size = "small",
++    srcs = [":e2fsprogs_tools_test_script"],
++    args = [
++        "$(rootpath :mkfs.ext4)",
++        "$(rootpath :e2fsck)",
++        "$(rootpath :resize2fs)",
++        "$(rootpath :dumpe2fs)",
++        "$(rootpath :tune2fs)",
++        "$(rootpath :debugfs)",
++    ],
++    data = [
++        ":debugfs",
++        ":dumpe2fs",
++        ":e2fsck",
++        ":mkfs.ext4",
++        ":resize2fs",
++        ":tune2fs",
++    ],
++    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
++)
+diff --git a/e2fsprogs_generate.bzl b/e2fsprogs_generate.bzl
+index 1c74ac7..c98cf26 100644
+--- a/e2fsprogs_generate.bzl
++++ b/e2fsprogs_generate.bzl
+@@ -14,10 +14,17 @@ def _e2fsprogs_generate_impl(ctx):
+     elif ctx.attr.mode == "default-profile":
+         args.add(ctx.file.awk)
+         args.add(ctx.file.input)
++    elif ctx.attr.mode == "command-table":
++        args.add(ctx.file.sed)
++        args.add(ctx.file.awk)
++        args.add(ctx.attr.rootname)
++        args.add(ctx.file.input)
+     else:
+         fail("unsupported e2fsprogs generation mode: %s" % ctx.attr.mode)
+ 
+     inputs = []
++    if ctx.file.sed:
++        inputs.append(ctx.file.sed)
+     if ctx.file.awk:
+         inputs.append(ctx.file.awk)
+     if ctx.file.input:
+@@ -49,6 +56,8 @@ e2fsprogs_generate = rule(
+         "mode": attr.string(mandatory = True),
+         "out": attr.output(mandatory = True),
+         "output_function": attr.string(),
++        "rootname": attr.string(),
+         "runner": attr.label(cfg = "exec", executable = True, mandatory = True),
++        "sed": attr.label(allow_single_file = True),
+     },
+ )
