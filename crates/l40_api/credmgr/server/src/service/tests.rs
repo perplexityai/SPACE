@@ -585,9 +585,8 @@ async fn volume_dek_is_one_stable_key_per_sandbox() {
     );
 }
 
-#[tokio::test]
-async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
--> pplx_space_test_env::TestResult {
+async fn placed_byok_sandbox()
+-> pplx_space_test_env::TestResult<(pplx_space_db_test_fixtures::TestDb, OrgId, SandboxId)> {
     use pplx_space_accounts_store::organizations::{OrganizationPatch, update_organization};
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
     use pplx_space_node_model::{NodeRole, SubstrateKind};
@@ -627,7 +626,29 @@ async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
         },
     )
     .await?;
+    Ok((db, org, sandbox_id))
+}
 
+fn worker_request<T>(service: ClientService, node: &str, message: T) -> Request<T> {
+    let identity = crate::auth::K8sIdentity::from_token_review(
+        service,
+        "key-client",
+        "key-client-uid",
+        node,
+        &format!("{node}-uid"),
+    )
+    .expect("synthetic projected identity");
+    let mut request = Request::new(message);
+    request
+        .extensions_mut()
+        .insert(crate::tcp_auth::TcpCallerIdentity::K8sJwt(identity));
+    request
+}
+
+#[tokio::test]
+async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
+-> pplx_space_test_env::TestResult {
+    let (db, org, sandbox_id) = placed_byok_sandbox().await?;
     let wraps = Arc::new(TestVolumeWrapStore::default());
     let service = volume_service(
         org,
@@ -639,22 +660,14 @@ async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
         db.pool.clone().into(),
     )));
     let request = |node: &str| {
-        let identity = crate::auth::K8sIdentity::from_token_review(
+        worker_request(
             ClientService::NodeManager,
-            "volume-client",
-            "volume-client-uid",
             node,
-            &format!("{node}-uid"),
+            GetOrIssueSandboxVolumeDekRequest {
+                sandbox_id: sandbox_id.to_string(),
+                expected_org_id: org.to_string(),
+            },
         )
-        .expect("synthetic projected identity");
-        let mut request = Request::new(GetOrIssueSandboxVolumeDekRequest {
-            sandbox_id: sandbox_id.to_string(),
-            expected_org_id: org.to_string(),
-        });
-        request
-            .extensions_mut()
-            .insert(crate::tcp_auth::TcpCallerIdentity::K8sJwt(identity));
-        request
     };
     for issued in [false, true] {
         if issued {
@@ -673,6 +686,125 @@ async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
         assert_eq!(error.code(), tonic::Code::NotFound);
         assert_eq!(wraps.rows.lock().unwrap().len(), usize::from(issued));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_byok_model::artifact_wrap_aad;
+
+    fn request<T>(node: Option<&str>, message: T) -> Request<T> {
+        match node {
+            Some(node) => worker_request(ClientService::VolumeManager, node, message),
+            None => plaintext_request(message),
+        }
+    }
+
+    let (db, org, sandbox) = placed_byok_sandbox().await?;
+    let wrapper = Arc::new(InMemoryKeyWrapper::new());
+    let key = "test-kek".parse()?;
+    let aad = artifact_wrap_aad(org, &sandbox);
+    let legacy = wrapper
+        .generate_and_wrap_dek(
+            org,
+            None,
+            KekProvider::InMemory,
+            &key,
+            DekKeySpec::Aes256,
+            &aad,
+        )
+        .await?;
+    let legacy_plaintext = Zeroizing::new(legacy.plaintext_dek);
+    let service = CredentialManagerService::new(wrapper, PeerProcessCheckMode::Off)
+        .with_credential_store(Arc::new(crate::credential_store::PgCredentialStore::new(
+            db.pool.clone().into(),
+        )));
+    let issue = |owner: OrgId, aad: Vec<u8>| IssueDekRequest {
+        organization_id: owner.to_string(),
+        provider: "in-memory".into(),
+        master_key_identifier: key.to_string(),
+        spec: DekSpec::Aes256 as i32,
+        aad,
+    };
+    let unwrap = |owner: OrgId, aad: Vec<u8>, wrapped: &[u8]| UnwrapDekRequest {
+        organization_id: owner.to_string(),
+        provider: "in-memory".into(),
+        master_key_identifier: key.to_string(),
+        wrapped_dek: wrapped.to_vec(),
+        aad,
+    };
+    let other_org = OrgId::new();
+    for (node, owner, context, expected) in [
+        (
+            Some("unrelated-worker"),
+            org,
+            aad.clone(),
+            tonic::Code::NotFound,
+        ),
+        (
+            Some("assigned-worker"),
+            other_org,
+            artifact_wrap_aad(other_org, &sandbox),
+            tonic::Code::NotFound,
+        ),
+        (
+            Some("assigned-worker"),
+            org,
+            volume_wrap_aad(org, &sandbox),
+            tonic::Code::InvalidArgument,
+        ),
+        (None, org, aad.clone(), tonic::Code::PermissionDenied),
+    ] {
+        assert_eq!(
+            service
+                .issue_dek(request(node, issue(owner, context.clone())))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+        assert_eq!(
+            service
+                .unwrap_dek(request(node, unwrap(owner, context, &legacy.wrapped_dek)))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+    }
+
+    let node = Some("assigned-worker");
+    let issued = service
+        .issue_dek(request(node, issue(org, aad.clone())))
+        .await?
+        .into_inner();
+    for (wrapped, plaintext) in [
+        (legacy.wrapped_dek.as_slice(), legacy_plaintext.as_slice()),
+        (
+            issued.wrapped_dek.as_slice(),
+            issued.plaintext_dek.as_slice(),
+        ),
+    ] {
+        let opened = service
+            .unwrap_dek(request(node, unwrap(org, aad.clone(), wrapped)))
+            .await?
+            .into_inner();
+        assert!(opened.plaintext_dek == plaintext);
+    }
+    let other_context = artifact_wrap_aad(org, &SandboxId::new());
+    let other = service
+        .issue_dek(root_request(issue(org, other_context)))
+        .await?
+        .into_inner();
+    assert_eq!(
+        service
+            .unwrap_dek(request(node, unwrap(org, aad, &other.wrapped_dek)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
     Ok(())
 }
 
