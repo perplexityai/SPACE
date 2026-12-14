@@ -1733,11 +1733,11 @@ fn raw_file_read_error(status: tonic::Status) -> EcwProxyError {
     error
 }
 
-/// A read the guest refused for its path, as envd answers a read of a
-/// directory: 400 with the guest's reason. Anything else reads as
-/// [`raw_file_read_error`] does, which answers every other 409 as the
+/// A read or write the guest refused for its path, as envd answers a read or
+/// an upload of a directory: 400 with the guest's reason. Anything else reads
+/// as [`raw_file_read_error`] does, which answers every other 409 as the
 /// sandbox not running.
-fn refused_file_read(status: tonic::Status) -> EcwProxyError {
+fn refused_file_path(status: tonic::Status) -> EcwProxyError {
     EcwProxyError::new(
         StatusCode::BAD_REQUEST,
         status.message(),
@@ -1759,12 +1759,13 @@ fn guest_precondition_reason(status: &tonic::Status) -> Option<&str> {
 }
 
 /// The answer to a read whose open failed: one the guest marked as its
-/// refusal of the path's kind (a FIFO, a socket) is [`refused_file_read`],
-/// and one it marked as the file being held by another of its processes is
-/// a 409 with the guest's reason, which can clear on retry.
+/// refusal of the path (a FIFO, a socket, a path through a file) is
+/// [`refused_file_path`], and one it marked as the file being held by another
+/// of its processes is a 409 with the guest's reason, which can clear on
+/// retry.
 fn file_read_open_error(status: tonic::Status) -> EcwProxyError {
     match guest_precondition_reason(&status) {
-        Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED) => refused_file_read(status),
+        Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED) => refused_file_path(status),
         Some(pplx_space_guest_process::status::GUEST_FILE_IN_USE) => EcwProxyError::new(
             StatusCode::CONFLICT,
             status.message(),
@@ -1779,20 +1780,27 @@ fn file_read_open_error(status: tonic::Status) -> EcwProxyError {
 /// The answer to a read that failed before its first chunk, after the guest
 /// opened the path. Only the guest's filesystem fails a stream there with
 /// FAILED_PRECONDITION (a directory's first read; a lifecycle fence ends one
-/// ABORTED). One it did not mark otherwise is [`refused_file_read`], from a
+/// ABORTED). One it did not mark otherwise is [`refused_file_path`], from a
 /// guest of any release; the Windows guest reports even a failed open there.
 fn file_read_start_error(status: tonic::Status) -> EcwProxyError {
     let unmarked_refusal = status.code() == tonic::Code::FailedPrecondition
         && guest_precondition_reason(&status).is_none();
     if unmarked_refusal {
-        refused_file_read(status)
+        refused_file_path(status)
     } else {
         file_read_open_error(status)
     }
 }
 
+/// The answer to a write that failed: one the guest marked as refusing the
+/// path (a directory, or a path component that is a file) is
+/// [`refused_file_path`]. Any other failure, including a hop's unmarked
+/// FAILED_PRECONDITION, answers as a read's does.
 pub(super) fn raw_file_write_error(status: tonic::Status) -> EcwProxyError {
-    raw_file_read_error(status)
+    match guest_precondition_reason(&status) {
+        Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED) => refused_file_path(status),
+        _ => raw_file_read_error(status),
+    }
 }
 
 #[cfg(test)]
