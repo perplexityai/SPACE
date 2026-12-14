@@ -75,6 +75,56 @@ actions:
           bazel test --config=bb-workflow --config=ci --config=clippy
           --test_tag_filters=repo-structure --test_output=errors
           //bazel:repo_structure_test
+      - run: |
+          set -euo pipefail
+          # Mirror bazel-rust-static-ci.yml base-aware archcheck on PR and merge-queue runs.
+          head_sha="$(git rev-parse HEAD)"
+          base=""
+          read -r p1 p2 extra < <(git show -s --format=%P HEAD)
+          if [[ -n "${p1}" && -n "${p2}" && -z "${extra}" ]]; then
+            # BuildBuddy merge_with_base: true produces a 2-parent merge (base ^1, PR head ^2).
+            base="${p1}"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+            mb="$(git merge-base origin/main HEAD)"
+            if [[ "${mb}" != "${head_sha}" ]]; then
+              base="${mb}"
+            fi
+          fi
+          if [[ -z "${base}" ]]; then
+            echo "archcheck: HEAD is on main; skipping base-aware PR comparison."
+            exit 0
+          fi
+
+          base_dir="$(mktemp -d)"
+          trap 'rm -rf "${base_dir}"' EXIT
+          base_args=()
+          base_copy() {
+            local flag="$1"
+            local path="$2"
+            local out="${base_dir}/archcheck-base-${path}"
+            if ! git cat-file -e "${base}:${path}" 2>/dev/null; then
+              echo "archcheck: ${base} has no ${path}; comparing with an empty one"
+              : >"${out}"
+            else
+              echo "archcheck: comparing with ${path} from ${base}"
+              git show "${base}:${path}" >"${out}"
+            fi
+            base_args+=("--${flag}" "${out}")
+          }
+
+          base_copy base-baseline architecture-baseline.toml
+          if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${base}" HEAD \
+            >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
+            cat "${base_dir}/archcheck-renames.stderr" >&2
+            base_args+=(--renames "${base_dir}/archcheck-renames")
+          else
+            cat "${base_dir}/archcheck-renames.stderr" >&2
+            echo "archcheck: warning: could not list renames since ${base}" >&2
+          fi
+          base_copy base-architecture ARCHITECTURE.toml
+
+          bazel run --config=bb-workflow --config=ci --remote_download_outputs=toplevel \
+            //bazel:archcheck_runner -- --root "${PWD}" "${base_args[@]}"
 
   - name: "Dependency vetting"
     container_image: "ubuntu-24.04"
