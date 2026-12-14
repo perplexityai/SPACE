@@ -540,24 +540,30 @@ fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Resp
 }
 
 /// Warns, once for each side, about the evidence of `node_id` the admin API
-/// rejected, which makes the preview read `unknown`, with what tripped each
-/// rejection and the sizes of the node's lists. Nothing rejected, nothing logged.
+/// rejected, which makes the preview read `unknown`. Sample the first
+/// rejections alongside the total so a large receipt cannot flood one line.
 fn warn_rejected_evidence(
     node_id: NodeId,
     readiness: &Readiness,
     evidence: &pplx_space_sbx_mgr_client::proto::DrainPreviewEvidence,
     report: &DrainReport,
 ) {
-    let rejected = readiness.rejected_evidence();
-    let (node, snapshot): (Vec<_>, Vec<_>) = rejected
-        .into_iter()
-        .partition(|reason| reason.source == Source::Node);
+    let sample = |source| {
+        let mut rejected = readiness
+            .rejected_evidence()
+            .filter(|reason| reason.source == source);
+        let first: Vec<_> = rejected.by_ref().take(20).collect();
+        let total = first.len() + rejected.count();
+        (first, total)
+    };
+    let (node, tripped_total) = sample(Source::Node);
     if !node.is_empty() {
         tracing::warn!(
             %node_id,
             source = "node",
             codes = ?node.iter().map(|reason| reason.code).collect::<Vec<_>>(),
             tripped = ?tripped(&node),
+            tripped_total,
             rows = evidence.rows.len(),
             findings = evidence.findings.len(),
             pending = report.pending.len(),
@@ -566,12 +572,14 @@ fn warn_rejected_evidence(
             "drain preview: the admin API rejected the node's evidence, so readiness reads unknown"
         );
     }
+    let (snapshot, tripped_total) = sample(Source::Postgres);
     if !snapshot.is_empty() {
         tracing::warn!(
             %node_id,
             source = "postgres",
             codes = ?snapshot.iter().map(|reason| reason.code).collect::<Vec<_>>(),
             tripped = ?tripped(&snapshot),
+            tripped_total,
             "drain preview: the control-plane snapshot can't establish readiness, so readiness \
              reads unknown"
         );

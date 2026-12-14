@@ -1400,20 +1400,36 @@ async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> Te
     let pool = &db.pool;
     let node = insert_node(pool).await?;
     let other = insert_node(pool).await?;
-    // Overlapping guards across several pages must not duplicate or skip IDs.
-    let both: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "INSERT INTO sandboxes
-             (id, user_id, org_id, managed_by, lifecycle, placement,
-              active_node_id, target_node_id, network_policy_generation)
-         SELECT space_uuid_v7(), $1, $2, $3, 'stopped', 'on_node', $4, $4, 1
-           FROM generate_series(1, 1025)
-         RETURNING id"
+    // Assign guards in ID order: both placements, active only, execution
+    // only, then target only. Each cursor must include a different guard's
+    // first ID, and the last page must not repeat the executions.
+    let page = MAX_REPAIR_BATCH as usize;
+    let mut ids: Vec<_> = (0..3 * page + 2).map(|_| Uuid::now_v7()).collect();
+    ids.sort_unstable();
+    sqlx::query(sql!(
+        "WITH holders AS (
+             INSERT INTO sandboxes
+                 (id, user_id, org_id, managed_by, lifecycle, placement,
+                  active_node_id, target_node_id, network_policy_generation)
+             SELECT id, $1, $2, $3, 'stopped', 'on_node',
+                    CASE WHEN n <= 2 * $6 THEN $4::UUID END,
+                    CASE WHEN n <= $6 OR n > 3 * $6 THEN $4::UUID END, 1
+               FROM UNNEST($5::UUID[]) WITH ORDINALITY AS ids(id, n)
+             RETURNING id, active_node_id, target_node_id
+         )
+         INSERT INTO sandbox_k8s_executions
+             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+         SELECT id, 1, 'space-sbx-' || id, 'sandboxes', $7, 'suspended', TRUE
+           FROM holders WHERE active_node_id IS NULL AND target_node_id IS NULL"
     ))
     .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
     .bind(SEED_ORG_ID)
     .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
     .bind(node)
-    .fetch_all(pool)
+    .bind(&ids)
+    .bind(i64::from(MAX_REPAIR_BATCH))
+    .bind(NODE_NAME)
+    .execute(pool)
     .await?;
     let stopped = insert_sandbox(pool, "stopped", Some(node), None).await?;
     let (target, _) = proven(pool, node).await?;
@@ -1449,19 +1465,21 @@ async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> Te
     .await?;
     let listed = HashMap::new();
     for name in [Some(NODE_NAME), Some("mismatched-worker"), None] {
-        let refs = node_references(&mut *tx, node, name, 2048).await?;
-        let mut expected = both.clone();
-        expected.extend([stopped, target]);
+        let refs = node_references(&mut *tx, node, name, 4 * MAX_REPAIR_BATCH).await?;
+        let mut expected = refs.active;
+        expected.extend(refs.target);
+        expected.extend(refs.executions);
+        expected.sort_unstable();
+        expected.dedup();
+        let mut seeded: Vec<_> = ids.iter().copied().map(SandboxId::from_uuid).collect();
+        seeded.extend([stopped, target]);
         if name == Some(NODE_NAME) {
-            expected.extend([terminal, execution_only]);
+            seeded.extend([terminal, execution_only]);
+        } else {
+            seeded.drain(2 * page..3 * page);
         }
-        expected.sort();
-        let mut terminate_ids = refs.active;
-        terminate_ids.extend(refs.target);
-        terminate_ids.extend(refs.executions);
-        terminate_ids.sort();
-        terminate_ids.dedup();
-        assert_eq!(terminate_ids, expected);
+        seeded.sort_unstable();
+        assert_eq!(expected, seeded);
         let mut preview = Vec::new();
         let mut from = None;
         loop {

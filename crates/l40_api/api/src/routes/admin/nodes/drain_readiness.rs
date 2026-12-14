@@ -298,16 +298,15 @@ impl Readiness {
     /// Whether the admin API rejected any evidence. Asked right after the
     /// node's receipt is read, before Postgres, it is the node's evidence.
     pub fn local_evidence_invalid(&self) -> bool {
-        !self.rejected_evidence().is_empty()
+        self.rejected_evidence().next().is_some()
     }
 
     /// The reasons for evidence the admin API rejected: what the node sent,
     /// or what the control-plane snapshot holds, can't establish readiness.
-    pub fn rejected_evidence(&self) -> Vec<&Reason> {
+    pub fn rejected_evidence(&self) -> impl Iterator<Item = &Reason> {
         self.reasons
             .iter()
             .filter(|reason| reason.code.class() == Class::Unproven)
-            .collect()
     }
 
     /// `body` with the readiness fields, for an answer of `status`. The
@@ -736,6 +735,8 @@ pub(super) async fn read_postgres(
     // Postgres can name sandboxes absent from the bounded node receipt.
     // Check each page against the same ID range of local rows, including
     // gaps and the entire local tail on the last page.
+    // A failed or cancelled snapshot must not expose a prefix of its reasons.
+    let mut page_checks = Readiness::default();
     let mut from = None;
     let mut warm_pool_evictions = 0;
     loop {
@@ -748,7 +749,7 @@ pub(super) async fn read_postgres(
             from,
         )
         .await?;
-        let references = page_references(node_id, page.rows, &unproven, readiness);
+        let references = page_references(node_id, page.rows, &unproven, &mut page_checks);
         let tail = page.next.map(|id| local.split_off(&id));
         warm_pool_evictions += cross_check(
             node_id,
@@ -757,13 +758,14 @@ pub(super) async fn read_postgres(
             &references,
             &slots,
             &evacuated,
-            readiness,
+            &mut page_checks,
         );
         let Some(tail) = tail else { break };
         local = tail;
         from = page.next;
     }
     tx.commit().await?;
+    readiness.reasons.extend(page_checks.reasons);
     readiness.complete(warm_pool_evictions);
     Ok(())
 }

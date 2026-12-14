@@ -22,12 +22,71 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{DbError, Executor, whole_secs, wrote_a_row};
+
+/// Suspensions pinned to the node before their uploads. The stored ones have
+/// a ready full capture newer than placement; the others still need the node.
+/// A single statement gives the whole batch the same placement and capture
+/// clocks without waiting between placement and upload.
+pub async fn insert_suspended_pins(
+    executor: impl Executor<'_> + Copy,
+    node: NodeId,
+    stored: &[(SandboxId, Uuid)],
+    pending: &[SandboxId],
+) -> Result<(), DbError> {
+    let (ids, artifacts): (Vec<_>, Vec<_>) = stored
+        .iter()
+        .map(|(id, artifact)| (id.as_uuid(), Some(*artifact)))
+        .chain(pending.iter().map(|id| (id.as_uuid(), None)))
+        .unzip();
+    sqlx::query(sql!(
+        "WITH pins AS (
+             INSERT INTO sandboxes
+                 (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                  target_node_id, placement_changed_at, current_local_artifact_id,
+                  current_local_artifact_kind, current_local_artifact_origin, network_policy_generation)
+             SELECT id, $1, $2, $3, 'suspended', 'on_node',
+                    CASE WHEN artifact IS NULL THEN $4::UUID END, $4, NOW() - INTERVAL '1 hour',
+                    artifact, CASE WHEN artifact IS NOT NULL THEN 'full' END,
+                    CASE WHEN artifact IS NOT NULL THEN 'suspend' END, 1
+               FROM UNNEST($5::UUID[], $6::UUID[]) AS rows(id, artifact)
+             RETURNING id, current_local_artifact_id, org_id
+         ), captures AS (
+             INSERT INTO snapshots
+                 (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+                  artifact_origin, org_id)
+             SELECT space_uuid_v7(), id, 'full', 'ready', NOW() - INTERVAL '1 minute',
+                    current_local_artifact_id, 'full', 'suspend', org_id
+               FROM pins WHERE current_local_artifact_id IS NOT NULL
+             RETURNING id, sandbox_id, org_id
+         )
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM captures"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(node)
+    .bind(ids)
+    .bind(artifacts)
+    .execute(executor.into_sqlx())
+    .await?;
+    // Plan per-sandbox snapshot lookups against the batch, not empty tables.
+    sqlx::query(sql!(
+        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+    ))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
 
 /// Move `sandbox_id`'s execution at `generation` to last updated 301 seconds
 /// ago, one second past the 300-second execution-ownership window a restore

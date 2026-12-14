@@ -2093,7 +2093,7 @@ async fn node_sandboxes_body(
 }
 
 /// `count` rows on `node`, all changed at `changed_at`, returning their ids.
-pub(super) async fn insert_history_rows(
+async fn insert_history_rows(
     pool: &sqlx::PgPool,
     node_id: NodeId,
     lifecycle: &str,

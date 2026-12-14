@@ -1912,57 +1912,14 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
-/// Pin suspended rows to ready, stored full captures that the drain's pin
-/// repair proves.
-#[cfg(feature = "kubernetes")]
-async fn releasable_pins(
-    pool: &sqlx::PgPool,
-    node: NodeId,
-    ids: &[uuid::Uuid],
-    artifacts: &[uuid::Uuid],
-) -> TestResult {
-    assert_eq!(ids.len(), artifacts.len());
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET target_node_id = $2, current_local_artifact_id = pins.artifact,
-                current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend'
-           FROM UNNEST($1::UUID[], $3::UUID[]) pins(sandbox_id, artifact)
-          WHERE id = pins.sandbox_id"
-    ))
-    .bind(ids)
-    .bind(node)
-    .bind(artifacts)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshots
-            (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
-             artifact_origin, org_id)
-         SELECT space_uuid_v7(), id, 'full', 'ready', NOW() - INTERVAL '1 minute',
-                current_local_artifact_id, 'full', 'suspend', org_id
-           FROM sandboxes WHERE id = ANY($1)"
-    ))
-    .bind(ids)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
-           FROM snapshots WHERE sandbox_id = ANY($1)"
-    ))
-    .bind(ids)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// A suspended row still waiting for upload is ordinary work when the node
-/// reports it, but a phantom if only Postgres sees it. Neither the receipt
-/// nor the reference walk may stop at the durable prefix.
+/// reports it, but a phantom if only Postgres sees it. Waiting rows straddle
+/// the last cursor so splitting either way pairs a row with the wrong page.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> TestResult {
-    use super::super::tests::insert_history_rows;
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_sandbox_store::drain_terminate::pin_repair::MAX_REPAIR_BATCH;
     use pplx_space_sbx_mgr_client::proto::{
         DrainPendingReason, DrainPreviewRow, SandboxLifecycleState,
     };
@@ -1973,12 +1930,16 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "busy").await?;
     heartbeat(pool, node).await?;
-    let mut ids =
-        insert_history_rows(pool, node, "suspended", true, "2026-01-01T00:00:00Z", 1027).await?;
-    ids.sort();
-    let (durable, pending) = ids.split_at(1025);
-    let artifacts: Vec<_> = durable.iter().map(|_| uuid::Uuid::now_v7()).collect();
-    releasable_pins(pool, node, durable, &artifacts).await?;
+    let boundary = 3 * MAX_REPAIR_BATCH as usize;
+    let mut ids: Vec<_> = (0..boundary + 2).map(|_| SandboxId::new()).collect();
+    ids.sort_unstable();
+    let (durable, pending) = ids.split_at(boundary - 1);
+    let stored: Vec<_> = durable
+        .iter()
+        .map(|&id| (id, uuid::Uuid::now_v7()))
+        .collect();
+    pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored, pending)
+        .await?;
 
     let mut full = full_empty();
     full.full_evidence.as_mut().unwrap().rows = ids
@@ -1990,10 +1951,9 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
         })
         .collect();
     let report = full.report.as_mut().unwrap();
-    report.evacuated = durable
-        .iter()
-        .zip(artifacts)
-        .map(|(&id, artifact)| DrainEvacuated {
+    report.evacuated = stored
+        .into_iter()
+        .map(|(id, artifact)| DrainEvacuated {
             sandbox_id: id.to_string(),
             artifact_id: artifact.to_string(),
             artifact_kind: ArtifactKind::Full.into(),
@@ -2034,7 +1994,10 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
         durable.len()
     );
     assert_eq!(complete["pending"].as_array().unwrap().len(), pending.len());
-    assert_eq!(reasons(&empty), [("phantom_reference", "postgres"); 2]);
+    assert_eq!(
+        reasons(&empty),
+        vec![("phantom_reference", "postgres"); pending.len()]
+    );
     for (reason, id) in empty["reasons"].as_array().unwrap().iter().zip(pending) {
         assert_eq!(reason["sandbox_id"], id.to_string());
     }
@@ -2093,11 +2056,8 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
     let node = insert_node(pool, "worker", "k8s", "conflicting").await?;
     heartbeat(pool, node).await?;
     let ids = [unparseable, not_full, conflicting, proven];
-    for id in ids {
-        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended")
-            .await?;
-    }
-    releasable_pins(pool, node, &ids.map(|id| id.as_uuid()), &artifacts).await?;
+    let stored: Vec<_> = ids.into_iter().zip(artifacts).collect();
+    pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored, &[]).await?;
     let (status, body) =
         answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
             .await;
