@@ -37,8 +37,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
           # `//bazel:cargo_deny_test` carries the `no-cache` tag so advisory
           # freshness is preserved while both vetting suites run in parallel.
           # Weakened Safeguards Are Justified: cargo_deny_test and cargo_vet_test run prebuilt cargo_deny_bin and cargo_vet_bin binaries with no Rust sources to lint; Rust Clippy and rustfmt coverage is enforced in bazel-rust-static-ci.yml.
-          bazel test --config=ci --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks --test_output=errors \
+          bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/dependency-vetting.profile.gz --config=ci --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks --test_output=errors \
             //bazel:cargo_deny_test //bazel:cargo_vet_test
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-dependency-vetting-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore

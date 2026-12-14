@@ -49,17 +49,18 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false --profile=bazel-profiles/test.profile.gz --test_output=errors //...
-          bazel build --config=ci --remote_download_outputs=toplevel \
+          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
+            --profile=bazel-profiles/test.profile.gz \
+            --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
             --build_event_json_file=bazel-profiles/windows-bep.json \
-            //bazel:windows_guest_tests
+            --test_output=errors //...
           mapfile -t WINDOWS_GUEST_TESTS < <(
             jq -rs '
               (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
               def expand:
                 . as $id | ($sets[$id] // {}) |
                 ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
-              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+              .[] | select(.completed != null and .id.targetCompleted.label? == "//bazel:windows_guest_tests" and .id.targetCompleted.aspect? == null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
             ' bazel-profiles/windows-bep.json | sort -u
           )
           if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then

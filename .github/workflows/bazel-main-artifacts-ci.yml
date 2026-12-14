@@ -39,13 +39,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are
           # enforced in bazel-rust-static-ci.yml (and Bazel Shadow CI); disable
           # them here so stamped OCI image builds do not configure redundant
           # aspect applications across every Rust binary.
-          bazel test --config=ci --config=release \
+          bazel test "${PROFILE_FLAGS[@]}" --config=ci --config=release \
+            --profile=bazel-profiles/main-artifacts.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --build_tests_only=false --test_output=errors \
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-main-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
