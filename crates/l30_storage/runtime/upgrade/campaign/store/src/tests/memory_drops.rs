@@ -448,6 +448,25 @@ async fn partial_move_receipts_canary_serialization_and_finality() -> TestResult
     assert!(finish_item(&db.pool, &r_can, &out(1, "after drop")).await?);
     let r_other = pick(&sdb, rc, r_b).await?;
     assert!(!stamp(&sdb, Some((rc, MemDrops)), &r_other).await?);
+
+    // Mixed-version canary stamp fence: a base-written pending partial-move receipt
+    // (started = FALSE) must still block a second live lease from stamping after re-entering canary.
+    let mc = camp(&db.pool, MemDrops, Rolling, 67, 4).await?;
+    let [m_a, m_b] = [0x93, 0x94].map(Uuid::from_u128);
+    enq(&sdb, mc, Sandbox, &[m_a, m_b], 3).await?;
+    let ml = lease(&db, mc).await?;
+    assert!(stamp(&sdb, Some((mc, MemDrops)), &ml[0]).await?);
+    assert!(finish_item(&db.pool, &ml[0], &out(1, "after drop")).await?);
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items SET started = FALSE WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(mc)
+    .bind(m_a)
+    .execute(&db.pool)
+    .await?;
+    pause_campaign(&sdb, mc, &chg).await?;
+    resume_campaign(&sdb, mc, &chg, false).await?;
+    assert!(!stamp(&sdb, Some((mc, MemDrops)), &ml[1]).await?);
     Ok(())
 }
 

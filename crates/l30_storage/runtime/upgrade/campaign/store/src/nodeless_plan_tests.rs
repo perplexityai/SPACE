@@ -20,7 +20,6 @@ use crate::nodeless_stranded::{
 use crate::test_support::{CampaignSeed, insert_campaign};
 use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 
-const HIST_ITEMS: usize = 180;
 const COMPETING_SMALL: usize = 240;
 const COMPETING_LARGE: usize = 1_440;
 const RELEASES_SMALL: usize = 600;
@@ -236,16 +235,17 @@ async fn seed_fx(
     let t_id = seed_c(pool, tk, 1, phase).await?;
     let m_id = seed_c(pool, mk, 2, phase).await?;
     let dh = phase != CampaignPhase::Canary;
-    let tp = seed_rows(pool, (t_id, tr), 1, untouched, dh).await?;
-    let mp = seed_rows(pool, (m_id, sb), 2, untouched, dh).await?;
+    let hist = (competing * 3) / 4;
+    let tp = seed_rows(pool, (t_id, tr), 1, hist, untouched, dh).await?;
+    let mp = seed_rows(pool, (m_id, sb), 2, hist, untouched, dh).await?;
     seed_other(pool, (tk, tr), 21, tp[0], competing).await?;
     seed_other(pool, (CampaignKind::Sandboxes, sb), 22, mp[0], competing).await?;
     for bg in 0..4u8 {
         let ph = [CampaignPhase::Completed, CampaignPhase::Aborted][usize::from(bg % 2)];
         let c = seed_c(pool, mk, 100 + bg, ph).await?;
-        seed_rows(pool, (c, sb), 40 + bg, 60, true).await?;
+        seed_rows(pool, (c, sb), 40 + bg, 180, 60, true).await?;
         let tc = seed_c(pool, tk, 120 + bg, ph).await?;
-        seed_rows(pool, (tc, tr), 60 + bg, 60, true).await?;
+        seed_rows(pool, (tc, tr), 60 + bg, 180, 60, true).await?;
     }
     let mut started_tpl = None;
     let tpl_cur = tp[tp.len() - 3];
@@ -297,10 +297,11 @@ async fn seed_rows(
     p: &PgPool,
     (c, sk): (CampaignId, SubjectKind),
     group: u8,
+    hn: usize,
     untouched: usize,
     dh: bool,
 ) -> TestResult<Vec<Uuid>> {
-    let (hn, hist) = (HIST_ITEMS, if dh { "done" } else { "skipped" });
+    let hist = if dh { "done" } else { "skipped" };
     let total = hn + untouched;
     let ids: Vec<Uuid> = (0..total).map(|s| uid(group, s)).collect();
     let ph: Vec<&str> = (0..total)
