@@ -307,7 +307,7 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
   fi
 
   log "using prebuilt hermetic seed rootfs: $PREBUILT_ROOTFS"
-  rm -f "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
+  rm -f "$stamp" "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
   tmp_rootfs="$(mktemp "$OUT_DIR/.rootfs.ext4.XXXXXX")"
   tmp_cmds="$(mktemp "$OUT_DIR/.debugfs.XXXXXX")"
   trap 'rm -f "$tmp_rootfs" "$tmp_cmds"' EXIT
