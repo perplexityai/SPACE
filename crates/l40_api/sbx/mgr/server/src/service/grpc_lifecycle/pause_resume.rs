@@ -441,23 +441,25 @@ impl SandboxManagerService {
         self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
         let publish_node_state = !should_skip_node_publish(&request);
         let sandbox_id = sandbox.id.clone();
-        let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
-        let _guard = wake_lock.lock().await;
-        let _guard = self
-            .write_gate
-            .lock_for_activation(&sandbox.id, ActivationAdmissionKind::ResidentResume)
-            .await;
+        let sandbox = {
+            let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
+            let _wake_guard = wake_lock.lock().await;
+            let _write_gate_guard = self
+                .write_gate
+                .lock_for_activation(&sandbox.id, ActivationAdmissionKind::ResidentResume)
+                .await;
 
-        let sandbox = self.lookup_sandbox(&sandbox.id)?;
-        self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
-        self.resume_after_wake_lock(&sandbox.id, resume_policy, blocking, ready_timeout_secs)
-            .await?;
-        if publish_node_state {
-            mark_sandbox_dirty(&self.db, &sandbox_id);
-        }
-        let sandbox = self.lookup_sandbox(&sandbox_id)?;
+            let sandbox = self.lookup_sandbox(&sandbox.id)?;
+            self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
+            self.resume_after_wake_lock(&sandbox.id, resume_policy, blocking, ready_timeout_secs)
+                .await?;
+            if publish_node_state {
+                mark_sandbox_dirty(&self.db, &sandbox_id);
+            }
+            self.lookup_sandbox(&sandbox_id)?
+        };
         let effective_shape = crate::service::create_support::effective_shape_from_sandbox(
-            std::path::Path::new(CACHE_DIR),
+            self.cache_root(),
             &sandbox,
         );
         Ok(Response::new(ResumeResponse {
