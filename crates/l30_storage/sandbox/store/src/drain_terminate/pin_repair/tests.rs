@@ -82,7 +82,7 @@ async fn same_time(pool: &PgPool, snapshot: Uuid, like: Uuid) -> TestResult {
     Ok(())
 }
 
-async fn mark(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
+pub(super) async fn mark(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET current_local_artifact_id = $2,

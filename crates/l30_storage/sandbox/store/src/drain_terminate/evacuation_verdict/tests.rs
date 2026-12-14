@@ -530,10 +530,26 @@ fn each_hold_reason() {
         home_k8s_name: Some(OTHER_NAME.to_owned()),
         ..held("suspended", Home::Elsewhere, true, true)
     };
-    assert_eq!(
-        decide(node, REPORTED, Some(&copy)),
-        EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable)
-    );
+    for (mut facts, reason) in [
+        (
+            picked(Some(reported_pick()), Some(reported_pick())),
+            ReleaseReason::Durable,
+        ),
+        (copy.clone(), ReleaseReason::ReportedCopyDurable),
+    ] {
+        assert_eq!(
+            decide(node, REPORTED, Some(&facts)),
+            EvacuationVerdict::Released(reason)
+        );
+        facts.legacy_disagrees = true;
+        assert_eq!(
+            decide(node, REPORTED, Some(&facts)),
+            EvacuationVerdict::Holds(format!(
+                "the legacy restore reader does not agree on the source (reported artifact {REPORTED})"
+            )),
+            "{reason:?}"
+        );
+    }
     let another = format!(
         "a wake would restore artifact {OTHER_ARTIFACT}, not the reported artifact {REPORTED}"
     );
@@ -1114,6 +1130,18 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                         .await?;
                     same_time(pool, ys, xs).await?;
                     mark(pool, id, x).await?;
+                    // A strictly newer Y would also veto release. Verify both
+                    // are possible first rows for the timestamp reader.
+                    let mut newest: Vec<Uuid> = sqlx::query_scalar(sql!(
+                        "SELECT local_artifact_id FROM snapshots
+                          WHERE sandbox_id = $1 AND type = 'full' AND state = 'ready'
+                          ORDER BY timestamp DESC FETCH FIRST 1 ROW WITH TIES"
+                    ))
+                    .bind(id)
+                    .fetch_all(pool)
+                    .await?;
+                    newest.sort_unstable();
+                    assert_eq!(newest, [x.min(y), x.max(y)]);
                     // The old retry can pick either artifact.
                     (false, (Some(uri("x")), Some(uri("x"))))
                 }

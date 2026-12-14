@@ -167,21 +167,51 @@ const SN_FROM: &str = "snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id WHE
 async fn capture_order_fragments_match_the_inlined_ones() -> TestResult {
     let db = pg_test_db_with_max_connections(6).await?;
     let (pool, (node_id, sb)) = (&db.pool, insert_histories(&db.pool).await?);
+    let plain = super::suspend_restore_history("s");
+    let retry = super::retry_restore_history("s");
     let sb_a = [sb_pair!(snapshot_durable_copy_exists)];
     let sb_b = [
         sb_pair!(capture_durable_for_source_release),
         sb_pair!(restore_order_unordered),
         sb_pair!(restore_order_unordered_in_retry_window),
+        (
+            "unordered suspend history",
+            super::restore_order_unordered("s"),
+            format!("EXISTS (SELECT 1 FROM ({plain}) h WHERE h.unordered)"),
+        ),
+        (
+            "unordered retry history",
+            super::restore_order_unordered_in_retry_window("s"),
+            format!("EXISTS (SELECT 1 FROM ({retry}) h WHERE h.unordered)"),
+        ),
     ];
     let sn_a = [
         sn_pair!(no_newer_full_capture),
         sn_pair!(no_newer_suspend_capture),
         sn_pair!(pinnable_suspend_capture),
+        (
+            "outranked backup",
+            super::full_snapshot_outranked_by_generation("s", "sn"),
+            format!("EXISTS (SELECT 1 FROM ({plain}) h WHERE h.id = sn.id AND h.outranked)"),
+        ),
+        (
+            "newest suspend backup",
+            format!(
+                "(COALESCE(sn.artifact_origin, 'suspend') = 'suspend' AND {})",
+                super::no_newer_suspend_capture("s", "sn")
+            ),
+            format!("EXISTS (SELECT 1 FROM ({plain}) h WHERE h.id = sn.id AND h.newest_suspend)"),
+        ),
     ];
     let sn_b = [
         sn_pair!(no_newer_full_capture_ignoring_failed_retry),
         sn_pair!(full_snapshot_outranked_by_generation),
         sn_pair!(restore_retry_source_capture_is_current),
+        (
+            "newest retry backup",
+            super::restore_retry_source_capture_is_current("s", "sn"),
+            format!("EXISTS (SELECT 1 FROM ({retry}) h WHERE h.id = sn.id AND h.newest_suspend)"),
+        ),
     ];
     let (sb_f, sn_f) = (
         format!("s.id FROM {SB_FROM}"),
