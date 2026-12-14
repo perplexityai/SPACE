@@ -263,14 +263,18 @@ where
 ///
 /// Keep the scan's [`newest_suspend_snapshot_current`] guard. A different
 /// current backup cannot vouch for a pin: require a durable full suspend
-/// backup of the exact artifact restore and retention match. Check the
-/// capture's first registration, not a re-upload of prior-cycle bytes.
+/// backup of the exact artifact restore and retention match. Its first
+/// registration must cover the activity clocks, but registration can lag
+/// capture. A pin can survive a wake, so the backup must also name the
+/// execution just retired as the one that captured it.
 ///
 /// The caller must pass its open transaction holding the sandbox row lock
-/// after rechecking `lifecycle = 'suspended'`.
+/// after rechecking `lifecycle = 'suspended'`, and the generation matched by
+/// the execution retirement CAS.
 pub async fn unplace_suspended_after_execution_retired<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
+    retired_generation: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -290,6 +294,7 @@ where
                 AND (s.current_local_artifact_id IS NULL OR EXISTS (
                     SELECT 1 FROM snapshots pin
                      WHERE pin.sandbox_id = s.id
+                       AND pin.generation = $2
                        AND {pinned}
                        AND pin.type = 'full' AND pin.artifact_kind = 'full'
                        AND pin.artifact_origin = 'suspend'
@@ -302,6 +307,7 @@ where
     });
     let projected = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
+        .bind(retired_generation)
         .execute(tx.into_sqlx())
         .await?
         .rows_affected()
