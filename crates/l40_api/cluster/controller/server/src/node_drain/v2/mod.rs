@@ -603,6 +603,9 @@ pub struct V2Node {
     /// `drain_status.terminated_observed_at`, in Unix seconds: when the loop
     /// first saw EC2 list the drain's instance `terminated`.
     pub terminated_observed_at: Option<i64>,
+    /// The instance explicitly named by this generation's observation.
+    /// Legacy observations carry only a timestamp.
+    pub terminated_observed_instance: Option<String>,
     /// `nodes.terminate_decrement_capacity`, which the termination passes on.
     pub decrement_capacity: bool,
     /// `nodes.drain_last_error`, the status the row showed when the tick

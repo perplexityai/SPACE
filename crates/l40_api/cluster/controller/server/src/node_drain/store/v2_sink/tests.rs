@@ -1659,6 +1659,12 @@ async fn the_first_terminated_is_recorded_on_the_asked_instance() -> TestResult 
             "{case}"
         );
         let stored = columns(pool, node_id).await?.2.ok_or("a status")?;
+        let node = listed(pool, node_id).await?;
+        assert_eq!(
+            node.terminated_observed_instance.as_deref(),
+            records.then_some(instance),
+            "{case}"
+        );
         if !records {
             assert_eq!(stored, status, "{case}");
             continue;
