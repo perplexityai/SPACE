@@ -285,52 +285,47 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     upd(&store, |s| s.upsert_pending_build(bad_cr));
     let _ = run_cli(c, &set_cmd).await.unwrap_err();
     let _ = rj(c, format!("{clr_cmd} --force --json")).await;
-    upd(&store, |s| s.upsert_pending_build(seed_drill_job()));
-    assert_eq!(rj(c, &set_cmd).await["settled_jobs"], 0);
-    let mut crash2 = seed_drill_job();
-    let key_s = crash2.idempotency_key.to_string();
-    upd(&store, |s| s.upsert_pending_build(crash2.clone()));
-    let _ = run_cli(c, &clr_cmd).await.unwrap_err();
-    {
-        let mut m = mock.lock().unwrap();
-        (m.list_404, m.listed) = (false, vec![json!({"job_id": J_TWO, "state": null})]);
-    }
-    let _ = run_cli(c, &clr_cmd).await.unwrap_err();
-    mock.lock().unwrap().listed.clear();
-    let res = rj(c, format!("{bcmd} --json")).await;
-    assert!(res["resumed_existing"] == true && res["idempotency_key"] == key_s);
-    assert!(res["job_id"] == J_TWO && res["release_id"] == R_NEW);
+    let unverified = seed_drill_job();
+    let unverified_key = unverified.idempotency_key;
+    let posts_before = mock.lock().unwrap().posts.len();
+    upd(&store, |s| s.upsert_pending_build(unverified));
     assert!(
-        mock.lock()
-            .unwrap()
-            .posts
-            .iter()
-            .filter(|(_, k, _)| k == &key_s)
-            .count()
-            >= 2
-    );
-    crash2.idempotency_key = Uuid::now_v7();
-    let unk_id = crash2.idempotency_key;
-    upd(&store, |s| s.upsert_pending_build(crash2));
-    let _ = err_s(c, &set_cmd).await;
-    assert_eq!(ld(&store).pending_builds[0].idempotency_key, unk_id);
-    let clr_js = format!("{clr_cmd} --json");
-    assert!(err_s(c, &clr_js).await.contains("unresolved build"));
-    assert_eq!(rj(c, &clr_js).await["cleared_pending_builds"], 1);
-    let _ = err_s(c, format!("{bcmd} --json")).await;
-    assert!(ld(&store).pending_builds[0].job_id.is_none());
-    assert!(
-        err_s(c, &set_cmd)
+        err_s(c, format!("state --reset --dry-run --state-file {sf}"))
             .await
-            .contains("environment acknowledgment")
+            .contains("pending build")
     );
-    assert!(err_s(c, &clr_js).await.contains(J_DUP));
+    assert!(
+        err_s(c, format!("state --reset --state-file {sf}"))
+            .await
+            .contains("pending build")
+    );
+    let clr_js = format!("{clr_cmd} --json");
+    for cmd in [
+        set_cmd.clone(),
+        format!("{set_cmd} --dry-run"),
+        bcmd.clone(),
+        format!("{bcmd} --dry-run"),
+        clr_js.clone(),
+        format!("{clr_cmd} --dry-run"),
+    ] {
+        assert!(err_s(c, cmd).await.contains("no recorded job_id"));
+    }
+    let dry_clr = rj(c, format!("{clr_cmd} --force --dry-run --json")).await;
+    assert_eq!(dry_clr["unverified_pending_builds"], 1);
+    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+    assert_eq!(ld(&store).pending_builds[0].idempotency_key, unverified_key);
     assert_eq!(
         rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
         1
     );
+    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+    assert!(ld(&store).pending_builds.is_empty());
+    let _ = run_cli(c, format!("state --reset --dry-run --state-file {sf}"))
+        .await
+        .unwrap();
     {
         let mut m = mock.lock().unwrap();
+        m.list_404 = false;
         m.releases.push(rel_row((R_TWIN, "seed", H_S0), 3, &[]));
         m.statuses.insert(
             J_DUP.into(),
@@ -361,37 +356,6 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     let _ = err_s(c, &set_cmd).await;
     assert!(!ld(&store).drill_release_ids.contains(&uid(R_TWIN)));
     let _ = rj(c, format!("{clr_cmd} --force --json")).await;
-    let mut expired = seed_drill_job();
-    expired.submitted_at = jiff::Timestamp::now()
-        .checked_sub(jiff::SignedDuration::from_mins(23 * 60 + 30))
-        .unwrap();
-    let exp_key = expired.idempotency_key;
-    let posts_before = mock.lock().unwrap().posts.len();
-    upd(&store, |s| s.upsert_pending_build(expired));
-    let _ = err_s(c, &set_cmd).await;
-    assert!(
-        err_s(c, format!("{set_cmd} --dry-run"))
-            .await
-            .contains("23h")
-    );
-    assert!(err_s(c, format!("{bcmd} --dry-run")).await.contains("23h"));
-    let _ = err_s(c, &clr_js).await;
-    assert!(
-        err_s(c, format!("{clr_cmd} --dry-run"))
-            .await
-            .contains("23h")
-    );
-    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
-    assert_eq!(ld(&store).pending_builds[0].idempotency_key, exp_key);
-    assert_eq!(
-        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
-        1
-    );
-    assert!(ld(&store).pending_builds.is_empty());
-    upd(&store, |s| s.upsert_pending_build(seed_drill_job()));
-    let dry_clr = rj(c, format!("{clr_cmd} --dry-run --json")).await;
-    assert_eq!(dry_clr["unverified_pending_builds"], 1);
-    upd(&store, |s| s.pending_builds.clear());
     let mut fail = seed_drill_job();
     fail.job_id = Some(J_FAIL.parse().unwrap());
     upd(&store, |s| s.upsert_pending_build(fail));

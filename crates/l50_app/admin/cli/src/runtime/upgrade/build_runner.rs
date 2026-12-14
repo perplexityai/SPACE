@@ -32,9 +32,6 @@ use crate::admin_client::{AdminClient, CliError};
 
 const CONFLICT_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_CONFLICT_RETRIES: usize = 5;
-// Server `public_idempotency_records.expires_at` is `now() + 24h` (`20261002070625_baseline.up.sql:661`);
-// keep a 1-hour safety margin so an expired reservation is never misread as "never submitted".
-const IDEMPOTENCY_TTL_SAFETY: SignedDuration = SignedDuration::from_hours(23);
 
 const MAX_BUILD_LIST_LIMIT: usize = 50;
 // Window within which a missing builder `state` (`None`) or a full 50-row newest-first page
@@ -102,12 +99,6 @@ pub(super) struct BuildEnvelope {
     pub(super) error: Option<String>,
 }
 
-enum KeyProbeOutcome {
-    NotSubmitted,
-    Accepted(BuildRunId),
-    Unresolved(Option<BuildRunId>),
-}
-
 #[derive(Serialize)]
 struct BuildReport {
     #[serde(flatten)]
@@ -166,11 +157,6 @@ impl PendingBuildJob {
 
     fn release_template_name(&self) -> TemplateName {
         TemplateName::from(self.template_name)
-    }
-
-    fn has_live_idempotency_window(&self) -> bool {
-        let age = Timestamp::now().duration_since(self.submitted_at);
-        !age.is_negative() && age < IDEMPOTENCY_TTL_SAFETY
     }
 }
 
@@ -375,66 +361,11 @@ async fn poll_until_terminal(
     }
 }
 
-async fn probe_reservation(
-    ctx: &BuildRunnerContext<'_>,
-    retry_delay: Option<Duration>,
-    job: &PendingBuildJob,
-) -> Result<KeyProbeOutcome, CliError> {
-    if !job.has_live_idempotency_window() {
-        return Ok(KeyProbeOutcome::Unresolved(None));
-    }
-    let options = IdempotentPostOptions {
-        deadline: ctx.deadline,
-        retry_delay,
-        max_attempts: if retry_delay.is_some() { usize::MAX } else { 1 },
-    };
-    let actual_req = build_idempotent_request(job)?;
-    let probe_url = ctx
-        .client
-        .admin_url("/system-templates/code-runtime/builds");
-    let probe_req = IdempotentBuildRequest {
-        header_value: actual_req.header_value.clone(),
-        payload: json!({
-            "base": "seed@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        }),
-    };
-    let active_err = || CliError::Argument(format!("active submission {}", job.idempotency_key));
-    let (probe_status, probe_body) =
-        post_with_idempotency_key(ctx.client, options, &probe_url, &probe_req).await?;
-    if probe_status == 404 {
-        return Ok(KeyProbeOutcome::NotSubmitted);
-    }
-    if probe_status == 409 && error_is_retryable_conflict(&probe_body) {
-        return Err(active_err());
-    }
-    if probe_status != 409
-        || !probe_body
-            .to_ascii_lowercase()
-            .contains("different request")
-    {
-        return Err(api_error(probe_status, probe_body));
-    }
-    let build_url = ctx
-        .client
-        .admin_url(format!("/system-templates/{}/builds", job.template_name));
-    let (status, body) =
-        post_with_idempotency_key(ctx.client, options, &build_url, &actual_req).await?;
-    match status {
-        200..=299 => {
-            let env: BuildEnvelope = decode(&body, "build start")?;
-            if env.template_name != Some(job.template_name) {
-                return Err(CliError::Decode("template mismatch".into()));
-            }
-            Ok(KeyProbeOutcome::Accepted(env.job_id))
-        }
-        404 => Ok(KeyProbeOutcome::NotSubmitted),
-        409 if error_is_retryable_conflict(&body) => Err(active_err()),
-        // A 409 `OutcomeUnknown` response (even with `details.job_id`) is also
-        // recorded when an older builder did not acknowledge `--environment`, so
-        // only `--clear-pending` may inspect `details.job_id` for liveness.
-        409 => Ok(KeyProbeOutcome::Unresolved(extract_conflict_job_id(&body))),
-        _ => Err(api_error(status, body)),
-    }
+fn missing_job_id_error(job: &PendingBuildJob) -> CliError {
+    CliError::Argument(format!(
+        "pending build {} has no recorded job_id; verify no {} build is running and re-run with --clear-pending --force",
+        job.idempotency_key, job.template_name
+    ))
 }
 
 async fn verify_cluster_identity(ctx: &BuildRunnerContext<'_>) -> Result<(), CliError> {
@@ -584,8 +515,11 @@ async fn drive_to_completion(
             state.release_environments.insert(release_id, target_env);
             state.pending_builds.retain(|e| e.idempotency_key != key);
             save_verified_state(ctx, &state, lock.as_ref()).await?;
+            return Ok(release_id);
         }
-        return Ok(release_id);
+        return Err(CliError::Argument(format!(
+            "pending build {key} was removed before completion could be recorded; release {release_id} was not bound in state"
+        )));
     }
     let lock = ctx.store.lock_for_capture()?;
     if let Some(mut state) = ctx.store.load_with_lock(lock.as_ref())?
@@ -622,29 +556,21 @@ async fn settle_pending_builds(
         if job.terminal_state.is_some() {
             continue;
         }
-        if ctx.dry_run {
-            if job.job_id.is_none() && !job.has_live_idempotency_window() {
-                return Err(CliError::Argument(format!(
-                    "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and run --clear-pending --force",
-                    job.idempotency_key
-                )));
-            }
-            settled_count += 1;
-            continue;
-        }
-        let key = job.idempotency_key;
         if job.job_id.is_none() {
-            // Serialize recovery against any live `run_build` holding `flock` across
+            if ctx.dry_run {
+                return Err(missing_job_id_error(&job));
+            }
+            // Serialize against any live `run_build` holding `flock` across
             // `[save(job_id: None) .. submit_job() .. save(job_id: Some(id))]`.
             let lock = ctx.store.lock_for_capture()?;
-            let mut state = ctx
+            let state = ctx
                 .store
                 .load_with_lock(lock.as_ref())?
                 .unwrap_or_else(|| UpgradeState::new(ctx.store.cluster()));
             let Some(current_job) = state
                 .pending_builds
                 .iter()
-                .find(|e| e.idempotency_key == key)
+                .find(|e| e.idempotency_key == job.idempotency_key)
                 .cloned()
             else {
                 continue;
@@ -654,25 +580,14 @@ async fn settle_pending_builds(
             }
             job = current_job;
             if job.job_id.is_none() {
-                match probe_reservation(ctx, Some(ctx.poll_interval), &job).await? {
-                    KeyProbeOutcome::NotSubmitted => {
-                        state.pending_builds.retain(|e| e.idempotency_key != key);
-                        save_verified_state(ctx, &state, lock.as_ref()).await?;
-                        continue;
-                    }
-                    KeyProbeOutcome::Accepted(accepted_id) => {
-                        job.job_id = Some(accepted_id);
-                        state.upsert_pending_build(job.clone());
-                        save_verified_state(ctx, &state, lock.as_ref()).await?;
-                    }
-                    KeyProbeOutcome::Unresolved(unverified_id) => {
-                        return Err(CliError::Argument(format!(
-                            "unresolved build {key} (unverified job: {unverified_id:?}): builder environment acknowledgment was not recorded"
-                        )));
-                    }
-                }
+                return Err(missing_job_id_error(&job));
             }
         }
+        if ctx.dry_run {
+            settled_count += 1;
+            continue;
+        }
+        let key = job.idempotency_key;
         settled_count += 1;
         let release_id = drive_to_completion(ctx, None, &mut job).await?;
         completed_by_key.insert(key, (job, release_id));
@@ -742,29 +657,15 @@ async fn clear_pending_builds(
     for job in &state.pending_builds {
         let resolved_job_id = match job.job_id {
             Some(existing_id) => Some(existing_id),
-            None if !job.has_live_idempotency_window() => {
+            None => {
                 if !force {
-                    return Err(CliError::Argument(format!(
-                        "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and re-run with --clear-pending --force",
-                        job.idempotency_key
-                    )));
+                    return Err(missing_job_id_error(job));
+                }
+                if ctx.dry_run {
+                    unverified_count += 1;
                 }
                 None
             }
-            None if ctx.dry_run => {
-                unverified_count += 1;
-                None
-            }
-            None => match probe_reservation(ctx, None, job).await? {
-                KeyProbeOutcome::NotSubmitted => None,
-                KeyProbeOutcome::Accepted(id) | KeyProbeOutcome::Unresolved(Some(id)) => Some(id),
-                KeyProbeOutcome::Unresolved(None) => {
-                    return Err(CliError::Argument(format!(
-                        "unresolved build {}; builder outcome is unknown without a recorded job_id",
-                        job.idempotency_key
-                    )));
-                }
-            },
         };
         if let Some(job_id) = resolved_job_id {
             let url = ctx
@@ -861,15 +762,13 @@ async fn run_build(
             pending_jobs.len()
         )));
     }
+    if let Some(matched) = &matched_existing
+        && matched.job_id.is_none()
+    {
+        return Err(missing_job_id_error(matched));
+    }
     if ctx.dry_run {
-        if let Some(matched) = &matched_existing {
-            if matched.job_id.is_none() && !matched.has_live_idempotency_window() {
-                return Err(CliError::Argument(format!(
-                    "pending build {} has no job_id and exceeded 23h idempotency TTL; verify no build is running and run --clear-pending --force",
-                    matched.idempotency_key
-                )));
-            }
-        } else {
+        if matched_existing.is_none() {
             ensure_no_live_builds(ctx, &job.release_template_name()).await?;
         }
         let resumed_existing = matched_existing.is_some();
