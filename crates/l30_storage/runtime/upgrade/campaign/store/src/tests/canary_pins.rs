@@ -119,6 +119,15 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
             )
             .await?
         );
+        // Simulate a skipped row left with `started = TRUE` by an older writer; new insert_pending
+        // clears `started = FALSE` on reopen so untouched items stay ahead of it.
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET started = TRUE WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(ids[1])
+        .execute(pool)
+        .await?;
         insert_pending(&db, cid, kind.subject_kind(), &[ids[1]], 5).await?;
         let mut cur = Some(ids[1]);
         let next = if kind == Tpl { ids[0] } else { ids[2] };
