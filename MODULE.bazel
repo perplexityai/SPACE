@@ -63,6 +63,17 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
+# Backport bazel-contrib/rules_distroless#279 (shipped in v0.11.1, not yet on
+# BCR) so `deb_import` returns `rctx.repo_metadata(reproducible = True)` and
+# enters Bazel 9's `--repo_contents_cache` instead of re-downloading all 98
+# `.deb` packages on every CI run. Drop once `rules_distroless >= 0.11.1` is
+# available on BCR.
+single_version_override(
+    module_name = "rules_distroless",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-distroless-deb-import-reproducible.patch"],
+)
+
 single_version_override(
     module_name = "rules_rs",
     patch_strip = 1,
