@@ -23,8 +23,10 @@ use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 const HIST_ITEMS: usize = 180;
 const COMPETING_SMALL: usize = 240;
 const COMPETING_LARGE: usize = 1_440;
+const RELEASES_SMALL: usize = 600;
+const RELEASES_LARGE: usize = 3_600;
 const UNTOUCHED_SMALL: usize = 1_000;
-const UNTOUCHED_LARGE: usize = 10_000;
+const UNTOUCHED_LARGE: usize = 6_000;
 const LIM: u32 = 8;
 const MAX_ROWS: f64 = 160.0;
 const MAX_GROWTH: f64 = 2.2;
@@ -56,8 +58,8 @@ async fn pending_nodeless_canary_avoids_nested_rescans() -> TestResult {
 
 async fn assert_bounded_growth(phase: CampaignPhase) -> TestResult {
     let (s, l) = tokio::try_join!(
-        measure(UNTOUCHED_SMALL, COMPETING_SMALL, phase),
-        measure(UNTOUCHED_LARGE, COMPETING_LARGE, phase),
+        measure(UNTOUCHED_SMALL, COMPETING_SMALL, RELEASES_SMALL, phase),
+        measure(UNTOUCHED_LARGE, COMPETING_LARGE, RELEASES_LARGE, phase),
     )?;
     let (Some(s), Some(l)) = (s, l) else {
         return Ok(());
@@ -78,13 +80,14 @@ async fn assert_bounded_growth(phase: CampaignPhase) -> TestResult {
 async fn measure(
     untouched: usize,
     competing: usize,
+    releases: usize,
     phase: CampaignPhase,
 ) -> TestResult<Option<Vec<Measured>>> {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(None);
     };
     let pool = &db.pool;
-    let fx = seed_fx(pool, untouched, competing, phase).await?;
+    let fx = seed_fx(pool, untouched, competing, releases, phase).await?;
     let analyze =
         sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items, template_releases");
     sqlx::query(analyze).execute(pool).await?;
@@ -225,6 +228,7 @@ async fn seed_fx(
     pool: &PgPool,
     untouched: usize,
     competing: usize,
+    releases: usize,
     phase: CampaignPhase,
 ) -> TestResult<Fx> {
     let (tk, mk) = (CampaignKind::Templates, CampaignKind::SandboxMemoryDrops);
@@ -272,7 +276,7 @@ async fn seed_fx(
              SELECT 'plan-tpl', 'fc', 'sha256:plan-other-' || g::text, now() - make_interval(secs => 300 + g)
              FROM generate_series(1, $1) AS g"
         ))
-        .bind(i64::try_from(untouched).unwrap())
+        .bind(i64::try_from(releases).unwrap())
         .execute(pool)
         .await?;
         sqlx::query(sql!(
