@@ -17,6 +17,9 @@ use super::{
     RestoreSourcePlacement, RestoreSourceSelection, SuspendRestoreSnapshot, disk_pin_node_name,
     select_restore_source, suspend_restore_storage_uri, unordered_restore_source_message,
 };
+use crate::action_stamp::{
+    ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_started_after_start,
+};
 use crate::drain_terminate::evacuation_verdict::{
     EvacuationVerdict, ReleaseReason, ReportedEvacuation, evacuation_verdicts,
 };
@@ -272,12 +275,86 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
     .await?;
     assert_eq!(h.sel(pre_sb, NodeLookup).await?, Some(pre_reup));
 
-    // Activation can preserve a full pin in either resident state. Only
-    // former-host readiness projects a suspend, not an actual user wake.
+    // The restore places its pod after the capture. Its claim is over
+    // when a former host checks the full pin that activation preserved.
+    let [na, nb] = [NodeId::new(), NodeId::new()];
+    insert_ready_worker_node(h.0, na).await?;
+    insert_ready_worker_node(h.0, nb).await?;
     for lifecycle in ["started", "paused"] {
-        let sb = h.sb(lifecycle, Some(5), Some(60)).await?;
+        let sb = h.sb("suspended", Some(5), None).await?;
         h.kubernetes(sb).await?;
-        h.rd(sb, Uuid::now_v7(), Some(4), 40).await?;
+        let pin = Uuid::now_v7();
+        let ready = h.rd(sb, pin, Some(5), 30).await?;
+        h.pin(sb, pin).await?;
+        assert!(
+            claim_user_restore(h.0, sb, 60, Uuid::now_v7(), 30, None)
+                .await?
+                .is_some()
+        );
+        let mut tx = h.0.begin().await?;
+        assert!(crate::row_locks::lock_exists(&mut *tx, sb).await?);
+        crate::wake::record_pod_node_placement(&mut *tx, sb, nb).await?;
+        tx.commit().await?;
+        // A later named backup is outside the actual claim. After recovery
+        // it would be inside the next claim and win only the legacy retry.
+        let named = h
+            .bk(sb, (Some(Uuid::now_v7()), "snapshot", "ready", Some(6), 0))
+            .await?;
+        assert_eq!(h.sel(sb, Retry).await?, Some(ready));
+        assert!(durably_restorable(h.0, sb).await?, "real claim cutoff");
+        assert!(stamp_started_after_start(h.0, sb, StartSubstrate::ClaimsRestoring).await?);
+        if lifecycle == "paused" {
+            assert!(stamp_action_lifecycle(h.0, sb, ActionStamp::Pause).await?);
+        }
+        let placed = RestoreSourcePlacement::PlacedOn(&[nb]);
+        let lookup = select_restore_source(h.0, sb, NodeLookup, placed).await?;
+        assert_eq!(
+            lookup.selected().map(|s| s.snapshot_id),
+            Some(ready),
+            "{lifecycle}"
+        );
+        assert!(
+            !durably_restorable(h.0, sb).await?,
+            "{lifecycle} with a later named full backup"
+        );
+        // Direct already retried by capture order on the same history.
+        let mut tx = h.0.begin().await?;
+        sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
+            .bind(sb)
+            .bind(SubstrateKind::Space)
+            .execute(&mut *tx)
+            .await?;
+        assert!(
+            durably_restorable(&mut *tx, sb).await?,
+            "Direct {lifecycle}"
+        );
+        tx.rollback().await?;
+        sqlx::query(sql!(
+            "WITH removed AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1)
+             DELETE FROM snapshots WHERE id = $1"
+        ))
+        .bind(named)
+        .execute(h.0)
+        .await?;
+        assert!(
+            durably_restorable(h.0, sb).await?,
+            "{lifecycle} with a full pin captured before placement"
+        );
+        for mode in [PlacementFresh, NewestFull, Retry] {
+            assert_eq!(
+                select_restore_source(h.0, sb, mode, RestoreSourcePlacement::Any).await?,
+                RestoreSourceSelection::Unavailable,
+                "{lifecycle} {mode:?}"
+            );
+        }
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET current_local_artifact_id = NULL,
+                    current_local_artifact_kind = NULL, current_local_artifact_origin = NULL
+              WHERE id = $1"
+        ))
+        .bind(sb)
+        .execute(h.0)
+        .await?;
         assert!(
             !durably_restorable(h.0, sb).await?,
             "{lifecycle} without a pin"
@@ -295,25 +372,33 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
             !durably_restorable(h.0, sb).await?,
             "{lifecycle} with a disk pin"
         );
-        let pin = Uuid::now_v7();
-        h.pin(sb, pin).await?;
+        h.pin(sb, Uuid::now_v7()).await?;
         assert!(
             !durably_restorable(h.0, sb).await?,
             "{lifecycle} with only another artifact backed"
         );
-        let ready = h.rd(sb, pin, Some(5), 30).await?;
+        h.pin(sb, pin).await?;
+        // Two backup attempts of the pin at different locations tie for
+        // the timestamp reader. Roll back the tie before testing uploads.
+        let another = h.rd(sb, pin, Some(5), 20).await?;
+        let mut tx = h.0.begin().await?;
+        sqlx::query(sql!(
+            "UPDATE snapshots SET timestamp = (SELECT timestamp FROM snapshots WHERE id = $1)
+              WHERE id = $2"
+        ))
+        .bind(ready)
+        .bind(another)
+        .execute(&mut *tx)
+        .await?;
+        assert!(
+            !durably_restorable(&mut *tx, sb).await?,
+            "{lifecycle} with tied locations"
+        );
+        tx.rollback().await?;
         assert!(
             durably_restorable(h.0, sb).await?,
-            "{lifecycle} with a full pin"
+            "{lifecycle} after a backup retry"
         );
-        for mode in [PlacementFresh, NewestFull, Retry] {
-            assert_eq!(
-                select_restore_source(h.0, sb, mode, RestoreSourcePlacement::Any).await?,
-                RestoreSourceSelection::Unavailable,
-                "{lifecycle} {mode:?}"
-            );
-        }
-        assert_eq!(h.sel(sb, NodeLookup).await?, Some(ready), "{lifecycle}");
         h.bk(
             sb,
             (Some(Uuid::now_v7()), "suspend", "creating", Some(6), 10),
@@ -364,9 +449,6 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
         "the evacuation still has no pre-claim source"
     );
 
-    let [na, nb] = [NodeId::new(), NodeId::new()];
-    insert_ready_worker_node(h.0, na).await?;
-    insert_ready_worker_node(h.0, nb).await?;
     let psb = h.sb("suspended", Some(5), None).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"

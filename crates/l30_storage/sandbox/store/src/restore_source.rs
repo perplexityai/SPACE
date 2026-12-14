@@ -286,9 +286,11 @@ pub(crate) fn restore_selection_join(
     let joins = source_joins(selector);
     let upload = newer_upload();
     let legacy = legacy_candidates(selector);
-    // Scope all the portability fragments' snapshots probes to one indexed
-    // read per projection. Keep all types and states: even a non-candidate
-    // can witness a post-claim pin or establish the first registration.
+    // Scope the probes to one indexed read per projection. The CTE shadows
+    // snapshots for all three fragments above: keep its columns in sync with
+    // their reads rather than materializing payloads like execution_metadata.
+    // Keep all types and states: even a non-candidate can witness a post-claim
+    // pin or establish the first registration.
     //
     // The timestamp reader has no tie-breaker. Every possible first row
     // must agree on the bytes and the validated location. Without artifact
@@ -335,9 +337,10 @@ pub(crate) fn restore_selection_join(
 /// a different pin. An evacuation uses NewestFull on every attempt; once
 /// claimed, disposal also needs its pre-claim source, not just a later
 /// publication that the evacuation could now load. Activation can preserve
-/// a full pin on a started or paused row. For a former host checking its
-/// cache, ask how that row would restore if suspended now, without making
-/// it eligible for a suspend restore.
+/// a full pin on a started or paused row. For a former host, model recovery
+/// to suspended: pod and orphan recovery clear placement, which can postdate
+/// the pin. Keep the retry check: a legacy retry could pick another backup
+/// even when the first wake would use the pin.
 pub(super) async fn durable_restore_source(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -359,7 +362,9 @@ pub(super) async fn durable_restore_source(
         sql!(format!(
             "WITH target AS MATERIALIZED (
                    SELECT id, CASE WHEN lifecycle IN ('started', 'paused') THEN 'suspended' ELSE lifecycle END AS lifecycle,
-                          managed_by = $2 AS direct, placement_changed_at, current_local_artifact_id,
+                          CASE WHEN lifecycle IN ('started', 'paused') THEN NULL
+                               ELSE placement_changed_at END AS placement_changed_at,
+                          managed_by = $2 AS direct, current_local_artifact_id,
                           current_local_artifact_kind, evacuation_restore_target,
                           CASE WHEN lifecycle = 'restoring' THEN lifecycle_changed_at
                                ELSE statement_timestamp() END AS lifecycle_changed_at
