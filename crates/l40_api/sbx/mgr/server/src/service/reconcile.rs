@@ -520,16 +520,14 @@ impl SandboxManagerService {
             self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
             return Ok(());
         }
-        // A v2 drain doesn't move a stopped sandbox, so a node known sealed
-        // doesn't stop a sandbox on its idle policy, whether suspended,
-        // started or paused: held like the stages above, the row keeps its
-        // state, and the first pass after the node is unsealed stops it. An
+        // A v2 drain doesn't move a stopped sandbox, so the gate holds idle
+        // auto-stops while the node is sealed or its seal is unreadable
+        // ([`NodeWriter::IdleStop`]). Once the node is known to be unsealed,
+        // the next pass can stop the sandbox if the stop is still due. An
         // admitted stop holds a producer token until its state write commits:
         // it takes only the wake lock, which a drain's artifact-lock confirm
         // doesn't exclude, so a drain that seals the node meanwhile reports
-        // the sandbox pending instead of finding it where it was. The stop
-        // leaves the sandbox without a VM, so the gate refuses it on a node
-        // known sealed whatever its lifecycle ([`NodeWriter::IdleStop`]). An
+        // the sandbox pending instead of finding it where it was. An
         // idle suspend isn't held, since the drain wants it. The node's Stop
         // RPC isn't refused: the Kubernetes teardown calls it first in every
         // delete.
