@@ -18,6 +18,7 @@ from space_smoke.fixtures import (
     KindAdmin,
     KindEcw,
     KindNetworkEcw,
+    KindTemplateCapture,
 )
 from space_smoke.registry import scenario
 
@@ -29,6 +30,7 @@ __all__ = [
     "KindAdmin",
     "KindEcw",
     "KindNetworkEcw",
+    "KindTemplateCapture",
     "KindWarmPoolConfig",
     "NetworkConfig",
     "SandboxConfig",

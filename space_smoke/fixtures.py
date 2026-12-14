@@ -54,6 +54,7 @@ from space_smoke.capabilities import (
     ReleaseStorageRow,
     SnapshotRowFacts,
     StartupRecoveryControl,
+    TemplateCaptureControl,
     SuspendCodecControl,
     SandboxNetworkIsolationControl,
     StorageExchangeControl,
@@ -2909,6 +2910,39 @@ class RetentionAssertions:
                 "snapshot_row_exists": self._control.snapshot_exists(record.snapshot_id)
             },
         )
+
+
+@dataclass(frozen=True)
+class KindTemplateCapture(ScenarioFixture):
+    """Node-service fault on either isolated substrate; no client sandbox."""
+
+    fixture_name: ClassVar[str] = "kind_template_capture"
+    timeout_minutes: ClassVar[int] = 20
+    control: TemplateCaptureControl
+
+    def interrupt(self) -> tuple[str, str]:
+        node = self.control.sandbox_pool_nodes()[0]
+        name = f"smoke-capture-{secrets.token_hex(8)}"
+        sandbox_id: str | None = None
+        self._context.scope.defer(
+            "remove throwaway capture template",
+            lambda: self.control.cleanup_capture_template(node, name, sandbox_id),
+            critical=True,
+        )
+        sandbox_id = self.control.interrupt_template_capture(node, name)
+        self.record("interrupted_capture", sandbox_id)
+        return node, sandbox_id
+
+    def expect_reclaimed(self, node: str, sandbox_id: str) -> None:
+        deadline = time.monotonic() + 420
+        while (state := self.control.node_sandbox_state(node, sandbox_id)) is not None:
+            self.verify(
+                time.monotonic() < deadline,
+                "interrupted capture sandbox survived recovery",
+                last_state=state,
+            )
+            self.wait(2)
+        self.record("capture_row", "absent")
 
 
 class KindAdmin(ScenarioFixture):

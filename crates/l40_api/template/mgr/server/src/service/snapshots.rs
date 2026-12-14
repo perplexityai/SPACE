@@ -22,6 +22,14 @@ pub(super) struct BuiltBaseSnapshot {
     pub(super) memory_mib: u32,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CaptureError {
+    #[error(transparent)]
+    Failed(#[from] Status),
+    #[error("create template base snapshot: {0}")]
+    CheckpointUnconfirmed(#[source] Status),
+}
+
 fn base_snapshot_start_request(
     sandbox_id: String,
     vcpu: u32,
@@ -81,7 +89,7 @@ pub(super) fn base_snapshot_create_request(
         volume_encryption: false,
         boot_mode: pplx_space_sbx_mgr_client::proto::BootMode::Cold.into(),
         blocking: false,
-        sandbox_id: None,
+        sandbox_id: Some(pplx_space_sandbox_model::SandboxId::new().to_string()),
         content_hash: Some(content_hash.to_string()),
         env: Default::default(),
         auto_lifecycle: None,
@@ -199,7 +207,7 @@ impl TemplateManagerService {
         &self,
         sbx_client: &mut pplx_space_sbx_mgr_client::SandboxManagerGrpcClient,
         args: BuildBaseSnapshotArgs<'_>,
-    ) -> Result<BuiltBaseSnapshot, Status> {
+    ) -> Result<BuiltBaseSnapshot, CaptureError> {
         let BuildBaseSnapshotArgs {
             sandbox_id,
             template_name,
@@ -253,7 +261,7 @@ impl TemplateManagerService {
                 },
             )
             .await
-            .map_err(|e| Status::internal(format!("create template base snapshot: {e}")))?;
+            .map_err(CaptureError::CheckpointUnconfirmed)?;
         let snapshot_resp = snapshot_resp.into_inner();
         let snap_hash = snapshot_resp.snapshot_hash;
         let snapshot_memory_mib = if snapshot_resp.memory_mib == 0 {
@@ -303,7 +311,8 @@ impl TemplateManagerService {
                 "template build {template_name}@{} was deleted during its base snapshot \
                  capture; the snapshot was discarded",
                 partition.build_dir_name(content_hash)
-            )));
+            ))
+            .into());
         }
         crate::node_state_sync::mark_template_dirty(&self.db, template_name);
 
@@ -613,15 +622,17 @@ impl TemplateManagerService {
         // Pool sandboxes can still start from this snapshot; the snapshot
         // builder itself must not snapshot a guest restored from an older
         // snapshot, or stale guest/sidecar state can get baked back in.
-        Self::capture_in_temporary_sandbox(
-            sbx_client.clone().create(base_snapshot_create_request(
+        let mut creator = sbx_client.clone();
+        self.capture_in_temporary_sandbox(
+            base_snapshot_create_request(
                 template_name,
                 content_hash,
                 partition,
                 snapshot_rootfs_size_mb,
                 runtime,
-            )),
+            ),
             ready_timeout,
+            async |request| creator.create(request).await,
             async |sandbox_id| {
                 self.do_build_base_snapshot(
                     &mut sbx_client,
@@ -646,9 +657,13 @@ impl TemplateManagerService {
     }
 
     pub(super) async fn capture_in_temporary_sandbox<Stop, Delete>(
-        create: impl Future<Output = Result<Response<sbx_proto::CreateResponse>, Status>>,
+        &self,
+        request: sbx_proto::CreateRequest,
         ready_timeout: u32,
-        build: impl AsyncFnOnce(&str) -> Result<BuiltBaseSnapshot, Status>,
+        create: impl AsyncFnOnce(
+            sbx_proto::CreateRequest,
+        ) -> Result<Response<sbx_proto::CreateResponse>, Status>,
+        build: impl AsyncFnOnce(&str) -> Result<BuiltBaseSnapshot, CaptureError>,
         mut stop: impl FnMut(sbx_proto::StopRequest) -> Stop,
         mut delete: impl FnMut(sbx_proto::DeleteRequest) -> Delete,
     ) -> Result<BuiltBaseSnapshot, Status>
@@ -656,20 +671,49 @@ impl TemplateManagerService {
         Stop: Future<Output = Result<Response<sbx_proto::StopResponse>, Status>>,
         Delete: Future<Output = Result<Response<sbx_proto::DeleteResponse>, Status>>,
     {
-        let create_resp = create
-            .await
-            .map_err(|e| Status::internal(format!("sbx create: {e}")))?;
-        let sandbox_id = create_resp.into_inner().sandbox_id;
+        let claim = self.begin_capture(&request).await?;
+        let sandbox_id = &claim.key;
+        let create_resp = match create(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                // Cold, non-autostart Create rejects these before insertion.
+                // In particular, a conflicting row does not belong to this request.
+                if matches!(
+                    error.code(),
+                    tonic::Code::AlreadyExists
+                        | tonic::Code::InvalidArgument
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::FailedPrecondition
+                        | tonic::Code::NotFound
+                        | tonic::Code::Unimplemented
+                ) {
+                    self.forget_capture(sandbox_id).await;
+                }
+                return Err(Status::internal(format!("sbx create: {error}")));
+            }
+        };
+        if create_resp.into_inner().sandbox_id != *sandbox_id {
+            return Err(Status::internal("unexpected capture sandbox identity"));
+        }
+        self.observe_capture(sandbox_id).await;
 
         let build_timeout = Duration::from_secs(
             u64::from(ready_timeout).saturating_add(BASE_SNAPSHOT_BUILD_TIMEOUT_GRACE_SECS),
         );
-        let result = match tokio::time::timeout(build_timeout, build(&sandbox_id)).await {
-            Ok(result) => result,
-            Err(_) => Err(Status::deadline_exceeded(format!(
-                "template base snapshot build timed out after {}s",
-                build_timeout.as_secs()
-            ))),
+        // A checkpoint may still be writing into the sandbox's staging
+        // directory. Recovery checks its lifecycle before requesting Delete.
+        let result = match tokio::time::timeout(build_timeout, build(sandbox_id)).await {
+            Ok(Ok(built)) => Ok(built),
+            Ok(Err(CaptureError::Failed(error))) => Err(error),
+            Ok(Err(error @ CaptureError::CheckpointUnconfirmed(_))) => {
+                return Err(Status::internal(error.to_string()));
+            }
+            Err(_) => {
+                return Err(Status::deadline_exceeded(format!(
+                    "template base snapshot build timed out after {}s",
+                    build_timeout.as_secs()
+                )));
+            }
         };
 
         // Stop must not spend Delete's budget or run again after Delete
@@ -685,7 +729,7 @@ impl TemplateManagerService {
         .await
         {
             tracing::warn!(
-                %sandbox_id, %error,
+                %error,
                 "could not confirm that the temporary base snapshot sandbox stopped; attempting delete"
             );
         }
@@ -701,9 +745,11 @@ impl TemplateManagerService {
         .await
         {
             tracing::warn!(
-                %sandbox_id, %error,
-                "could not confirm temporary base snapshot sandbox cleanup; verify the sandbox state"
+                %error,
+                "temporary base snapshot sandbox cleanup deferred to recovery"
             );
+        } else {
+            self.forget_capture(sandbox_id).await;
         }
 
         result

@@ -1779,8 +1779,8 @@ impl TemplateManagerService {
         self.spawn_prefetch_loop();
         self.spawn_node_state_dirty_syncer();
         self.spawn_network_policy_notification_syncer();
-        // Budgeted by `SPACE_TEMPLATE_CACHE_BUDGET_BYTES`; an explicit
-        // zero turns eviction off and leaves only the rowless-dir check.
+        // The first tick runs immediately, even with eviction off. Use that
+        // single owner for startup capture cleanup and all subsequent retries.
         self.spawn_eviction_loop(shutdown);
 
         let service = self.clone();

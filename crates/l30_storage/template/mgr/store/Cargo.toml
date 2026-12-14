@@ -15,6 +15,7 @@ sqlite.template-manager = [
   "pools",
   "template_build_components",
   "template_builds",
+  "template_capture_sandboxes",
   "template_local_policy_sequence",
   "template_network_policy_notifications",
   "template_pinned_releases",

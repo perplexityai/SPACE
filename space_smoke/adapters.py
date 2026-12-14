@@ -10748,6 +10748,33 @@ class KindHarness:
 
     # --- template-manager startup recovery -------------------------------
 
+    def interrupt_template_capture(self, node_name: str, template: str) -> str:
+        """Crash only the local capture owner, after Create but before cleanup."""
+        name = _capture_template_name(template)
+        self._require_isolated_kind("capture interruption")
+        result = self._node_shell_exec(
+            node_name, _INTERRUPT_TEMPLATE_CAPTURE, name, TEMPLATE_CACHE_ROOT,
+            TEMPLATE_CACHE_OWNER, TEMPLATE_CACHE_GROUP, SANDBOX_CACHE_ROOT, timeout=600,
+        )
+        return _sql_uuid(_require_ok(result, "interrupt a base snapshot capture").strip())
+
+    def cleanup_capture_template(self, node_name: str, template: str, interrupted: str | None) -> None:
+        """Only after the verdict: disarm startup rebuilds and remove this fixture."""
+        name = _capture_template_name(template)
+        self._require_isolated_kind("capture fixture cleanup")
+        # A restart can start a new capture. Let it finish; do not mistake its
+        # sandbox for the interrupted one or delete a live build out from under it.
+        leftover = (
+            _sql_uuid(interrupted)
+            if interrupted and self.node_sandbox_state(node_name, interrupted) is not None
+            else ""
+        )
+        result = self._node_shell_exec(
+            node_name, _CLEANUP_TEMPLATE_CAPTURE, name, TEMPLATE_CACHE_ROOT, leftover, timeout=300,
+        )
+        _require_ok(result, "clean up interrupted capture fixture")
+        self.delete_template(node_name, name)
+
     def other_sandbox_worker_node(self, excluding_node: str) -> str:
         nodes = [n for n in self.sandbox_pool_nodes() if n != _kube_node_name(excluding_node)]
         if not nodes:
@@ -12297,6 +12324,72 @@ row="$(printf '%s\n' "$sandboxes" | grep -F '__SHORT_ID__' || true)"
 printf '%s\n' "$row" | grep -oE '┆ *(__STATES__) *┆' | head -n 1 | tr -d '┆ '
 """
 
+# Watch locally: a round trip to the test runner can miss the entire boot.
+# Keep the pinned template untouched, including its snapshot policy and files.
+_INTERRUPT_TEMPLATE_CAPTURE = r"""set -euo pipefail
+name=$1
+dir=$2/$name
+seed=$(space-tmplmgr get --template seed --tag latest | awk '$1 == "template_dir:" {print $2}')
+[[ "$seed" == "$2"/seed/* && ! -e "$dir" ]]
+install -d -m 2770 -o "$3" -g "$4" "$dir"
+cp --reflink=auto --sparse=always "$seed/rootfs.ext4" "$seed/metadata.json" "$dir/"
+chown "$3:$4" "$dir/rootfs.ext4" "$dir/metadata.json"
+space-tmplmgr register --template "$name" >&2
+pids=()
+for proc in /proc/[0-9]*; do
+    if [[ $(cat "$proc/comm" 2>/dev/null || true) == space-tmplmgr-s ]]; then
+        pids+=("${proc##*/}")
+    fi
+done
+[[ ${#pids[@]} == 1 ]]
+pid=${pids[0]}
+space-tmplmgr base-snapshot --template "$name" --state true >&2 &
+client=$!
+trap 'kill "$client" 2>/dev/null || true; wait "$client" || true' EXIT
+capture_label() {
+    space-sbxmgr list | awk -F '┆' -v name="$name" '
+        {gsub(/[[:space:]]/, ""); sub(/^│/, "", $1); sub(/│$/, "", $NF)}
+        $6 == name && $NF == "tmplmgr@local" && $3 ~ /^(created|starting|started|paused)$/ {print $1}'
+}
+until (( SECONDS > 180 )); do
+    short=$(capture_label)
+    if [[ "$short" =~ ^[0-9a-f]{8}$ ]]; then
+        matches=("$5"/*-????"$short")
+        [[ ${#matches[@]} == 1 && -d ${matches[0]} ]]
+        [[ $(cat "/proc/$pid/comm") == space-tmplmgr-s ]]
+        kill -KILL "$pid"
+        wait "$client" || true
+        trap - EXIT
+        [[ $(capture_label) == "$short" ]]
+        printf '%s\n' "${matches[0]##*/}"
+        exit 0
+    fi
+    kill -0 "$client"
+    sleep 0.05
+done
+echo "did not observe an interruptible capture" >&2
+exit 1
+"""
+
+_CLEANUP_TEMPLATE_CAPTURE = r"""set -euo pipefail
+name=$1
+[[ -d "$2/$name" ]] || exit 0
+until space-tmplmgr list >/dev/null; do
+    (( SECONDS < 90 )) || exit 1
+    sleep 2
+done
+space-tmplmgr base-snapshot --template "$name" --state false
+if [[ -n "$3" ]]; then
+    space-sbxmgr delete "$3" --template "$name" --blocking
+fi
+while :; do
+    rows=$(space-sbxmgr list)
+    grep -F "$name" <<<"$rows" | grep -F 'tmplmgr@local' || break
+    (( SECONDS < 240 )) || exit 1
+    sleep 2
+done
+"""
+
 # Watches the worker's node-manager and SIGSTOPs it (and an nft child) at a
 # moment of its firewall pass; see `stop_node_manager_when`. Prints one JSON
 # line; exit 2 when the moment never came.
@@ -12827,11 +12920,17 @@ def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
     return None if newest is None else _pod_render_from_item(newest)
 
 
+def _capture_template_name(value: str) -> str:
+    if not re.fullmatch(r"smoke-capture-[0-9a-f]{16}", value):
+        raise ValueError("refusing non-fixture capture template")
+    return value
+
+
 def _smoke_template_name(value: str) -> str:
     """Only the scenarios' own throwaway names reach the on-node shell."""
 
     if not re.fullmatch(
-        r"smoke-lru-[0-9a-f]{8}|smoke-rec-[0-9a-f]{8}-(happy|stale|orphan|tamper|drift)",
+        r"smoke-lru-[0-9a-f]{8}|smoke-rec-[0-9a-f]{8}-(happy|stale|orphan|tamper|drift)|smoke-capture-[0-9a-f]{16}",
         value,
     ):
         raise ValueError(f"refusing template name {value!r}")

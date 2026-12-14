@@ -399,7 +399,7 @@ impl TemplateManagerService {
                     "import already in progress for '{lock_key}'"
                 )));
             }
-            ImportGuard {
+            InFlightGuard {
                 set: Arc::clone(&self.importing_templates),
                 key: lock_key,
             }

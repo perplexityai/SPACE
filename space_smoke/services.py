@@ -63,6 +63,7 @@ from space_smoke.fixtures import (
     KindAdmin,
     KindEcw,
     KindNetworkEcw,
+    KindTemplateCapture,
     create_owned_ecw_sandbox,
     retry_sandbox_delete,
 )
@@ -225,6 +226,12 @@ class SmokeServices:
         sandbox: SandboxConfig,
         sandbox_count: int = 1,
     ) -> Fixture:
+        if fixture_type is KindTemplateCapture:
+            if self.kind is None:
+                raise SmokeConfigurationError("template capture faults require the kind backend")
+            with context.phase("bootstrap kind stack"):
+                self.kind.bootstrap()
+            return cast(Fixture, KindTemplateCapture(context, cast(Any, self.kind)))
         if fixture_type is KindAdmin:
             if self.kind is None:
                 raise SmokeConfigurationError("KindAdmin requires the kind backend")
@@ -751,6 +758,7 @@ class SmokeServices:
             KindAdmin,
             KindEcw,
             KindNetworkEcw,
+            KindTemplateCapture,
             NativeHardeningFixture,
             KindNativeHardeningFixture,
         ):
@@ -765,6 +773,8 @@ class SmokeServices:
             )
         if scenario.fixture_type is KindNetworkEcw and backend != KIND_BACKEND:
             raise SmokeConfigurationError("gateway observation requires the kind backend")
+        if scenario.fixture_type is KindTemplateCapture and backend != KIND_BACKEND:
+            raise SmokeConfigurationError("template capture faults require the kind backend")
         if (
             scenario.fixture_type is KindNativeHardeningFixture
             and backend != KIND_BACKEND

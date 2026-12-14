@@ -12,7 +12,7 @@ from typing import Any, Generic, TypeVar, cast, get_type_hints
 from space_smoke.config import SandboxConfig
 from space_smoke.console import BROWSERS
 from space_smoke.direct_node import DirectNodeRecoveryFixture
-from space_smoke.fixtures import CommandSandboxFixture, Ecw, KindAdmin, KindEcw, KindNetworkEcw
+from space_smoke.fixtures import CommandSandboxFixture, Ecw, KindAdmin, KindEcw, KindNetworkEcw, KindTemplateCapture
 from space_smoke.native_hardening import NativeHardeningFixture
 from space_smoke.native_recovery import KindNativeHardeningFixture
 from space_smoke.runtime import ScenarioContext, SmokeConfigurationError
@@ -29,6 +29,7 @@ FIXTURE_BACKENDS: dict[type[Any], frozenset[str]] = {
     KindAdmin: frozenset({"kind"}),
     KindEcw: frozenset({"kind"}),
     KindNetworkEcw: frozenset({"kind"}),
+    KindTemplateCapture: frozenset({"kind"}),
 }
 
 # The control-plane substrates a fixture can drive: the Kubernetes substrate
@@ -51,6 +52,7 @@ FIXTURE_SUBSTRATES: dict[type[Any], frozenset[str]] = {
     KindAdmin: frozenset({"kubernetes"}),
     KindEcw: frozenset({"kubernetes"}),
     KindNetworkEcw: frozenset({"kubernetes", "direct"}),
+    KindTemplateCapture: frozenset({"kubernetes", "direct"}),
 }
 SUBSTRATES = frozenset({"kubernetes", "direct"})
 TIERS = frozenset({"routine", "main", "manual"})
@@ -258,8 +260,9 @@ def scenario(
                 f"smoke {id} fixture must be one of {supported}; got "
                 f"{getattr(fixture_type, '__name__', fixture_type)!r}"
             )
-        if fixture_type is KindAdmin and sandboxes != 1:
-            raise ValueError("KindAdmin does not allocate sandboxes; omit sandboxes")
+        no_sandbox = fixture_type in (KindAdmin, KindTemplateCapture)
+        if no_sandbox and sandboxes != 1:
+            raise ValueError(f"{fixture_type.__name__} does not allocate sandboxes; omit sandboxes")
         if (fixture_type is DirectNodeRecoveryFixture) != (
             "node" in supported_surfaces
         ):
@@ -318,7 +321,7 @@ def scenario(
             fixture_name=fixture_type.fixture_name,
             fixture_type=cast(type[Fixture], fixture_type),
             sandbox=sandbox_config,
-            sandbox_count=0 if fixture_type is KindAdmin else sandboxes,
+            sandbox_count=0 if no_sandbox else sandboxes,
             templates=supported_templates,
             rerun_environment=rerun_names,
             required_tools=tool_names,

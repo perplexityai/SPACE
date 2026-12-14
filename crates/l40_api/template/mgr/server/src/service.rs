@@ -399,6 +399,8 @@ pub struct TemplateManagerService {
     pool_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     snapshot_reconcile_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     snapshot_retry_backoff: Arc<Mutex<snapshots::RetryBackoff>>,
+    active_captures: Arc<Mutex<HashSet<String>>>,
+    recover_legacy_captures: bool,
     normalized_template_dirs: Arc<Mutex<HashSet<String>>>,
     /// Prevents concurrent imports of the same (name, content_hash).
     importing_templates: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -1795,6 +1797,11 @@ impl TemplateManagerService {
             pool_handle: Arc::new(Mutex::new(None)),
             snapshot_reconcile_locks: Arc::new(Mutex::new(HashMap::new())),
             snapshot_retry_backoff: Arc::new(Mutex::new(snapshots::RetryBackoff::default())),
+            active_captures: Arc::default(),
+            recover_legacy_captures: pplx_space_env_vars::env_flag_var(
+                "SPACE_TEMPLATE_RECOVER_LEGACY_CAPTURES",
+                false,
+            ),
             normalized_template_dirs: Arc::new(Mutex::new(HashSet::new())),
             importing_templates: Arc::new(Mutex::new(std::collections::HashSet::new())),
             volume_puller: crate::volume::VolumePuller::new_with_background_worker(
@@ -1971,7 +1978,7 @@ impl TemplateManagerService {
     /// Spawn the LRU eviction loop. Budgeted by
     /// `SPACE_TEMPLATE_CACHE_BUDGET_BYTES` (default 100 GiB): when it is
     /// explicitly zero, `crate::eviction::run_loop` evicts nothing and
-    /// only checks build dirs without a row on each tick.
+    /// still recovers capture sandboxes and build dirs without a row.
     ///
     /// The loop owns:
     /// - The `SharedConnection` (same instance as the
@@ -2014,6 +2021,7 @@ impl TemplateManagerService {
             Arc::new(move || {
                 let service = service.clone();
                 Box::pin(async move {
+                    service.recover_capture_sandboxes().await;
                     service
                         .reconcile_rowless_build_dirs(
                             ROWLESS_BUILD_DIRS_PER_GC_TICK,
@@ -2776,6 +2784,7 @@ async fn expand_template_rootfs(
 }
 
 mod adapter;
+mod capture_cleanup;
 mod import_helpers;
 mod lookup;
 mod memory_policy_cache;

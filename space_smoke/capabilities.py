@@ -2926,6 +2926,17 @@ class TemplateCacheControl(RestoreStateRead, Protocol):
         ...
 
 
+class TemplateCaptureControl(Protocol):
+    """Interrupt one isolated template capture and observe its original row."""
+
+    def sandbox_pool_nodes(self) -> list[str]: ...
+    def interrupt_template_capture(self, node_name: str, template: str) -> str: ...
+    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None: ...
+    def cleanup_capture_template(
+        self, node_name: str, template: str, interrupted: str | None
+    ) -> None: ...
+
+
 class StartupRecoveryControl(RestoreStateRead, Protocol):
     """Privileged operations for template-manager's startup recovery decision table.
 

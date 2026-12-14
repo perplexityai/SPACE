@@ -153,6 +153,7 @@ py_library(
         "scenarios/local_suspend_snapshot_rows_are_per_attempt.py",
         "scenarios/local_telemetry_reaches_local_backends.py",
         "scenarios/local_template_campaign_canary_rolls_and_pauses.py",
+        "scenarios/local_template_capture_restart_reclaims_sandbox.py",
         "scenarios/local_template_startup_recovery_decision_table.py",
         "scenarios/local_unanswered_template_deleted_after_wait.py",
         "scenarios/local_unscheduled_pod_backlog_sheds_cold_creates.py",

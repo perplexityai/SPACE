@@ -8,6 +8,7 @@ use std::{path::Path, sync::Arc};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 mod capabilities_rpc;
+mod capture_cleanup;
 mod digest_claim;
 mod export;
 mod lookup_rpc;
@@ -2117,46 +2118,51 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
-    let id = Uuid::now_v7().to_string();
+    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let request = capture_cleanup::request();
+    let id = request.sandbox_id.clone().unwrap();
     let present = Cell::new(false);
     let calls = RefCell::new(Vec::new());
     let interrupted = matches!(stop[0], Unavailable);
     let (mut stops, mut deletes) = (stop.iter(), delete.iter());
     let started = tokio::time::Instant::now();
-    let result = TemplateManagerService::capture_in_temporary_sandbox(
-        async {
-            assert!(!present.replace(true));
-            Ok(Response::new(sbx_proto::CreateResponse {
-                sandbox_id: id.clone(),
-                ..Default::default()
-            }))
-        },
-        60,
-        async |sandbox_id| {
-            assert_eq!(sandbox_id, id);
-            if interrupted {
-                Err(Status::internal("capture interrupted"))
-            } else {
-                Ok(snapshots::BuiltBaseSnapshot { memory_mib: 768 })
-            }
-        },
-        |request| {
-            assert_eq!(request.sandbox_id, id);
-            calls.borrow_mut().push("stop");
-            stops.next().expect("unexpected Stop retry").respond()
-        },
-        |request| {
-            assert_eq!(request.sandbox_id, id);
-            assert!(!request.blocking);
-            calls.borrow_mut().push("delete");
-            let reply = deletes.next().expect("unexpected Delete retry");
-            if matches!(reply, Done | NotFound) {
-                present.set(false);
-            }
-            reply.respond()
-        },
-    )
-    .await;
+    let result = service
+        .capture_in_temporary_sandbox(
+            request,
+            60,
+            async |request| {
+                assert_eq!(request.sandbox_id.as_ref(), Some(&id));
+                assert!(!present.replace(true));
+                Ok(Response::new(sbx_proto::CreateResponse {
+                    sandbox_id: id.clone(),
+                    ..Default::default()
+                }))
+            },
+            async |sandbox_id| {
+                assert_eq!(sandbox_id, id);
+                if interrupted {
+                    Err(Status::internal("capture interrupted").into())
+                } else {
+                    Ok(snapshots::BuiltBaseSnapshot { memory_mib: 768 })
+                }
+            },
+            |request| {
+                assert_eq!(request.sandbox_id, id);
+                calls.borrow_mut().push("stop");
+                stops.next().expect("unexpected Stop retry").respond()
+            },
+            |request| {
+                assert_eq!(request.sandbox_id, id);
+                assert!(!request.blocking);
+                calls.borrow_mut().push("delete");
+                let reply = deletes.next().expect("unexpected Delete retry");
+                if matches!(reply, Done | NotFound) {
+                    present.set(false);
+                }
+                reply.respond()
+            },
+        )
+        .await;
 
     if interrupted {
         let Err(error) = result else {
@@ -2171,6 +2177,12 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
         present.get(),
         row_remains,
         "unexpected sandbox presence after capture"
+    );
+    assert_eq!(
+        pplx_space_template_mgr_store::snapshots::pending_captures(&service.db.lock().unwrap())
+            .unwrap()
+            .len(),
+        usize::from(row_remains)
     );
     assert_eq!(
         calls.into_inner(),

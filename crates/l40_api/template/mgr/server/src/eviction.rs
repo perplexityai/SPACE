@@ -1314,7 +1314,7 @@ pub struct GcHooks {
     pub disk_size_for: DiskSizeFn,
     pub delete_disk_for: DeleteDiskFn,
     pub reaper_probe: ReaperDiskProbeFn,
-    /// Runs startup recovery's check on a bounded number of build dirs that
+    /// Recovers capture sandboxes and checks a bounded number of build dirs that
     /// have no row, so a dir a reaper, a failed cleanup or a transient read
     /// left behind doesn't block pulls of its build until the next restart.
     pub reconcile_rowless: ReconcileRowlessFn,
@@ -1322,7 +1322,7 @@ pub struct GcHooks {
     pub claim_digest: ClaimDigestFn,
 }
 
-/// Re-verifies build dirs without a row once per GC tick.
+/// Runs recovery independently of cache eviction once per GC tick.
 pub type ReconcileRowlessFn =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
@@ -1351,7 +1351,7 @@ pub async fn run_loop(
     if !cfg.enabled {
         info!(
             env_var = GcConfig::ENV_BUDGET,
-            "template eviction disabled (budget is zero); checking only build dirs without a row",
+            "template eviction disabled (budget is zero); recovery remains active",
         );
         // Pulls refuse a build dir without a row, so its check runs on the
         // same interval even with eviction off.

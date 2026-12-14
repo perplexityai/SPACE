@@ -2,16 +2,16 @@ use super::*;
 
 use pplx_space_page_cache as page_cache;
 
-/// RAII guard that removes a key from the importing_templates set on drop.
-pub(super) struct ImportGuard {
+/// Cancellation releases the claim even when the operation never returns.
+pub(super) struct InFlightGuard {
     pub(super) set: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) key: String,
 }
 
-impl Drop for ImportGuard {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut importing) = self.set.lock() {
-            importing.remove(&self.key);
+        if let Ok(mut active) = self.set.lock() {
+            active.remove(&self.key);
         }
     }
 }
