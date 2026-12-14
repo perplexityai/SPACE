@@ -30,9 +30,61 @@ env:
   BAZEL_REMOTE_EXEC: "1"
 
 jobs:
+  warm-kind-cache:
+    name: Warm BuildBuddy cache (Kind smoke, Bazel systemtest shadow)
+    if: >-
+      github.repository == 'perplexityai/SPACE' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 45
+    # Shadow lane: non-blocking cache warmup so the 14 Kind smoke shards read
+    # pre-built RBE artifacts without receiving `BB_RW_KEY` during host bootstrap.
+    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
+    continue-on-error: true
+    environment: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-buildbuddy
+
+      - name: Warm BuildBuddy cache for Kind smoke targets
+        shell: bash
+        env:
+          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel build "${PROFILE_FLAGS[@]}" \
+            --config=kind-test-hooks \
+            --profile=bazel-profiles/warm-kind-cache.profile.gz \
+            //bazel/systemtest:kind_smoke_shard_{1..14}_test
+
+      - name: Upload Bazel profile
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic artifact upload must not mask build outcome.
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-warm-kind-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/warm-kind-cache.profile.gz
+          retention-days: 7
+          if-no-files-found: ignore
+
   kind-smoke:
     name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
+    needs: [warm-kind-cache]
     if: >-
+      !cancelled() &&
+      (needs.warm-kind-cache.result == 'success' || needs.warm-kind-cache.result == 'skipped' || needs.warm-kind-cache.result == 'failure') &&
       github.repository == 'perplexityai/SPACE' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
@@ -42,9 +94,8 @@ jobs:
     # `rules_oci` + `rules_systemtest` 14-shard Kind matrix proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_READ_ONLY: "1"
     strategy:
       fail-fast: false
       matrix:
