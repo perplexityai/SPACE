@@ -1,0 +1,190 @@
+# Shadow-only BuildBuddy Workflows configuration for pure-Bazel Linux CI lanes.
+# This file takes effect only after BuildBuddy Workflows is enabled for the repo.
+#
+# Cache isolation note: if/when enabling untrusted or fork pull requests, set a
+# separate `--remote_instance_name` (or read-only cache credentials) on PR runs
+# so untrusted changes cannot populate the default branch's remote cache.
+
+actions:
+  - name: "Rust format"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: "16GB"
+      disk: "40GB"
+    platform_properties:
+      remote-snapshot-save-policy: none-available
+      snapshot-read-policy: local-first
+      max-stale-fallback-snapshot-age: 24h
+    env:
+      GIT_REPO_DEFAULT_BRANCH: main
+    allow_concurrent_runs: false
+    timeout: "15m"
+    triggers:
+      push:
+        branches:
+          - "main"
+          - "gh-readonly-queue/*"
+      pull_request:
+        branches:
+          - "main"
+        merge_with_base: true
+        merge_with_base_interval: "1h"
+    steps:
+      - run: >-
+          bazel build --config=bb-workflow --config=ci --config=rustfmt
+          --build_tag_filters=-itest-wrapper
+          //crates/... //scripts:env_contract_generator
+      - run: >-
+          bazel test --config=bb-workflow --config=ci --build_tests_only
+          --test_tag_filters=rust-error-policy,env-contract --test_output=errors
+          //crates/... //scripts/... //shim:env_contract_generated_test
+
+  - name: "Rust clippy & archcheck"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: "16GB"
+      disk: "40GB"
+    platform_properties:
+      remote-snapshot-save-policy: none-available
+      snapshot-read-policy: local-first
+      max-stale-fallback-snapshot-age: 24h
+    env:
+      GIT_REPO_DEFAULT_BRANCH: main
+    allow_concurrent_runs: false
+    git_fetch_depth: 0
+    timeout: "30m"
+    triggers:
+      push:
+        branches:
+          - "main"
+          - "gh-readonly-queue/*"
+      pull_request:
+        branches:
+          - "main"
+        merge_with_base: true
+        merge_with_base_interval: "1h"
+    steps:
+      - run: >-
+          bazel build --config=bb-workflow --config=ci --config=clippy
+          --build_tag_filters=-itest-wrapper
+          //crates/... //scripts:env_contract_generator
+          //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
+      - run: >-
+          bazel test --config=bb-workflow --config=ci --config=clippy
+          --test_tag_filters=repo-structure --test_output=errors
+          //bazel:repo_structure_test
+
+  - name: "Dependency vetting"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: "16GB"
+      disk: "40GB"
+    platform_properties:
+      remote-snapshot-save-policy: none-available
+      snapshot-read-policy: local-first
+      max-stale-fallback-snapshot-age: 24h
+    env:
+      GIT_REPO_DEFAULT_BRANCH: main
+    allow_concurrent_runs: false
+    timeout: "20m"
+    triggers:
+      push:
+        branches:
+          - "main"
+          - "gh-readonly-queue/*"
+      pull_request:
+        branches:
+          - "main"
+        merge_with_base: true
+        merge_with_base_interval: "1h"
+    steps:
+      - run: >-
+          bazel test --config=bb-workflow --config=ci
+          --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks
+          --test_output=errors
+          //bazel:cargo_deny_test //bazel:cargo_vet_test
+
+  - name: "Main CI artifacts"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: "16GB"
+      disk: "40GB"
+    platform_properties:
+      remote-snapshot-save-policy: none-available
+      snapshot-read-policy: local-first
+      max-stale-fallback-snapshot-age: 24h
+    env:
+      GIT_REPO_DEFAULT_BRANCH: main
+    allow_concurrent_runs: false
+    timeout: "45m"
+    triggers:
+      push:
+        branches:
+          - "main"
+          - "gh-readonly-queue/*"
+      pull_request:
+        branches:
+          - "main"
+        merge_with_base: true
+        merge_with_base_interval: "1h"
+    steps:
+      - run: >-
+          bazel test --config=bb-workflow --config=ci --config=release
+          --output_groups=-clippy_checks,-rustfmt_checks
+          --build_tests_only=false --test_output=errors
+          //bazel:main_ci_artifacts
+          //bazel:main_ci_artifact_tests
+          //bazel:main_ci_artifact_parity_test
+
+  - name: "Bazel lint"
+    container_image: "ubuntu-24.04"
+    resource_requests:
+      cpu: 8
+      memory: "16GB"
+      disk: "40GB"
+    platform_properties:
+      remote-snapshot-save-policy: none-available
+      snapshot-read-policy: local-first
+      max-stale-fallback-snapshot-age: 24h
+    env:
+      GIT_REPO_DEFAULT_BRANCH: main
+    allow_concurrent_runs: false
+    timeout: "30m"
+    triggers:
+      push:
+        branches:
+          - "main"
+          - "gh-readonly-queue/*"
+      pull_request:
+        branches:
+          - "main"
+        merge_with_base: true
+        merge_with_base_interval: "1h"
+    steps:
+      - run: bazel run --config=bb-workflow --config=ci //bazel/gazelle:gazelle -- -mode=diff
+      - run: |
+          set -euo pipefail
+          bazel build --config=bb-workflow --config=ci --remote_download_outputs=toplevel \
+            @buildifier_prebuilt//:buildifier \
+            //bazel:lefthook_bin
+          EXEC_ROOT="$(bazel info execution_root)"
+          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=bb-workflow --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=bb-workflow --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          test -x "$BUILDIFIER"
+          test -x "$LEFTHOOK"
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TOOL_DIR"' EXIT
+          ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
+          "$LEFTHOOK" validate
+          PATH="$TOOL_DIR:$PATH" "$LEFTHOOK" run pre-commit \
+            --all-files --no-auto-install --no-stage-fixed --no-tty \
+            --fail-on-changes \
+            --command buildifier --command shell-syntax
+          git diff --exit-code -- \
+            '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' '*.sh'
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
