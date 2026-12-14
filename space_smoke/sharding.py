@@ -77,7 +77,7 @@ _DURATION_SECONDS = {
         "local.gentle_drain_leaves_sandbox_resident": 1,
         "local.interrupted_suspend_keeps_only_copy_until_discard": 76,
         "local.leader_election_brownout_keeps_one_leader": 127,
-        "local.network_slots_clamp_to_node_memory": 280,
+        "local.network_slots_clamp_to_node_memory": 123,
         "local.no_free_slot_refuses_cold_create": 74,
         "local.node_ctl_fence_refuses_and_reconciles": 10,
         "local.node_group_boundary_schedules": 138,
