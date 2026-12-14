@@ -19,7 +19,8 @@ use crate::public_operations::{
     CreatePublicOperationResult, PublicOperationStore, PublicOperationStoreError,
 };
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
-use crate::sandbox_sizes::SandboxSizeCatalog;
+use crate::sandbox_size_caps::{CreateSizePolicy, CreateSizeRefusal};
+use pplx_space_public_api::SandboxResources;
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
@@ -337,6 +338,39 @@ async fn deliver_keepalive_touch(
     Ok(outcome)
 }
 
+/// The org a create's size cap is looked up for. A federated create is owned
+/// by the upstream tenant's effective org, not the integration key's, so its
+/// cap is that org's, as native creates see after auth resolves the owner.
+/// Resolving may materialize the owner, which the create does anyway; it is
+/// skipped when no cap is configured.
+async fn size_cap_org(
+    db: &pplx_space_postgres_pool::Db,
+    caps: &crate::sandbox_size_caps::SandboxSizeCaps,
+    actor_org: OrgId,
+    federated_owner: Option<&crate::federated_identity::FederatedOwner>,
+) -> Result<OrgId, E2bApiError> {
+    let Some(owner) = federated_owner.filter(|_| caps.is_configured()) else {
+        return Ok(actor_org);
+    };
+    use crate::federated_identity::ResolvePrincipalError;
+    let (_, org) = crate::federated_identity::resolve_principal(db, owner)
+        .await
+        .map_err(|error| {
+            controller_error(match error {
+                ResolvePrincipalError::Materialize(error) => {
+                    crate::controllers::materialize_owner_error(error)
+                }
+                ResolvePrincipalError::Lookup(error) | ResolvePrincipalError::Reload(error) => {
+                    crate::controllers::db_contention_error(
+                        "failed to resolve federated sandbox owner",
+                        &error,
+                    )
+                }
+            })
+        })?;
+    Ok(org.id)
+}
+
 pub(super) async fn create_sandbox(
     State(state): State<AppState>,
     MatchedEcwHost(ecw_host_pair): MatchedEcwHost,
@@ -369,10 +403,40 @@ pub(super) async fn create_sandbox(
         template_id,
         size,
     } = translate_create_request(req)?;
-    if let Some(size) = size {
-        let resources = SandboxSizeCatalog::from_flags(&state.feature_flags)
-            .resolve(&size, None)
-            .map_err(|error| E2bApiError::bad_request(format!("space.resources: {error}")))?;
+    let cap_org = size_cap_org(
+        &state.pool,
+        &state.sandbox_size_caps,
+        actor.org_id,
+        federated_owner,
+    )
+    .await?;
+    let sizes = CreateSizePolicy::for_create(
+        &state.feature_flags,
+        &state.sandbox_size_caps,
+        cap_org,
+        size.is_some(),
+    );
+    // The translation never yields a size alongside resources, so a named
+    // size is admitted alone and a raw shape is checked as resources.
+    let raw = SandboxResources {
+        vcpu: request.vcpu,
+        memory_mib: request.memory_mib,
+        disk_mib: request.disk_mib,
+    };
+    let admitted = match size.as_deref() {
+        Some(size) => sizes.admit(Some(size), None),
+        None => sizes.admit(None, Some(&raw)),
+    }
+    .map_err(|refusal| match refusal {
+        CreateSizeRefusal::Size(error) => {
+            E2bApiError::bad_request(format!("space.resources: {error}"))
+        }
+        CreateSizeRefusal::Cap(refusal) => {
+            E2bApiError::new(StatusCode::FORBIDDEN, refusal.to_string())
+                .with_classification(ResponseOrigin::Client, ResponseKind::Admission)
+        }
+    })?;
+    if let Some(resources) = admitted.map(|size| &size.resources) {
         request.vcpu = resources.vcpu;
         request.memory_mib = resources.memory_mib;
         request.disk_mib = resources.disk_mib;

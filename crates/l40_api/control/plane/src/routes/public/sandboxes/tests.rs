@@ -638,10 +638,13 @@ async fn native_create_records_a_named_size_as_resources_and_replays_after_remov
 -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
-    let offered = crate::sandbox_sizes::SandboxSizeCatalog::from_value(&serde_json::json!({
-        "tier-b": { "vcpu": 2, "memory_mib": 2048, "aliases": ["b"] },
-    }));
-    let withdrawn = crate::sandbox_sizes::SandboxSizeCatalog::default();
+    let offered = CreateSizePolicy {
+        catalog: crate::sandbox_sizes::SandboxSizeCatalog::from_value(&serde_json::json!({
+            "tier-b": { "vcpu": 2, "memory_mib": 2048, "aliases": ["b"] },
+        })),
+        tenant_cap: None,
+    };
+    let withdrawn = CreateSizePolicy::default();
     let sized = || CreateSandboxRequest {
         size: Some("B".to_owned()),
         ..create_request_with_auto_lifecycle(None)
@@ -693,6 +696,73 @@ async fn native_create_records_a_named_size_as_resources_and_replays_after_remov
         axum::response::IntoResponse::into_response(refused).status(),
         StatusCode::BAD_REQUEST
     );
+    Ok(())
+}
+
+/// A tenant's size cap refuses a new create with a 403 rather than lowering
+/// it, while a retry of a create recorded before the cap still replays.
+#[tokio::test]
+async fn native_create_refuses_a_size_above_its_tenant_cap_and_replays_recorded() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let catalog = crate::sandbox_sizes::SandboxSizeCatalog::from_value(&serde_json::json!({
+        "tier-b": { "vcpu": 2, "memory_mib": 2048, "aliases": ["b"] },
+        "tier-c": { "vcpu": 4, "memory_mib": 4096, "aliases": ["c"] },
+    }));
+    let caps =
+        crate::sandbox_size_caps::SandboxSizeCaps::parse(Some(r#"{"default": {"max_size": "b"}}"#))
+            .expect("caps parse");
+    let uncapped = CreateSizePolicy {
+        catalog: catalog.clone(),
+        tenant_cap: None,
+    };
+    let capped = CreateSizePolicy {
+        catalog,
+        tenant_cap: caps.rule_for(org_id).cloned(),
+    };
+    let create = |key: &'static str, size: &'static str, sizes| {
+        let pool = pool.clone();
+        async move {
+            create_native_sandbox_operation(
+                &pool,
+                org_id,
+                UserId::from_uuid(SEED_USER_ID),
+                &IdempotencyKey::parse(key).expect("a valid key"),
+                CreateSandboxRequest {
+                    size: Some(size.to_owned()),
+                    ..create_request_with_auto_lifecycle(None)
+                },
+                sizes,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        }
+    };
+
+    let created = create("native-cap-recorded", "C", &uncapped)
+        .await
+        .expect("an uncapped tenant should create any offered size");
+    let replayed = create("native-cap-recorded", "C", &capped)
+        .await
+        .expect("a retry should replay the create recorded before the cap");
+    assert_eq!(replayed.operation_id, created.operation_id);
+
+    create("native-cap-within", "B", &capped)
+        .await
+        .expect("a size at the tenant's maximum should create");
+    let refused = create("native-cap-above", "tier-c", &capped)
+        .await
+        .expect_err("a new create above the tenant's maximum should be refused");
+    let response = axum::response::IntoResponse::into_response(refused);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["code"], "forbidden", "{body}");
     Ok(())
 }
 
@@ -2467,7 +2537,7 @@ mod admission_pool_claim {
         let holder = hold_org_quota_lock(&fixture.db.pool, fixture.org_id).await?;
         let capped_key = IdempotencyKey::parse("quota-claim-capped").expect("test key parses");
         let pool_db = pplx_space_postgres_pool::Db::from(fixture.db.pool.clone());
-        let no_sizes = crate::sandbox_sizes::SandboxSizeCatalog::default();
+        let no_sizes = CreateSizePolicy::default();
         let capped = create_native_sandbox_operation(
             &pool_db,
             fixture.org_id,

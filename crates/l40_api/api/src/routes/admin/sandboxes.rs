@@ -193,7 +193,9 @@ pub async fn create_sandbox(
         tracing::warn!(%org_id, error = %err.message, "admin sandbox create failed");
         return err.into_response();
     }
-    // Only a create that names a size reads the catalog.
+    // Only a create that names a size reads the catalog. The target org's
+    // size cap is not applied: like the org sandbox limit, it holds back
+    // tenant creates, not an operator's.
     let sizes = if request.sandbox.size.is_some() {
         SandboxSizeCatalog::from_flags(&state.feature_flags)
     } else {
@@ -321,7 +323,7 @@ async fn create_sandbox_for_org(
     };
     if let Some(size) = request.sandbox.size.take() {
         match sizes.resolve(&size, request.sandbox.resources.as_ref()) {
-            Ok(resources) => request.sandbox.resources = Some(resources),
+            Ok(size) => request.sandbox.resources = Some(size.resources.clone()),
             Err(refusal) => {
                 // As on the public create, a retry of a create recorded while
                 // its size was offered replays after the catalog drops it.

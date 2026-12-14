@@ -511,3 +511,30 @@ mod delete {
         );
     }
 }
+
+/// A federated create is held to the upstream tenant's cap, not to the cap
+/// of the integration key's org it authenticated with.
+#[tokio::test]
+async fn a_federated_create_is_capped_as_its_effective_org() -> pplx_space_test_env::TestResult {
+    use crate::sandbox_size_caps::SandboxSizeCaps;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
+
+    let fixture = pg_test_db().await?;
+    let db = pplx_space_postgres_pool::Db::from(fixture.pool.clone());
+    let integration_org = OrgId::from_uuid(SEED_ORG_ID);
+    let (_, federated_org) = crate::federated_identity::resolve_principal(&db, &owner()).await?;
+    let caps = SandboxSizeCaps::parse(Some(&format!(
+        r#"{{"orgs": {{"{}": {{"max_size": "tier-a"}}}}}}"#,
+        federated_org.id
+    )))?;
+
+    assert_eq!(
+        size_cap_org(&db, &caps, integration_org, Some(&owner())).await?,
+        federated_org.id
+    );
+    assert_eq!(
+        size_cap_org(&db, &caps, integration_org, None).await?,
+        integration_org
+    );
+    Ok(())
+}

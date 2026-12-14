@@ -52,6 +52,9 @@ pub struct AppState {
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
+    /// Per-org sandbox size caps for creates. See
+    /// [`crate::sandbox_size_caps`].
+    pub(crate) sandbox_size_caps: crate::sandbox_size_caps::SandboxSizeCaps,
     /// Flipped to `true` once the sandbox pod reflector has completed its
     /// initial `LIST`. `/readyz` gates the Service endpoint on this so a
     /// fresh replica does not receive traffic with a cold cache.
@@ -127,6 +130,8 @@ pub enum AppStateError {
     ClientClassification(#[from] crate::client_classification::ClientClassificationError),
     #[error(transparent)]
     NativeSandboxLimits(#[from] crate::native_sandbox_limits::NativeSandboxLimitsConfigError),
+    #[error(transparent)]
+    SandboxSizeCaps(#[from] crate::sandbox_size_caps::SandboxSizeCapsConfigError),
     #[error(transparent)]
     CommandStream(#[from] crate::command_stream::CommandStreamConfigError),
     #[error(transparent)]
@@ -283,6 +288,7 @@ impl AppState {
         let native_hidden_operations = hidden_operations::HiddenOperationsGate::from_env()?;
         let client_classification = crate::client_classification::ClientClassification::from_env()?;
         let native_sandbox_limits = crate::native_sandbox_limits::NativeSandboxLimits::from_env()?;
+        let sandbox_size_caps = crate::sandbox_size_caps::SandboxSizeCaps::from_env()?;
         // Every holder of the app pool, the substrate first, gets this `Db`,
         // which wraps that same pool.
         let pool: Db = pool.into();
@@ -383,6 +389,7 @@ impl AppState {
                 .await
                 .map_err(AppStateError::RequestRateLimit)?,
             native_sandbox_limits,
+            sandbox_size_caps,
             readiness,
             drain_signal,
             task_tracker,

@@ -21,7 +21,10 @@ fn names_and_aliases_resolve_case_insensitively() {
     }));
 
     for requested in ["tier-b", "TIER-B", "b", "B"] {
-        assert_eq!(catalog.resolve(requested, None), Ok(shape(2, 2048)));
+        assert_eq!(
+            catalog.resolve(requested, None).map(|size| &size.resources),
+            Ok(&shape(2, 2048))
+        );
     }
     assert_eq!(
         catalog.lookup("C").map(|size| size.name.as_str()),
@@ -41,7 +44,10 @@ fn an_entry_served_as_json_text_decodes() {
         "tier-a": r#"{"vcpu": 1, "memory_mib": 1024, "aliases": ["a"]}"#,
     }));
 
-    assert_eq!(catalog.resolve("A", None), Ok(shape(1, 1024)));
+    assert_eq!(
+        catalog.resolve("A", None).map(|size| &size.resources),
+        Ok(&shape(1, 1024))
+    );
 }
 
 /// A bad entry is dropped on its own: an out-of-bounds shape, a misspelled
@@ -56,7 +62,10 @@ fn invalid_entries_are_dropped_without_dropping_the_rest() {
         "d-typo": { "vcpus": 1, "memory_mib": 1024 },
     }));
 
-    assert_eq!(catalog.resolve("shared", None), Ok(shape(1, 1024)));
+    assert_eq!(
+        catalog.resolve("shared", None).map(|size| &size.resources),
+        Ok(&shape(1, 1024))
+    );
     for dropped in ["b-collides", "c-too-big", "d-typo"] {
         assert!(
             catalog.lookup(dropped).is_err(),

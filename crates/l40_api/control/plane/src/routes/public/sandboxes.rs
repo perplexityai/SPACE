@@ -1,6 +1,9 @@
 use crate::routes::public::error::database_error;
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_public_api_http::PublicJson;
+use pplx_space_public_api_http::{
+    PublicJson,
+    metrics::{ResponseKind, ResponseOrigin},
+};
 use pplx_space_sandbox_model::SandboxId;
 
 use std::{convert::Infallible, str::FromStr, time::Duration};
@@ -67,7 +70,7 @@ use crate::{
         metrics::RouteTemplateName,
         mirror::{idempotency_key, parse_rollback_body},
     },
-    sandbox_sizes::{SandboxSizeCatalog, SandboxSizeError},
+    sandbox_size_caps::{CreateSizePolicy, CreateSizeRefusal},
 };
 
 use super::{
@@ -114,12 +117,12 @@ pub async fn create_sandbox(
         &state.sandbox_controller,
         || inline_create::InlineCreate::from_env(&state),
     );
-    // Only a create that names a size reads the catalog.
-    let sizes = if request.size.is_some() {
-        SandboxSizeCatalog::from_flags(&state.feature_flags)
-    } else {
-        SandboxSizeCatalog::default()
-    };
+    let sizes = CreateSizePolicy::for_create(
+        &state.feature_flags,
+        &state.sandbox_size_caps,
+        org.id,
+        request.size.is_some(),
+    );
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
@@ -239,7 +242,7 @@ pub(crate) async fn create_native_sandbox_operation(
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
-    sizes: &SandboxSizeCatalog,
+    sizes: &CreateSizePolicy,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
@@ -264,11 +267,15 @@ pub(crate) async fn create_native_sandbox_operation(
         request_fingerprint: &fingerprint,
     };
     if let Err(refusal) = resolve_native_create_size(&mut request, sizes) {
-        // A retry of a create recorded while its size was offered still
-        // replays after the catalog drops it; only a new create needs the
-        // size to resolve now.
+        // A retry of a create recorded while its size was offered and
+        // within its tenant's cap still replays after either changes; only a
+        // new create needs the size admitted now.
         let Some(operation_id) = recorded_create(&store, org_id, &idempotency).await? else {
-            return Err(PublicApiError::bad_request(refusal.to_string()));
+            return Err(match refusal {
+                CreateSizeRefusal::Size(_) => PublicApiError::bad_request(refusal.to_string()),
+                CreateSizeRefusal::Cap(_) => PublicApiError::forbidden(refusal.to_string())
+                    .with_classification(ResponseOrigin::Client, ResponseKind::Admission),
+            });
         };
         if let Some(context) = &federated_create {
             store
@@ -687,18 +694,18 @@ fn prepare_native_create_request(
     Ok((with_native_create_defaults(request), fingerprint))
 }
 
-/// Replaces a named size with the resources it stands for, so the recorded
-/// request carries an ordinary declared shape and no name. The fingerprint is
-/// taken before this, over the size the client sent.
+/// Holds the create to its tenant's size cap and replaces a named size with
+/// the resources it stands for, so the recorded request carries an ordinary
+/// declared shape and no name. The fingerprint is taken before this, over the
+/// size the client sent.
 fn resolve_native_create_size(
     request: &mut CreateSandboxRequest,
-    sizes: &SandboxSizeCatalog,
-) -> Result<(), SandboxSizeError> {
-    let Some(size) = request.size.as_deref() else {
+    sizes: &CreateSizePolicy,
+) -> Result<(), CreateSizeRefusal> {
+    let Some(size) = sizes.admit(request.size.as_deref(), request.resources.as_ref())? else {
         return Ok(());
     };
-    let resources = sizes.resolve(size, request.resources.as_ref())?;
-    request.resources = Some(resources);
+    request.resources = Some(size.resources.clone());
     request.size = None;
     Ok(())
 }

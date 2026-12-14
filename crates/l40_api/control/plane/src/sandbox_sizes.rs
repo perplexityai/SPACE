@@ -156,18 +156,18 @@ impl SandboxSizeCatalog {
             })
     }
 
-    /// The resources a create naming `size` gets. A size stands for the whole
+    /// The entry a create naming `size` gets. A size stands for the whole
     /// shape, so it refuses resources given alongside it rather than merging
     /// the two.
     pub fn resolve(
         &self,
         size: &str,
         resources: Option<&SandboxResources>,
-    ) -> Result<SandboxResources, SandboxSizeError> {
+    ) -> Result<&SandboxSize, SandboxSizeError> {
         if resources.is_some() {
             return Err(SandboxSizeError::CombinedWithResources);
         }
-        Ok(self.lookup(size)?.resources.clone())
+        self.lookup(size)
     }
 }
 
