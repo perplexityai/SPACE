@@ -3292,7 +3292,7 @@ repairs the node's record or deletes the sandbox.
 Sandbox-manager takes the sandbox's upgrade lock, which an `UpgradeRuntime`
 holds for its whole call, waiting up to five seconds (`LOCK_WAIT`) for it:
 an upgrade running there finishes first, or the abandon answers
-`UNAVAILABLE`. The control plane waits ten seconds for the answer
+`UNAVAILABLE`. The control plane waits 75 seconds for the answer
 (`ABANDON_TIMEOUT`), the lock wait and the settle below included. An
 answer that doesn't come in time is retryable the same way, though the node
 may still finish and record the abandonment, and the operation's next
