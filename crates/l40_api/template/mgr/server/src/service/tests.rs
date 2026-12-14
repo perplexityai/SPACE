@@ -2077,18 +2077,20 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
 enum CaptureReply {
     Done,
     Unavailable,
+    ResourceExhausted,
     NotFound,
     Refused,
     NoReply,
 }
 
-use CaptureReply::{Done, NoReply, NotFound, Refused, Unavailable};
+use CaptureReply::{Done, NoReply, NotFound, Refused, ResourceExhausted, Unavailable};
 
 impl CaptureReply {
     async fn respond<T: Default>(&self) -> Result<Response<T>, Status> {
         match self {
             Done => Ok(Response::new(T::default())),
             Unavailable => Err(Status::unavailable("connection refused")),
+            ResourceExhausted => Err(Status::resource_exhausted("capacity exhausted")),
             NotFound => Err(Status::not_found("gone")),
             Refused => {
                 Err(pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status("retained"))
@@ -2100,6 +2102,7 @@ impl CaptureReply {
 
 #[rstest::rstest]
 #[case::delete_unavailable(&[Done], &[Unavailable, Unavailable, Done], false)]
+#[case::delete_capacity_without_hint(&[Done], &[ResourceExhausted, Done], false)]
 #[case::both_unavailable(&[Unavailable, Done], &[Unavailable, Done], false)]
 #[case::lost_reply(&[Done], &[NoReply, Done], false)]
 #[case::already_gone(&[Done], &[NotFound], false)]
@@ -2111,11 +2114,12 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
     #[case] delete: &[CaptureReply],
     #[case] row_remains: bool,
 ) {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     let id = Uuid::now_v7().to_string();
     let present = Cell::new(false);
+    let calls = RefCell::new(Vec::new());
     let interrupted = matches!(stop[0], Unavailable);
     let (mut stops, mut deletes) = (stop.iter(), delete.iter());
     let started = tokio::time::Instant::now();
@@ -2138,10 +2142,13 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
         },
         |request| {
             assert_eq!(request.sandbox_id, id);
+            calls.borrow_mut().push("stop");
             stops.next().expect("unexpected Stop retry").respond()
         },
         |request| {
             assert_eq!(request.sandbox_id, id);
+            assert!(!request.blocking);
+            calls.borrow_mut().push("delete");
             let reply = deletes.next().expect("unexpected Delete retry");
             if matches!(reply, Done | NotFound) {
                 present.set(false);
@@ -2166,9 +2173,9 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
         "unexpected sandbox presence after capture"
     );
     assert_eq!(
-        (stops.len(), deletes.len()),
-        (0, 0),
-        "missing cleanup calls"
+        calls.into_inner(),
+        [vec!["stop"; stop.len()], vec!["delete"; delete.len()]].concat(),
+        "unexpected cleanup call order or count"
     );
     if matches!(stop[0], NoReply) {
         assert_eq!(started.elapsed(), Duration::from_secs(120));

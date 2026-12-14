@@ -686,7 +686,7 @@ impl TemplateManagerService {
         {
             tracing::warn!(
                 %sandbox_id, %error,
-                "could not stop temporary base snapshot sandbox; attempting delete"
+                "could not confirm that the temporary base snapshot sandbox stopped; attempting delete"
             );
         }
         if let Err(error) = retry_capture_cleanup("Delete", || {
@@ -702,7 +702,7 @@ impl TemplateManagerService {
         {
             tracing::warn!(
                 %sandbox_id, %error,
-                "could not confirm temporary base snapshot sandbox deletion; row needs cleanup"
+                "could not confirm temporary base snapshot sandbox cleanup; verify the sandbox state"
             );
         }
 
@@ -1285,6 +1285,9 @@ impl TemplateManagerService {
 
 /// Allow one minute per operation for a peer drain and startup recovery,
 /// including dials, backoff and any attempt still waiting for a reply.
+/// In addition to the shared retry policy, exact-ID Stop and Delete can
+/// safely retry client transport failures, `DeadlineExceeded` and
+/// `ResourceExhausted` even without a retry hint.
 async fn retry_capture_cleanup<T, F>(
     command: &'static str,
     mut call: impl FnMut() -> F,
@@ -1307,7 +1310,12 @@ where
         command,
         POLICY,
         GrpcRetryContext::with_timeout(POLICY.max_elapsed),
-        |error| error.code() == tonic::Code::DeadlineExceeded || is_client_transport_failure(error),
+        |error| {
+            matches!(
+                error.code(),
+                tonic::Code::DeadlineExceeded | tonic::Code::ResourceExhausted
+            ) || is_client_transport_failure(error)
+        },
         || {
             let rpc = call();
             async move {
