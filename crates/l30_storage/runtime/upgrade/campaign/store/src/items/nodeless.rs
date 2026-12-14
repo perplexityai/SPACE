@@ -117,16 +117,17 @@ pub(crate) const TEMPLATES_ROLLING_AFTER: &str = sql!(
 
 pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
-     has_started AS MATERIALIZED (
-         SELECT EXISTS (
-             SELECT 1
-             FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight) < $5
-               AND i.campaign_id = $1
-               AND i.phase = $2
-               AND i.started = TRUE
-         ) AS yes
-     )
+     started_probe AS MATERIALIZED (
+         SELECT i.subject_id
+         FROM runtime_upgrade_items i
+         WHERE (SELECT total FROM in_flight) < $5
+           AND i.campaign_id = $1
+           AND i.phase = $2
+           AND i.started = TRUE
+         ORDER BY i.subject_id
+         LIMIT 1
+     ),
+     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes)
      SELECT (SELECT total FROM in_flight), ARRAY(
          SELECT c.subject_id FROM (
              SELECT i.subject_id,
@@ -151,16 +152,17 @@ pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
 
 pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
-     has_started AS MATERIALIZED (
-         SELECT EXISTS (
-             SELECT 1
-             FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight) < $5
-               AND i.campaign_id = $1
-               AND i.phase = $2
-               AND i.started = TRUE
-         ) AS yes
+     started_probe AS MATERIALIZED (
+         SELECT i.subject_id
+         FROM runtime_upgrade_items i
+         WHERE (SELECT total FROM in_flight) < $5
+           AND i.campaign_id = $1
+           AND i.phase = $2
+           AND i.started = TRUE
+         ORDER BY i.subject_id
+         LIMIT 1
      ),
+     has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes),
      cursor_key AS MATERIALIZED (
          SELECT COALESCE(
                     (SELECT MIN(o.created_at) FROM template_releases o

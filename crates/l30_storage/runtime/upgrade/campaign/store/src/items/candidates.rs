@@ -216,12 +216,12 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
              ) o ON TRUE
              WHERE i.campaign_id = $1 AND i.phase = $4 GROUP BY o.node_id),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
-         has_started AS MATERIALIZED (
-             SELECT EXISTS (
-                 SELECT 1 FROM runtime_upgrade_items i
-                 WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
-                   AND i.started = TRUE
-             ) AS yes),
+         started_probe AS MATERIALIZED (
+             SELECT i.subject_id FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
+               AND i.started = TRUE
+             ORDER BY i.subject_id LIMIT 1),
+         has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes),
          ready_started AS (
              SELECT sp.subject_id, obs.node_id, 0::int4 AS priority FROM runtime_upgrade_items sp
              LEFT JOIN LATERAL (
@@ -289,12 +289,12 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
              ) o ON TRUE
              WHERE i.campaign_id = $1 AND i.phase = $4 GROUP BY o.node_id),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
-         has_started AS MATERIALIZED (
-             SELECT EXISTS (
-                 SELECT 1 FROM runtime_upgrade_items i
-                 WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
-                   AND i.started = TRUE
-             ) AS yes),
+         started_probe AS MATERIALIZED (
+             SELECT i.subject_id FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
+               AND i.started = TRUE
+             ORDER BY i.subject_id LIMIT 1),
+         has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes),
          ready_started_forward AS MATERIALIZED (
              SELECT sw.subject_id, obs.node_id, 0::int4 AS priority FROM runtime_upgrade_items sw
              LEFT JOIN LATERAL (

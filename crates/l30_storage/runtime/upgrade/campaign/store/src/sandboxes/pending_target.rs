@@ -106,7 +106,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
              FROM runtime_upgrade_campaigns c CROSS JOIN in_flight_cluster ifc
              WHERE c.id = $1 AND c.phase = ANY($15)
                AND ifc.total < (CASE WHEN c.phase = $16 THEN 1 ELSE c.max_in_flight_per_cluster END)
-               AND (c.phase <> $16 OR NOT EXISTS (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $17 ORDER BY done_i.subject_id))
+               AND (c.phase <> $16 OR NOT EXISTS (SELECT 1 FROM (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $17 ORDER BY done_i.subject_id LIMIT 1) done_probe))
                AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $18 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) capped_failed) < c.failure_budget
          ),
          pending_window AS MATERIALIZED (
