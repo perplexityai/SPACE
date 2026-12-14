@@ -200,6 +200,8 @@ jobs:
 
       - &kind-setup-buildbuddy
         uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
 
       - name: Run Bazel-native Kind smoke shard (${{ format('{0}/14', matrix.shard) }})
         env:

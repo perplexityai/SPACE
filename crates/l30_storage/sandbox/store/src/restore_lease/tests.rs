@@ -200,12 +200,8 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
     assert_eq!(src_s.unwrap().storage_connection_string, du);
     Ok(())
 }
-#[tokio::test(flavor = "current_thread")]
-async fn restore_revert_evidence_and_mixed_reader_guards() -> TestResult {
-    let Some(db) = fix::try_pg_test_db_with_max_connections(6).await? else {
-        return Ok(());
-    };
-    let (pool, ok, bad) = (&db.pool, "ready", "failed");
+async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
+    let (ok, bad) = ("ready", "failed");
     let q_pin = sql! { "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind='full',current_local_artifact_origin='suspend' WHERE id=$1" };
     let q_exec = sql! { "INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace,state,pod_ip)VALUES($1,1,'pod-'||$1::TEXT,'n','running','10.0.0.1'::inet)" };
     let q_inact = sql! { "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1" };
@@ -216,280 +212,325 @@ async fn restore_revert_evidence_and_mixed_reader_guards() -> TestResult {
     let g4s = [-7i16, 9, 7, 9, 9, 0, 9, 9, 9, 7, 0, 0, 0];
     let g5s = [9i16, -7, -9, 7, 7, -8, 7, 7, 7, 9, 7, -8, -8];
     let pm = [0u8, 2, 2, 5, 19, 0, 35, 49, 67, 2, 82, 98, 116];
-    let run_case = |idx: usize| async move {
-        let (g4, g5, post, mask) = (g4s[idx], g5s[idx], pm[idx] >> 4, pm[idx] & 7);
-        let exp = (mask & 4 != 0, mask & 2 != 0, mask & 1 != 0);
-        let id = seed_sb(pool, Some(0), None).await?;
-        let (u4, u5) = (format!("s3://t/4-{id}"), format!("s3://t/5-{id}"));
-        let (_, _, s5_art) = ins_snap(pool, id, mk(5, g5, &u5)).await?;
-        if g4 != 0 {
-            ins_snap(pool, id, mk(4, g4, &u4)).await?;
-        }
-        let tok = Uuid::now_v7();
-        assert!(claim_u(pool, id, 60, tok, 60, None).await?.is_some());
-        exec_sql(pool, q_exec, id).await?;
-        if matches!(post, 3 | 4) {
-            let qp = sqlx::query(q_pin).bind(id).bind(Uuid::now_v7());
-            qp.execute(pool).await?;
-        }
-        if matches!(post, 1 | 2 | 4) {
-            let pf = Snap::S(if post == 2 { 3 } else { 6 }, 1.0, bad, None);
-            ins_snap(pool, id, pf).await?;
-        } else if post == 5 {
-            sqlx::query(q_dsn).bind(id).bind(5i64).execute(pool).await?;
-            ins_snap(pool, id, Snap::S(5, 10.0, ok, Some(&u5))).await?;
-            ins_snap(pool, id, Snap::S(4, 20.0, ok, Some(&u4))).await?;
-        } else if post == 6 {
-            ins_snap(pool, id, Snap::S(6, 10.0, "creating", None)).await?;
-        } else if post == 7 {
-            let (cid, _, _) = ins_snap(pool, id, Snap::S(5, 10.0, "creating", None)).await?;
-            sqlx::query(q_art)
-                .bind(cid)
-                .bind(s5_art)
-                .execute(pool)
-                .await?;
-            for (ps, want_fw) in [(None, false), (Some(-1200.0), false), (Some(5.0), true)] {
-                match ps {
-                    Some(ps) => set_secs(pool, id.as_uuid(), false, ps).await?,
-                    None => exec_sql(pool, q_np, id).await?,
-                }
-                let mut tx_c = pool.begin().await?;
-                let ev_c = restore_revert_evidence(&mut *tx_c, id, Some(tok), None).await?;
-                let ret_c = qrt::rollback_restore_retirable(&mut *tx_c, id, 1).await?;
-                assert!(
-                    !ret_c
-                        && (
-                            ev_c.source_proven,
-                            ev_c.forfeits_window,
-                            ev_c.forfeits_window_retaining_placement,
-                            ev_c.retry_source_proven
-                        ) == (false, want_fw, want_fw, false)
-                );
+    let (g4, g5, post, mask) = (g4s[idx], g5s[idx], pm[idx] >> 4, pm[idx] & 7);
+    let exp = (mask & 4 != 0, mask & 2 != 0, mask & 1 != 0);
+    let id = seed_sb(pool, Some(0), None).await?;
+    let (u4, u5) = (format!("s3://t/4-{id}"), format!("s3://t/5-{id}"));
+    let (_, _, s5_art) = ins_snap(pool, id, mk(5, g5, &u5)).await?;
+    if g4 != 0 {
+        ins_snap(pool, id, mk(4, g4, &u4)).await?;
+    }
+    let tok = Uuid::now_v7();
+    assert!(claim_u(pool, id, 60, tok, 60, None).await?.is_some());
+    exec_sql(pool, q_exec, id).await?;
+    if matches!(post, 3 | 4) {
+        let qp = sqlx::query(q_pin).bind(id).bind(Uuid::now_v7());
+        qp.execute(pool).await?;
+    }
+    if matches!(post, 1 | 2 | 4) {
+        let pf = Snap::S(if post == 2 { 3 } else { 6 }, 1.0, bad, None);
+        ins_snap(pool, id, pf).await?;
+    } else if post == 5 {
+        sqlx::query(q_dsn).bind(id).bind(5i64).execute(pool).await?;
+        ins_snap(pool, id, Snap::S(5, 10.0, ok, Some(&u5))).await?;
+        ins_snap(pool, id, Snap::S(4, 20.0, ok, Some(&u4))).await?;
+    } else if post == 6 {
+        ins_snap(pool, id, Snap::S(6, 10.0, "creating", None)).await?;
+    } else if post == 7 {
+        let (cid, _, _) = ins_snap(pool, id, Snap::S(5, 10.0, "creating", None)).await?;
+        sqlx::query(q_art)
+            .bind(cid)
+            .bind(s5_art)
+            .execute(pool)
+            .await?;
+        for (ps, want_fw) in [(None, false), (Some(-1200.0), false), (Some(5.0), true)] {
+            match ps {
+                Some(ps) => set_secs(pool, id.as_uuid(), false, ps).await?,
+                None => exec_sql(pool, q_np, id).await?,
             }
-            ins_snap(pool, id, mk(4, 9, &u4)).await?;
-            sqlx::query(q_ok)
-                .bind(cid)
-                .bind(&u5)
-                .bind(ORG)
-                .execute(pool)
-                .await?;
-            let mut tx_p = pool.begin().await?;
-            sqlx::query(q_pin)
-                .bind(id)
-                .bind(s5_art)
-                .execute(&mut *tx_p)
-                .await?;
-            let ev_p = restore_revert_evidence(&mut *tx_p, id, Some(tok), None).await?;
+            let mut tx_c = pool.begin().await?;
+            let ev_c = restore_revert_evidence(&mut *tx_c, id, Some(tok), None).await?;
+            let ret_c = qrt::rollback_restore_retirable(&mut *tx_c, id, 1).await?;
             assert!(
-                ev_p.source_proven
-                    && !ev_p.forfeits_window
-                    && !ev_p.forfeits_window_retaining_placement
-                    && !ev_p.retry_source_proven
+                !ret_c
+                    && (
+                        ev_c.source_proven,
+                        ev_c.forfeits_window,
+                        ev_c.forfeits_window_retaining_placement,
+                        ev_c.retry_source_proven
+                    ) == (false, want_fw, want_fw, false)
             );
-            tx_p.rollback().await?;
         }
-        let mut tx = pool.begin().await?;
-        let ev = restore_revert_evidence(&mut *tx, id, Some(tok), None).await?;
-        let ret = qrt::rollback_restore_retirable(&mut *tx, id, 1).await?;
+        ins_snap(pool, id, mk(4, 9, &u4)).await?;
+        sqlx::query(q_ok)
+            .bind(cid)
+            .bind(&u5)
+            .bind(ORG)
+            .execute(pool)
+            .await?;
+        let mut tx_p = pool.begin().await?;
+        sqlx::query(q_pin)
+            .bind(id)
+            .bind(s5_art)
+            .execute(&mut *tx_p)
+            .await?;
+        let ev_p = restore_revert_evidence(&mut *tx_p, id, Some(tok), None).await?;
         assert!(
-            (
-                ev.source_proven,
-                ev.forfeits_window,
-                ev.forfeits_window_retaining_placement,
-                ev.retry_source_proven
-            ) == (exp.0, exp.1, exp.1 || idx == 12, exp.2)
+            ev_p.source_proven
+                && !ev_p.forfeits_window
+                && !ev_p.forfeits_window_retaining_placement
+                && !ev_p.retry_source_proven
         );
-        assert_eq!(ret, exp.0 || (exp.1 && exp.2));
-        if idx == 6 {
-            assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
-            let rot = rev_lc(&mut *tx, id, true).await?;
-            let rf = rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, rot).await?;
-            assert!(rot.is_some() && rot != Some(tok) && rf);
-            tx.commit().await?;
-            let (ntok, mut ttx) = (Uuid::now_v7(), pool.begin().await?);
-            assert!(!complete_u(pool, id, tok).await? && !lock_cl(&mut *ttx, id, Some(tok)).await?);
-            let taken = rdf::take_over_unsent_user_restore(&mut *ttx, id, 60, ntok).await?;
-            assert!(
-                taken.unwrap().restore_lease_token == Some(ntok)
-                    && complete_u(&mut *ttx, id, ntok).await?
-            );
-        } else if idx == 3 {
-            assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
-            assert!(rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, None).await?);
-            rev_lc(&mut *tx, id, false).await?;
-            ins_snap(&mut *tx, id, Snap::S(6, 3600.0, ok, None)).await?;
-            let f = rdf::take_over_reverted_user_restore(&mut *tx, id, 60, Uuid::now_v7(), 30);
-            let err = f.await.unwrap_err();
-            assert!(err.is_lock_contention() && err.kind() == DbErrorKind::LockNotAvailable);
-        } else if matches!(idx, 2 | 4 | 10 | 11 | 12) {
-            let nid = ins_node(&mut *tx, Sub::Kubernetes).await?;
-            let qa = sql! { "UPDATE sandboxes SET active_node_id=$2 WHERE id=$1" };
-            let susp = sm::SandboxTransitionTargetState::Suspended;
-            let want_lc = if matches!(idx, 2 | 12) {
+        tx_p.rollback().await?;
+    }
+    let mut tx = pool.begin().await?;
+    let ev = restore_revert_evidence(&mut *tx, id, Some(tok), None).await?;
+    let ret = qrt::rollback_restore_retirable(&mut *tx, id, 1).await?;
+    assert!(
+        (
+            ev.source_proven,
+            ev.forfeits_window,
+            ev.forfeits_window_retaining_placement,
+            ev.retry_source_proven
+        ) == (exp.0, exp.1, exp.1 || idx == 12, exp.2)
+    );
+    assert_eq!(ret, exp.0 || (exp.1 && exp.2));
+    if idx == 6 {
+        assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
+        let rot = rev_lc(&mut *tx, id, true).await?;
+        let rf = rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, rot).await?;
+        assert!(rot.is_some() && rot != Some(tok) && rf);
+        tx.commit().await?;
+        let (ntok, mut ttx) = (Uuid::now_v7(), pool.begin().await?);
+        assert!(!complete_u(pool, id, tok).await? && !lock_cl(&mut *ttx, id, Some(tok)).await?);
+        let taken = rdf::take_over_unsent_user_restore(&mut *ttx, id, 60, ntok).await?;
+        assert!(
+            taken.unwrap().restore_lease_token == Some(ntok)
+                && complete_u(&mut *ttx, id, ntok).await?
+        );
+    } else if idx == 3 {
+        assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
+        assert!(rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, None).await?);
+        rev_lc(&mut *tx, id, false).await?;
+        ins_snap(&mut *tx, id, Snap::S(6, 3600.0, ok, None)).await?;
+        let f = rdf::take_over_reverted_user_restore(&mut *tx, id, 60, Uuid::now_v7(), 30);
+        let err = f.await.unwrap_err();
+        assert!(err.is_lock_contention() && err.kind() == DbErrorKind::LockNotAvailable);
+    } else if matches!(idx, 2 | 4 | 10 | 11 | 12) {
+        let nid = ins_node(&mut *tx, Sub::Kubernetes).await?;
+        let qa = sql! { "UPDATE sandboxes SET active_node_id=$2 WHERE id=$1" };
+        let susp = sm::SandboxTransitionTargetState::Suspended;
+        let want_lc = if matches!(idx, 2 | 12) {
+            "suspended"
+        } else {
+            "restoring"
+        };
+        for c in [true, false] {
+            let want_c_lc = if c && idx == 12 {
                 "suspended"
             } else {
                 "restoring"
             };
-            for c in [true, false] {
-                let want_c_lc = if c && idx == 12 {
-                    "suspended"
-                } else {
-                    "restoring"
-                };
-                let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-                sqlx::query(qa).bind(id).bind(nid).execute(&mut *sp).await?;
-                let f = qrt::converge_activation_rollback(&mut *sp, nid, id, susp, c);
-                let (ok_c, st) = (f.await?, row_state(&mut *sp, id).await?);
-                assert!(ok_c && st.0 == want_c_lc);
-                if want_c_lc == "restoring" {
-                    assert!(st.2.is_none() && st.3.is_none());
-                }
-            }
-            exec_sql(&mut *tx, q_inact, id).await?;
-            if idx == 12 {
-                let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-                exec_sql(&mut *sp, q_np, id).await?;
-                let (fid, _, _) = ins_snap(&mut *sp, id, Snap::S(5, 20.0, bad, None)).await?;
-                sqlx::query(q_art)
-                    .bind(fid)
-                    .bind(s5_art)
-                    .execute(&mut *sp)
-                    .await?;
-                let ev_r = restore_revert_evidence(&mut *sp, id, Some(tok), None).await?;
-                assert!(
-                    !ev_r.source_proven
-                        && !ev_r.forfeits_window
-                        && !ev_r.forfeits_window_retaining_placement
-                        && !ev_r.retry_source_proven
-                );
-                sqlx::query(q_dsn)
-                    .bind(id)
-                    .bind(4i64)
-                    .execute(&mut *sp)
-                    .await?;
-                let (_, _, s4_art) = ins_snap(&mut *sp, id, mk(4, -9, &u4)).await?;
-                let (f4_id, _, _) = ins_snap(&mut *sp, id, Snap::S(4, 25.0, bad, None)).await?;
-                sqlx::query(q_art)
-                    .bind(f4_id)
-                    .bind(s4_art)
-                    .execute(&mut *sp)
-                    .await?;
-                assert_ne!(s4_art, s5_art);
-                let ev_r = restore_revert_evidence(&mut *sp, id, Some(tok), None).await?;
-                assert!(
-                    !ev_r.source_proven
-                        && !ev_r.forfeits_window
-                        && !ev_r.forfeits_window_retaining_placement
-                        && !ev_r.retry_source_proven
-                );
-                let mut sp_other = sqlx::Acquire::begin(&mut *sp).await?;
-                let (r4_id, _, _) =
-                    ins_snap(&mut *sp_other, id, Snap::S(4, 30.0, ok, Some(&u4))).await?;
-                sqlx::query(q_art)
-                    .bind(r4_id)
-                    .bind(s4_art)
-                    .execute(&mut *sp_other)
-                    .await?;
-                let ev_o = restore_revert_evidence(&mut *sp_other, id, Some(tok), None).await?;
-                assert!(ev_o.forfeits_window && ev_o.forfeits_window_retaining_placement);
-                sp_other.rollback().await?;
-                let mut sp_newer = sqlx::Acquire::begin(&mut *sp).await?;
-                ins_snap(&mut *sp_newer, id, Snap::S(6, 30.0, bad, None)).await?;
-                let ev_n = restore_revert_evidence(&mut *sp_newer, id, Some(tok), None).await?;
-                assert!(ev_n.forfeits_window && ev_n.forfeits_window_retaining_placement);
-                sp_newer.rollback().await?;
-                let mut sp_q = sqlx::Acquire::begin(&mut *sp).await?;
-                sqlx::query(qa)
-                    .bind(id)
-                    .bind(nid)
-                    .execute(&mut *sp_q)
-                    .await?;
-                assert!(qrt::converge_activation_rollback(&mut *sp_q, nid, id, susp, false).await?);
-                assert_eq!(row_state(&mut *sp_q, id).await?.0, "suspended");
-                sp_q.rollback().await?;
-                assert!(
-                    rev_lc(&mut *sp, id, ev_r.forfeits_window_retaining_placement)
-                        .await?
-                        .is_none()
-                );
-                assert_eq!(row_state(&mut *sp, id).await?.0, "suspended");
-                assert_eq!(
-                    rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::PlacementFresh)
-                        .await?
-                        .as_deref(),
-                    Some(u5.as_str())
-                );
-                assert!(matches!(
-                    rs::select_restore_source(&mut *sp, id, Mode::PlacementFresh, Place::Any).await?,
-                    Sel::Selected(s) if s.storage_connection_string == u5
-                ));
-                sp.rollback().await?;
-                let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-                let rot = rev_lc(&mut *sp, id, ev.forfeits_window_retaining_placement).await?;
-                assert!(
-                    rot.is_some()
-                        && rot != Some(tok)
-                        && row_state(&mut *sp, id).await?.0 == "restoring"
-                );
-                sp.rollback().await?;
-                let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-                let q_age = sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '10m',restore_lease_expires_at=NOW()-INTERVAL '10m' WHERE id=$1" };
-                exec_sql(&mut *sp, q_age, id).await?;
-                let dur = PosDur::new_panic(Duration::from_secs(60));
-                assert!(
-                    sw::revert_to_suspended_lifecycle_only(
-                        &mut *sp,
-                        id,
-                        Sub::Kubernetes.as_str(),
-                        Lc::Restoring,
-                        dur,
-                        Some(dur)
-                    )
-                    .await?
-                    .is_none()
-                );
-                sp.rollback().await?;
-            }
-            match idx {
-                2 => {
-                    rev_lc(&mut *tx, id, ev.forfeits_window).await?;
-                    tx.commit().await?;
-                    let st = rpin::restore_pin_state(pool, id).await?.unwrap();
-                    let (db_h, a0) = (Db::from(pool.clone()), st.captures[0].local_artifact_id);
-                    let lc = st.lifecycle_changed_at.unwrap();
-                    assert!(rpin::pin_restore_source(&db_h, id, a0, lc, st.restore_node_id).await?);
-                    tx = pool.begin().await?;
-                    let ev2 = restore_revert_evidence(&mut *tx, id, Some(tok), None).await?;
-                    assert!(ev2.source_proven && !ev2.forfeits_window && ev2.retry_source_proven);
-                    rev_win(&mut *tx, id, ev2.forfeits_window).await?;
-                }
-                4 | 12 => rev_win(&mut *tx, id, ev.forfeits_window).await?,
-                _ => _ = rev_lc(&mut *tx, id, ev.forfeits_window).await?,
-            }
-            tx.commit().await?;
-            assert_eq!(row_state(pool, id).await?.0, want_lc);
-            if matches!(idx, 2 | 4 | 12) {
-                let b2 = usize::from(matches!(idx, 2 | 12));
-                let sm = [SnapMode::RestoreRetrySource, SnapMode::PlacementFresh][b2];
-                let exp_m = [Mode::Retry, Mode::PlacementFresh][b2];
-                let exp_u = if idx == 2 { &u4 } else { &u5 };
-                let got = rs::suspend_restore_storage_uri(pool, id, sm).await?;
-                assert_eq!(got.as_deref(), Some(exp_u.as_str()));
-                let sel = rs::select_restore_source(pool, id, exp_m, Place::Any).await?;
-                assert!(matches!(&sel, Sel::Selected(s) if &s.storage_connection_string == exp_u));
+            let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
+            sqlx::query(qa).bind(id).bind(nid).execute(&mut *sp).await?;
+            let f = qrt::converge_activation_rollback(&mut *sp, nid, id, susp, c);
+            let (ok_c, st) = (f.await?, row_state(&mut *sp, id).await?);
+            assert!(ok_c && st.0 == want_c_lc);
+            if want_c_lc == "restoring" {
+                assert!(st.2.is_none() && st.3.is_none());
             }
         }
-        TestResult::Ok(())
+        exec_sql(&mut *tx, q_inact, id).await?;
+        if idx == 12 {
+            let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
+            exec_sql(&mut *sp, q_np, id).await?;
+            let (fid, _, _) = ins_snap(&mut *sp, id, Snap::S(5, 20.0, bad, None)).await?;
+            sqlx::query(q_art)
+                .bind(fid)
+                .bind(s5_art)
+                .execute(&mut *sp)
+                .await?;
+            let ev_r = restore_revert_evidence(&mut *sp, id, Some(tok), None).await?;
+            assert!(
+                !ev_r.source_proven
+                    && !ev_r.forfeits_window
+                    && !ev_r.forfeits_window_retaining_placement
+                    && !ev_r.retry_source_proven
+            );
+            sqlx::query(q_dsn)
+                .bind(id)
+                .bind(4i64)
+                .execute(&mut *sp)
+                .await?;
+            let (_, _, s4_art) = ins_snap(&mut *sp, id, mk(4, -9, &u4)).await?;
+            let (f4_id, _, _) = ins_snap(&mut *sp, id, Snap::S(4, 25.0, bad, None)).await?;
+            sqlx::query(q_art)
+                .bind(f4_id)
+                .bind(s4_art)
+                .execute(&mut *sp)
+                .await?;
+            assert_ne!(s4_art, s5_art);
+            let ev_r = restore_revert_evidence(&mut *sp, id, Some(tok), None).await?;
+            assert!(
+                !ev_r.source_proven
+                    && !ev_r.forfeits_window
+                    && !ev_r.forfeits_window_retaining_placement
+                    && !ev_r.retry_source_proven
+            );
+            let mut sp_other = sqlx::Acquire::begin(&mut *sp).await?;
+            let (r4_id, _, _) =
+                ins_snap(&mut *sp_other, id, Snap::S(4, 30.0, ok, Some(&u4))).await?;
+            sqlx::query(q_art)
+                .bind(r4_id)
+                .bind(s4_art)
+                .execute(&mut *sp_other)
+                .await?;
+            let ev_o = restore_revert_evidence(&mut *sp_other, id, Some(tok), None).await?;
+            assert!(ev_o.forfeits_window && ev_o.forfeits_window_retaining_placement);
+            sp_other.rollback().await?;
+            let mut sp_newer = sqlx::Acquire::begin(&mut *sp).await?;
+            ins_snap(&mut *sp_newer, id, Snap::S(6, 30.0, bad, None)).await?;
+            let ev_n = restore_revert_evidence(&mut *sp_newer, id, Some(tok), None).await?;
+            assert!(ev_n.forfeits_window && ev_n.forfeits_window_retaining_placement);
+            sp_newer.rollback().await?;
+            let mut sp_q = sqlx::Acquire::begin(&mut *sp).await?;
+            sqlx::query(qa)
+                .bind(id)
+                .bind(nid)
+                .execute(&mut *sp_q)
+                .await?;
+            assert!(qrt::converge_activation_rollback(&mut *sp_q, nid, id, susp, false).await?);
+            assert_eq!(row_state(&mut *sp_q, id).await?.0, "suspended");
+            sp_q.rollback().await?;
+            assert!(
+                rev_lc(&mut *sp, id, ev_r.forfeits_window_retaining_placement)
+                    .await?
+                    .is_none()
+            );
+            assert_eq!(row_state(&mut *sp, id).await?.0, "suspended");
+            assert_eq!(
+                rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::PlacementFresh)
+                    .await?
+                    .as_deref(),
+                Some(u5.as_str())
+            );
+            assert!(matches!(
+                rs::select_restore_source(&mut *sp, id, Mode::PlacementFresh, Place::Any).await?,
+                Sel::Selected(s) if s.storage_connection_string == u5
+            ));
+            sp.rollback().await?;
+            let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
+            let rot = rev_lc(&mut *sp, id, ev.forfeits_window_retaining_placement).await?;
+            assert!(
+                rot.is_some()
+                    && rot != Some(tok)
+                    && row_state(&mut *sp, id).await?.0 == "restoring"
+            );
+            sp.rollback().await?;
+            let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
+            let q_age = sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '10m',restore_lease_expires_at=NOW()-INTERVAL '10m' WHERE id=$1" };
+            exec_sql(&mut *sp, q_age, id).await?;
+            let dur = PosDur::new_panic(Duration::from_secs(60));
+            assert!(
+                sw::revert_to_suspended_lifecycle_only(
+                    &mut *sp,
+                    id,
+                    Sub::Kubernetes.as_str(),
+                    Lc::Restoring,
+                    dur,
+                    Some(dur)
+                )
+                .await?
+                .is_none()
+            );
+            sp.rollback().await?;
+        }
+        match idx {
+            2 => {
+                rev_lc(&mut *tx, id, ev.forfeits_window).await?;
+                tx.commit().await?;
+                let st = rpin::restore_pin_state(pool, id).await?.unwrap();
+                let (db_h, a0) = (Db::from(pool.clone()), st.captures[0].local_artifact_id);
+                let lc = st.lifecycle_changed_at.unwrap();
+                assert!(rpin::pin_restore_source(&db_h, id, a0, lc, st.restore_node_id).await?);
+                tx = pool.begin().await?;
+                let ev2 = restore_revert_evidence(&mut *tx, id, Some(tok), None).await?;
+                assert!(ev2.source_proven && !ev2.forfeits_window && ev2.retry_source_proven);
+                rev_win(&mut *tx, id, ev2.forfeits_window).await?;
+            }
+            4 | 12 => rev_win(&mut *tx, id, ev.forfeits_window).await?,
+            _ => _ = rev_lc(&mut *tx, id, ev.forfeits_window).await?,
+        }
+        tx.commit().await?;
+        assert_eq!(row_state(pool, id).await?.0, want_lc);
+        if matches!(idx, 2 | 4 | 12) {
+            let b2 = usize::from(matches!(idx, 2 | 12));
+            let sm = [SnapMode::RestoreRetrySource, SnapMode::PlacementFresh][b2];
+            let exp_m = [Mode::Retry, Mode::PlacementFresh][b2];
+            let exp_u = if idx == 2 { &u4 } else { &u5 };
+            let got = rs::suspend_restore_storage_uri(pool, id, sm).await?;
+            assert_eq!(got.as_deref(), Some(exp_u.as_str()));
+            let sel = rs::select_restore_source(pool, id, exp_m, Place::Any).await?;
+            assert!(matches!(&sel, Sel::Selected(s) if &s.storage_connection_string == exp_u));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_revert_evidence_core_matrix_guards() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(6).await? else {
+        return Ok(());
     };
+    let pool = &db.pool;
     tokio::try_join!(
-        run_case(2),
-        run_case(4),
-        run_case(10),
-        run_case(11),
-        run_case(12)
+        run_revert_evidence_case(pool, 0),
+        run_revert_evidence_case(pool, 1),
+        run_revert_evidence_case(pool, 3),
+        run_revert_evidence_case(pool, 5)
     )?;
-    tokio::try_join!(run_case(0), run_case(1), run_case(3), run_case(5))?;
-    tokio::try_join!(run_case(6), run_case(7), run_case(8), run_case(9))?;
+    tokio::try_join!(
+        run_revert_evidence_case(pool, 6),
+        run_revert_evidence_case(pool, 7),
+        run_revert_evidence_case(pool, 8),
+        run_revert_evidence_case(pool, 9)
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_revert_evidence_rollback_and_retirement_guards() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(6).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    tokio::try_join!(
+        run_revert_evidence_case(pool, 2),
+        run_revert_evidence_case(pool, 4),
+        run_revert_evidence_case(pool, 10),
+        run_revert_evidence_case(pool, 11)
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_revert_evidence_creating_and_same_artifact_guards() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    run_revert_evidence_case(&db.pool, 12).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let (pool, ok, bad) = (&db.pool, "ready", "failed");
+    let q_pin = sql! { "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind='full',current_local_artifact_origin='suspend' WHERE id=$1" };
+    let q_exec = sql! { "INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace,state,pod_ip)VALUES($1,1,'pod-'||$1::TEXT,'n','running','10.0.0.1'::inet)" };
+    let q_inact = sql! { "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1" };
+    let q_art = sql! { "UPDATE snapshots SET local_artifact_id=$2 WHERE id=$1" };
     let q_lca =
         sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '20s' WHERE id=$1" };
     for pre_ready in [false, true] {

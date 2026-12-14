@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -163,6 +163,8 @@ jobs:
           '
 
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
