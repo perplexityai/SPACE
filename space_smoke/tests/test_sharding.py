@@ -255,3 +255,47 @@ def test_named_withheld_rejects_substrate_incompatible_scenarios():
     assert allowed == []
 
 
+def test_kind_kubernetes_shards_balance_active_scenarios_without_drain_v1_skew():
+    from space_smoke.sharding import _DURATION_SECONDS, joint_inventories, select_shard
+
+    inventories = joint_inventories(
+        REGISTRY,
+        template=None,
+        tiers=("routine",),
+        include_scenarios=(),
+        backend="kind",
+        browser_selection="withhold",
+        substrate="kubernetes",
+    )
+    expected = {
+        (surface, scenario.id)
+        for surface in ("ecw", "native")
+        for scenario in inventories[surface]
+    }
+    seen = []
+    active_loads = []
+    drain_v1_counts = []
+    for index in range(1, 15):
+        active_load = 0
+        drain_v1_count = 0
+        for surface in ("ecw", "native"):
+            share = select_shard(
+                inventories[surface],
+                index=index,
+                count=14,
+                api_surface=surface,
+                inventories=inventories,
+            )
+            for scenario in share:
+                seen.append((surface, scenario.id))
+                if scenario.drain_v1:
+                    drain_v1_count += 1
+                else:
+                    active_load += _DURATION_SECONDS.get(surface, {}).get(scenario.id, 30)
+        active_loads.append(active_load)
+        drain_v1_counts.append(drain_v1_count)
+
+    assert len(seen) == len(expected)
+    assert set(seen) == expected
+    assert max(active_loads) - min(active_loads) <= 10
+    assert max(drain_v1_counts) <= 1
