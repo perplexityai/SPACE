@@ -7,15 +7,28 @@ the organization model is removed.
 
 ## High-level design
 
-### End state
+### Phase 1 and the end state
+
+Phase 1 adds only this. Nothing reads the column yet, and the credential
+manager and key broker do not change:
+
+```mermaid
+flowchart LR
+    caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api ingress"]
+    ingress -- "header UUID, or nil UUID" --> sandboxes["sandboxes.tenant_id"]
+```
+
+In the end state every owned row carries the tenant, and the credential
+manager names the tenant to the key broker by the row's `tenant_id` in place
+of today's `COALESCE(upstream_org_id, organizations.id)`:
 
 ```mermaid
 flowchart LR
     caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api / data plane ingress"]
-    ingress -- "tenant_id as sent, or nil" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
-    ingress -- "tenant_id" --> limits["Rate limits and quotas<br/>(Valkey, keyed by tenant)"]
-    rows -- "sandbox tenant_id" --> credmgr["Credential manager"]
-    credmgr -- "tenant reference = tenant_id" --> broker["Key broker"]
+    ingress -- "header UUID, or nil UUID" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
+    ingress -- "tenant_id" --> limits["Rate limits and quotas<br/>(keyed by tenant)"]
+    rows -- "the sandbox's tenant_id" --> credmgr["Credential manager"]
+    credmgr -- "which tenant's key: tenant_id" --> broker["Key broker"]
     config["Reviewed config<br/>BYOK tenants, custom quotas"] --> ingress
 ```
 
