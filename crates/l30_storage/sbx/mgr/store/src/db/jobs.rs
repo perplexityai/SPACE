@@ -44,7 +44,7 @@ use std::time::Duration;
 use pplx_space_accounts::JobId;
 use pplx_space_common_jobs::BackgroundWorker;
 pub use pplx_space_common_jobs::{
-    Job, JobError, JobExecutor, JobFailure, JobFailureKind, JobPriority, JobStatus,
+    Job, JobError, JobExecutor, JobFailure, JobFailureKind, JobPriority, JobStatus, PriorityBand,
     PruneTerminalJobsError, TERMINAL_JOB_PRUNE_INTERVAL, WorkerConfig,
 };
 use tokio_util::sync::CancellationToken;
@@ -103,6 +103,29 @@ impl<E: JobExecutor> JobWorker<E> {
         dedup_key: Option<&str>,
     ) -> Result<JobId, Status> {
         self.0.submit_json(kind, payload, subject_id, dedup_key)
+    }
+
+    /// [`Self::submit_json`] at `priority`.
+    pub fn submit_json_with_priority<T: serde::Serialize>(
+        &self,
+        kind: &str,
+        payload: &T,
+        subject_id: Option<&str>,
+        dedup_key: Option<&str>,
+        priority: JobPriority,
+    ) -> Result<JobId, Status> {
+        self.0
+            .submit_json_with_priority(kind, payload, subject_id, dedup_key, priority)
+    }
+
+    /// Raise a pending job's priority in SQLite and the in-memory scheduler.
+    pub fn promote_pending_job(
+        &self,
+        kind: &str,
+        job_id: &JobId,
+        priority: JobPriority,
+    ) -> Result<(), Status> {
+        self.0.promote_pending_job(kind, job_id, priority)
     }
 
     /// Run `submission` and wait until the job it submitted is terminal or

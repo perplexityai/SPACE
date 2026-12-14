@@ -1,7 +1,5 @@
-'use client';
-
 import { useMemo } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Button, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography, theme } from 'antd';
 import { CheckCircleFilled, ClockCircleOutlined, DeleteOutlined, SyncOutlined } from '@ant-design/icons';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
@@ -139,11 +137,11 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Name',
       ...sortable('name'),
-      width: 190,
+      width: 205,
       fixed: 'left',
       render: (_, row) => (
-        <Space orientation="vertical" size={0}>
-          <Link href={templateHref(row.name)} style={{ fontWeight: 600 }}>{row.name}</Link>
+        <Space orientation="vertical" size={0} style={{ width: '100%' }}>
+          <Link href={templateHref(row.name)} style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{row.name}</Link>
           {row.matched.slice(0, 2).map((match) => (
             <Link key={match.release.id} href={templateHref(row.name, 'releases', match.release.id)} style={{ fontSize: 12 }}>
               {match.reason === 'tag' ? 'tag' : match.reason === 'id' ? 'release' : 'hash'} match: {shortHash(match.release.content_hash)}
@@ -156,15 +154,15 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Organization',
       ...sortable('org'),
-      width: 120,
+      width: 142,
       render: (_, row) => (row.orgId === null ? <Text type="secondary">System</Text> : (
-        <Tooltip title={row.orgId}><span>{orgLabel(row.orgId)}</span></Tooltip>
+        <Tooltip title={row.orgId}><span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span></Tooltip>
       )),
     },
     {
       title: 'Current release',
       ...sortable('release'),
-      width: 262,
+      width: 215,
       render: (_, row) => {
         if (row.published === null) {
           return releasesReadError
@@ -180,7 +178,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         }
         if (!row.current) {
           return (
-            <Space size={4} wrap={false}>
+            <Space size={4} wrap>
               <Tooltip title={`No release holds ${LATEST_TAG}, so creating a sandbox by the template's name fails.`}>
                 <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>
               </Tooltip>
@@ -197,14 +195,26 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
             </Space>
           );
         }
-        // One line: the current release with its tags, and how many other
-        // releases carry a tag.
+        // The current release with its tags, wrapping cleanly when tags are long.
         const currentTags = row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [];
         const others = row.tagged.filter((entry) => entry.release.id !== row.current!.id);
         return (
-          <Space size={4} wrap={false}>
+          <Space size={4} wrap style={{ maxWidth: '100%' }}>
             {currentTags.slice(0, 3).map((tag) => (
-              <Tag key={tag} color={tag === LATEST_TAG ? 'green' : 'blue'} style={{ marginInlineEnd: 0 }}>{tag}</Tag>
+              <Tooltip key={tag} title={tag}>
+                <Tag
+                  color={tag === LATEST_TAG ? 'green' : 'blue'}
+                  style={{
+                    marginInlineEnd: 0,
+                    maxWidth: 195,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    verticalAlign: 'bottom',
+                  }}
+                >
+                  {tag}
+                </Tag>
+              </Tooltip>
             ))}
             {currentTags.length > 3 ? <Text type="secondary" style={{ fontSize: 12 }}>+{currentTags.length - 3}</Text> : null}
             <Tooltip title={row.current.content_hash}><code style={{ fontSize: 12 }}>{shortHash(row.current.content_hash)}</code></Tooltip>
@@ -228,13 +238,13 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Latest build',
       ...sortable('build'),
-      width: 140,
+      width: 138,
       render: (_, row) => <LatestBuildCell latest={builds.get(row.name)} now={Date.now()} />,
     },
     {
       title: 'Pool',
       ...sortable('pool'),
-      width: 100,
+      width: 96,
       render: (_, row) => {
         const { pool } = row;
         if (!pool.active) {
@@ -259,7 +269,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       // The policy and whether nodes applied its newest generation.
       title: 'Network',
-      width: 124,
+      width: 112,
       render: (_, row) => {
         const label = compactNetworkPolicyLabel(row.template.network_policy);
         return (
@@ -275,7 +285,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     },
     {
       title: 'Snap',
-      width: 50,
+      width: 48,
       align: 'center',
       render: (_, row) => (
         <Tooltip title={row.template.has_base_snapshot ? 'Base snapshot observed' : 'No base snapshot observed'}>
@@ -310,7 +320,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Actions',
       fixed: 'right',
-      width: 100,
+      width: 92,
       render: (_, row) => (
         <Space size={2}>
           {SYSTEM_TEMPLATES.has(row.name) && data.canAdminTemplates ? (

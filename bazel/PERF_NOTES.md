@@ -1,0 +1,203 @@
+# Bazel Performance Notes & Rejected Experiments
+
+Internal engineering notes capturing measured Bazel build, OCI verification,
+and RBE performance characteristics in SPACE, along with experiments we
+evaluated and intentionally rejected so future work does not re-run dead ends.
+
+For Bazel-native Kind fixture wiring and test execution, see
+[`bazel/systemtest/README.md`](./systemtest/README.md).
+
+## `//docker:worker_image` size & `container_structure_test` scaling
+
+### Byte breakdown (`--config=ci` fastbuild)
+
+The measured `--config=ci` fastbuild `:worker_image_tarball` is **~2.41 GiB**:
+
+| Component | Size | Share |
+| --- | --- | --- |
+| 22 fastbuild Rust binaries (`worker_bins_layer.tar`: 1.79 GiB + `worker_guest_bins_layer.tar`: 134.8 MiB) | ~1.92 GiB | ~80% |
+| `//bazel/worker:worker_runtime_base` (240.5 MiB apt + 227.9 MiB AWS CLI + 28.4 MiB Ubuntu 24.04 + 5.5 MiB `e2fsprogs`/`btrfs-progs`) | ~502 MiB | ~20% |
+
+### `container_structure_test(driver = "tar")` linear re-scan
+
+`container_structure_test` with `driver = "tar"` re-scans the entire ~2.41 GiB
+tarball linearly once per `fileExistenceTest` entry:
+
+| `fileExistenceTests` count | Measured wall time |
+| --- | --- |
+| 1 test | 5.17 s (local) |
+| 5 tests | 26.0 s (local) |
+| 52 tests | 269.8 s (local) / 404–446 s (default RBE) |
+
+### What works
+
+- **Strip debug info on fastbuild Rust binaries (`-Cstrip=debuginfo`).**
+  Directly shrinks the ~1.92 GiB (~80%) fastbuild binary layers.
+- **Split static base checks into a separate `worker_runtime_base_test`
+  (in-flight in PR #3147, not yet on `main`).** Verifying
+  `//bazel/worker:worker_runtime_base` independently keeps base-layer
+  assertions cached across Rust edits and cuts the number of `fileExistenceTests`
+  re-scanning the full `:worker_image_tarball`.
+- **Prune unused base-layer files.** Removing doc/man/locale trees and AWS CLI
+  examples drops 7,502 files from the base image.
+- **Right-size `worker_image_test` resources.** Setting `test.EstimatedCPU` and
+  `test.EstimatedMemory` keeps the tarball resident in the RBE worker's page
+  cache across test passes.
+
+### Rejected OCI & prebuild experiments
+
+- **Gzipping fastbuild Rust binary layers.** Compressing `worker_bins_layer.tar`
+  shrinks the tarball on disk (~1.79 GiB -> ~470 MiB), but
+  `container_structure_test(driver = "tar")` re-decompresses every gzipped
+  layer on every `fileExistenceTest` (32–52x). That regresses both CPU and
+  wall-clock time and adds gzip compression overhead to every fastbuild
+  rebuild.
+- **Passing the OCI layout directory directly to `container_structure_test --driver tar`.**
+  `--driver tar` rejects an OCI layout directory and falls back to attempting a
+  remote registry pull; passing the `:worker_image_tarball` Docker-save tar is
+  required.
+- **Prebuilding `worker_runtime_base`, third-party Rust crates, or C/C++ system
+  tools (`e2fsprogs` / `btrfs-progs`) to GHCR.** Warm PRs already achieve
+  ~98–99% BuildBuddy RBE cache hits:
+  - `Cargo.lock` churns almost daily, so prebuilt third-party crate images
+    would go stale continuously.
+  - C/C++ system tools (`e2fsprogs`, `btrfs-progs`, `util-linux`) rarely change
+    and stay hot in RBE CAS.
+  - `worker_runtime_base` is only ~20% of `worker_image`.
+  Prebuilding adds registry maintenance and digest-bump choreography for ~0 s
+  normal-PR gain.
+
+## RBE concurrency, Rust compilation & test graph findings
+
+- **`--jobs=200` vs. per-action `EstimatedCPU` / `EstimatedMemory`.** Warm PRs
+  execute 24–288 remote actions, so increasing `--jobs` does not improve
+  critical-path latency. Sizing individual heavy actions (`EstimatedCPU` /
+  `EstimatedMemory`) helps heavy Rust compiles and `worker_image_test` instead.
+- **Pipelined Rust compilation (`pipelined_compilation=True`).** Works globally
+  for Linux targets, but must be disabled inside `_configure_windows_guest`
+  ([`bazel/windows_guest.bzl`](./windows_guest.bzl)) because Windows MSVC
+  cross-compilation hits `E0463` under `experimental_use_cc_common_link`.
+- **`sbx/mgr/server:unit_test` must stay `no-remote-exec`.** Standard UID-0 RBE
+  containers trigger `root_or_skip` and `volmgr` retry loops; keep
+  `no-remote-exec` on this target rather than trying to run it on default RBE.
+- **Do not split `cluster/controller/server` -> `api:lib`.** The dependency
+  spans 13 imported modules and 100+ files (`SandboxController` alone covers
+  73 files). Once `pipelined_compilation=True` is enabled, the refactoring
+  complexity does not justify the marginal critical-path gain.
+- **`exclusive-if-local` vs. `exclusive`.** Prefer `exclusive-if-local` over
+  `exclusive`: it preserves local test serialization and future-proofs for
+  Bazel 9.4.0+ (`bazelbuild/bazel#29758`), while [`.bazelversion`](../.bazelversion)
+  `9.2.0` still serializes these tests on RBE today.
+- **GitHub Actions `--repo_contents_cache` key & cache hygiene.** Keying
+  `bazel-repo-contents-cache` by `${{ github.job }}` (see
+  [`.github/actions/setup-buildbuddy/action.yml`](../.github/actions/setup-buildbuddy/action.yml))
+  duplicates >11 GB across jobs and exceeds GitHub Actions' 10 GB cache
+  eviction cap. Share a single cache key across jobs (`bazel-repo-contents-v2-*`),
+  save only on `main` pushes in the primary job, and **omit `restore-keys` on
+  the saving step**: Bazel's `--repo_contents_cache` GC defaults
+  (`--repo_contents_cache_gc_idle_delay=5m`, `--repo_contents_cache_gc_max_age=14d`)
+  never trigger on ephemeral CI runners, so restoring an older lockfile's cache
+  into a saving job caused monotonic growth across `MODULE.bazel.lock` bumps
+  (3.84 GiB -> 4.02 GiB -> 4.08 GiB, taking ~42.6 s to restore per job). Keep
+  `restore-keys` only on read-only `actions/cache/restore` jobs.
+- **BCR registry files require `--repository_cache`, not `--repo_contents_cache`.**
+  Bazel 9's `--repo_contents_cache` caches reproducible repository rule outputs,
+  not Bzlmod registry files (`MODULE.bazel`, `source.json`,
+  `bazel_registry.json`). Without `--repository_cache`, every CI job re-fetched
+  463 BCR files (~3.5–4 s wall / 138 s cumulative). `setup-buildbuddy` now
+  restores a tiny BCR-only `--repository_cache` (`bazel-bcr-cache-v1-*`, ~275 KB
+  compressed, 464 entries from `MODULE.bazel.lock`) populated by
+  [`.github/actions/setup-buildbuddy/populate_bcr_cache.py`](../.github/actions/setup-buildbuddy/populate_bcr_cache.py)
+  and saved **before** any `bazel` command runs so large downloaded source
+  tarballs never enter the saved cache.
+- **`rules_distroless` `deb_import` & `deb_filemap` reproducibility.** Upstream
+  `rules_distroless@0.9.4` (latest on BCR) does not return
+  `rctx.repo_metadata(reproducible = True)` in `apt/private/deb_import.bzl`,
+  causing Bazel 9 to skip `--repo_contents_cache` for all 98+
+  `rules_distroless++apt+*` `.deb` repos (~8 s wall / 73 s cumulative per job).
+  Pinning `rules_distroless` to official release `v0.11.2` via
+  `archive_override` in [`MODULE.bazel`](../MODULE.bazel) picks up
+  `bazel-contrib/rules_distroless#279` for `deb_import`, and patching
+  [`bazel/patches/rules-distroless-deb-filemap-reproducible.patch`](./patches/rules-distroless-deb-filemap-reproducible.patch)
+  adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
+  `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
+  misses to 0.
+- **Why `--experimental_remote_repo_contents_cache` is NOT enabled on Bazel 9.2.0.**
+  Evaluated and deferred until Bazel 9.3.2+: Bazel 9.2.0 has a known gRPC
+  ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
+  incompatibility with `bazel-diff` external-repo hashing
+  (`Tinder/bazel-diff#506` / `bazelbuild/bazel#31244`), and a path-containment
+  bug fixed in 9.3.0+.
+
+## Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)
+
+### Head-to-head benchmark (`bazel-diff` v83.0.0 vs. `target-determinator` v0.34.1)
+
+Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
+(the same runner class used by GitHub Actions `ubuntu-24.04` pre-flight jobs):
+
+| Tool & mode | Measured result on SPACE `main` (`ae8fd88`, 4 vCPU / 7.8 GiB RAM) | Verdict |
+| --- | --- | --- |
+| `Tinder/bazel-diff` v83.0.0 (`bazel-diff-rust-linux-amd64`, `--partialGraph` + `--baseHashes` + `--seed-filepaths`) | **~0.5 s** incremental head hash + impacted-target diff on source-only PRs (no `bazel query` invocation when cached `base_pg.json` hits) | **Adopted** for the 3 PR-triggered `no-remote-exec` CI workflows |
+| `bazel-contrib/target-determinator` v0.34.1 | **OOMs** on 4 vCPU / 7.8 GiB RAM while analyzing 746,894 configured targets and fetching ~12 GiB of external repositories | **Rejected** — requires full configured-graph analysis and exceeds 4-core runner memory |
+
+### How the `--partialGraph` + `--seed-filepaths` gate works
+
+1. **Base hash publication (`push` to `main`).** The `bazel-diff-base-hashes`
+   job in [`.github/workflows/bazel-ci.yml`](../.github/workflows/bazel-ci.yml)
+   runs `bazel-diff-rust-linux-amd64` v83.0.0 (SHA-256 verified) with
+   `--partialGraph` and `-s .github/actions/bazel-diff-gate/seed-filepaths.txt`
+   (`.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`,
+   `MODULE.bazel.lock`) and saves `base_pg.json` to `actions/cache` under
+   `bazel-diff-v83-${{ github.sha }}`.
+2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s).** Each of the 3
+   PR-triggered `no-remote-exec` workflows invokes
+   [`.github/actions/bazel-diff-gate/action.yml`](../.github/actions/bazel-diff-gate/action.yml)
+   before provisioning heavy 16-core or host-privileged runners:
+   - [`.github/workflows/bazel-kind-direct-ci.yml`](../.github/workflows/bazel-kind-direct-ci.yml):
+     `//bazel/systemtest:kind_direct_smoke_test`
+   - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
+     `//bazel/guest_kernel:guest_kernel_smoke_test`,
+     `//scripts/tests:test_firecracker_kernel_build`, and
+     `//ci/scripts:test_guest_kernel_ci`
+   - [`.github/workflows/bazel-host-tests-ci.yml`](../.github/workflows/bazel-host-tests-ci.yml):
+     `//bazel:privileged_btrfs_rust_tests` + `//bazel:run_privileged_test`
+     (`run_btrfs`), and `//bazel:gateway_traffic_bins` +
+     `//bazel:gateway_traffic_test` (`run_gateway`)
+   - Note: [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml)
+     currently triggers only on `push` to `main`, `schedule`, and
+     `workflow_dispatch` (no `pull_request` trigger), so it omits `diff-gate`
+     to avoid an always-fail-open serial checkout job on `main`; it can wire
+     `diff-gate` if `pull_request` triggers are added later.
+3. **Why RBE-cached lanes are intentionally NOT gated.** Standard Bazel lanes
+   (`bazel-ci.yml` `bazel test --config=ci //...` and `lint`) already rely on
+   BuildBuddy RBE action and test caching (~98–99% cache hit rate on warm PRs)
+   and execute in parallel on remote workers. Adding a pre-flight `bazel-diff`
+   gate to RBE-cached lanes saves negligible wall time while introducing an
+   extra serial step before remote execution starts. Only `no-remote-exec`
+   host/KVM/Kind lanes — which must boot local clusters, kernels, or btrfs
+   fixtures on dedicated runners even when nothing in their transitive graph
+   changed — benefit materially from pre-flight target-impact gating.
+
+### Fail-open invariants
+
+The gate is strictly fail-open so a tooling or cache issue can never silently
+skip a required test:
+
+- **Non-PR events always run.** `push`, `merge_group`, `schedule`, and
+  `workflow_dispatch` emit `should_run=true` immediately without downloading or
+  invoking `bazel-diff`.
+- **Global config and workflow edits always run.** If `git diff --no-renames
+  --name-only "$BASE_SHA...HEAD"` touches `.github/workflows/bazel-*.yml`,
+  `.github/actions/bazel-diff-gate/**`, `.github/actions/setup-buildbuddy/**`,
+  `.bazelrc`, `tools/buildbuddy.bazelrc`, `tools/ci/bazel.sh`, `.bazelversion`,
+  `MODULE.bazel`, `MODULE.bazel.lock`, or workflow-specific host/runtime scripts
+  (`extra-fail-open-paths`), the precheck fails open immediately with zero
+  Bazel startup cost, eliminating `.bazelrc` and runner-script false negatives.
+- **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
+  cached, the gate computes `BASE_SHA` hashes in a temporary detached git
+  worktree (seeded by any fallback `bazel-diff-v83-` cache entry if present).
+- **Fail open on any error.** Shallow git history, missing base commit,
+  download/checksum failure, Bazel setup failure, or any non-zero `bazel-diff`
+  exit emits `should_run=true` (and `"true"` for every group) with a workflow
+  warning.

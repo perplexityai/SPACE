@@ -1,5 +1,3 @@
-'use client';
-
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { adminApi } from '@/lib/api';
 import { isMissingRoute, pageRows } from '@/lib/admin-fallback';

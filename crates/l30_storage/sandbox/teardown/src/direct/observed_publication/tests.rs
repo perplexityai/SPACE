@@ -22,6 +22,7 @@ use super::{
 
 struct Placement {
     publisher: NodeId,
+    other: NodeId,
     /// Placed on `publisher` by its route identity, though its active node
     /// is another.
     routed: SandboxId,
@@ -78,6 +79,7 @@ async fn placement(pool: &PgPool) -> TestDbResult<Placement> {
     }
     Ok(Placement {
         publisher,
+        other,
         routed: placed[0],
         elsewhere: placed[1],
         routed_away: placed[2],
@@ -139,7 +141,8 @@ async fn degraded_observations_are_fenced_on_placement() -> TestDbResult<()> {
     assert_eq!(stored(pool, placement.elsewhere).await?, None);
     assert_eq!(stored(pool, placement.routed_away).await?, None);
 
-    // A NULL status keeps the stored one.
+    // A NULL status keeps the stored one and leaves `snapshots_enabled` false
+    // on the same node, while clearing execution fields after a full publish.
     write_degraded_observed_states(
         pool,
         placement.publisher,
@@ -150,6 +153,70 @@ async fn degraded_observations_are_fenced_on_placement() -> TestDbResult<()> {
         stored(pool, placement.routed).await?,
         Some((placement.publisher, Some("started".to_owned()), false))
     );
+    let seeded_full = PublishedObservedState {
+        guest_os: Some("linux"),
+        guest_arch: Some("x86_64"),
+        state_format_name: Some("firecracker-snapshot"),
+        state_format_version: Some("9.0.0"),
+        ..published(placement.routed, "started")
+    };
+    publish(pool, placement.publisher, &[seeded_full]).await?;
+    write_degraded_observed_states(
+        pool,
+        placement.publisher,
+        &[degraded(placement.routed, None)],
+    )
+    .await?;
+    assert_eq!(
+        stored(pool, placement.routed).await?,
+        Some((placement.publisher, Some("started".to_owned()), true))
+    );
+    let same_node_cols: (Option<String>, Option<String>, Option<i64>) = sqlx::query_as(sql!(
+        "SELECT runtime, state_format_version, disk_usage_bytes
+           FROM sandbox_observed_states
+          WHERE sandbox_id = $1"
+    ))
+    .bind(placement.routed)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(same_node_cols, (None, None, Some(4096)));
+
+    // Moving the route to another node and publishing a degraded observation
+    // clears execution fields and resets node-scoped columns from the old node.
+    publish(pool, placement.publisher, &[seeded_full]).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states
+            SET network_policy_authority = 'cluster'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(placement.routed)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_direct_route_identities
+            SET current_node_id = $2
+          WHERE sandbox_id = $1"
+    ))
+    .bind(placement.routed)
+    .bind(placement.other)
+    .execute(pool)
+    .await?;
+    write_degraded_observed_states(pool, placement.other, &[degraded(placement.routed, None)])
+        .await?;
+    assert_eq!(
+        stored(pool, placement.routed).await?,
+        Some((placement.other, None, false))
+    );
+    let moved_cols: (Option<String>, Option<String>, Option<i64>, Option<String>) =
+        sqlx::query_as(sql!(
+            "SELECT runtime, state_format_version, disk_usage_bytes, network_policy_authority
+               FROM sandbox_observed_states
+              WHERE sandbox_id = $1"
+        ))
+        .bind(placement.routed)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(moved_cols, (None, None, None, None));
     Ok(())
 }
 

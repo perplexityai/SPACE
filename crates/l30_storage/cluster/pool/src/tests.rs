@@ -1,5 +1,6 @@
 mod lagging_release;
 mod plan;
+mod warming_slot_guard;
 
 use pplx_space_accounts::{OrgId, UserId};
 
@@ -3285,6 +3286,10 @@ async fn store_orphaned_receipt_drain_deletes_only_aged_bound_receipts_without_s
     let template = TemplateName::parse("seed")?;
     let (template_release_id, config_id, content_hash) =
         seed_pool_config(&fixture.pool, 0x4b).await?;
+    sqlx::query("UPDATE kubernetes_pool_configs SET max_warming_slots = 4 WHERE id = $1")
+        .bind(config_id)
+        .execute(&fixture.pool)
+        .await?;
     let (vcpu, memory) = default_shape()?;
 
     let mut slots = Vec::new();

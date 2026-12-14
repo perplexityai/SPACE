@@ -1,0 +1,53 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/archive.rs",
+        "src/dependencies.rs",
+        "src/install.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/root/command:lib": "pplx_space_root_command",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_oci_guest_bundle",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/root/command:lib",
+        "@crates//:object-0.40.0",
+        "@crates//:tar-0.4.46",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/archive.rs",
+        "src/dependencies.rs",
+        "src/install.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/root/command:lib": "pplx_space_root_command",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_oci_guest_bundle",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/root/command:lib",
+        "@crates//:object-0.40.0",
+        "@crates//:rstest-0.27.0",
+        "@crates//:tar-0.4.46",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

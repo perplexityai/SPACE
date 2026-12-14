@@ -9,8 +9,8 @@ use super::*;
 use crate::store::{
     ActiveExecutionState, ActiveExecutionStatusRow, FailedRecoveryPodAbsenceOutcome,
     PlacementRetryDisposition, PodNodePlacement, PodTeardownOwner, PodTrackingCleanup,
-    PodTrackingCleanupCause, SandboxExecutionClaim, StartedRecoveryReplacement,
-    StartedRecoveryRestoreContext, StartedRecoveryRestoreSource, stopped_evacuation_pending,
+    SandboxExecutionClaim, StartedRecoveryReplacement, StartedRecoveryRestoreContext,
+    StartedRecoveryRestoreSource, stopped_evacuation_pending,
 };
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_events::{
@@ -51,8 +51,12 @@ use ensure_pod::restore_placement_sample;
 #[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
 pub(super) use read::{
-    LiveExecutionSnapshot, PodGetFailure, ReadinessFallback, ReadinessPersistedState,
-    ResolutionGetKind,
+    LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, PooledClaimPodObservation,
+    ReadinessFallback, ReadinessPersistedState, ResolutionGetKind,
+};
+#[cfg(test)]
+pub(crate) use read::{
+    pooled_claim_pod_cache_is_authoritative, pooled_claim_pod_reflector_lagging,
 };
 #[cfg(test)]
 use read::{
@@ -65,6 +69,7 @@ pub(super) use restore::ExecutionHydrationOutcome;
 pub(super) use restore::pod_matches_execution_generation;
 #[cfg(test)]
 use restore::restored_pod_routability;
+pub(super) use started_recovery::LocalSourceNodeRefusal;
 use started_recovery::started_recovery_replacement_event_details;
 pub(super) use wake::{ActivationWakeFailure, WakeDispatchStatus};
 
@@ -304,10 +309,6 @@ impl ActivationAttemptAssignment {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "wired by the stay-stopped runtime upgrade adapter"
-    )]
     pub(super) fn retrying_generation(mut self, generation: Option<i64>) -> Self {
         self.retrying_generation = generation;
         self

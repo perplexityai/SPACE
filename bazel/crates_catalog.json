@@ -1,0 +1,3388 @@
+{
+  "version": 1,
+  "crates": [
+    {
+      "name": "adler2",
+      "label": "@crates//:adler2-2.0.1"
+    },
+    {
+      "name": "aead",
+      "label": "@crates//:aead-0.6.1"
+    },
+    {
+      "name": "aead_stream",
+      "label": "@crates//:aead-stream-0.6.0",
+      "aliases": [
+        "@crates//:aead-stream"
+      ]
+    },
+    {
+      "name": "aes",
+      "label": "@crates//:aes-0.9.3"
+    },
+    {
+      "name": "aes_gcm",
+      "label": "@crates//:aes-gcm-0.11.1",
+      "aliases": [
+        "@crates//:aes-gcm"
+      ]
+    },
+    {
+      "name": "ahash",
+      "label": "@crates//:ahash-0.8.12"
+    },
+    {
+      "name": "aho_corasick",
+      "label": "@crates//:aho-corasick-1.1.5"
+    },
+    {
+      "name": "allocator_api2",
+      "label": "@crates//:allocator-api2-0.2.21"
+    },
+    {
+      "name": "android_system_properties",
+      "label": "@crates//:android_system_properties-0.1.6"
+    },
+    {
+      "name": "annotate_snippets",
+      "label": "@crates//:annotate-snippets-0.12.16"
+    },
+    {
+      "name": "anstream",
+      "label": "@crates//:anstream-1.0.0"
+    },
+    {
+      "name": "anstyle",
+      "label": "@crates//:anstyle-1.0.14"
+    },
+    {
+      "name": "anstyle_parse",
+      "label": "@crates//:anstyle-parse-1.0.0"
+    },
+    {
+      "name": "anstyle_query",
+      "label": "@crates//:anstyle-query-1.1.5"
+    },
+    {
+      "name": "anstyle_wincon",
+      "label": "@crates//:anstyle-wincon-3.0.11"
+    },
+    {
+      "name": "anyhow",
+      "label": "@crates//:anyhow-1.0.104",
+      "aliases": [
+        "@crates//:anyhow"
+      ]
+    },
+    {
+      "name": "arc_swap",
+      "label": "@crates//:arc-swap-1.9.2",
+      "aliases": [
+        "@crates//:arc-swap"
+      ]
+    },
+    {
+      "name": "arcstr",
+      "label": "@crates//:arcstr-1.2.0"
+    },
+    {
+      "name": "arraydeque",
+      "label": "@crates//:arraydeque-0.5.1"
+    },
+    {
+      "name": "arrayvec",
+      "label": "@crates//:arrayvec-0.7.8"
+    },
+    {
+      "name": "asn1_rs",
+      "label": "@crates//:asn1-rs-0.7.2"
+    },
+    {
+      "name": "asn1_rs_derive",
+      "label": "@crates//:asn1-rs-derive-0.6.0",
+      "proc_macro": true
+    },
+    {
+      "name": "asn1_rs_impl",
+      "label": "@crates//:asn1-rs-impl-0.2.0",
+      "proc_macro": true
+    },
+    {
+      "name": "tokio_tar",
+      "label": "@crates//:astral-tokio-tar-0.6.4"
+    },
+    {
+      "name": "async_broadcast",
+      "label": "@crates//:async-broadcast-0.7.2"
+    },
+    {
+      "name": "async_lock",
+      "label": "@crates//:async-lock-3.4.2"
+    },
+    {
+      "name": "async_stream",
+      "label": "@crates//:async-stream-0.3.6"
+    },
+    {
+      "name": "async_stream_impl",
+      "label": "@crates//:async-stream-impl-0.3.6",
+      "proc_macro": true
+    },
+    {
+      "name": "async_trait",
+      "label": "@crates//:async-trait-0.1.92",
+      "proc_macro": true,
+      "aliases": [
+        "@crates//:async-trait"
+      ]
+    },
+    {
+      "name": "atoi",
+      "label": "@crates//:atoi-2.0.0"
+    },
+    {
+      "name": "atomic_waker",
+      "label": "@crates//:atomic-waker-1.1.2"
+    },
+    {
+      "name": "autocfg",
+      "label": "@crates//:autocfg-1.5.1"
+    },
+    {
+      "name": "aws_config",
+      "label": "@crates//:aws-config-1.12.0",
+      "aliases": [
+        "@crates//:aws-config"
+      ]
+    },
+    {
+      "name": "aws_credential_types",
+      "label": "@crates//:aws-credential-types-1.3.0",
+      "aliases": [
+        "@crates//:aws-credential-types"
+      ]
+    },
+    {
+      "name": "aws_lc_rs",
+      "label": "@crates//:aws-lc-rs-1.18.1",
+      "aliases": [
+        "@crates//:aws-lc-rs"
+      ]
+    },
+    {
+      "name": "aws_lc_sys",
+      "label": "@crates//:aws-lc-sys-0.45.0"
+    },
+    {
+      "name": "aws_runtime",
+      "label": "@crates//:aws-runtime-1.9.2",
+      "aliases": [
+        "@crates//:aws-runtime"
+      ]
+    },
+    {
+      "name": "aws_sdk_acmpca",
+      "label": "@crates//:aws-sdk-acmpca-1.116.0",
+      "aliases": [
+        "@crates//:aws-sdk-acmpca"
+      ]
+    },
+    {
+      "name": "aws_sdk_ecr",
+      "label": "@crates//:aws-sdk-ecr-1.127.0",
+      "aliases": [
+        "@crates//:aws-sdk-ecr"
+      ]
+    },
+    {
+      "name": "aws_sdk_s3",
+      "label": "@crates//:aws-sdk-s3-1.146.1",
+      "aliases": [
+        "@crates//:aws-sdk-s3"
+      ]
+    },
+    {
+      "name": "aws_sdk_secretsmanager",
+      "label": "@crates//:aws-sdk-secretsmanager-1.115.0",
+      "aliases": [
+        "@crates//:aws-sdk-secretsmanager"
+      ]
+    },
+    {
+      "name": "aws_sdk_sso",
+      "label": "@crates//:aws-sdk-sso-1.109.0"
+    },
+    {
+      "name": "aws_sdk_ssooidc",
+      "label": "@crates//:aws-sdk-ssooidc-1.111.0"
+    },
+    {
+      "name": "aws_sdk_sts",
+      "label": "@crates//:aws-sdk-sts-1.114.0",
+      "aliases": [
+        "@crates//:aws-sdk-sts"
+      ]
+    },
+    {
+      "name": "aws_sigv4",
+      "label": "@crates//:aws-sigv4-1.5.1",
+      "aliases": [
+        "@crates//:aws-sigv4"
+      ]
+    },
+    {
+      "name": "aws_smithy_async",
+      "label": "@crates//:aws-smithy-async-1.3.0",
+      "aliases": [
+        "@crates//:aws-smithy-async"
+      ]
+    },
+    {
+      "name": "aws_smithy_checksums",
+      "label": "@crates//:aws-smithy-checksums-0.65.0"
+    },
+    {
+      "name": "aws_smithy_eventstream",
+      "label": "@crates//:aws-smithy-eventstream-0.61.2"
+    },
+    {
+      "name": "aws_smithy_http",
+      "label": "@crates//:aws-smithy-http-0.64.0"
+    },
+    {
+      "name": "aws_smithy_http_client",
+      "label": "@crates//:aws-smithy-http-client-1.4.0",
+      "aliases": [
+        "@crates//:aws-smithy-http-client"
+      ]
+    },
+    {
+      "name": "aws_smithy_json",
+      "label": "@crates//:aws-smithy-json-0.63.0"
+    },
+    {
+      "name": "aws_smithy_observability",
+      "label": "@crates//:aws-smithy-observability-0.3.0"
+    },
+    {
+      "name": "aws_smithy_query",
+      "label": "@crates//:aws-smithy-query-0.62.0"
+    },
+    {
+      "name": "aws_smithy_runtime",
+      "label": "@crates//:aws-smithy-runtime-1.14.0"
+    },
+    {
+      "name": "aws_smithy_runtime_api",
+      "label": "@crates//:aws-smithy-runtime-api-1.16.0",
+      "aliases": [
+        "@crates//:aws-smithy-runtime-api"
+      ]
+    },
+    {
+      "name": "aws_smithy_runtime_api_macros",
+      "label": "@crates//:aws-smithy-runtime-api-macros-1.1.0",
+      "proc_macro": true
+    },
+    {
+      "name": "aws_smithy_schema",
+      "label": "@crates//:aws-smithy-schema-0.2.0"
+    },
+    {
+      "name": "aws_smithy_types",
+      "label": "@crates//:aws-smithy-types-1.6.3",
+      "aliases": [
+        "@crates//:aws-smithy-types"
+      ]
+    },
+    {
+      "name": "aws_smithy_xml",
+      "label": "@crates//:aws-smithy-xml-0.62.0",
+      "aliases": [
+        "@crates//:aws-smithy-xml"
+      ]
+    },
+    {
+      "name": "aws_types",
+      "label": "@crates//:aws-types-1.6.0",
+      "aliases": [
+        "@crates//:aws-types"
+      ]
+    },
+    {
+      "name": "axum",
+      "label": "@crates//:axum-0.8.9",
+      "aliases": [
+        "@crates//:axum"
+      ]
+    },
+    {
+      "name": "axum_core",
+      "label": "@crates//:axum-core-0.5.6"
+    },
+    {
+      "name": "backon",
+      "label": "@crates//:backon-1.6.0"
+    },
+    {
+      "name": "base64",
+      "label": "@crates//:base64-0.22.1"
+    },
+    {
+      "name": "base64",
+      "label": "@crates//:base64-0.23.1",
+      "aliases": [
+        "@crates//:base64"
+      ]
+    },
+    {
+      "name": "base64_simd",
+      "label": "@crates//:base64-simd-0.8.0"
+    },
+    {
+      "name": "bcrypt",
+      "label": "@crates//:bcrypt-0.19.3",
+      "aliases": [
+        "@crates//:bcrypt"
+      ]
+    },
+    {
+      "name": "bit_set",
+      "label": "@crates//:bit-set-0.8.0"
+    },
+    {
+      "name": "bit_vec",
+      "label": "@crates//:bit-vec-0.8.0"
+    },
+    {
+      "name": "bit_vec",
+      "label": "@crates//:bit-vec-0.9.1"
+    },
+    {
+      "name": "bitflags",
+      "label": "@crates//:bitflags-1.3.2"
+    },
+    {
+      "name": "bitflags",
+      "label": "@crates//:bitflags-2.13.2"
+    },
+    {
+      "name": "blake3",
+      "label": "@crates//:blake3-1.8.7",
+      "aliases": [
+        "@crates//:blake3"
+      ]
+    },
+    {
+      "name": "block_buffer",
+      "label": "@crates//:block-buffer-0.10.4"
+    },
+    {
+      "name": "block_buffer",
+      "label": "@crates//:block-buffer-0.12.1"
+    },
+    {
+      "name": "blowfish",
+      "label": "@crates//:blowfish-0.10.0"
+    },
+    {
+      "name": "bollard",
+      "label": "@crates//:bollard-0.20.2"
+    },
+    {
+      "name": "bollard_buildkit_proto",
+      "label": "@crates//:bollard-buildkit-proto-0.7.0"
+    },
+    {
+      "name": "bollard_stubs",
+      "label": "@crates//:bollard-stubs-1.52.1-rc.29.1.3"
+    },
+    {
+      "name": "borrow_or_share",
+      "label": "@crates//:borrow-or-share-0.2.4"
+    },
+    {
+      "name": "bs58",
+      "label": "@crates//:bs58-0.5.1"
+    },
+    {
+      "name": "bstr",
+      "label": "@crates//:bstr-1.13.1"
+    },
+    {
+      "name": "bumpalo",
+      "label": "@crates//:bumpalo-3.20.3"
+    },
+    {
+      "name": "bytecount",
+      "label": "@crates//:bytecount-0.6.9"
+    },
+    {
+      "name": "byteorder",
+      "label": "@crates//:byteorder-1.5.0"
+    },
+    {
+      "name": "bytes",
+      "label": "@crates//:bytes-1.12.1",
+      "aliases": [
+        "@crates//:bytes"
+      ]
+    },
+    {
+      "name": "bytes_utils",
+      "label": "@crates//:bytes-utils-0.1.4"
+    },
+    {
+      "name": "bytesize",
+      "label": "@crates//:bytesize-2.7.0",
+      "aliases": [
+        "@crates//:bytesize"
+      ]
+    },
+    {
+      "name": "cadence",
+      "label": "@crates//:cadence-1.8.0"
+    },
+    {
+      "name": "cc",
+      "label": "@crates//:cc-1.4.6"
+    },
+    {
+      "name": "cfg_if",
+      "label": "@crates//:cfg-if-1.0.4"
+    },
+    {
+      "name": "cfg_aliases",
+      "label": "@crates//:cfg_aliases-0.2.2"
+    },
+    {
+      "name": "chacha20",
+      "label": "@crates//:chacha20-0.10.2"
+    },
+    {
+      "name": "chrono",
+      "label": "@crates//:chrono-0.4.45"
+    },
+    {
+      "name": "cipher",
+      "label": "@crates//:cipher-0.5.2"
+    },
+    {
+      "name": "cityhasher",
+      "label": "@crates//:cityhasher-0.1.0"
+    },
+    {
+      "name": "clap",
+      "label": "@crates//:clap-4.6.7",
+      "aliases": [
+        "@crates//:clap"
+      ]
+    },
+    {
+      "name": "clap_builder",
+      "label": "@crates//:clap_builder-4.6.7"
+    },
+    {
+      "name": "clap_derive",
+      "label": "@crates//:clap_derive-4.6.7",
+      "proc_macro": true
+    },
+    {
+      "name": "clap_lex",
+      "label": "@crates//:clap_lex-1.1.1"
+    },
+    {
+      "name": "cmake",
+      "label": "@crates//:cmake-0.1.58"
+    },
+    {
+      "name": "cmov",
+      "label": "@crates//:cmov-0.5.4"
+    },
+    {
+      "name": "colorchoice",
+      "label": "@crates//:colorchoice-1.0.5"
+    },
+    {
+      "name": "combine",
+      "label": "@crates//:combine-4.6.8"
+    },
+    {
+      "name": "comfy_table",
+      "label": "@crates//:comfy-table-8.0.0",
+      "aliases": [
+        "@crates//:comfy-table"
+      ]
+    },
+    {
+      "name": "console",
+      "label": "@crates//:console-0.16.6"
+    },
+    {
+      "name": "const_oid",
+      "label": "@crates//:const-oid-0.10.2"
+    },
+    {
+      "name": "const_format",
+      "label": "@crates//:const_format-0.2.36"
+    },
+    {
+      "name": "const_format_proc_macros",
+      "label": "@crates//:const_format_proc_macros-0.2.34",
+      "proc_macro": true
+    },
+    {
+      "name": "constant_time_eq",
+      "label": "@crates//:constant_time_eq-0.4.2"
+    },
+    {
+      "name": "core_foundation",
+      "label": "@crates//:core-foundation-0.10.1"
+    },
+    {
+      "name": "core_foundation_sys",
+      "label": "@crates//:core-foundation-sys-0.8.7"
+    },
+    {
+      "name": "core_detect",
+      "label": "@crates//:core_detect-1.0.0"
+    },
+    {
+      "name": "cpubits",
+      "label": "@crates//:cpubits-0.1.1"
+    },
+    {
+      "name": "cpufeatures",
+      "label": "@crates//:cpufeatures-0.2.17"
+    },
+    {
+      "name": "cpufeatures",
+      "label": "@crates//:cpufeatures-0.3.1"
+    },
+    {
+      "name": "crc",
+      "label": "@crates//:crc-3.4.0",
+      "aliases": [
+        "@crates//:crc"
+      ]
+    },
+    {
+      "name": "crc_catalog",
+      "label": "@crates//:crc-catalog-2.5.0"
+    },
+    {
+      "name": "crc_fast",
+      "label": "@crates//:crc-fast-1.10.0"
+    },
+    {
+      "name": "crc16",
+      "label": "@crates//:crc16-0.4.0"
+    },
+    {
+      "name": "crc32fast",
+      "label": "@crates//:crc32fast-1.5.2"
+    },
+    {
+      "name": "critical_section",
+      "label": "@crates//:critical-section-1.2.0"
+    },
+    {
+      "name": "crossbeam_channel",
+      "label": "@crates//:crossbeam-channel-0.5.17"
+    },
+    {
+      "name": "crossbeam_epoch",
+      "label": "@crates//:crossbeam-epoch-0.9.21"
+    },
+    {
+      "name": "crossbeam_queue",
+      "label": "@crates//:crossbeam-queue-0.3.14"
+    },
+    {
+      "name": "crossbeam_utils",
+      "label": "@crates//:crossbeam-utils-0.8.23"
+    },
+    {
+      "name": "crossterm",
+      "label": "@crates//:crossterm-0.29.0"
+    },
+    {
+      "name": "crossterm_winapi",
+      "label": "@crates//:crossterm_winapi-0.9.1"
+    },
+    {
+      "name": "crypto_common",
+      "label": "@crates//:crypto-common-0.1.7"
+    },
+    {
+      "name": "crypto_common",
+      "label": "@crates//:crypto-common-0.2.2"
+    },
+    {
+      "name": "ctor",
+      "label": "@crates//:ctor-0.2.9",
+      "proc_macro": true
+    },
+    {
+      "name": "ctr",
+      "label": "@crates//:ctr-0.10.1"
+    },
+    {
+      "name": "ctutils",
+      "label": "@crates//:ctutils-0.4.4"
+    },
+    {
+      "name": "darling",
+      "label": "@crates//:darling-0.20.11"
+    },
+    {
+      "name": "darling",
+      "label": "@crates//:darling-0.24.1"
+    },
+    {
+      "name": "darling_core",
+      "label": "@crates//:darling_core-0.20.11"
+    },
+    {
+      "name": "darling_core",
+      "label": "@crates//:darling_core-0.24.1"
+    },
+    {
+      "name": "darling_macro",
+      "label": "@crates//:darling_macro-0.20.11",
+      "proc_macro": true
+    },
+    {
+      "name": "darling_macro",
+      "label": "@crates//:darling_macro-0.24.1",
+      "proc_macro": true
+    },
+    {
+      "name": "dashmap",
+      "label": "@crates//:dashmap-6.2.1",
+      "aliases": [
+        "@crates//:dashmap"
+      ]
+    },
+    {
+      "name": "data_encoding",
+      "label": "@crates//:data-encoding-2.11.1"
+    },
+    {
+      "name": "datadog_opentelemetry",
+      "label": "@crates//:datadog-opentelemetry-0.5.2",
+      "aliases": [
+        "@crates//:datadog-opentelemetry"
+      ]
+    },
+    {
+      "name": "datalogic_rs",
+      "label": "@crates//:datalogic-rs-5.4.0"
+    },
+    {
+      "name": "datavalue_rs",
+      "label": "@crates//:datavalue-rs-0.2.3"
+    },
+    {
+      "name": "deadpool",
+      "label": "@crates//:deadpool-0.13.1"
+    },
+    {
+      "name": "deadpool_redis",
+      "label": "@crates//:deadpool-redis-0.23.1",
+      "aliases": [
+        "@crates//:deadpool-redis"
+      ]
+    },
+    {
+      "name": "deadpool_runtime",
+      "label": "@crates//:deadpool-runtime-0.3.1"
+    },
+    {
+      "name": "defmt",
+      "label": "@crates//:defmt-1.1.1"
+    },
+    {
+      "name": "defmt_macros",
+      "label": "@crates//:defmt-macros-1.1.1",
+      "proc_macro": true
+    },
+    {
+      "name": "defmt_parser",
+      "label": "@crates//:defmt-parser-1.0.0"
+    },
+    {
+      "name": "der_parser",
+      "label": "@crates//:der-parser-10.0.0"
+    },
+    {
+      "name": "deranged",
+      "label": "@crates//:deranged-0.5.8"
+    },
+    {
+      "name": "derive_builder",
+      "label": "@crates//:derive_builder-0.20.2"
+    },
+    {
+      "name": "derive_builder_core",
+      "label": "@crates//:derive_builder_core-0.20.2"
+    },
+    {
+      "name": "derive_builder_macro",
+      "label": "@crates//:derive_builder_macro-0.20.2",
+      "proc_macro": true
+    },
+    {
+      "name": "derive_more",
+      "label": "@crates//:derive_more-2.1.1"
+    },
+    {
+      "name": "derive_more_impl",
+      "label": "@crates//:derive_more-impl-2.1.1",
+      "proc_macro": true
+    },
+    {
+      "name": "digest",
+      "label": "@crates//:digest-0.10.7"
+    },
+    {
+      "name": "digest",
+      "label": "@crates//:digest-0.11.3"
+    },
+    {
+      "name": "displaydoc",
+      "label": "@crates//:displaydoc-0.2.7",
+      "proc_macro": true
+    },
+    {
+      "name": "docker_credential",
+      "label": "@crates//:docker_credential-1.4.0"
+    },
+    {
+      "name": "document_features",
+      "label": "@crates//:document-features-0.2.12",
+      "proc_macro": true
+    },
+    {
+      "name": "dotenvy",
+      "label": "@crates//:dotenvy-0.15.7"
+    },
+    {
+      "name": "downcast",
+      "label": "@crates//:downcast-0.11.0"
+    },
+    {
+      "name": "dunce",
+      "label": "@crates//:dunce-1.0.5"
+    },
+    {
+      "name": "dyn_clone",
+      "label": "@crates//:dyn-clone-1.0.20"
+    },
+    {
+      "name": "educe",
+      "label": "@crates//:educe-0.6.0",
+      "proc_macro": true
+    },
+    {
+      "name": "either",
+      "label": "@crates//:either-1.18.0"
+    },
+    {
+      "name": "email_address",
+      "label": "@crates//:email_address-0.2.9"
+    },
+    {
+      "name": "encode_unicode",
+      "label": "@crates//:encode_unicode-1.0.0"
+    },
+    {
+      "name": "encoding_rs",
+      "label": "@crates//:encoding_rs-0.8.41"
+    },
+    {
+      "name": "encoding_rs_io",
+      "label": "@crates//:encoding_rs_io-0.1.8"
+    },
+    {
+      "name": "enum_ordinalize",
+      "label": "@crates//:enum-ordinalize-4.4.2"
+    },
+    {
+      "name": "enum_ordinalize_derive",
+      "label": "@crates//:enum-ordinalize-derive-4.4.2",
+      "proc_macro": true
+    },
+    {
+      "name": "eppo",
+      "label": "@crates//:eppo-5.2.1",
+      "aliases": [
+        "@crates//:eppo"
+      ]
+    },
+    {
+      "name": "eppo_core",
+      "label": "@crates//:eppo_core-10.0.0"
+    },
+    {
+      "name": "equivalent",
+      "label": "@crates//:equivalent-1.0.2"
+    },
+    {
+      "name": "erased_serde",
+      "label": "@crates//:erased-serde-0.4.10"
+    },
+    {
+      "name": "errno",
+      "label": "@crates//:errno-0.3.14"
+    },
+    {
+      "name": "etcetera",
+      "label": "@crates//:etcetera-0.11.0"
+    },
+    {
+      "name": "event_listener",
+      "label": "@crates//:event-listener-5.4.2"
+    },
+    {
+      "name": "event_listener_strategy",
+      "label": "@crates//:event-listener-strategy-0.5.4"
+    },
+    {
+      "name": "fallible_iterator",
+      "label": "@crates//:fallible-iterator-0.3.0"
+    },
+    {
+      "name": "fallible_streaming_iterator",
+      "label": "@crates//:fallible-streaming-iterator-0.1.9"
+    },
+    {
+      "name": "fancy_regex",
+      "label": "@crates//:fancy-regex-0.19.2"
+    },
+    {
+      "name": "fast_float2",
+      "label": "@crates//:fast-float2-0.2.4"
+    },
+    {
+      "name": "fastrand",
+      "label": "@crates//:fastrand-2.5.0"
+    },
+    {
+      "name": "faststr",
+      "label": "@crates//:faststr-0.2.34"
+    },
+    {
+      "name": "ferroid",
+      "label": "@crates//:ferroid-2.0.0"
+    },
+    {
+      "name": "filetime",
+      "label": "@crates//:filetime-0.2.29"
+    },
+    {
+      "name": "find_msvc_tools",
+      "label": "@crates//:find-msvc-tools-0.1.12"
+    },
+    {
+      "name": "fixedbitset",
+      "label": "@crates//:fixedbitset-0.5.7"
+    },
+    {
+      "name": "flagd_evaluation_engine",
+      "label": "@crates//:flagd-evaluation-engine-0.0.4"
+    },
+    {
+      "name": "flate2",
+      "label": "@crates//:flate2-1.1.10",
+      "aliases": [
+        "@crates//:flate2"
+      ]
+    },
+    {
+      "name": "fluent_uri",
+      "label": "@crates//:fluent-uri-0.4.1"
+    },
+    {
+      "name": "flume",
+      "label": "@crates//:flume-0.12.0"
+    },
+    {
+      "name": "fnv",
+      "label": "@crates//:fnv-1.0.7"
+    },
+    {
+      "name": "foldhash",
+      "label": "@crates//:foldhash-0.1.5"
+    },
+    {
+      "name": "foldhash",
+      "label": "@crates//:foldhash-0.2.0"
+    },
+    {
+      "name": "form_urlencoded",
+      "label": "@crates//:form_urlencoded-1.2.3",
+      "aliases": [
+        "@crates//:form_urlencoded"
+      ]
+    },
+    {
+      "name": "fraction",
+      "label": "@crates//:fraction-0.17.0"
+    },
+    {
+      "name": "fragile",
+      "label": "@crates//:fragile-2.1.0"
+    },
+    {
+      "name": "fs_extra",
+      "label": "@crates//:fs_extra-1.3.0"
+    },
+    {
+      "name": "fsevent_sys",
+      "label": "@crates//:fsevent-sys-4.1.0"
+    },
+    {
+      "name": "futures",
+      "label": "@crates//:futures-0.3.34"
+    },
+    {
+      "name": "futures_channel",
+      "label": "@crates//:futures-channel-0.3.34"
+    },
+    {
+      "name": "futures_core",
+      "label": "@crates//:futures-core-0.3.34",
+      "aliases": [
+        "@crates//:futures-core"
+      ]
+    },
+    {
+      "name": "futures_executor",
+      "label": "@crates//:futures-executor-0.3.34"
+    },
+    {
+      "name": "futures_intrusive",
+      "label": "@crates//:futures-intrusive-0.5.0"
+    },
+    {
+      "name": "futures_io",
+      "label": "@crates//:futures-io-0.3.34"
+    },
+    {
+      "name": "futures_macro",
+      "label": "@crates//:futures-macro-0.3.34",
+      "proc_macro": true
+    },
+    {
+      "name": "futures_sink",
+      "label": "@crates//:futures-sink-0.3.34"
+    },
+    {
+      "name": "futures_task",
+      "label": "@crates//:futures-task-0.3.34"
+    },
+    {
+      "name": "futures_util",
+      "label": "@crates//:futures-util-0.3.34",
+      "aliases": [
+        "@crates//:futures-util"
+      ]
+    },
+    {
+      "name": "generic_array",
+      "label": "@crates//:generic-array-0.14.7"
+    },
+    {
+      "name": "getrandom",
+      "label": "@crates//:getrandom-0.2.17"
+    },
+    {
+      "name": "getrandom",
+      "label": "@crates//:getrandom-0.3.4"
+    },
+    {
+      "name": "getrandom",
+      "label": "@crates//:getrandom-0.4.3"
+    },
+    {
+      "name": "getset",
+      "label": "@crates//:getset-0.1.7",
+      "proc_macro": true
+    },
+    {
+      "name": "ghash",
+      "label": "@crates//:ghash-0.6.0"
+    },
+    {
+      "name": "glob",
+      "label": "@crates//:glob-0.3.4"
+    },
+    {
+      "name": "globset",
+      "label": "@crates//:globset-0.4.20",
+      "aliases": [
+        "@crates//:globset"
+      ]
+    },
+    {
+      "name": "gloo_timers",
+      "label": "@crates//:gloo-timers-0.3.0"
+    },
+    {
+      "name": "granit_parser",
+      "label": "@crates//:granit-parser-0.0.7"
+    },
+    {
+      "name": "h2",
+      "label": "@crates//:h2-0.4.19",
+      "aliases": [
+        "@crates//:h2"
+      ]
+    },
+    {
+      "name": "hashbrown",
+      "label": "@crates//:hashbrown-0.12.3"
+    },
+    {
+      "name": "hashbrown",
+      "label": "@crates//:hashbrown-0.14.5"
+    },
+    {
+      "name": "hashbrown",
+      "label": "@crates//:hashbrown-0.15.5"
+    },
+    {
+      "name": "hashbrown",
+      "label": "@crates//:hashbrown-0.16.1"
+    },
+    {
+      "name": "hashbrown",
+      "label": "@crates//:hashbrown-0.17.1"
+    },
+    {
+      "name": "hashlink",
+      "label": "@crates//:hashlink-0.11.1"
+    },
+    {
+      "name": "hashlink",
+      "label": "@crates//:hashlink-0.12.2"
+    },
+    {
+      "name": "heck",
+      "label": "@crates//:heck-0.5.0"
+    },
+    {
+      "name": "hex",
+      "label": "@crates//:hex-0.4.3",
+      "aliases": [
+        "@crates//:hex"
+      ]
+    },
+    {
+      "name": "hickory_net",
+      "label": "@crates//:hickory-net-0.26.3"
+    },
+    {
+      "name": "hickory_proto",
+      "label": "@crates//:hickory-proto-0.26.3"
+    },
+    {
+      "name": "hickory_resolver",
+      "label": "@crates//:hickory-resolver-0.26.3",
+      "aliases": [
+        "@crates//:hickory-resolver"
+      ]
+    },
+    {
+      "name": "hkdf",
+      "label": "@crates//:hkdf-0.13.0"
+    },
+    {
+      "name": "hmac",
+      "label": "@crates//:hmac-0.13.0",
+      "aliases": [
+        "@crates//:hmac"
+      ]
+    },
+    {
+      "name": "home",
+      "label": "@crates//:home-0.5.12"
+    },
+    {
+      "name": "hostname",
+      "label": "@crates//:hostname-0.4.2"
+    },
+    {
+      "name": "http",
+      "label": "@crates//:http-0.2.12"
+    },
+    {
+      "name": "http",
+      "label": "@crates//:http-1.5.0",
+      "aliases": [
+        "@crates//:http"
+      ]
+    },
+    {
+      "name": "http_body",
+      "label": "@crates//:http-body-0.4.6"
+    },
+    {
+      "name": "http_body",
+      "label": "@crates//:http-body-1.1.0",
+      "aliases": [
+        "@crates//:http-body"
+      ]
+    },
+    {
+      "name": "http_body_util",
+      "label": "@crates//:http-body-util-0.1.5",
+      "aliases": [
+        "@crates//:http-body-util"
+      ]
+    },
+    {
+      "name": "httparse",
+      "label": "@crates//:httparse-1.10.1"
+    },
+    {
+      "name": "httpdate",
+      "label": "@crates//:httpdate-1.0.3"
+    },
+    {
+      "name": "hybrid_array",
+      "label": "@crates//:hybrid-array-0.4.15"
+    },
+    {
+      "name": "hyper",
+      "label": "@crates//:hyper-1.11.1",
+      "aliases": [
+        "@crates//:hyper"
+      ]
+    },
+    {
+      "name": "hyper_named_pipe",
+      "label": "@crates//:hyper-named-pipe-0.1.1"
+    },
+    {
+      "name": "hyper_rustls",
+      "label": "@crates//:hyper-rustls-0.27.9"
+    },
+    {
+      "name": "hyper_timeout",
+      "label": "@crates//:hyper-timeout-0.5.2"
+    },
+    {
+      "name": "hyper_util",
+      "label": "@crates//:hyper-util-0.1.20",
+      "aliases": [
+        "@crates//:hyper-util"
+      ]
+    },
+    {
+      "name": "hyperlocal",
+      "label": "@crates//:hyperlocal-0.9.1"
+    },
+    {
+      "name": "iana_time_zone",
+      "label": "@crates//:iana-time-zone-0.1.65"
+    },
+    {
+      "name": "iana_time_zone_haiku",
+      "label": "@crates//:iana-time-zone-haiku-0.1.2"
+    },
+    {
+      "name": "icu_collections",
+      "label": "@crates//:icu_collections-2.3.0"
+    },
+    {
+      "name": "icu_locale_core",
+      "label": "@crates//:icu_locale_core-2.3.0"
+    },
+    {
+      "name": "icu_normalizer",
+      "label": "@crates//:icu_normalizer-2.3.0"
+    },
+    {
+      "name": "icu_normalizer_data",
+      "label": "@crates//:icu_normalizer_data-2.3.0"
+    },
+    {
+      "name": "icu_properties",
+      "label": "@crates//:icu_properties-2.3.0"
+    },
+    {
+      "name": "icu_properties_data",
+      "label": "@crates//:icu_properties_data-2.3.0"
+    },
+    {
+      "name": "icu_provider",
+      "label": "@crates//:icu_provider-2.3.1"
+    },
+    {
+      "name": "ident_case",
+      "label": "@crates//:ident_case-1.0.1"
+    },
+    {
+      "name": "idna",
+      "label": "@crates//:idna-1.1.0"
+    },
+    {
+      "name": "idna_adapter",
+      "label": "@crates//:idna_adapter-1.2.2"
+    },
+    {
+      "name": "indexmap",
+      "label": "@crates//:indexmap-1.9.3"
+    },
+    {
+      "name": "indexmap",
+      "label": "@crates//:indexmap-2.14.2"
+    },
+    {
+      "name": "inotify",
+      "label": "@crates//:inotify-0.11.5"
+    },
+    {
+      "name": "inotify_sys",
+      "label": "@crates//:inotify-sys-0.1.8"
+    },
+    {
+      "name": "inout",
+      "label": "@crates//:inout-0.2.2"
+    },
+    {
+      "name": "insta",
+      "label": "@crates//:insta-1.48.0",
+      "aliases": [
+        "@crates//:insta"
+      ]
+    },
+    {
+      "name": "ipnet",
+      "label": "@crates//:ipnet-2.12.2"
+    },
+    {
+      "name": "is_terminal_polyfill",
+      "label": "@crates//:is_terminal_polyfill-1.70.2"
+    },
+    {
+      "name": "itertools",
+      "label": "@crates//:itertools-0.14.0"
+    },
+    {
+      "name": "itoa",
+      "label": "@crates//:itoa-1.0.18"
+    },
+    {
+      "name": "jiff",
+      "label": "@crates//:jiff-0.2.37",
+      "aliases": [
+        "@crates//:jiff"
+      ]
+    },
+    {
+      "name": "jiff_core",
+      "label": "@crates//:jiff-core-0.1.1"
+    },
+    {
+      "name": "jiff_static",
+      "label": "@crates//:jiff-static-0.2.37",
+      "proc_macro": true
+    },
+    {
+      "name": "jiff_tzdb",
+      "label": "@crates//:jiff-tzdb-0.1.8"
+    },
+    {
+      "name": "jiff_tzdb_platform",
+      "label": "@crates//:jiff-tzdb-platform-0.1.3"
+    },
+    {
+      "name": "jni",
+      "label": "@crates//:jni-0.22.4"
+    },
+    {
+      "name": "jni_macros",
+      "label": "@crates//:jni-macros-0.22.4",
+      "proc_macro": true
+    },
+    {
+      "name": "jni_sys",
+      "label": "@crates//:jni-sys-0.4.1"
+    },
+    {
+      "name": "jni_sys_macros",
+      "label": "@crates//:jni-sys-macros-0.4.1",
+      "proc_macro": true
+    },
+    {
+      "name": "jobserver",
+      "label": "@crates//:jobserver-0.1.35"
+    },
+    {
+      "name": "js_sys",
+      "label": "@crates//:js-sys-0.3.105"
+    },
+    {
+      "name": "json_patch",
+      "label": "@crates//:json-patch-4.2.0"
+    },
+    {
+      "name": "jsonpath_rust",
+      "label": "@crates//:jsonpath-rust-1.0.11"
+    },
+    {
+      "name": "jsonptr",
+      "label": "@crates//:jsonptr-0.7.1"
+    },
+    {
+      "name": "jsonschema",
+      "label": "@crates//:jsonschema-0.56.0",
+      "aliases": [
+        "@crates//:jsonschema"
+      ]
+    },
+    {
+      "name": "jsonschema_regex",
+      "label": "@crates//:jsonschema-regex-0.56.0"
+    },
+    {
+      "name": "jsonschema_value",
+      "label": "@crates//:jsonschema-value-0.56.0"
+    },
+    {
+      "name": "k8s_openapi",
+      "label": "@crates//:k8s-openapi-0.28.0",
+      "aliases": [
+        "@crates//:k8s-openapi"
+      ]
+    },
+    {
+      "name": "konst",
+      "label": "@crates//:konst-0.2.20"
+    },
+    {
+      "name": "konst_macro_rules",
+      "label": "@crates//:konst_macro_rules-0.2.19"
+    },
+    {
+      "name": "kqueue",
+      "label": "@crates//:kqueue-1.2.1"
+    },
+    {
+      "name": "kqueue_sys",
+      "label": "@crates//:kqueue-sys-1.1.2"
+    },
+    {
+      "name": "kube",
+      "label": "@crates//:kube-4.2.1",
+      "aliases": [
+        "@crates//:kube"
+      ]
+    },
+    {
+      "name": "kube_client",
+      "label": "@crates//:kube-client-4.2.1"
+    },
+    {
+      "name": "kube_core",
+      "label": "@crates//:kube-core-4.2.1"
+    },
+    {
+      "name": "kube_runtime",
+      "label": "@crates//:kube-runtime-4.2.1"
+    },
+    {
+      "name": "lazy_static",
+      "label": "@crates//:lazy_static-1.5.0"
+    },
+    {
+      "name": "libc",
+      "label": "@crates//:libc-0.2.189",
+      "aliases": [
+        "@crates//:libc"
+      ]
+    },
+    {
+      "name": "libdd_capabilities",
+      "label": "@crates//:libdd-capabilities-3.0.1"
+    },
+    {
+      "name": "libdd_capabilities_impl",
+      "label": "@crates//:libdd-capabilities-impl-4.0.0"
+    },
+    {
+      "name": "libdd_common",
+      "label": "@crates//:libdd-common-5.2.0"
+    },
+    {
+      "name": "libdd_data_pipeline",
+      "label": "@crates//:libdd-data-pipeline-8.0.0"
+    },
+    {
+      "name": "libdd_ddsketch",
+      "label": "@crates//:libdd-ddsketch-1.1.1"
+    },
+    {
+      "name": "libdd_dogstatsd_client",
+      "label": "@crates//:libdd-dogstatsd-client-5.0.0"
+    },
+    {
+      "name": "libdd_library_config",
+      "label": "@crates//:libdd-library-config-3.0.0"
+    },
+    {
+      "name": "libdd_remote_config",
+      "label": "@crates//:libdd-remote-config-2.0.0"
+    },
+    {
+      "name": "libdd_sampling",
+      "label": "@crates//:libdd-sampling-6.0.0"
+    },
+    {
+      "name": "libdd_shared_runtime",
+      "label": "@crates//:libdd-shared-runtime-3.0.0"
+    },
+    {
+      "name": "libdd_telemetry",
+      "label": "@crates//:libdd-telemetry-7.0.0"
+    },
+    {
+      "name": "libdd_tinybytes",
+      "label": "@crates//:libdd-tinybytes-1.1.3"
+    },
+    {
+      "name": "libdd_trace_normalization",
+      "label": "@crates//:libdd-trace-normalization-3.0.1"
+    },
+    {
+      "name": "libdd_trace_obfuscation",
+      "label": "@crates//:libdd-trace-obfuscation-6.0.0"
+    },
+    {
+      "name": "libdd_trace_protobuf",
+      "label": "@crates//:libdd-trace-protobuf-4.0.1"
+    },
+    {
+      "name": "libdd_trace_stats",
+      "label": "@crates//:libdd-trace-stats-7.0.0"
+    },
+    {
+      "name": "libdd_trace_utils",
+      "label": "@crates//:libdd-trace-utils-10.1.0"
+    },
+    {
+      "name": "libredox",
+      "label": "@crates//:libredox-0.1.25"
+    },
+    {
+      "name": "libsqlite3_sys",
+      "label": "@crates//:libsqlite3-sys-0.39.1"
+    },
+    {
+      "name": "linux_raw_sys",
+      "label": "@crates//:linux-raw-sys-0.12.1"
+    },
+    {
+      "name": "litemap",
+      "label": "@crates//:litemap-0.8.3"
+    },
+    {
+      "name": "litrs",
+      "label": "@crates//:litrs-1.0.0"
+    },
+    {
+      "name": "lock_api",
+      "label": "@crates//:lock_api-0.4.14"
+    },
+    {
+      "name": "log",
+      "label": "@crates//:log-0.4.34",
+      "aliases": [
+        "@crates//:log"
+      ]
+    },
+    {
+      "name": "lru",
+      "label": "@crates//:lru-0.16.4"
+    },
+    {
+      "name": "lru",
+      "label": "@crates//:lru-0.18.4",
+      "aliases": [
+        "@crates//:lru"
+      ]
+    },
+    {
+      "name": "lru_slab",
+      "label": "@crates//:lru-slab-0.1.3"
+    },
+    {
+      "name": "manual_future",
+      "label": "@crates//:manual_future-0.1.4"
+    },
+    {
+      "name": "matchers",
+      "label": "@crates//:matchers-0.2.0"
+    },
+    {
+      "name": "matchit",
+      "label": "@crates//:matchit-0.8.4"
+    },
+    {
+      "name": "md5",
+      "label": "@crates//:md-5-0.10.6"
+    },
+    {
+      "name": "md5",
+      "label": "@crates//:md-5-0.11.0",
+      "aliases": [
+        "@crates//:md-5"
+      ]
+    },
+    {
+      "name": "memchr",
+      "label": "@crates//:memchr-2.8.3"
+    },
+    {
+      "name": "memfd",
+      "label": "@crates//:memfd-0.6.6"
+    },
+    {
+      "name": "memoffset",
+      "label": "@crates//:memoffset-0.9.1"
+    },
+    {
+      "name": "metrics",
+      "label": "@crates//:metrics-0.24.6",
+      "aliases": [
+        "@crates//:metrics"
+      ]
+    },
+    {
+      "name": "micromap",
+      "label": "@crates//:micromap-0.3.0"
+    },
+    {
+      "name": "mime",
+      "label": "@crates//:mime-0.3.17"
+    },
+    {
+      "name": "minimal_lexical",
+      "label": "@crates//:minimal-lexical-0.2.1"
+    },
+    {
+      "name": "miniz_oxide",
+      "label": "@crates//:miniz_oxide-0.9.1"
+    },
+    {
+      "name": "mio",
+      "label": "@crates//:mio-1.2.3"
+    },
+    {
+      "name": "mockall",
+      "label": "@crates//:mockall-0.14.0"
+    },
+    {
+      "name": "mockall_derive",
+      "label": "@crates//:mockall_derive-0.14.0",
+      "proc_macro": true
+    },
+    {
+      "name": "moka",
+      "label": "@crates//:moka-0.12.16"
+    },
+    {
+      "name": "multer",
+      "label": "@crates//:multer-3.1.0",
+      "aliases": [
+        "@crates//:multer"
+      ]
+    },
+    {
+      "name": "multimap",
+      "label": "@crates//:multimap-0.10.1"
+    },
+    {
+      "name": "multiversion",
+      "label": "@crates//:multiversion-0.9.0"
+    },
+    {
+      "name": "multiversion_macros",
+      "label": "@crates//:multiversion-macros-0.9.0",
+      "proc_macro": true
+    },
+    {
+      "name": "multiversion_no_op",
+      "label": "@crates//:multiversion_no_op-1.0.0",
+      "proc_macro": true
+    },
+    {
+      "name": "munge",
+      "label": "@crates//:munge-0.4.7"
+    },
+    {
+      "name": "munge_macro",
+      "label": "@crates//:munge_macro-0.4.7",
+      "proc_macro": true
+    },
+    {
+      "name": "murmurhash3",
+      "label": "@crates//:murmurhash3-0.0.5"
+    },
+    {
+      "name": "netlink_packet_core",
+      "label": "@crates//:netlink-packet-core-0.9.0"
+    },
+    {
+      "name": "netlink_packet_route",
+      "label": "@crates//:netlink-packet-route-0.33.0"
+    },
+    {
+      "name": "netlink_proto",
+      "label": "@crates//:netlink-proto-0.13.0"
+    },
+    {
+      "name": "netlink_sys",
+      "label": "@crates//:netlink-sys-0.9.0"
+    },
+    {
+      "name": "nix",
+      "label": "@crates//:nix-0.29.0"
+    },
+    {
+      "name": "nix",
+      "label": "@crates//:nix-0.30.1"
+    },
+    {
+      "name": "nix",
+      "label": "@crates//:nix-0.31.3",
+      "aliases": [
+        "@crates//:nix"
+      ]
+    },
+    {
+      "name": "nohash_hasher",
+      "label": "@crates//:nohash-hasher-0.2.0"
+    },
+    {
+      "name": "nom",
+      "label": "@crates//:nom-7.1.3"
+    },
+    {
+      "name": "notify",
+      "label": "@crates//:notify-8.2.0",
+      "aliases": [
+        "@crates//:notify"
+      ]
+    },
+    {
+      "name": "notify_types",
+      "label": "@crates//:notify-types-2.1.0"
+    },
+    {
+      "name": "nu_ansi_term",
+      "label": "@crates//:nu-ansi-term-0.50.3"
+    },
+    {
+      "name": "num",
+      "label": "@crates//:num-0.4.3"
+    },
+    {
+      "name": "num_bigint",
+      "label": "@crates//:num-bigint-0.4.8"
+    },
+    {
+      "name": "num_cmp",
+      "label": "@crates//:num-cmp-0.1.0"
+    },
+    {
+      "name": "num_complex",
+      "label": "@crates//:num-complex-0.4.6"
+    },
+    {
+      "name": "num_conv",
+      "label": "@crates//:num-conv-0.2.2"
+    },
+    {
+      "name": "num_integer",
+      "label": "@crates//:num-integer-0.1.47"
+    },
+    {
+      "name": "num_iter",
+      "label": "@crates//:num-iter-0.1.46"
+    },
+    {
+      "name": "num_rational",
+      "label": "@crates//:num-rational-0.4.2"
+    },
+    {
+      "name": "num_traits",
+      "label": "@crates//:num-traits-0.2.19"
+    },
+    {
+      "name": "objc2_core_foundation",
+      "label": "@crates//:objc2-core-foundation-0.3.2"
+    },
+    {
+      "name": "objc2_system_configuration",
+      "label": "@crates//:objc2-system-configuration-0.3.2"
+    },
+    {
+      "name": "object",
+      "label": "@crates//:object-0.40.0",
+      "aliases": [
+        "@crates//:object"
+      ]
+    },
+    {
+      "name": "oci_spec",
+      "label": "@crates//:oci-spec-0.10.0",
+      "aliases": [
+        "@crates//:oci-spec"
+      ]
+    },
+    {
+      "name": "oid_registry",
+      "label": "@crates//:oid-registry-0.8.1"
+    },
+    {
+      "name": "once_cell",
+      "label": "@crates//:once_cell-1.21.4"
+    },
+    {
+      "name": "once_cell_polyfill",
+      "label": "@crates//:once_cell_polyfill-1.70.2"
+    },
+    {
+      "name": "open_feature",
+      "label": "@crates//:open-feature-0.3.0",
+      "aliases": [
+        "@crates//:open-feature"
+      ]
+    },
+    {
+      "name": "open_feature_flagd",
+      "label": "@crates//:open-feature-flagd-0.2.2",
+      "aliases": [
+        "@crates//:open-feature-flagd"
+      ]
+    },
+    {
+      "name": "openssl_probe",
+      "label": "@crates//:openssl-probe-0.2.1"
+    },
+    {
+      "name": "opentelemetry",
+      "label": "@crates//:opentelemetry-0.32.0",
+      "aliases": [
+        "@crates//:opentelemetry"
+      ]
+    },
+    {
+      "name": "opentelemetry_otlp",
+      "label": "@crates//:opentelemetry-otlp-0.32.0",
+      "aliases": [
+        "@crates//:opentelemetry-otlp"
+      ]
+    },
+    {
+      "name": "opentelemetry_proto",
+      "label": "@crates//:opentelemetry-proto-0.32.0",
+      "aliases": [
+        "@crates//:opentelemetry-proto"
+      ]
+    },
+    {
+      "name": "opentelemetry_semantic_conventions",
+      "label": "@crates//:opentelemetry-semantic-conventions-0.32.1"
+    },
+    {
+      "name": "opentelemetry_sdk",
+      "label": "@crates//:opentelemetry_sdk-0.32.1",
+      "aliases": [
+        "@crates//:opentelemetry_sdk"
+      ]
+    },
+    {
+      "name": "ordered_float",
+      "label": "@crates//:ordered-float-2.10.1"
+    },
+    {
+      "name": "outref",
+      "label": "@crates//:outref-0.5.2"
+    },
+    {
+      "name": "parking",
+      "label": "@crates//:parking-2.2.1"
+    },
+    {
+      "name": "parking_lot",
+      "label": "@crates//:parking_lot-0.12.5",
+      "aliases": [
+        "@crates//:parking_lot"
+      ]
+    },
+    {
+      "name": "parking_lot_core",
+      "label": "@crates//:parking_lot_core-0.9.12"
+    },
+    {
+      "name": "parse_display",
+      "label": "@crates//:parse-display-0.9.1"
+    },
+    {
+      "name": "parse_display_derive",
+      "label": "@crates//:parse-display-derive-0.9.1",
+      "proc_macro": true
+    },
+    {
+      "name": "pem",
+      "label": "@crates//:pem-3.0.6"
+    },
+    {
+      "name": "pem",
+      "label": "@crates//:pem-4.0.0"
+    },
+    {
+      "name": "percent_encoding",
+      "label": "@crates//:percent-encoding-2.3.2",
+      "aliases": [
+        "@crates//:percent-encoding"
+      ]
+    },
+    {
+      "name": "pest",
+      "label": "@crates//:pest-2.9.1"
+    },
+    {
+      "name": "pest_derive",
+      "label": "@crates//:pest_derive-2.9.1",
+      "proc_macro": true
+    },
+    {
+      "name": "pest_generator",
+      "label": "@crates//:pest_generator-2.9.1"
+    },
+    {
+      "name": "pest_meta",
+      "label": "@crates//:pest_meta-2.9.1"
+    },
+    {
+      "name": "petgraph",
+      "label": "@crates//:petgraph-0.8.3"
+    },
+    {
+      "name": "pin_project",
+      "label": "@crates//:pin-project-1.1.13"
+    },
+    {
+      "name": "pin_project_internal",
+      "label": "@crates//:pin-project-internal-1.1.13",
+      "proc_macro": true
+    },
+    {
+      "name": "pin_project_lite",
+      "label": "@crates//:pin-project-lite-0.2.17",
+      "aliases": [
+        "@crates//:pin-project-lite"
+      ]
+    },
+    {
+      "name": "pin_utils",
+      "label": "@crates//:pin-utils-0.1.0"
+    },
+    {
+      "name": "pkg_config",
+      "label": "@crates//:pkg-config-0.3.34"
+    },
+    {
+      "name": "polyval",
+      "label": "@crates//:polyval-0.7.3"
+    },
+    {
+      "name": "portable_atomic",
+      "label": "@crates//:portable-atomic-1.15.0"
+    },
+    {
+      "name": "portable_atomic_util",
+      "label": "@crates//:portable-atomic-util-0.2.8"
+    },
+    {
+      "name": "potential_utf",
+      "label": "@crates//:potential_utf-0.1.6"
+    },
+    {
+      "name": "powerfmt",
+      "label": "@crates//:powerfmt-0.2.0"
+    },
+    {
+      "name": "ppv_lite86",
+      "label": "@crates//:ppv-lite86-0.2.21"
+    },
+    {
+      "name": "predicates",
+      "label": "@crates//:predicates-3.1.4"
+    },
+    {
+      "name": "predicates_core",
+      "label": "@crates//:predicates-core-1.0.10"
+    },
+    {
+      "name": "predicates_tree",
+      "label": "@crates//:predicates-tree-1.0.13"
+    },
+    {
+      "name": "prefix_trie",
+      "label": "@crates//:prefix-trie-0.8.4"
+    },
+    {
+      "name": "prettyplease",
+      "label": "@crates//:prettyplease-0.2.37"
+    },
+    {
+      "name": "proc_macro2",
+      "label": "@crates//:proc-macro2-1.0.107"
+    },
+    {
+      "name": "prost",
+      "label": "@crates//:prost-0.14.4",
+      "aliases": [
+        "@crates//:prost"
+      ]
+    },
+    {
+      "name": "prost_build",
+      "label": "@crates//:prost-build-0.14.4"
+    },
+    {
+      "name": "prost_derive",
+      "label": "@crates//:prost-derive-0.14.4",
+      "proc_macro": true
+    },
+    {
+      "name": "prost_types",
+      "label": "@crates//:prost-types-0.14.4",
+      "aliases": [
+        "@crates//:prost-types"
+      ]
+    },
+    {
+      "name": "ptr_meta",
+      "label": "@crates//:ptr_meta-0.3.2"
+    },
+    {
+      "name": "ptr_meta_derive",
+      "label": "@crates//:ptr_meta_derive-0.3.2",
+      "proc_macro": true
+    },
+    {
+      "name": "pulldown_cmark",
+      "label": "@crates//:pulldown-cmark-0.13.6"
+    },
+    {
+      "name": "pulldown_cmark_to_cmark",
+      "label": "@crates//:pulldown-cmark-to-cmark-22.0.1"
+    },
+    {
+      "name": "quinn",
+      "label": "@crates//:quinn-0.11.12"
+    },
+    {
+      "name": "quinn_proto",
+      "label": "@crates//:quinn-proto-0.11.18"
+    },
+    {
+      "name": "quinn_udp",
+      "label": "@crates//:quinn-udp-0.5.15"
+    },
+    {
+      "name": "quote",
+      "label": "@crates//:quote-1.0.47"
+    },
+    {
+      "name": "r_efi",
+      "label": "@crates//:r-efi-5.3.0"
+    },
+    {
+      "name": "r_efi",
+      "label": "@crates//:r-efi-6.0.0"
+    },
+    {
+      "name": "rancor",
+      "label": "@crates//:rancor-0.1.3"
+    },
+    {
+      "name": "rand",
+      "label": "@crates//:rand-0.10.2",
+      "aliases": [
+        "@crates//:rand"
+      ]
+    },
+    {
+      "name": "rand",
+      "label": "@crates//:rand-0.8.8"
+    },
+    {
+      "name": "rand",
+      "label": "@crates//:rand-0.9.5"
+    },
+    {
+      "name": "rand_chacha",
+      "label": "@crates//:rand_chacha-0.3.1"
+    },
+    {
+      "name": "rand_chacha",
+      "label": "@crates//:rand_chacha-0.9.0"
+    },
+    {
+      "name": "rand_core",
+      "label": "@crates//:rand_core-0.10.1"
+    },
+    {
+      "name": "rand_core",
+      "label": "@crates//:rand_core-0.6.4"
+    },
+    {
+      "name": "rand_core",
+      "label": "@crates//:rand_core-0.9.5"
+    },
+    {
+      "name": "rand_pcg",
+      "label": "@crates//:rand_pcg-0.10.2"
+    },
+    {
+      "name": "rapidhash",
+      "label": "@crates//:rapidhash-4.5.1"
+    },
+    {
+      "name": "rcgen",
+      "label": "@crates//:rcgen-0.14.10",
+      "aliases": [
+        "@crates//:rcgen"
+      ]
+    },
+    {
+      "name": "redis",
+      "label": "@crates//:redis-1.7.0",
+      "aliases": [
+        "@crates//:redis"
+      ]
+    },
+    {
+      "name": "syscall",
+      "label": "@crates//:redox_syscall-0.5.18"
+    },
+    {
+      "name": "ref_cast",
+      "label": "@crates//:ref-cast-1.0.27",
+      "aliases": [
+        "@crates//:ref-cast"
+      ]
+    },
+    {
+      "name": "ref_cast_impl",
+      "label": "@crates//:ref-cast-impl-1.0.27",
+      "proc_macro": true
+    },
+    {
+      "name": "referencing",
+      "label": "@crates//:referencing-0.56.0"
+    },
+    {
+      "name": "regex",
+      "label": "@crates//:regex-1.13.1",
+      "aliases": [
+        "@crates//:regex"
+      ]
+    },
+    {
+      "name": "regex_automata",
+      "label": "@crates//:regex-automata-0.4.18"
+    },
+    {
+      "name": "regex_lite",
+      "label": "@crates//:regex-lite-0.1.9"
+    },
+    {
+      "name": "regex_syntax",
+      "label": "@crates//:regex-syntax-0.8.11"
+    },
+    {
+      "name": "relative_path",
+      "label": "@crates//:relative-path-1.9.3"
+    },
+    {
+      "name": "rend",
+      "label": "@crates//:rend-0.5.4"
+    },
+    {
+      "name": "reqwest",
+      "label": "@crates//:reqwest-0.12.28"
+    },
+    {
+      "name": "reqwest",
+      "label": "@crates//:reqwest-0.13.5",
+      "aliases": [
+        "@crates//:reqwest"
+      ]
+    },
+    {
+      "name": "ring",
+      "label": "@crates//:ring-0.17.14"
+    },
+    {
+      "name": "rkyv",
+      "label": "@crates//:rkyv-0.8.18"
+    },
+    {
+      "name": "rkyv_derive",
+      "label": "@crates//:rkyv_derive-0.8.18",
+      "proc_macro": true
+    },
+    {
+      "name": "rmp",
+      "label": "@crates//:rmp-0.8.15"
+    },
+    {
+      "name": "rmp_serde",
+      "label": "@crates//:rmp-serde-1.3.1"
+    },
+    {
+      "name": "rmpv",
+      "label": "@crates//:rmpv-1.3.1"
+    },
+    {
+      "name": "rsqlite_vfs",
+      "label": "@crates//:rsqlite-vfs-0.1.1"
+    },
+    {
+      "name": "rstest",
+      "label": "@crates//:rstest-0.27.0",
+      "aliases": [
+        "@crates//:rstest"
+      ]
+    },
+    {
+      "name": "rstest_macros",
+      "label": "@crates//:rstest_macros-0.27.0",
+      "proc_macro": true
+    },
+    {
+      "name": "rtnetlink",
+      "label": "@crates//:rtnetlink-0.23.0",
+      "aliases": [
+        "@crates//:rtnetlink"
+      ]
+    },
+    {
+      "name": "rusqlite",
+      "label": "@crates//:rusqlite-0.41.1",
+      "aliases": [
+        "@crates//:rusqlite"
+      ]
+    },
+    {
+      "name": "rustc_hash",
+      "label": "@crates//:rustc-hash-2.1.3"
+    },
+    {
+      "name": "rustc_version",
+      "label": "@crates//:rustc_version-0.4.1"
+    },
+    {
+      "name": "rustc_version_runtime",
+      "label": "@crates//:rustc_version_runtime-0.3.0"
+    },
+    {
+      "name": "rusticata_macros",
+      "label": "@crates//:rusticata-macros-4.1.0"
+    },
+    {
+      "name": "rustix",
+      "label": "@crates//:rustix-1.1.6",
+      "aliases": [
+        "@crates//:rustix"
+      ]
+    },
+    {
+      "name": "rustls",
+      "label": "@crates//:rustls-0.23.46",
+      "aliases": [
+        "@crates//:rustls"
+      ]
+    },
+    {
+      "name": "rustls_native_certs",
+      "label": "@crates//:rustls-native-certs-0.8.4"
+    },
+    {
+      "name": "rustls_pki_types",
+      "label": "@crates//:rustls-pki-types-1.15.1"
+    },
+    {
+      "name": "rustls_platform_verifier",
+      "label": "@crates//:rustls-platform-verifier-0.7.0"
+    },
+    {
+      "name": "rustls_platform_verifier_android",
+      "label": "@crates//:rustls-platform-verifier-android-0.1.1"
+    },
+    {
+      "name": "webpki",
+      "label": "@crates//:rustls-webpki-0.103.16"
+    },
+    {
+      "name": "rustversion",
+      "label": "@crates//:rustversion-1.0.23",
+      "proc_macro": true
+    },
+    {
+      "name": "ryu",
+      "label": "@crates//:ryu-1.0.23"
+    },
+    {
+      "name": "same_file",
+      "label": "@crates//:same-file-1.0.6"
+    },
+    {
+      "name": "schannel",
+      "label": "@crates//:schannel-0.1.29"
+    },
+    {
+      "name": "schemars",
+      "label": "@crates//:schemars-0.9.0"
+    },
+    {
+      "name": "schemars",
+      "label": "@crates//:schemars-1.2.2",
+      "aliases": [
+        "@crates//:schemars"
+      ]
+    },
+    {
+      "name": "schemars_derive",
+      "label": "@crates//:schemars_derive-1.2.2",
+      "proc_macro": true
+    },
+    {
+      "name": "scopeguard",
+      "label": "@crates//:scopeguard-1.2.0"
+    },
+    {
+      "name": "secrecy",
+      "label": "@crates//:secrecy-0.10.3"
+    },
+    {
+      "name": "security_framework",
+      "label": "@crates//:security-framework-3.7.0"
+    },
+    {
+      "name": "security_framework_sys",
+      "label": "@crates//:security-framework-sys-2.17.0"
+    },
+    {
+      "name": "self_cell",
+      "label": "@crates//:self_cell-1.3.0"
+    },
+    {
+      "name": "semver",
+      "label": "@crates//:semver-1.0.28",
+      "aliases": [
+        "@crates//:semver"
+      ]
+    },
+    {
+      "name": "serde",
+      "label": "@crates//:serde-1.0.229",
+      "aliases": [
+        "@crates//:serde"
+      ]
+    },
+    {
+      "name": "serde_bool",
+      "label": "@crates//:serde-bool-0.1.5"
+    },
+    {
+      "name": "serde_saphyr",
+      "label": "@crates//:serde-saphyr-0.0.29"
+    },
+    {
+      "name": "serde_transcode",
+      "label": "@crates//:serde-transcode-1.1.1"
+    },
+    {
+      "name": "serde_value",
+      "label": "@crates//:serde-value-0.7.0"
+    },
+    {
+      "name": "serde_bytes",
+      "label": "@crates//:serde_bytes-0.11.19"
+    },
+    {
+      "name": "serde_core",
+      "label": "@crates//:serde_core-1.0.229"
+    },
+    {
+      "name": "serde_derive",
+      "label": "@crates//:serde_derive-1.0.229",
+      "proc_macro": true
+    },
+    {
+      "name": "serde_derive_internals",
+      "label": "@crates//:serde_derive_internals-0.30.0"
+    },
+    {
+      "name": "serde_fmt",
+      "label": "@crates//:serde_fmt-1.1.0"
+    },
+    {
+      "name": "serde_json",
+      "label": "@crates//:serde_json-1.0.157",
+      "aliases": [
+        "@crates//:serde_json"
+      ]
+    },
+    {
+      "name": "serde_path_to_error",
+      "label": "@crates//:serde_path_to_error-0.1.20",
+      "aliases": [
+        "@crates//:serde_path_to_error"
+      ]
+    },
+    {
+      "name": "serde_repr",
+      "label": "@crates//:serde_repr-0.1.21",
+      "proc_macro": true
+    },
+    {
+      "name": "serde_spanned",
+      "label": "@crates//:serde_spanned-1.1.1"
+    },
+    {
+      "name": "serde_urlencoded",
+      "label": "@crates//:serde_urlencoded-0.7.1"
+    },
+    {
+      "name": "serde_with",
+      "label": "@crates//:serde_with-3.23.0"
+    },
+    {
+      "name": "serde_with_macros",
+      "label": "@crates//:serde_with_macros-3.23.0",
+      "proc_macro": true
+    },
+    {
+      "name": "serde_yaml",
+      "label": "@crates//:serde_yaml-0.9.34+deprecated"
+    },
+    {
+      "name": "sha1",
+      "label": "@crates//:sha1-0.10.7"
+    },
+    {
+      "name": "sha1",
+      "label": "@crates//:sha1-0.11.0"
+    },
+    {
+      "name": "sha1_smol",
+      "label": "@crates//:sha1_smol-1.0.1"
+    },
+    {
+      "name": "sha2",
+      "label": "@crates//:sha2-0.10.9"
+    },
+    {
+      "name": "sha2",
+      "label": "@crates//:sha2-0.11.0",
+      "aliases": [
+        "@crates//:sha2"
+      ]
+    },
+    {
+      "name": "sharded_slab",
+      "label": "@crates//:sharded-slab-0.1.7"
+    },
+    {
+      "name": "shlex",
+      "label": "@crates//:shlex-2.0.1"
+    },
+    {
+      "name": "signal_hook_registry",
+      "label": "@crates//:signal-hook-registry-1.4.8"
+    },
+    {
+      "name": "simd_adler32",
+      "label": "@crates//:simd-adler32-0.3.10"
+    },
+    {
+      "name": "simd_cesu8",
+      "label": "@crates//:simd_cesu8-1.2.0"
+    },
+    {
+      "name": "simdutf8",
+      "label": "@crates//:simdutf8-0.1.5"
+    },
+    {
+      "name": "similar",
+      "label": "@crates//:similar-2.7.0"
+    },
+    {
+      "name": "slab",
+      "label": "@crates//:slab-0.4.12"
+    },
+    {
+      "name": "smallvec",
+      "label": "@crates//:smallvec-1.15.2"
+    },
+    {
+      "name": "socket2",
+      "label": "@crates//:socket2-0.6.5",
+      "aliases": [
+        "@crates//:socket2"
+      ]
+    },
+    {
+      "name": "spin",
+      "label": "@crates//:spin-0.10.1"
+    },
+    {
+      "name": "spin",
+      "label": "@crates//:spin-0.9.9"
+    },
+    {
+      "name": "sqlite_wasm_rs",
+      "label": "@crates//:sqlite-wasm-rs-0.5.5"
+    },
+    {
+      "name": "sqlx",
+      "label": "@crates//:sqlx-0.9.0",
+      "aliases": [
+        "@crates//:sqlx"
+      ]
+    },
+    {
+      "name": "sqlx_core",
+      "label": "@crates//:sqlx-core-0.9.0"
+    },
+    {
+      "name": "sqlx_macros",
+      "label": "@crates//:sqlx-macros-0.9.0",
+      "proc_macro": true
+    },
+    {
+      "name": "sqlx_macros_core",
+      "label": "@crates//:sqlx-macros-core-0.9.0"
+    },
+    {
+      "name": "sqlx_mysql",
+      "label": "@crates//:sqlx-mysql-0.9.0"
+    },
+    {
+      "name": "sqlx_postgres",
+      "label": "@crates//:sqlx-postgres-0.9.0"
+    },
+    {
+      "name": "sqlx_sqlite",
+      "label": "@crates//:sqlx-sqlite-0.9.0"
+    },
+    {
+      "name": "stable_deref_trait",
+      "label": "@crates//:stable_deref_trait-1.2.1"
+    },
+    {
+      "name": "static_assertions",
+      "label": "@crates//:static_assertions-1.1.0"
+    },
+    {
+      "name": "stringprep",
+      "label": "@crates//:stringprep-0.1.5"
+    },
+    {
+      "name": "strsim",
+      "label": "@crates//:strsim-0.11.1"
+    },
+    {
+      "name": "structmeta",
+      "label": "@crates//:structmeta-0.3.0"
+    },
+    {
+      "name": "structmeta_derive",
+      "label": "@crates//:structmeta-derive-0.3.0",
+      "proc_macro": true
+    },
+    {
+      "name": "strum",
+      "label": "@crates//:strum-0.26.3"
+    },
+    {
+      "name": "strum",
+      "label": "@crates//:strum-0.27.2"
+    },
+    {
+      "name": "strum",
+      "label": "@crates//:strum-0.28.0"
+    },
+    {
+      "name": "strum_macros",
+      "label": "@crates//:strum_macros-0.26.4",
+      "proc_macro": true
+    },
+    {
+      "name": "strum_macros",
+      "label": "@crates//:strum_macros-0.27.2",
+      "proc_macro": true
+    },
+    {
+      "name": "strum_macros",
+      "label": "@crates//:strum_macros-0.28.0",
+      "proc_macro": true
+    },
+    {
+      "name": "subtle",
+      "label": "@crates//:subtle-2.6.1",
+      "aliases": [
+        "@crates//:subtle"
+      ]
+    },
+    {
+      "name": "sval",
+      "label": "@crates//:sval-2.22.0"
+    },
+    {
+      "name": "sval_buffer",
+      "label": "@crates//:sval_buffer-2.22.0"
+    },
+    {
+      "name": "sval_dynamic",
+      "label": "@crates//:sval_dynamic-2.22.0"
+    },
+    {
+      "name": "sval_fmt",
+      "label": "@crates//:sval_fmt-2.22.0"
+    },
+    {
+      "name": "sval_json",
+      "label": "@crates//:sval_json-2.22.0"
+    },
+    {
+      "name": "sval_nested",
+      "label": "@crates//:sval_nested-2.22.0"
+    },
+    {
+      "name": "sval_ref",
+      "label": "@crates//:sval_ref-2.22.0"
+    },
+    {
+      "name": "sval_serde",
+      "label": "@crates//:sval_serde-2.22.0"
+    },
+    {
+      "name": "syn",
+      "label": "@crates//:syn-2.0.119",
+      "aliases": [
+        "@crates//:syn"
+      ]
+    },
+    {
+      "name": "syn",
+      "label": "@crates//:syn-3.0.5"
+    },
+    {
+      "name": "sync_wrapper",
+      "label": "@crates//:sync_wrapper-1.0.2"
+    },
+    {
+      "name": "synstructure",
+      "label": "@crates//:synstructure-0.13.2"
+    },
+    {
+      "name": "sys_info",
+      "label": "@crates//:sys-info-0.9.1"
+    },
+    {
+      "name": "tagptr",
+      "label": "@crates//:tagptr-0.2.0"
+    },
+    {
+      "name": "tar",
+      "label": "@crates//:tar-0.4.46",
+      "aliases": [
+        "@crates//:tar"
+      ]
+    },
+    {
+      "name": "tempfile",
+      "label": "@crates//:tempfile-3.27.0",
+      "aliases": [
+        "@crates//:tempfile"
+      ]
+    },
+    {
+      "name": "termtree",
+      "label": "@crates//:termtree-0.5.1"
+    },
+    {
+      "name": "testcontainers",
+      "label": "@crates//:testcontainers-0.27.3",
+      "aliases": [
+        "@crates//:testcontainers"
+      ]
+    },
+    {
+      "name": "testcontainers_modules",
+      "label": "@crates//:testcontainers-modules-0.15.0",
+      "aliases": [
+        "@crates//:testcontainers-modules"
+      ]
+    },
+    {
+      "name": "thin_vec",
+      "label": "@crates//:thin-vec-0.2.19"
+    },
+    {
+      "name": "thiserror",
+      "label": "@crates//:thiserror-1.0.69"
+    },
+    {
+      "name": "thiserror",
+      "label": "@crates//:thiserror-2.0.20",
+      "aliases": [
+        "@crates//:thiserror"
+      ]
+    },
+    {
+      "name": "thiserror_impl",
+      "label": "@crates//:thiserror-impl-1.0.69",
+      "proc_macro": true
+    },
+    {
+      "name": "thiserror_impl",
+      "label": "@crates//:thiserror-impl-2.0.20",
+      "proc_macro": true
+    },
+    {
+      "name": "thread_local",
+      "label": "@crates//:thread_local-1.1.10"
+    },
+    {
+      "name": "tikv_jemalloc_sys",
+      "label": "@crates//:tikv-jemalloc-sys-0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+    },
+    {
+      "name": "tikv_jemallocator",
+      "label": "@crates//:tikv-jemallocator-0.7.0",
+      "aliases": [
+        "@crates//:tikv-jemallocator"
+      ]
+    },
+    {
+      "name": "time",
+      "label": "@crates//:time-0.3.55",
+      "aliases": [
+        "@crates//:time"
+      ]
+    },
+    {
+      "name": "time_core",
+      "label": "@crates//:time-core-0.1.9"
+    },
+    {
+      "name": "time_macros",
+      "label": "@crates//:time-macros-0.2.32",
+      "proc_macro": true
+    },
+    {
+      "name": "tinystr",
+      "label": "@crates//:tinystr-0.8.4"
+    },
+    {
+      "name": "tinyvec",
+      "label": "@crates//:tinyvec-1.13.3"
+    },
+    {
+      "name": "tokio",
+      "label": "@crates//:tokio-1.53.3",
+      "aliases": [
+        "@crates//:tokio"
+      ]
+    },
+    {
+      "name": "tokio_macros",
+      "label": "@crates//:tokio-macros-2.7.2",
+      "proc_macro": true
+    },
+    {
+      "name": "tokio_rustls",
+      "label": "@crates//:tokio-rustls-0.26.5",
+      "aliases": [
+        "@crates//:tokio-rustls"
+      ]
+    },
+    {
+      "name": "tokio_stream",
+      "label": "@crates//:tokio-stream-0.1.19",
+      "aliases": [
+        "@crates//:tokio-stream"
+      ]
+    },
+    {
+      "name": "tokio_tungstenite",
+      "label": "@crates//:tokio-tungstenite-0.29.0"
+    },
+    {
+      "name": "tokio_util",
+      "label": "@crates//:tokio-util-0.7.19",
+      "aliases": [
+        "@crates//:tokio-util"
+      ]
+    },
+    {
+      "name": "tokio_vsock",
+      "label": "@crates//:tokio-vsock-0.7.2",
+      "aliases": [
+        "@crates//:tokio-vsock"
+      ]
+    },
+    {
+      "name": "toml",
+      "label": "@crates//:toml-1.1.6+spec-1.1.0",
+      "aliases": [
+        "@crates//:toml"
+      ]
+    },
+    {
+      "name": "toml_datetime",
+      "label": "@crates//:toml_datetime-1.1.1+spec-1.1.0"
+    },
+    {
+      "name": "toml_parser",
+      "label": "@crates//:toml_parser-1.1.3+spec-1.1.0"
+    },
+    {
+      "name": "toml_writer",
+      "label": "@crates//:toml_writer-1.1.2+spec-1.1.0"
+    },
+    {
+      "name": "tonic",
+      "label": "@crates//:tonic-0.14.6",
+      "aliases": [
+        "@crates//:tonic"
+      ]
+    },
+    {
+      "name": "tonic_build",
+      "label": "@crates//:tonic-build-0.14.6"
+    },
+    {
+      "name": "tonic_health",
+      "label": "@crates//:tonic-health-0.14.6",
+      "aliases": [
+        "@crates//:tonic-health"
+      ]
+    },
+    {
+      "name": "tonic_prost",
+      "label": "@crates//:tonic-prost-0.14.6",
+      "aliases": [
+        "@crates//:tonic-prost"
+      ]
+    },
+    {
+      "name": "tonic_prost_build",
+      "label": "@crates//:tonic-prost-build-0.14.6",
+      "aliases": [
+        "@crates//:tonic-prost-build"
+      ]
+    },
+    {
+      "name": "tonic_reflection",
+      "label": "@crates//:tonic-reflection-0.14.6",
+      "aliases": [
+        "@crates//:tonic-reflection"
+      ]
+    },
+    {
+      "name": "tonic_types",
+      "label": "@crates//:tonic-types-0.14.6"
+    },
+    {
+      "name": "tower",
+      "label": "@crates//:tower-0.5.3",
+      "aliases": [
+        "@crates//:tower"
+      ]
+    },
+    {
+      "name": "tower_http",
+      "label": "@crates//:tower-http-0.6.11"
+    },
+    {
+      "name": "tower_http",
+      "label": "@crates//:tower-http-0.7.1",
+      "aliases": [
+        "@crates//:tower-http"
+      ]
+    },
+    {
+      "name": "tower_layer",
+      "label": "@crates//:tower-layer-0.3.3"
+    },
+    {
+      "name": "tower_service",
+      "label": "@crates//:tower-service-0.3.3"
+    },
+    {
+      "name": "tracing",
+      "label": "@crates//:tracing-0.1.44",
+      "aliases": [
+        "@crates//:tracing"
+      ]
+    },
+    {
+      "name": "tracing_attributes",
+      "label": "@crates//:tracing-attributes-0.1.31",
+      "proc_macro": true
+    },
+    {
+      "name": "tracing_core",
+      "label": "@crates//:tracing-core-0.1.36"
+    },
+    {
+      "name": "tracing_log",
+      "label": "@crates//:tracing-log-0.2.0",
+      "aliases": [
+        "@crates//:tracing-log"
+      ]
+    },
+    {
+      "name": "tracing_opentelemetry",
+      "label": "@crates//:tracing-opentelemetry-0.33.0",
+      "aliases": [
+        "@crates//:tracing-opentelemetry"
+      ]
+    },
+    {
+      "name": "tracing_serde",
+      "label": "@crates//:tracing-serde-0.2.0"
+    },
+    {
+      "name": "tracing_subscriber",
+      "label": "@crates//:tracing-subscriber-0.3.23",
+      "aliases": [
+        "@crates//:tracing-subscriber"
+      ]
+    },
+    {
+      "name": "try_lock",
+      "label": "@crates//:try-lock-0.2.5"
+    },
+    {
+      "name": "tungstenite",
+      "label": "@crates//:tungstenite-0.29.0"
+    },
+    {
+      "name": "typed_builder",
+      "label": "@crates//:typed-builder-0.22.0"
+    },
+    {
+      "name": "typed_builder_macro",
+      "label": "@crates//:typed-builder-macro-0.22.0",
+      "proc_macro": true
+    },
+    {
+      "name": "typeid",
+      "label": "@crates//:typeid-1.0.3"
+    },
+    {
+      "name": "typenum",
+      "label": "@crates//:typenum-1.20.1"
+    },
+    {
+      "name": "ucd_trie",
+      "label": "@crates//:ucd-trie-0.1.7"
+    },
+    {
+      "name": "unicase",
+      "label": "@crates//:unicase-2.9.0"
+    },
+    {
+      "name": "unicode_bidi",
+      "label": "@crates//:unicode-bidi-0.3.18"
+    },
+    {
+      "name": "unicode_general_category",
+      "label": "@crates//:unicode-general-category-1.1.0"
+    },
+    {
+      "name": "unicode_ident",
+      "label": "@crates//:unicode-ident-1.0.24"
+    },
+    {
+      "name": "unicode_normalization",
+      "label": "@crates//:unicode-normalization-0.1.25"
+    },
+    {
+      "name": "unicode_properties",
+      "label": "@crates//:unicode-properties-0.1.4"
+    },
+    {
+      "name": "unicode_segmentation",
+      "label": "@crates//:unicode-segmentation-1.13.3"
+    },
+    {
+      "name": "unicode_width",
+      "label": "@crates//:unicode-width-0.2.2"
+    },
+    {
+      "name": "unicode_xid",
+      "label": "@crates//:unicode-xid-0.2.6"
+    },
+    {
+      "name": "universal_hash",
+      "label": "@crates//:universal-hash-0.6.1"
+    },
+    {
+      "name": "unsafe_libyaml",
+      "label": "@crates//:unsafe-libyaml-0.2.11"
+    },
+    {
+      "name": "untrusted",
+      "label": "@crates//:untrusted-0.7.1"
+    },
+    {
+      "name": "untrusted",
+      "label": "@crates//:untrusted-0.9.0"
+    },
+    {
+      "name": "ureq",
+      "label": "@crates//:ureq-3.4.2"
+    },
+    {
+      "name": "ureq_proto",
+      "label": "@crates//:ureq-proto-0.6.3"
+    },
+    {
+      "name": "url",
+      "label": "@crates//:url-2.5.9",
+      "aliases": [
+        "@crates//:url"
+      ]
+    },
+    {
+      "name": "urlencoding",
+      "label": "@crates//:urlencoding-2.1.3"
+    },
+    {
+      "name": "utf8_zero",
+      "label": "@crates//:utf8-zero-0.8.1"
+    },
+    {
+      "name": "utf8_iter",
+      "label": "@crates//:utf8_iter-1.0.4"
+    },
+    {
+      "name": "utf8parse",
+      "label": "@crates//:utf8parse-0.2.2"
+    },
+    {
+      "name": "uuid",
+      "label": "@crates//:uuid-1.26.1",
+      "aliases": [
+        "@crates//:uuid"
+      ]
+    },
+    {
+      "name": "uuid_simd",
+      "label": "@crates//:uuid-simd-0.8.0"
+    },
+    {
+      "name": "valuable",
+      "label": "@crates//:valuable-0.1.1"
+    },
+    {
+      "name": "value_bag",
+      "label": "@crates//:value-bag-1.14.1"
+    },
+    {
+      "name": "value_bag_serde1",
+      "label": "@crates//:value-bag-serde1-1.14.1"
+    },
+    {
+      "name": "value_bag_sval2",
+      "label": "@crates//:value-bag-sval2-1.14.1"
+    },
+    {
+      "name": "vcpkg",
+      "label": "@crates//:vcpkg-0.2.15"
+    },
+    {
+      "name": "version_check",
+      "label": "@crates//:version_check-0.9.5"
+    },
+    {
+      "name": "vsimd",
+      "label": "@crates//:vsimd-0.8.0"
+    },
+    {
+      "name": "vsock",
+      "label": "@crates//:vsock-0.5.4"
+    },
+    {
+      "name": "walkdir",
+      "label": "@crates//:walkdir-2.5.0"
+    },
+    {
+      "name": "want",
+      "label": "@crates//:want-0.3.1"
+    },
+    {
+      "name": "wasi",
+      "label": "@crates//:wasi-0.11.1+wasi-snapshot-preview1"
+    },
+    {
+      "name": "wasip2",
+      "label": "@crates//:wasip2-1.0.4+wasi-0.2.12"
+    },
+    {
+      "name": "wasm_bindgen",
+      "label": "@crates//:wasm-bindgen-0.2.128"
+    },
+    {
+      "name": "wasm_bindgen_futures",
+      "label": "@crates//:wasm-bindgen-futures-0.4.78"
+    },
+    {
+      "name": "wasm_bindgen_macro",
+      "label": "@crates//:wasm-bindgen-macro-0.2.128",
+      "proc_macro": true
+    },
+    {
+      "name": "wasm_bindgen_macro_support",
+      "label": "@crates//:wasm-bindgen-macro-support-0.2.128"
+    },
+    {
+      "name": "wasm_bindgen_shared",
+      "label": "@crates//:wasm-bindgen-shared-0.2.128"
+    },
+    {
+      "name": "wasmtimer",
+      "label": "@crates//:wasmtimer-0.4.3"
+    },
+    {
+      "name": "web_sys",
+      "label": "@crates//:web-sys-0.3.105"
+    },
+    {
+      "name": "web_time",
+      "label": "@crates//:web-time-1.1.0"
+    },
+    {
+      "name": "webpki_root_certs",
+      "label": "@crates//:webpki-root-certs-1.0.10"
+    },
+    {
+      "name": "webpki_roots",
+      "label": "@crates//:webpki-roots-1.0.10",
+      "aliases": [
+        "@crates//:webpki-roots"
+      ]
+    },
+    {
+      "name": "whoami",
+      "label": "@crates//:whoami-2.1.3"
+    },
+    {
+      "name": "widestring",
+      "label": "@crates//:widestring-1.2.1"
+    },
+    {
+      "name": "winapi",
+      "label": "@crates//:winapi-0.3.9"
+    },
+    {
+      "name": "winapi_i686_pc_windows_gnu",
+      "label": "@crates//:winapi-i686-pc-windows-gnu-0.4.0"
+    },
+    {
+      "name": "winapi_util",
+      "label": "@crates//:winapi-util-0.1.11"
+    },
+    {
+      "name": "winapi_x86_64_pc_windows_gnu",
+      "label": "@crates//:winapi-x86_64-pc-windows-gnu-0.4.0"
+    },
+    {
+      "name": "windows",
+      "label": "@crates//:windows-0.48.0"
+    },
+    {
+      "name": "windows_core",
+      "label": "@crates//:windows-core-0.62.2"
+    },
+    {
+      "name": "windows_implement",
+      "label": "@crates//:windows-implement-0.60.2",
+      "proc_macro": true
+    },
+    {
+      "name": "windows_interface",
+      "label": "@crates//:windows-interface-0.59.3",
+      "proc_macro": true
+    },
+    {
+      "name": "windows_link",
+      "label": "@crates//:windows-link-0.2.1"
+    },
+    {
+      "name": "windows_result",
+      "label": "@crates//:windows-result-0.4.1"
+    },
+    {
+      "name": "windows_service",
+      "label": "@crates//:windows-service-0.8.1",
+      "aliases": [
+        "@crates//:windows-service"
+      ]
+    },
+    {
+      "name": "windows_strings",
+      "label": "@crates//:windows-strings-0.5.1"
+    },
+    {
+      "name": "windows_sys",
+      "label": "@crates//:windows-sys-0.52.0"
+    },
+    {
+      "name": "windows_sys",
+      "label": "@crates//:windows-sys-0.60.2"
+    },
+    {
+      "name": "windows_sys",
+      "label": "@crates//:windows-sys-0.61.2",
+      "aliases": [
+        "@crates//:windows-sys"
+      ]
+    },
+    {
+      "name": "windows_targets",
+      "label": "@crates//:windows-targets-0.48.5"
+    },
+    {
+      "name": "windows_targets",
+      "label": "@crates//:windows-targets-0.52.6"
+    },
+    {
+      "name": "windows_targets",
+      "label": "@crates//:windows-targets-0.53.5"
+    },
+    {
+      "name": "windows_aarch64_gnullvm",
+      "label": "@crates//:windows_aarch64_gnullvm-0.48.5"
+    },
+    {
+      "name": "windows_aarch64_gnullvm",
+      "label": "@crates//:windows_aarch64_gnullvm-0.52.6"
+    },
+    {
+      "name": "windows_aarch64_gnullvm",
+      "label": "@crates//:windows_aarch64_gnullvm-0.53.1"
+    },
+    {
+      "name": "windows_aarch64_msvc",
+      "label": "@crates//:windows_aarch64_msvc-0.48.5"
+    },
+    {
+      "name": "windows_aarch64_msvc",
+      "label": "@crates//:windows_aarch64_msvc-0.52.6"
+    },
+    {
+      "name": "windows_aarch64_msvc",
+      "label": "@crates//:windows_aarch64_msvc-0.53.1"
+    },
+    {
+      "name": "windows_i686_gnu",
+      "label": "@crates//:windows_i686_gnu-0.48.5"
+    },
+    {
+      "name": "windows_i686_gnu",
+      "label": "@crates//:windows_i686_gnu-0.52.6"
+    },
+    {
+      "name": "windows_i686_gnu",
+      "label": "@crates//:windows_i686_gnu-0.53.1"
+    },
+    {
+      "name": "windows_i686_gnullvm",
+      "label": "@crates//:windows_i686_gnullvm-0.52.6"
+    },
+    {
+      "name": "windows_i686_gnullvm",
+      "label": "@crates//:windows_i686_gnullvm-0.53.1"
+    },
+    {
+      "name": "windows_i686_msvc",
+      "label": "@crates//:windows_i686_msvc-0.48.5"
+    },
+    {
+      "name": "windows_i686_msvc",
+      "label": "@crates//:windows_i686_msvc-0.52.6"
+    },
+    {
+      "name": "windows_i686_msvc",
+      "label": "@crates//:windows_i686_msvc-0.53.1"
+    },
+    {
+      "name": "windows_x86_64_gnu",
+      "label": "@crates//:windows_x86_64_gnu-0.48.5"
+    },
+    {
+      "name": "windows_x86_64_gnu",
+      "label": "@crates//:windows_x86_64_gnu-0.52.6"
+    },
+    {
+      "name": "windows_x86_64_gnu",
+      "label": "@crates//:windows_x86_64_gnu-0.53.1"
+    },
+    {
+      "name": "windows_x86_64_gnullvm",
+      "label": "@crates//:windows_x86_64_gnullvm-0.48.5"
+    },
+    {
+      "name": "windows_x86_64_gnullvm",
+      "label": "@crates//:windows_x86_64_gnullvm-0.52.6"
+    },
+    {
+      "name": "windows_x86_64_gnullvm",
+      "label": "@crates//:windows_x86_64_gnullvm-0.53.1"
+    },
+    {
+      "name": "windows_x86_64_msvc",
+      "label": "@crates//:windows_x86_64_msvc-0.48.5"
+    },
+    {
+      "name": "windows_x86_64_msvc",
+      "label": "@crates//:windows_x86_64_msvc-0.52.6"
+    },
+    {
+      "name": "windows_x86_64_msvc",
+      "label": "@crates//:windows_x86_64_msvc-0.53.1"
+    },
+    {
+      "name": "winnow",
+      "label": "@crates//:winnow-1.0.4"
+    },
+    {
+      "name": "winver",
+      "label": "@crates//:winver-1.0.0"
+    },
+    {
+      "name": "wit_bindgen",
+      "label": "@crates//:wit-bindgen-0.57.1"
+    },
+    {
+      "name": "writeable",
+      "label": "@crates//:writeable-0.6.4"
+    },
+    {
+      "name": "x509_parser",
+      "label": "@crates//:x509-parser-0.18.1",
+      "aliases": [
+        "@crates//:x509-parser"
+      ]
+    },
+    {
+      "name": "xattr",
+      "label": "@crates//:xattr-1.7.0"
+    },
+    {
+      "name": "xmlparser",
+      "label": "@crates//:xmlparser-0.13.6"
+    },
+    {
+      "name": "xxhash_rust",
+      "label": "@crates//:xxhash-rust-0.8.18"
+    },
+    {
+      "name": "yasna",
+      "label": "@crates//:yasna-0.6.0"
+    },
+    {
+      "name": "yoke",
+      "label": "@crates//:yoke-0.8.3"
+    },
+    {
+      "name": "yoke_derive",
+      "label": "@crates//:yoke-derive-0.8.2",
+      "proc_macro": true
+    },
+    {
+      "name": "zerocopy",
+      "label": "@crates//:zerocopy-0.8.57"
+    },
+    {
+      "name": "zerocopy_derive",
+      "label": "@crates//:zerocopy-derive-0.8.57",
+      "proc_macro": true
+    },
+    {
+      "name": "zerofrom",
+      "label": "@crates//:zerofrom-0.1.8"
+    },
+    {
+      "name": "zerofrom_derive",
+      "label": "@crates//:zerofrom-derive-0.1.7",
+      "proc_macro": true
+    },
+    {
+      "name": "zeroize",
+      "label": "@crates//:zeroize-1.9.0",
+      "aliases": [
+        "@crates//:zeroize"
+      ]
+    },
+    {
+      "name": "zeroize_derive",
+      "label": "@crates//:zeroize_derive-1.5.0",
+      "proc_macro": true
+    },
+    {
+      "name": "zerotrie",
+      "label": "@crates//:zerotrie-0.2.5"
+    },
+    {
+      "name": "zerovec",
+      "label": "@crates//:zerovec-0.11.8"
+    },
+    {
+      "name": "zerovec_derive",
+      "label": "@crates//:zerovec-derive-0.11.6",
+      "proc_macro": true
+    },
+    {
+      "name": "zlib_rs",
+      "label": "@crates//:zlib-rs-0.6.7"
+    },
+    {
+      "name": "zmij",
+      "label": "@crates//:zmij-1.0.23"
+    },
+    {
+      "name": "zstd",
+      "label": "@crates//:zstd-0.14.3",
+      "aliases": [
+        "@crates//:zstd"
+      ]
+    },
+    {
+      "name": "zstd_safe",
+      "label": "@crates//:zstd-safe-8.2.0"
+    },
+    {
+      "name": "zstd_sys",
+      "label": "@crates//:zstd-sys-2.1.2+zstd.1.5.7"
+    }
+  ]
+}

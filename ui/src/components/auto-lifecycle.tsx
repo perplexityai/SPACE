@@ -1,5 +1,3 @@
-'use client';
-
 import type { AutoLifecycleActivitySource, AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction, AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleStatus, AutoLifecycleWakeSource } from '@/lib/types';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { Button, Card, Form, Input, Select, Space, Typography } from 'antd';

@@ -2,12 +2,16 @@ use pplx_space_sql_locator::sql;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pplx_space_accounts::NodeId;
 use pplx_space_api::controllers::substrate::ActivationOptions;
+#[cfg(test)]
+use pplx_space_api::controllers::substrate::kubernetes::refresh_stopped_upgrade_reservation;
 use pplx_space_api::controllers::substrate::kubernetes::{
-    GenerationTeardownEvidence, KubernetesSubstrate, observe_generation_teardown_with_node_api,
+    GenerationTeardownEvidence, KubernetesSubstrate, LeftoverPodRemoval, LeftoverStoppedUpgrade,
+    StoppedEvacuationOpening, leftover_stopped_upgrade, observe_generation_teardown_with_node_api,
+    open_stopped_evacuation,
 };
 use pplx_space_api::controllers::substrate::{
     EnqueuedArtifactBackup, NodeApiTarget, NodeReportedArtifact, NodeSchedulability,
@@ -35,15 +39,20 @@ use pplx_space_rpc_contracts::node_drain_signals::{
     REUPLOAD_SANDBOX_RESTORING_MARKER, REUPLOAD_SANDBOX_UNKNOWN_MARKER,
     SUSPEND_SANDBOX_FAILED_MARKER,
 };
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
 use pplx_space_sandbox_pod::EvacuationPlacement;
 use pplx_space_sandbox_store as sandbox_store;
+#[cfg(test)]
+use pplx_space_sandbox_store::drain::claim_stopped_evacuation;
 use pplx_space_sandbox_store::drain::{
-    self, StoppedEvacuationClaim, claim_evacuation_suspend, claim_stopped_evacuation,
-    record_stopped_evacuation_artifact, revert_evacuation_suspend_claim,
+    self, StoppedEvacuationClaim, claim_evacuation_suspend, record_stopped_evacuation_artifact,
+    revert_evacuation_suspend_claim,
 };
 use pplx_space_sandbox_store::evacuation_candidates::EvacuationCandidate;
 use pplx_space_sandbox_store::evacuation_restores::RestorePendingEvacuation;
+use pplx_space_sandbox_store::k8s_executions::stopped_evacuation::{
+    ExpiredUpgradeReservation, ExpiredUpgradeReservationOutcome, StoppedEvacuationUpgradeGuard,
+};
 use pplx_space_sandbox_store::lost::write_off_lost_sandboxes;
 use pplx_space_sandbox_store::node_local_backup_pending::QueuedBackupCandidate;
 use pplx_space_sandbox_store::stopped_evacuations::{LongestStall, StoppedEvacuationRow};
@@ -52,7 +61,7 @@ use pplx_space_snapshot_store::lost::{self as snapshot_lost, FailedUpload};
 
 use pplx_space_api::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_node_api_client::NodeApiClient;
-use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor};
 use sqlx::PgPool;
 
 use pplx_space_sandbox_residency::{
@@ -1137,6 +1146,9 @@ pub struct SubstrateSink {
     /// releases a node's copy only while it's on.
     replace_stopped_evacuations: bool,
     fail_gone_node_stopped_residents: bool,
+    /// Stay-stopped runtime upgrades holding up stopped evacuations, bounded by
+    /// [`MAX_STOPPED_UPGRADE_WAITS`], [`LIVE_UPGRADE_DEFER_TTL`], and [`REFUSED_UPGRADE_ABANDON_IDLE_TTL`].
+    stopped_upgrade_waits: std::sync::Mutex<StoppedUpgradeWaits>,
 }
 
 enum SubstrateSinkBackend {
@@ -1174,6 +1186,26 @@ struct TestStoppedPath {
     /// the teardown's pod delete and its node release. `None` models no such
     /// writer.
     before_release: Option<sandbox_store::action_stamp::ActionStamp>,
+    /// The pod an unfinished stay-stopped runtime upgrade left, if any.
+    upgrade_pod: std::sync::Mutex<TestUpgradePod>,
+    /// The publishes and upgrade-pod steps, in the order they ran.
+    events: std::sync::Mutex<Vec<&'static str>>,
+    /// The sandboxes step 0a asked to settle an expired stay-stopped upgrade
+    /// for, in order.
+    settled: std::sync::Mutex<Vec<SandboxId>>,
+    /// Fault scripted once the upgrade pod is gone (`0` none, `1` permanent
+    /// refusal, `2` one in-flight timeout/error, `3` one pre-dispatch error).
+    abandon_fault: std::sync::atomic::AtomicU8,
+    /// When true, re-drain the node right after `stopped_evacuation_state` runs.
+    redrain_after_state_read: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestUpgradePod {
+    Absent,
+    Running,
+    Terminating,
 }
 
 type SuspendExecutionResult = Result<Option<PublishedLocalArtifact>, SubstrateError>;
@@ -1274,6 +1306,8 @@ struct StoppedEvacuationState {
     /// is ordinary drift that resolves itself. Reporting the second as the first
     /// sends a responder to clear a pin on a sandbox that is fine.
     marked: bool,
+    /// Resident on a force-draining node (`claim_holds` without the marker).
+    resident: bool,
 }
 
 /// The longest-waiting stopped evacuation, with enough identity to act on.
@@ -1373,6 +1407,163 @@ pub enum StoppedEvacuationOutcome {
     UnattributableArtifact {
         local_artifact_id: Option<LocalArtifactId>,
     },
+    /// The node refused (`FailedPrecondition`) to abandon an unfinished
+    /// stay-stopped runtime upgrade's operation, so the sandbox stays `stopped`
+    /// on `active_node_id` holding the drain until an operator acts; cached up
+    /// to [`REFUSED_UPGRADE_ABANDON_IDLE_TTL`] and [`MAX_STOPPED_UPGRADE_WAITS`].
+    UpgradeAbandonRefused {
+        operation_id: uuid::Uuid,
+        reason: String,
+        newly_refused: bool,
+    },
+}
+
+const MAX_STOPPED_UPGRADE_WAITS: usize = 1024;
+const LIVE_UPGRADE_DEFER_TTL: Duration =
+    pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL;
+const REFUSED_UPGRADE_ABANDON_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Default)]
+struct StoppedUpgradeWaits {
+    entries: HashMap<SandboxId, StoppedUpgradeWait>,
+    cursors: HashMap<NodeId, (SandboxId, Instant)>,
+}
+
+#[derive(Debug, Clone)]
+enum StoppedUpgradeWait {
+    LiveLease(Instant),
+    Settling(i64, SandboxActivationAttemptId, uuid::Uuid, Instant),
+    AbandonRefused(uuid::Uuid, String, Instant),
+}
+
+impl StoppedUpgradeWait {
+    fn last_seen_at(&self) -> Instant {
+        match *self {
+            Self::LiveLease(at) | Self::Settling(_, _, _, at) | Self::AbandonRefused(_, _, at) => {
+                at
+            }
+        }
+    }
+
+    fn ttl(&self) -> Duration {
+        match self {
+            Self::LiveLease(_) | Self::Settling(..) => LIVE_UPGRADE_DEFER_TTL,
+            Self::AbandonRefused(..) => REFUSED_UPGRADE_ABANDON_IDLE_TTL,
+        }
+    }
+}
+
+impl StoppedUpgradeWaits {
+    pub(super) fn evict_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.last_seen_at()) < e.ttl());
+        self.cursors.retain(|_, (_, seen)| {
+            now.saturating_duration_since(*seen) < REFUSED_UPGRADE_ABANDON_IDLE_TTL
+        });
+    }
+
+    fn advance_cursor(&mut self, node_id: NodeId, sandbox_id: SandboxId, now: Instant) {
+        self.evict_expired(now);
+        if !self.cursors.contains_key(&node_id)
+            && self.cursors.len() >= MAX_STOPPED_UPGRADE_WAITS
+            && let Some((&evict, _)) = self.cursors.iter().min_by_key(|(_, (_, seen))| *seen)
+        {
+            self.cursors.remove(&evict);
+        }
+        self.cursors.insert(node_id, (sandbox_id, now));
+    }
+
+    fn insert(&mut self, node_id: NodeId, sandbox_id: SandboxId, wait: StoppedUpgradeWait) {
+        let now = wait.last_seen_at();
+        self.advance_cursor(node_id, sandbox_id, now);
+        if !self.entries.contains_key(&sandbox_id)
+            && self.entries.len() >= MAX_STOPPED_UPGRADE_WAITS
+            && let Some((&evict_id, _)) = self.entries.iter().min_by_key(|(_, e)| {
+                (
+                    matches!(e, StoppedUpgradeWait::AbandonRefused(..)),
+                    e.last_seen_at(),
+                )
+            })
+        {
+            self.entries.remove(&evict_id);
+        }
+        self.entries.insert(sandbox_id, wait);
+    }
+
+    fn settling_at(
+        &mut self,
+        sandbox_id: SandboxId,
+        leftover: &LeftoverStoppedUpgrade,
+        now: Instant,
+    ) -> Option<SandboxActivationAttemptId> {
+        match self.entries.get_mut(&sandbox_id)? {
+            StoppedUpgradeWait::Settling(g, attempt_id, op, seen)
+                if *g == leftover.generation
+                    && *attempt_id == leftover.activation_attempt_id
+                    && *op == leftover.operation_id
+                    && now.saturating_duration_since(*seen) < LIVE_UPGRADE_DEFER_TTL =>
+            {
+                *seen = now;
+                Some(*attempt_id)
+            }
+            _ => None,
+        }
+    }
+
+    fn refused_at(
+        &mut self,
+        node_id: NodeId,
+        sandbox_id: SandboxId,
+        operation_id: uuid::Uuid,
+        now: Instant,
+    ) -> Option<StoppedEvacuationOutcome> {
+        let reason = match self.entries.get_mut(&sandbox_id)? {
+            StoppedUpgradeWait::AbandonRefused(op, reason, seen)
+                if *op == operation_id
+                    && now.saturating_duration_since(*seen) < REFUSED_UPGRADE_ABANDON_IDLE_TTL =>
+            {
+                *seen = now;
+                reason.clone()
+            }
+            _ => {
+                self.entries.remove(&sandbox_id);
+                return None;
+            }
+        };
+        self.advance_cursor(node_id, sandbox_id, now);
+        Some(StoppedEvacuationOutcome::UpgradeAbandonRefused {
+            operation_id,
+            reason,
+            newly_refused: false,
+        })
+    }
+
+    fn deprioritize(
+        &mut self,
+        node_id: NodeId,
+        candidates: &mut [(SandboxId, SandboxLifecycle)],
+        now: Instant,
+    ) {
+        self.evict_expired(now);
+        if self.entries.is_empty() && !self.cursors.contains_key(&node_id) {
+            return;
+        }
+        candidates.sort_by_key(|&(_, lc)| lc == SandboxLifecycle::Stopped);
+        let first_stopped = candidates.partition_point(|&(_, lc)| lc != SandboxLifecycle::Stopped);
+        let Some(stopped) = candidates.get_mut(first_stopped..).filter(|s| s.len() > 1) else {
+            return;
+        };
+        if let Some(&(cursor_id, _)) = self.cursors.get(&node_id)
+            && let Some(pos) = stopped.iter().position(|(id, _)| *id == cursor_id)
+        {
+            stopped.rotate_left((pos + 1) % stopped.len());
+        }
+        stopped.sort_by_key(|&(id, _)| match self.entries.get(&id) {
+            Some(StoppedUpgradeWait::LiveLease(at)) => (1u8, Some(*at)),
+            Some(StoppedUpgradeWait::AbandonRefused(..)) => (2, None),
+            None | Some(StoppedUpgradeWait::Settling(..)) => (0, None),
+        });
+    }
 }
 
 /// Outcome of attempting the cohort restore for an evacuated sandbox.
@@ -1505,6 +1696,7 @@ impl SubstrateSink {
             evacuate_stopped_residents,
             replace_stopped_evacuations,
             fail_gone_node_stopped_residents: false,
+            stopped_upgrade_waits: std::sync::Mutex::new(StoppedUpgradeWaits::default()),
         }
     }
 
@@ -1531,6 +1723,7 @@ impl SubstrateSink {
             evacuate_stopped_residents: true,
             replace_stopped_evacuations: true,
             fail_gone_node_stopped_residents: false,
+            stopped_upgrade_waits: std::sync::Mutex::new(StoppedUpgradeWaits::default()),
         }
     }
 
@@ -1548,6 +1741,11 @@ impl SubstrateSink {
                 teardown_node_artifact: None,
                 teardowns: std::sync::Mutex::new(Vec::new()),
                 before_release: None,
+                upgrade_pod: std::sync::Mutex::new(TestUpgradePod::Absent),
+                events: std::sync::Mutex::new(Vec::new()),
+                settled: std::sync::Mutex::new(Vec::new()),
+                abandon_fault: std::sync::atomic::AtomicU8::new(0),
+                redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
             })),
             promotion_node_api_clients: tokio::sync::Mutex::new(HashMap::new()),
             restore_listener: tokio::sync::Mutex::new(None),
@@ -1556,6 +1754,7 @@ impl SubstrateSink {
             evacuate_stopped_residents: true,
             replace_stopped_evacuations: true,
             fail_gone_node_stopped_residents: false,
+            stopped_upgrade_waits: std::sync::Mutex::new(StoppedUpgradeWaits::default()),
         }
     }
 
@@ -1604,6 +1803,11 @@ impl SubstrateSink {
             teardown_node_artifact,
             teardowns: std::sync::Mutex::new(Vec::new()),
             before_release: None,
+            upgrade_pod: std::sync::Mutex::new(TestUpgradePod::Absent),
+            events: std::sync::Mutex::new(Vec::new()),
+            settled: std::sync::Mutex::new(Vec::new()),
+            abandon_fault: std::sync::atomic::AtomicU8::new(0),
+            redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
         }));
         sink
     }
@@ -1625,8 +1829,21 @@ impl SubstrateSink {
             teardown_node_artifact: None,
             teardowns: std::sync::Mutex::new(Vec::new()),
             before_release: Some(before_release),
+            upgrade_pod: std::sync::Mutex::new(TestUpgradePod::Absent),
+            events: std::sync::Mutex::new(Vec::new()),
+            settled: std::sync::Mutex::new(Vec::new()),
+            abandon_fault: std::sync::atomic::AtomicU8::new(0),
+            redrain_after_state_read: std::sync::atomic::AtomicBool::new(false),
         }));
         sink
+    }
+
+    #[cfg(test)]
+    fn stopped_path(&self) -> &TestStoppedPath {
+        match &self.substrate {
+            SubstrateSinkBackend::StoppedPath(fake) => fake,
+            _ => panic!("stopped_path requires stopped-path backend"),
+        }
     }
 
     /// A node that reports the sandbox present, stopped and pinless.
@@ -1799,6 +2016,10 @@ impl SubstrateSink {
                 .publish_calls
                 .lock()
                 .expect("stopped-path publish counter poisoned") += 1;
+            fake.events
+                .lock()
+                .expect("stopped-path events poisoned")
+                .push("publish");
             return (fake.publish)(sandbox_id);
         }
         let node = node_api_row(&self.pool, source_node_id)
@@ -1998,6 +2219,345 @@ impl SubstrateSink {
         )
     }
 
+    /// Lock `sandbox_id` and reserve `leftover`'s ended upgrade claim while `guard` holds.
+    async fn reserve_expired_stopped_upgrade(
+        &self,
+        sandbox_id: SandboxId,
+        source_node_id: NodeId,
+        guard: StoppedEvacuationUpgradeGuard,
+        leftover: &LeftoverStoppedUpgrade,
+        reserved: SandboxActivationAttemptId,
+    ) -> Result<ExpiredUpgradeReservationOutcome, EvacuateError> {
+        let lookup = |err: DbError| EvacuateError::Lookup(err.to_string());
+        let db = Db::from(self.pool.clone());
+        let mut tx = db.begin().await.map_err(lookup)?;
+        if sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
+            .await
+            .map_err(lookup)?
+            .is_none()
+        {
+            return Ok(ExpiredUpgradeReservationOutcome::GuardLost);
+        }
+        let lease_ttl = PositiveDuration::new_panic(LIVE_UPGRADE_DEFER_TTL);
+        let outcome = sandbox_store::k8s_executions::stopped_evacuation::reserve_expired_upgrade(
+            &mut tx,
+            ExpiredUpgradeReservation {
+                sandbox_id,
+                source_node_id,
+                guard,
+                generation: leftover.generation,
+                expired: leftover.activation_attempt_id,
+                reserved,
+                lease_ttl,
+            },
+        )
+        .await
+        .map_err(lookup)?;
+        tx.commit().await.map_err(lookup)?;
+        Ok(outcome)
+    }
+
+    /// Best-effort end of `reserved`'s temporary lease, keeping the upgrade record.
+    async fn release_expired_upgrade_reservation(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        reserved: SandboxActivationAttemptId,
+    ) {
+        if let Err(error) =
+            sandbox_store::k8s_executions::stopped_runtime_upgrade::expire_attempt_keeping_record(
+                &Db::from(self.pool.clone()),
+                sandbox_id,
+                generation,
+                reserved,
+            )
+            .await
+        {
+            tracing::warn!(%sandbox_id, generation, %reserved, %error, "failed to end temporary upgrade reservation");
+        }
+    }
+
+    async fn remove_leftover_stopped_upgrade_pod(
+        &self,
+        sandbox_id: SandboxId,
+        source_node_id: NodeId,
+    ) -> Result<Option<StoppedEvacuationOutcome>, EvacuateError> {
+        let guard = StoppedEvacuationUpgradeGuard::UnderClaim;
+        self.drive_leftover_stopped_upgrade(sandbox_id, source_node_id, guard)
+            .await
+    }
+
+    async fn settle_expired_stopped_upgrade(
+        &self,
+        sandbox_id: SandboxId,
+        source_node_id: NodeId,
+    ) -> Result<Option<StoppedEvacuationOutcome>, EvacuateError> {
+        if !self.evacuate_stopped_residents {
+            return Ok(None);
+        }
+        let guard = StoppedEvacuationUpgradeGuard::BeforeClaim {
+            allow_new_claims: self.evacuate_stopped_residents,
+        };
+        self.drive_leftover_stopped_upgrade(sandbox_id, source_node_id, guard)
+            .await
+    }
+
+    fn upgrade_waits(&self) -> std::sync::MutexGuard<'_, StoppedUpgradeWaits> {
+        self.stopped_upgrade_waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn drive_leftover_stopped_upgrade(
+        &self,
+        sandbox_id: SandboxId,
+        source_node_id: NodeId,
+        guard: StoppedEvacuationUpgradeGuard,
+    ) -> Result<Option<StoppedEvacuationOutcome>, EvacuateError> {
+        let under_claim = matches!(guard, StoppedEvacuationUpgradeGuard::UnderClaim);
+        let Some(leftover) = leftover_stopped_upgrade(&Db::from(self.pool.clone()), sandbox_id)
+            .await
+            .map_err(|err| EvacuateError::Lookup(err.to_string()))?
+        else {
+            self.upgrade_waits().entries.remove(&sandbox_id);
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let deferred = |reason| Ok(Some(StoppedEvacuationOutcome::Deferred { reason }));
+        let (reserved, reused_settling) = if leftover.lease_live {
+            if let Some(reserved) = self.upgrade_waits().settling_at(sandbox_id, &leftover, now) {
+                (reserved, true)
+            } else {
+                self.upgrade_waits().insert(
+                    source_node_id,
+                    sandbox_id,
+                    StoppedUpgradeWait::LiveLease(now),
+                );
+                let next = if under_claim {
+                    "mints its backup"
+                } else {
+                    "opens"
+                };
+                return deferred(format!(
+                    "a runtime upgrade of stopped sandbox {sandbox_id} holds a live lease on \
+                     its execution; the evacuation {next} once it ends"
+                ));
+            }
+        } else {
+            if let Some(refused) = self.upgrade_waits().refused_at(
+                source_node_id,
+                sandbox_id,
+                leftover.operation_id,
+                now,
+            ) {
+                return Ok(Some(refused));
+            }
+            let reserved = SandboxActivationAttemptId::new();
+            match self
+                .reserve_expired_stopped_upgrade(
+                    sandbox_id,
+                    source_node_id,
+                    guard,
+                    &leftover,
+                    reserved,
+                )
+                .await?
+            {
+                ExpiredUpgradeReservationOutcome::GuardLost => {
+                    return deferred(format!(
+                        "stopped sandbox {sandbox_id} lost its forced-drain eligibility on \
+                         node {source_node_id} before settling its leftover upgrade"
+                    ));
+                }
+                ExpiredUpgradeReservationOutcome::ClaimMoved => {
+                    return deferred(format!(
+                        "a runtime upgrade of stopped sandbox {sandbox_id} changed its \
+                         execution claim; the evacuation checks again on the next tick"
+                    ));
+                }
+                ExpiredUpgradeReservationOutcome::Reserved => (reserved, false),
+            }
+        };
+        #[cfg(test)]
+        if !under_claim && let SubstrateSinkBackend::StoppedPath(fake) = &self.substrate {
+            fake.settled
+                .lock()
+                .expect("stopped-path settles poisoned")
+                .push(sandbox_id);
+        }
+        let reserved_leftover = LeftoverStoppedUpgrade {
+            activation_attempt_id: reserved,
+            lease_live: true,
+            ..leftover
+        };
+        let removal = self
+            .remove_leftover_upgrade_pod_for_drain(
+                sandbox_id,
+                Some((source_node_id, guard)),
+                &reserved_leftover,
+            )
+            .await;
+        let settled_at = Instant::now();
+        // Keep the DB lease on in-flight failures and when a reused Settling reservation
+        // returns Skipped or a retryable error so a prior timed-out RPC finishes before retry takeover.
+        let keep_in_flight = matches!(
+            removal,
+            LeftoverPodRemoval::Failed {
+                in_flight: true,
+                ..
+            }
+        ) || (reused_settling
+            && (matches!(removal, LeftoverPodRemoval::Skipped)
+                || matches!(
+                    removal,
+                    LeftoverPodRemoval::Failed { ref error, .. }
+                        if !matches!(error, SubstrateError::FailedPrecondition { .. })
+                )));
+        if keep_in_flight {
+            self.upgrade_waits().insert(
+                source_node_id,
+                sandbox_id,
+                StoppedUpgradeWait::Settling(
+                    reserved_leftover.generation,
+                    reserved,
+                    reserved_leftover.operation_id,
+                    settled_at,
+                ),
+            );
+        } else {
+            self.upgrade_waits().entries.remove(&sandbox_id);
+            self.release_expired_upgrade_reservation(
+                sandbox_id,
+                reserved_leftover.generation,
+                reserved,
+            )
+            .await;
+        }
+        match removal {
+            LeftoverPodRemoval::Gone => Ok(None),
+            LeftoverPodRemoval::PodDeleting | LeftoverPodRemoval::Skipped => {
+                self.upgrade_waits()
+                    .advance_cursor(source_node_id, sandbox_id, settled_at);
+                deferred(if under_claim {
+                    format!(
+                        "stopped sandbox {sandbox_id}'s unfinished runtime upgrade left pod {}, \
+                     which is being deleted; the evacuation mints its backup once it's gone",
+                        reserved_leftover.pod_name
+                    )
+                } else {
+                    format!(
+                        "stopped sandbox {sandbox_id}'s expired runtime upgrade is being \
+                     settled on its node; the evacuation checks the node once it has"
+                    )
+                })
+            }
+            LeftoverPodRemoval::Failed {
+                error: SubstrateError::FailedPrecondition { message },
+                ..
+            } => {
+                self.upgrade_waits().insert(
+                    source_node_id,
+                    sandbox_id,
+                    StoppedUpgradeWait::AbandonRefused(
+                        reserved_leftover.operation_id,
+                        message.clone(),
+                        settled_at,
+                    ),
+                );
+                Ok(Some(StoppedEvacuationOutcome::UpgradeAbandonRefused {
+                    operation_id: reserved_leftover.operation_id,
+                    reason: message,
+                    newly_refused: true,
+                }))
+            }
+            LeftoverPodRemoval::Failed { error, .. } => {
+                self.upgrade_waits()
+                    .advance_cursor(source_node_id, sandbox_id, settled_at);
+                Err(EvacuateError::LocalTeardown(error.to_string()))
+            }
+        }
+    }
+
+    async fn remove_leftover_upgrade_pod_for_drain(
+        &self,
+        sandbox_id: SandboxId,
+        drain_guard: Option<(NodeId, StoppedEvacuationUpgradeGuard)>,
+        leftover: &LeftoverStoppedUpgrade,
+    ) -> LeftoverPodRemoval {
+        #[cfg(test)]
+        if let SubstrateSinkBackend::StoppedPath(fake) = &self.substrate {
+            if leftover.lease_live {
+                match refresh_stopped_upgrade_reservation(
+                    &Db::from(self.pool.clone()),
+                    sandbox_id,
+                    drain_guard,
+                    leftover,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return LeftoverPodRemoval::Skipped,
+                    Err(error) => {
+                        return LeftoverPodRemoval::Failed {
+                            error,
+                            in_flight: false,
+                        };
+                    }
+                }
+            }
+            let mut pod = fake.upgrade_pod.lock().expect("upgrade pod poisoned");
+            let mut events = fake.events.lock().expect("events poisoned");
+            let gone = match *pod {
+                TestUpgradePod::Absent => true,
+                TestUpgradePod::Running => {
+                    events.push("del_pod");
+                    *pod = TestUpgradePod::Terminating;
+                    false
+                }
+                TestUpgradePod::Terminating => {
+                    events.push("pod_gone");
+                    *pod = TestUpgradePod::Absent;
+                    true
+                }
+            };
+            if !gone {
+                return LeftoverPodRemoval::PodDeleting;
+            }
+            let ord = std::sync::atomic::Ordering::SeqCst;
+            if fake.abandon_fault.load(ord) == 1 {
+                events.push("refused");
+                let message = format!("upgrade {} refused abandon", leftover.operation_id);
+                return LeftoverPodRemoval::Failed {
+                    error: SubstrateError::FailedPrecondition { message },
+                    in_flight: false,
+                };
+            }
+            return match fake.abandon_fault.swap(0, ord) {
+                2 => {
+                    events.push("abandon_timeout");
+                    let message = format!("upgrade {} timed out abandoning", leftover.operation_id);
+                    LeftoverPodRemoval::Failed {
+                        error: SubstrateError::Unavailable { message },
+                        in_flight: true,
+                    }
+                }
+                3 => {
+                    events.push("lookup_failed");
+                    let message = "node lookup failed before dispatch".into();
+                    LeftoverPodRemoval::Failed {
+                        error: SubstrateError::Unavailable { message },
+                        in_flight: false,
+                    }
+                }
+                _ => LeftoverPodRemoval::Gone,
+            };
+        }
+        self.substrate
+            .kubernetes()
+            .remove_leftover_upgrade_pod_for_drain(sandbox_id, leftover, drain_guard)
+            .await
+    }
+
     /// The teardown's one irreversible call, behind a seam so a test can
     /// observe whether it happened at all. Production has exactly one arm.
     /// `Ok(true)` when the sandbox's pods are gone and `source_node_id` is
@@ -2005,6 +2565,10 @@ impl SubstrateSink {
     ///
     /// * An active execution newer than the stop exists, or a `start` holds a
     ///   live activation attempt on the pre-stop one. Nothing was torn down.
+    ///   The one exception is an unfinished stay-stopped runtime upgrade's
+    ///   execution whose lease has ended: it postdates the stop, and it's
+    ///   retired with the pre-stop one
+    ///   (`retire_executions_predating_current_stop`).
     /// * The release refused after the pre-stop execution was retired and its
     ///   pods deleted: the row lost its evacuation marker or its durable disk
     ///   artifact, gained an active execution, left `source_node_id`, or was
@@ -2324,6 +2888,7 @@ impl SubstrateSink {
                  current_local_artifact_id: pinned_artifact,
                  marked,
                  upload_in_flight,
+                 resident,
              }| {
                 StoppedEvacuationState {
                     claim_holds,
@@ -2331,6 +2896,7 @@ impl SubstrateSink {
                     upload_in_flight,
                     bytes_durable,
                     pinned_artifact,
+                    resident,
                 }
             },
         ))
@@ -2772,6 +3338,8 @@ impl NodeDrainSink for SubstrateSink {
             }
             out.push((id, lifecycle));
         }
+        self.upgrade_waits()
+            .deprioritize(node_id, &mut out, Instant::now());
         Ok(out)
     }
 
@@ -3964,13 +4532,38 @@ impl NodeDrainSink for SubstrateSink {
 
         // 0. Read the row once, and let it decide which of the steps below are
         //    needed. On the tick that finishes the evacuation it is followed only
-        //    by the node re-check and the teardown; on every tick in between it
-        //    is the only query at all. See `stopped_evacuation_state` for why re-running
+        //    by the leftover-upgrade read, the node re-check and the teardown. A
+        //    tick that may open a fresh evacuation reads the leftover upgrade
+        //    first too (0a). See `stopped_evacuation_state` for why re-running
         //    the idempotent writes instead is not free.
         let state = self
             .stopped_evacuation_state(sandbox_id, source_node_id)
             .await?;
+        #[cfg(test)]
+        if let SubstrateSinkBackend::StoppedPath(fake) = &self.substrate
+            && fake
+                .redrain_after_state_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            sqlx::query(sql!(
+                "UPDATE nodes SET drain_phase = 'draining', drain_mode = 'forced' WHERE id = $1"
+            ))
+            .bind(source_node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| EvacuateError::Lookup(err.to_string()))?;
+        }
+        if !state.resident && !state.claim_holds {
+            self.upgrade_waits().entries.remove(&sandbox_id);
+        }
         if state.claim_holds && state.bytes_durable {
+            // Wait out any leftover upgrade pod before teardown retires its execution.
+            if let Some(waiting) = self
+                .remove_leftover_stopped_upgrade_pod(sandbox_id, source_node_id)
+                .await?
+            {
+                return Ok(waiting);
+            }
             return self
                 .tear_down_stopped_local_copy(
                     sandbox_id,
@@ -4009,7 +4602,15 @@ impl NodeDrainSink for SubstrateSink {
         // Set only when the cluster row already pins an artifact this
         // evacuation can take as describing the rootfs: see 0d.
         let mut reused_durable_artifact: Option<LocalArtifactId> = None;
-        if !state.claim_holds && !state.marked {
+        if !state.claim_holds && !state.marked && !state.resident {
+            return Ok(StoppedEvacuationOutcome::Deferred {
+                reason: format!(
+                    "stopped sandbox {sandbox_id} is no longer an eligible resident on \
+                     draining node {source_node_id}"
+                ),
+            });
+        }
+        if !state.claim_holds && !state.marked && self.evacuate_stopped_residents {
             // 0b. The cluster row's own pin. `claim_stopped_evacuation` enforces
             //     this too — it is the atomic guard — but repeating it here is
             //     what makes the refusal *reportable*: the claim's `UPDATE`
@@ -4025,6 +4626,17 @@ impl NodeDrainSink for SubstrateSink {
                 return Ok(StoppedEvacuationOutcome::UnattributableArtifact {
                     local_artifact_id: Some(pinned),
                 });
+            }
+
+            // 0a. Settle any unfinished stay-stopped upgrade after 0b's cluster-pin
+            //     refusal (`record_stopped_runtime_upgrade_in` clears any cluster pin
+            //     when recording an upgrade) and before 0c probes the node, so an
+            //     unsettled boot or pre-upgrade node pin doesn't stall or misclassify.
+            if let Some(waiting) = self
+                .settle_expired_stopped_upgrade(sandbox_id, source_node_id)
+                .await?
+            {
+                return Ok(waiting);
             }
 
             // 0c. The *node's* pin, which is the one that decides whether the
@@ -4159,11 +4771,14 @@ impl NodeDrainSink for SubstrateSink {
         // sandbox whose disk is published and whose local copy is not yet gone.
         //    Skipped entirely when the read above already proved every conjunct
         //    of it: re-claiming would write the marker it just read.
+        //    The claim takes the sandbox row's lock, under which a stay-stopped
+        //    runtime upgrade's claim and takeover read the marker this sets, and
+        //    refuses while such an upgrade holds a live lease: see 1c.
         let claim = if state.claim_holds {
             StoppedEvacuationClaim::Resumed
         } else {
-            claim_stopped_evacuation(
-                &self.pool,
+            match open_stopped_evacuation(
+                &Db::from(self.pool.clone()),
                 sandbox_id,
                 source_node_id,
                 self.evacuate_stopped_residents,
@@ -4172,7 +4787,22 @@ impl NodeDrainSink for SubstrateSink {
             .await
             .map_err(|err| {
                 EvacuateError::Lookup(format!("stopped evacuation claim query failed: {err}"))
-            })?
+            })? {
+                StoppedEvacuationOpening::Claimed(claim) => claim,
+                StoppedEvacuationOpening::UpgradeInFlight => {
+                    self.upgrade_waits().insert(
+                        source_node_id,
+                        sandbox_id,
+                        StoppedUpgradeWait::LiveLease(Instant::now()),
+                    );
+                    return Ok(StoppedEvacuationOutcome::Deferred {
+                        reason: format!(
+                            "a runtime upgrade of stopped sandbox {sandbox_id} holds a live \
+                             lease on its execution; the evacuation opens once it ends"
+                        ),
+                    });
+                }
+            }
         };
         if !claim.holds() {
             emit_node_drain_event(
@@ -4260,6 +4890,15 @@ impl NodeDrainSink for SubstrateSink {
             });
         }
 
+        // 1c. Under an open claim, settle any leftover stay-stopped upgrade pod
+        //     before minting so a late upgrade boot can't drop the node's pin.
+        if let Some(waiting) = self
+            .remove_leftover_stopped_upgrade_pod(sandbox_id, source_node_id)
+            .await?
+        {
+            return Ok(waiting);
+        }
+
         // A pin 0d took is already this row's and already durable, so
         // there's nothing to publish and nothing to record: straight to the
         // durability re-read and the teardown.
@@ -4274,20 +4913,6 @@ impl NodeDrainSink for SubstrateSink {
                 .enqueue_stopped_disk_backup(sandbox_id, source_node_id)
                 .await?;
             let local_artifact_id = published.artifact.id;
-            // Only on the tick that opened the evacuation. Every later tick
-            // re-issues the same request against the same artifact — sbx-mgr joins
-            // the in-flight attempt rather than starting one — so a per-tick event
-            // would report a queue that was only ever entered once.
-            if claim == StoppedEvacuationClaim::Claimed {
-                emit_node_drain_event(
-                    sandbox_id,
-                    SandboxEventType::ArtifactBackupQueued,
-                    "node_drain_stopped_evacuation",
-                    SandboxEventDetails::default()
-                        .with_from_state(SandboxLifecycle::Stopped.as_str())
-                        .source_node_id(node_label.clone()),
-                );
-            }
 
             // 3. Mirror the pin into the cluster row — only when the node handed
             //    back an identity the row does not already carry. A miss means the
@@ -4330,6 +4955,22 @@ impl NodeDrainSink for SubstrateSink {
                          disk artifact pin could be recorded"
                     ),
                 });
+            }
+            // Emit once, on the tick that first records the published artifact on
+            // the row — whether that tick opened the claim or resumed one whose
+            // step 1c deferred while a leftover upgrade settled. Later ticks that
+            // re-issue against the same artifact return before `recorded` above,
+            // and checking `pinned_artifact` also suppresses a duplicate after an
+            // undrain/re-drain race during the initial state read.
+            if state.pinned_artifact != Some(local_artifact_id) {
+                emit_node_drain_event(
+                    sandbox_id,
+                    SandboxEventType::ArtifactBackupQueued,
+                    "node_drain_stopped_evacuation",
+                    SandboxEventDetails::default()
+                        .with_from_state(SandboxLifecycle::Stopped.as_str())
+                        .source_node_id(node_label.clone()),
+                );
             }
             local_artifact_id
         };
@@ -5136,6 +5777,12 @@ mod node_holds_agreement_tests;
 /// destroying the user's rootfs, and the re-placement sweep's second arm.
 #[cfg(test)]
 mod stopped_evacuation_tests;
+
+/// Coverage for evacuating a stopped sandbox whose stay-stopped runtime
+/// upgrade didn't finish: the evacuation waits out a live lease, takes an
+/// ended one over, and mints only once the upgrade's pod is gone.
+#[cfg(test)]
+mod stopped_evacuation_upgrade_tests;
 
 /// Coverage for the node's capture-order evidence: which node pins a fresh
 /// stopped evacuation may open on, and which the teardown still refuses.

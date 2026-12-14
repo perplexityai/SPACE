@@ -1,8 +1,5 @@
-'use client';
-
 import { Suspense, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
-import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { Link, useLocation, useParams, useSearchParams } from 'wouter';
 import { Button, Popconfirm, Result, Space, Spin, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { ArrowLeftOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
 import { adminApi } from '@/lib/api';
@@ -67,14 +64,13 @@ export default function TemplateDetailRoute() {
 function TemplateDetailPage() {
   // Template names are URL-safe (`[A-Za-z0-9._-]`), so the segment is the name.
   const { name } = useParams<{ name: string }>();
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
+  const [pathname, setLocation] = useLocation();
+  const [searchParams] = useSearchParams();
   const data = useTemplatesData({ viewKey: `dashboard:templates:${name}`, templateName: name });
   // A delete waits for its operation; by then the operator may have left.
   const actions = useTemplateActions(data, {
     onTemplateDeleted: () => {
-      if (window.location.pathname === pathname) router.push('/dashboard/templates');
+      if (window.location.pathname === pathname) setLocation('/dashboard/templates');
     },
   });
   const [view, update] = useUrlView(searchParams, pathname, parseView, viewParams);

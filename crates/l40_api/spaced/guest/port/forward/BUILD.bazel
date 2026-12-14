@@ -1,0 +1,78 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/forward.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_port_forward",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = select({
+        "@platforms//os:linux": [
+            "//crates/l20_domain/spaced/guest/protocol:lib",
+            "//crates/l40_api/spaced/guest/execution:lib",
+            "@crates//:nix-0.31.3",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l20_domain/spaced/guest/protocol:lib",
+            "//crates/l40_api/spaced/guest/execution:lib",
+            "@crates//:nix-0.31.3",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/forward.rs",
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/spaced/guest/protocol:lib": "pplx_space_spaced_guest_protocol",
+        "//crates/l40_api/spaced/guest/execution:lib": "pplx_space_spaced_guest_execution",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_spaced_guest_port_forward",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = select({
+        "@platforms//os:linux": [
+            "//crates/l20_domain/spaced/guest/protocol:lib",
+            "//crates/l40_api/spaced/guest/execution:lib",
+            "@crates//:nix-0.31.3",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l20_domain/spaced/guest/protocol:lib",
+            "//crates/l40_api/spaced/guest/execution:lib",
+            "@crates//:nix-0.31.3",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tokio-util-0.7.19",
+            "@crates//:tonic-0.14.6",
+            "@crates//:tracing-0.1.44",
+        ],
+        "//conditions:default": [],
+    }),
+)

@@ -1,0 +1,68 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+py_binary(
+    name = "input_hash_tool",
+    srcs = ["input_hash.py"],
+    main = "input_hash.py",
+)
+
+# Computes the exact 16-character SHA-256 input hash used by
+# templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
+# executable bit, and format: v1) without requiring git, host tools, or network
+# access. `no-remote` + `no-cache` disables remote execution (REAPI marks remote
+# inputs executable, which alters the hash) and both local and remote action
+# caching (Bazel's action cache keys source files by content digest, not file
+# mode), so this ~30ms action always reflects real POSIX executable bits and
+# invalidates `:guest_kernel_smoke_test`'s remote cache on any chmod-only edit.
+run_binary(
+    name = "input_hash",
+    srcs = ["//:firecracker_kernel"],
+    outs = ["input_hash.txt"],
+    args = [
+        "--output",
+        "$(execpath input_hash.txt)",
+        "$(execpaths //:firecracker_kernel)",
+    ],
+    execution_requirements = {
+        "no-cache": "1",
+        "no-remote": "1",
+    },
+    tool = ":input_hash_tool",
+    visibility = ["//visibility:public"],
+)
+
+# Runs the read-only guest-kernel smoke verification (`ci.sh check`) against the
+# host Docker daemon and verifies parity between Bazel's `:input_hash` and
+# `templates/firecracker/kernel/ci.sh hash`. Excluded from `test:ci` via
+# `-guest-kernel` (no `manual` tag, so `bazel build //...` always checks it).
+# Uses `no-remote-exec` + `no-sandbox` (rather than `local` + `no-remote`) so
+# the host-Docker check stays remote-cacheable in BuildBuddy; `:input_hash` and
+# `//:firecracker_kernel` cover every kernel input so edits always invalidate
+# the cache, while omitting `PATH` from `env_inherit` avoids runner-image drift.
+sh_test(
+    name = "guest_kernel_smoke_test",
+    timeout = "eternal",
+    srcs = ["guest_kernel_smoke_test.sh"],
+    data = [
+        ":input_hash",
+        "//:firecracker_kernel",
+    ],
+    env = {
+        "INPUT_HASH_RLOCATION": "$(rlocationpath :input_hash)",
+    },
+    env_inherit = [
+        "DOCKER_HOST",
+        "HOME",
+        "SPACE_CI_IMAGE_MIRROR",
+        "SPACE_GUEST_KERNEL_CI_REPOSITORY",
+        "SPACE_REPO_ROOT",
+    ],
+    tags = [
+        "guest-kernel",
+        "no-remote-exec",
+        "no-sandbox",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)

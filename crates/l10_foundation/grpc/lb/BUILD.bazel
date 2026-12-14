@@ -1,0 +1,70 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/channel.rs",
+        "src/kubernetes.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/grpc/metrics:lib": "pplx_space_grpc_metrics",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+    },
+    crate_features = [
+        "default",
+        "k8s",
+    ],
+    crate_name = "pplx_space_grpc_lb",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/grpc/metrics:lib",
+        "//crates/l10_foundation/observability:lib",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:k8s-openapi-0.28.0",
+        "@crates//:kube-4.2.1",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/channel.rs",
+        "src/channel/tests.rs",
+        "src/kubernetes.rs",
+        "src/kubernetes/tests.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/grpc/metrics:lib": "pplx_space_grpc_metrics",
+        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
+    },
+    crate_features = [
+        "default",
+        "k8s",
+    ],
+    crate_name = "pplx_space_grpc_lb",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/grpc/metrics:lib",
+        "//crates/l10_foundation/observability:lib",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:http-1.5.0",
+        "@crates//:k8s-openapi-0.28.0",
+        "@crates//:kube-4.2.1",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

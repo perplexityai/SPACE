@@ -656,6 +656,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
                     handoff: ArtifactBackupHandoff::DurableWorker,
                     execution_generation: None,
                     capture_vouched: false,
+                    push_priority: 0,
                 },
             )
             .await;
@@ -837,6 +838,7 @@ async fn an_upload_names_its_capture_generation_only_on_evidence() {
                     handoff: ArtifactBackupHandoff::DurableWorker,
                     execution_generation: sent.map(generation),
                     capture_vouched: vouched,
+                    push_priority: 0,
                 },
             )
             .await;
@@ -917,6 +919,7 @@ fn wire_policy(egress: Egress) -> policy_proto::NetworkPolicyV1 {
                 ],
             }],
             tls_interception_exemptions: Vec::new(),
+            egress_forward_rules: Vec::new(),
         },
     }
 }
@@ -939,6 +942,7 @@ fn stored_policy(egress: Egress) -> NetworkPolicyV1 {
                     RULED_ALLOW_DOMAIN.parse().unwrap(),
                 )],
                 deny: vec![EgressDestinationV1::Cidr(RULED_DENY_CIDR.parse().unwrap())],
+                forward_rules: Vec::new(),
             },
             tls_interception: TlsInterception::On,
             network_credential_rules: vec![NetworkCredentialRuleV1 {

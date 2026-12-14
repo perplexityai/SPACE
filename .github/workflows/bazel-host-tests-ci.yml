@@ -1,0 +1,213 @@
+name: Bazel Host Tests CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazel-host-tests-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
+
+jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
+      run_gateway: ${{ fromJSON(steps.gate.outputs.groups_json).run_gateway }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test
+            run_gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test
+          extra-fail-open-paths: |
+            ci/scripts/with-nocow-test-filesystem.sh
+            ci/scripts/ensure-uv.sh
+
+  gateway-traffic:
+    name: Bazel shadow Gateway traffic
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_gateway != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Non-blocking during the Bazel shadow CI rollout while verifying Gateway
+    # traffic parity on the host runner; remove once Bazel replaces the legacy
+    # CI job.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      - name: Build Gateway traffic binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bep_json="$(mktemp)"
+          trap 'rm -f "${bep_json}"' EXIT
+          # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here so gateway-traffic only builds runtime binaries.
+          bazel build \
+            "${PROFILE_FLAGS[@]}" \
+            --profile=bazel-profiles/gateway-traffic-build.profile.gz \
+            --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --remote_download_outputs=toplevel \
+            --build_event_json_file="${bep_json}" \
+            //bazel:gateway_traffic_bins
+          mapfile -t GATEWAY_TRAFFIC_BINS < <(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' "${bep_json}" | sort -u
+          )
+          if (( ${#GATEWAY_TRAFFIC_BINS[@]} == 0 )); then
+            echo "::error::missing gateway_traffic_bins outputs"
+            exit 1
+          fi
+          mkdir -p gateway-traffic-bins
+          for exe in "${GATEWAY_TRAFFIC_BINS[@]}"; do
+            cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
+          done
+          chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
+      - name: Install Gateway traffic host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
+          echo "$(dirname "${UV_BIN}")" >> "${GITHUB_PATH}"
+          sudo mkdir -p /space
+      - name: Run Gateway traffic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash bazel/gateway_traffic_runner.sh \
+            --gateway "${PWD}/gateway-traffic-bins/space-netgtw-svc" \
+            --control "${PWD}/gateway-traffic-bins/netgtw-traffic-control"
+      - name: Prepare Gateway traffic logs for upload
+        if: failure()
+        shell: bash
+        run: |
+          [[ -d target/gateway-traffic ]] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
+      - name: Upload Gateway traffic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gateway-traffic/run.*/
+            !target/gateway-traffic/run.*/runtime/**
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  privileged-btrfs-rust:
+    name: Bazel shadow privileged btrfs Rust tests
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Non-blocking during the Bazel shadow CI rollout while verifying host-local
+    # btrfs privileged Rust test parity; non-btrfs privileged tests run on
+    # BuildBuddy Firecracker RBE in `.github/workflows/bazel-ci.yml`.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      - name: Install privileged btrfs test host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+          sudo mkdir -p /space
+      - name: Run privileged btrfs Rust tests
+        shell: bash
+        env:
+          SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
+          SPACE_NOCOW_FIXTURE_DIR: /tmp/space-btrfs-nocow
+          SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
+        run: |
+          set -euo pipefail
+          mkdir -p "${SPACE_TEST_DISK_TMPDIR}" bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          runner_user="$(id -un)"
+          runner_path="${PATH}"
+          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here while clearing test:ci's -privileged-btrfs filter so all 9 privileged btrfs tests run.
+          sudo --preserve-env="${preserve_vars}" \
+            bash ci/scripts/with-nocow-test-filesystem.sh \
+            sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
+              env "PATH=${runner_path}" \
+              bazel test \
+                "${PROFILE_FLAGS[@]}" \
+                --profile=bazel-profiles/privileged-btrfs.profile.gz \
+                --config=ci \
+                --config=local \
+                --output_groups=-clippy_checks,-rustfmt_checks \
+                --test_tag_filters= \
+                --local_test_jobs=4 \
+                --run_under=//bazel:run_privileged_test \
+                --test_output=errors \
+                //bazel:privileged_btrfs_rust_tests
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-privileged-btrfs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore

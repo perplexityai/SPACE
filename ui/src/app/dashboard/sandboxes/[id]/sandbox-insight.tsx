@@ -1,10 +1,8 @@
-'use client';
-
 // Cards built from the admin debug route and the operations log: where the
 // sandbox runs and ran, what happened to it, and what it was given.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Card, Descriptions, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import {
   ClusterOutlined,
@@ -125,10 +123,10 @@ function useUserEmails(userIds: string[]): Map<string, string> {
 function nodeLabel(name: string | null, address: string | null, role: string | null) {
   if (!name && !address) return <Text type="secondary">none</Text>;
   return (
-    <Space size={4}>
-      <span>{name || address}</span>
+    <Space size={4} wrap>
+      <span style={{ overflowWrap: 'anywhere' }}>{name || address}</span>
       {role ? <Tag style={{ marginInlineEnd: 0 }}>{role}</Tag> : null}
-      {name && address ? <Text type="secondary">{address}</Text> : null}
+      {name && address ? <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>{address}</Text> : null}
     </Space>
   );
 }

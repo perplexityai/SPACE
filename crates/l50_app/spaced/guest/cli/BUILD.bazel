@@ -1,0 +1,84 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "spaced",
+    srcs = [
+        "src/main.rs",
+        "src/unix.rs",
+        "src/windows.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l40_api/spaced/guest/client:lib": "pplx_space_spaced_guest_client",
+    },
+    crate_name = "spaced",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:windows": [
+            "@crates//:anyhow-1.0.104",
+            "@crates//:windows-service-0.8.1",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "spaced_test",
+    srcs = [
+        "src/main.rs",
+        "src/unix.rs",
+        "src/windows.rs",
+        "src/windows/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l40_api/spaced/guest/client:lib": "pplx_space_spaced_guest_client",
+    },
+    crate_name = "spaced",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:clap-4.6.7",
+    ] + select({
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:macos": [
+            "//crates/l10_foundation/common/cli:lib",
+            "//crates/l10_foundation/durations:lib",
+            "//crates/l40_api/spaced/guest/client:lib",
+            "@crates//:jiff-0.2.37",
+            "@crates//:tokio-1.53.3",
+        ],
+        "@platforms//os:windows": [
+            "@crates//:anyhow-1.0.104",
+            "@crates//:windows-service-0.8.1",
+        ],
+        "//conditions:default": [],
+    }),
+)

@@ -547,7 +547,30 @@ impl EnvironmentMove {
         activation: UpgradeActivation,
         subject: &str,
     ) -> uuid::Uuid {
-        self.named_operation(sandbox_id, activation.as_str(), subject)
+        self.operation_id_at_epoch(sandbox_id, activation, subject, 0)
+    }
+
+    /// [`Self::operation_id`] at `fence_epoch`. Epoch `0` preserves the exact
+    /// pre-fence UUIDv5 derivation; each fence abandonment (`fence_epoch > 0`)
+    /// folds `/fence:{fence_epoch}` into the subject so the next retry mints a
+    /// deterministic fresh operation ID without losing retry idempotence within
+    /// the new epoch.
+    pub fn operation_id_at_epoch(
+        &self,
+        sandbox_id: SandboxId,
+        activation: UpgradeActivation,
+        subject: &str,
+        fence_epoch: u64,
+    ) -> uuid::Uuid {
+        if fence_epoch == 0 {
+            self.named_operation(sandbox_id, activation.as_str(), subject)
+        } else {
+            self.named_operation(
+                sandbox_id,
+                activation.as_str(),
+                &format!("{subject}/fence:{fence_epoch}"),
+            )
+        }
     }
 
     fn named_operation(&self, sandbox_id: SandboxId, label: &str, subject: &str) -> uuid::Uuid {

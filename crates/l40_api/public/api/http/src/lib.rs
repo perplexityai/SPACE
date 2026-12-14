@@ -6,6 +6,7 @@
 mod error;
 mod json;
 pub mod metrics;
+pub mod public_docs;
 mod request_id;
 
 pub use error::{

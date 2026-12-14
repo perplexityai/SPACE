@@ -1,0 +1,11 @@
+filegroup(
+    name = "all_snapshots",
+    srcs = glob(["*.snap"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "runtime_upgrade_snapshots",
+    srcs = glob(["sandbox_pod_restore_runtime_upgrade_*.snap"]),
+    visibility = ["//visibility:public"],
+)

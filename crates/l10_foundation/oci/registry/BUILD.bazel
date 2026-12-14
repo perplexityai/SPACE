@@ -1,0 +1,82 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/client.rs",
+        "src/ecr.rs",
+        "src/ecr_auth.rs",
+        "src/lib.rs",
+        "src/manifest.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
+    },
+    crate_features = [
+        "aws-ecr",
+        "default",
+    ],
+    crate_name = "pplx_space_oci_registry",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/cpu/arch:lib",
+        "@crates//:aws-config-1.12.0",
+        "@crates//:aws-sdk-ecr-1.127.0",
+        "@crates//:oci-spec-0.10.0",
+        "@crates//:reqwest-0.13.5",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/client.rs",
+        "src/ecr.rs",
+        "src/ecr_auth.rs",
+        "src/lib.rs",
+        "src/manifest.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/cpu/arch:lib": "pplx_space_cpu_arch",
+    },
+    crate_features = [
+        "aws-ecr",
+        "default",
+    ],
+    crate_name = "pplx_space_oci_registry",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/cpu/arch:lib",
+        "@crates//:aws-config-1.12.0",
+        "@crates//:aws-sdk-ecr-1.127.0",
+        "@crates//:oci-spec-0.10.0",
+        "@crates//:reqwest-0.13.5",
+        "@crates//:rstest-0.27.0",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+        "@crates//:tracing-0.1.44",
+    ],
+)

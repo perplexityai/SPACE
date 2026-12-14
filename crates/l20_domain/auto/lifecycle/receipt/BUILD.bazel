@@ -1,0 +1,48 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_auto_lifecycle_receipt",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/auto/lifecycle/policy:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_auto_lifecycle_receipt",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/durations:lib",
+        "//crates/l20_domain/auto/lifecycle/policy:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

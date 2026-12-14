@@ -44,6 +44,7 @@ use pplx_space_substrate::fetch_sandbox as fetch_api_sandbox;
 
 use pplx_space_substrate::{
     DbContext, PublishedLocalArtifact, SubstrateError, reject_deleting_current_local_artifact,
+    restore_claim_error,
 };
 
 mod activation_fence;
@@ -70,7 +71,9 @@ mod started_recovery;
 mod stopped_evacuation;
 mod suspend;
 
-pub(super) use activation_fence::{RecordedRuntimeUpgrade, StoppedUpgradeRecord};
+pub(super) use activation_fence::{
+    RecordedRuntimeUpgrade, StoppedRuntimeUpgradeClaim, StoppedUpgradeRecord,
+};
 pub(super) use restore_lease::{
     is_memory_drop_in_progress, memory_drop_in_progress, memory_dropped_restore_pending,
 };

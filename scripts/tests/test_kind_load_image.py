@@ -5,10 +5,12 @@ answers come from an in-memory store of tags and images.
 """
 
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
 import sys
+import tarfile
 
 import pytest
 
@@ -124,3 +126,89 @@ def test_a_build_tag_replaced_mid_load_does_not_cross_tag(monkeypatch, tmp_path,
         # The first build is gone with its tag: its load fails, deploying nothing.
         assert (first_status, first_ref) == (2, None)
         assert fake.loaded == [second_ref]
+
+
+def _make_tarball(path: pathlib.Path, config_hex: str, repo_tag: str) -> None:
+    manifest = [{"Config": f"{config_hex}.json", "RepoTags": [repo_tag], "Layers": []}]
+    payload = json.dumps(manifest).encode("utf-8")
+    with tarfile.open(path, "w") as tf:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+
+
+def test_tarball_tag_salt_file_changes_deployed_ref(monkeypatch, tmp_path):
+    # Prebuilt space-seed-publish keeps the same tarball across seed rebuilds,
+    # so changing the staged seed generation in --tag-salt-file must produce a
+    # new :tilt-<hash> ref (forcing Tilt to recreate the completed Job), while
+    # an unchanged salt reuses the existing tag without reloading.
+    config_hex = "a" * 64
+    tar_path = tmp_path / "seed-publish.tar"
+    _make_tarball(tar_path, config_hex, "space-seed-publish:local")
+    manifest_path = tmp_path / "tarballs.json"
+    manifest_path.write_text(json.dumps({"space-seed-publish": str(tar_path)}), encoding="utf-8")
+    salt_file = tmp_path / "seed.generation"
+    ref_file = tmp_path / "space-seed-publish.ref"
+
+    node_tags: dict[str, str] = {}
+    imports: list[str] = []
+
+    def fake_run(args, timeout=60):
+        if args[:3] == ["kind", "get", "nodes"]:
+            return NODE + "\n"
+        if args[0] == "kubectl":
+            return json.dumps({"items": [{"metadata": {"name": NODE, "labels": {}}}]})
+        if args[:4] == ["docker", "exec", NODE, "crictl"]:
+            ref = args[-1]
+            if ref in node_tags:
+                return json.dumps({"status": {"id": f"sha256:{node_tags[ref]}"}})
+            raise subprocess.CalledProcessError(1, args, stderr="no such image")
+        if args[:4] == ["docker", "exec", NODE, "ctr"] and "tag" in args:
+            target = args[-1].removeprefix("docker.io/library/")
+            node_tags[target] = config_hex
+            return ""
+        raise AssertionError(f"unexpected command {args}")
+
+    def fake_subprocess_run(args, **_):
+        imports.append(" ".join(args))
+        return subprocess.CompletedProcess(
+            args, 0, stdout="unpacking docker.io/library/space-seed-publish:local (sha256:1234)...done\n"
+        )
+
+    monkeypatch.setattr(loader, "run", fake_run)
+    monkeypatch.setattr(loader.subprocess, "run", fake_subprocess_run)
+    monkeypatch.delenv(loader.PLACEMENT_ENV, raising=False)
+
+    salt_file.write_text("gen-1\n", encoding="utf-8")
+    assert loader.main([
+        "--cluster", CLUSTER, "--image", "space-seed-publish",
+        "--tarball-manifest", str(manifest_path),
+        "--tag-salt-file", str(salt_file),
+        "--ref-file", str(ref_file),
+    ]) == 0
+    ref1 = ref_file.read_text(encoding="utf-8").strip()
+    assert ref1 == loader.content_ref("space-seed-publish", f"sha256:{config_hex}", tag_salt="gen-1")
+    assert len(imports) == 1
+
+    # Unchanged salt: same ref, already present on node, no re-import.
+    assert loader.main([
+        "--cluster", CLUSTER, "--image", "space-seed-publish",
+        "--tarball-manifest", str(manifest_path),
+        "--tag-salt-file", str(salt_file),
+        "--ref-file", str(ref_file),
+    ]) == 0
+    assert ref_file.read_text(encoding="utf-8").strip() == ref1
+    assert len(imports) == 1
+
+    # New staged seed generation: new ref, triggers re-tag/import and Job recreation.
+    salt_file.write_text("gen-2\n", encoding="utf-8")
+    assert loader.main([
+        "--cluster", CLUSTER, "--image", "space-seed-publish",
+        "--tarball-manifest", str(manifest_path),
+        "--tag-salt-file", str(salt_file),
+        "--ref-file", str(ref_file),
+    ]) == 0
+    ref2 = ref_file.read_text(encoding="utf-8").strip()
+    assert ref2 == loader.content_ref("space-seed-publish", f"sha256:{config_hex}", tag_salt="gen-2")
+    assert ref2 != ref1
+    assert len(imports) == 2

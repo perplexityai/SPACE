@@ -1184,64 +1184,84 @@ enum NotDormant {
 /// short of the cutoff, issued, not Kubernetes-managed or without a
 /// `node_k8s` row, each with six of ten targets offline, past the budget and
 /// under the floor, so each holds completion.
-#[tokio::test(flavor = "current_thread")]
-async fn only_unissued_targets_gone_before_the_start_and_unlisted_are_dormant() -> TestResult {
-    for case in [
-        NotDormant::Listed,
-        NotDormant::WentDarkAfterTheStart,
-        NotDormant::ShortOfTheCutoff,
-        NotDormant::Issued,
-        NotDormant::Direct,
-        NotDormant::NoNodeName,
-    ] {
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let pool = &db.pool;
-        adopt(pool, 1, "[]").await?;
-        let mut fates = [Fate::Done; 10];
-        let fate = match case {
-            NotDormant::Issued => Fate::Issued,
-            _ => Fate::Unissued,
-        };
-        fates[4..].fill(fate);
-        let (rollout, leased) = rollout_with(pool, "rolling", &fates).await?;
-        let gone: Vec<NodeId> = leased[4..].iter().map(|target| target.node_id).collect();
-        let offline = match case {
-            NotDormant::WentDarkAfterTheStart => {
-                started_ago(pool, rollout, 86_400.0).await?;
-                700.0
-            }
-            NotDormant::ShortOfTheCutoff => 500.0,
-            _ => LONG_GONE,
-        };
-        for &node in &gone {
-            offline_for(pool, node, offline).await?;
-            if let NotDormant::Direct = case {
-                sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
-                    .bind(node)
-                    .bind(SubstrateKind::Space)
-                    .execute(pool)
-                    .await?;
-            }
+async fn assert_not_dormant(case: NotDormant) -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    adopt(pool, 1, "[]").await?;
+    let mut fates = [Fate::Done; 10];
+    let fate = match case {
+        NotDormant::Issued => Fate::Issued,
+        _ => Fate::Unissued,
+    };
+    fates[4..].fill(fate);
+    let (rollout, leased) = rollout_with(pool, "rolling", &fates).await?;
+    let gone: Vec<NodeId> = leased[4..].iter().map(|target| target.node_id).collect();
+    let offline = match case {
+        NotDormant::WentDarkAfterTheStart => {
+            started_ago(pool, rollout, 86_400.0).await?;
+            700.0
         }
-        let live = match case {
-            NotDormant::Listed => live_but(pool, &[]).await?,
-            _ => live_but(pool, &gone).await?,
-        };
-        if let NotDormant::NoNodeName = case {
-            sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = ANY($1)"))
-                .bind(&gone)
+        NotDormant::ShortOfTheCutoff => 500.0,
+        _ => LONG_GONE,
+    };
+    for &node in &gone {
+        offline_for(pool, node, offline).await?;
+        if let NotDormant::Direct = case {
+            sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
+                .bind(node)
+                .bind(SubstrateKind::Space)
                 .execute(pool)
                 .await?;
         }
-        assert_eq!(
-            completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
-            None,
-            "{case:?}"
-        );
     }
+    let live = match case {
+        NotDormant::Listed => live_but(pool, &[]).await?,
+        _ => live_but(pool, &gone).await?,
+    };
+    if let NotDormant::NoNodeName = case {
+        sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = ANY($1)"))
+            .bind(&gone)
+            .execute(pool)
+            .await?;
+    }
+    assert_eq!(
+        completes_seeing(pool, rollout, Some(CUTOFF), Some(&live)).await?,
+        None,
+        "{case:?}"
+    );
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn listed_targets_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::Listed).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn targets_that_went_dark_after_the_start_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::WentDarkAfterTheStart).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn targets_offline_short_of_the_cutoff_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::ShortOfTheCutoff).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn issued_targets_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::Issued).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_targets_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::Direct).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn targets_without_a_node_name_are_not_dormant() -> TestResult {
+    assert_not_dormant(NotDormant::NoNodeName).await
 }
 
 /// Catches guards that count dormant targets, or skip them as anything but

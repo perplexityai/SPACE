@@ -10,65 +10,52 @@ from space_smoke.registry import Scenario, ScenarioRegistry
 # a conservative default and always participate. Refresh from successful runs'
 # RUN/END timestamps; keep API surfaces separate because their costs differ.
 #
-# Unchanged cases use medians from successful Pull CI runs 42857061959,
-# 42864432253 and 42875733181 (2026-11-10, otel, 16-core runners). Exclude
-# the last run's startup-profile shard: its unrelated scenarios did not use
-# standing controller settings. GC and teardown use 42872494328/42875733181,
-# after their behavior changed; merged inline has one matching fixed-poll
-# observation from the latter run. Do not mix old holds/separate scenarios
-# into those estimates. These are scheduling hints, not latency guarantees.
-# Absent diagnostic/browser cases retain their earlier documented hints.
-# The interrupted suspend's only-copy discard: estimated from three local Kind
-# runs at a 45 s window (69 s), plus about 10 s for the 60 s window (15 s
-# more window, less the slack the post-window wait saves by timing from the
-# quarantine). Replace it with the Main CI median once one exists.
-# The leader-election brownout uses the median of three local Kind runs on a
-# 32-CPU host (otel, 2026-11-19), to be replaced by the CI median once CI has
-# run it.
-# The warm-pool policy's follow of a new release uses the median of three
-# local Kind runs on a 32-CPU host with OTel telemetry (2026-11-28), to be
-# replaced by the CI median once CI has run it.
-# The scenarios merged from several (the native idle-suspend wakes, the
-# btrfs-send restore failures, the inline recovery pair and the encrypted
-# forks) and the trimmed orphaned-restore-pod GC use the median of two Pull
-# CI runs on one tree (2026-11-30), halves rounded up.
+# Routine Kind cases use medians from successful Bazel Kind Matrix CI runs
+# 49187910420, 49190127362, and 49192006346 (2026-12-14, otel, 16-core
+# runners), rounded to the nearest second. These are scheduling hints, not
+# latency guarantees. Kind benches run with SPACE_DRAIN_V2_ENABLED=true by
+# default, so the four `drain_v1=True` scenarios are skipped at runtime (~0s);
+# they use a minimal weight of 1s so they stay distributed across distinct
+# shards without skewing LPT capacity away from active scenarios. Absent
+# diagnostic, browser, and non-routine drain-v2 cases retain their earlier
+# documented hints.
 _DURATION_SECONDS = {
     "ecw": {
-        "ecw.access_idle_reconnect_preserves_workspace": 21,
-        "ecw.background_process_control": 4,
-        "ecw.cold_create_environment": 6,
-        "ecw.command_round_trip": 4,
-        "ecw.domain_access_survives_default_deny": 5,
-        "ecw.filesystem_mutations": 4,
-        "ecw.filesystem_ownership": 4,
+        "ecw.access_idle_reconnect_preserves_workspace": 20,
+        "ecw.background_process_control": 3,
+        "ecw.cold_create_environment": 5,
+        "ecw.command_round_trip": 2,
+        "ecw.domain_access_survives_default_deny": 3,
+        "ecw.filesystem_mutations": 3,
+        "ecw.filesystem_ownership": 3,
         "ecw.filesystem_private_boundary": 4,
-        "ecw.filesystem_read_identity": 4,
-        "ecw.filesystem_watcher": 4,
-        "ecw.fork_idempotency": 8,
-        "ecw.fork_isolation": 12,
+        "ecw.filesystem_read_identity": 2,
+        "ecw.filesystem_watcher": 2,
+        "ecw.fork_idempotency": 6,
+        "ecw.fork_isolation": 8,
         "ecw.guest_mptcp_segments_dropped": 6,
-        "ecw.guest_vlan_frames_dropped": 9,
-        "ecw.immediate_egress": 4,
-        "ecw.internet_access_allowed": 5,
-        "ecw.internet_access_denied": 10,
-        "ecw.large_multipart_upload_round_trip": 5,
-        "ecw.large_stdout_integrity": 4,
-        "ecw.loopback_route_stays_open": 13,
+        "ecw.guest_vlan_frames_dropped": 7,
+        "ecw.immediate_egress": 2,
+        "ecw.internet_access_allowed": 3,
+        "ecw.internet_access_denied": 6,
+        "ecw.large_multipart_upload_round_trip": 3,
+        "ecw.large_stdout_integrity": 2,
+        "ecw.loopback_route_stays_open": 11,
         "ecw.pause_connect": 7,
-        "ecw.pause_connect_race": 15,
-        "ecw.pause_timeout_requires_connect": 14,
-        "ecw.process_identity": 3,
-        "ecw.process_reattach": 4,
-        "ecw.public_port_to_all_interfaces": 5,
-        "ecw.refresh_keepalive": 43,
-        "ecw.sandbox_list_pagination": 8,
-        "ecw.timeout_update": 54,
-        "ecw.warm_pool_environment": 14,
-        "ecw.warm_pool_shaped_claim": 14,
-        "ecw.watcher_identity": 4,
-        "local.btrfs_send_restore_failures_fail_closed": 82,
-        "local.btrfs_send_restore_pulls_parent_template": 42,
-        "local.concurrent_restore_converges_to_one_execution": 58,
+        "ecw.pause_connect_race": 17,
+        "ecw.pause_timeout_requires_connect": 12,
+        "ecw.process_identity": 2,
+        "ecw.process_reattach": 2,
+        "ecw.public_port_to_all_interfaces": 4,
+        "ecw.refresh_keepalive": 41,
+        "ecw.sandbox_list_pagination": 4,
+        "ecw.timeout_update": 53,
+        "ecw.warm_pool_environment": 15,
+        "ecw.warm_pool_shaped_claim": 11,
+        "ecw.watcher_identity": 2,
+        "local.btrfs_send_restore_failures_fail_closed": 87,
+        "local.btrfs_send_restore_pulls_parent_template": 45,
+        "local.concurrent_restore_converges_to_one_execution": 40,
         # Three local Kind runs each, with Playwright's Chromium on the host,
         # until CI runs them: CI withholds them unless a console path changes.
         # The median of each, summing the phase durations, bootstrap included.
@@ -80,65 +67,66 @@ _DURATION_SECONDS = {
         "local.console_sandbox_detail_complete_in_every_state": 22,
         "local.console_sandbox_lookup_accepts_every_id_form": 18,
         "local.console_turns_away_non_operators": 15,
-        "local.deferred_btrfs_send_capture_restores_cross_node": 11,
-        "local.ecw_template_build_from_oci_boots": 35,
-        "local.encrypted_disk_forks": 49,
-        "local.encrypted_resuspend_preserves_cow": 33,
-        "local.forced_drain_evacuates_sandbox": 18,
-        "local.garbage_collectors_reclaim_independent_resources": 138,
-        "local.fork_suspended_cross_node": 14,
-        "local.gentle_drain_leaves_sandbox_resident": 29,
-        "local.interrupted_suspend_keeps_only_copy_until_discard": 79,
-        "local.leader_election_brownout_keeps_one_leader": 133,
+        "local.deferred_btrfs_send_capture_restores_cross_node": 13,
+        "local.ecw_template_build_from_oci_boots": 36,
+        "local.encrypted_disk_forks": 58,
+        "local.encrypted_resuspend_preserves_cow": 39,
+        "local.forced_drain_evacuates_sandbox": 1,
+        "local.garbage_collectors_reclaim_independent_resources": 135,
+        "local.fork_suspended_cross_node": 11,
+        "local.gentle_drain_leaves_sandbox_resident": 1,
+        "local.interrupted_suspend_keeps_only_copy_until_discard": 76,
+        "local.leader_election_brownout_keeps_one_leader": 127,
         "local.network_slots_clamp_to_node_memory": 280,
+        "local.no_free_slot_refuses_cold_create": 74,
         "local.node_ctl_fence_refuses_and_reconciles": 10,
-        "local.node_group_boundary_schedules": 150,
+        "local.node_group_boundary_schedules": 138,
         "local.node_selector_extras_render_and_enforce": 63,
-        "local.orphaned_restore_pod_gc_reaps_only_superseded": 84,
-        "local.pending_backup_census_reports_blocked_upload": 22,
-        "local.private_template_build_isolation": 50,
-        "local.rate_limiters_enforce_and_fail_open": 49,
-        "local.reconcile_queue_gc_prunes_only_gone_nodes": 12,
-        "local.restarted_btrfs_send_is_rejected_and_retried": 29,
+        "local.orphaned_restore_pod_gc_reaps_only_superseded": 81,
+        "local.pending_backup_census_reports_blocked_upload": 15,
+        "local.private_template_build_isolation": 43,
+        "local.rate_limiters_enforce_and_fail_open": 94,
+        "local.reconcile_queue_gc_prunes_only_gone_nodes": 7,
+        "local.restarted_btrfs_send_is_rejected_and_retried": 32,
         "local.retention_claim_finish_forward": 71,
-        "local.retention_restore_source_guard": 43,
-        "local.sandbox_manager_restart_leaves_teardown_suspend_to_its_teardown": 53,
+        "local.retention_restore_source_guard": 37,
+        "local.sandbox_manager_restart_leaves_teardown_suspend_to_its_teardown": 52,
         "local.sandbox_network_isolation_holds": 20,
-        "local.storage_exchange_scoping": 26,
+        "local.storage_exchange_scoping": 29,
         "local.suspend_snapshot_rows_are_per_attempt": 15,
-        "local.telemetry_reaches_local_backends": 75,
-        "local.template_startup_recovery_decision_table": 18,
+        "local.telemetry_reaches_local_backends": 67,
+        "local.template_startup_recovery_decision_table": 20,
         "local.unanswered_template_deleted_after_wait": 104,
-        "local.unscheduled_pod_backlog_sheds_cold_creates": 45,
-        "local.warm_pool_policy_follows_new_release": 56,
-        "local.warm_pool_worker_readiness_and_sigterm_handover": 145,
-        "network_policy.v1_cidr_allow": 6,
-        "network_policy.v1_cidr_deny": 6,
-        "network_policy.v1_domain_binding": 5,
-        "network_policy.v1_exact_ip_allow": 7,
-        "network_policy.v1_exact_ip_deny": 6,
-        "network_policy.v1_fastly_shared_edge_bypass": 4,
+        "local.unscheduled_pod_backlog_sheds_cold_creates": 42,
+        "local.warm_pool_policy_follows_new_release": 54,
+        "local.warm_pool_worker_readiness_and_sigterm_handover": 162,
+        "network_policy.v1_cidr_allow": 4,
+        "network_policy.v1_cidr_deny": 4,
+        "network_policy.v1_domain_binding": 3,
+        "network_policy.v1_exact_ip_allow": 4,
+        "network_policy.v1_exact_ip_deny": 4,
+        "network_policy.v1_fastly_shared_edge_bypass": 2,
         "network_policy.v1_rules_survive_restore": 10,
-        "network_policy.v1_tcp_dns_transport_respects_ip_allow": 6,
-        "network_policy.v1_udp_deny_precedes_allow": 8,
-        "network_policy.v1_udp_respects_cidr_allow": 8,
-        "network_policy.v1_udp_respects_cidr_deny": 8,
-        "network_policy.v1_udp_respects_ip_allow": 8,
-        "network_policy.v1_udp_respects_ip_deny": 8,
-        "network_policy.v1_wildcard_domain_allow": 8,
+        "network_policy.v1_tcp_dns_transport_respects_ip_allow": 4,
+        "network_policy.v1_udp_deny_precedes_allow": 5,
+        "network_policy.v1_udp_respects_cidr_allow": 6,
+        "network_policy.v1_udp_respects_cidr_deny": 6,
+        "network_policy.v1_udp_respects_ip_allow": 5,
+        "network_policy.v1_udp_respects_ip_deny": 6,
+        "network_policy.v1_wildcard_domain_allow": 5,
     },
     "native": {
-        "ecw.background_process_control": 5,
-        "ecw.command_round_trip": 3,
-        "ecw.pause_connect": 8,
-        "ecw.sandbox_list_pagination": 10,
-        "native.encrypted_double_restore_retires_prior_pods": 35,
-        "native.forced_drain_re_drains_re_placed_stopped_sandbox": 53,
-        "native.forced_drain_re_drains_restarted_re_placed_stopped_sandbox": 69,
-        "native.m1_generated_sdk_conformance": 19,
-        "native.network_policy_live_update": 7,
-        "native.resident_pause": 5,
-        "native.stopped_restart_preserves_rootfs": 68,
+        "ecw.background_process_control": 4,
+        "ecw.command_round_trip": 2,
+        "ecw.pause_connect": 7,
+        "ecw.sandbox_list_pagination": 4,
+        "native.encrypted_double_restore_retires_prior_pods": 32,
+        "native.forced_drain_re_drains_re_placed_stopped_sandbox": 1,
+        "native.forced_drain_re_drains_restarted_re_placed_stopped_sandbox": 1,
+        "native.m1_generated_sdk_conformance": 21,
+        "native.network_policy_live_update": 5,
+        "native.resident_pause": 2,
+        "native.stopped_restart_preserves_rootfs": 27,
         # The drain set, which runs by name and splits across benches with
         # `space_smoke list --prefix native.v2_ --shard I/N`, but for
         # native.v2_drain_evacuates_every_resident, which is routine too: the
@@ -146,7 +134,7 @@ _DURATION_SECONDS = {
         # `smoke-kind-parallel.sh --repeat 3` on four benches of a 32-core
         # host, Kind's drain v2 values), setup and cleanup included. Replace
         # with CI medians once CI runs them.
-        "native.v2_drain_evacuates_every_resident": 75,
+        "native.v2_drain_evacuates_every_resident": 60,
         "native.v2_drain_holds_running_until_its_deadline": 122,
         "native.v2_drain_keeps_a_live_node_with_a_stale_instance": 289,
         "native.v2_drain_meets_user_calls": 145,
@@ -167,30 +155,28 @@ _DURATION_SECONDS = {
         "native.v2_undrain_mid_suspend": 79,
         "native.v2_undrain_unseals_the_worker": 114,
         "native.v2_undrain_with_the_controller_down": 47,
-        "native_concurrency.command_idempotency": 4,
-        "native_concurrency.create_idempotency": 4,
-        "native_concurrency.independent_commands": 4,
-        "native_concurrency.lifecycle_contention": 7,
-        "native_concurrency.slow_reader": 5,
-        "native_contract.command_attach_after_pause": 5,
-        "native_contract.command_on_sandbox_not_running": 6,
-        "native_contract.access_wakes_idle_suspended_sandboxes": 51,
-        "native_contract.command_validation": 3,
-        "native_contract.completed_delete_replay": 3,
-        "native_contract.file_idempotency_across_origins": 3,
-        "native_contract.file_idempotency_conflict": 4,
-        "native_contract.file_operations_match_on_the_data_plane": 4,
-        # Local Kind runs (about 9 s); replace with the Main CI median once
-        # one exists.
+        "native_concurrency.command_idempotency": 3,
+        "native_concurrency.create_idempotency": 2,
+        "native_concurrency.independent_commands": 3,
+        "native_concurrency.lifecycle_contention": 3,
+        "native_concurrency.slow_reader": 4,
+        "native_contract.command_attach_after_pause": 2,
+        "native_contract.command_on_sandbox_not_running": 5,
+        "native_contract.access_wakes_idle_suspended_sandboxes": 48,
+        "native_contract.command_validation": 2,
+        "native_contract.completed_delete_replay": 2,
+        "native_contract.file_idempotency_across_origins": 2,
+        "native_contract.file_idempotency_conflict": 2,
+        "native_contract.file_operations_match_on_the_data_plane": 2,
         "native_contract.file_upload_admission_429": 10,
-        "native_contract.file_write_size_boundary_on_the_data_plane": 5,
-        "native_contract.permanent_command_error": 4,
-        "native_contract.tenant_isolation": 4,
-        "native_contract.token_scope": 3,
+        "native_contract.file_write_size_boundary_on_the_data_plane": 4,
+        "native_contract.permanent_command_error": 2,
+        "native_contract.tenant_isolation": 3,
+        "native_contract.token_scope": 2,
         "native_recovery.attached_stream_drains_through_data_plane_restart": 17,
-        "native_recovery.command_survives_data_plane_restart": 16,
-        "native_recovery.inline_work_survives_api_pod_kill_and_leader_failover": 125,
-        "native_recovery.slow_operation_does_not_block_later_work": 21,
+        "native_recovery.command_survives_data_plane_restart": 14,
+        "native_recovery.inline_work_survives_api_pod_kill_and_leader_failover": 123,
+        "native_recovery.slow_operation_does_not_block_later_work": 18,
     },
 }
 
@@ -211,14 +197,16 @@ def joint_inventories(
     backend: str,
     browser_selection: str,
     run_scenarios: tuple[str, ...] = (),
+    substrate: str | None = None,
 ) -> dict[str, tuple[Scenario[Any], ...]]:
     """Each joint surface's eligible inventory, as a sharded `--all` pass filters it.
 
     The tiers and extra scenarios, or with `run_scenarios` exactly those, in
     that order and as often as listed, whatever their tier but not whatever
-    their templates; then the surface, the backend and browser withholding; mode-dependent skips come after the
-    partition. Every pass of a sharded run partitions these, and so does
-    anything that checks the run's coverage
+    their templates; then the surface, the backend, browser withholding, and
+    (when known ahead of sharding) the substrate; mode-dependent skips come
+    after the partition. Every pass of a sharded run partitions these, and so
+    does anything that checks the run's coverage
     (scripts/tests/lib/kind_parallel_report.py).
     """
 
@@ -240,6 +228,7 @@ def joint_inventories(
             if surface in scenario.api_surfaces
             and backend in scenario.backends
             and (browser_selection != "withhold" or scenario.browser is None)
+            and (substrate is None or substrate in scenario.substrates)
         )
         for surface in JOINT_SURFACES
     }
@@ -252,12 +241,14 @@ def named_withheld(
     template: str | None,
     backend: str,
     browser_selection: str,
+    substrate: str | None = None,
 ) -> list[tuple[str, str]]:
     """Each occurrence in `run_scenarios` that no joint surface's inventory
     holds (`joint_inventories`), with why: an unknown ID, a template it
-    doesn't apply to, another backend, a surface no sharded run covers, or
-    browser withholding. A named run that withholds any did not run what it
-    named. Mode-dependent skips are a bench's, known only once it is up."""
+    doesn't apply to, another backend, a surface no sharded run covers,
+    browser withholding, or an incompatible substrate. A named run that
+    withholds any did not run what it named. Mode-dependent skips are a
+    bench's, known only once it is up."""
 
     withheld: list[tuple[str, str]] = []
     for scenario_id in run_scenarios:
@@ -274,6 +265,8 @@ def named_withheld(
             reason = f"runs only on API surface(s) {', '.join(sorted(scenario.api_surfaces))}"
         elif browser_selection == "withhold" and scenario.browser is not None:
             reason = "needs a browser, which this run withholds"
+        elif substrate is not None and substrate not in scenario.substrates:
+            reason = f"runs only on substrate(s) {', '.join(sorted(scenario.substrates))}"
         else:
             continue
         withheld.append((scenario_id, reason))

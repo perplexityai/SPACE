@@ -318,7 +318,7 @@ mkdir -p "${WORK_DIR}/no-jq"
 IFS=: read -ra path_dirs <<<"${PATH}"
 for dir in "${path_dirs[@]}"; do
     for tool in "${dir}"/*; do
-        [ -x "${tool}" ] && [ "${tool##*/}" != jq ] && [ ! -e "${WORK_DIR}/no-jq/${tool##*/}" ] &&
+        [ -x "${tool}" ] && [ "${tool##*/}" != jq ] && [ ! -e "${WORK_DIR}/no-jq/${tool##*/}" ] && [ ! -L "${WORK_DIR}/no-jq/${tool##*/}" ] &&
             ln -s "${tool}" "${WORK_DIR}/no-jq/${tool##*/}"
     done
 done

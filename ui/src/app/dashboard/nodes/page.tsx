@@ -1,7 +1,5 @@
-'use client';
-
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
 import {
@@ -914,14 +912,14 @@ export default function NodesPage() {
     },
     {
       title: 'Runtimes',
-      width: 170,
+      width: 225,
       render: (_, record) => {
         const lines = runtimeInstallationLines(record.runtime_installations);
         if (lines === null) return null;
         if (lines.length === 0) return <Text type="secondary">none reported</Text>;
         return (
           <Space orientation="vertical" size={0}>
-            {lines.map((line) => <Text key={line} style={{ fontSize: 12 }}>{line}</Text>)}
+            {lines.map((line) => <Text key={line} style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{line}</Text>)}
           </Space>
         );
       },

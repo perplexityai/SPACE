@@ -34,7 +34,7 @@ for dockerfile in ("docker/Dockerfile.rust-build-kind", "docker/Dockerfile.rust-
 for relative in sorted(paths):
     path = source / relative
     if path.is_dir():
-        files = sorted(p for p in path.rglob("*") if p.is_file() and not p.is_symlink())
+        files = sorted(p for p in path.rglob("*") if p.is_file())
         if not files:
             raise ValueError(f"context input has no fixture file: {path}")
         selected = {files[0]}
@@ -50,6 +50,10 @@ for relative in sorted(paths):
         target = destination / item.relative_to(source)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
+        mode = target.stat().st_mode | 0o200
+        if target.suffix in {".rs", ".toml", ".proto"}:
+            mode &= ~0o111
+        target.chmod(mode)
 
 # Inputs the key must ignore need only distinguishable bytes, not their whole
 # real implementation. None is executed by these fixture tests.

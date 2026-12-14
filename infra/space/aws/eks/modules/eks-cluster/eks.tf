@@ -142,7 +142,11 @@ resource "aws_eks_addon" "this" {
   cluster_name                = aws_eks_cluster.this.name
   configuration_values        = try(var.cluster_addon_configuration_values[each.key], null)
   resolve_conflicts_on_create = "OVERWRITE"
-  resolve_conflicts_on_update = "OVERWRITE"
+  # OVERWRITE makes an addon update reset fields another field manager
+  # changed, such as a CoreDNS Deployment's scaled-up replica count, back to
+  # the addon defaults while the rollout runs. PRESERVE keeps them, so a
+  # version or configuration update cannot shrink cluster DNS capacity.
+  resolve_conflicts_on_update = each.key == "coredns" ? "PRESERVE" : "OVERWRITE"
 
   depends_on = [
     aws_eks_node_group.custom,

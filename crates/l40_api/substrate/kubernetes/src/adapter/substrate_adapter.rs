@@ -572,14 +572,11 @@ impl SubstrateAdapter for KubernetesSubstrate {
 
     async fn upgrade_stopped_runtime(
         &self,
-        _sandbox_id: SandboxId,
-        _timeout: Duration,
+        sandbox_id: SandboxId,
+        timeout: Duration,
     ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
-        Err(SubstrateError::Unsupported {
-            message: "stay-stopped runtime upgrade adapter wiring is not enabled yet on \
-                      KubernetesSubstrate"
-                .to_string(),
-        })
+        self.upgrade_stopped_runtime_on_kubernetes(sandbox_id, timeout)
+            .await
     }
 
     async fn restore_execution(
@@ -1227,5 +1224,16 @@ impl SubstrateAdapter for KubernetesSubstrate {
             });
         }
         Ok(Some(dedupe_inventory_entries(candidates)))
+    }
+
+    async fn observe_or_fence_runtime_upgrade(
+        &self,
+        _request: pplx_space_substrate::ObserveRuntimeUpgradeRequest,
+    ) -> Result<pplx_space_substrate::WorkerRuntimeUpgradeObservation, SubstrateError> {
+        let msg =
+            "runtime-upgrade worker observation/fencing not yet wired on kubernetes substrate";
+        Err(SubstrateError::Unsupported {
+            message: msg.into(),
+        })
     }
 }

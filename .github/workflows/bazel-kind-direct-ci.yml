@@ -1,0 +1,246 @@
+name: Bazel Kind Direct CI (shadow)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+
+jobs:
+  diff-gate:
+    name: Bazel diff gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            should_run=//bazel/systemtest:kind_direct_smoke_test
+          extra-fail-open-paths: |
+            Tiltfile
+            infra/space/kind/*
+            infra/space/observability/*
+            scripts/tests/smoke-kind-*.sh
+            scripts/tests/lib/bootstrap-kind-stack.sh
+            scripts/tests/lib/kind-typed-shard.sh
+            scripts/lib/space-smoke-prereqs.sh
+            examples/first_sandbox.py
+            ci/kind-direct-known-failures.txt
+            ci/mirrored-images.txt
+            ci/scripts/mirror-images.sh
+
+  kind-direct-shadow:
+    name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/5)
+    needs: [diff-gate]
+    if: >-
+      !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    # Shadow lane: non-blocking during migration while the Bazel-native
+    # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
+    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
+    continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BAZEL_REMOTE_EXEC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if ! printf '%s' "$GHCR_TOKEN" |
+            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
+          fi
+
+      - name: Prepare KVM, host sysctl limits, and Kind prerequisites
+        run: |
+          set -euo pipefail
+          # Enable KVM access for the runner user.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::The runner does not expose /dev/kvm"
+            exit 1
+          fi
+
+          # Raise host inotify and async-I/O floors required by multi-node Kind.
+          for spec in \
+            "fs.inotify.max_user_instances 8192" \
+            "fs.inotify.max_user_watches 1048576" \
+            "fs.aio-max-nr 1048576"
+          do
+            key="${spec%% *}"
+            want="${spec#* }"
+            if (( $(sysctl -n "${key}") < want )); then
+              sudo sysctl -w "${key}=${want}"
+            fi
+          done
+
+          # Install Kind/Tilt/kubectl/helm prerequisites via SPACE's existing scripts.
+          sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" /home/dev
+          install -d -m 0755 "${HOME}/.local/bin"
+          INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
+          echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          sudo bash infra/space/kind/scripts/host-udev-mask.sh
+
+          # Load host device-mapper targets for BYOK snapshot smoke scenarios.
+          source scripts/lib/space-smoke-prereqs.sh
+          space_smoke_prepare_encrypted_targets
+
+      - name: Start background Kind cluster and seed builder preparation
+        env:
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+          rm -f "${precreate_done}" "${precreate_done}.tmp"
+
+          # Overlap Kind node image ensure + cluster creation and seed-builder
+          # warmup with setup-buildbuddy and the single `bazel test` build phase.
+          bash ci/scripts/background-step.sh start kind-precreate bash -c '
+            set -euo pipefail
+            precreate_done="$1"
+            exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
+            trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
+            bash infra/space/kind/scripts/kind-node-image.sh ensure
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
+            bash infra/space/kind/scripts/prepare-cluster.sh
+            t2=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
+          ' _ "${precreate_done}"
+
+          bash ci/scripts/background-step.sh start seed-builder bash -c '
+            set -euo pipefail
+            exec >bazel-kind-diagnostics/seed-builder.log 2>&1
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: build-seed.sh --builder-only ==="
+            bash infra/space/kind/scripts/build-seed.sh --builder-only
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: finished ($((t1 - t0))s) ==="
+          '
+
+      - uses: ./.github/actions/setup-buildbuddy
+
+      - name: Run Bazel-native Kind Direct systemtest
+        env:
+          SPACE_REPO_ROOT: ${{ github.workspace }}
+          SPACE_KIND_SKIP_TEARDOWN: "1"
+          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_KIND_SUBSTRATE: direct
+          SPACE_KIND_RUST_BUILD: release
+          SPACE_KIND_STORAGE_CREDENTIALS: static
+          SPACE_KIND_TELEMETRY_MODE: off
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+
+          test_rc=0
+          SPACE_KIND_PRECREATED_CLUSTER=1 \
+          SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
+            bazel test \
+              --config=kind-direct \
+              --remote_download_outputs=toplevel \
+              --test_output=streamed \
+              --profile=bazel-profiles/kind-direct.profile.gz \
+              //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
+
+          seed_rc=0
+          bash ci/scripts/background-step.sh wait seed-builder || seed_rc=$?
+          if (( seed_rc != 0 )); then
+            echo "::warning::Background seed-builder warmup exited ${seed_rc}; main seed build ran its own path"
+            tail -n 80 bazel-kind-diagnostics/seed-builder.log || true
+          fi
+
+          prep_rc=0
+          bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
+          if (( prep_rc != 0 )); then
+            echo "::error::Background Kind cluster preparation failed (exit ${prep_rc})"
+            tail -n 120 bazel-kind-diagnostics/precreate-cluster.log || true
+            exit "${prep_rc}"
+          fi
+          exit "${test_rc}"
+
+      - name: Collect Kind provisioning logs and failure diagnostics
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic collection must not mask test outcome.
+        continue-on-error: true
+        run: |
+          mkdir -p bazel-kind-diagnostics
+          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              cp -a "$f" bazel-kind-diagnostics/ || true
+            fi
+          done
+          if [[ "${{ job.status }}" == "failure" ]]; then
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/seed-builder.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+              if [[ -f "$f" ]]; then
+                echo "=== tail -n 120 $f ==="
+                tail -n 120 "$f" || true
+              fi
+            done
+            if command -v kubectl >/dev/null 2>&1; then
+              kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+            fi
+          fi
+
+      - name: Upload failure telemetry and Bazel profile
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic artifact upload must not mask test outcome.
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-kind-direct-diagnostics-${{ matrix.shard }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: |
+            bazel-profiles/
+            bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
+            bazel-kind-diagnostics/

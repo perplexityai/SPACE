@@ -99,6 +99,7 @@ impl K8sStore {
     /// When the write moves the row to a different pod, or the record lags a
     /// labeled pod's label, the sandbox's record is set to it in the same
     /// transaction (see `runtime_attribution`).
+    #[cfg(test)]
     pub(crate) async fn persist_pod_metadata(
         &self,
         sandbox_id: SandboxId,
@@ -221,7 +222,7 @@ impl K8sStore {
         .db_context("failed to record the confirmed pod IP")
     }
 
-    /// [`Self::persist_pod_metadata`]'s path when changing sandbox attribution or
+    /// [`Self::persist_fenced_pod_metadata`]'s path when changing sandbox attribution or
     /// worker placement (locks `nodes`, `sandboxes`, then the execution row).
     async fn persist_attributed_pod_metadata(
         &self,
@@ -592,54 +593,24 @@ impl K8sStore {
         Ok(resulting_state)
     }
 
+    #[cfg(test)]
     pub(crate) async fn persist_materialized_pod_metadata(
         &self,
         sandbox_id: SandboxId,
-        generation: i64,
+        (generation, claim_updated_at): (i64, time::OffsetDateTime),
         expected_lifecycle: SandboxLifecycle,
         pod_uid: Option<&str>,
         pod_ip: Option<&str>,
         pod_client: Option<&ClientId>,
     ) -> Result<Option<ActiveExecutionState>, SubstrateError> {
-        let pod_uid = normalize_pod_uid(pod_uid);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .db_context("failed to start pod materialization transaction")?;
-
-        let lifecycle = Self::lock_sandbox_execution_lifecycle_in(&mut tx, sandbox_id).await?;
-        let tracked = if lifecycle == Some(expected_lifecycle) {
-            self.lock_tracked_pod_in(&mut tx, sandbox_id, generation)
-                .await?
-        } else {
-            None
-        };
-        let Some(tracked) = tracked else {
-            tx.commit()
-                .await
-                .db_context("failed to commit pod materialization transaction")?;
-            return Ok(None);
-        };
-
-        // The `sandboxes` row is already locked, so the record is written in
-        // place.
-        let resulting_state = self
-            .write_tracked_pod_in(
-                &mut tx,
-                sandbox_id,
-                generation,
-                &tracked,
-                pod_uid,
-                (None, pod_ip, None),
-                pod_client,
-            )
-            .await?;
-
-        tx.commit()
-            .await
-            .db_context("failed to commit pod materialization transaction")?;
-        Ok(resulting_state)
+        self.persist_materialized_pod_metadata_owned(
+            sandbox_id,
+            (generation, claim_updated_at),
+            expected_lifecycle,
+            (None, None),
+            (pod_uid, pod_ip, pod_client),
+        )
+        .await
     }
 
     #[cfg(test)]

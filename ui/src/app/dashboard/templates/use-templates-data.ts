@@ -1,5 +1,3 @@
-'use client';
-
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { App } from 'antd';
 import { adminApi } from '@/lib/api';

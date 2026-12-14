@@ -1,0 +1,73 @@
+diff -ruN a/runner/pkg/runner/BUILD.bazel b/runner/pkg/runner/BUILD.bazel
+--- a/runner/pkg/runner/BUILD.bazel	2026-12-12 03:11:23.576533548 +0000
++++ b/runner/pkg/runner/BUILD.bazel	2026-12-12 03:51:12.334110597 +0000
+@@ -17,7 +17,8 @@
+         "run.go",
+     ],
+     importpath = "github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner",
+-    visibility = ["//runner:__subpackages__"],
++    # Weakened Safeguards Are Justified: exported so //bazel/systemtest/runner can embed the upstream runner package.
++    visibility = ["//visibility:public"],
+     deps = [
+         "//proto:systemtest_go_proto",
+         "@com_github_google_uuid//:uuid",
+diff -ruN a/runner/pkg/runner/lease.go b/runner/pkg/runner/lease.go
+--- a/runner/pkg/runner/lease.go	2026-12-12 03:11:23.576533548 +0000
++++ b/runner/pkg/runner/lease.go	2026-12-12 03:51:12.334110597 +0000
+@@ -66,6 +66,14 @@
+ 	status, leaseID := resp.GetStatus(), resp.GetLeaseId()
+ 	outputs, creds, messages := resp.GetOutputs(), resp.GetCredentials(), resp.GetMessages()
+ 
++	// Start heartbeating immediately so long-running fixture startups (e.g.
++	// cold Kind bring-up exceeding the 60s lease TTL) do not expire while PENDING.
++	leaseCtx, stopKeepalive := context.WithCancel(context.Background())
++	go keepaliveLoop(leaseCtx, client, leaseID)
++	abortLease := func() {
++		releaseLease(client, &activeLease{ID: leaseID, stop: stopKeepalive})
++	}
++
+ 	if status == systemtestpb.LeaseStatus_PENDING {
+ 		if startupTimeout <= 0 {
+ 			startupTimeout = defaultStartupTimeout
+@@ -74,11 +82,13 @@
+ 		defer cancel()
+ 		status, outputs, creds, messages, err = pollUntilDone(pollCtx, client, leaseID)
+ 		if err != nil {
++			abortLease()
+ 			return nil, fmt.Errorf("fixture %q: waiting for lease: %w", fixture.Name, err)
+ 		}
+ 	}
+ 
+ 	if status != systemtestpb.LeaseStatus_SUCCEEDED {
++		abortLease()
+ 		return nil, &fixtureFailedError{
+ 			FixtureName: fixture.Name,
+ 			Status:      status,
+@@ -87,10 +97,7 @@
+ 		}
+ 	}
+ 
+-	leaseCtx, cancel := context.WithCancel(context.Background())
+-	go keepaliveLoop(leaseCtx, client, leaseID)
+-
+-	return &activeLease{ID: leaseID, Outputs: outputs, Credentials: creds, stop: cancel}, nil
++	return &activeLease{ID: leaseID, Outputs: outputs, Credentials: creds, stop: stopKeepalive}, nil
+ }
+ 
+ // pollUntilDone polls Status every 2s until the lease reaches a terminal
+diff -ruN a/runner/pkg/runner/run.go b/runner/pkg/runner/run.go
+--- a/runner/pkg/runner/run.go	2026-12-12 03:11:23.576533548 +0000
++++ b/runner/pkg/runner/run.go	2026-12-12 03:51:12.334110597 +0000
+@@ -129,7 +129,11 @@
+ 
+ 	hookLeases := make([]*Lease, 0, len(fixtures))
+ 	for _, fx := range fixtures {
+-		al, err := acquireLease(ctx, client, fx, clientID, cfg.LeaseTTLSeconds, startupTimeout)
++		fxTimeout := startupTimeout
++		if fxSecs := fx.Description.GetStartupTimeoutSeconds(); fxSecs > 0 && time.Duration(fxSecs)*time.Second > fxTimeout {
++			fxTimeout = time.Duration(fxSecs) * time.Second
++		}
++		al, err := acquireLease(ctx, client, fx, clientID, cfg.LeaseTTLSeconds, fxTimeout)
+ 		if err != nil {
+ 			return 0, err
+ 		}

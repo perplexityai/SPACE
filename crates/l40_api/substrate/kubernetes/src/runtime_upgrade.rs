@@ -117,7 +117,6 @@ impl KubernetesSubstrate {
     /// whatever the activation setting: the move and the upgrade that makes
     /// it, or `None` to stay on the recorded environment. A stranded sandbox
     /// is refused.
-    #[cfg(test)]
     pub(super) async fn decide_runtime_upgrade(
         &self,
         sandbox_id: SandboxId,

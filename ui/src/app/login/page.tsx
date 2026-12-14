@@ -1,7 +1,5 @@
-'use client';
-
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useLocation } from 'wouter';
 import { takeSignInNotice } from '@/lib/sign-in-notice';
 import { useAuth } from '@/lib/auth';
 import { ConsoleAccessProblem, SIGN_IN_AGAIN_PATH } from '@/lib/console-auth';
@@ -42,23 +40,23 @@ export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const { user, loading, authMode, authModeError, accessProblem, login, logout, retry } = useAuth();
   const { surfaces } = useCuriosityTheme();
-  const router = useRouter();
+  const [, setLocation] = useLocation();
 
   const external = authMode?.mode === 'external';
 
   // Someone already signed in (either mode) has nothing to do here.
   useEffect(() => {
     if (!loading && user && !submitting) {
-      router.replace('/dashboard');
+      setLocation('/dashboard', { replace: true });
     }
-  }, [loading, user, submitting, router]);
+  }, [loading, user, submitting, setLocation]);
 
   const handleSubmit = async (values: { email: string; password: string }) => {
     setError('');
     setSubmitting(true);
     try {
       await login(values.email, values.password);
-      router.push('/dashboard');
+      setLocation('/dashboard');
     } catch (err: any) {
       setError(err.message || 'Login failed');
     } finally {

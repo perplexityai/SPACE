@@ -2263,6 +2263,10 @@ impl KubernetesSubstrate {
         // also once a pod carrying the runtime upgrade may exist, since its
         // shim runs the upgrade with no Wake at all.
         let node_work_may_run = AtomicBool::new(false);
+        // Set when the only Wake sent was refused before the node staged
+        // anything and no earlier node work (such as a runtime-upgrade pod)
+        // may be running.
+        let wake_refused_before_staging = AtomicBool::new(false);
         let memory_drop_entered = AtomicBool::new(false);
         let memory_drop_owned_by_task = AtomicBool::new(false);
         let pod_step_entered = AtomicBool::new(false);
@@ -2684,6 +2688,7 @@ impl KubernetesSubstrate {
                 .as_ref()
                 .and_then(|plan| plan.storage_uri.as_deref());
 
+            let had_non_wake_node_work = node_work_may_run.load(Ordering::Acquire);
             let emit_wake_requested = || {
                 node_work_may_run.store(true, Ordering::Release);
                 SandboxEvent::new(
@@ -2757,6 +2762,11 @@ impl KubernetesSubstrate {
                 Ok(outcome) => outcome,
                 Err(failure) => {
                     let dispatched = failure.was_dispatched();
+                    if failure.dispatch == WakeDispatchStatus::RefusedBeforeStaging
+                        && !had_non_wake_node_work
+                    {
+                        wake_refused_before_staging.store(true, Ordering::Release);
+                    }
                     if failure.restore_was_taken_over() {
                         restore_taken_over.store(true, Ordering::Release);
                     }
@@ -2936,10 +2946,12 @@ impl KubernetesSubstrate {
             }
             return Err(err);
         }
-        let wake_dispatch = if node_work_may_run.load(Ordering::Acquire) {
-            WakeDispatchStatus::MayHaveLanded
-        } else {
+        let wake_dispatch = if !node_work_may_run.load(Ordering::Acquire) {
             WakeDispatchStatus::NotDispatched
+        } else if wake_refused_before_staging.load(Ordering::Acquire) {
+            WakeDispatchStatus::RefusedBeforeStaging
+        } else {
+            WakeDispatchStatus::MayHaveLanded
         };
 
         if matches!(result, Err(SubstrateError::SuspendInFlight { .. }))

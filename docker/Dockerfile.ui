@@ -1,7 +1,5 @@
 FROM public.ecr.aws/docker/library/node:22-bookworm AS deps
 
-ENV NEXT_TELEMETRY_DISABLED=1
-
 WORKDIR /workspace/ui
 
 COPY ui/package.json ui/package-lock.json ./
@@ -14,48 +12,27 @@ RUN npm ci
 # whose lockfile is unchanged.
 FROM deps AS builder
 
-# next.config.js evaluates `process.env.NEXT_PUBLIC_API_URL` ONCE at build
-# time and bakes the resulting `rewrites()` destination into
-# `.next/required-server-files.json` — runtime overrides are ignored. The
-# default preserves the historical behavior (proxy /api → localhost:8080)
-# for builds that don't pass --build-arg. Local KinD and the Buildkite bundle
-# build pass `http://space-api:8080` so the UI pod's rewrite resolves via
-# cluster DNS.
-ARG NEXT_PUBLIC_API_URL=http://localhost:8080
-ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
-
-# Same build-time bake for the data-plane rewrite (process stream events
-# + session attach/proxy URLs). Default preserves the historical localhost
-# behavior; the kind Tiltfile passes `http://space-data-plane:8090`
-# so the in-cluster UI pod's rewrite resolves via Service DNS without the
-# browser ever crossing origins.
-ARG NEXT_PUBLIC_DATA_PLANE_URL=http://localhost:8090
-ENV NEXT_PUBLIC_DATA_PLANE_URL=${NEXT_PUBLIC_DATA_PLANE_URL}
-
-# Optional separate origin for the /admin rewrite (a dedicated
-# `--surface admin` API). Empty, the default, keeps /admin on
-# NEXT_PUBLIC_API_URL; see ui/README.md.
-ARG NEXT_PUBLIC_ADMIN_API_URL=
-ENV NEXT_PUBLIC_ADMIN_API_URL=${NEXT_PUBLIC_ADMIN_API_URL}
-
 COPY ui/ ./
 
 RUN npm run build
 
-# Requires `output: "standalone"` in next.config.js — the build will fail
-# here if standalone output is not configured.
-RUN test -d .next/standalone || { echo "ERROR: .next/standalone not found. Set output: 'standalone' in next.config.js" >&2; exit 1; } \
-    && mkdir -p /runtime/space/ui/.next/static \
-    && cp -R .next/standalone/. /runtime/space/ui/ \
-    && cp -R .next/static/. /runtime/space/ui/.next/static/ \
-    && if [ -d public ]; then \
-         mkdir -p /runtime/space/ui/public; \
-         cp -R public/. /runtime/space/ui/public/; \
-       fi
+RUN test -f dist/index.html || { echo "ERROR: dist/index.html not found after Vite build" >&2; exit 1; } \
+    && mkdir -p /runtime/space/ui/dist \
+    && cp -R dist/. /runtime/space/ui/dist/ \
+    && cp server.js /runtime/space/ui/server.js \
+    && printf '{"type":"module"}\n' > /runtime/space/ui/package.json
 
 FROM public.ecr.aws/docker/library/node:22-bookworm-slim
 
-ENV NEXT_TELEMETRY_DISABLED=1 \
+# Preserve build-arg compatibility for callers that pass --build-arg
+# NEXT_PUBLIC_* while allowing runtime environment overrides in server.js.
+ARG NEXT_PUBLIC_API_URL=http://localhost:8080
+ARG NEXT_PUBLIC_DATA_PLANE_URL=http://localhost:8090
+ARG NEXT_PUBLIC_ADMIN_API_URL=
+
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
+    NEXT_PUBLIC_DATA_PLANE_URL=${NEXT_PUBLIC_DATA_PLANE_URL} \
+    NEXT_PUBLIC_ADMIN_API_URL=${NEXT_PUBLIC_ADMIN_API_URL} \
     PORT=3000 \
     HOSTNAME=0.0.0.0
 
@@ -64,9 +41,10 @@ WORKDIR /space/ui
 LABEL org.opencontainers.image.title="space-ui"
 LABEL org.opencontainers.image.description="Deployable SPACE UI image."
 
-
 COPY --from=builder /runtime/space/ui/ /space/ui/
 
 EXPOSE 3000
 
 USER node
+
+CMD ["node", "/space/ui/server.js"]

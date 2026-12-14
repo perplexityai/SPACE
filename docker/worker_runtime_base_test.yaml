@@ -1,0 +1,61 @@
+schemaVersion: "2.0.0"
+
+fileExistenceTests:
+  - name: "node-identities.sh"
+    path: "/opt/space/etc/node-identities.sh"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "btrfs v7.3"
+    path: "/usr/local/sbin/btrfs"
+    shouldExist: true
+  - name: "e2fsck v1.47.4"
+    path: "/usr/local/sbin/e2fsck"
+    shouldExist: true
+  - name: "resize2fs v1.47.4"
+    path: "/usr/local/sbin/resize2fs"
+    shouldExist: true
+  - name: "dumpe2fs v1.47.4"
+    path: "/usr/local/sbin/dumpe2fs"
+    shouldExist: true
+  - name: "tune2fs v1.47.4"
+    path: "/usr/local/sbin/tune2fs"
+    shouldExist: true
+  - name: "aws cli"
+    path: "/usr/local/bin/aws"
+    shouldExist: true
+  - name: "aws cli binary"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/aws"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "iproute2 ip"
+    path: "/usr/bin/ip"
+    shouldExist: true
+  - name: "iproute2 tc"
+    path: "/usr/sbin/tc"
+    shouldExist: true
+  - name: "nftables nft"
+    path: "/usr/sbin/nft"
+    shouldExist: true
+  - name: "containerd"
+    path: "/usr/bin/containerd"
+    shouldExist: true
+  - name: "cryptsetup"
+    path: "/usr/sbin/cryptsetup"
+    shouldExist: true
+  - name: "dmsetup"
+    path: "/usr/sbin/dmsetup"
+    shouldExist: true
+  - name: "modprobe"
+    path: "/usr/sbin/modprobe"
+    shouldExist: true
+  - name: "sysctl"
+    path: "/usr/sbin/sysctl"
+    shouldExist: true
+  - name: "etc passwd"
+    path: "/etc/passwd"
+    shouldExist: true
+  - name: "etc group"
+    path: "/etc/group"
+    shouldExist: true

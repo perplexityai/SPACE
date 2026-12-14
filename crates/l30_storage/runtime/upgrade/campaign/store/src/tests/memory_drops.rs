@@ -110,6 +110,12 @@ fn campaign_kind_metadata_and_item_error_sanitization_cover_all_variants() {
         (Templates, "templates", TemplateRelease, false),
         (Sandboxes, "sandboxes", Sandbox, true),
         (MemDrops, "sandbox_memory_drops", Sandbox, false),
+        (
+            CampaignKind::SandboxForceRestarts,
+            "sandbox_force_restarts",
+            Sandbox,
+            true,
+        ),
     ];
     assert_eq!(CampaignKind::ALL.len(), cases.len());
     for (k, wire, sk, paced) in cases {
@@ -237,15 +243,20 @@ async fn canary_cursor_rotation_pinning_and_completion_gates() -> TestResult {
         let mut ids: Vec<Uuid> = (0..4).map(|_| Uuid::now_v7()).collect();
         ids.sort();
         enq(&sdb, c, kind.subject_kind(), &ids, 10).await?;
+        let expected: Vec<Uuid> = if kind == Templates {
+            ids.iter().copied().rev().collect()
+        } else {
+            ids.clone()
+        };
         let mut cur = None;
-        for (i, want) in ids.iter().copied().enumerate() {
+        for (i, want) in expected.iter().copied().enumerate() {
             let l = lease_items_after(&sdb, c, &mut cur, LEASE, 2).await?;
             assert_eq!(l[0].subject_id, want);
             let rv = if i == 1 { out(1, "t") } else { out(0, "h") };
             assert!(finish_item(&db.pool, &l[0], &rv).await?);
         }
         let w = lease_items_after(&sdb, c, &mut cur, LEASE, 2).await?;
-        assert_eq!(w[0].subject_id, ids[0]);
+        assert_eq!(w[0].subject_id, expected[0]);
         finish_item(&db.pool, &w[0], &ItemOutcome::Done).await?;
     }
 

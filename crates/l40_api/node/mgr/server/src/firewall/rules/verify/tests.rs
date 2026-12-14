@@ -101,8 +101,8 @@ fn no_such_table() -> io::Result<Output> {
 }
 
 // Catches a verifier that accepts an absent table or one differing from the
-// revision or SPACE's placement, or that rejects a table differing only in
-// handles.
+// revision or SPACE's placement, that rejects a table differing only in
+// handles, or that tells a present table and an absent one apart wrongly.
 #[test]
 fn every_semantic_drift_is_a_mismatch() {
     let judged = |stdout: &[u8]| {
@@ -111,7 +111,7 @@ fn every_semantic_drift_is_a_mismatch() {
         })
     };
     assert_eq!(
-        judged(listing().to_string().as_bytes()),
+        judged(listing().to_string().as_bytes()).verification,
         Verification::Match
     );
     for absent in [
@@ -120,12 +120,12 @@ fn every_semantic_drift_is_a_mismatch() {
     ] {
         let mut tables = tables();
         objects(&mut tables).splice(1.., absent.as_array().unwrap().clone());
-        let verification = observed(&revision(), no_such_table(), || {
+        let read = observed(&revision(), no_such_table(), || {
             listed(tables.to_string().as_bytes())
         });
         assert!(
-            matches!(verification, Verification::Mismatch(_)),
-            "{tables}: {verification:?}"
+            matches!(read.verification, Verification::Mismatch(_)) && read.absent,
+            "{tables}: {read:?}"
         );
     }
     let renumbered = changed(|listing| {
@@ -138,7 +138,7 @@ fn every_semantic_drift_is_a_mismatch() {
             listing["nftables"][index][kind]["handle"] = json!(handle);
         }
     });
-    assert_eq!(judged(&renumbered), Verification::Match);
+    assert_eq!(judged(&renumbered).verification, Verification::Match);
 
     let drifts: [(&str, Change); 17] = [
         ("missing rule", |l| drop(objects(l).pop())),
@@ -193,16 +193,16 @@ fn every_semantic_drift_is_a_mismatch() {
         }),
     ];
     for (drift, change) in drifts {
-        let verification = judged(&changed(change));
+        let read = judged(&changed(change));
         assert!(
-            matches!(verification, Verification::Mismatch(_)),
-            "{drift}: {verification:?}"
+            matches!(read.verification, Verification::Mismatch(_)) && !read.absent,
+            "{drift}: {read:?}"
         );
     }
 }
 
-// Catches a verifier that reports a match, or a definite mismatch, for a
-// listing it could not read or does not understand.
+// Catches a verifier that reports a match, a definite mismatch or an absent
+// table for a listing it could not read or does not understand.
 #[test]
 fn unreadable_or_unsupported_listings_are_inconclusive() {
     let text = listing().to_string();
@@ -227,10 +227,11 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
     ];
     for (case, tables) in tables_cases {
         // The first failure's detail, not the fallback's, is reported.
-        let verification = observed(&revision(), failed(1, "Error: Interrupted"), || tables);
+        let read = observed(&revision(), failed(1, "Error: Interrupted"), || tables);
         assert!(
-            matches!(&verification, Verification::Inconclusive(why) if why.contains("Interrupted")),
-            "{case}: {verification:?}"
+            matches!(&read.verification, Verification::Inconclusive(why) if why.contains("Interrupted"))
+                && !read.absent,
+            "{case}: {read:?}"
         );
     }
 
@@ -272,10 +273,10 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
         ),
     ];
     for (case, listed) in cases {
-        let verification = observed(&revision(), listed, present);
+        let read = observed(&revision(), listed, present);
         assert!(
-            matches!(verification, Verification::Inconclusive(_)),
-            "{case}: {verification:?}"
+            matches!(read.verification, Verification::Inconclusive(_)) && !read.absent,
+            "{case}: {read:?}"
         );
     }
 }

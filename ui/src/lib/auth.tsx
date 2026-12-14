@@ -1,5 +1,3 @@
-'use client';
-
 import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react';
 import { ApiError, authApi, fetchConsoleAuthMode, setConsoleAuthMode } from './api';
 import { ConsoleAccessProblem, ConsoleAuthMode, accessProblemForStatus } from './console-auth';

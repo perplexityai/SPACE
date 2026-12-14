@@ -47,10 +47,6 @@ pub(crate) enum LocalSourceNodeRefusal {
     NoNetworkSlot,
 }
 
-#[allow(
-    dead_code,
-    reason = "wired by the stay-stopped runtime upgrade adapter"
-)]
 impl LocalSourceNodeRefusal {
     /// Whether the refusal holds until the node or the configuration
     /// changes, rather than clearing on its own: a retry can't succeed.
@@ -79,14 +75,18 @@ impl KubernetesSubstrate {
     /// and with a free network slot. `false` while either cache is cold.
     /// Started recovery reads it.
     pub(crate) fn local_source_node_available(&self, source_node_name: &str) -> bool {
-        self.local_source_node_refusal(source_node_name).is_none()
+        self.local_source_node_refusal(source_node_name, 0)
+            .is_none()
     }
 
     /// Why `source_node_name` can't take a pod pinned to it now, or `None`
-    /// when it can ([`Self::local_source_node_available`]).
+    /// when it can ([`Self::local_source_node_available`]). `held` is the
+    /// network slots a pod the caller will reuse there already holds, which
+    /// it doesn't need again.
     pub(crate) fn local_source_node_refusal(
         &self,
         source_node_name: &str,
+        held: u64,
     ) -> Option<LocalSourceNodeRefusal> {
         if !self.k8s.caches.nodes_ready() || !self.pod_reflector_ready.is_ready() {
             return Some(LocalSourceNodeRefusal::CachesCold);
@@ -107,7 +107,7 @@ impl KubernetesSubstrate {
         {
             return Some(LocalSourceNodeRefusal::CantTakeWork);
         }
-        if !adapter::node_network_slot_available(node, &self.pod_network_slots) {
+        if !adapter::node_network_slot_available(node, &self.pod_network_slots, held) {
             return Some(LocalSourceNodeRefusal::NoNetworkSlot);
         }
         None

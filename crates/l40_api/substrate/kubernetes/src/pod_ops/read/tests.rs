@@ -261,6 +261,29 @@ fn bound_pending_pod_with_stale_unschedulable_condition_is_not_unschedulable() {
     );
 }
 
+#[test]
+fn scheduling_gated_unbound_pod_is_not_rejected_as_unschedulable() {
+    let mut gated_pod = sandbox_pod(
+        "pod-gated",
+        "uid-gated",
+        "Pending",
+        None,
+        None,
+        Some("0/3 nodes are available"),
+    );
+    gated_pod.spec.get_or_insert_default().scheduling_gates =
+        Some(vec![k8s_openapi::api::core::v1::PodSchedulingGate {
+            name: "kueue.x-k8s.io/topology".to_string(),
+        }]);
+    let gated = SandboxPodView::from(gated_pod);
+    assert!(gated.has_scheduling_gates());
+    assert_eq!(unbound_unschedulable_message(&gated), None);
+    assert!(
+        !pod_status_is_settled(&gated),
+        "a scheduling-gated Pending pod must stay unsettled while waiting for Kueue admission"
+    );
+}
+
 #[tokio::test]
 async fn fetch_sandbox_pod_bounded_coalesces_concurrent_gets_and_isolates_short_caller_deadlines() {
     let entered = Arc::new(Notify::new());

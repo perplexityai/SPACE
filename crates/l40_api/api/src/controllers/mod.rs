@@ -27,6 +27,22 @@ pub(crate) use pplx_space_substrate::controller_error::{
 };
 pub(crate) use pplx_space_substrate::pool_store_error;
 
+/// The forwarding path does not exist yet, so every writer refuses a policy
+/// that names a forward rule. The forward-rule write gate replaces this check.
+pub(crate) use pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED;
+
+/// Refuses a policy carrying forward rules. Each caller passes the
+/// constructor for its own bad-request error.
+pub(crate) fn ensure_no_egress_forward_rules<E>(
+    policy: &pplx_space_net_common::NetworkPolicyV1,
+    bad_request: impl FnOnce(&'static str) -> E,
+) -> Result<(), E> {
+    if policy.has_egress_forward_rules() {
+        return Err(bad_request(EGRESS_FORWARD_RULES_NOT_SUPPORTED));
+    }
+    Ok(())
+}
+
 pub(crate) fn internal_error(message: &'static str, error: impl fmt::Display) -> ControllerError {
     ControllerError::internal(format!("{message}: {error}"))
 }

@@ -24,7 +24,7 @@ use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
     EvacuationVerdict, ReleaseReason, ReportedEvacuation, evacuation_verdicts,
 };
-use pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate;
+use pplx_space_sandbox_store::ingest::SuspendedCaptureFinalizationCandidate;
 
 use super::super::test_fixtures::{
     KubeLog, kube_status, pod_path, pod_reply, requests_matching, scripted_kube_client,
@@ -411,18 +411,20 @@ async fn project_ready_backup(
         pplx_space_sandbox_store::ready_suspend_projection::lock_candidates(&mut *tx, snapshot_id)
             .await?
             .into_iter()
-            .map(|candidate| SuspendedFinalizationCandidate {
+            .map(|candidate| SuspendedCaptureFinalizationCandidate {
                 sandbox_id: candidate.sandbox_id,
                 clear_marker: candidate.clear_marker,
                 published_artifact: None,
                 published_execution_identity: None,
+                captured_artifact: candidate.captured_artifact,
             })
             .collect::<Vec<_>>();
-    let finalized = pplx_space_sandbox_store::ingest::finalize_suspended(&mut *tx, &candidates)
-        .await?
-        .into_iter()
-        .map(|(sandbox_id, _)| sandbox_id)
-        .collect();
+    let finalized =
+        pplx_space_sandbox_store::ingest::finalize_suspended_with_captures(&mut *tx, &candidates)
+            .await?
+            .into_iter()
+            .map(|(sandbox_id, _)| sandbox_id)
+            .collect();
     tx.commit().await?;
     Ok(finalized)
 }

@@ -60,7 +60,7 @@ fn shutdown_test_reconciler(
     }
 }
 
-fn default_reconciler(
+pub(super) fn default_reconciler(
     kube: Client,
     pool: &PgPool,
     store: &WarmPoolStore,

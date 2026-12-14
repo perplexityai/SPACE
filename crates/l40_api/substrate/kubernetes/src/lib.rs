@@ -8,7 +8,6 @@
 //! |---|---|---|---|
 //! | Memory-edge restore (`RuntimePlan::RestoreOnDefault`) with the environment placement gate evaluating (`SPACE_ENVIRONMENT_PLACEMENT_GATE` `shadow` or `on`) and activation-time runtime upgrades on (`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED`) | Restoring a suspended sandbox whose recorded environment certifies a memory edge to the cluster default answers 501 (`SubstrateError::Unsupported`) before creating a pod (`activation_runtime_upgrade` via `plan_runtime_upgrade` in `runtime_upgrade.rs`). `RestoreOnDefault` loads the checkpoint under the default while `resolve_pod_environment` (`pod_ops/create_request.rs`) still derives a non-upgrade restore pod's environment from the checkpoint's producer, which would count and place the pod under an environment it doesn't boot. No compiled environment certifies a memory edge today (`CompiledEnvironment::memory_targets()` is empty) | the-gigi-pplx | `resolve_pod_environment` recording (and under `on` requiring) the default environment on a `RestoreOnDefault` pod when the first memory edge is certified |
 //! | Admin node template pull and delete (`POST /admin/api/v1/nodes/{node_id}/template-pulls`, `DELETE /admin/api/v1/nodes/{node_id}/templates/{template_name}`) | Operators cannot pull or evict a template build on one Kubernetes node by hand: after the admin check, both answer 501 before reading the node, because `require_admin_node_registry` admits them only where `registers_nodes_via_admin_api` holds. They dial the `node_api_endpoint` stored in a node's registry row (a pull also copies from the source node's stored endpoint), and Kubernetes nodes are discovered without one | ac-pplx | Both routes resolving nodes through `resolve_node_api_endpoint` without `require_admin_node_registry`, a liveness check that sees Kubernetes node tombstones (`ensure_template_capable_node` reads only `node_direct.deleted_at`), and a pull source address the target's registered-source check accepts |
-//! | Runtime upgrade of a stopped sandbox without starting it (`upgrade_stopped_runtime`) | `Unsupported`: the store, activation fence, stopped-evacuation helpers, and pod-ops layer are in place, while `KubernetesSubstrate::upgrade_stopped_runtime` still returns `Unsupported` until the adapter orchestration lands | the-gigi-pplx | Wiring `adapter/stopped_runtime_upgrade.rs` and `enqueue_backup_owed_by_stopped_upgrade` in the next PR of the stay-stopped runtime upgrade stack |
 
 use std::{
     fmt,
@@ -969,6 +968,10 @@ pub struct KubernetesSubstrate {
     /// reads so concurrent callers missing the reflector cache share one
     /// apiserver request under their own deadlines.
     pod_get_coalescer: PodGetCoalescer,
+    /// Per-process coalescer for cold-cache `GET /api/v1/nodes/{name}` lookups
+    /// during pod placement so concurrent cold misses share one bounded
+    /// apiserver request per node name.
+    node_get_coalescer: Arc<pod_ops::NodeLookupCoalescer>,
     /// Per-replica concurrency and spacing cap for readiness fallback
     /// `GET /pods/{name}` reads during reflector brownouts.
     readiness_fallback_gate: wait_ready::ReadinessFallbackGate,
@@ -1063,6 +1066,7 @@ impl KubernetesSubstrate {
                             task_tracker.clone(),
                         ),
                     ),
+                    node_get_coalescer: Arc::new(pod_ops::NodeLookupCoalescer::new()),
                     readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
                     store,
                     pod_store,
@@ -1581,8 +1585,8 @@ use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
 pub use stopped_evacuation::{
-    LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
-    open_stopped_evacuation,
+    LeftoverPodRemoval, LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
+    open_stopped_evacuation, refresh_stopped_upgrade_reservation,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{

@@ -403,12 +403,13 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
     let generation = claim1.generation;
     let ts1 = claim1.updated_at;
     let materialize = |ts, pod_uid, pod_ip| {
-        fixture.store.persist_materialized_pod_metadata_owned(
+        fixture.store.persist_materialized_pod_metadata(
             sandbox_id,
             (generation, ts),
             SandboxLifecycle::Started,
-            (None, None),
-            (Some(pod_uid), pod_ip, None),
+            Some(pod_uid),
+            pod_ip,
+            None,
         )
     };
     let record = |pod_uid, pod_ip: &str| {
@@ -502,12 +503,13 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
     let claim_ts = claim0.updated_at;
     fixture
         .store
-        .persist_materialized_pod_metadata_owned(
+        .persist_materialized_pod_metadata(
             sandbox_id,
             (generation, claim_ts),
             SandboxLifecycle::Started,
-            (None, None),
-            (Some("suspending-pod"), None, None),
+            Some("suspending-pod"),
+            None,
+            None,
         )
         .await?;
     let pod_ip = PodIp::parse("10.0.0.5")?;
@@ -549,12 +551,13 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
     let (st, u) = (&fixture.store, Some("suspending-pod"));
     let r1 = st.persist_pod_metadata(sandbox_id, generation, u, Some("10.0.0.5"), Some(&late));
     let lc = SandboxLifecycle::Suspending;
-    let r2 = st.persist_materialized_pod_metadata_owned(
+    let r2 = st.persist_materialized_pod_metadata(
         sandbox_id,
         (generation, claim_ts),
         lc,
-        (None, None),
-        (u, None, Some(&late)),
+        u,
+        None,
+        Some(&late),
     );
     assert_eq!((r1.await?, r2.await?), (None, None));
     let row = st.active_execution_status(sandbox_id).await?;
@@ -748,7 +751,13 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     .await?;
     let claim_m = |own| st.claim_active_execution_pod_materialization_owned(sid, g, lc, own);
     let ts_before = st.active_execution_status(sid).await?.unwrap().updated_at;
-    for s in [own_a, stale_att, (None, Some(att_a)), (Some(tok_a), None)] {
+    for s in [
+        own_a,
+        stale_att,
+        (None, Some(att_a)),
+        (Some(tok_a), None),
+        (Some(tok_a), Some(att_b)),
+    ] {
         assert!(claim_m(s).await?.is_none());
     }
     assert_eq!(

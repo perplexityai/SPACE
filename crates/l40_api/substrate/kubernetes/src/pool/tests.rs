@@ -822,7 +822,7 @@ async fn postgres_default_shape_hit_reports_claimed_ready_slot_shape() -> TestRe
     let slot = insert_ready_pool_slot(&db.pool).await?;
     let preferred_config = insert_pool_config(&db.pool, slot.release_id, 8, 8192, 10, true).await?;
     let disabled_config =
-        insert_pool_config(&db.pool, slot.release_id, 16, 16384, 20, false).await?;
+        insert_pool_config(&db.pool, slot.release_id, 16, 16384, 20, true).await?;
     let disabled_sandbox_id = insert_ready_slot(
         &db.pool,
         disabled_config,
@@ -833,6 +833,8 @@ async fn postgres_default_shape_hit_reports_claimed_ready_slot_shape() -> TestRe
         ("space-sbx-disabled-shape-g1", "10.90.0.12"),
     )
     .await?;
+    let mut conn = db.pool.acquire().await?;
+    pplx_space_cluster_pool::WarmPoolStore::disable_config(&mut *conn, disabled_config).await?;
     let (actor, env, auto_lifecycle, template_network_policy) = claim_test_context(&slot)?;
     let request = claim_request_with_shape(
         &actor,

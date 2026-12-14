@@ -12,16 +12,20 @@ workspace = true
 
 [dependencies]
 axum = { workspace = true }
+regex = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
+time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 # internal
+pplx-space-guest-process = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
-pplx-space-public-api = { workspace = true, features = ["serde"] }
+pplx-space-public-api = { workspace = true, features = ["schema", "serde"] }
 pplx-space-request-id = { workspace = true }
 
 [dev-dependencies]

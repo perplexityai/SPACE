@@ -593,6 +593,7 @@ where
                     AND s.evacuation_restore_target = 'stopped'
                     AND n_fd.drain_phase = $2
                     AND n_fd.drain_mode = $3
+                    AND n_fd.drain_engine IS NULL
              )"
     ))
     .bind(sandbox_id)

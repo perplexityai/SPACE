@@ -1,0 +1,364 @@
+load("//bazel:pytest.bzl", "space_py_test")
+
+# gazelle:python_generation_mode file
+
+space_py_test(
+    name = "test_browser_scenarios_test",
+    srcs = ["test_browser_scenarios.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_cold_eviction_scenario_test",
+    srcs = ["test_cold_eviction_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_concurrent_restore_scenario_test",
+    srcs = ["test_concurrent_restore_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_cross_node_restore_scenario_test",
+    srcs = ["test_cross_node_restore_scenario.py"],
+    data = [
+        "//:infra/space/kind/charts/space-node-service/templates/_helpers.tpl",
+        "//:infra/space/kind/charts/space-sandbox-manager-local/templates/daemonset.yaml",
+    ],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_deferred_capture_scenario_test",
+    srcs = ["test_deferred_capture_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_drain_v2_faults_test",
+    srcs = ["test_drain_v2_faults.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_additional_scenarios_test",
+    srcs = ["test_ecw_additional_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_command_round_trip_test",
+    srcs = ["test_ecw_command_round_trip.py"],
+    explicit_deps = ["@pip//e2b"],
+    deps = [
+        "//space_smoke",
+        "@pip//httpx",
+    ],
+)
+
+space_py_test(
+    name = "test_ecw_happy_paths_test",
+    srcs = ["test_ecw_happy_paths.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_identity_scenarios_test",
+    srcs = ["test_ecw_identity_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_lifecycle_scenarios_test",
+    srcs = ["test_ecw_lifecycle_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_pause_connect_race_scenario_test",
+    srcs = ["test_ecw_pause_connect_race_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_port_forward_scenarios_test",
+    srcs = ["test_ecw_port_forward_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_retry_and_cleanup_test",
+    srcs = ["test_ecw_retry_and_cleanup.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//e2b",
+    ],
+)
+
+space_py_test(
+    name = "test_ecw_sandbox_collection_scenarios_test",
+    srcs = ["test_ecw_sandbox_collection_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_ecw_watcher_scenario_test",
+    srcs = ["test_ecw_watcher_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_encrypted_resuspend_scenario_test",
+    srcs = ["test_encrypted_resuspend_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_environment_placement_gate_test",
+    srcs = ["test_environment_placement_gate.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_framework_test",
+    srcs = ["test_framework.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_isolated_kind_guard_test",
+    srcs = ["test_isolated_kind_guard.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_kind_cold_create_test",
+    srcs = ["test_kind_cold_create.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_leader_election_scenario_test",
+    srcs = ["test_leader_election_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_local_sandbox_reclaim_test",
+    srcs = ["test_local_sandbox_reclaim.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_m1_conformance_test",
+    srcs = ["test_m1_conformance.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pydantic",
+        "@pip//urllib3",
+    ],
+)
+
+space_py_test(
+    name = "test_native_command_round_trip_test",
+    srcs = ["test_native_command_round_trip.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_native_credential_injection_test",
+    srcs = ["test_native_credential_injection.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_native_files_origins_test",
+    srcs = ["test_native_files_origins.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_native_files_scenarios_test",
+    srcs = ["test_native_files_scenarios.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_native_recovery_autoscalers_test",
+    srcs = ["test_native_recovery_autoscalers.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_native_recovery_drain_test",
+    srcs = ["test_native_recovery_drain.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_network_policy_domain_binding_test",
+    srcs = ["test_network_policy_domain_binding.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_network_policy_fastly_test",
+    srcs = ["test_network_policy_fastly.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_node_drain_scenario_test",
+    srcs = ["test_node_drain_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_node_fence_scenario_test",
+    srcs = ["test_node_fence_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_node_groups_scenario_test",
+    srcs = ["test_node_groups_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_node_selector_extras_scenario_test",
+    srcs = ["test_node_selector_extras_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_orphaned_restore_pod_gc_scenario_test",
+    srcs = ["test_orphaned_restore_pod_gc_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_pending_backup_scenario_test",
+    srcs = ["test_pending_backup_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_private_template_build_scenario_test",
+    srcs = ["test_private_template_build_scenario.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_protocol_conformance_test",
+    srcs = ["test_protocol_conformance.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_psql_returning_test",
+    srcs = ["test_psql_returning.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_rate_limiters_cleanup_test",
+    srcs = ["test_rate_limiters_cleanup.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//httpx",
+    ],
+)
+
+space_py_test(
+    name = "test_rate_limiters_scenario_test",
+    srcs = ["test_rate_limiters_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_reconcile_queue_gc_tick_test",
+    srcs = ["test_reconcile_queue_gc_tick.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_restarted_send_scenario_test",
+    srcs = ["test_restarted_send_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_retention_guard_scenario_test",
+    srcs = ["test_retention_guard_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_sandbox_network_isolation_scenario_test",
+    srcs = ["test_sandbox_network_isolation_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_sharding_test",
+    srcs = ["test_sharding.py"],
+    deps = [
+        "//space_smoke",
+        "@pip//pytest",
+    ],
+)
+
+space_py_test(
+    name = "test_snapshot_reaper_scenario_test",
+    srcs = ["test_snapshot_reaper_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_suite_test",
+    srcs = ["test_suite.py"],
+    data = ["//ci:kind-direct-known-failures.txt"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_suspend_codec_scenarios_test",
+    srcs = ["test_suspend_codec_scenarios.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_template_build_scenario_test",
+    srcs = ["test_template_build_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_template_cache_eviction_scenario_test",
+    srcs = ["test_template_cache_eviction_scenario.py"],
+    deps = ["//space_smoke"],
+)
+
+space_py_test(
+    name = "test_template_startup_recovery_scenario_test",
+    srcs = ["test_template_startup_recovery_scenario.py"],
+    deps = ["//space_smoke"],
+)

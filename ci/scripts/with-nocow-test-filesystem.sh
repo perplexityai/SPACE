@@ -11,7 +11,16 @@ for tool in mkfs.btrfs losetup mount umount mountpoint truncate; do
     command -v "$tool" >/dev/null
 done
 
-fixture=$(mktemp -d "${TMPDIR:-/tmp}/space-nocow-tests.XXXXXX")
+if [[ -n "${SPACE_NOCOW_FIXTURE_DIR:-}" ]]; then
+    fixture="${SPACE_NOCOW_FIXTURE_DIR}"
+    if mountpoint -q "$fixture/mount" || [[ -e "$fixture" && -n "$(ls -A "$fixture" 2>/dev/null)" ]]; then
+        echo "Refusing to reuse non-empty or mounted SPACE_NOCOW_FIXTURE_DIR=$fixture" >&2
+        exit 1
+    fi
+    mkdir -p "$fixture"
+else
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/space-nocow-tests.XXXXXX")
+fi
 loop_device=
 cache_mounted=false
 cache_created=false

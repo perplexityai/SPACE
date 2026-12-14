@@ -1,0 +1,62 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-rtmgr",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l40_api/node/runtime/manager/client:lib": "pplx_space_node_runtime_manager_client",
+    },
+    crate_name = "space_rtmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l40_api/node/runtime/manager/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "space-rtmgr_test",
+    srcs = [
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l40_api/node/runtime/manager/client:lib": "pplx_space_node_runtime_manager_client",
+    },
+    crate_name = "space_rtmgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l10_foundation/content/digest:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l40_api/node/runtime/manager/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tonic-0.14.6",
+    ],
+)
