@@ -184,6 +184,13 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
             )
             .await?
         );
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET started = TRUE WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(ids[1])
+        .execute(pool)
+        .await?;
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         resume_campaign(&db, cid, &PhaseChange::default(), true).await?;
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
@@ -448,6 +455,33 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
                 );
                 assert_eq!((next.len(), next[0].node_id), (1, Some(worker)));
             }
+        }
+    }
+    for (idx, (kind, expect_slot)) in [(Sbx, false), (Fr, true)].into_iter().enumerate() {
+        let off = u8::try_from(idx * 2 + 80).unwrap();
+        let cid = seed_cmp(pool, (off, off + 1, 1, 2), kind, Rolling).await?;
+        let pair = sorted_sbx(
+            pool,
+            &[(worker, off + 1, Started), (worker, off + 1, Stopped)],
+        )
+        .await?;
+        let (t_sbx, p_sbx) = (pair[0], pair[1]);
+        insert_pending(&db, cid, SubjectKind::Sandbox, &[t_sbx, p_sbx], 4).await?;
+        set_mark(pool, (cid, t_sbx), (true, 1, Some(TARGET_START_SETTLED))).await?;
+        let _in_flight = lease_selected_items(&db, cid, &[t_sbx], LEASE, 1).await?;
+        let probe =
+            stopped_pending_target_sandboxes(pool, cid, SubstrateKind::Kubernetes, &[], None, 10)
+                .await?;
+        let leased = lease_selected_items(&db, cid, &[p_sbx], LEASE, 1).await?;
+        if expect_slot {
+            assert_eq!(probe.items.len(), 1);
+            assert_eq!(probe.items[0].sandbox_id, p_sbx);
+            assert_eq!(probe.items[0].remaining_node_slots, Some(1));
+            assert_eq!(leased.len(), 1);
+            assert_eq!(leased[0].subject_id, p_sbx);
+        } else {
+            assert!(probe.items.is_empty());
+            assert!(leased.is_empty());
         }
     }
     Ok(())

@@ -32,7 +32,7 @@ const MAX_GROWTH: f64 = 2.2;
 struct Measured(&'static str, &'static str, f64, String);
 
 struct Fx {
-    tpl: (CampaignId, Uuid),
+    tpl: (CampaignId, Uuid, Option<Uuid>),
     mem: (CampaignId, Uuid),
 }
 
@@ -85,7 +85,8 @@ async fn measure(
     };
     let pool = &db.pool;
     let fx = seed_fx(pool, untouched, competing, phase).await?;
-    let analyze = sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items");
+    let analyze =
+        sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items, template_releases");
     sqlx::query(analyze).execute(pool).await?;
     let is_can = phase == CampaignPhase::Canary;
     let mut out = Vec::new();
@@ -107,6 +108,36 @@ async fn measure(
             let ok = r > 0.0 && r <= MAX_ROWS && (!is_can || rep <= 64.0);
             assert!(ok, "{label} ({mode}): {r}/{rep}:{outline}");
             out.push(Measured(label, mode, plan.blocks_touched(), outline));
+        }
+    }
+    if let Some(started_tpl) = fx.tpl.2 {
+        let (ps, ifs) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
+        for mode in PLAN_CACHE_MODES {
+            let mut conn = pool.acquire().await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql!(&format!(
+                "SET plan_cache_mode = {mode}"
+            ))))
+            .execute(&mut *conn)
+            .await?;
+            let (_, first_ids): (i64, Vec<Uuid>) = sqlx::query_as(TEMPLATES_CANARY_FIRST)
+                .bind(fx.tpl.0)
+                .bind(ps)
+                .bind(i64::from(LIM))
+                .bind(ifs)
+                .bind(1_i64)
+                .fetch_one(&mut *conn)
+                .await?;
+            let (_, after_ids): (i64, Vec<Uuid>) = sqlx::query_as(TEMPLATES_CANARY_AFTER)
+                .bind(fx.tpl.0)
+                .bind(ps)
+                .bind(i64::from(LIM))
+                .bind(ifs)
+                .bind(1_i64)
+                .bind(fx.tpl.1)
+                .fetch_one(&mut *conn)
+                .await?;
+            assert_eq!(first_ids, vec![started_tpl]);
+            assert_eq!(after_ids, vec![started_tpl]);
         }
     }
     let sk = SubjectKind::Sandbox;
@@ -139,7 +170,7 @@ fn cases(fx: &Fx, is_can: bool) -> Vec<(&'static str, String, String)> {
     let tk = "ARRAY['templates']";
     let mk = "ARRAY['sandbox_memory_drops']";
     let sks = "ARRAY['sandboxes','sandbox_memory_drops']";
-    let ((ti, tc), (mi, mc)) = (fx.tpl, fx.mem);
+    let ((ti, tc, _), (mi, mc)) = (fx.tpl, fx.mem);
     let lp = "uuid, text, bigint, text, bigint";
     let lb = format!("'{mi}','{ps}',{LIM},'{ifs}'");
     let ls3 = format!("{lp}, uuid");
@@ -212,7 +243,41 @@ async fn seed_fx(
         let tc = seed_c(pool, tk, 120 + bg, ph).await?;
         seed_rows(pool, (tc, tr), 60 + bg, 60, true).await?;
     }
-    let (tpl, mem) = ((t_id, tp[tp.len() - 3]), (m_id, mp[mp.len() - 3]));
+    let mut started_tpl = None;
+    let tpl_cur = tp[tp.len() - 3];
+    if phase == CampaignPhase::Canary {
+        let retry_id = tp[1];
+        sqlx::query(sql!(
+            "INSERT INTO templates (id, name) VALUES ($1, 'plan-tpl') ON CONFLICT DO NOTHING"
+        ))
+        .bind(uid(99, 1))
+        .execute(pool)
+        .await?;
+        for (id, hash, age) in [
+            (retry_id, "sha256:plan-retry", 120.0_f64),
+            (tpl_cur, "sha256:plan-cursor", 60.0_f64),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO template_releases (id, template_name, type, hash, created_at)
+                 VALUES ($1, 'plan-tpl', 'fc', $2, now() - make_interval(secs => $3))"
+            ))
+            .bind(id)
+            .bind(hash)
+            .bind(age)
+            .execute(pool)
+            .await?;
+        }
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET started = TRUE, attempts = 1, last_error = 'retry'
+             WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(t_id)
+        .bind(retry_id)
+        .execute(pool)
+        .await?;
+        started_tpl = Some(retry_id);
+    }
+    let (tpl, mem) = ((t_id, tpl_cur, started_tpl), (m_id, mp[mp.len() - 3]));
     Ok(Fx { tpl, mem })
 }
 

@@ -17,7 +17,7 @@ use super::{
     TARGET_STARTING, TARGET_STARTING_PREFIX, decode_subject_row, min_uuid_after,
 };
 use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
-use crate::{CampaignId, CampaignPhase, ItemPhase, SubjectKind};
+use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 
 /// One bounded probe window returned by [`started_pending_target_sandboxes`].
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +83,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
     let published_row = publish_carries_execution("o_row");
     let disk_published = publish_carries_execution("disk");
     let node_evidence = pplx_space_node_status_store::environment_evidence("nss");
+    let fr_kind = CampaignKind::SandboxForceRestarts.as_str();
     sql!(format!(
         "WITH in_flight AS (
              SELECT o_if.node_id, count(*) AS items
@@ -92,10 +93,13 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
              LEFT JOIN LATERAL (
                  SELECT o_row.node_id FROM sandbox_observed_states o_row
                  WHERE NOT (
-                         COALESCE(if_eb.err_body = $20 OR starts_with(if_eb.err_body, $21) OR starts_with(if_eb.err_body, $26) OR starts_with(if_eb.err_body, $27), FALSE)
-                         OR (COALESCE(if_eb.err_body = $22 OR starts_with(if_eb.err_body, $23), FALSE)
-                             AND NOT EXISTS (SELECT 1 FROM sandboxes s_if WHERE s_if.id = i_if.subject_id
-                                 AND NOT (s_if.lifecycle = ANY($28) OR (s_if.lifecycle = ANY($25) AND {published_row} AND o_row.execution_metadata ->> 'environment' IS NOT DISTINCT FROM c_if.to_environment_ref))))
+                         c_if.kind = '{fr_kind}'
+                         AND (
+                             COALESCE(if_eb.err_body = $20 OR starts_with(if_eb.err_body, $21) OR starts_with(if_eb.err_body, $26) OR starts_with(if_eb.err_body, $27), FALSE)
+                             OR (COALESCE(if_eb.err_body = $22 OR starts_with(if_eb.err_body, $23), FALSE)
+                                 AND NOT EXISTS (SELECT 1 FROM sandboxes s_if WHERE s_if.id = i_if.subject_id
+                                     AND NOT (s_if.lifecycle = ANY($28) OR (s_if.lifecycle = ANY($25) AND {published_row} AND o_row.execution_metadata ->> 'environment' IS NOT DISTINCT FROM c_if.to_environment_ref))))
+                         )
                      ) AND o_row.sandbox_id = i_if.subject_id LIMIT 1
              ) o_if ON TRUE
              WHERE i_if.campaign_id = $1 AND i_if.phase = $12 GROUP BY o_if.node_id
