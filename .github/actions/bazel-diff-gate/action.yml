@@ -1,0 +1,157 @@
+name: Bazel Diff Gate
+description: Publish or evaluate Tinder/bazel-diff v83.0.0 (--partialGraph) target-impact gates for no-remote-exec Bazel CI lanes
+
+inputs:
+  mode:
+    description: Operation mode ('gate' for PR pre-flight gating, 'publish' for main-branch base hash caching)
+    required: false
+    default: gate
+  groups:
+    description: Newline-separated list of 'group_name=pattern1,pattern2,...' target groups to intersect with impacted targets (required in gate mode)
+    required: false
+    default: ""
+  extra-fail-open-paths:
+    description: Optional newline-separated workspace path globs that trigger immediate fail-open in gate mode
+    required: false
+    default: ""
+
+outputs:
+  should_run:
+    description: "'true' if any configured target group is impacted or the gate failed open, 'false' otherwise"
+    value: ${{ steps.gate-final.outputs.should_run }}
+  groups_json:
+    description: JSON object mapping each configured group name to 'true' or 'false'
+    value: ${{ steps.gate-final.outputs.groups_json }}
+  reason:
+    description: Human-readable explanation of the gate decision
+    value: ${{ steps.gate-final.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    # -------------------------------------------------------------------------
+    # Publish mode (push to main): generate and cache base_pg.json
+    # -------------------------------------------------------------------------
+    - name: Check existing bazel-diff base hash cache
+      id: publish-lookup
+      if: inputs.mode == 'publish'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-diff-cache/base_pg.json
+        key: bazel-diff-v83-${{ github.sha }}
+        lookup-only: true
+
+    - name: Generate bazel-diff --partialGraph base hashes
+      if: inputs.mode == 'publish' && steps.publish-lookup.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        BAZEL_DIFF_BIN="$(bash "${GITHUB_ACTION_PATH}/install-bazel-diff.sh")"
+        mkdir -p "${RUNNER_TEMP}/bazel-diff-cache"
+        "${BAZEL_DIFF_BIN}" generate-hashes \
+          --workspacePath "${GITHUB_WORKSPACE}" \
+          --partialGraph \
+          -s "${GITHUB_ACTION_PATH}/seed-filepaths.txt" \
+          "${RUNNER_TEMP}/bazel-diff-cache/base_pg.json"
+
+    - name: Save bazel-diff base hash cache
+      if: inputs.mode == 'publish' && steps.publish-lookup.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-diff-cache/base_pg.json
+        key: bazel-diff-v83-${{ github.sha }}
+
+    # -------------------------------------------------------------------------
+    # Gate mode (pre-flight check for no-remote-exec Bazel CI workflows)
+    # -------------------------------------------------------------------------
+    - name: Precheck event and global config/workflow fail-open paths
+      id: precheck
+      if: inputs.mode == 'gate'
+      shell: bash
+      env:
+        GATE_GROUPS: ${{ inputs.groups }}
+        EXTRA_FAIL_OPEN_PATHS: ${{ inputs.extra-fail-open-paths }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: bash "${GITHUB_ACTION_PATH}/precheck.sh"
+
+    - name: Restore cached bazel-diff base hashes
+      id: restore-base
+      if: inputs.mode == 'gate' && steps.precheck.outputs.skip_diff != 'true'
+      # Weakened Safeguards Are Justified: cache restore is an optimization; transient errors fall back to the detached worktree or fail open.
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-diff-cache/base_pg.json
+        key: bazel-diff-v83-${{ steps.precheck.outputs.base_sha }}
+        restore-keys: |
+          bazel-diff-v83-
+
+    - name: Setup Bazel for bazel-diff query fallback
+      id: setup-bazel
+      if: inputs.mode == 'gate' && steps.precheck.outputs.skip_diff != 'true'
+      # Weakened Safeguards Are Justified: gate must fail open if Bazel setup fails transiently.
+      continue-on-error: true
+      uses: ./.github/actions/setup-buildbuddy
+      with:
+        repo-cache: "false"
+
+    - name: Evaluate impacted targets with bazel-diff
+      id: run-gate
+      if: inputs.mode == 'gate' && steps.precheck.outputs.skip_diff != 'true'
+      shell: bash
+      env:
+        GATE_GROUPS: ${{ inputs.groups }}
+        BASE_SHA: ${{ steps.precheck.outputs.base_sha }}
+        BASE_CACHE_HIT: ${{ steps.restore-base.outputs.cache-hit }}
+        BASE_HASHES_PATH: ${{ runner.temp }}/bazel-diff-cache/base_pg.json
+        SEED_FILEPATHS: ${{ github.action_path }}/seed-filepaths.txt
+      run: bash "${GITHUB_ACTION_PATH}/run-gate.sh"
+
+    - name: Finalize gate outputs
+      id: gate-final
+      if: always() && inputs.mode == 'gate'
+      shell: bash
+      env:
+        GATE_GROUPS: ${{ inputs.groups }}
+        SKIP_DIFF: ${{ steps.precheck.outputs.skip_diff }}
+        PRECHECK_SHOULD_RUN: ${{ steps.precheck.outputs.should_run }}
+        PRECHECK_GROUPS_JSON: ${{ steps.precheck.outputs.groups_json }}
+        PRECHECK_REASON: ${{ steps.precheck.outputs.reason }}
+        SETUP_BAZEL_OUTCOME: ${{ steps.setup-bazel.outcome }}
+        GATE_SHOULD_RUN: ${{ steps.run-gate.outputs.should_run }}
+        GATE_GROUPS_JSON: ${{ steps.run-gate.outputs.groups_json }}
+        GATE_REASON: ${{ steps.run-gate.outputs.reason }}
+      run: |
+        set -euo pipefail
+        build_all_true_json() {
+          local json="{" sep="" line name
+          while IFS= read -r line; do
+            [[ -n "${line//[[:space:]]/}" ]] || continue
+            name="${line%%=*}"
+            name="${name//[[:space:]]/}"
+            [[ -n "${name}" ]] || continue
+            json+="${sep}\"${name}\":\"true\""
+            sep=","
+          done <<< "${GATE_GROUPS:-}"
+          json+="}"
+          printf '%s' "${json}"
+        }
+        if [[ "${SKIP_DIFF}" == "true" ]]; then
+          should_run="${PRECHECK_SHOULD_RUN:-true}"
+          groups_json="${PRECHECK_GROUPS_JSON:-$(build_all_true_json)}"
+          reason="${PRECHECK_REASON:-fail-open in precheck}"
+        elif [[ -n "${SETUP_BAZEL_OUTCOME}" && "${SETUP_BAZEL_OUTCOME}" != "success" && "${SETUP_BAZEL_OUTCOME}" != "skipped" ]]; then
+          echo "::warning::setup-buildbuddy outcome was '${SETUP_BAZEL_OUTCOME}'; failing gate open"
+          should_run="true"
+          groups_json="$(build_all_true_json)"
+          reason="fail-open: setup-buildbuddy outcome=${SETUP_BAZEL_OUTCOME}"
+        else
+          should_run="${GATE_SHOULD_RUN:-true}"
+          groups_json="${GATE_GROUPS_JSON:-$(build_all_true_json)}"
+          reason="${GATE_REASON:-fail-open after run-gate}"
+        fi
+        {
+          echo "should_run=${should_run}"
+          echo "groups_json=${groups_json}"
+          echo "reason=${reason}"
+        } >> "${GITHUB_OUTPUT}"

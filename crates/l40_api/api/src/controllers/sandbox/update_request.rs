@@ -43,6 +43,13 @@ impl SandboxController {
         req: UpdateSandboxRequest,
         expected_network_policy_generation: Option<u64>,
     ) -> Result<Option<u64>, ControllerError> {
+        // Before any field is written, so a refused update changes nothing.
+        if let Some(SandboxNetworkPolicyPatch::Set { policy }) = &req.network_policy {
+            crate::controllers::ensure_no_egress_forward_rules(
+                policy,
+                ControllerError::bad_request,
+            )?;
+        }
         let mut network_policy_generation = None;
         if let Some(metadata) = req.metadata {
             sandbox_store::update_desired_state(

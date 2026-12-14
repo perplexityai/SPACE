@@ -30,10 +30,119 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 
-use pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists;
+use pplx_space_sandbox_portability::{
+    restore_retry_source_agreed, restore_retry_suspended_revert_agreed,
+    restore_revert_forfeits_window_agreed,
+};
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
+
+pub(crate) mod claim_handle {
+    use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+    use sqlx::{Acquire, Postgres};
+    use std::pin::Pin;
+    pub type ClaimFut<'a> = Pin<Box<dyn Future<Output = Result<ClaimTx<'a>, DbError>> + Send + 'a>>;
+    pub enum ClaimTx<'a> {
+        Pool(Tx<'a>),
+        Sqlx(sqlx::Transaction<'a, Postgres>),
+    }
+    impl ClaimTx<'_> {
+        pub fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            match self {
+                Self::Pool(tx) => Executor::into_sqlx(&mut *tx),
+                Self::Sqlx(tx) => Executor::into_sqlx(&mut **tx),
+            }
+        }
+        pub async fn end(self, ok: bool) -> Result<(), DbError> {
+            match (self, ok) {
+                (Self::Pool(tx), true) => tx.commit().await,
+                (Self::Pool(tx), false) => tx.rollback().await,
+                (Self::Sqlx(tx), true) => Ok(tx.commit().await?),
+                (Self::Sqlx(tx), false) => Ok(tx.rollback().await?),
+            }
+        }
+    }
+    pub trait Sealed<'a>: Send {
+        fn begin_claim(self) -> ClaimFut<'a>;
+    }
+    macro_rules! impl_claim {
+        ($v:ident, $m:ident : $($ty:ty),+) => { $(impl<'a> Sealed<'a> for $ty {
+            fn begin_claim(self) -> ClaimFut<'a> { Box::pin(async move { Ok(ClaimTx::$v(self.$m().await?)) }) }
+        })+ };
+    }
+    impl_claim!(Sqlx, begin: &'a sqlx::PgPool, &'a mut sqlx::PgConnection, &'a mut sqlx::Transaction<'_, Postgres>);
+    impl_claim!(Pool, begin: &'a Db);
+    impl_claim!(Pool, savepoint: &'a mut Tx<'_>);
+}
+/// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for atomic restore claims.
+pub trait RestoreClaimHandle<'a>: claim_handle::Sealed<'a> {}
+impl<'a, T: claim_handle::Sealed<'a>> RestoreClaimHandle<'a> for T {}
+/// Why a restore claim returned no outcome.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreClaimError {
+    #[error("restore claim refused for sandbox {sandbox_id}: capture ahead of database clock")]
+    CaptureAheadOfClock { sandbox_id: SandboxId },
+    #[error(transparent)]
+    Database(#[from] DbError),
+}
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CaptureAheadDbErr(String);
+type DynErr = dyn std::error::Error + Send + Sync + 'static;
+impl sqlx::error::DatabaseError for CaptureAheadDbErr {
+    fn message(&self) -> &str {
+        &self.0
+    }
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed("55P03"))
+    }
+    fn as_error(&self) -> &DynErr {
+        self
+    }
+    fn as_error_mut(&mut self) -> &mut DynErr {
+        self
+    }
+    fn into_error(self: Box<Self>) -> Box<DynErr> {
+        self
+    }
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+impl From<RestoreClaimError> for DbError {
+    fn from(err: RestoreClaimError) -> Self {
+        match err {
+            RestoreClaimError::Database(e) => e,
+            e => sqlx::Error::Database(Box::new(CaptureAheadDbErr(e.to_string()))).into(),
+        }
+    }
+}
+pub(crate) async fn advance_fresh_restore_claim_cutoff(
+    executor: impl sqlx::PgExecutor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), RestoreClaimError> {
+    let q = sqlx::query_scalar(sql!(
+        "WITH clock AS MATERIALIZED (SELECT s.id, clock_timestamp() AS at, s.placement_changed_at AS placed_at FROM sandboxes s WHERE s.id = $1), newest AS (SELECT MAX(sn.\"timestamp\") AS at FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id WHERE sn.sandbox_id = $1 AND sn.type = 'full' AND (s.current_local_artifact_id IS NULL OR (sn.local_artifact_id = s.current_local_artifact_id AND sn.artifact_kind = s.current_local_artifact_kind))), advanced AS (UPDATE sandboxes s SET lifecycle_changed_at = GREATEST(clock.at, COALESCE(newest.at + INTERVAL '1 microsecond', '-infinity'::timestamptz)) FROM clock, newest WHERE s.id = clock.id AND NOT COALESCE(newest.at >= clock.at, FALSE) AND NOT COALESCE(clock.placed_at >= clock.at, FALSE)) SELECT COALESCE(newest.at >= clock.at, FALSE) OR COALESCE(clock.placed_at >= clock.at, FALSE) FROM clock, newest"
+    ));
+    if q.bind(sandbox_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(DbError::from)?
+        == Some(true)
+    {
+        return Err(RestoreClaimError::CaptureAheadOfClock { sandbox_id });
+    }
+    Ok(())
+}
+pub(crate) async fn commit_fresh_restore_claim(
+    mut tx: claim_handle::ClaimTx<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), RestoreClaimError> {
+    let res = advance_fresh_restore_claim_cutoff(tx.as_sqlx(), sandbox_id).await;
+    tx.end(res.is_ok()).await?;
+    res
+}
 
 /// What a restore claim returns: the lifecycle the row had before the claim,
 /// and the lease token the claim wrote (`None` for the tokenless evacuation
@@ -60,20 +169,28 @@ pub struct RestoreClaimRow {
 /// whatever its value, so a negative value still moves the row to
 /// `restoring` and returns `None`. Pass a non-negative value.
 ///
+/// A claim from `suspended` advances `lifecycle_changed_at` past any lock wait
+/// and is refused, writing nothing, while a capture is stamped ahead of the
+/// database clock ([`advance_fresh_restore_claim_cutoff`]). A claim from
+/// `stopped` does neither: its restore loads the ready disk artifact the row
+/// pins ([`crate::restore_source::stopped_evacuation_restore_source`]) and
+/// reads no cutoff, so another snapshot's timestamp can't hold it back.
+///
 /// Refuses a `suspended` row pinned to a disk, or one a memory drop holds
 /// sealed with a live restore lease, as [`claim_user_restore`] does.
 ///
 /// `execution_ownership_ttl_secs` is bound as `$4`, which this statement
 /// doesn't read; it keeps the parameter list the statement has always been
 /// prepared with.
-pub async fn claim_evacuation_restore(
-    executor: impl Executor<'_>,
+pub async fn claim_evacuation_restore_checked(
+    executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
     lease_ttl_secs: i64,
     execution_ownership_ttl_secs: i64,
     evacuation_target: Option<SandboxLifecycle>,
-) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
+    let mut tx = executor.begin_claim().await?;
+    let updated = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
                        FROM sandboxes
@@ -109,16 +226,38 @@ pub async fn claim_evacuation_restore(
                    FROM updated u
                    CROSS JOIN (
                      SELECT $2::bigint AS ttl_secs, $3::uuid AS restore_lease_token
-                   ) args
-                  WHERE args.ttl_secs >= 0"
+                   ) args"
     ))
     .bind(sandbox_id)
     .bind(lease_ttl_secs)
     .bind(None::<Uuid>)
     .bind(execution_ownership_ttl_secs)
     .bind(evacuation_target.map(SandboxLifecycle::as_str))
-    .fetch_optional(executor.into_sqlx())
-    .await?)
+    .fetch_optional(tx.as_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    // Only a claim from `suspended` opens a retry window, so only it advances
+    // the cutoff and can be refused. A `restoring` re-drive keeps the cutoff
+    // it has, and a stopped evacuation never reads one.
+    if let Some(row) = &updated
+        && row.lifecycle.trim().eq_ignore_ascii_case("suspended")
+    {
+        commit_fresh_restore_claim(tx, sandbox_id).await?;
+    } else {
+        tx.end(true).await?;
+    }
+    Ok(updated.filter(|_| lease_ttl_secs >= 0))
+}
+
+/// Delegates to [`claim_evacuation_restore_checked`].
+pub async fn claim_evacuation_restore(
+    exec: impl RestoreClaimHandle<'_>,
+    id: SandboxId,
+    ttl: i64,
+    own_ttl: i64,
+    target: Option<SandboxLifecycle>,
+) -> Result<Option<RestoreClaimRow>, DbError> {
+    Ok(claim_evacuation_restore_checked(exec, id, ttl, own_ttl, target).await?)
 }
 
 /// The user restore claim: flip a `suspended` row, or a markerless
@@ -137,8 +276,9 @@ pub async fn claim_evacuation_restore(
 /// The claim preserves `lifecycle_changed_at` across
 /// `restoring -> restoring` re-drives: restore selection uses it as the
 /// immutable boundary between the original source window and artifacts
-/// published by a failed restore branch. The lifecycle trigger still sets it
-/// for a fresh `suspended -> restoring` claim. The restore lease protects an
+/// published by a failed restore branch. For a fresh `suspended -> restoring`
+/// claim, the lifecycle trigger sets it and [`advance_fresh_restore_claim_cutoff`]
+/// advances it past any lock wait on `sandboxes`. The restore lease protects an
 /// active re-drive from the transient-lifecycle sweeper, with one exception:
 /// when the sweeper's restoring-episode deadline is configured, an overdue
 /// episode (`sweeper::restoring_episode_overdue`) passes the lease and owner
@@ -158,15 +298,16 @@ pub async fn claim_evacuation_restore(
 ///
 /// `evacuation_target` is bound as `$5`, which this statement doesn't read;
 /// it keeps the parameter list the statement has always been prepared with.
-pub async fn claim_user_restore(
-    executor: impl Executor<'_>,
+pub async fn claim_user_restore_checked(
+    executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
     lease_ttl_secs: i64,
     restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
     evacuation_target: Option<SandboxLifecycle>,
-) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
+    let mut tx = executor.begin_claim().await?;
+    let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
                        FROM sandboxes
@@ -218,8 +359,29 @@ pub async fn claim_user_restore(
     .bind(Some(restore_lease_token))
     .bind(execution_ownership_ttl_secs)
     .bind(evacuation_target.map(SandboxLifecycle::as_str))
-    .fetch_optional(executor.into_sqlx())
-    .await?)
+    .fetch_optional(tx.as_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if let Some(row) = &claimed
+        && !row.lifecycle.trim().eq_ignore_ascii_case("restoring")
+    {
+        commit_fresh_restore_claim(tx, sandbox_id).await?;
+    } else {
+        tx.end(true).await?;
+    }
+    Ok(claimed)
+}
+
+/// Delegates to [`claim_user_restore_checked`].
+pub async fn claim_user_restore(
+    exec: impl RestoreClaimHandle<'_>,
+    id: SandboxId,
+    ttl: i64,
+    tok: Uuid,
+    own_ttl: i64,
+    target: Option<SandboxLifecycle>,
+) -> Result<Option<RestoreClaimRow>, DbError> {
+    Ok(claim_user_restore_checked(exec, id, ttl, tok, own_ttl, target).await?)
 }
 
 /// Take the restore lease of a markerless `restoring` row without moving its
@@ -346,18 +508,7 @@ pub async fn revert_restore_claim_retiring_placement<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-                        SET lifecycle = 'suspended',
-                            placement = 'unplaced',
-                            active_node_id = NULL,
-                            placement_changed_at = NULL
-                      WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(tx.into_sqlx())
-    .await?;
-    Ok(())
+    revert_restore_claim_retiring_placement_preserving_window(tx, sandbox_id, false).await
 }
 
 /// Revert an abandoned restore claim with no execution at all to
@@ -374,16 +525,7 @@ pub async fn revert_restore_claim_clearing_placement_clock<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-                        SET lifecycle = 'suspended',
-                            placement_changed_at = NULL
-                      WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(tx.into_sqlx())
-    .await?;
-    Ok(())
+    revert_restore_claim_clearing_placement_clock_preserving_window(tx, sandbox_id, false).await
 }
 
 /// Revert an abandoned restore claim's lifecycle to `suspended`, leaving
@@ -399,13 +541,59 @@ pub async fn revert_restore_claim_lifecycle<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(tx.into_sqlx())
-    .await?;
-    Ok(())
+    revert_restore_claim_lifecycle_preserving_window(tx, sandbox_id, false)
+        .await
+        .map(|_| ())
+}
+
+/// Window-preserving variant of [`revert_restore_claim_retiring_placement`].
+pub async fn revert_restore_claim_retiring_placement_preserving_window<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    keep_restoring: bool,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
+    );
+    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
+    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
+}
+
+/// Window-preserving variant of [`revert_restore_claim_clearing_placement_clock`].
+pub async fn revert_restore_claim_clearing_placement_clock_preserving_window<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    keep_restoring: bool,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
+    );
+    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
+    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
+}
+
+/// Window-preserving variant of [`revert_restore_claim_lifecycle`] (rotating
+/// `restore_lease_token` when `keep_restoring` is true).
+pub async fn revert_restore_claim_lifecycle_preserving_window<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    keep_restoring: bool,
+) -> Result<Option<Uuid>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN NOW() ELSE NULL END, restore_lease_token = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN $3::uuid ELSE NULL END WHERE id = $1 RETURNING restore_lease_token"
+    );
+    let q = sqlx::query_scalar::<_, Option<Uuid>>(q).bind(sandbox_id);
+    let q = q.bind(keep_restoring).bind(Uuid::now_v7());
+    Ok(q.fetch_optional((&mut *tx).into_sqlx()).await?.flatten())
 }
 
 /// Lock the sandbox row `FOR UPDATE` while it is still `restoring` under the
@@ -466,14 +654,20 @@ where
 
 /// What [`restore_revert_evidence`] reads of one row: the active execution
 /// the reverted claim created, if one is identifiable (its generation and
-/// pod name), whether any active execution exists, and whether the
-/// pre-restore source is proven restorable once the row is `suspended`.
+/// pod name), whether any active execution exists, whether the pre-restore
+/// source is proven restorable once the row is `suspended`, whether reverting
+/// to `suspended` would forfeit the pre-claim source window to a post-claim
+/// snapshot, and whether the `restoring` retry has a proven source when the row
+/// stays `restoring` instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreRevertEvidence {
     pub claimed_generation: Option<i64>,
     pub claimed_pod_name: Option<String>,
     pub any_active_execution: bool,
     pub source_proven: bool,
+    pub forfeits_window: bool,
+    pub forfeits_window_retaining_placement: bool,
+    pub retry_source_proven: bool,
 }
 
 /// Read the evidence a restore revert decides on, after
@@ -487,8 +681,10 @@ pub struct RestoreRevertEvidence {
 /// wrote `restore_lease_token`. Under the caller's row lock no other claim
 /// can replace the execution, and `lifecycle_changed_at` still reads this
 /// claim's `restoring` transition, so that execution is the one this claim
-/// created. The source proof is
-/// `pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists`.
+/// created. Both `source_proven` and `retry_source_proven` require agreement
+/// between the timestamp-ordered `K8sStore` selector
+/// (`suspend_restore_storage_uri`) and automatic capture-ordered selection
+/// before retiring an active execution.
 /// The caller must pass its open transaction.
 pub async fn restore_revert_evidence<C>(
     tx: &mut C,
@@ -501,7 +697,11 @@ where
 {
     /// Built once: every input is a literal or a bind placeholder.
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let proof = restore_retry_suspended_revert_snapshot_exists("s");
+        let susp_proven = restore_retry_suspended_revert_agreed("s", false);
+        let susp_retaining = restore_retry_suspended_revert_agreed("s", true);
+        let forfeits_window = restore_revert_forfeits_window_agreed("s", false);
+        let forfeits_retaining = restore_revert_forfeits_window_agreed("s", true);
+        let retry_proven = restore_retry_source_agreed("s");
         sql!(format!(
             "SELECT claimed.generation,
                     claimed.pod_name,
@@ -511,8 +711,12 @@ where
                          WHERE e.sandbox_id = s.id
                            AND e.active
                     ),
-                    {proof}
+                    proofs.susp_proven,
+                    CASE WHEN proofs.susp_proven THEN FALSE ELSE {forfeits_window} END,
+                    CASE WHEN proofs.susp_retaining THEN FALSE ELSE {forfeits_retaining} END,
+                    proofs.retry_proven
                FROM sandboxes s
+               CROSS JOIN LATERAL (SELECT {susp_proven} AS susp_proven, {susp_retaining} AS susp_retaining, {retry_proven} AS retry_proven) proofs
                LEFT JOIN LATERAL (
                    SELECT e.generation, e.pod_name
                      FROM sandbox_k8s_executions e
@@ -529,23 +733,30 @@ where
               WHERE s.id = $1"
         ))
     });
-    let (claimed_generation, claimed_pod_name, any_active_execution, source_proven): (
-        Option<i64>,
-        Option<String>,
-        bool,
-        bool,
-    ) = sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
-        .bind(sandbox_id)
-        .bind(restore_lease_token)
-        .bind(activation_attempt.map(|(attempt, _)| attempt))
-        .bind(activation_attempt.map(|(_, generation)| generation))
-        .fetch_one(tx.into_sqlx())
-        .await?;
+    let (
+        claimed_generation,
+        claimed_pod_name,
+        any_active_execution,
+        source_proven,
+        forfeits_window,
+        forfeits_window_retaining_placement,
+        retry_source_proven,
+    ): (Option<i64>, Option<String>, bool, bool, bool, bool, bool) =
+        sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .bind(restore_lease_token)
+            .bind(activation_attempt.map(|(attempt, _)| attempt))
+            .bind(activation_attempt.map(|(_, generation)| generation))
+            .fetch_one(tx.into_sqlx())
+            .await?;
     Ok(RestoreRevertEvidence {
         claimed_generation,
         claimed_pod_name,
         any_active_execution,
         source_proven,
+        forfeits_window,
+        forfeits_window_retaining_placement,
+        retry_source_proven,
     })
 }
 
@@ -556,6 +767,10 @@ where
 pub struct RestoreOwnershipSnapshot {
     pub lifecycle: String,
     pub evacuation_restore_target: Option<String>,
+    /// True when `suspended` with a `disk`-only pin.
+    pub memory_dropped: bool,
+    /// True while `suspended` with `restore_lease_expires_at > clock_timestamp()`.
+    pub memory_drop_sealed: bool,
     pub lease_remaining_secs: f64,
     pub execution_remaining_secs: f64,
 }
@@ -572,11 +787,13 @@ pub async fn restore_ownership_snapshot(
     sandbox_id: SandboxId,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreOwnershipSnapshot>, DbError> {
-    let row: Option<(String, Option<String>, f64, f64)> = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                    evacuation_restore_target,
+    let row: Option<(String, Option<String>, bool, bool, f64, f64)> = sqlx::query_as(sql!(
+        "SELECT s.lifecycle,
+                    s.evacuation_restore_target,
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.restore_lease_expires_at > clock_timestamp(), FALSE),
                     GREATEST(
-                        EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW())),
+                        EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())),
                         0.0
                     )::float8,
                     GREATEST(
@@ -599,13 +816,20 @@ pub async fn restore_ownership_snapshot(
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(row.map(
-        |(lifecycle, evacuation_restore_target, lease_remaining_secs, execution_remaining_secs)| {
-            RestoreOwnershipSnapshot {
-                lifecycle,
-                evacuation_restore_target,
-                lease_remaining_secs,
-                execution_remaining_secs,
-            }
+        |(
+            lifecycle,
+            evacuation_restore_target,
+            memory_dropped,
+            memory_drop_sealed,
+            lease_remaining_secs,
+            execution_remaining_secs,
+        )| RestoreOwnershipSnapshot {
+            lifecycle,
+            evacuation_restore_target,
+            memory_dropped,
+            memory_drop_sealed,
+            lease_remaining_secs,
+            execution_remaining_secs,
         },
     ))
 }
@@ -619,6 +843,7 @@ pub struct UserRestoreObservationRow {
     pub sandbox_id: SandboxId,
     pub lifecycle: String,
     pub evacuation_restore_target: Option<String>,
+    pub memory_dropped: bool,
     pub lease_remaining_secs: f64,
     pub execution_remaining_secs: f64,
     pub generation: Option<i64>,
@@ -642,6 +867,7 @@ pub async fn observe_user_restores(
         Uuid,
         String,
         Option<String>,
+        bool,
         f64,
         f64,
         Option<i64>,
@@ -653,6 +879,7 @@ pub async fn observe_user_restores(
         "SELECT s.id,
                     s.lifecycle,
                     s.evacuation_restore_target,
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
                     GREATEST(EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())), 0.0)::float8,
                     GREATEST(
                         CASE
@@ -689,6 +916,7 @@ pub async fn observe_user_restores(
                 sandbox_id,
                 lifecycle,
                 evacuation_restore_target,
+                memory_dropped,
                 lease_remaining_secs,
                 execution_remaining_secs,
                 generation,
@@ -699,6 +927,7 @@ pub async fn observe_user_restores(
                 sandbox_id: SandboxId::from_uuid(sandbox_id),
                 lifecycle,
                 evacuation_restore_target,
+                memory_dropped,
                 lease_remaining_secs,
                 execution_remaining_secs,
                 generation,
@@ -709,3 +938,6 @@ pub async fn observe_user_restores(
         )
         .collect())
 }
+
+#[cfg(test)]
+mod tests;

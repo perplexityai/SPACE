@@ -26,6 +26,7 @@ use pplx_space_template_model::{
 use sqlx::PgPool;
 
 mod activating_client;
+mod capture_order_selectors;
 mod idle_suspended;
 mod live_adoption;
 mod restore_lease_completion;
@@ -2168,7 +2169,7 @@ async fn fresh_restore_claim_preserves_suspended_source_semantics() -> TestResul
             "{source_shape} source is a fresh restore"
         );
 
-        let candidates = fixture
+        let (candidates, _) = fixture
             .substrate
             .direct_restore_candidates_or_unavailable(sandbox_id, lease)
             .await?;

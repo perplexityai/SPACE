@@ -9,7 +9,7 @@ add the host setup SPACE's node services expect to find:
 | `00-wait-cloud-init.sh`, `00-grow-root.sh` | Waits for first boot to settle and grows the root filesystem |
 | `01-partitions.sh` | `/space` on the root volume, a swap file, and a btrfs loopback image at `/space/cache` |
 | `02-users.sh`, `08-sudoers.sh`, `10-ssh-key.sh` | The `deploy` and `dev` users, their sudo rules, and an optional SSH key |
-| `03-packages.sh` | A full package upgrade, base tools, and `btrfs-progs` from AL2023's supplementary SPAL repository; automatic updates off, since nodes are patched by replacing the image |
+| `03-packages.sh` | A full package upgrade, base tools, and `btrfs-progs` from AL2023's supplementary SPAL repository; automatic updates off, since nodes are patched by replacing the image. Removes `lvm2`, which SPACE does not use |
 | `04-firecracker.sh` | Firecracker and the jailer from their GitHub release, and a guest kernel from Firecracker's CI bucket, baked into the existing execution roots `/space/vendor/{firecracker,kernels}`; node-manager creates the separate, initially empty managed store `/space/vendor/artifacts` |
 | `05-grpc-health-probe.sh` | A checksum-pinned gRPC health probe for host-side worker service startup and health checks |
 | `06-e2fsprogs.sh` | e2fsprogs 1.47, built from source; AL2023's 1.46 can't handle the seed rootfs |
@@ -18,7 +18,13 @@ add the host setup SPACE's node services expect to find:
 | `11-nvme-cache.sh` | A boot-time service that formats instance-store NVMe as the btrfs `/space/cache`, replacing the loopback image. The node's user data runs the same script, so it holds a lock, and a run that finished leaves a marker that makes later runs that boot a no-op. After granting the cache to `space-cache-rw`, it returns the rehydrated kernel and asset trees to root-only and makes the two shared cache parents sticky |
 | `12-nodeadm-config-retry.sh` | Retries `nodeadm-config.service` on a transient IMDS failure at boot |
 | `13-gpu-passthrough.sh` | Adds `intel_iommu=on iommu=pt` to every worker kernel and loads VFIO modules so x86 GPU hardware can be assigned when present |
-| `99-cleanup.sh` | Key-only SSH and image cleanup |
+| `99-cleanup.sh` | Masks the udev rules that run `pvscan` or `mdadm` on new block devices, then key-only SSH and image cleanup |
+
+A node keeps the image it launched from. Before a node launched from an image
+without the `03-packages.sh` and `99-cleanup.sh` steps above takes sandboxes,
+replace it or run [`host-udev-mask.sh`](../kind/scripts/host-udev-mask.sh) on it;
+[node update strategies](../../../docs/space/aws/node-update-strategies.md)
+explains when each node group adopts a new image.
 
 Nothing is downloaded from a private source, and every artifact the recipes
 download directly is checked against a pinned SHA-256: the Firecracker release

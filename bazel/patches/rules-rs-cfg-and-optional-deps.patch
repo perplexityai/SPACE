@@ -1,0 +1,25 @@
+diff --git a/rs/private/cargo_workspace_graph.bzl b/rs/private/cargo_workspace_graph.bzl
+--- a/rs/private/cargo_workspace_graph.bzl
++++ b/rs/private/cargo_workspace_graph.bzl
+@@ -623,7 +623,8 @@
+             for triple in match_info.matches:
+                 if not is_first_party_dep or materialize_workspace_members:
+                     workspace_dep_labels_by_triple[triple].add(":" + dep_name)
+-                feature_resolutions.features_enabled[triple].update(features)
++                if not dep.get("optional"):
++                    feature_resolutions.features_enabled[triple].update(features)
+ 
+     for crate, annotation_versions in annotations.items():
+         for version_key, annotation in annotation_versions.items():
+diff --git a/rs/private/cfg_parser.bzl b/rs/private/cfg_parser.bzl
+--- a/rs/private/cfg_parser.bzl
++++ b/rs/private/cfg_parser.bzl
+@@ -318,6 +318,8 @@
+ def _eval_eq(ctx, key, value, features):
+     if key == "feature":
+         return value in features
++    if key == "target_has_atomic" and ctx["target_arch"] in ["x86_64", "aarch64"]:
++        return value in ["8", "16", "32", "64", "ptr"]
+     if key == "target_feature":
+         return _target_has_feature(ctx, value)
+     known = [

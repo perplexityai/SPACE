@@ -1,0 +1,41 @@
+load("//bazel:ts.bzl", "space_ts_library", "space_ts_test")
+
+space_ts_library(
+    name = "src",
+    srcs = [
+        "api.ts",
+        "browser.ts",
+        "capture.ts",
+        "compare.ts",
+        "config.ts",
+        "drain-v2.ts",
+        "fixtures.ts",
+        "gifs.ts",
+        "loop.ts",
+        "nodes.ts",
+        "recorder.ts",
+        "seed.ts",
+        "stack.ts",
+        "steps.ts",
+    ],
+    tsconfig_types = ["node"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright",
+    ],
+)
+
+space_ts_test(
+    name = "src_test",
+    srcs = [
+        "drain-v2.test.ts",
+        "loop.test.ts",
+    ],
+    data = ["//ui:drain_preview"],  # keep
+    tsconfig_types = ["node"],
+    deps = [
+        ":src",
+        "//:node_modules/@types/node",
+    ],
+)

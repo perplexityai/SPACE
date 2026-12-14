@@ -1,0 +1,19 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "fake_ec2_lib",
+    srcs = [
+        "eks.go",
+        "groups.go",
+        "main.go",
+    ],
+    importpath = "github.com/perplexityai/SPACE/infra/space/kind/fake-ec2",
+    visibility = ["//visibility:private"],
+)
+
+go_binary(
+    name = "space-kind-fake-ec2",
+    embed = [":fake_ec2_lib"],
+    pure = "on",
+    visibility = ["//visibility:public"],
+)

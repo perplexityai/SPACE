@@ -579,6 +579,7 @@ impl SandboxManagerService {
             started_at: create_started_at,
             publish_node_state: context.publish_node_state,
             durability: context.durability,
+            push_priority: context.push_priority(),
         };
         Ok((blocking_local_artifact_id, publication))
     }

@@ -1,7 +1,5 @@
-'use client';
-
 import { Suspense, useEffect, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'wouter';
 import {
   Alert,
   Button,
@@ -64,7 +62,8 @@ export default function ApiKeysPage() {
 
 function ApiKeysPageContent() {
   // `?org=<id>` opens a given organization's keys (linked from its page).
-  const requestedOrgId = useSearchParams().get('org');
+  const [searchParams] = useSearchParams();
+  const requestedOrgId = searchParams.get('org');
   const { message } = App.useApp();
   const { org: signedInOrg, user: signedInUser } = useAuth();
   const [organizations, setOrganizations] = useState<Organization[]>([]);

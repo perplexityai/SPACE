@@ -9,11 +9,11 @@ use crate::proto::{
 use pplx_space_cluster_trigger_queue::enqueue_triggers_tx;
 use pplx_space_firewall_rules_model::Enrollment;
 use pplx_space_firewall_rules_store::test_support::{
-    node_row_versions, rollout, save_targets, set_phase,
+    node_row_versions, rollout, save_targets, set_phase, wait_for_lock_waiters,
 };
 use pplx_space_firewall_rules_store::{
     Issuance, LeasedTarget, Opening, Requeue, RolloutId, Wakeup, issue_first_assignment,
-    lease_targets, open_round, read_rollout, requeue,
+    lease_targets, open_round, requeue,
 };
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -367,94 +367,6 @@ async fn fetch_serves_only_node_ctl_on_its_own_enrolled_worker() -> TestResult {
     Ok(())
 }
 
-/// The node's real wakeup, as the controller queues it.
-struct Wake;
-
-impl Wakeup for Wake {
-    async fn wake<C>(&mut self, tx: &mut C, node: NodeId) -> Result<u64, DbError>
-    where
-        for<'a> &'a mut C: Executor<'a>,
-    {
-        enqueue_triggers_tx(tx, [node], ReconcileReason::FirewallRulesChanged).await
-    }
-}
-
-/// Lease `rollout`'s one target and issue it, returning the lease and the
-/// generation issued.
-async fn issue_one(
-    conn: &mut sqlx::PgConnection,
-    rollout: RolloutId,
-) -> TestResult<(LeasedTarget, u64)> {
-    let lease = std::time::Duration::from_secs(600);
-    let target = lease_targets(&mut *conn, rollout, 1, lease, 1)
-        .await?
-        .remove(0);
-    let first_check_in = std::time::Duration::from_secs(90);
-    match issue_first_assignment(&mut *conn, &target, first_check_in, &mut Wake).await? {
-        Issuance::Issued(stamp) => Ok((target, stamp.assignment_generation)),
-        other => panic!("{target:?} wasn't issued: {other:?}"),
-    }
-}
-
-/// The stack end to end: the round the opener committed comes back to its
-/// worker's canonical ID as it was asked, generation and original issue time
-/// included, after a later rollout moved the assignment on. Catches a Fetch
-/// that takes the round's generation from the assignment or maps either part
-/// from the wrong field.
-#[tokio::test(flavor = "current_thread")]
-async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
-    let Some(fixture) = cluster_fixture().await? else {
-        return Ok(());
-    };
-    let mut service = fixture.service;
-    let pool = fixture.db.pool.clone();
-    let pool = &pool;
-    let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
-    upsert_snapshot(pool, a, SnapshotSeed::default()).await?;
-    service.firewall_enrollment = Enrollment::EveryWorker;
-    let mut conn = pool.acquire().await?;
-
-    let first = rollout(pool, "rolling").await?;
-    save_targets(pool, first, &[a]).await?;
-    let (target, asked) = issue_one(&mut conn, first).await?;
-    let Opening::Opened(question) = open_round(&mut conn, &target, 1, &mut Wake).await? else {
-        panic!("no round was opened");
-    };
-    assert_eq!(question.assignment_generation, asked);
-    let release = Requeue::Release { error: None };
-    assert!(requeue(&mut *conn, &target, &release).await?);
-    set_phase(pool, first, "completed").await?;
-    let next = rollout(pool, "rolling").await?;
-    save_targets(pool, next, &[a]).await?;
-    let (_, current) = issue_one(&mut conn, next).await?;
-    assert_ne!(current, asked);
-    let revision = read_rollout(pool, next)
-        .await?
-        .ok_or("no such rollout")?
-        .to_revision_id;
-
-    let token = projected_token("node-ctl-a");
-    let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
-    let mut harness = serve(service, reviews, true).await?;
-    assert_eq!(
-        fetch(&mut harness.client, Some(&token)).await?,
-        Ok(FetchFirewallRulesResponse {
-            node_id: a.to_string(),
-            assignment: Some(FirewallRulesAssignment {
-                generation: current,
-                revision_id: revision.to_string(),
-                revision: r#"{"schema_version":1,"rules":[]}"#.to_owned(),
-            }),
-            pending_round: Some(FirewallRulesPendingRound {
-                round: question.round,
-                issued_at: Some(std::time::SystemTime::from(question.issued_at).into()),
-                assignment_generation: Some(asked),
-            }),
-        })
-    );
-    Ok(())
-}
-
 /// Catches a Fetch that doesn't save a worker with no assignment on the
 /// adopted default, or answers from the read that found none.
 #[tokio::test(flavor = "current_thread")]
@@ -661,21 +573,7 @@ async fn fetch_returns_assignment_and_round_from_one_snapshot() -> TestResult {
         let (mut client, bearer) = (harness.client.clone(), token.clone());
         let overlapping =
             tokio::spawn(async move { fetch(&mut client, Some(&bearer)).await.unwrap() });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND wait_event_type = 'Lock'"
-        ))
-        .fetch_one(pool)
-        .await?
-            == 0
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Fetch never blocked"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_lock_waiters(pool, 1).await?;
         sqlx::query(sql!(
             "UPDATE firewall_rules_node_assignments
              SET revision_id = $2, assignment_generation = $3

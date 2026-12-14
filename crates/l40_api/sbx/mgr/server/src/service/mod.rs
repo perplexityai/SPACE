@@ -2088,6 +2088,8 @@ mod grpc_lifecycle;
 /// `tower::Service`.
 #[cfg(test)]
 pub(crate) use grpc_lifecycle::answer;
+#[cfg(test)]
+pub(crate) use grpc_lifecycle::with_cluster_api;
 mod grpc_local_backup_inventory;
 mod grpc_memory_policy;
 mod grpc_net_gateway;

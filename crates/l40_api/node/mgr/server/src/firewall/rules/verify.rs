@@ -32,6 +32,20 @@ pub(crate) fn verify_with(
     netns: &File,
     nft: &Nft<'_>,
 ) -> Verification {
+    read_with(revision, netns, nft).verification
+}
+
+/// One read of the owned table, for a caller that installs next.
+#[derive(Debug)]
+pub(crate) struct Read {
+    pub(crate) verification: Verification,
+    /// Linux listed the family's tables, and the owned one wasn't among
+    /// them. Any other failure leaves this false.
+    pub(crate) absent: bool,
+}
+
+/// [`verify_with`], also saying whether the owned table was absent.
+pub(crate) fn read_with(revision: &FirewallRuleRevision, netns: &File, nft: &Nft<'_>) -> Read {
     let list = |args: &[&str]| nft(netns, args, &[], crate::host_command::PROBE_BUDGET);
     observed(
         revision,
@@ -47,19 +61,27 @@ fn observed(
     revision: &FirewallRuleRevision,
     table: io::Result<Output>,
     tables: impl FnOnce() -> io::Result<Output>,
-) -> Verification {
+) -> Read {
+    let mut absent = false;
     let checked = stdout(table)
         .map_err(|failed| {
             match stdout(tables()).and_then(|tables| owned_table_listed(&tables)) {
-                Ok(false) => mismatch(format!("no table {FAMILY} {TABLE}")),
+                Ok(false) => {
+                    absent = true;
+                    mismatch(format!("no table {FAMILY} {TABLE}"))
+                }
                 // Listed, or unreadable too: only the first failure says why.
                 Ok(true) | Err(_) => failed,
             }
         })
         .and_then(|table| check(revision, &table));
-    match checked {
+    let verification = match checked {
         Ok(()) => Verification::Match,
         Err(verification) => verification,
+    };
+    Read {
+        verification,
+        absent,
     }
 }
 

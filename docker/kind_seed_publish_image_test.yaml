@@ -1,0 +1,43 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  entrypoint: ["/opt/space/bin/seed-publish-entry.sh"]
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-seed-publish"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "seed-publish-entry.sh"
+    path: "/opt/space/bin/seed-publish-entry.sh"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "manifest_execution_to_proto.py"
+    path: "/opt/space/bin/manifest_execution_to_proto.py"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "grpcurl"
+    path: "/usr/local/bin/grpcurl"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "aws cli"
+    path: "/usr/local/bin/aws"
+    shouldExist: true
+  - name: "aws cli binary"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/aws"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "cluster.proto"
+    path: "/opt/space/proto/node/api/v1/cluster.proto"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

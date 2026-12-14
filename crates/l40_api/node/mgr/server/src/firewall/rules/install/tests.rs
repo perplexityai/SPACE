@@ -7,8 +7,8 @@ use std::time::Duration;
 use pplx_space_firewall_rules_protocol::decode_revision;
 use serde_json::{Value, json};
 
-use super::{InstallOutcome, install, submit};
-use crate::firewall::rules::{TableConstruction, render};
+use super::{InstallOutcome, create_with, install, replacing, submit};
+use crate::firewall::rules::{TableConstruction, nft, render};
 use crate::firewall::{apply_nft_json, nft_output};
 use crate::netns_tests::{TestNamespace, contained};
 
@@ -101,6 +101,29 @@ fn install_creates_and_replaces_only_the_owned_table() {
     assert_eq!(list(&target, &baseline), Some(baseline_before));
 }
 
+// Catches a create that fails on an absent table or builds it inexactly, or
+// that changes or adds to a table already there instead of refusing.
+#[test]
+fn create_builds_only_an_absent_table() {
+    if !pplx_space_test_env::root_or_skip(PRIVILEGE) {
+        return;
+    }
+    let target = TestNamespace::create();
+    let netns = pinned(&target);
+    let first = udp_port(53);
+    let outcome = contained(|| create_with(&first, &netns, &nft));
+    assert!(matches!(outcome, InstallOutcome::Committed), "{outcome:?}");
+    assert_eq!(owned_table(&target).as_deref(), Some(first.commands()));
+    let before = ruleset(&target);
+
+    let outcome = contained(|| create_with(&udp_port(54), &netns, &nft));
+    assert!(
+        matches!(&outcome, InstallOutcome::Rejected { stderr } if stderr.contains("File exists")),
+        "{outcome:?}"
+    );
+    assert_eq!(ruleset(&target), before);
+}
+
 // Catches a replacement split into separate delete and rebuild commits: a
 // late kernel refusal must leave the old table and its handles in place. This
 // is the usual Rejected case, not a promise Rejected makes.
@@ -154,7 +177,7 @@ fn timeout_after_dispatch_is_unknown_and_reaps_the_child() {
 
     let outcome = contained(|| {
         submit(
-            &udp_port(53),
+            replacing(&udp_port(53)),
             &pinned(&target),
             &|netns, args, stdin, budget| {
                 crate::net::command_output_in_pinned_ns(

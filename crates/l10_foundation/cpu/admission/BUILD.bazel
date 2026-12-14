@@ -1,0 +1,46 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/admission.rs",
+        "src/lib.rs",
+        "src/quota.rs",
+    ],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_cpu_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/admission.rs",
+        "src/admission/tests.rs",
+        "src/lib.rs",
+        "src/quota.rs",
+        "src/quota/tests.rs",
+    ],
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_cpu_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:futures-util-0.3.34",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+    ],
+)

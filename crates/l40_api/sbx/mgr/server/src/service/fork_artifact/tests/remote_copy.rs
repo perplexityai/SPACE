@@ -117,6 +117,11 @@ impl Transfers {
     }
 
     fn push(&self, request: PushFileRequest) -> Result<PushFileResponse, Status> {
+        assert_eq!(
+            request.priority,
+            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+            "fork artifact push must use foreground priority"
+        );
         let artifact = Path::new(&request.local_path)
             .file_name()
             .unwrap()

@@ -1296,9 +1296,14 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     .await?
     .ok_or("the user restore claim matched nothing")?;
     let observation = fixture.store.observe_user_restore(leased).await?;
-    let UserRestoreObservation::InFlight { lease_remaining } = observation else {
+    let UserRestoreObservation::InFlight {
+        lease_remaining,
+        memory_drop_sealed,
+    } = observation
+    else {
         panic!("live lease must observe as in-flight, got {observation:?}");
     };
+    assert!(!memory_drop_sealed);
     assert!(
         lease_remaining > Duration::ZERO && lease_remaining <= Duration::from_secs(90),
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"
@@ -1769,6 +1774,8 @@ async fn materialization_claim_defers_when_suspend_commits_after_refresh() -> Te
                 SandboxLifecycle::Started,
                 None,
                 None,
+                None,
+                None,
             )
             .await
     });
@@ -1813,6 +1820,8 @@ async fn split_operation_stopped_start_retry_preserves_route_proof() -> TestResu
             SandboxLifecycle::Stopped,
             None,
             Some((route_a, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     fixture
@@ -2366,7 +2375,9 @@ async fn concurrent_claim_loses_to_cleanup_recovery(lifecycle: SandboxLifecycle)
     let claim_store = fixture.store.clone();
     let claim = tokio::spawn(async move {
         claim_store
-            .ensure_active_execution_claim_for_lifecycle(sandbox_id, lifecycle, None, None)
+            .ensure_active_execution_claim_for_lifecycle(
+                sandbox_id, lifecycle, None, None, None, None,
+            )
             .await
     });
     wait_for_blocked_query(
@@ -3516,7 +3527,13 @@ async fn stale_failed_started_recovery_does_not_converge_newer_execution(
     };
     let successor = fixture
         .store
-        .replace_active_execution_claim_if_generation(typed, stale_generation, "replaced", None)
+        .replace_active_execution_claim_if_generation(
+            typed,
+            stale_generation,
+            "replaced",
+            None,
+            None,
+        )
         .await?
         .expect("active recovery generation should be replaced");
 
@@ -3609,6 +3626,8 @@ async fn failed_started_recovery_follows_owned_successor_generation(
             SandboxLifecycle::Started,
             None,
             Some((activation_attempt_id, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     assert_eq!(materialization.row.generation, initial_generation);
@@ -3709,6 +3728,8 @@ async fn failed_started_recovery_without_attempt_does_not_steal_owned_generation
             SandboxLifecycle::Started,
             None,
             Some((activation_attempt_id, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     assert_eq!(materialization.row.generation, generation);
@@ -3918,7 +3939,13 @@ async fn started_recovery_follows_superseding_execution(fixture: &PostgresStore)
     };
     let replacement = fixture
         .store
-        .replace_active_execution_claim_if_generation(typed, first_generation, "replaced", None)
+        .replace_active_execution_claim_if_generation(
+            typed,
+            first_generation,
+            "replaced",
+            None,
+            None,
+        )
         .await?
         .expect("active recovery generation should be replaced");
 
@@ -3991,7 +4018,13 @@ async fn transient_create_dodge_handoff_yields_fresh_claim(fixture: &PostgresSto
     // so a later claim attempt dedupes against it instead of inserting.
     let replaced = fixture
         .store
-        .replace_active_execution_claim_if_generation(typed, first.row.generation, "replaced", None)
+        .replace_active_execution_claim_if_generation(
+            typed,
+            first.row.generation,
+            "replaced",
+            None,
+            None,
+        )
         .await?
         .expect("replacement claim");
     let reacquired = fixture.store.ensure_active_execution_claim(typed).await?;
@@ -4505,6 +4538,8 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
             SandboxLifecycle::Started,
             None,
             Some((attempt_a, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     assert_eq!(
@@ -4630,6 +4665,8 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
             SandboxLifecycle::Restoring,
             None,
             Some((restoring_attempt, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     assert!(
@@ -5047,6 +5084,7 @@ async fn stale_generation_cannot_complete_or_abandon_reused_attempt(
             first.generation,
             "replaced",
             Some((attempt, SandboxTransitionTargetState::Started)),
+            None,
         )
         .await?
         .ok_or("the replacement claimed nothing")?
@@ -5140,6 +5178,7 @@ async fn replacement_handler_claims_g7_after_lagging_g6_is_replaced(
             handler_a_claim.row.generation,
             "replaced",
             Some((replacement_attempt, SandboxTransitionTargetState::Started)),
+            None,
         )
         .await?
         .expect("handler B should replace the stale generation");
@@ -5167,6 +5206,7 @@ async fn replacement_handler_claims_g7_after_lagging_g6_is_replaced(
             sandbox_id,
             handler_a_claim.row.generation,
             "replaced",
+            None,
             None,
         )
         .await?;
@@ -5324,6 +5364,8 @@ async fn blank_pod_uid_decodes_as_absent_for_active_execution(
             SandboxLifecycle::Started,
             None,
             Some((attempt, SandboxTransitionTargetState::Started)),
+            None,
+            None,
         )
         .await?;
     assert_eq!(initialized.row.activation_attempt_id, Some(attempt));
@@ -10267,7 +10309,7 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
         .ok_or("the sandboxes row is missing")?;
 
     let persist = |retry| {
-        store.persist_pod_node_placement_after_pod_exists(
+        store.persist_fenced_pod_node_placement(
             PodNodePlacement {
                 sandbox_id,
                 node_name: "ip-10-0-0-1.ec2.internal",
@@ -10277,6 +10319,8 @@ async fn placement_retryability_follows_the_operation_not_the_statement() -> Tes
                 address: Some("10.0.0.1"),
                 instance_id: None,
             },
+            None,
+            None,
             retry,
         )
     };

@@ -1,0 +1,49 @@
+{
+  "version": "v1",
+  "egress": {
+    "default_action": "deny",
+    "allow": [
+      {
+        "domain": "api.example.test"
+      },
+      {
+        "domain": "files.example.test"
+      }
+    ],
+    "deny": [],
+    "forward_rules": [
+      {
+        "rule_id": "custom",
+        "destination": {
+          "exact_host": "api.example.test",
+          "port": 8443
+        },
+        "target": {
+          "host": "proxy.example.net",
+          "port": 9443,
+          "path_prefix": "/in"
+        },
+        "credential_header_bindings": [
+          {
+            "header_name": "authorization",
+            "credential_reference_id": "00000000-0000-4000-8000-000000000001"
+          },
+          {
+            "header_name": "x-api-key",
+            "credential_reference_id": "00000000-0000-4000-8000-000000000002"
+          }
+        ]
+      },
+      {
+        "rule_id": "defaults",
+        "destination": {
+          "exact_host": "files.example.test"
+        },
+        "target": {
+          "host": "relay.example.net"
+        }
+      }
+    ]
+  },
+  "tls_interception": "on"
+}

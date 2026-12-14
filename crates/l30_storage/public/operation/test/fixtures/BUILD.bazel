@@ -1,0 +1,67 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/aged.rs",
+        "src/lib.rs",
+        "src/other_release.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/public/api:lib": "pplx_space_public_api",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_public_operation_test_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/public/api:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "@crates//:sqlx-0.9.0",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/aged.rs",
+        "src/lib.rs",
+        "src/other_release.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/public/api:lib": "pplx_space_public_api",
+        "//crates/l30_storage/postgres/pool:lib": "pplx_space_postgres_pool",
+        "//crates/l30_storage/public/operation/store:lib": "pplx_space_public_operation_store",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_public_operation_test_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/public/api:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "//crates/l30_storage/public/operation/store:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:time-0.3.55",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)

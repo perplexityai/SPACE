@@ -414,6 +414,7 @@ struct ResolvedPodInstance {
     ip: PodIp,
     source: support::PodIpSource,
     pod_uid: Option<PodUid>,
+    node_name: Option<String>,
     generation: i64,
     /// The sandbox row read with the execution was `restoring`. A path that
     /// serves a user request must not dial such a pod (see
@@ -967,6 +968,10 @@ pub struct KubernetesSubstrate {
     /// reads so concurrent callers missing the reflector cache share one
     /// apiserver request under their own deadlines.
     pod_get_coalescer: PodGetCoalescer,
+    /// Per-process coalescer for cold-cache `GET /api/v1/nodes/{name}` lookups
+    /// during pod placement so concurrent cold misses share one bounded
+    /// apiserver request per node name.
+    node_get_coalescer: Arc<pod_ops::NodeLookupCoalescer>,
     /// Per-replica concurrency and spacing cap for readiness fallback
     /// `GET /pods/{name}` reads during reflector brownouts.
     readiness_fallback_gate: wait_ready::ReadinessFallbackGate,
@@ -985,6 +990,8 @@ pub struct KubernetesSubstrate {
     /// The runtime environment policy the resume- and start-time upgrade
     /// decision reads, shared by clones.
     runtime_policy: pplx_space_substrate::runtime_upgrade::RuntimePolicyCache,
+    /// Optional restore-time checkpoint memory drop executor.
+    memory_drop: Option<Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>>,
     /// Readiness, preserve-decision, suspend and connect budgets. Production
     /// takes the default, which is the constants each one names.
     budgets: SubstrateBudgets,
@@ -1059,6 +1066,7 @@ impl KubernetesSubstrate {
                             task_tracker.clone(),
                         ),
                     ),
+                    node_get_coalescer: Arc::new(pod_ops::NodeLookupCoalescer::new()),
                     readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
                     store,
                     pod_store,
@@ -1074,6 +1082,7 @@ impl KubernetesSubstrate {
                     recovery_join_backoff: execution::RecoveryJoinBackoffPolicy::default(),
                     runtime_policy:
                         pplx_space_substrate::runtime_upgrade::RuntimePolicyCache::default(),
+                    memory_drop: None,
                     budgets: SubstrateBudgets::default(),
                     shutdown_token,
                     task_tracker,
@@ -1084,6 +1093,29 @@ impl KubernetesSubstrate {
                 message: format!("substrate initialization failed: {err}"),
             }),
         }
+    }
+
+    /// Rebind background task tracking and cooperative cancellation to a
+    /// caller-owned lifecycle scope while keeping reflector caches warm.
+    pub fn with_lifecycle(
+        mut self,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+    ) -> Self {
+        self.restore_waiters = RestoreWaiters::new(
+            self.store.clone(),
+            shutdown_token.clone(),
+            task_tracker.clone(),
+        );
+        self.wake_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.pod_get_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.shutdown_token = shutdown_token;
+        self.task_tracker = task_tracker;
+        self
     }
 
     /// Reconcile kube Nodes carrying the sandbox selector into the SPACE
@@ -1550,6 +1582,7 @@ mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;
 mod runtime_upgrade;
+mod stopped_evacuation;
 mod support;
 // Public behind `test-support` so tests outside this module can build the
 // adapter with them, from this crate or another.
@@ -1571,6 +1604,10 @@ pub use node_sync::SyncNodeInventoryError;
 use pod_ops::ExecutionHydrationOutcome;
 use pod_ops::{ActivationAttemptAssignment, PodMaterializationOwnership, StartedRecoveryOwnership};
 use restore_intent::{RestoreClaimMode, RestoreIntent, RestorePodPlacement};
+pub use stopped_evacuation::{
+    LeftoverPodRemoval, LeftoverStoppedUpgrade, StoppedEvacuationOpening, leftover_stopped_upgrade,
+    open_stopped_evacuation, refresh_stopped_upgrade_reservation,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_substrate::{
     TEST_SANDBOX_NAMESPACE, release_stopped_evacuation_placement,

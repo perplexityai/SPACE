@@ -39,6 +39,9 @@ autoscaling:
   targetCPUUtilizationPercentage: 80
   targetMemoryAverageValue: 384Mi
 
+rollingUpdate:
+  maxSurge: 1
+
 # Graceful shutdown, as deployments run it, for both surfaces (one binary).
 #
 # On SIGTERM the process reports draining on /readyz and stops accepting in the
@@ -359,3 +362,7 @@ firewallRules:
 # `scripts/tests/test_node_drain_activation_parity.py` is what holds them
 # equal.
 nodeCensusResidency: "true"
+
+# Optional static object-store credentials + signing region for `MemoryDrop::from_env`.
+snapshotRegion: ""
+snapshotCredentialsSecretName: ""

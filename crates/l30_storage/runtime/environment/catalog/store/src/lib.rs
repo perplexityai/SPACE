@@ -221,5 +221,38 @@ pub async fn unretired_environments(
     .await?)
 }
 
+/// [`unretired_environments`] under [`hold_certified_edges_shared`] plus
+/// `FOR SHARE` on every unretired `runtime_environments` row in
+/// `environment_ref` order, both held until the caller's transaction ends.
+///
+/// An uncommitted [`record_node_certifications`] or [`recompute_all_edges`]
+/// holds the exclusive aggregate lock, forcing this read to wait and observe
+/// committed catalog rows and edges under `READ COMMITTED`. While this read
+/// holds the shared aggregate lock, changed publications and periodic edge
+/// recomputes see `pg_try_advisory_xact_lock` contend and return `Deferred`
+/// immediately without blocking `PublishNodeState` (identical reports still
+/// return `Unchanged` with no lock), while `FOR SHARE` blocks concurrent
+/// `retired_at` updates until the caller's transaction ends. Two callers
+/// holding the shared locks don't block each other. The caller must pass its
+/// open transaction.
+pub async fn unretired_environments_locked<C>(
+    tx: &mut C,
+) -> Result<Vec<CatalogEnvironmentRow>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    certifications::hold_certified_edges_shared(&mut *tx).await?;
+    Ok(sqlx::query_as::<_, CatalogEnvironmentRow>(sql!(
+        "SELECT environment_ref, runtime, runtime_version, kernel_version,
+                state_format_name, state_format_version, upgrade_edges, memory_edges
+           FROM runtime_environments
+          WHERE retired_at IS NULL
+          ORDER BY environment_ref
+            FOR SHARE"
+    ))
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?)
+}
+
 #[cfg(test)]
 mod tests;

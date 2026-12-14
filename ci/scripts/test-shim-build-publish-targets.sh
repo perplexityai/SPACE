@@ -12,6 +12,7 @@ set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHIM_SCRIPT="${TEST_DIR}/run-shim-build.sh"
+export BUILDKITE_COMMIT="${BUILDKITE_COMMIT:-0000000000000000000000000000000000000000}"
 
 EXPECT_TESTING="example-testing-bootstrap"
 EXPECT_PROD="example-prod-bootstrap"

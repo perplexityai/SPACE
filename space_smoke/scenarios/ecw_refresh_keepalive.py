@@ -7,7 +7,7 @@ from space_smoke.capabilities import EcwSandbox
 
 TIMEOUT_SECONDS = 30
 REFRESH_AFTER_SECONDS = 20
-VERIFY_AFTER_REFRESH_SECONDS = 17
+VERIFY_AFTER_REFRESH_SECONDS = 18
 
 
 @smoke.scenario(

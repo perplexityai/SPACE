@@ -16,7 +16,7 @@ use pplx_space_sql_locator::sql;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct StoppedEvacuationRow {
     /// The row is still a claimed stopped evacuation on the source node, and
-    /// that node is still force-draining.
+    /// that node is still force-draining under the v1 engine.
     pub claim_holds: bool,
     /// [`current_disk_artifact_backup_ready`] for the row.
     pub bytes_durable: bool,
@@ -25,15 +25,22 @@ pub struct StoppedEvacuationRow {
     pub marked: bool,
     /// A `creating` snapshot of the pinned artifact exists.
     pub upload_in_flight: bool,
+    /// The row is still a `stopped` resident of the source node, and that
+    /// node is still force-draining under the v1 engine: `claim_holds` without
+    /// the marker conjunct, for a step that acts on a row before any claim
+    /// re-checks the drain.
+    pub resident: bool,
 }
 
 /// `$1` = sandbox id, `$2` = source node id.
 ///
 /// `COALESCE(..., FALSE)` because two conjuncts are nullable columns: an
 /// unmarked row and a torn-down one have to read as "no claim", not decode as
-/// a NULL bool. The force-draining term matches `drain_phase = 'draining'` and
-/// `drain_mode = 'forced'` literally: a NULL or unrecognized mode reads as
-/// gentle. Its alias is `n_fd` so it can't shadow a joined `nodes n`.
+/// a NULL bool. The force-draining term matches `drain_phase = 'draining'`,
+/// `drain_mode = 'forced'`, and `drain_engine IS NULL` literally: a NULL or
+/// unrecognized mode reads as gentle, and a v2 or unrecognized drain engine is
+/// never v1's to evacuate. Its alias is `n_fd` so it can't shadow a joined
+/// `nodes n`.
 static STATE: LazyLock<String> = LazyLock::new(|| {
     let ready = current_disk_artifact_backup_ready("s");
     let pinned = snapshot_is_current_local_artifact("s", "sn");
@@ -48,6 +55,7 @@ static STATE: LazyLock<String> = LazyLock::new(|| {
                  WHERE n_fd.id = $2
                    AND n_fd.drain_phase = 'draining'
                    AND n_fd.drain_mode = 'forced'
+                   AND n_fd.drain_engine IS NULL
             )
              ), FALSE) AS claim_holds,
              {ready} AS bytes_durable,
@@ -59,7 +67,19 @@ static STATE: LazyLock<String> = LazyLock::new(|| {
                   WHERE sn.sandbox_id = s.id
                     AND {pinned}
                     AND sn.state = 'creating'
-             ) AS upload_in_flight
+             ) AS upload_in_flight,
+             COALESCE((
+                 s.lifecycle = 'stopped'
+                 AND s.active_node_id = $2
+                 AND EXISTS (
+                SELECT 1
+                  FROM nodes n_fd
+                 WHERE n_fd.id = $2
+                   AND n_fd.drain_phase = 'draining'
+                   AND n_fd.drain_mode = 'forced'
+                   AND n_fd.drain_engine IS NULL
+            )
+             ), FALSE) AS resident
              FROM sandboxes s
              WHERE s.id = $1"
     ))
@@ -117,6 +137,7 @@ static LONGEST_STALL: LazyLock<String> = LazyLock::new(|| {
                  WHERE n_fd.id = n.id
                    AND n_fd.drain_phase = 'draining'
                    AND n_fd.drain_mode = 'forced'
+                   AND n_fd.drain_engine IS NULL
             )
             AND s.evacuation_restore_target = 'stopped'
           ORDER BY stall_secs DESC, s.id DESC

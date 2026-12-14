@@ -13,9 +13,10 @@ use std::{fs, thread};
 use futures_util::stream::TryStreamExt;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, setns, unshare};
+use rtnetlink::packet_core::Nla;
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::address::AddressAttribute;
-use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags};
+use rtnetlink::packet_route::link::{InfoData, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use rtnetlink::packet_route::neighbour::NeighbourState;
 use rtnetlink::packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteScope, RouteType,
@@ -23,10 +24,14 @@ use rtnetlink::packet_route::route::{
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use rtnetlink::{Handle, IpVersion, LinkUnspec, LinkVeth, RouteMessageBuilder, new_connection};
 
-use crate::{DefaultIfaceError, NetnsEnterError, NetworkOpError, NetworkProbeError};
+use crate::{DefaultIfaceError, NetnsEnterError, NetworkOpError, NetworkProbeError, TapOwnership};
 
 const NETNS_DIR: &str = "/run/netns";
 const NETLINK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Linux UAPI `IFLA_TUN_OWNER` (`include/uapi/linux/if_link.h`).
+const IFLA_TUN_OWNER: u16 = 1;
+/// Linux UAPI `IFLA_TUN_GROUP` (`include/uapi/linux/if_link.h`).
+const IFLA_TUN_GROUP: u16 = 2;
 
 thread_local! {
     pub(super) static IN_NETNS_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -418,6 +423,66 @@ pub fn try_link_exists(name: &str, ns: Option<&str>) -> Result<bool, NetworkProb
     }
 }
 
+/// Returns the configured owner UID and group GID of the TUN/TAP link `name`
+/// in the named network namespace `ns` (or, without one, the calling thread's),
+/// via `RTM_GETLINK`. Returns `Ok(None)` if the link does not exist.
+pub fn try_tap_ownership(
+    name: &str,
+    ns: Option<&str>,
+) -> Result<Option<TapOwnership>, NetworkProbeError> {
+    let name = name.to_string();
+    let query_name = name.clone();
+    let read = move || {
+        block_on_netlink(async move {
+            with_handle(|handle| async move {
+                link_message(&handle, &name)
+                    .await
+                    .map(|link| link.map(|msg| parse_tap_ownership(&msg.attributes)))
+            })
+            .await
+        })
+    };
+
+    if let Some(ns) = ns {
+        probe_in_netns(ns, read)
+    } else {
+        read().map_err(|detail| NetworkProbeError::LinkQuery {
+            name: query_name,
+            detail,
+        })
+    }
+}
+
+pub(super) fn parse_tap_ownership(attributes: &[LinkAttribute]) -> TapOwnership {
+    let mut ownership = TapOwnership {
+        owner: None,
+        group: None,
+    };
+    for attr in attributes {
+        let LinkAttribute::LinkInfo(infos) = attr else {
+            continue;
+        };
+        for info in infos {
+            let LinkInfo::Data(InfoData::Tun(nlas)) = info else {
+                continue;
+            };
+            for nla in nlas {
+                if nla.value_len() == 4 {
+                    let mut bytes = [0u8; 4];
+                    nla.emit_value(&mut bytes);
+                    let id = u32::from_ne_bytes(bytes);
+                    match nla.kind() {
+                        IFLA_TUN_OWNER => ownership.owner = Some(id),
+                        IFLA_TUN_GROUP => ownership.group = Some(id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    ownership
+}
+
 /// Whether a host route, a /32 route to `dest` through the link `link`,
 /// exists in the named network namespace `ns` or, without one, the calling
 /// thread's. A missing link has no route.
@@ -596,10 +661,10 @@ async fn require_link_index(handle: &Handle, name: &str) -> Result<u32, String> 
         .ok_or_else(|| format!("link {name} not found"))
 }
 
-async fn link_index(handle: &Handle, name: &str) -> Result<Option<u32>, String> {
+async fn link_message(handle: &Handle, name: &str) -> Result<Option<LinkMessage>, String> {
     let mut links = handle.link().get().match_name(name.to_string()).execute();
     match links.try_next().await {
-        Ok(link) => Ok(link.map(|link| link.header.index)),
+        Ok(link) => Ok(link),
         Err(rtnetlink::Error::NetlinkError(error))
             if error
                 .code
@@ -609,6 +674,12 @@ async fn link_index(handle: &Handle, name: &str) -> Result<Option<u32>, String> 
         }
         Err(error) => Err(format!("failed to query link {name}: {error}")),
     }
+}
+
+async fn link_index(handle: &Handle, name: &str) -> Result<Option<u32>, String> {
+    link_message(handle, name)
+        .await
+        .map(|link| link.map(|link| link.header.index))
 }
 
 async fn link_name_by_index(handle: &Handle, index: u32) -> Result<Option<String>, String> {
@@ -974,10 +1045,12 @@ fn setns_file(file: &fs::File) -> Result<(), String> {
         .map_err(|error| format!("failed to switch network namespace: {error}"))
 }
 
-/// Creates the persistent TAP device `name` in the calling thread's network
-/// namespace. It outlives the descriptor that created it, until something
-/// deletes the link.
-pub fn create_persistent_tap(name: &str) -> Result<(), String> {
+/// Creates (or re-opens an existing unattached) persistent TAP device `name` in
+/// the calling thread's network namespace, owned by `owner:group` so an
+/// unprivileged process running as that UID/GID can attach without
+/// `CAP_NET_ADMIN` (required on Linux kernels with the CVE-2026-99281 fix).
+/// It outlives the descriptor that created it, until something deletes the link.
+pub fn create_persistent_tap(name: &str, owner: u32, group: u32) -> Result<(), String> {
     check_tap_name(name)?;
 
     let tun = fs::OpenOptions::new()
@@ -1003,6 +1076,29 @@ pub fn create_persistent_tap(name: &str) -> Result<(), String> {
     if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF, &mut req) } != 0 {
         return Err(format!(
             "failed to create tap device {name}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    // Set owner and group before persisting so a failure on a newly created
+    // TAP cleans up the device when `tun` is dropped instead of leaking an
+    // ownerless persistent link.
+    let owner_arg = libc::c_ulong::from(owner);
+    // SAFETY: `tun` is the fd returned by TUNSETIFF above; TUNSETOWNER takes
+    // the numeric UID by value.
+    if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETOWNER, owner_arg) } != 0 {
+        return Err(format!(
+            "failed to set owner {owner} on tap device {name}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let group_arg = libc::c_ulong::from(group);
+    // SAFETY: `tun` is the fd returned by TUNSETIFF above; TUNSETGROUP takes
+    // the numeric GID by value.
+    if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETGROUP, group_arg) } != 0 {
+        return Err(format!(
+            "failed to set group {group} on tap device {name}: {}",
             io::Error::last_os_error()
         ));
     }

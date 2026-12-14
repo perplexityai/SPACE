@@ -1,7 +1,8 @@
 //! Warm-pool claim, admitted-claim lookup, and pooled execution preparation.
 
-use super::pooled::PooledPodEnvironment;
+use super::pooled::{AdmittedPoolPodPlacement, PooledPodEnvironment};
 use super::*;
+use crate::pod_ops::PooledClaimPodObservation;
 
 impl KubernetesSubstrate {
     pub(super) async fn execute_claim_pooled_execution(
@@ -50,107 +51,141 @@ impl KubernetesSubstrate {
         // reason to invert this knob, and `nodes_ready()` cannot bound it
         // because `ReflectorReady::transition_to` is a one-way latch that keeps
         // reporting ready after the writer drops.
-        let mut placement: Option<ResolvedPlacement> = None;
-        let mut attempted_pool_shape = None;
-        for attempt in 1..=MAX_STALE_POOL_CLAIMS_PER_REQUEST {
-            let claim_attempt = pool::claim_pooled_execution(
-                self.store.pool(),
-                request,
-                &self.k8s.sandbox_namespace,
-                self.boots_template_twins(),
-            )
-            .await?;
-            attempted_pool_shape = claim_attempt.pool_shape;
-            let Some(claim) = claim_attempt.claim else {
-                return Ok(claim_attempt);
-            };
+        let mut claim_guard =
+            pool::PoolClaimCancelGuard::new(self.store.pool().clone(), self.task_tracker.clone());
+        let result: Result<PooledExecutionClaimAttempt, ControllerError> = async {
+            let mut placement: Option<ResolvedPlacement> = None;
+            let mut attempted_pool_shape = None;
+            let mut spent_reflector_wait = false;
+            for attempt in 1..=MAX_STALE_POOL_CLAIMS_PER_REQUEST {
+                let claim_attempt = pool::claim_pooled_execution(
+                    self.store.pool(),
+                    request,
+                    &self.k8s.sandbox_namespace,
+                    self.boots_template_twins(),
+                )
+                .await?;
+                attempted_pool_shape = claim_attempt.pool_shape;
+                let Some(claim) = claim_attempt.claim else {
+                    return Ok(claim_attempt);
+                };
+                claim_guard.track_active(&claim);
 
-            let pod = match self.read_sandbox_pod_settled(&claim.pod_name).await {
-                Ok(pod) => pod,
-                Err(error) => {
-                    pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                let claim_reflector_wait = if spent_reflector_wait {
+                    Duration::ZERO
+                } else {
+                    self.budgets.reflector_wait
+                };
+                let mut waited_for_reflector = false;
+                let pod = match self
+                    .read_pooled_claim_pod_with_wait(
+                        &claim,
+                        claim_reflector_wait,
+                        &mut waited_for_reflector,
+                        "failed to validate claimed Kubernetes warm-pool pod",
+                    )
+                    .await
+                {
+                    Ok(PooledClaimPodObservation::Observed(pod)) => {
+                        spent_reflector_wait |= waited_for_reflector;
+                        pod
+                    }
+                    Ok(PooledClaimPodObservation::ReflectorLagging) => {
+                        spent_reflector_wait |= waited_for_reflector;
+                        tracing::info!(
+                            claim_id = %claim.claim_id,
+                            sandbox_id = %claim.sandbox_id,
+                            pod_name = %claim.pod_name,
+                            attempt,
+                            "reflector still shows claimed Kubernetes warm-pool pod pre-Running; holding claim to try later pool candidates before releasing"
+                        );
+                        claim_guard.defer_active_as_lagging();
+                        continue;
+                    }
+                    Err(error) => {
+                        claim_guard.release_active().await?;
+                        tracing::warn!(
+                            claim_id = %claim.claim_id,
+                            sandbox_id = %claim.sandbox_id,
+                            pod_name = %claim.pod_name,
+                            attempt,
+                            %error,
+                            "failed to validate claimed Kubernetes warm-pool pod; released claim and falling back"
+                        );
+                        return Ok(PooledExecutionClaimAttempt::missed(
+                            claim_attempt.pool_shape,
+                        ));
+                    }
+                };
+                // Usability first, and this order matters. A pod that is gone,
+                // replaced, or finished makes every node question unanswerable —
+                // and it is the *stale claim* path, so the slot is invalidated and
+                // can never be handed to another caller. Asking the candidate set
+                // first would let an unreadable node turn a dead pod's slot into a
+                // `release`, which puts it back at the front of the queue for every
+                // create that follows.
+                if !pooled_claim_pod_is_usable(&claim, pod.as_deref()) {
                     tracing::warn!(
                         claim_id = %claim.claim_id,
                         sandbox_id = %claim.sandbox_id,
                         pod_name = %claim.pod_name,
                         attempt,
-                        %error,
-                        "failed to validate claimed Kubernetes warm-pool pod; released claim and falling back"
+                        "invalidating stale Kubernetes warm-pool claim"
                     );
-                    return Ok(PooledExecutionClaimAttempt::missed(
-                        claim_attempt.pool_shape,
-                    ));
-                }
-            };
-            // Usability first, and this order matters. A pod that is gone,
-            // replaced, or finished makes every node question unanswerable —
-            // and it is the *stale claim* path, so the slot is invalidated and
-            // can never be handed to another caller. Asking the candidate set
-            // first would let an unreadable node turn a dead pod's slot into a
-            // `release`, which puts it back at the front of the queue for every
-            // create that follows.
-            if !pooled_claim_pod_is_usable(&claim, pod.as_deref()) {
-                tracing::warn!(
-                    claim_id = %claim.claim_id,
-                    sandbox_id = %claim.sandbox_id,
-                    pod_name = %claim.pod_name,
-                    attempt,
-                    "invalidating stale Kubernetes warm-pool claim"
-                );
-                pool::invalidate_claimed_pool_slot(self.store.pool(), &claim).await?;
-                continue;
-            }
-            // The environment gate, on, admits only a pod whose worker booted
-            // the work's environment, on a node that publishes it. A refused
-            // slot leaves the pool, so the reconciler replaces it with a pod
-            // that requires both, and the create tries the next slot or boots
-            // cold.
-            match self
-                .pooled_pod_environment(request.template, &claim, pod.as_deref())
-                .await
-            {
-                Ok(PooledPodEnvironment::Admitted) => {}
-                Ok(
-                    refused
-                    @ (PooledPodEnvironment::NotPublished | PooledPodEnvironment::NotBooted),
-                ) => {
-                    tracing::info!(
-                        claim_id = %claim.claim_id,
-                        sandbox_id = %claim.sandbox_id,
-                        pod_name = %claim.pod_name,
-                        attempt,
-                        ?refused,
-                        "invalidating a warm-pool slot whose pod can't run the work's environment"
-                    );
-                    pool::invalidate_claimed_pool_slot(self.store.pool(), &claim).await?;
+                    claim_guard.invalidate_active(&claim).await?;
                     continue;
                 }
-                // Nothing shows the slot is unusable, so it goes back, as for
-                // a node group the cache can't answer.
-                unknown => {
-                    pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
-                    match unknown {
-                        Err(error) => tracing::warn!(
+                // The environment gate, on, admits only a pod whose worker booted
+                // the work's environment, on a node that publishes it. A refused
+                // slot leaves the pool, so the reconciler replaces it with a pod
+                // that requires both, and the create tries the next slot or boots
+                // cold.
+                match self
+                    .pooled_pod_environment(request.template, &claim, pod.as_deref())
+                    .await
+                {
+                    Ok(PooledPodEnvironment::Admitted) => {}
+                    Ok(
+                        refused
+                        @ (PooledPodEnvironment::NotPublished | PooledPodEnvironment::NotBooted),
+                    ) => {
+                        tracing::info!(
                             claim_id = %claim.claim_id,
+                            sandbox_id = %claim.sandbox_id,
                             pod_name = %claim.pod_name,
                             attempt,
-                            %error,
-                            "failed to read the warm-pool pod's environment; released claim \
-                             and falling back"
-                        ),
-                        Ok(_) => tracing::info!(
-                            claim_id = %claim.claim_id,
-                            pod_name = %claim.pod_name,
-                            attempt,
-                            "could not read the claimed warm pod's node; released the claim \
-                             and falling back"
-                        ),
+                            ?refused,
+                            "invalidating a warm-pool slot whose pod can't run the work's environment"
+                        );
+                        claim_guard.invalidate_active(&claim).await?;
+                        continue;
                     }
-                    return Ok(PooledExecutionClaimAttempt::missed(
-                        claim_attempt.pool_shape,
-                    ));
+                    // Nothing shows the slot is unusable, so it goes back, as for
+                    // a node group the cache can't answer.
+                    unknown => {
+                        claim_guard.release_active().await?;
+                        match unknown {
+                            Err(error) => tracing::warn!(
+                                claim_id = %claim.claim_id,
+                                pod_name = %claim.pod_name,
+                                attempt,
+                                %error,
+                                "failed to read the warm-pool pod's environment; released claim \
+                                 and falling back"
+                            ),
+                            Ok(_) => tracing::info!(
+                                claim_id = %claim.claim_id,
+                                pod_name = %claim.pod_name,
+                                attempt,
+                                "could not read the claimed warm pod's node; released the claim \
+                                 and falling back"
+                            ),
+                        }
+                        return Ok(PooledExecutionClaimAttempt::missed(
+                            claim_attempt.pool_shape,
+                        ));
+                    }
                 }
-            }
 
             let resolved = match placement.as_ref() {
                 Some(resolved) => resolved,
@@ -249,8 +284,7 @@ impl KubernetesSubstrate {
                                     "invalidating a warm-pool slot whose template no pooled \
                                      pod may host; this config drains and does not refill"
                                 );
-                                pool::invalidate_claimed_pool_slot(self.store.pool(), &claim)
-                                    .await?;
+                                claim_guard.invalidate_active(&claim).await?;
                             } else {
                                 crate::metrics::node_group_placement::pool_claim_admission(
                                     crate::metrics::node_group_placement::PoolClaimAdmission::Unresolved,
@@ -264,7 +298,7 @@ impl KubernetesSubstrate {
                                      and falling through to a cold create unless the request \
                                      pinned boot_mode=pool, which has no cold path"
                                 );
-                                pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                                claim_guard.release_active().await?;
                             }
                             return Ok(match refusal {
                                 Some(refusal) => PooledExecutionClaimAttempt::refused(
@@ -329,7 +363,7 @@ impl KubernetesSubstrate {
                                      group while no generic group admits this template; a \
                                      dedicated group exists without a default generic one"
                                 );
-                                pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                                claim_guard.release_active().await?;
                                 return Ok(PooledExecutionClaimAttempt::missed(
                                     claim_attempt.pool_shape,
                                 ));
@@ -352,7 +386,7 @@ impl KubernetesSubstrate {
                                      group admits this template; released the claim and \
                                      building cold rather than adopting unverified"
                                 );
-                                pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                                claim_guard.release_active().await?;
                                 return Ok(PooledExecutionClaimAttempt::missed(
                                     claim_attempt.pool_shape,
                                 ));
@@ -508,7 +542,7 @@ impl KubernetesSubstrate {
                                 "invalidating a warm-pool slot whose template no pooled pod \
                                  may host; this config drains and does not refill"
                             );
-                            pool::invalidate_claimed_pool_slot(self.store.pool(), &claim).await?;
+                            claim_guard.invalidate_active(&claim).await?;
                         } else {
                             tracing::info!(
                                 claim_id = %claim.claim_id,
@@ -518,7 +552,7 @@ impl KubernetesSubstrate {
                                  capacity, and nothing proves the slot is unusable by another \
                                  caller, so it goes back"
                             );
-                            pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                            claim_guard.release_active().await?;
                         }
                         return Ok(PooledExecutionClaimAttempt::refused(
                             claim_attempt.pool_shape,
@@ -556,7 +590,7 @@ impl KubernetesSubstrate {
                                 "invalidating a warm-pool slot whose node is outside this \
                                  sandbox's node-group candidate set"
                             );
-                            pool::invalidate_claimed_pool_slot(self.store.pool(), &claim).await?;
+                            claim_guard.invalidate_active(&claim).await?;
                             continue;
                         }
                         // The node is unlabeled: refuse this adoption, but
@@ -581,7 +615,7 @@ impl KubernetesSubstrate {
                                  label; released the claim for the labeler to repair and \
                                  falling through to a cold create"
                             );
-                            pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                            claim_guard.release_active().await?;
                             return Ok(PooledExecutionClaimAttempt::missed(
                                 claim_attempt.pool_shape,
                             ));
@@ -600,7 +634,7 @@ impl KubernetesSubstrate {
                             crate::metrics::node_group_placement::pool_claim_admission(
                                 crate::metrics::node_group_placement::PoolClaimAdmission::Unknown,
                             );
-                            pool::release_claimed_pool_slot(self.store.pool(), &claim).await?;
+                            claim_guard.release_active().await?;
                             tracing::info!(
                                 claim_id = %claim.claim_id,
                                 pod_name = %claim.pod_name,
@@ -617,11 +651,24 @@ impl KubernetesSubstrate {
             }
         }
 
-        tracing::warn!(
-            limit = MAX_STALE_POOL_CLAIMS_PER_REQUEST,
-            "stopped claiming Kubernetes warm-pool slots after discarding unusable candidates"
-        );
-        Ok(PooledExecutionClaimAttempt::missed(attempted_pool_shape))
+            tracing::warn!(
+                limit = MAX_STALE_POOL_CLAIMS_PER_REQUEST,
+                "stopped claiming Kubernetes warm-pool slots after discarding unusable candidates"
+            );
+            Ok(PooledExecutionClaimAttempt::missed(attempted_pool_shape))
+        }
+        .await;
+
+        if let Some(release_err) = claim_guard.release_deferred_lagging().await {
+            tracing::warn!(
+                error = %release_err,
+                "deferred reflector-lagging warm-pool claim release failed inline; leaving queued for background drop retry"
+            );
+        }
+        if result.as_ref().is_ok_and(|attempt| attempt.claim.is_some()) {
+            claim_guard.transfer_selected_to_caller();
+        }
+        result
     }
 
     pub(super) async fn execute_lookup_admitted_pooled_execution(
@@ -643,33 +690,83 @@ impl KubernetesSubstrate {
         };
 
         // The same pod and placement checks `claim_pooled_execution` makes,
-        // with one difference in how a slot is given up. The ordinary claim
-        // may `release` a slot that is fine for another caller; this slot's
-        // reserved ID is already this create's public ID, so returning it to
-        // the inventory would let another create bind the same ID. Every
-        // refusal here invalidates instead: the slot leaves the inventory, the
-        // stale-claimed sweep collects its pod, and this create builds cold.
-        let usable = match self.read_sandbox_pod_settled(&claim.pod_name).await {
-            Ok(pod) => {
-                pooled_claim_pod_is_usable(&claim, pod.as_deref())
-                    && self
+        // with one difference in how a definitive usability or placement
+        // refusal gives up a slot. The ordinary claim may `release` a slot
+        // that is fine for another caller; this slot's reserved ID is already
+        // this create's public ID, so returning it to the inventory would let
+        // another create bind the same ID. Definitive refusals here invalidate
+        // instead (the slot leaves the inventory, the stale-claimed sweep
+        // collects its pod, and this create builds cold), while reflector lag
+        // or transient apiserver/catalog read failures return `Transient` so
+        // the caller retries the same claim without retiring the slot.
+        let usable = match self
+            .read_pooled_claim_pod(&claim, "failed to read the admitted warm-pool pod")
+            .await
+        {
+            Ok(PooledClaimPodObservation::Observed(pod)) => {
+                if !pooled_claim_pod_is_usable(&claim, pod.as_deref()) {
+                    false
+                } else {
+                    match self
                         .admitted_pool_pod_placement_admits(request, pod.as_deref())
                         .await
-                    && match self
-                        .pooled_pod_environment(request.template, &claim, pod.as_deref())
-                        .await
                     {
-                        Ok(environment) => environment == PooledPodEnvironment::Admitted,
-                        Err(error) => {
-                            tracing::warn!(
-                                claim_id = %claim.claim_id,
-                                %error,
-                                "failed to read the admitted warm-pool pod's environment; not \
-                                 adopting it"
-                            );
-                            false
+                        AdmittedPoolPodPlacement::Invalidate => false,
+                        AdmittedPoolPodPlacement::Transient => {
+                            return Ok(AdmittedPoolClaimLookup::Transient);
                         }
+                        AdmittedPoolPodPlacement::Adopt => match self
+                            .pooled_pod_environment(request.template, &claim, pod.as_deref())
+                            .await
+                        {
+                            Ok(environment) => environment == PooledPodEnvironment::Admitted,
+                            Err(
+                                error @ (SubstrateError::Unavailable { .. }
+                                | SubstrateError::Timeout { .. }
+                                | SubstrateError::LockContention { .. }),
+                            ) => {
+                                tracing::warn!(
+                                    claim_id = %claim.claim_id,
+                                    %error,
+                                    "failed transiently to read the admitted warm-pool pod's environment; keeping claim for retry"
+                                );
+                                return Ok(AdmittedPoolClaimLookup::Transient);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    claim_id = %claim.claim_id,
+                                    %error,
+                                    "failed to read the admitted warm-pool pod's environment; not \
+                                     adopting it"
+                                );
+                                false
+                            }
+                        },
                     }
+                }
+            }
+            Ok(PooledClaimPodObservation::ReflectorLagging) => {
+                tracing::info!(
+                    claim_id = %claim.claim_id,
+                    sandbox_id = %claim.sandbox_id,
+                    pod_name = %claim.pod_name,
+                    "reflector still shows admitted warm-pool pod pre-Running; keeping claim for retry"
+                );
+                return Ok(AdmittedPoolClaimLookup::Transient);
+            }
+            Err(
+                error @ (SubstrateError::KubeApiUnavailable { .. }
+                | SubstrateError::Unavailable { .. }
+                | SubstrateError::Timeout { .. }),
+            ) => {
+                tracing::warn!(
+                    claim_id = %claim.claim_id,
+                    sandbox_id = %claim.sandbox_id,
+                    pod_name = %claim.pod_name,
+                    %error,
+                    "failed transiently to read the admitted warm-pool pod; keeping claim for retry"
+                );
+                return Ok(AdmittedPoolClaimLookup::Transient);
             }
             Err(error) => {
                 tracing::warn!(
@@ -1041,9 +1138,13 @@ impl KubernetesSubstrate {
                         // Polling the RPC is the point of no return: any
                         // transport error after this may hide a manager-side
                         // lifecycle transition or delayed completion receipt.
+                        let earlier_send_may_have_landed = wake_may_have_landed;
                         wake_may_have_landed = true;
-                        let response = internal_client
-                            .wake_sandbox(wake_request.clone(), remaining.min(NODE_RPC_TIMEOUT))
+                        let (response, sends) = internal_client
+                            .wake_sandbox_counting_sends(
+                                wake_request.clone(),
+                                remaining.min(NODE_RPC_TIMEOUT),
+                            )
                             .instrument(tracing::info_span!(
                                 "substrate.k8s.pool.wake_sandbox.client",
                                 sandbox_id = %sandbox_id,
@@ -1089,6 +1190,21 @@ impl KubernetesSubstrate {
                                         orphaned,
                                         error.message(),
                                     )));
+                                }
+                                WakeRpcErrorDisposition::RestoreSourceUnordered => {
+                                    // The node refused this send before
+                                    // staging anything, so only an earlier
+                                    // send can have left work behind: one
+                                    // from an earlier pass of this loop, or
+                                    // one the client replayed within this
+                                    // call after a transport failure.
+                                    wake_may_have_landed =
+                                        earlier_send_may_have_landed || sends > 1;
+                                    return Err(ControllerError::from(
+                                        SubstrateError::RestoreContextUnavailable {
+                                            message: error.message().to_owned(),
+                                        },
+                                    ));
                                 }
                                 WakeRpcErrorDisposition::Fail => {
                                     return Err(ControllerError::conflict(format!(

@@ -206,6 +206,148 @@ pub(crate) async fn insert_execution(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsettledUpgradePod {
+    Running,
+    NeverCreated,
+}
+
+/// Seed an hour-old `stopped` row placed on a registered node with an active
+/// generation-2 execution whose stay-stopped upgrade claim expired.
+pub(crate) async fn insert_unsettled_stopped_runtime_upgrade(
+    pool: &PgPool,
+    pod: UnsettledUpgradePod,
+) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    let node_id = insert_node(pool, None, None).await?;
+    let mut seed = SandboxSeed::new("stopped", "k8s");
+    seed.active_node_id = Some(node_id);
+    insert_sandbox(pool, sandbox_id, &seed).await?;
+    insert_execution(
+        pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 1,
+            state: "stopped",
+            active: false,
+        },
+    )
+    .await?;
+    let running = pod == UnsettledUpgradePod::Running;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, state, active, pod_uid, pod_ip,
+             k8s_node_name, pod_materialized_at, activation_attempt_id, route_activation_id,
+             activation_attempt_expires_at, activation_attempt_target_state,
+             runtime_upgrade_operation_id, runtime_upgrade_target_environment_ref,
+             runtime_upgrade_authorization_id, created_at, updated_at)
+         SELECT $1, 2, $2, $3, CASE WHEN $7 THEN 'running' ELSE 'creating' END, TRUE,
+                CASE WHEN $7 THEN $8 END, CASE WHEN $7 THEN '10.0.0.2'::inet END,
+                CASE WHEN $7 THEN $9 END, CASE WHEN $7 THEN attempt.at END,
+                attempt.id, attempt.id, attempt.at, 'stopped', $4, $5, $6, attempt.at, attempt.at
+           FROM (SELECT space_uuid_v7() AS id, NOW() - INTERVAL '1 hour' AS at) attempt"
+    ))
+    .bind(sandbox_id)
+    .bind(pod_name(sandbox_id, 2))
+    .bind(KUBERNETES_NAMESPACE)
+    .bind(Uuid::now_v7())
+    .bind(format!("sha256:{}", "1".repeat(64)))
+    .bind(format!(
+        "runtime-environment-default:sha256:{}",
+        "0".repeat(64)
+    ))
+    .bind(running)
+    .bind(pod_uid(sandbox_id, 2))
+    .bind(WORKER_NODE_NAME)
+    .execute(pool)
+    .await?;
+    Ok(sandbox_id)
+}
+
+pub(crate) async fn seed_stopped_upgrade_row(
+    pool: &PgPool,
+    lease_secs: i64,
+    command_ready_pending: bool,
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let node_id = insert_node(pool, None, None).await?;
+    insert_sandbox(
+        pool,
+        id,
+        &SandboxSeed::new("stopped", "k8s").on_node(node_id),
+    )
+    .await?;
+    insert_execution(pool, id, ExecutionSeed::RUNNING).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = a.id, route_activation_id = a.id,
+                activation_attempt_expires_at = NOW() + make_interval(secs => $2::BIGINT),
+                activation_attempt_target_state = 'stopped', updated_at = NOW() - INTERVAL '1 hour',
+                runtime_upgrade_operation_id = space_uuid_v7(),
+                runtime_upgrade_target_environment_ref = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
+           FROM (SELECT space_uuid_v7() AS id) a
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(id)
+    .bind(lease_secs)
+    .execute(pool)
+    .await?;
+    if command_ready_pending {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour', command_ready_pending = TRUE WHERE id = $1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(id)
+}
+
+pub(crate) async fn unsettled_upgrade_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT jsonb_build_array(
+                    s.lifecycle, s.placement, s.active_node_id IS NOT NULL, e.generation,
+                    e.activation_attempt_target_state,
+                    (e.runtime_upgrade_operation_id IS NOT NULL
+                     AND e.runtime_upgrade_target_environment_ref IS NOT NULL
+                     AND e.runtime_upgrade_authorization_id IS NOT NULL),
+                    s.lifecycle_changed_at::text, s.target_node_id, s.command_ready_pending,
+                    EXISTS (SELECT 1 FROM sandbox_quarantine_state q WHERE q.sandbox_id = s.id),
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions x WHERE x.sandbox_id = s.id),
+                    e.state, e.pod_uid, e.terminated_at IS NOT NULL, e.updated_at::text,
+                    e.activation_attempt_id, e.route_activation_id,
+                    e.activation_attempt_expires_at::text, e.runtime_upgrade_operation_id,
+                    e.runtime_upgrade_target_environment_ref, e.runtime_upgrade_authorization_id
+                )
+           FROM sandboxes s
+           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+          WHERE s.id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub(crate) fn assert_left_for_retry(
+    before: &serde_json::Value,
+    after: Option<&serde_json::Value>,
+    context: &str,
+) {
+    assert_eq!(after, Some(before), "{context}");
+    let arr = before.as_array().expect("snapshot array");
+    assert_eq!(
+        &arr[..6],
+        &serde_json::json!(["stopped", "on_node", true, 2, "stopped", true])
+            .as_array()
+            .unwrap()[..],
+        "{context}"
+    );
+}
+
 /// Register a full snapshot in `state`, taken `offset_secs` after the row's
 /// last lifecycle change (negative: before it); a `ready` snapshot gets a
 /// durable storage location.

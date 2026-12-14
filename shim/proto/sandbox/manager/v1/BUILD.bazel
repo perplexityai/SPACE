@@ -1,0 +1,25 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "manager",
+    srcs = [
+        "manager.pb.go",
+        "manager_grpc.pb.go",
+    ],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//shim/proto/execution/v1:execution",
+        "//shim/proto/net/gateway/v1:gateway",
+        "//shim/proto/net/policy/v1:policy",
+        "//shim/proto/spaced/operations/v1:operations",
+        "//shim/proto/spaced/update/v1:update",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//reflect/protoreflect",
+        "@org_golang_google_protobuf//runtime/protoimpl",
+        "@org_golang_google_protobuf//types/known/durationpb",
+        "@org_golang_google_protobuf//types/known/timestamppb",
+    ],
+)

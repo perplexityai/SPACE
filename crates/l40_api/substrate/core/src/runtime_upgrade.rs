@@ -16,14 +16,16 @@
 //!   default that keeps files, loses memory and records the default as the
 //!   sandbox's consumer without rewriting the checkpoint's producer. A
 //!   suspended sandbox's memory is discarded only when an operator blocked its
-//!   environment;
+//!   environment (or dropped to a disk artifact under the restore lease when
+//!   its checkpoint memory is retired);
 //! * nothing reaches the default, or only an upgrade edge reaches it from an
 //!   environment no operator blocked for a suspended sandbox, so the sandbox
 //!   is stranded and the activation is refused until an operator acts.
 //!
 //! A stopped sandbox on a `deprecated` environment is upgraded as well when an
 //! edge allows it: a cold start loses nothing a plain start would keep. A
-//! suspended one on a `deprecated` environment restores as recorded. With no
+//! suspended one on a `deprecated` environment restores as recorded unless its
+//! memory is retired. With no
 //! cluster default the policy narrows nothing, and every activation proceeds
 //! as recorded.
 //!
@@ -34,6 +36,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pplx_space_execution_spec::{
@@ -41,7 +44,7 @@ use pplx_space_execution_spec::{
     INITIAL_FIRECRACKER_STATE_FORMAT_VERSION, RuntimeKind,
 };
 use pplx_space_runtime_environment_policy_store::{
-    RuntimeEnvironmentPolicy, RuntimeEnvironmentState,
+    RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
 };
 use pplx_space_sandbox_model::SandboxId;
 
@@ -120,6 +123,8 @@ pub fn canonical_runtime(name: String) -> String {
 pub struct RecordedExecution {
     /// `execution_metadata.environment`, unparsed.
     pub environment: Option<String>,
+    /// Set when `execution_metadata` is malformed, so [`attribute`] fails closed.
+    pub malformed: bool,
     /// In its [`canonical_runtime`] spelling.
     pub runtime: Option<String>,
     pub runtime_version: Option<String>,
@@ -131,9 +136,11 @@ pub struct RecordedExecution {
 
 impl RecordedExecution {
     /// The execution a stored record describes: its `execution_metadata`
-    /// document and the legacy identity columns beside it. Read leniently: a
-    /// record is evidence, and a field it lacks or holds in another shape
-    /// matches anything rather than failing the read.
+    /// document and the legacy identity columns beside it. Read leniently for
+    /// absent optional fields: an explicit string `environment` binding is
+    /// preserved independently of `components`, while non-object metadata, a
+    /// non-string `environment`, or malformed component entries set
+    /// `malformed` so unbound [`attribute`] fails closed.
     pub fn from_record(
         execution_metadata: Option<&serde_json::Value>,
         runtime: Option<String>,
@@ -141,24 +148,13 @@ impl RecordedExecution {
         state_format_name: Option<String>,
         state_format_version: Option<String>,
     ) -> Self {
-        let environment = execution_metadata
-            .and_then(|metadata| metadata.get("environment"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let kernel_version = execution_metadata
-            .and_then(|metadata| metadata.get("components"))
-            .and_then(serde_json::Value::as_array)
-            .and_then(|components| {
-                components.iter().find(|component| {
-                    component.get("kind").and_then(serde_json::Value::as_str)
-                        == Some(ArtifactComponentKind::Kernel.as_str())
-                })
-            })
-            .and_then(|kernel| kernel.get("version"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+        let (environment, kernel_version, malformed) = match execution_metadata {
+            None => (None, None, false),
+            Some(metadata) => parse_execution_metadata(metadata),
+        };
         Self {
             environment,
+            malformed,
             // The node publishes the legacy column under the runtime's alias
             // (`fc`), the catalog under its identifier.
             runtime: runtime.map(canonical_runtime),
@@ -168,6 +164,54 @@ impl RecordedExecution {
             state_format_version,
         }
     }
+}
+
+fn parse_execution_metadata(
+    metadata: &serde_json::Value,
+) -> (Option<String>, Option<String>, bool) {
+    let Some(object) = metadata.as_object() else {
+        return (None, None, true);
+    };
+    let environment = match object.get("environment") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(v)) => Some(v.clone()),
+        Some(_) => return (None, None, true),
+    };
+    match parse_kernel_version(object) {
+        Ok(kernel_version) => (environment, kernel_version, false),
+        Err(()) => (environment, None, true),
+    }
+}
+
+fn parse_kernel_version(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<String>, ()> {
+    let mut kernel_version = None;
+    let mut seen_kernel = false;
+    match object.get("components") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(components)) => {
+            for component in components {
+                let obj = component.as_object().ok_or(())?;
+                let kind = obj
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(())?;
+                if kind == ArtifactComponentKind::Kernel.as_str() {
+                    if std::mem::replace(&mut seen_kernel, true) {
+                        return Err(());
+                    }
+                    kernel_version = match obj.get("version") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(v)) if !v.is_empty() => Some(v.clone()),
+                        Some(_) => return Err(()),
+                    };
+                }
+            }
+        }
+        Some(_) => return Err(()),
+    }
+    Ok(kernel_version)
 }
 
 /// One row of the environment catalog, `runtime_environments`.
@@ -256,6 +300,9 @@ pub fn attribute(
     if let Some(environment) = &recorded.environment {
         return environment.parse().ok();
     }
+    if recorded.malformed {
+        return None;
+    }
     if let (
         Some(runtime),
         Some(runtime_version),
@@ -321,6 +368,10 @@ pub enum UpgradeCause {
     Unlisted,
     /// The environment is `deprecated`; only stopped sandboxes move.
     Deprecated,
+    /// The environment is `deprecated` or `blocked` and an operator retired its
+    /// checkpoint memory, so suspended sandboxes drop their memory at restore
+    /// time instead of resuming on it.
+    MemoryRetired,
 }
 
 impl UpgradeCause {
@@ -329,6 +380,7 @@ impl UpgradeCause {
             Self::Blocked => "blocked",
             Self::Unlisted => "unlisted",
             Self::Deprecated => "deprecated",
+            Self::MemoryRetired => "memory_retired",
         }
     }
 }
@@ -355,6 +407,9 @@ pub enum RuntimePlan {
     /// Restore as usual; a memory edge lets the node load the checkpoint
     /// under the default.
     RestoreOnDefault(EnvironmentMove),
+    /// Drop checkpoint memory under the restore lease and pin the disk artifact,
+    /// parking `suspended` (`503`) until disk-only cold boot lands.
+    DropMemoryAndColdBoot(EnvironmentMove),
     /// Cold-boot the disk under the default by the node's runtime upgrade.
     ColdBootUpgrade(EnvironmentMove),
     /// No certified edge reaches the default from an environment that may not
@@ -367,6 +422,7 @@ impl RuntimePlan {
         match self {
             Self::AsRecorded => "as_recorded",
             Self::RestoreOnDefault(_) => "restore_on_default",
+            Self::DropMemoryAndColdBoot(_) => "drop_memory_and_cold_boot",
             Self::ColdBootUpgrade(_) => "cold_boot_upgrade",
             Self::Stranded(_) => "stranded",
         }
@@ -378,6 +434,7 @@ impl RuntimePlan {
 /// an environment missing from the catalog has none.
 pub fn decide(
     policy: &RuntimeEnvironmentPolicy,
+    memory_retired_environments: &BTreeSet<EnvironmentReference>,
     activation: UpgradeActivation,
     from: EnvironmentReference,
     from_catalog: Option<&CatalogEnvironment>,
@@ -386,16 +443,26 @@ pub fn decide(
     let Some(to) = policy.default_environment else {
         return RuntimePlan::AsRecorded;
     };
+    let is_memory_retired = memory_retired_environments.contains(&from);
     // The default is always `allowed`, which the store and the policy's
     // foreign key both enforce, so a sandbox on it stays.
     let cause = match policy.environments.get(&from) {
         Some(RuntimeEnvironmentState::Allowed) => return RuntimePlan::AsRecorded,
         // A deprecated environment still executes: a suspended sandbox
-        // restores on it, keeping its memory.
+        // restores on it, keeping its memory, until an operator retires that
+        // environment's memory.
         Some(RuntimeEnvironmentState::Deprecated) if activation == UpgradeActivation::Restore => {
-            return RuntimePlan::AsRecorded;
+            if !is_memory_retired {
+                return RuntimePlan::AsRecorded;
+            }
+            UpgradeCause::MemoryRetired
         }
         Some(RuntimeEnvironmentState::Deprecated) => UpgradeCause::Deprecated,
+        Some(RuntimeEnvironmentState::Blocked)
+            if activation == UpgradeActivation::Restore && is_memory_retired =>
+        {
+            UpgradeCause::MemoryRetired
+        }
         Some(RuntimeEnvironmentState::Blocked) => UpgradeCause::Blocked,
         None => UpgradeCause::Unlisted,
     };
@@ -404,8 +471,18 @@ pub fn decide(
         from_catalog.is_some_and(|environment| environment.memory_edges.contains(&to));
     let upgrade_edge =
         from_catalog.is_some_and(|environment| environment.upgrade_edges.contains(&to));
-    if activation == UpgradeActivation::Restore && memory_edge {
+    // Only a non-memory-retired environment can restore checkpoint memory onto
+    // `default` via a `memory_edge`; `memory_retired` sheds VM memory instead.
+    if activation == UpgradeActivation::Restore
+        && cause != UpgradeCause::MemoryRetired
+        && memory_edge
+    {
         RuntimePlan::RestoreOnDefault(to_default)
+    } else if upgrade_edge
+        && activation == UpgradeActivation::Restore
+        && cause == UpgradeCause::MemoryRetired
+    {
+        RuntimePlan::DropMemoryAndColdBoot(to_default)
     } else if upgrade_edge
         // A cold boot discards a suspended sandbox's memory, which only an
         // operator's block of the environment consents to. Without one, the
@@ -430,26 +507,32 @@ const OPERATION_NAMESPACE: uuid::Uuid = uuid::uuid!("2f1d8f0e-6c0b-4c4b-9a37-9c4
 
 impl EnvironmentMove {
     /// What the upgrade runs under: the environment's state. A suspended
-    /// sandbox's memory is lost only under a block, the audited admin write
-    /// that names the environment. A missing state names nothing, since
-    /// setting the first default leaves every other environment without one,
-    /// and a deprecated environment moves only stopped sandboxes, so neither
-    /// consents to memory loss.
+    /// sandbox's memory is lost only under a block or memory retirement, the
+    /// audited admin writes that name the environment. A missing state names
+    /// nothing, since setting the first default leaves every other environment
+    /// without one, and a deprecated environment without memory retirement
+    /// moves only stopped sandboxes, so neither consents to memory loss.
     pub fn authorization(
         &self,
         activation: UpgradeActivation,
     ) -> pplx_space_sbx_mgr_client::proto::RuntimeUpgradeAuthorization {
+        let state = match self.cause {
+            UpgradeCause::MemoryRetired => "memory retired",
+            _ => self.cause.as_str(),
+        };
         pplx_space_sbx_mgr_client::proto::RuntimeUpgradeAuthorization {
             authorization_id: format!("runtime-environment-{}:{}", self.cause, self.from),
             reason: format!(
-                "environment {} is {}; {} moves to the cluster default {}",
+                "environment {} is {state}; {} moves to the cluster default {}",
                 self.from,
-                self.cause,
                 activation.as_str(),
                 self.to
             ),
             memory_loss: activation == UpgradeActivation::Restore
-                && self.cause == UpgradeCause::Blocked,
+                && matches!(
+                    self.cause,
+                    UpgradeCause::Blocked | UpgradeCause::MemoryRetired
+                ),
         }
     }
 
@@ -464,7 +547,30 @@ impl EnvironmentMove {
         activation: UpgradeActivation,
         subject: &str,
     ) -> uuid::Uuid {
-        self.named_operation(sandbox_id, activation.as_str(), subject)
+        self.operation_id_at_epoch(sandbox_id, activation, subject, 0)
+    }
+
+    /// [`Self::operation_id`] at `fence_epoch`. Epoch `0` preserves the exact
+    /// pre-fence UUIDv5 derivation; each fence abandonment (`fence_epoch > 0`)
+    /// folds `/fence:{fence_epoch}` into the subject so the next retry mints a
+    /// deterministic fresh operation ID without losing retry idempotence within
+    /// the new epoch.
+    pub fn operation_id_at_epoch(
+        &self,
+        sandbox_id: SandboxId,
+        activation: UpgradeActivation,
+        subject: &str,
+        fence_epoch: u64,
+    ) -> uuid::Uuid {
+        if fence_epoch == 0 {
+            self.named_operation(sandbox_id, activation.as_str(), subject)
+        } else {
+            self.named_operation(
+                sandbox_id,
+                activation.as_str(),
+                &format!("{subject}/fence:{fence_epoch}"),
+            )
+        }
     }
 
     fn named_operation(&self, sandbox_id: SandboxId, label: &str, subject: &str) -> uuid::Uuid {
@@ -480,18 +586,103 @@ impl EnvironmentMove {
     }
 }
 
-/// The refusal for a stranded sandbox. Not retryable: it holds until an
-/// operator allows the environment, certifies an edge or changes the
-/// default.
-pub fn stranded_error(sandbox_id: SandboxId, stranded: EnvironmentMove) -> super::SubstrateError {
+/// Whether `policy` currently retires checkpoint memory for any environment.
+pub fn has_memory_retired_environment(policy: &RuntimeEnvironmentPolicyRecord) -> bool {
+    !policy.memory_retired_environments.is_empty()
+}
+
+/// Refusal for an unattributed restore while any environment has
+/// `memory_retired = true` (nodes can still load retired memory via
+/// `memory_edges`).
+pub fn unattributed_memory_retired_error(
+    sandbox_id: SandboxId,
+    policy: &RuntimeEnvironmentPolicyRecord,
+) -> super::SubstrateError {
+    let retired = policy
+        .memory_retired_environments
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     super::SubstrateError::FailedPrecondition {
         message: format!(
-            "sandbox {sandbox_id} last ran under execution environment {}, which is {} and has \
-             no certified upgrade edge to the cluster default {}; an operator must allow the \
-             environment or certify an edge",
-            stranded.from, stranded.cause, stranded.to
+            "sandbox {sandbox_id} cannot restore because its checkpoint cannot be attributed to a \
+             catalog environment while environment(s) [{retired}] have retired checkpoint memory; \
+             unretire with PUT /admin/api/v1/runtime-environments/{{env}}/memory \
+             (action: \"unretire\", moving the environment to deprecated first if blocked)"
         ),
     }
+}
+
+/// The refusal for a stranded sandbox. Not retryable: it holds until an
+/// operator allows or unretires the environment, certifies an edge or changes
+/// the default.
+pub fn stranded_error(sandbox_id: SandboxId, stranded: EnvironmentMove) -> super::SubstrateError {
+    let (state, remedy) = match stranded.cause {
+        UpgradeCause::MemoryRetired => (
+            "memory retired",
+            format!(
+                "an operator must unretire its memory with \
+                 PUT /admin/api/v1/runtime-environments/{}/memory (action: \"unretire\", \
+                 moving a blocked environment back to deprecated first if needed) \
+                 or certify an upgrade edge",
+                stranded.from
+            ),
+        ),
+        _ => (
+            stranded.cause.as_str(),
+            "an operator must allow the environment or certify an edge".to_owned(),
+        ),
+    };
+    super::SubstrateError::FailedPrecondition {
+        message: format!(
+            "sandbox {sandbox_id} last ran under execution environment {}, which is {state} and has \
+             no certified upgrade edge to the cluster default {}; {remedy}",
+            stranded.from, stranded.to
+        ),
+    }
+}
+
+/// Outcome of an inline restore-time memory drop under an owned restore lease.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RestoreMemoryDropOutcome {
+    Dropped,
+    AlreadyDropped,
+    NotEligible { reason: String, retryable: bool },
+}
+
+/// Converts a `restoring` sandbox's full checkpoint into a `disk` `stop` pin.
+///
+/// `Dropped` atomically parks the row back in `suspended` and clears
+/// `restore_lease_token` (`AlreadyDropped` reports a row already parked on a
+/// `disk` pin); `NotEligible` and `Err` leave lease parking or release to the
+/// caller.
+#[tonic::async_trait]
+pub trait RestoreMemoryDrop: Send + Sync {
+    async fn drop_for_restore(
+        &self,
+        db: &pplx_space_postgres_pool::Db,
+        sandbox_id: SandboxId,
+        restore_lease_token: uuid::Uuid,
+        retiring_environment: Option<EnvironmentReference>,
+    ) -> Result<RestoreMemoryDropOutcome, super::SubstrateError>;
+}
+
+/// What [`super::SubstrateAdapter::upgrade_stopped_runtime`] did to a stopped
+/// sandbox, which it leaves stopped either way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoppedRuntimeUpgrade {
+    /// The decision keeps the sandbox on the environment it last ran under:
+    /// nothing was placed or booted.
+    AsRecorded,
+    /// The node booted the sandbox's disk under the cluster default and
+    /// stopped it again, or found it already there. The sandbox then records
+    /// that environment, so a retry decides to keep it and answers
+    /// [`Self::AsRecorded`], placing nothing.
+    Upgraded {
+        target: EnvironmentReference,
+        operation_id: uuid::Uuid,
+    },
 }
 
 /// How long a policy read is reused. Activations read the policy on every
@@ -500,33 +691,83 @@ pub fn stranded_error(sandbox_id: SandboxId, stranded: EnvironmentMove) -> super
 /// their own regardless.
 pub const POLICY_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// A policy and when it was read.
-type CachedPolicy = (tokio::time::Instant, Arc<RuntimeEnvironmentPolicy>);
+/// A policy record and when it was read.
+type CachedPolicy = (tokio::time::Instant, Arc<RuntimeEnvironmentPolicyRecord>);
 
-/// The policy, read through a short-lived cache shared by a substrate's
-/// clones.
+#[derive(Debug, Default)]
+struct RuntimePolicyCacheInner {
+    invalidation_epoch: AtomicU64,
+    cached: tokio::sync::Mutex<(u64, Option<CachedPolicy>)>,
+}
+
+/// Process-local [`RuntimeEnvironmentPolicyRecord`] cache shared across clones.
 #[derive(Clone, Debug, Default)]
 pub struct RuntimePolicyCache {
-    cached: Arc<tokio::sync::Mutex<Option<CachedPolicy>>>,
+    inner: Arc<RuntimePolicyCacheInner>,
 }
 
 impl RuntimePolicyCache {
-    /// The cached policy, or one read through `read` once it's older than
-    /// [`POLICY_CACHE_TTL`]. A failed read caches nothing.
-    pub async fn get<F, Fut, E>(&self, read: F) -> Result<Arc<RuntimeEnvironmentPolicy>, E>
+    /// Return a cached policy within [`POLICY_CACHE_TTL`], or read and cache a fresh one.
+    pub async fn get<F, Fut, E>(&self, read: F) -> Result<Arc<RuntimeEnvironmentPolicyRecord>, E>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<RuntimeEnvironmentPolicy, E>>,
+        Fut: std::future::Future<Output = Result<RuntimeEnvironmentPolicyRecord, E>>,
     {
         // Held across the read, so concurrent activations share one.
-        let mut cached = self.cached.lock().await;
-        if let Some((read_at, policy)) = cached.as_ref()
+        let mut guard = self.inner.cached.lock().await;
+        let epoch_before = self.inner.invalidation_epoch.load(Ordering::Acquire);
+        if guard.0 == epoch_before
+            && let Some((read_at, policy)) = guard.1.as_ref()
             && read_at.elapsed() < POLICY_CACHE_TTL
         {
             return Ok(Arc::clone(policy));
         }
         let policy = Arc::new(read().await?);
-        *cached = Some((tokio::time::Instant::now(), Arc::clone(&policy)));
+        if self.inner.invalidation_epoch.load(Ordering::Acquire) == epoch_before {
+            *guard = (
+                epoch_before,
+                Some((tokio::time::Instant::now(), Arc::clone(&policy))),
+            );
+        }
         Ok(policy)
+    }
+
+    /// Read a fresh policy without holding the mutex across I/O, caching monotonic updates.
+    pub async fn refresh<F, Fut, E>(
+        &self,
+        read: F,
+    ) -> Result<Arc<RuntimeEnvironmentPolicyRecord>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<RuntimeEnvironmentPolicyRecord, E>>,
+    {
+        let epoch_before = self.inner.invalidation_epoch.load(Ordering::Acquire);
+        let policy = Arc::new(read().await?);
+        let mut guard = self.inner.cached.lock().await;
+        if self.inner.invalidation_epoch.load(Ordering::Acquire) == epoch_before
+            && (guard.0 != epoch_before
+                || guard.1.as_ref().is_none_or(|(_, existing)| {
+                    policy.policy.generation >= existing.policy.generation
+                }))
+        {
+            *guard = (
+                epoch_before,
+                Some((tokio::time::Instant::now(), Arc::clone(&policy))),
+            );
+        }
+        Ok(policy)
+    }
+
+    /// Clear the cached policy synchronously so the next activation reads the
+    /// store directly.
+    pub fn invalidate(&self) {
+        let epoch = self
+            .inner
+            .invalidation_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Ok(mut guard) = self.inner.cached.try_lock() {
+            *guard = (epoch, None);
+        }
     }
 }

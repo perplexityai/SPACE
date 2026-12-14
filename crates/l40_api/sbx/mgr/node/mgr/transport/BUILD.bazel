@@ -1,0 +1,73 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/fake.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_sbx_mgr_node_mgr_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l40_api/node/mgr/client:lib",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:http-1.5.0",
+        "@crates//:prost-0.14.4",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tonic-prost-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/fake.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_sbx_mgr_node_mgr_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l40_api/node/mgr/client:lib",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:http-1.5.0",
+        "@crates//:prost-0.14.4",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tonic-0.14.6",
+        "@crates//:tonic-prost-0.14.6",
+        "@crates//:tower-0.5.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)

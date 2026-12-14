@@ -1,0 +1,67 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-api-svc",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "federated-identity",
+        "kubernetes",
+        "otel",
+    ],
+    crate_name = "space_api_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l40_api/api:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "space-api-svc_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/service/lifecycle:lib": "pplx_space_service_lifecycle",
+        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/service/host:lib": "pplx_space_service_host",
+    },
+    crate_features = [
+        "datadog",
+        "datadog-otel",
+        "default",
+        "federated-identity",
+        "kubernetes",
+        "otel",
+    ],
+    crate_name = "space_api_svc",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l40_api/api:lib",
+        "//crates/l40_api/service/host:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:tokio-1.53.3",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
+        "//conditions:default": [],
+    }),
+)

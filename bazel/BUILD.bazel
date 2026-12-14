@@ -1,0 +1,685 @@
+# Hand-written custom Bazel rules, aliases, and test targets (no Go/Rust packages
+# managed by Gazelle live under bazel/).
+# gazelle:ignore
+
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@rules_itest//:itest.bzl", "service_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
+load(
+    "//bazel:main_ci_artifacts.bzl",
+    "MAIN_CI_BUNDLE_IMAGES",
+    "MAIN_CI_NON_BAZEL_FEATURES",
+)
+load("//bazel:pytest.bzl", "space_py_test")
+load(
+    "//bazel:rust_suites.bzl",
+    "POSTGRES_BACKED_RUST_TESTS",
+    "PRIVILEGED_BTRFS_RUST_TESTS",
+    "PRIVILEGED_RBE_RUST_TESTS",
+    "PRIVILEGED_RUST_TESTS",
+    "REDIS_BACKED_RUST_TESTS",
+)
+load(
+    "//bazel:windows_guest.bzl",
+    "windows_guest_clippy",
+    "windows_guest_filegroup",
+    "windows_guest_genrule",
+)
+
+exports_files([
+    "gateway_traffic_runner.sh",
+    "pytest_main.py",
+    "requirements_test.txt",
+    "rust_suites.bzl",
+    "verify_kind_artifacts.py",
+    "verify_oci_image.py",
+    "verify_suite_parity.py",
+])
+
+js_binary(
+    name = "vite_build_runner",
+    entry_point = "vite_build.ts",
+    node_options = ["--experimental-strip-types"],
+    patch_node_fs = False,
+    visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["privileged_rbe_wrapper.sh"],
+    visibility = ["//crates:__subpackages__"],
+)
+
+alias(
+    name = "protoc",
+    actual = "//bazel/core:protoc",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_includes",
+    actual = "//bazel/core:protoc_includes",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_include_dir",
+    actual = "//bazel/core:protoc_include_dir",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "protoc_vars",
+    actual = "//bazel/core:protoc_vars",
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "guest_update_catalog",
+    srcs = ["guest_update_catalog.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "verify_oci_image",
+    srcs = ["verify_oci_image.py"],
+    main = "verify_oci_image.py",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+space_py_test(
+    name = "verify_oci_image_test",
+    size = "small",
+    srcs = [
+        "verify_oci_image.py",
+        "verify_oci_image_test.py",
+    ],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+_WINDOWS_GUEST_TARGETS = [
+    "//crates/l10_foundation/windows/vsock:lib",
+    "//crates/l10_foundation/windows/vsock:unit_test",
+    "//crates/l40_api/spaced/guest/server:integration_it",
+    "//crates/l40_api/spaced/guest/server:integration_worker_subprocess",
+    "//crates/l40_api/spaced/guest/server:integration_worker_telemetry",
+    "//crates/l40_api/spaced/guest/server:lib",
+    "//crates/l40_api/spaced/guest/server:unit_test",
+    "//crates/l40_api/spaced/guest/update:lib",
+    "//crates/l40_api/spaced/guest/update:unit_test",
+    "//crates/l50_app/spaced/guest/cli:spaced",
+    "//crates/l50_app/spaced/guest/cli:spaced_test",
+    "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    "//crates/l50_app/spaced/guest/svc:spaced-svc_test",
+]
+
+windows_guest_filegroup(
+    name = "windows_guest_all",
+    testonly = True,
+    srcs = _WINDOWS_GUEST_TARGETS,
+    visibility = ["//visibility:public"],
+)
+
+windows_guest_clippy(
+    name = "windows_guest_clippy",
+    testonly = True,
+    visibility = ["//visibility:public"],
+    deps = _WINDOWS_GUEST_TARGETS,
+)
+
+windows_guest_genrule(
+    name = "windows_guest_tests",
+    testonly = True,
+    srcs = [
+        "//crates/l10_foundation/windows/vsock:unit_test",
+        "//crates/l40_api/spaced/guest/server:unit_test",
+        "//crates/l40_api/spaced/guest/update:unit_test",
+        "//crates/l50_app/spaced/guest/cli:spaced_test",
+    ],
+    outs = [
+        "windows-guest-tests/spaced-cli-test.exe",
+        "windows-guest-tests/spaced-guest-server-unit-test.exe",
+        "windows-guest-tests/spaced-guest-update-unit-test.exe",
+        "windows-guest-tests/windows-vsock-unit-test.exe",
+    ],
+    cmd = "\n".join([
+        "cp $(execpath //crates/l40_api/spaced/guest/server:unit_test) $(execpath windows-guest-tests/spaced-guest-server-unit-test.exe)",
+        "cp $(execpath //crates/l10_foundation/windows/vsock:unit_test) $(execpath windows-guest-tests/windows-vsock-unit-test.exe)",
+        "cp $(execpath //crates/l40_api/spaced/guest/update:unit_test) $(execpath windows-guest-tests/spaced-guest-update-unit-test.exe)",
+        "cp $(execpath //crates/l50_app/spaced/guest/cli:spaced_test) $(execpath windows-guest-tests/spaced-cli-test.exe)",
+    ]),
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Gateway traffic runner & wiring verification (`common-ci.yml` Gateway traffic)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "gateway_traffic_bins",
+    srcs = [
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+    ],
+)
+
+sh_binary(
+    name = "gateway_traffic",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--gateway",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rlocationpath //docker:build_git_sha)",
+    ],
+    data = [
+        "//:nftables_inputs",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+sh_test(
+    name = "gateway_traffic_wiring_test",
+    size = "small",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--check-wiring",
+        "--gateway",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rlocationpath //docker:build_git_sha)",
+        "--python",
+        "$(PYTHON3)",
+    ],
+    data = [
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+        "@rules_python//python:current_py_toolchain",
+    ],
+    toolchains = ["@rules_python//python:current_py_toolchain"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+sh_test(
+    name = "gateway_traffic_test",
+    size = "enormous",
+    srcs = ["gateway_traffic_runner.sh"],
+    args = [
+        "--gateway",
+        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+        "--control",
+        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+        "--build-git-sha",
+        "$(rlocationpath //docker:build_git_sha)",
+    ],
+    data = [
+        "//:nftables_inputs",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+        "//docker:build_git_sha",
+        "//scripts:netgtw_traffic_srcs",
+    ],
+    tags = [
+        "gateway-traffic",
+        "local",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+# ---------------------------------------------------------------------------
+# Service-backed and privileged Rust suites (`.config/nextest.toml` parity)
+# ---------------------------------------------------------------------------
+
+test_suite(
+    name = "postgres_backed_rust_tests",
+    tests = POSTGRES_BACKED_RUST_TESTS,
+)
+
+test_suite(
+    name = "redis_backed_rust_tests",
+    tests = REDIS_BACKED_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_rbe_rust_tests",
+    tests = PRIVILEGED_RBE_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_btrfs_rust_tests",
+    tests = PRIVILEGED_BTRFS_RUST_TESTS,
+)
+
+test_suite(
+    name = "privileged_rust_tests",
+    tests = PRIVILEGED_RUST_TESTS,
+)
+
+sh_binary(
+    name = "run_privileged_test",
+    srcs = ["run_privileged_test.sh"],
+    visibility = ["//crates:__subpackages__"],
+)
+
+_PARITY_CARGO_TOMLS = sorted({
+    label.split(":", 1)[0] + ":Cargo.toml": None
+    for label in PRIVILEGED_RUST_TESTS + REDIS_BACKED_RUST_TESTS
+})
+
+py_test(
+    name = "suite_parity_test",
+    size = "small",
+    srcs = ["verify_suite_parity.py"],
+    args = [
+        "--nextest-toml",
+        "$(rootpath //:.config/nextest.toml)",
+        "--rust-suites-bzl",
+        "$(rootpath :rust_suites.bzl)",
+    ],
+    data = [
+        ":rust_suites.bzl",
+        "//:.config/nextest.toml",
+    ] + _PARITY_CARGO_TOMLS,
+    main = "verify_suite_parity.py",
+)
+
+py_test(
+    name = "postgres_migrations_policy_test",
+    size = "small",
+    srcs = ["postgres_migrations_policy_test.py"],
+    data = ["//:postgres_migrations"],
+    env = {
+        "POSTGRES_MIGRATIONS": "$(rootpaths //:postgres_migrations)",
+    },
+    main = "postgres_migrations_policy_test.py",
+    deps = ["@pip//pglast"],
+)
+
+# ---------------------------------------------------------------------------
+# Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
+# ---------------------------------------------------------------------------
+
+# Build setting aliases for backward compatibility; canonical targets live in
+# `//bazel/core` so downstream Bzlmod consumers do not load dev dependencies.
+alias(
+    name = "kind_test_hooks",
+    actual = "//bazel/core:kind_test_hooks",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "kind_test_hooks_enabled",
+    actual = "//bazel/core:kind_test_hooks_enabled",
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x86_64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "cargo_deny_bin",
+    actual = select({
+        ":linux_x86_64": "@cargo_deny_linux_x86_64//:cargo-deny",
+        ":linux_aarch64": "@cargo_deny_linux_aarch64//:cargo-deny",
+        ":darwin_arm64": "@cargo_deny_darwin_arm64//:cargo-deny",
+        ":darwin_x86_64": "@cargo_deny_darwin_x86_64//:cargo-deny",
+        "//conditions:default": "@cargo_deny_linux_x86_64//:cargo-deny",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+alias(
+    name = "grpcurl_bin",
+    actual = select({
+        ":linux_x86_64": "@grpcurl_linux_x86_64//:grpcurl",
+        ":linux_aarch64": "@grpcurl_linux_arm64//:grpcurl",
+        ":darwin_arm64": "@grpcurl_osx_arm64//:grpcurl",
+        ":darwin_x86_64": "@grpcurl_osx_x86_64//:grpcurl",
+        "//conditions:default": "@grpcurl_linux_x86_64//:grpcurl",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "cargo_vet_bin",
+    actual = select({
+        ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",
+        ":darwin_arm64": "@cargo_vet_darwin_arm64//:cargo-vet",
+        ":darwin_x86_64": "@cargo_vet_darwin_x86_64//:cargo-vet",
+        "//conditions:default": "@cargo_vet_linux_x86_64//:cargo-vet",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+alias(
+    name = "mdbook_bin",
+    actual = select({
+        ":linux_x86_64": "@mdbook_linux_x86_64//:mdbook",
+        ":linux_aarch64": "@mdbook_linux_aarch64//:mdbook",
+        ":darwin_arm64": "@mdbook_darwin_arm64//:mdbook",
+        ":darwin_x86_64": "@mdbook_darwin_x86_64//:mdbook",
+        "//conditions:default": "@mdbook_linux_x86_64//:mdbook",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+exports_files([
+    "docs_guide_test.sh",
+])
+
+genrule(
+    name = "docs_runner_tool_paths",
+    srcs = [
+        ":mdbook_bin",
+        "//:node_modules/esbuild",
+        "@rules_nodejs//nodejs:current_node_runtime",
+    ],
+    outs = ["docs_runner_tool_paths.txt"],
+    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //:node_modules/esbuild)' > $@",
+)
+
+py_binary(
+    name = "docs_runner",
+    srcs = ["docs_runner.py"],
+    data = [
+        ":docs_runner_tool_paths",
+        ":mdbook_bin",
+        "//:node_modules/esbuild",
+        "//:node_modules/markdown-it",
+        "//:node_modules/mermaid",
+        "//:node_modules/redoc",
+        "@rules_nodejs//nodejs:current_node_runtime",
+    ],
+    main = "docs_runner.py",
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+cargo_deny_test(
+    name = "cargo_deny_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:deny.toml",
+        "//:workspace_crate_sources",
+    ],
+    # cargo metadata and RustSec advisory-db fetch require outbound network:
+    # - `external` excludes this target from `--config=ci` (RBE) while keeping it
+    #   runnable via the standalone `.github/workflows/bazel-dependency-vetting-ci.yml`
+    #   workflow without needing `manual`.
+    # - `no-cache` prevents reusing a cached pass when new advisories are
+    #   published against an unchanged Cargo.lock.
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tool = ":cargo_deny_bin",
+)
+
+cargo_vet_test(
+    name = "cargo_vet_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:workspace_crate_sources",
+    ],
+    supply_chain = ["//:supply_chain_files"],
+    # supply-chain audits use the checked-in imports.lock via --locked, but
+    # cargo-vet unconditionally invokes `cargo metadata` which needs external
+    # crate Cargo.toml manifests (including git deps) that rules_rs does not
+    # export as a Cargo vendor tree. `external` keeps `--config=ci` (RBE)
+    # 100% hermetic.
+    tags = [
+        "external",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tool = ":cargo_vet_bin",
+)
+
+# ---------------------------------------------------------------------------
+# Isolated-feature Rust Clippy targets (`run-rust-checks.sh` parity)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "isolated_feature_clippy",
+    testonly = True,
+    srcs = [
+        "//crates/l10_foundation/feature/flags:lib_no_default_features",
+        "//crates/l10_foundation/feature/flags:unit_test_no_default_features",
+        "//crates/l10_foundation/job/id:lib_feature_rusqlite",
+        "//crates/l10_foundation/job/id:lib_feature_serde",
+        "//crates/l10_foundation/job/id:lib_feature_sqlx",
+        "//crates/l10_foundation/job/id:unit_test_feature_rusqlite",
+        "//crates/l10_foundation/job/id:unit_test_feature_serde",
+        "//crates/l10_foundation/job/id:unit_test_feature_sqlx",
+        "//crates/l20_domain/accounts:lib_feature_serde",
+        "//crates/l20_domain/accounts:lib_feature_sqlx",
+        "//crates/l20_domain/accounts:unit_test_feature_serde",
+        "//crates/l20_domain/accounts:unit_test_feature_sqlx",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Repository structure check (`rust-static-ci.yml` archcheck parity)
+# ---------------------------------------------------------------------------
+
+sh_binary(
+    name = "archcheck_runner",
+    srcs = ["archcheck_runner.sh"],
+    args = [
+        "$(rlocationpath //crates/tools/archcheck)",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
+    ],
+    data = [
+        "//crates/tools/archcheck",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+sh_test(
+    name = "repo_structure_test",
+    size = "small",
+    srcs = ["archcheck_test.sh"],
+    data = [
+        "//:ARCHITECTURE.toml",
+        "//:Cargo.lock",
+        "//:Cargo.toml",
+        "//:architecture-baseline.toml",
+        "//:db_inputs",
+        "//:workspace_crate_sources",
+        "//crates/tools/archcheck",
+        "@rules_rust//rust/toolchain:current_cargo_files",
+        "@rules_rust//rust/toolchain:current_rustc_files",
+    ],
+    env = {
+        "ARCHCHECK_RLOCATION": "$(rlocationpath //crates/tools/archcheck)",
+        "CARGO_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
+        "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
+        "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
+    },
+    tags = ["repo-structure"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+# ---------------------------------------------------------------------------
+# Hermetic live Postgres 16 migration round-trip (`up -> status -> down -> up`)
+# ---------------------------------------------------------------------------
+
+sh_binary(
+    name = "_postgres_migration_roundtrip_runner",
+    srcs = ["postgres_migration_roundtrip_test.sh"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+service_test(
+    name = "postgres_migration_roundtrip_test",
+    size = "small",
+    args = [
+        "$(rlocationpath //scripts:space-db-migrate.sh)",
+        "$(rlocationpath //crates/l50_app/db/migrator:space-db-migrator)",
+    ],
+    data = [
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//scripts:space-db-migrate.sh",
+    ],
+    services = ["//bazel/itest:bare_postgres"],
+    test = ":_postgres_migration_roundtrip_runner",
+)
+
+# ---------------------------------------------------------------------------
+# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` non-UI coverage)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "main_ci_artifacts",
+    srcs = [
+        "//docker:bundle_images",
+        "//shim:containerd-shim-space-v2",
+        "//shim:containerd-shim-space-v2_sha256",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "main_ci_artifact_tests",
+    tests = [
+        "//docker:{}_test".format(name)
+        for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+    ] + [
+        "//docker:worker_runtime_base_test",
+        "//shim:shim_elf_test",
+    ],
+)
+
+py_test(
+    name = "main_ci_artifact_parity_test",
+    size = "small",
+    srcs = ["verify_main_ci_artifacts.py"],
+    args = [
+        "--artifact-ci-yml",
+        "$(rlocationpath //:.github/workflows/artifact-ci.yml)",
+    ] + [
+        arg
+        for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
+        for arg in ("--bazel-feature", feat)
+    ] + [
+        arg
+        for feat in sorted(MAIN_CI_NON_BAZEL_FEATURES)
+        for arg in ("--non-bazel-feature", feat)
+    ],
+    data = [
+        "//:.github/workflows/artifact-ci.yml",
+    ],
+    main = "verify_main_ci_artifacts.py",
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Lefthook binary (used by `.github/workflows/bazel-ci.yml` lint job)
+# ---------------------------------------------------------------------------
+
+alias(
+    name = "lefthook_bin",
+    actual = select({
+        ":linux_x86_64": "@lefthook_linux_x86_64//file",
+        ":linux_aarch64": "@lefthook_linux_aarch64//file",
+        ":darwin_arm64": "@lefthook_darwin_arm64//file",
+        ":darwin_x86_64": "@lefthook_darwin_x86_64//file",
+        "//conditions:default": "@lefthook_linux_x86_64//file",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+)

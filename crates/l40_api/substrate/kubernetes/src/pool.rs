@@ -23,6 +23,12 @@ use pplx_space_substrate::{
 
 use super::K8sStore;
 
+mod claim_guard;
+pub(crate) use claim_guard::PoolClaimCancelGuard;
+
+#[cfg(test)]
+mod claim_guard_tests;
+
 pub(super) fn pooled_route_activation_id(
     claim: &PooledExecutionClaim,
 ) -> Result<Uuid, ControllerError> {
@@ -768,11 +774,7 @@ pub(super) async fn release_claimed_pool_slot(
     pool: &Db,
     claim: &PooledExecutionClaim,
 ) -> Result<(), ControllerError> {
-    WarmPoolStore::new(pool.clone())
-        .release_claimed_slot(claim.claim_id, claim.sandbox_id)
-        .await
-        .map_err(|err| pool_store_error("failed to release claimed pool slot", &err))?;
-    Ok(())
+    claim_guard::release_claimed_pool_slot_by_ids(pool, claim.claim_id, claim.sandbox_id).await
 }
 
 struct PoolTemplateReleaseRow {

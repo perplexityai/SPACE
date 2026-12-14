@@ -157,6 +157,7 @@ pub(super) fn assemble_substrate(
         pod_get_coalescer: Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
             task_tracker.clone(),
         )),
+        node_get_coalescer: Arc::new(pod_ops::NodeLookupCoalescer::new()),
         readiness_fallback_gate: wait_ready::ReadinessFallbackGate::default(),
         store: K8sStore::new(
             pool.clone(),
@@ -178,6 +179,7 @@ pub(super) fn assemble_substrate(
         node_group_placement: NodeGroupPlacementResolver::new(pool, false),
         recovery_join_backoff: RecoveryJoinBackoffPolicy::default(),
         runtime_policy: RuntimePolicyCache::default(),
+        memory_drop: None,
         budgets: SubstrateBudgets {
             reflector_wait: TEST_REFLECTOR_WAIT,
             readiness_quiet_reflector: TEST_REFLECTOR_WAIT,

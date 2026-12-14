@@ -1,7 +1,5 @@
-'use client';
-
 import { useMemo } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Button, Input, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import { DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
@@ -49,11 +47,18 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'name',
-      width: 130,
+      width: 210,
       filters: inventoryTemplateFilters,
       filterSearch: true,
       onFilter: (value: unknown, record: TemplateAvailabilityRow) => record.name === String(value),
-      render: (value: string) => <Link href={templateHref(value, 'nodes')} style={{ fontWeight: 600 }}>{value}</Link>,
+      render: (value: string) => (
+        <Link
+          href={templateHref(value, 'nodes')}
+          style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+        >
+          {value}
+        </Link>
+      ),
     }]),
     {
       title: 'Tags',

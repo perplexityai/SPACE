@@ -1,7 +1,9 @@
 use std::io::{self, Write};
 use std::process::{Command, ExitStatus, Output, Stdio};
 
-use super::{DefaultIfaceError, NetId, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP};
+use super::{
+    DefaultIfaceError, NetId, NetworkOpError, NetworkProbeError, TAP_DEVICE, TAP_IP, TapOwnership,
+};
 
 pub fn add_netns(ns: &str) -> Result<(), NetworkOpError> {
     run("ip", &["netns", "add", ns]).map_err(NetworkOpError::transient)
@@ -33,13 +35,14 @@ pub fn setup_host_veth(
 }
 
 pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError> {
+    let uid = super::sandbox_uid_for_slot(net.slot);
     run_ip_batch(
         Some(ns),
         &[
             format!("addr add {} dev {}", net.vpeer_ip(), net.vpeer()),
             format!("link set {} up", net.vpeer()),
             "link set lo up".to_string(),
-            format!("tuntap add dev {TAP_DEVICE} mode tap"),
+            format!("tuntap add dev {TAP_DEVICE} mode tap user {uid} group {uid}"),
             format!("addr add {TAP_IP} dev {TAP_DEVICE}"),
             format!("link set {TAP_DEVICE} up"),
             format!("route add {} dev {}", net.sveth_ip_bare(), net.vpeer()),
@@ -50,18 +53,39 @@ pub fn setup_namespace_links(ns: &str, net: &NetId) -> Result<(), NetworkOpError
 }
 
 pub fn reset_namespace_links(ns: &str, net: &NetId) -> Result<(), String> {
-    run_ip_batch(
-        Some(ns),
-        &[
-            format!("addr replace {} dev {}", net.vpeer_ip(), net.vpeer()),
-            format!("link set {} up", net.vpeer()),
-            "link set lo up".to_string(),
-            format!("addr replace {TAP_IP} dev {TAP_DEVICE}"),
-            format!("link set {TAP_DEVICE} up"),
-            format!("route replace {} dev {}", net.sveth_ip_bare(), net.vpeer()),
-            format!("route replace default via {}", net.sveth_ip_bare()),
-        ],
-    )
+    let uid = super::sandbox_uid_for_slot(net.slot);
+    // `ip tuntap add` sets IFF_TUN_EXCL and fails with EBUSY on an existing
+    // TAP, so delete and recreate `tap0` only when it is missing or has
+    // mismatched ownership.
+    let tap_needs_recreate = match try_tap_ownership(TAP_DEVICE, Some(ns)) {
+        Ok(Some(ownership)) => ownership.owner != Some(uid) || ownership.group != Some(uid),
+        Ok(None) => true,
+        Err(error) => return Err(error.to_string()),
+    };
+    if tap_needs_recreate {
+        let _ = run_in_ns(
+            ns,
+            "ip",
+            &["tuntap", "del", "dev", TAP_DEVICE, "mode", "tap"],
+        );
+    }
+    let mut commands = vec![
+        format!("addr replace {} dev {}", net.vpeer_ip(), net.vpeer()),
+        format!("link set {} up", net.vpeer()),
+        "link set lo up".to_string(),
+    ];
+    if tap_needs_recreate {
+        commands.push(format!(
+            "tuntap add dev {TAP_DEVICE} mode tap user {uid} group {uid}"
+        ));
+    }
+    commands.extend([
+        format!("addr replace {TAP_IP} dev {TAP_DEVICE}"),
+        format!("link set {TAP_DEVICE} up"),
+        format!("route replace {} dev {}", net.sveth_ip_bare(), net.vpeer()),
+        format!("route replace default via {}", net.sveth_ip_bare()),
+    ]);
+    run_ip_batch(Some(ns), &commands)
 }
 
 pub const NAMESPACE_ICMP_RATEMASK: &str = "6168";
@@ -317,6 +341,60 @@ fn fallback_link_absent(output: &Output) -> bool {
         || stderr.contains("No such device")
 }
 
+pub fn try_tap_ownership(
+    name: &str,
+    ns: Option<&str>,
+) -> Result<Option<TapOwnership>, NetworkProbeError> {
+    let output = if let Some(ns) = ns {
+        Command::new("ip")
+            .args(["netns", "exec", ns, "ip", "-d", "link", "show", name])
+            .output()
+    } else {
+        Command::new("ip")
+            .args(["-d", "link", "show", name])
+            .output()
+    };
+    output
+        .map_err(|error| NetworkProbeError::LinkQuery {
+            name: name.to_string(),
+            detail: error.to_string(),
+        })
+        .and_then(|output| {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Ok(Some(parse_ip_tap_ownership(&stdout)))
+            } else if fallback_link_absent(&output) {
+                Ok(None)
+            } else {
+                Err(NetworkProbeError::LinkQuery {
+                    name: name.to_string(),
+                    detail: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
+            }
+        })
+}
+
+fn parse_ip_tap_ownership(stdout: &str) -> TapOwnership {
+    let mut ownership = TapOwnership {
+        owner: None,
+        group: None,
+    };
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        if tokens.next() != Some("tun") {
+            continue;
+        }
+        while let Some(token) = tokens.next() {
+            match token {
+                "user" => ownership.owner = tokens.next().and_then(|val| val.parse().ok()),
+                "group" => ownership.group = tokens.next().and_then(|val| val.parse().ok()),
+                _ => {}
+            }
+        }
+    }
+    ownership
+}
+
 pub fn host_route_exists(net: &NetId, ns: Option<&str>) -> bool {
     try_host_route_exists(net, ns).unwrap_or(false)
 }
@@ -493,4 +571,50 @@ pub(crate) fn guest_dhcp_socket(_ns: &str) -> std::io::Result<std::net::UdpSocke
         std::io::ErrorKind::Unsupported,
         "guest DHCP requires Linux namespaces",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_tap_ownership_handles_owned_ownerless_and_non_tun() {
+        let owned = "\
+2: tap0: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default qlen 1000
+    link/ether 7e:1c:64:8c:91:0d brd ff:ff:ff:ff:ff:ff promiscuity 0
+    tun type tap pi off vnet_hdr off persist on user 10042 group 10099 addrgenmode eui64
+";
+        assert_eq!(
+            parse_ip_tap_ownership(owned),
+            TapOwnership {
+                owner: Some(10_042),
+                group: Some(10_099),
+            }
+        );
+
+        let ownerless = "\
+2: tap0: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT group default qlen 1000
+    link/ether c2:af:dd:18:a8:57 brd ff:ff:ff:ff:ff:ff promiscuity 0
+    tun type tap pi off vnet_hdr off persist on addrgenmode eui64
+";
+        assert_eq!(
+            parse_ip_tap_ownership(ownerless),
+            TapOwnership {
+                owner: None,
+                group: None,
+            }
+        );
+
+        let non_tun = "\
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT group default qlen 1000
+    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff
+";
+        assert_eq!(
+            parse_ip_tap_ownership(non_tun),
+            TapOwnership {
+                owner: None,
+                group: None,
+            }
+        );
+    }
 }

@@ -82,7 +82,8 @@ metric_vocabulary!(
         AcceptanceRunning => "acceptance_running",
         /// The binding's worker ended.
         BindingEnded => "binding_ended",
-        /// The node-wide pass was still running at the end of the wait.
+        /// The node-wide pass was still applying the launch's slot at the end
+        /// of the wait.
         PassRunning => "pass_running",
         /// The assignment record could not be read or confirmed.
         StoreUnavailable => "store_unavailable",
@@ -378,7 +379,8 @@ metric_vocabulary!(
     }
 );
 
-/// Firewall rulesets tried before acceptance, by outcome.
+/// Firewall rulesets tried before acceptance, in a scratch namespace or an
+/// idle slot, by outcome.
 #[cfg(target_os = "linux")]
 pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::Trial) {
     use crate::firewall::rules::trial::Trial;

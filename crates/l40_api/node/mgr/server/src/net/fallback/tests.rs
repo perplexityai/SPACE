@@ -26,8 +26,7 @@ fn default_route_probe_distinguishes_absent_space_link_from_failed_dump() {
         true
     );
     assert_eq!(
-        interpret_default_route_output(true, b"default via 10.12.0.1 metric 100\n", b"",)
-            .unwrap(),
+        interpret_default_route_output(true, b"default via 10.12.0.1 metric 100\n", b"",).unwrap(),
         false
     );
     assert!(interpret_default_route_output(false, b"", b"ip route failed").is_err());

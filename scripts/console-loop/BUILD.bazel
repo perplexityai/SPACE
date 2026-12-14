@@ -1,0 +1,19 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+
+exports_files([
+    "README.md",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+])
+
+ts_config(
+    name = "tsconfig",
+    src = "tsconfig.json",
+    visibility = ["//scripts/console-loop:__subpackages__"],
+)
+
+test_suite(
+    name = "tests",
+    tests = ["//scripts/console-loop/src:src_test"],
+)

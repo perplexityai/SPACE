@@ -761,11 +761,13 @@ pub(super) async fn set_default_runtime_environment(
         return audit.fail(QUEUE_RECONCILE_FAILED, db_error(err).into_response());
     }
     if let Err(err) = tx.commit().await {
+        state.sandbox_controller.invalidate_runtime_policy_cache();
         return audit.fail(
             "the commit failed; the write may have landed",
             db_error(err).into_response(),
         );
     }
+    state.sandbox_controller.invalidate_runtime_policy_cache();
     audit.record(Some(generation), None);
     Json(SetDefaultResponse {
         generation,
@@ -1005,11 +1007,13 @@ pub(super) async fn set_runtime_environment_state(
         return audit.fail(QUEUE_RECONCILE_FAILED, db_error(err).into_response());
     }
     if let Err(err) = tx.commit().await {
+        state.sandbox_controller.invalidate_runtime_policy_cache();
         return audit.fail(
             "the commit failed; the write may have landed",
             db_error(err).into_response(),
         );
     }
+    state.sandbox_controller.invalidate_runtime_policy_cache();
     audit.record(Some(generation), None);
     Json(SetStateResponse {
         generation,

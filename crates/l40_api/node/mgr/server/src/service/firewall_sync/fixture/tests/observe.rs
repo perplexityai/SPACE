@@ -370,6 +370,10 @@ fn evidence_is_the_observation_in_the_reports_terms() {
             revision_id: Uuid::from_u128(12),
             census: observe::Census { gaps },
             slots,
+            reread: 0,
+            passes: 0,
+            stop: observe::Stop::Converged,
+            provisional: 0,
         }),
     };
 
@@ -400,10 +404,11 @@ fn evidence_is_the_observation_in_the_reports_terms() {
 // nft's error left off the wire, or an unreadable table hiding the refusal.
 #[tokio::test]
 async fn a_refused_install_reads_refused_whatever_its_table_lists() {
-    use SlotState::{Leased, Ready};
+    use SlotState::Leased;
     let refuses = Some(Fault::Refuses);
-    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Ready]).await;
-    // Slot 0 keeps 11; idle slot 1 has no table.
+    // Leased, so acceptance proves 12 on neither slot.
+    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Leased]).await;
+    // Slot 0 keeps 11; slot 1 has no table.
     let older = bound.namespaces[0];
     bound
         .host

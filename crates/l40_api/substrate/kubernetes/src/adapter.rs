@@ -42,6 +42,9 @@ mod create_execution;
 mod node_eligibility;
 mod pooled;
 mod pooled_claim;
+mod stopped_runtime_upgrade;
+#[cfg(test)]
+pub(super) use stopped_runtime_upgrade::{BootedPod, unretired_settled_failure};
 mod substrate_adapter;
 mod suspend;
 mod teardown;

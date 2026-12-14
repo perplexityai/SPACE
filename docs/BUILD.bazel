@@ -1,0 +1,153 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load(
+    "//bazel:docs.bzl",
+    "docs_api_reference",
+    "docs_guide",
+    "docs_guide_test",
+    "docs_mermaid_bundle",
+    "docs_site",
+)
+
+exports_files([
+    "configuration.md",
+])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "architecture.md",
+        "base-snapshots.md",
+        "book/LICENSE-mdBook.txt",
+        "book/SUMMARY.md",
+        "book/book.toml",
+        "book/build.py",
+        "book/bundle-mermaid.mjs",
+        "book/guide.css",
+        "book/mdbook.version",
+        "book/mermaid-init.js",
+        "book/navigation.css",
+        "book/page-toc.js",
+        "book/test.py",
+        "book/theme/header.hbs",
+        "book/theme/index.hbs",
+        "book/theme/toc.js.hbs",
+        "configuration.md",
+        "development-overview.md",
+        "ecw.md",
+        "ecw-network-policy.md",
+        "egress-profiles.md",
+        "execution-environments.md",
+        "first-sandbox.md",
+        "installation.md",
+        "internal-rpc-tls.md",
+        "introduction.md",
+        "native-api-hardening.md",
+        "native-template-runtime.md",
+        "observability.md",
+        "running-space.md",
+        "runtime-manager-catalog.md",
+        "rust/README.md",
+        "rust/api-and-naming.md",
+        "rust/async-and-tokio.md",
+        "rust/error-handling.md",
+        "rust/performance.md",
+        "rust/principles.md",
+        "rust/space-conventions.md",
+        "rust/space-review-lessons.md",
+        "rust/type-driven-design.md",
+        "rust/unsafe.md",
+        "snapshot-upload-streaming.md",
+        "space/aws/net-gateway-cycle-runbook.md",
+        "space/aws/node-update-strategies.md",
+        "space/design/credential-token-exchange.md",
+        "space/design/guest-io.md",
+        "space/design/rootfs-backing.md",
+        "space/design/warm-pools.md",
+        "space/diagrams/data-plane-sigterm-drain.mmd",
+        "space/diagrams/data-plane-sigterm-drain.png",
+        "space/diagrams/data-plane-sigterm-drain.svg",
+        "space/diagrams/force-upload-inflight-check-order.mmd",
+        "space/diagrams/force-upload-inflight-check-order.png",
+        "space/diagrams/force-upload-inflight-check-order.svg",
+        "space/diagrams/oss-image-publish.mmd",
+        "space/diagrams/oss-image-publish.png",
+        "space/diagrams/oss-image-publish.svg",
+        "space/diagrams/reference-deployment.mmd",
+        "space/diagrams/reference-deployment.png",
+        "space/diagrams/reference-deployment.svg",
+        "space/diagrams/sandbox-pod-view-cache.mmd",
+        "space/diagrams/sandbox-pod-view-cache.png",
+        "space/diagrams/sandbox-pod-view-cache.svg",
+        "space/rfcs/2026-10-06-guest-execution-embedding.md",
+        "spaced-upgrades.md",
+        "tls-interception-exemptions.md",
+        "troubleshooting.md",
+        "using-api.md",
+        "versioning.md",
+        "warm-pools.md",
+        "//docs/api:srcs",
+        "//docs/site:srcs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+run_binary(
+    name = "openapi_spec",
+    outs = ["m1_openapi.json"],
+    args = ["$(execpath m1_openapi.json)"],
+    mnemonic = "OpenApiSpec",
+    progress_message = "Generating M1 OpenAPI spec %{label}",
+    tool = "//crates/l40_api/public/api/http:example_m1_openapi",
+    visibility = ["//visibility:public"],
+)
+
+docs_mermaid_bundle(
+    name = "mermaid_bundle",
+    srcs = [
+        "book/bundle-mermaid.mjs",
+        "//docs/api:package.json",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+docs_guide(
+    name = "guide",
+    out = "guide.tar",
+    mermaid_bundle = ":mermaid_bundle",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_api_reference(
+    name = "api_reference",
+    out = "api_reference.tar",
+    openapi_spec = ":openapi_spec",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_site(
+    name = "site",
+    out = "site.tar",
+    api_reference = ":api_reference",
+    guide = ":guide",
+    repo_inputs = ["//:docs_repo_inputs"],
+    visibility = ["//visibility:public"],
+)
+
+docs_guide_test(
+    name = "guide_test",
+    timeout = "short",
+    guide = ":guide",
+    mermaid_bundle = ":mermaid_bundle",
+    repo_inputs = ["//:docs_repo_inputs"],
+)
+
+test_suite(
+    name = "docs_tests",
+    tests = [
+        ":guide_test",
+        "//docs/site:site_test",
+        "//docs/site:theme_test",
+    ],
+)

@@ -42,6 +42,7 @@ from space_smoke.capabilities import (
     RateLimitProbe,
     EncryptedResuspendControl,
     EncryptedSnapshotObservation,
+    EcwSandboxBusy,
     EcwSandboxDeleteRetryable,
     ClusterRetentionControl,
     ColdEvictionConfig,
@@ -168,6 +169,7 @@ from space_smoke.runtime import (
     ScenarioTimedOut,
     SmokeConfigurationError,
     background,
+    cleanup_seconds_left,
 )
 
 if TYPE_CHECKING:
@@ -177,6 +179,14 @@ if TYPE_CHECKING:
 # the run-scoped sandbox, the kill-by-metadata backstop, and fork children.
 SANDBOX_CLEANUP_ATTEMPTS = 10
 SANDBOX_CLEANUP_RETRY_SECONDS = 1.0
+# 409 EcwSandboxBusy (for example an in-flight suspend-snapshot upload) can
+# legitimately outlast the 9 x 1.0 s (10 attempts) transient window during
+# object-store push bursts. Back off exponentially up to 5.0 s for up to 20
+# busy attempts (87 s total sleep across 19 waits) while keeping genuinely
+# stuck deletes bounded.
+SANDBOX_CLEANUP_BUSY_ATTEMPTS = 20
+SANDBOX_CLEANUP_BUSY_BASE_RETRY_SECONDS = 1.0
+SANDBOX_CLEANUP_BUSY_MAX_RETRY_SECONDS = 5.0
 # The stopped-delete check waits out sandbox-manager's cluster-deleted
 # eviction window before deleting. Kind's is 10 s (the worker default is
 # 600 s), and the margin covers the whole seconds sandbox-manager measures the
@@ -214,23 +224,58 @@ def snapshot_reap_residue(before: Iterable[str], after: Iterable[str]) -> list[s
     )
 
 
-def retry_sandbox_delete(delete: Callable[[], None]) -> int:
+def _sandbox_busy_retry_seconds(busy_retry_index: int) -> float:
+    return min(
+        SANDBOX_CLEANUP_BUSY_BASE_RETRY_SECONDS * (2**busy_retry_index),
+        SANDBOX_CLEANUP_BUSY_MAX_RETRY_SECONDS,
+    )
+
+
+def retry_sandbox_delete(
+    delete: Callable[[], None],
+    *,
+    on_attempt: Callable[[int], None] | None = None,
+    on_retryable_error: Callable[[EcwSandboxDeleteRetryable], None] | None = None,
+) -> int:
     """Run one sandbox delete under the shared cleanup retry policy.
 
     Retries only `EcwSandboxDeleteRetryable` (busy, transient status,
-    transport failure); anything else propagates at once. Returns the number
-    of attempts used.
+    transport failure); anything else propagates at once. `EcwSandboxBusy`
+    (HTTP 409) uses a wider exponential backoff budget so in-flight snapshot
+    uploads can finish without failing teardown. Returns the number of
+    attempts used.
     """
 
-    for attempt in range(1, SANDBOX_CLEANUP_ATTEMPTS + 1):
+    attempt = 0
+    transient_failures = 0
+    busy_failures = 0
+    while True:
+        attempt += 1
+        if on_attempt is not None:
+            on_attempt(attempt)
         try:
             delete()
             return attempt
-        except EcwSandboxDeleteRetryable:
-            if attempt == SANDBOX_CLEANUP_ATTEMPTS:
+        except EcwSandboxBusy as error:
+            if on_retryable_error is not None:
+                on_retryable_error(error)
+            busy_failures += 1
+            if busy_failures >= SANDBOX_CLEANUP_BUSY_ATTEMPTS:
                 raise
-            time.sleep(SANDBOX_CLEANUP_RETRY_SECONDS)
-    raise AssertionError("unreachable sandbox deletion retry state")
+            delay = _sandbox_busy_retry_seconds(busy_failures - 1)
+            last_error: EcwSandboxDeleteRetryable = error
+        except EcwSandboxDeleteRetryable as error:
+            if on_retryable_error is not None:
+                on_retryable_error(error)
+            transient_failures += 1
+            if transient_failures >= SANDBOX_CLEANUP_ATTEMPTS:
+                raise
+            delay = SANDBOX_CLEANUP_RETRY_SECONDS
+            last_error = error
+        remaining = cleanup_seconds_left()
+        if remaining is not None and remaining <= delay:
+            raise last_error
+        time.sleep(delay)
 
 
 _GUEST_NETWORK_SNAPSHOT_COMMAND = """\
@@ -896,6 +941,7 @@ class EcwSandboxCollection(SandboxCollection):
         allow_internet_access: bool | None = None,
         network: NetworkConfig | None = None,
         template: str | None = None,
+        retry_rate_limit: bool = True,
     ) -> EcwSandbox:
         """Create another run-owned sandbox with critical cleanup pre-armed.
 
@@ -909,6 +955,8 @@ class EcwSandboxCollection(SandboxCollection):
             options["network"] = network
         if template is not None:
             options["template"] = template
+        if not retry_rate_limit:
+            options["retry_rate_limit"] = False
         return self._sandboxes.create(metadata, **options)
 
     def attempt_create(
@@ -939,10 +987,17 @@ class EcwSandboxCollection(SandboxCollection):
         *,
         idempotency_key: str | None = None,
         timeout: int | None = None,
+        retry_rate_limit: bool = True,
     ) -> EcwForkResult:
         """Fork a run-owned source with child cleanup armed before dispatch."""
 
-        return self._sandboxes.fork(source, idempotency_key=idempotency_key, timeout=timeout)
+        options: dict[str, Any] = {
+            "idempotency_key": idempotency_key,
+            "timeout": timeout,
+        }
+        if not retry_rate_limit:
+            options["retry_rate_limit"] = False
+        return self._sandboxes.fork(source, **options)
 
 
 @dataclass(frozen=True)

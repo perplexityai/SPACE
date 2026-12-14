@@ -13,12 +13,18 @@ pub(crate) enum WakeRpcErrorDisposition {
     /// has made the sandbox durable, or goes through once the node is
     /// undrained.
     NodeSealed,
+    /// sandbox-manager refused to stage a remote suspend snapshot because the
+    /// sandbox's captures cannot be ordered without an explicit pin.
+    RestoreSourceUnordered,
     Fail,
 }
 
 pub(crate) fn classify_wake_rpc_error(error: &tonic::Status) -> WakeRpcErrorDisposition {
     if error.code() == Code::Unauthenticated {
         return WakeRpcErrorDisposition::CallerUnauthenticated;
+    }
+    if pplx_space_sbx_mgr_client::status_is_restore_source_unordered(error) {
+        return WakeRpcErrorDisposition::RestoreSourceUnordered;
     }
     if error.code() == Code::FailedPrecondition
         && error
@@ -107,6 +113,7 @@ pub(crate) fn delete_can_skip_runtime_cleanup(err: &SubstrateError) -> bool {
 /// 30s of readiness waiting. The outer backstop is provably
 /// `≤ CREATE_READY_BUDGET`, so the wait always returns a structured response
 /// before the node-RPC channel timeout severs the connection.
+#[cfg(test)]
 pub(crate) fn ready_wait_bounds(requested: Duration) -> (Duration, Instant) {
     // `READY_WAIT_PHASE_MARGIN < CREATE_READY_BUDGET` is statically
     // asserted next to the constants, so neither bound can underflow or

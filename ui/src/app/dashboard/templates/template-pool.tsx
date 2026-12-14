@@ -1,5 +1,3 @@
-'use client';
-
 import { useMemo } from 'react';
 import { Button, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';

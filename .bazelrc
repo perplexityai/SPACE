@@ -1,0 +1,95 @@
+startup --host_jvm_args=-XX:+UseCompactObjectHeaders
+
+common --incompatible_strict_action_env
+common --nosandbox_default_allow_network
+common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+common --repo_env=BAZEL_NO_APPLE_CPP_TOOLCHAIN=1
+common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
+common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
+common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
+
+# Avoid uploading/downloading large uncompressed Docker-save tarballs through remote CAS.
+build --modify_execution_info=^OCITarball$=+no-remote-cache
+
+# `no-remote-exec` on Rust tests restricts host-only test execution (`TestRunner`),
+# not Rust compilation or linting; keep `Rustc`, `Clippy`, and `Rustfmt` eligible for RBE.
+build --modify_execution_info=^(Rustc|Clippy|Rustfmt)$=-no-remote-exec
+
+# Enable pipelined Rust compilation (.rmeta unlocks downstream crates before
+# LLVM codegen finishes) and keep exec-configuration proc-macros/build scripts
+# fast to compile across all build lanes.
+build --@rules_rust//rust/settings:pipelined_compilation=True
+build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
+
+# Default shadow CI test filter: exclude tests requiring a host btrfs
+# filesystem, host gateway-traffic netns/nftables, KVM/Kind, host Docker guest-
+# kernel builds, or external host tools, while keeping every target visible to
+# `bazel build //...` without `manual` tags. Postgres/Redis tests run hermetically
+# via `rules_itest` (`//bazel/itest`), and non-btrfs privileged Rust tests
+# (`privileged-rbe`) run on BuildBuddy Firecracker RBE microVMs directly in
+# `bazel test --config=ci //...`. Strip DWARF debuginfo in CI so OCI image
+# layers and container_structure_test tarballs stay compact while local `-c dbg`
+# builds preserve full debuginfo.
+build:ci --nobuild_runfile_links
+build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
+test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules
+
+# Run Clippy and rustfmt automatically on every Rust target built or tested.
+# rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
+# MIR to clippy::box_default on blake3::Hasher::new(); allow it to match Cargo.
+common --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect,@rules_rust//rust:defs.bzl%rustfmt_aspect
+common --output_groups=+clippy_checks,+rustfmt_checks
+common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+common --@rules_rust//rust/settings:clippy_flags=-Dwarnings,-Aclippy::box_default
+
+# Check Rust formatting without compiling crates or running Clippy.
+build:rustfmt --output_groups=rustfmt_checks,-clippy_checks
+
+# Run Clippy without rustfmt or linking final binaries.
+build:clippy --output_groups=clippy_checks,-rustfmt_checks
+
+# Deployable release builds stamp STABLE_GIT_SHA and STABLE_BUILD_TIME into
+# go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
+# OCI image metadata without busting normal or shadow CI caches.
+build:release --stamp
+build:release --workspace_status_command=bazel/workspace_status.sh
+
+# Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
+# (`ARG SPACE_CARGO_RELEASE_LTO=false`, stripped symbols). Keeps Rust service
+# binaries compact enough for Kind's container memory limits (e.g. 256Mi on
+# space-cluster-controller) and the Firecracker guest rootfs while avoiding
+# multi-minute ThinLTO link bottlenecks and redundant opt-mode Clippy/rustfmt
+# passes (already enforced by the primary Bazel CI job).
+build:kind-release --compilation_mode=opt
+build:kind-release --@rules_rust//rust/settings:lto=off
+build:kind-release --@rules_rust//rust/settings:codegen_units=32
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=2
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
+
+# Bazel-native Kind systemtest lanes: build optimized OCI service images and
+# Rust artifacts on RBE, then run the `rules_systemtest` Kind fixture + smoke
+# suites locally against the host KVM/Docker daemon. CI workflows pass
+# `--remote_download_outputs=toplevel` explicitly so it overrides
+# `--config=bb-workflow`'s `minimal` setting without duplicate-config warnings.
+# `test` inherits `build` in Bazel, so `build:kind-*` already applies to
+# `bazel test` and expands `test:kind`.
+build:kind --config=release
+build:kind --config=kind-release
+test:kind --strategy=TestRunner=local
+build:kind-direct --config=kind
+
+# Kind test-hooks lane: enables workspace `test-hooks` features in Kind Rust
+# binaries and labels OCI service images with `kind-rust-build=test-hooks`
+# (matching `kind-ci.yml` and `kind-firewall-rules-ci.yml`) without altering
+# default `--config=release` or `--config=kind` builds.
+build:kind-test-hooks --config=kind
+build:kind-test-hooks --//bazel/core:kind_test_hooks=true
+
+# Local (non-sandboxed) privileged Rust test suites matching
+# `.config/nextest.toml` and `common-ci.yml`.
+test:local --strategy=TestRunner=local
+test:local --test_arg=--include-ignored
+
+import %workspace%/tools/buildbuddy.bazelrc
+try-import %workspace%/.bazelrc.user

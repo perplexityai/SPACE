@@ -86,9 +86,8 @@ impl SubstrateBudgets {
         retry_deferral_grace: super::execution::RETRY_DEFERRAL_GRACE,
     };
 
-    /// [`super::support::ready_wait_bounds`] within these budgets: the outer
-    /// backstop and the phase-aware inner deadline for a readiness wait of
-    /// `requested`. The inner wait is clamped to
+    /// The outer backstop and the phase-aware inner deadline for a readiness
+    /// wait of `requested`. The inner wait is clamped to
     /// `create_ready − create_ready_phase_margin`, and the outer backstop is
     /// one margin later, so it never exceeds `create_ready` while the margin
     /// fits inside it.

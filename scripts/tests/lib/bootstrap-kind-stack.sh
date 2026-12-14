@@ -132,7 +132,56 @@ kind_stack_assert_smoke_prereqs() {
         echo "       'bash infra/space/kind/scripts/install-prereqs.sh'." >&2
         exit 1
     fi
+    kind_stack_assert_host_udev
     return 0
+}
+
+# Kind nodes share the Docker host's kernel, so its udev rules also see the
+# loop and device-mapper devices SPACE creates for sandbox disks. Inside a
+# container, or with a Docker daemon reached other than through a local socket,
+# that host's rules cannot be read from here; SPACE_KIND_HOST_UDEV_CHECKED=1
+# records that they were checked there. This catches a forgotten mask; it reads
+# only the rules visible here, so it is not proof about the kernel host.
+kind_stack_assert_host_udev() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    local script="$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh"
+    local rc=0 root_rc="" endpoint="${DOCKER_HOST:-}"
+    [[ -n "$endpoint" ]] \
+        || endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" \
+        || endpoint=""
+    if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
+        echo "Docker is reached at $endpoint, so the cluster runs on that host's kernel." >&2
+        rc=3
+    else
+        bash "$script" --check || rc=$?
+        # Exit 4: a rule or rule directory only root can read, such as netplan's.
+        # Exit 3: no udev daemon visible, which on a /proc mounted with hidepid
+        # only root may see. With passwordless sudo, check again as root and take
+        # that result. The wrapper prints the check's own exit code, so a sudo
+        # that refuses the command, or a root that cannot run the check (126,
+        # 127), leaves rc as it was.
+        if (( (rc == 3 || rc == 4) && EUID != 0 )); then
+            root_rc="$(sudo -n bash -c 'bash "$1" --check >&2; echo "$?"' _ "$script")" || root_rc=""
+            [[ "$root_rc" =~ ^[0134]$ ]] && rc=$root_rc || root_rc=""
+        fi
+    fi
+    # SPACE_KIND_HOST_UDEV_CHECKED=1 vouches that the host passed a root --check:
+    # it covers a host this cannot see (3) and an unprivileged scan that could
+    # not be rerun as root (4), never a rule still active (1) or an incomplete
+    # root scan.
+    if [[ "${SPACE_KIND_HOST_UDEV_CHECKED:-}" == 1 ]]; then
+        if (( rc == 3 )) || { (( rc == 4 && EUID != 0 )) && [[ -z "$root_rc" ]]; }; then
+            return 0
+        fi
+    fi
+    if (( rc != 0 )); then
+        echo "ERROR: the kind bring-up needs the host's LVM and md RAID udev rules masked:" >&2
+        echo "       run 'sudo bash infra/space/kind/scripts/host-udev-mask.sh' on the host whose" >&2
+        echo "       kernel runs the cluster (docs/installation.md); inside a container or with a" >&2
+        echo "       remote Docker daemon, or without sudo to read root-only rules, set" >&2
+        echo "       SPACE_KIND_HOST_UDEV_CHECKED=1 once that host passes a root --check." >&2
+        exit 1
+    fi
 }
 
 bootstrap_kind_stack__api_reachable() {

@@ -212,7 +212,7 @@ fn executor() -> TransferExecutor {
     // One part globally forces real backpressure across a multipart source.
     executor.stream_push = Some(StreamPushConfig {
         budget: UploadBufferBudget::new(5 * MIB).unwrap(),
-        producers: Arc::new(Semaphore::new(2)),
+        producers: CodecAdmission::new(2, 1),
         part_bytes: 5 * MIB,
         min_source_bytes: 5 * MIB as u64,
         advice_window_bytes: TEST_ADVICE_WINDOW_BYTES,
@@ -398,13 +398,9 @@ async fn deterministic_stream_failures_are_permanent_and_join_the_producer() {
         assert_eq!(std::fs::read(payload.upload_source()).unwrap(), bytes);
         assert_eq!(server.recorded.lock().unwrap().completes, 0);
         assert_eq!(executor.codec.shared_available(), 1);
+        let producers = &executor.stream_push.as_ref().unwrap().producers;
         assert_eq!(
-            executor
-                .stream_push
-                .as_ref()
-                .unwrap()
-                .producers
-                .available_permits(),
+            producers.shared_available() + producers.reserve_available(),
             2
         );
     }
@@ -453,15 +449,16 @@ async fn cancel_and_drop_under_backpressure_release_codec_and_abort_without_comp
         1,
         "cancelled admission must not open an upload"
     );
+    let producers = &executor.stream_push.as_ref().unwrap().producers;
     assert_eq!(
-        executor
-            .stream_push
-            .as_ref()
-            .unwrap()
-            .producers
-            .available_permits(),
+        producers.shared_available(),
+        0,
+        "the live normal producer occupies the shared producer slot"
+    );
+    assert_eq!(
+        producers.reserve_available(),
         1,
-        "the live producer remains bounded while its codec slot is lent"
+        "foreground producer reserve remains protected while normal producer is active"
     );
     let borrowed_codec = tokio::time::timeout(
         Duration::from_secs(5),
@@ -518,7 +515,11 @@ async fn cancellation_while_reacquiring_codec_keeps_producer_bounded() {
                 .acquire_slot(CodecPriority::Normal)
                 .await
                 .unwrap(),
-            _producer: config.producers.clone().acquire_owned().await.unwrap(),
+            _producer: config
+                .producers
+                .acquire(CodecPriority::Normal)
+                .await
+                .unwrap(),
         },
         waited: Duration::ZERO,
     };
@@ -530,7 +531,10 @@ async fn cancellation_while_reacquiring_codec_keeps_producer_bounded() {
     .await
     .expect("blocked writer must lend its codec slot")
     .unwrap();
-    assert_eq!(config.producers.available_permits(), 1);
+    assert_eq!(
+        config.producers.shared_available() + config.producers.reserve_available(),
+        1
+    );
     assert_eq!(reader.read_u8().await.unwrap(), 0);
     assert_eq!(reader.read_u8().await.unwrap(), 1);
     // The pipe write succeeded, but Write cannot return to the encoder while
@@ -541,7 +545,10 @@ async fn cancellation_while_reacquiring_codec_keeps_producer_bounded() {
         .unwrap()
         .unwrap()
         .expect_err("encoder must not resume without codec admission");
-    assert_eq!(config.producers.available_permits(), 2);
+    assert_eq!(
+        config.producers.shared_available() + config.producers.reserve_available(),
+        2
+    );
     drop(borrowed);
     assert_eq!(executor.codec.shared_available(), 1);
 }
@@ -567,8 +574,7 @@ async fn producer_error_after_eof_never_completes_an_object() {
                 .as_ref()
                 .unwrap()
                 .producers
-                .clone()
-                .acquire_owned()
+                .acquire(CodecPriority::Normal)
                 .await
                 .unwrap(),
         },
@@ -618,7 +624,7 @@ async fn compatibility_paths_keep_file_uploads_and_small_sources_bypass_codec_qu
     );
     executor.stream_push = Some(StreamPushConfig {
         budget: UploadBufferBudget::new(5 * MIB).unwrap(),
-        producers: Arc::new(Semaphore::new(2)),
+        producers: CodecAdmission::new(2, 1),
         part_bytes: 5 * MIB,
         min_source_bytes: 5 * MIB as u64,
         advice_window_bytes: TEST_ADVICE_WINDOW_BYTES,

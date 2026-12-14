@@ -1,0 +1,57 @@
+name: Kind Firewall Rules CI
+
+# The four firewall rules smoke scenarios ("Firewall rules lane in CI" in
+# infra/space/kind/README.md): nightly on main, on demand, and on pull
+# requests that change a path in the filter below; the nightly run covers
+# everything else. They are manual-tier, so the shards never run them: each
+# rolls the Internal API, every worker's node-manager and node-ctl, the
+# cluster controller and the public APIs to turn the firewall rules path on
+# and back, and none can run beside another on one bench. Each runs here by
+# name on a bench of its own, so
+# `local.firewall_rules_rollout_proves_and_adopts` always gets the fresh bench
+# it needs. No required check depends on it; a workflow of its own, not a job
+# of pull-ci.yml, so a path filter can select it and its result never reaches
+# that aggregate.
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+  pull_request:
+    # The defaults, plus ready_for_review: as in pull-ci.yml, a draft defers
+    # the lane unless it has the kind-smoke label, and marking it ready runs
+    # it on the same head.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      # The firewall rules code wherever it lives: the model, protocol and
+      # store crates; the Internal API, cluster controller, node-ctl,
+      # node-manager, public API and admin CLI modules named for it; and the
+      # node-manager's nftables firewall module those rules install into.
+      - crates/**/*firewall*
+      - crates/**/*firewall*/**
+      - db/postgres/*firewall_rules*
+      - space_smoke/firewall_rules.py
+      - space_smoke/firewall_rules_faults.py
+      - space_smoke/scenarios/local_firewall_rules_*
+      # The lane's own wiring.
+      - scripts/tests/lib/kind-typed-shard.sh
+      - .github/workflows/kind-firewall-rules-ci.yml
+      - .github/workflows/kind-ci.yml
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+
+jobs:
+  kind_firewall_rules_smoke:
+    if: >-
+      github.repository == 'perplexityai/SPACE' &&
+      (github.event.pull_request.draft != true ||
+      contains(github.event.pull_request.labels.*.name, 'kind-smoke'))
+    uses: ./.github/workflows/kind-ci.yml
+    with:
+      scenarios: >-
+        ["local.firewall_rules_rollout_proves_and_adopts",
+        "local.firewall_rules_refused_install_stops_rollout",
+        "local.firewall_rules_controller_and_wakeup_faults_are_safe",
+        "local.firewall_rules_node_manager_crashes_are_safe"]

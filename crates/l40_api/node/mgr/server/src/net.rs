@@ -9,6 +9,7 @@ pub(crate) use pplx_space_netns::is_namespace_missing_io_error;
 use pplx_space_netns::is_transient_io_error;
 pub use pplx_space_netns::{
     DefaultIfaceError, NetnsEnterError, NetworkErrorPersistence, NetworkOpError, NetworkProbeError,
+    TapOwnership,
 };
 
 pub const DEFAULT_MAX_SLOTS: u32 = 300;
@@ -697,6 +698,13 @@ pub fn link_exists_in(name: &str, ns: Option<&str>) -> bool {
 
 pub fn try_link_exists_in(name: &str, ns: Option<&str>) -> Result<bool, NetworkProbeError> {
     native::try_link_exists(name, ns)
+}
+
+pub fn try_tap_ownership_in(
+    name: &str,
+    ns: Option<&str>,
+) -> Result<Option<TapOwnership>, NetworkProbeError> {
+    native::try_tap_ownership(name, ns)
 }
 
 pub fn ns_link_exists(ns: &str, name: &str) -> bool {

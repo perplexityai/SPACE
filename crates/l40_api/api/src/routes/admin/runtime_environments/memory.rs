@@ -415,13 +415,17 @@ pub(in crate::routes::admin) async fn set_runtime_environment_memory(
         strand,
     };
     if retired {
-        let k8s = state
+        if let Err(err) = state
             .sandbox_controller
-            .substrate_capabilities()
-            .uses_kubernetes_api;
-        if !k8s {
-            let m = "runtime-environment memory retirement is only available on the Kubernetes substrate";
-            return audit.refuse(StatusCode::NOT_IMPLEMENTED, m.into());
+            .check_environment_memory_retirement()
+        {
+            let (status, msg) = match err {
+                crate::controllers::substrate::SubstrateError::Unsupported { message } => {
+                    (StatusCode::NOT_IMPLEMENTED, message)
+                }
+                other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+            };
+            return audit.refuse(status, msg);
         }
         if !state.memory_drop_enabled {
             let m = "the memory drop is disabled".into();
@@ -501,6 +505,7 @@ pub(in crate::routes::admin) async fn set_runtime_environment_memory(
     };
     match tx.commit().await {
         Ok(()) => {
+            state.sandbox_controller.invalidate_runtime_policy_cache();
             audit.record(Some(generation), None);
             let body = SetMemoryResponse {
                 generation,
@@ -514,6 +519,7 @@ pub(in crate::routes::admin) async fn set_runtime_environment_memory(
             resp
         }
         Err(err) => {
+            state.sandbox_controller.invalidate_runtime_policy_cache();
             let r = db_error(err).into_response();
             audit.fail("the commit failed; the write may have landed", r)
         }

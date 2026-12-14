@@ -1,5 +1,3 @@
-'use client';
-
 import type { CSSProperties } from 'react';
 import { Alert, Button, Space, Tag, Tooltip, Typography, theme } from 'antd';
 import type { LatestBuild } from '@/lib/template-list';

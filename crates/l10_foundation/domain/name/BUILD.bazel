@@ -1,0 +1,38 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = [
+        "default",
+        "serde",
+    ],
+    crate_name = "pplx_space_domain_name",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_features = [
+        "default",
+        "serde",
+    ],
+    crate_name = "pplx_space_domain_name",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

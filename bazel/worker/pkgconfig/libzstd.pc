@@ -1,0 +1,6 @@
+Name: libzstd
+Description: Zstandard compression library
+Version: 1.5.7
+Libs: -Wl,-Bstatic -lzstd -Wl,-Bdynamic
+Libs.private: -Wl,-Bstatic -lzstd -Wl,-Bdynamic
+Cflags:

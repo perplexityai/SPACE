@@ -1,12 +1,11 @@
 //! The Direct restore's candidate workers: the source node still holding a
 //! suspended sandbox's local artifact, and the other workers that can
-//! restore one of its full snapshots from storage. Each read has two whole
-//! statements, one for a fresh restore and one for a retry of a restore
-//! already claimed, which use different source snapshots. A fresh remote
-//! restore uses only the newest full snapshot, and only when it is `ready`
-//! with a storage location: `no_newer_full_snapshot` counts a newer full
-//! snapshot whatever its upload state, so a later failed snapshot blocks
-//! falling back to an older ready one.
+//! restore, from storage, the capture the shared rule selected
+//! ([`crate::restore_source::select_restore_source`]). The source statement
+//! checks the node against the local copy it will load, whatever that copy's
+//! upload state: the pinned artifact's backup, else its newest ordered suspend
+//! capture, else what the node published for its suspended record when no
+//! suspend capture exists in that window, a retry reading its pre-claim window.
 //!
 //! A candidate must be a registered, reachable, schedulable Direct worker
 //! (`node_direct`) whose artifact components can load the snapshot, and
@@ -25,9 +24,18 @@ use pplx_space_node_status_store::environment_refusal;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    no_newer_full_snapshot, restore_retry_source_snapshot_is_current,
+    capture_rank, capture_rank_in_retry_window, capture_registered_at, no_newer_suspend_capture,
+    registered_before_restore_claim, restore_order_unordered,
+    restore_order_unordered_in_retry_window, restore_pin_predates_claim,
+    restore_retry_source_capture_is_current, snapshot_is_current_local_artifact,
 };
+use pplx_space_snapshot_model::ArtifactOrigin;
 use pplx_space_sql_locator::sql;
+
+use crate::restore_source::{
+    RestoreSourceMode, RestoreSourcePlacement, RestoreSourceSelection, SelectedRestoreSource,
+    select_restore_source,
+};
 
 #[cfg(test)]
 mod tests;
@@ -46,548 +54,223 @@ pub struct RestoreCandidateRow {
     pub environment_refusal: Option<String>,
 }
 
-// A fresh restore uses the newest full row regardless of upload state:
-// those execution columns describe the artifact held by the source
-// node even when its upload failed or its durable copy was claimed.
-// A retry instead applies the same pre-claim freshness predicate as the
-// remote leg, but the legs can pick different rows: the source leg takes the
-// newest full row in that window whatever its upload state, while the remote
-// leg also needs a `ready` row with a storage location. Newer post-claim
-// attempts are not authoritative for compatibility.
-// The observed-state join supplies only existence and placement.
-
-/// The source-node statement of a fresh restore: the newest full snapshot.
-static SOURCE_FRESH: LazyLock<String> = LazyLock::new(|| {
+// Resolve compatibility metadata for the local copy `sos.node_id` will load:
+// 0 = pinned `snapshots` row; 1 = newest ordered suspend capture in window;
+// 2 = published `sandbox_observed_states` when no suspend capture row exists.
+static SOURCE_SUSPENDED: LazyLock<String> = LazyLock::new(|| {
+    let pinned = snapshot_is_current_local_artifact("s", "sn");
+    let rank = capture_rank("sn");
+    let unordered = restore_order_unordered("s");
+    let (captured, no_newer) = (
+        capture_registered_at("sn"),
+        no_newer_suspend_capture("s", "sn"),
+    );
+    let refusal = environment_refusal("nss", "source_execution.execution_metadata->>'environment'");
     sql!(format!(
-        "WITH latest_snapshot AS (
-                 SELECT sn.runtime,
-                        sn.guest_os,
-                        sn.guest_arch,
-                        sn.state_format_name,
-                        sn.state_format_version,
-                        sn.execution_metadata
-                 FROM sandboxes s
-                 JOIN snapshots sn ON sn.sandbox_id = s.id
-                 WHERE s.id = $1
-                   AND sn.type = 'full'
-                   AND TRUE
-                 ORDER BY sn.timestamp DESC, sn.id DESC
-                 LIMIT 1
-             )
-             SELECT n.id,
-                    nd.node_api_endpoint,
-                    NULL::TEXT AS storage_uri,
-                    COALESCE(s.target_node_id, s.active_node_id) AS source_node_id,
-                    environment_gate.refusal AS environment_refusal
-             FROM sandboxes s
-             CROSS JOIN latest_snapshot
-             JOIN sandbox_observed_states sos
-               ON sos.sandbox_id = s.id
-              AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id)
-             JOIN nodes n ON n.id = sos.node_id
-             JOIN node_direct nd ON nd.node_id = n.id
-             JOIN node_status_snapshots nss ON nss.node_id = n.id
-             CROSS JOIN LATERAL (
-                 SELECT {refusal} AS refusal
-             ) environment_gate
-             WHERE s.id = $1
-               AND n.managed_by = $2
-               AND n.role = 'worker'
-               AND nd.deleted_at IS NULL
-               AND COALESCE(n.state, 'registered') = 'registered'
-               AND nss.reachable IS TRUE
-               AND nss.stale_after > NOW()
-               AND nss.scheduling_status = 'ready'
-               AND (latest_snapshot.runtime = 'fc' OR (
-                    nss.execution_inventory_status = 'complete'
-                    AND nss.execution_inventory_received_at
-                        + (nss.stale_after - nss.observed_at) > NOW()
-                    AND latest_snapshot.execution_metadata IS NOT NULL
-               ))
-               AND latest_snapshot.runtime IS NOT NULL
-               AND latest_snapshot.guest_os IS NOT NULL
-               AND latest_snapshot.guest_arch IS NOT NULL
-               AND latest_snapshot.state_format_name IS NOT NULL
-               AND latest_snapshot.state_format_version IS NOT NULL
-               AND (($3::BOOLEAN IS TRUE AND latest_snapshot.execution_metadata->>'environment' IS NOT NULL)
-                    OR EXISTS (
-                    SELECT 1
-                    FROM node_runtime_installations runtime
-                    JOIN node_runtime_guests guest
-                      ON guest.node_id = runtime.node_id
-                     AND guest.runtime = runtime.runtime
-                     AND guest.runtime_version = runtime.runtime_version
-                    WHERE runtime.node_id = n.id
-                      AND runtime.runtime = latest_snapshot.runtime
-                      AND guest.guest_os = latest_snapshot.guest_os
-                      AND guest.guest_arch = latest_snapshot.guest_arch
-                      AND EXISTS (
-                              SELECT 1
-                              FROM node_runtime_state_formats state_format
-                              WHERE state_format.node_id = runtime.node_id
-                                AND state_format.runtime = runtime.runtime
-                                AND state_format.runtime_version = runtime.runtime_version
-                                AND state_format.state_format_name = latest_snapshot.state_format_name
-                                AND split_part(state_format.state_format_version, '.', 1)
-                                    = split_part(latest_snapshot.state_format_version, '.', 1)
-                                AND state_format.can_load IS TRUE
-                          )
-                   ))
-                   AND NOT EXISTS (
-                    SELECT 1
-                    FROM jsonb_to_recordset(
-                             COALESCE(latest_snapshot.execution_metadata->'components',
-                                      '[]'::jsonb)
-                         ) AS requested(kind text, role text, digest text,
-                                        version text, format text)
-                    WHERE (latest_snapshot.runtime <> 'fc' OR requested.kind IS DISTINCT FROM 'kernel')
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM node_artifact_components installed
-                          WHERE installed.node_id = n.id
-                            AND installed.kind = requested.kind
-                            AND installed.role_key = COALESCE(requested.role, '')
-                            AND (
-                                (requested.digest IS NOT NULL AND installed.digest = requested.digest)
-                                OR (
-                                    requested.digest IS NULL
-                                    AND (requested.version IS NULL OR installed.version = requested.version)
-                                    AND (requested.format IS NULL OR installed.format = requested.format)
-                                )
-                            )
-                      )
-               )
-               AND (
-                    $3::BOOLEAN IS FALSE
-                    OR environment_gate.refusal IS NULL
-               )
-             LIMIT 1",
-        refusal = environment_refusal("nss", "latest_snapshot.execution_metadata->>'environment'"),
+        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, environment_gate.refusal AS environment_refusal \
+         FROM sandboxes s JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id) \
+         CROSS JOIN LATERAL (SELECT CASE WHEN s.current_local_artifact_id IS NULL THEN {unordered} ELSE FALSE END AS unordered) win_guard \
+         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata \
+             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                          (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
+                     FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) AND {pinned} \
+                   UNION ALL \
+                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, {rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                          (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
+                     FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) \
+                      AND s.current_local_artifact_id IS NULL AND NOT win_guard.unordered AND (s.placement_changed_at IS NULL OR cap.v >= s.placement_changed_at) AND {no_newer} AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4) \
+                   UNION ALL \
+                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
+                    WHERE sos.status = 'suspended' AND sos.runtime IS NOT NULL AND sos.guest_os IS NOT NULL AND sos.guest_arch IS NOT NULL AND sos.state_format_name IS NOT NULL AND sos.state_format_version IS NOT NULL \
+                      AND (s.placement_changed_at IS NULL OR sos.observed_at >= s.placement_changed_at) \
+                      AND (s.current_local_artifact_id IS NULL OR (s.current_local_artifact_kind = 'full' AND s.current_local_artifact_origin = $4)) \
+                      AND (s.current_local_artifact_id IS NOT NULL OR NOT win_guard.unordered) \
+                      AND NOT EXISTS (SELECT 1 FROM snapshots sn WHERE sn.sandbox_id = s.id AND sn.type = 'full' \
+                            AND CASE WHEN s.current_local_artifact_id IS NOT NULL THEN {pinned} \
+                                     ELSE (s.placement_changed_at IS NULL OR {captured} >= s.placement_changed_at) AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4) END) \
+             ) candidate ORDER BY candidate.priority ASC, candidate.rank DESC NULLS LAST, candidate.captured_at DESC NULLS LAST, candidate.local_artifact_id DESC NULLS LAST, candidate.complete DESC, candidate.timestamp DESC NULLS LAST, candidate.id DESC NULLS LAST LIMIT 1) source_execution \
+         JOIN nodes n ON n.id = sos.node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
+         WHERE s.id = $1 AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
+           AND (source_execution.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND source_execution.execution_metadata IS NOT NULL)) \
+           AND source_execution.runtime IS NOT NULL AND source_execution.guest_os IS NOT NULL AND source_execution.guest_arch IS NOT NULL AND source_execution.state_format_name IS NOT NULL AND source_execution.state_format_version IS NOT NULL \
+           AND (($3::BOOLEAN IS TRUE AND source_execution.execution_metadata->>'environment' IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM node_runtime_installations runtime JOIN node_runtime_guests guest ON guest.node_id = runtime.node_id AND guest.runtime = runtime.runtime AND guest.runtime_version = runtime.runtime_version \
+                  WHERE runtime.node_id = n.id AND runtime.runtime = source_execution.runtime AND guest.guest_os = source_execution.guest_os AND guest.guest_arch = source_execution.guest_arch \
+                    AND EXISTS (SELECT 1 FROM node_runtime_state_formats sf WHERE sf.node_id = runtime.node_id AND sf.runtime = runtime.runtime AND sf.runtime_version = runtime.runtime_version AND sf.state_format_name = source_execution.state_format_name AND split_part(sf.state_format_version, '.', 1) = split_part(source_execution.state_format_version, '.', 1) AND sf.can_load IS TRUE))) \
+           AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(COALESCE(source_execution.execution_metadata->'components', '[]'::jsonb)) AS req(kind text, role text, digest text, version text, format text) \
+                WHERE (source_execution.runtime <> 'fc' OR req.kind IS DISTINCT FROM 'kernel') AND NOT EXISTS (SELECT 1 FROM node_artifact_components inst WHERE inst.node_id = n.id AND inst.kind = req.kind AND inst.role_key = COALESCE(req.role, '') \
+                  AND ((req.digest IS NOT NULL AND inst.digest = req.digest) OR (req.digest IS NULL AND (req.version IS NULL OR inst.version = req.version) AND (req.format IS NULL OR inst.format = req.format))))) \
+           AND ($3::BOOLEAN IS FALSE OR environment_gate.refusal IS NULL) LIMIT 1"
     ))
 });
 
-/// The source-node statement of a restore retry: the pre-claim source
-/// snapshot.
 static SOURCE_RETRY: LazyLock<String> = LazyLock::new(|| {
-    let source_snapshot = restore_retry_source_snapshot_is_current("s", "sn");
+    let pinned = snapshot_is_current_local_artifact("s", "sn");
+    let pin_pre_claim = restore_pin_predates_claim("s");
+    let window = registered_before_restore_claim("s", "sn");
+    let retry_current = restore_retry_source_capture_is_current("s", "sn");
+    let retry_rank = capture_rank_in_retry_window("s", "sn");
+    let unordered_retry = restore_order_unordered_in_retry_window("s");
+    let captured = capture_registered_at("sn");
+    let refusal = environment_refusal("nss", "source_execution.execution_metadata->>'environment'");
     sql!(format!(
-        "WITH latest_snapshot AS (
-                 SELECT sn.runtime,
-                        sn.guest_os,
-                        sn.guest_arch,
-                        sn.state_format_name,
-                        sn.state_format_version,
-                        sn.execution_metadata
-                 FROM sandboxes s
-                 JOIN snapshots sn ON sn.sandbox_id = s.id
-                 WHERE s.id = $1
-                   AND sn.type = 'full'
-                   AND {source_snapshot}
-                 ORDER BY sn.timestamp DESC, sn.id DESC
-                 LIMIT 1
-             )
-             SELECT n.id,
-                    nd.node_api_endpoint,
-                    NULL::TEXT AS storage_uri,
-                    COALESCE(s.target_node_id, s.active_node_id) AS source_node_id,
-                    environment_gate.refusal AS environment_refusal
-             FROM sandboxes s
-             CROSS JOIN latest_snapshot
-             JOIN sandbox_observed_states sos
-               ON sos.sandbox_id = s.id
-              AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id)
-             JOIN nodes n ON n.id = sos.node_id
-             JOIN node_direct nd ON nd.node_id = n.id
-             JOIN node_status_snapshots nss ON nss.node_id = n.id
-             CROSS JOIN LATERAL (
-                 SELECT {refusal} AS refusal
-             ) environment_gate
-             WHERE s.id = $1
-               AND n.managed_by = $2
-               AND n.role = 'worker'
-               AND nd.deleted_at IS NULL
-               AND COALESCE(n.state, 'registered') = 'registered'
-               AND nss.reachable IS TRUE
-               AND nss.stale_after > NOW()
-               AND nss.scheduling_status = 'ready'
-               AND (latest_snapshot.runtime = 'fc' OR (
-                    nss.execution_inventory_status = 'complete'
-                    AND nss.execution_inventory_received_at
-                        + (nss.stale_after - nss.observed_at) > NOW()
-                    AND latest_snapshot.execution_metadata IS NOT NULL
-               ))
-               AND latest_snapshot.runtime IS NOT NULL
-               AND latest_snapshot.guest_os IS NOT NULL
-               AND latest_snapshot.guest_arch IS NOT NULL
-               AND latest_snapshot.state_format_name IS NOT NULL
-               AND latest_snapshot.state_format_version IS NOT NULL
-               AND (($3::BOOLEAN IS TRUE AND latest_snapshot.execution_metadata->>'environment' IS NOT NULL)
-                    OR EXISTS (
-                    SELECT 1
-                    FROM node_runtime_installations runtime
-                    JOIN node_runtime_guests guest
-                      ON guest.node_id = runtime.node_id
-                     AND guest.runtime = runtime.runtime
-                     AND guest.runtime_version = runtime.runtime_version
-                    WHERE runtime.node_id = n.id
-                      AND runtime.runtime = latest_snapshot.runtime
-                      AND guest.guest_os = latest_snapshot.guest_os
-                      AND guest.guest_arch = latest_snapshot.guest_arch
-                      AND EXISTS (
-                              SELECT 1
-                              FROM node_runtime_state_formats state_format
-                              WHERE state_format.node_id = runtime.node_id
-                                AND state_format.runtime = runtime.runtime
-                                AND state_format.runtime_version = runtime.runtime_version
-                                AND state_format.state_format_name = latest_snapshot.state_format_name
-                                AND split_part(state_format.state_format_version, '.', 1)
-                                    = split_part(latest_snapshot.state_format_version, '.', 1)
-                                AND state_format.can_load IS TRUE
-                          )
-                   ))
-                   AND NOT EXISTS (
-                    SELECT 1
-                    FROM jsonb_to_recordset(
-                             COALESCE(latest_snapshot.execution_metadata->'components',
-                                      '[]'::jsonb)
-                         ) AS requested(kind text, role text, digest text,
-                                        version text, format text)
-                    WHERE (latest_snapshot.runtime <> 'fc' OR requested.kind IS DISTINCT FROM 'kernel')
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM node_artifact_components installed
-                          WHERE installed.node_id = n.id
-                            AND installed.kind = requested.kind
-                            AND installed.role_key = COALESCE(requested.role, '')
-                            AND (
-                                (requested.digest IS NOT NULL AND installed.digest = requested.digest)
-                                OR (
-                                    requested.digest IS NULL
-                                    AND (requested.version IS NULL OR installed.version = requested.version)
-                                    AND (requested.format IS NULL OR installed.format = requested.format)
-                                )
-                            )
-                      )
-               )
-               AND (
-                    $3::BOOLEAN IS FALSE
-                    OR environment_gate.refusal IS NULL
-               )
-             LIMIT 1",
-        refusal = environment_refusal("nss", "latest_snapshot.execution_metadata->>'environment'"),
+        "SELECT n.id, nd.node_api_endpoint, NULL::TEXT AS storage_uri, COALESCE(s.target_node_id, s.active_node_id) AS source_node_id, environment_gate.refusal AS environment_refusal \
+         FROM sandboxes s JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id AND sos.node_id = COALESCE(s.target_node_id, s.active_node_id) \
+         CROSS JOIN LATERAL (SELECT {pin_pre_claim} AS pin_pre_claim, {unordered_retry} AS unordered) win_guard \
+         CROSS JOIN LATERAL (SELECT candidate.runtime, candidate.guest_os, candidate.guest_arch, candidate.state_format_name, candidate.state_format_version, candidate.execution_metadata \
+             FROM (SELECT 0 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, NULL::BIGINT AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                          (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
+                     FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) AND {pinned} AND {window} \
+                   UNION ALL \
+                   SELECT 1 AS priority, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata, {retry_rank} AS rank, cap.v AS captured_at, sn.local_artifact_id, \
+                          (sn.runtime IS NOT NULL AND sn.guest_os IS NOT NULL AND sn.guest_arch IS NOT NULL AND sn.state_format_name IS NOT NULL AND sn.state_format_version IS NOT NULL) AS complete, sn.timestamp, sn.id \
+                     FROM snapshots sn CROSS JOIN LATERAL (SELECT {captured} AS v) cap WHERE sn.sandbox_id = s.id AND sn.type = 'full' AND (sn.source_node_id IS NULL OR sn.source_node_id = COALESCE(s.target_node_id, s.active_node_id)) \
+                      AND NOT win_guard.pin_pre_claim AND NOT win_guard.unordered AND {retry_current} \
+                   UNION ALL \
+                   SELECT 2 AS priority, sos.runtime, sos.guest_os, sos.guest_arch, sos.state_format_name, sos.state_format_version, sos.execution_metadata, NULL::BIGINT AS rank, NULL::TIMESTAMPTZ AS captured_at, NULL::UUID AS local_artifact_id, TRUE AS complete, NULL::TIMESTAMPTZ AS timestamp, NULL::UUID AS id \
+                    WHERE sos.status = 'suspended' AND sos.runtime IS NOT NULL AND sos.guest_os IS NOT NULL AND sos.guest_arch IS NOT NULL AND sos.state_format_name IS NOT NULL AND sos.state_format_version IS NOT NULL \
+                      AND (s.placement_changed_at IS NULL OR sos.observed_at >= s.placement_changed_at) \
+                      AND (s.lifecycle_changed_at IS NULL OR sos.observed_at < s.lifecycle_changed_at) \
+                      AND (s.current_local_artifact_id IS NULL OR (s.current_local_artifact_kind = 'full' AND s.current_local_artifact_origin = $4)) \
+                      AND NOT win_guard.pin_pre_claim AND NOT win_guard.unordered \
+                      AND NOT EXISTS (SELECT 1 FROM snapshots sn WHERE sn.sandbox_id = s.id AND sn.type = 'full' \
+                            AND (NOT ({window}) OR ((s.placement_changed_at IS NULL OR s.lifecycle_changed_at IS NULL OR s.placement_changed_at >= s.lifecycle_changed_at OR {captured} >= s.placement_changed_at) AND (sn.artifact_origin IS NULL OR sn.artifact_origin = $4)))) \
+             ) candidate ORDER BY candidate.priority ASC, candidate.rank DESC NULLS LAST, candidate.captured_at DESC NULLS LAST, candidate.local_artifact_id DESC NULLS LAST, candidate.complete DESC, candidate.timestamp DESC NULLS LAST, candidate.id DESC NULLS LAST LIMIT 1) source_execution \
+         JOIN nodes n ON n.id = sos.node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
+         WHERE s.id = $1 AND n.managed_by = $2 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
+           AND (source_execution.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND source_execution.execution_metadata IS NOT NULL)) \
+           AND source_execution.runtime IS NOT NULL AND source_execution.guest_os IS NOT NULL AND source_execution.guest_arch IS NOT NULL AND source_execution.state_format_name IS NOT NULL AND source_execution.state_format_version IS NOT NULL \
+           AND (($3::BOOLEAN IS TRUE AND source_execution.execution_metadata->>'environment' IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM node_runtime_installations runtime JOIN node_runtime_guests guest ON guest.node_id = runtime.node_id AND guest.runtime = runtime.runtime AND guest.runtime_version = runtime.runtime_version \
+                  WHERE runtime.node_id = n.id AND runtime.runtime = source_execution.runtime AND guest.guest_os = source_execution.guest_os AND guest.guest_arch = source_execution.guest_arch \
+                    AND EXISTS (SELECT 1 FROM node_runtime_state_formats sf WHERE sf.node_id = runtime.node_id AND sf.runtime = runtime.runtime AND sf.runtime_version = runtime.runtime_version AND sf.state_format_name = source_execution.state_format_name AND split_part(sf.state_format_version, '.', 1) = split_part(source_execution.state_format_version, '.', 1) AND sf.can_load IS TRUE))) \
+           AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(COALESCE(source_execution.execution_metadata->'components', '[]'::jsonb)) AS req(kind text, role text, digest text, version text, format text) \
+                WHERE (source_execution.runtime <> 'fc' OR req.kind IS DISTINCT FROM 'kernel') AND NOT EXISTS (SELECT 1 FROM node_artifact_components inst WHERE inst.node_id = n.id AND inst.kind = req.kind AND inst.role_key = COALESCE(req.role, '') \
+                  AND ((req.digest IS NOT NULL AND inst.digest = req.digest) OR (req.digest IS NULL AND (req.version IS NULL OR inst.version = req.version) AND (req.format IS NULL OR inst.format = req.format))))) \
+           AND ($3::BOOLEAN IS FALSE OR environment_gate.refusal IS NULL) LIMIT 1"
     ))
 });
 
-/// The remote statement of a fresh restore: the newest full snapshot, when
-/// it is ready.
-static REMOTE_FRESH: LazyLock<String> = LazyLock::new(|| {
-    let remote_source = no_newer_full_snapshot("s", "sn");
+/// Remote statement (`$1` = sandbox id, `$2` = limit, `$3` = Direct substrate,
+/// `$4` = environment gate refuses, `$5` = storage URI, `$6` = snapshot id).
+static REMOTE: LazyLock<String> = LazyLock::new(|| {
+    let refusal = environment_refusal(
+        "nss",
+        "selected_snapshot.execution_metadata->>'environment'",
+    );
     sql!(format!(
-        "WITH latest_snapshot AS (
-                 SELECT sn.id AS snapshot_id,
-                        storage.storage_connection_string AS storage_uri,
-                        COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id,
-                        sn.runtime,
-                        sn.guest_os,
-                        sn.guest_arch,
-                        sn.state_format_name,
-                        sn.state_format_version,
-                        sn.execution_metadata
-                 FROM sandboxes s
-                 JOIN snapshots sn ON sn.sandbox_id = s.id
-                 JOIN LATERAL (
-                     SELECT ssl.storage_connection_string
-                     FROM snapshot_storage_locations ssl
-                     WHERE ssl.snapshot_id = sn.id
-                     ORDER BY ssl.created_at DESC, ssl.id DESC
-                     LIMIT 1
-                 ) storage ON TRUE
-                 WHERE s.id = $1
-                   AND sn.type = 'full'
-                   AND sn.state = 'ready'
-                   AND {remote_source}
-                 ORDER BY sn.timestamp DESC, sn.id DESC
-                 LIMIT 1
-             )
-             SELECT n.id,
-                    nd.node_api_endpoint,
-                    latest_snapshot.storage_uri,
-                    latest_snapshot.source_node_id,
-                    environment_gate.refusal AS environment_refusal
-             FROM latest_snapshot
-             JOIN nodes n ON n.id IS DISTINCT FROM latest_snapshot.source_node_id
-             JOIN node_direct nd ON nd.node_id = n.id
-             JOIN node_status_snapshots nss ON nss.node_id = n.id
-             CROSS JOIN LATERAL (
-                 SELECT {refusal} AS refusal
-             ) environment_gate
-             WHERE n.managed_by = $3
-               AND n.role = 'worker'
-               AND nd.deleted_at IS NULL
-               AND COALESCE(n.state, 'registered') = 'registered'
-               AND nss.reachable IS TRUE
-               AND nss.stale_after > NOW()
-               AND nss.scheduling_status = 'ready'
-               AND (latest_snapshot.runtime = 'fc' OR (
-                    nss.execution_inventory_status = 'complete'
-                    AND nss.execution_inventory_received_at
-                        + (nss.stale_after - nss.observed_at) > NOW()
-                    AND latest_snapshot.execution_metadata IS NOT NULL
-               ))
-               AND latest_snapshot.runtime IS NOT NULL
-               AND latest_snapshot.guest_os IS NOT NULL
-               AND latest_snapshot.guest_arch IS NOT NULL
-               AND latest_snapshot.state_format_name IS NOT NULL
-               AND latest_snapshot.state_format_version IS NOT NULL
-               AND (($4::BOOLEAN IS TRUE AND latest_snapshot.execution_metadata->>'environment' IS NOT NULL)
-                    OR EXISTS (
-                    SELECT 1
-                    FROM node_runtime_installations runtime
-                    JOIN node_runtime_guests guest
-                      ON guest.node_id = runtime.node_id
-                     AND guest.runtime = runtime.runtime
-                     AND guest.runtime_version = runtime.runtime_version
-                    WHERE runtime.node_id = n.id
-                      AND runtime.runtime = latest_snapshot.runtime
-                      AND guest.guest_os = latest_snapshot.guest_os
-                      AND guest.guest_arch = latest_snapshot.guest_arch
-                      AND EXISTS (
-                              SELECT 1
-                              FROM node_runtime_state_formats state_format
-                              WHERE state_format.node_id = runtime.node_id
-                                AND state_format.runtime = runtime.runtime
-                                AND state_format.runtime_version = runtime.runtime_version
-                                AND state_format.state_format_name = latest_snapshot.state_format_name
-                                AND split_part(state_format.state_format_version, '.', 1)
-                                    = split_part(latest_snapshot.state_format_version, '.', 1)
-                                AND state_format.can_load IS TRUE
-                          )
-                   ))
-                   -- Component compatibility reads the components array of the
-                   -- execution_metadata document written by BeginArtifactBackup.
-                   -- Omitted optional keys surface as NULL
-                   -- columns: NULL digest/version/format arms are unconstrained,
-                   -- and an absent role maps to node_artifact_components'
-                   -- role_key ''. A NULL document (legacy rows) means no
-                   -- compatibility requirements. Malformed documents fail
-                   -- closed: a non-array components value errors the whole
-                   -- candidate query rather than silently passing, and a
-                   -- component with no kind can never match an installed
-                   -- component, so it excludes the node.
-                   AND NOT EXISTS (
-                    SELECT 1
-                    FROM jsonb_to_recordset(
-                             COALESCE(latest_snapshot.execution_metadata->'components',
-                                      '[]'::jsonb)
-                         ) AS requested(kind text, role text, digest text,
-                                        version text, format text)
-                    WHERE (latest_snapshot.runtime <> 'fc' OR requested.kind IS DISTINCT FROM 'kernel')
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM node_artifact_components installed
-                          WHERE installed.node_id = n.id
-                            AND installed.kind = requested.kind
-                            AND installed.role_key = COALESCE(requested.role, '')
-                            AND (
-                                (requested.digest IS NOT NULL AND installed.digest = requested.digest)
-                                OR (
-                                    requested.digest IS NULL
-                                    AND (requested.version IS NULL OR installed.version = requested.version)
-                                    AND (requested.format IS NULL OR installed.format = requested.format)
-                                )
-                            )
-                      )
-               )
-               AND (
-                    $4::BOOLEAN IS FALSE
-                    OR environment_gate.refusal IS NULL
-               )
-             ORDER BY random()
-             LIMIT $2",
-        refusal = environment_refusal("nss", "latest_snapshot.execution_metadata->>'environment'"),
-    ))
-});
-
-/// The remote statement of a restore retry: the pre-claim source snapshot,
-/// when it is ready.
-static REMOTE_RETRY: LazyLock<String> = LazyLock::new(|| {
-    let remote_source = restore_retry_source_snapshot_is_current("s", "sn");
-    sql!(format!(
-        "WITH latest_snapshot AS (
-                 SELECT sn.id AS snapshot_id,
-                        storage.storage_connection_string AS storage_uri,
-                        COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id,
-                        sn.runtime,
-                        sn.guest_os,
-                        sn.guest_arch,
-                        sn.state_format_name,
-                        sn.state_format_version,
-                        sn.execution_metadata
-                 FROM sandboxes s
-                 JOIN snapshots sn ON sn.sandbox_id = s.id
-                 JOIN LATERAL (
-                     SELECT ssl.storage_connection_string
-                     FROM snapshot_storage_locations ssl
-                     WHERE ssl.snapshot_id = sn.id
-                     ORDER BY ssl.created_at DESC, ssl.id DESC
-                     LIMIT 1
-                 ) storage ON TRUE
-                 WHERE s.id = $1
-                   AND sn.type = 'full'
-                   AND sn.state = 'ready'
-                   AND {remote_source}
-                 ORDER BY sn.timestamp DESC, sn.id DESC
-                 LIMIT 1
-             )
-             SELECT n.id,
-                    nd.node_api_endpoint,
-                    latest_snapshot.storage_uri,
-                    latest_snapshot.source_node_id,
-                    environment_gate.refusal AS environment_refusal
-             FROM latest_snapshot
-             JOIN nodes n ON n.id IS DISTINCT FROM latest_snapshot.source_node_id
-             JOIN node_direct nd ON nd.node_id = n.id
-             JOIN node_status_snapshots nss ON nss.node_id = n.id
-             CROSS JOIN LATERAL (
-                 SELECT {refusal} AS refusal
-             ) environment_gate
-             WHERE n.managed_by = $3
-               AND n.role = 'worker'
-               AND nd.deleted_at IS NULL
-               AND COALESCE(n.state, 'registered') = 'registered'
-               AND nss.reachable IS TRUE
-               AND nss.stale_after > NOW()
-               AND nss.scheduling_status = 'ready'
-               AND (latest_snapshot.runtime = 'fc' OR (
-                    nss.execution_inventory_status = 'complete'
-                    AND nss.execution_inventory_received_at
-                        + (nss.stale_after - nss.observed_at) > NOW()
-                    AND latest_snapshot.execution_metadata IS NOT NULL
-               ))
-               AND latest_snapshot.runtime IS NOT NULL
-               AND latest_snapshot.guest_os IS NOT NULL
-               AND latest_snapshot.guest_arch IS NOT NULL
-               AND latest_snapshot.state_format_name IS NOT NULL
-               AND latest_snapshot.state_format_version IS NOT NULL
-               AND (($4::BOOLEAN IS TRUE AND latest_snapshot.execution_metadata->>'environment' IS NOT NULL)
-                    OR EXISTS (
-                    SELECT 1
-                    FROM node_runtime_installations runtime
-                    JOIN node_runtime_guests guest
-                      ON guest.node_id = runtime.node_id
-                     AND guest.runtime = runtime.runtime
-                     AND guest.runtime_version = runtime.runtime_version
-                    WHERE runtime.node_id = n.id
-                      AND runtime.runtime = latest_snapshot.runtime
-                      AND guest.guest_os = latest_snapshot.guest_os
-                      AND guest.guest_arch = latest_snapshot.guest_arch
-                      AND EXISTS (
-                              SELECT 1
-                              FROM node_runtime_state_formats state_format
-                              WHERE state_format.node_id = runtime.node_id
-                                AND state_format.runtime = runtime.runtime
-                                AND state_format.runtime_version = runtime.runtime_version
-                                AND state_format.state_format_name = latest_snapshot.state_format_name
-                                AND split_part(state_format.state_format_version, '.', 1)
-                                    = split_part(latest_snapshot.state_format_version, '.', 1)
-                                AND state_format.can_load IS TRUE
-                          )
-                   ))
-                   -- Component compatibility reads the components array of the
-                   -- execution_metadata document written by BeginArtifactBackup.
-                   -- Omitted optional keys surface as NULL
-                   -- columns: NULL digest/version/format arms are unconstrained,
-                   -- and an absent role maps to node_artifact_components'
-                   -- role_key ''. A NULL document (legacy rows) means no
-                   -- compatibility requirements. Malformed documents fail
-                   -- closed: a non-array components value errors the whole
-                   -- candidate query rather than silently passing, and a
-                   -- component with no kind can never match an installed
-                   -- component, so it excludes the node.
-                   AND NOT EXISTS (
-                    SELECT 1
-                    FROM jsonb_to_recordset(
-                             COALESCE(latest_snapshot.execution_metadata->'components',
-                                      '[]'::jsonb)
-                         ) AS requested(kind text, role text, digest text,
-                                        version text, format text)
-                    WHERE (latest_snapshot.runtime <> 'fc' OR requested.kind IS DISTINCT FROM 'kernel')
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM node_artifact_components installed
-                          WHERE installed.node_id = n.id
-                            AND installed.kind = requested.kind
-                            AND installed.role_key = COALESCE(requested.role, '')
-                            AND (
-                                (requested.digest IS NOT NULL AND installed.digest = requested.digest)
-                                OR (
-                                    requested.digest IS NULL
-                                    AND (requested.version IS NULL OR installed.version = requested.version)
-                                    AND (requested.format IS NULL OR installed.format = requested.format)
-                                )
-                            )
-                      )
-               )
-               AND (
-                    $4::BOOLEAN IS FALSE
-                    OR environment_gate.refusal IS NULL
-               )
-             ORDER BY random()
-             LIMIT $2",
-        refusal = environment_refusal("nss", "latest_snapshot.execution_metadata->>'environment'"),
+        "WITH selected_snapshot AS (SELECT ssl.storage_connection_string AS storage_uri, COALESCE(sn.source_node_id, s.target_node_id, s.active_node_id) AS source_node_id, sn.runtime, sn.guest_os, sn.guest_arch, sn.state_format_name, sn.state_format_version, sn.execution_metadata FROM sandboxes s JOIN snapshots sn ON sn.sandbox_id = s.id JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id WHERE s.id = $1 AND sn.id = $6 AND sn.state = 'ready' AND ssl.orphaned_at IS NULL AND ssl.storage_connection_string = $5 LIMIT 1) \
+         SELECT n.id, nd.node_api_endpoint, selected_snapshot.storage_uri, selected_snapshot.source_node_id, environment_gate.refusal AS environment_refusal \
+         FROM selected_snapshot JOIN nodes n ON n.id IS DISTINCT FROM selected_snapshot.source_node_id JOIN node_direct nd ON nd.node_id = n.id JOIN node_status_snapshots nss ON nss.node_id = n.id CROSS JOIN LATERAL (SELECT {refusal} AS refusal) environment_gate \
+         WHERE n.managed_by = $3 AND n.role = 'worker' AND nd.deleted_at IS NULL AND COALESCE(n.state, 'registered') = 'registered' AND nss.reachable IS TRUE AND nss.stale_after > NOW() AND nss.scheduling_status = 'ready' \
+           AND (selected_snapshot.runtime = 'fc' OR (nss.execution_inventory_status = 'complete' AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW() AND selected_snapshot.execution_metadata IS NOT NULL)) \
+           AND selected_snapshot.runtime IS NOT NULL AND selected_snapshot.guest_os IS NOT NULL AND selected_snapshot.guest_arch IS NOT NULL AND selected_snapshot.state_format_name IS NOT NULL AND selected_snapshot.state_format_version IS NOT NULL \
+           AND (($4::BOOLEAN IS TRUE AND selected_snapshot.execution_metadata->>'environment' IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM node_runtime_installations runtime JOIN node_runtime_guests guest ON guest.node_id = runtime.node_id AND guest.runtime = runtime.runtime AND guest.runtime_version = runtime.runtime_version \
+                  WHERE runtime.node_id = n.id AND runtime.runtime = selected_snapshot.runtime AND guest.guest_os = selected_snapshot.guest_os AND guest.guest_arch = selected_snapshot.guest_arch \
+                    AND EXISTS (SELECT 1 FROM node_runtime_state_formats sf WHERE sf.node_id = runtime.node_id AND sf.runtime = runtime.runtime AND sf.runtime_version = runtime.runtime_version AND sf.state_format_name = selected_snapshot.state_format_name AND split_part(sf.state_format_version, '.', 1) = split_part(selected_snapshot.state_format_version, '.', 1) AND sf.can_load IS TRUE))) \
+           AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(COALESCE(selected_snapshot.execution_metadata->'components', '[]'::jsonb)) AS req(kind text, role text, digest text, version text, format text) \
+                WHERE (selected_snapshot.runtime <> 'fc' OR req.kind IS DISTINCT FROM 'kernel') AND NOT EXISTS (SELECT 1 FROM node_artifact_components inst WHERE inst.node_id = n.id AND inst.kind = req.kind AND inst.role_key = COALESCE(req.role, '') \
+                  AND ((req.digest IS NOT NULL AND inst.digest = req.digest) OR (req.digest IS NULL AND (req.version IS NULL OR inst.version = req.version) AND (req.format IS NULL OR inst.format = req.format))))) \
+           AND ($4::BOOLEAN IS FALSE OR environment_gate.refusal IS NULL) ORDER BY random() LIMIT $2"
     ))
 });
 
 /// The source node that can restore the sandbox from its local artifact,
 /// if any: the row's `target_node_id`, else its `active_node_id`, with an
-/// observed state there. `restore_retry` picks the retry's source snapshot;
+/// observed state there. `restore_retry` reads the retry's pre-claim window;
 /// `environment_refuses` drops a candidate the environment gate refuses, and,
-/// for a snapshot that names an environment, replaces the runtime check.
+/// for a copy that names an environment, replaces the runtime check.
 pub async fn source_candidates(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     restore_retry: bool,
     environment_refuses: bool,
 ) -> Result<Vec<RestoreCandidateRow>, DbError> {
-    let statement = if restore_retry {
-        &SOURCE_RETRY
+    let query = if restore_retry {
+        SOURCE_RETRY.as_str()
     } else {
-        &SOURCE_FRESH
+        SOURCE_SUSPENDED.as_str()
     };
     Ok(
-        sqlx::query_as::<_, RestoreCandidateRow>(sqlx::AssertSqlSafe(statement.as_str()))
+        sqlx::query_as::<_, RestoreCandidateRow>(sqlx::AssertSqlSafe(query))
             .bind(sandbox_id.as_uuid())
             .bind(SubstrateKind::Space)
             .bind(environment_refuses)
+            .bind(ArtifactOrigin::Suspend.as_str())
             .fetch_all(executor.into_sqlx())
             .await?,
     )
 }
 
-/// Up to `limit` workers other than the snapshot's source node that can
-/// restore the sandbox's ready full snapshot from storage, in random order.
-/// `restore_retry` picks the retry's source snapshot; `environment_refuses`
-/// drops a candidate the environment gate refuses, and, for a snapshot that
-/// names an environment, replaces the runtime check.
-pub async fn remote_candidates(
+/// Up to `limit` workers other than the capture's source node that can
+/// restore `selected`, the capture the shared rule selected for the sandbox,
+/// from storage, in random order. `environment_refuses` drops a candidate the
+/// environment gate refuses, and, for a capture that names an environment,
+/// replaces the runtime check.
+pub async fn remote_candidates_for_selected(
     executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    selected: &SelectedRestoreSource,
+    limit: i64,
+    environment_refuses: bool,
+) -> Result<Vec<RestoreCandidateRow>, DbError> {
+    Ok(
+        sqlx::query_as::<_, RestoreCandidateRow>(sqlx::AssertSqlSafe(REMOTE.as_str()))
+            .bind(sandbox_id.as_uuid())
+            .bind(limit)
+            .bind(SubstrateKind::Space)
+            .bind(environment_refuses)
+            .bind(&selected.storage_connection_string)
+            .bind(selected.snapshot_id)
+            .fetch_all(executor.into_sqlx())
+            .await?,
+    )
+}
+
+/// Resolve the capture via [`select_restore_source`] and return up to `limit`
+/// workers other than its source node ([`remote_candidates_for_selected`]), or
+/// an empty list when no capture is selectable.
+pub async fn remote_candidates(
+    executor: impl Executor<'_> + Copy,
     sandbox_id: SandboxId,
     restore_retry: bool,
     limit: i64,
     environment_refuses: bool,
 ) -> Result<Vec<RestoreCandidateRow>, DbError> {
-    let statement = if restore_retry {
-        &REMOTE_RETRY
-    } else {
-        &REMOTE_FRESH
+    let mode = RestoreSourceMode::or_retry(RestoreSourceMode::NewestFull, restore_retry);
+    let RestoreSourceSelection::Selected(selected) =
+        select_restore_source(executor, sandbox_id, mode, RestoreSourcePlacement::Any).await?
+    else {
+        return Ok(Vec::new());
     };
-    Ok(
-        sqlx::query_as::<_, RestoreCandidateRow>(sqlx::AssertSqlSafe(statement.as_str()))
-            .bind(sandbox_id.as_uuid())
-            .bind(limit)
-            .bind(SubstrateKind::Space)
-            .bind(environment_refuses)
-            .fetch_all(executor.into_sqlx())
-            .await?,
-    )
+    remote_candidates_for_selected(executor, sandbox_id, &selected, limit, environment_refuses)
+        .await
+}
+
+/// Whether the worker holding the sandbox's local copy, its
+/// `target_node_id`, else its `active_node_id`, is still registered: its
+/// `node_direct` row isn't deleted and its `nodes` row isn't a `deleted`
+/// tombstone. A registered worker may take the restore once it's eligible
+/// again.
+pub async fn source_node_registered(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes s
+               JOIN nodes n ON n.id = COALESCE(s.target_node_id, s.active_node_id)
+               JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
+              WHERE s.id = $1
+                AND n.managed_by = $2
+                AND n.role = 'worker'
+                AND COALESCE(n.state, 'registered') != 'deleted'
+         )"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(SubstrateKind::Space)
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }

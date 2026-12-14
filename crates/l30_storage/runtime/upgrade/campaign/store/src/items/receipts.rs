@@ -9,6 +9,50 @@ use crate::{CampaignId, CampaignKind, CampaignPhase, ItemError, ItemPhase};
 pub(crate) const UNSTARTED_PREFIX: &str = "before fresh run started: ";
 pub(crate) const STARTED_HOLD_PREFIX: &str = "after partial move: ";
 pub(crate) const RUN_STARTED: &str = "run started";
+pub(crate) const TARGET_STARTING: &str = "while starting on target";
+pub(crate) const TARGET_STARTING_PREFIX: &str = "while starting on target: ";
+pub(crate) const TARGET_START_SETTLED: &str = "after target start settled";
+pub(crate) const TARGET_START_SETTLED_PREFIX: &str = "after target start settled: ";
+pub(crate) const TARGET_START_FAILED_CLEANUP_PREFIX: &str =
+    "while cleaning up failed target start: ";
+pub(crate) const TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX: &str =
+    "while cleaning up failed target start recovery: ";
+pub(crate) const TARGET_RECEIPT_EXACT: &[&str] = &[
+    TARGET_STARTING,
+    TARGET_START_SETTLED,
+    "after partial move: while starting on target",
+    "after partial move: after target start settled",
+];
+pub(crate) const TARGET_RECEIPT_PREFIXES: &[&str] = &[
+    TARGET_STARTING_PREFIX,
+    TARGET_START_SETTLED_PREFIX,
+    TARGET_START_FAILED_CLEANUP_PREFIX,
+    TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX,
+    "after partial move: while starting on target: ",
+    "after partial move: after target start settled: ",
+    "after partial move: while cleaning up failed target start: ",
+    "after partial move: while cleaning up failed target start recovery: ",
+];
+pub(crate) const NODELESS_RECEIPT_EXACT: &[&str] = &[
+    TARGET_START_SETTLED,
+    "after partial move: after target start settled",
+];
+pub(crate) const NODELESS_RECEIPT_PREFIXES: &[&str] = &[
+    TARGET_START_SETTLED_PREFIX,
+    TARGET_START_FAILED_CLEANUP_PREFIX,
+    TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX,
+    "after partial move: after target start settled: ",
+    "after partial move: while cleaning up failed target start: ",
+    "after partial move: while cleaning up failed target start recovery: ",
+];
+pub(crate) const STARTING_RECEIPT_EXACT: &[&str] = &[
+    TARGET_STARTING,
+    "after partial move: while starting on target",
+];
+pub(crate) const STARTING_RECEIPT_PREFIXES: &[&str] = &[
+    TARGET_STARTING_PREFIX,
+    "after partial move: while starting on target: ",
+];
 
 pub(crate) fn strip_internal_prefixes(raw: &str) -> &str {
     let mut clean = raw;
@@ -134,7 +178,8 @@ where
            AND (NOT $13 OR last_error IS NULL OR (last_error <> $6 AND NOT starts_with(last_error, $7)))
            AND (NOT $10 OR (NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $11 AND o.subject_id <> $3)
                AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = ANY($12) AND o.subject_id <> $3
-                                 AND o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)))))"
+                                 AND o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)
+                                     OR o.last_error = ANY($14) OR EXISTS (SELECT 1 FROM unnest($15::text[]) p WHERE starts_with(o.last_error, p))))))"
     ));
     let n = q
         .bind(item.campaign_id)
@@ -150,6 +195,8 @@ where
         .bind(ItemPhase::Done.as_str())
         .bind(&active[..])
         .bind(lk == CampaignKind::SandboxMemoryDrops.as_str())
+        .bind(TARGET_RECEIPT_EXACT)
+        .bind(TARGET_RECEIPT_PREFIXES)
         .execute((&mut *tx).into_sqlx())
         .await?
         .rows_affected();
@@ -173,7 +220,11 @@ pub async fn leased_partial_move_recorded(
         .fetch_optional(executor.into_sqlx())
         .await?;
     Ok(row.map(|(e,)| {
-        e.as_deref()
-            .is_some_and(|s| s == RUN_STARTED || s.starts_with(STARTED_HOLD_PREFIX))
+        e.as_deref().is_some_and(|s| {
+            s == RUN_STARTED
+                || s.starts_with(STARTED_HOLD_PREFIX)
+                || TARGET_RECEIPT_EXACT.contains(&s)
+                || TARGET_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p))
+        })
     }))
 }

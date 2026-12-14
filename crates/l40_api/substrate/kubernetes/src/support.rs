@@ -628,6 +628,7 @@ pub(super) enum StalePodReason {
     SandboxStopped,
     LocalOnlyRestoreNowPortable,
     PodDeleting,
+    PodRevoked,
     TerminalPhase(TerminalPodPhase),
     /// A stopped sandbox's runtime upgrade left the pod, a placeholder that
     /// runs no microVM, and this materialization isn't that upgrade's retry.
@@ -651,6 +652,7 @@ impl fmt::Display for StalePodReason {
                 formatter.write_str("local-only restore now has remote fallback")
             }
             Self::PodDeleting => formatter.write_str("pod deleting"),
+            Self::PodRevoked => formatter.write_str("pod revoked"),
             Self::TerminalPhase(phase) => phase.fmt(formatter),
             Self::StoppedRuntimeUpgradePlaceholder => {
                 formatter.write_str("stopped runtime upgrade placeholder")
@@ -670,12 +672,15 @@ pub(super) fn terminal_pod_phase(pod: &SandboxPodView) -> Option<TerminalPodPhas
 }
 
 /// `PodScheduled=False/Unschedulable` condition message only when the pod is
-/// still unbound (`spec.nodeName` unset). Once `spec.nodeName` is populated,
-/// binding is immutable even if kube-scheduler's stale `Unschedulable`
-/// condition has not been cleared yet.
+/// still unbound (`spec.nodeName` unset) and has no active scheduling gates.
+/// Once `spec.nodeName` is populated, binding is immutable even if
+/// kube-scheduler's stale `Unschedulable` condition has not been cleared yet.
+/// While `spec.schedulingGates` is non-empty (for example a Kueue admission
+/// gate), the pod is intentionally withheld as `SchedulingGated` rather than
+/// unschedulable, so any `Unschedulable` condition must not reject readiness
+/// waits.
 pub(super) fn unbound_unschedulable_message(pod: &SandboxPodView) -> Option<&str> {
-    assigned_pod_node_name(pod)
-        .is_none()
+    (assigned_pod_node_name(pod).is_none() && !pod.has_scheduling_gates())
         .then(|| pod.unschedulable_message())
         .flatten()
 }
@@ -1061,6 +1066,7 @@ pub(super) struct CancelGuard {
     generation: i64,
     activation_attempt_id: SandboxActivationAttemptId,
     pod_uid: Option<PodUid>,
+    claim_updated_at: Option<time::OffsetDateTime>,
     k8s: Option<KubernetesState>,
     store: Option<K8sStore>,
     /// Set once the pod create is sent and cleared once its pod arms the
@@ -1088,6 +1094,7 @@ impl CancelGuard {
             generation,
             activation_attempt_id,
             pod_uid: None,
+            claim_updated_at: None,
             k8s: None,
             store: None,
             pod_create_in_flight: false,
@@ -1113,10 +1120,17 @@ impl CancelGuard {
 
     /// Widen the guard to the pod. Called after the pod is created, so that
     /// cancellation from here on also deletes the pod this call created.
-    pub(super) fn arm(&mut self, k8s: KubernetesState, store: K8sStore, pod_uid: Option<PodUid>) {
+    pub(super) fn arm(
+        &mut self,
+        k8s: KubernetesState,
+        store: K8sStore,
+        pod_uid: Option<PodUid>,
+        claim_updated_at: time::OffsetDateTime,
+    ) {
         self.k8s = Some(k8s);
         self.store = Some(store);
         self.pod_uid = pod_uid;
+        self.claim_updated_at = Some(claim_updated_at);
         self.pod_create_in_flight = false;
     }
 
@@ -1220,6 +1234,7 @@ impl Drop for CancelGuard {
         let generation = self.generation;
         let activation_attempt_id = self.activation_attempt_id;
         let pod_uid = self.pod_uid.take();
+        let claim_updated_at = self.claim_updated_at.take();
 
         // Always record the cancel — both branches contribute to the
         // backpressure signal that gates new creates upstream.
@@ -1252,7 +1267,7 @@ impl Drop for CancelGuard {
 
         self.task_tracker.spawn(
             async move {
-                let Some(store) = store else {
+                let (Some(store), Some(claim_updated_at)) = (store, claim_updated_at) else {
                     return;
                 };
                 let Some(pod_uid) = pod_uid else {
@@ -1263,15 +1278,17 @@ impl Drop for CancelGuard {
                     );
                     return;
                 };
-                let retired = match store
-                    .forget_pod_tracking_if_generation_and_attempt(
+                let cleanup = match store
+                    .forget_created_pod_tracking(
                         sandbox_id,
                         generation,
                         activation_attempt_id,
+                        &pod_uid,
+                        claim_updated_at,
                     )
                     .await
                 {
-                    Ok(retired) => retired,
+                    Ok(cleanup) => cleanup,
                     Err(err) => {
                         tracing::error!(
                             sandbox_id = %sandbox_id,
@@ -1283,6 +1300,14 @@ impl Drop for CancelGuard {
                         return;
                     }
                 };
+                if matches!(cleanup, crate::store::PodTrackingCleanup::Deferred(_)) {
+                    return;
+                }
+                let retired = matches!(
+                    cleanup,
+                    crate::store::PodTrackingCleanup::Retired
+                        | crate::store::PodTrackingCleanup::ExecutionChanged
+                );
                 // The fenced retire matches nothing when another writer has
                 // already retired this execution — for example the control
                 // plane applying a node's activation-rollback receipt, which
@@ -1333,6 +1358,14 @@ impl Drop for CancelGuard {
                             sandbox_id = %sandbox_id,
                             pod_name = %pod_name,
                             "cancel cleanup: sandbox pod delete issued successfully"
+                        );
+                    }
+                    Err(err) if classify_fenced_pod_delete_error(&err).is_some() => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            pod_name = %pod_name,
+                            error = %err,
+                            "cancel cleanup: created pod already absent or superseded"
                         );
                     }
                     Err(err) => {

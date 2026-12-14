@@ -1,8 +1,6 @@
 use super::*;
 
-/// How long a file route's key binding lasts after its last use. It outlasts
-/// the sandbox's own replay of a completed operation.
-pub const KEY_BINDING_TTL_MINUTES: i32 = 10;
+pub use pplx_space_public_api::limits::KEY_BINDING_TTL_MINUTES;
 
 /// Bind an `Idempotency-Key` to one request on a route whose result the
 /// sandbox, not this store, replays, and report whether the key belongs to

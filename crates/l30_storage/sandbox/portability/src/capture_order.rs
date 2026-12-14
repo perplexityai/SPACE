@@ -26,6 +26,7 @@ use std::sync::LazyLock;
 
 use pplx_space_snapshot_model::ArtifactOrigin;
 
+use crate::capture_eligibility::restore_retry_source_capture_window_on_cte;
 use crate::{restore_retry_source_capture_window, snapshot_is_current_local_artifact};
 
 /// The ranks a [`with_capture_order`] relation carries.
@@ -127,11 +128,12 @@ fn with_capture_order_where(
     let (retry_generation, retry_rank) = match ranks {
         Ranks::Plain => (String::new(), String::new()),
         Ranks::WithRetry => {
-            let window = restore_retry_source_capture_window(sandbox_alias, "rank_later");
+            let window = restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_later");
             let claimed = registered_before_restore_claim(sandbox_alias, "f");
             let before_claimed = registered_before_restore_claim(sandbox_alias, "rank_before");
             let prior_claimed = registered_before_restore_claim(sandbox_alias, "rank_prior");
-            let ready_window = restore_retry_source_capture_window(sandbox_alias, "rank_ready");
+            let ready_window =
+                restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_ready");
             (
                 format!(
                     ",\n                        CASE WHEN f.local_artifact_id IS NOT NULL\n                             THEN MIN(f.generation) FILTER (WHERE {claimed}) OVER capture_artifact\n                        END AS retry_artifact_generation"
@@ -525,7 +527,7 @@ pub fn restore_order_unordered(sandbox_alias: &str) -> String {
 /// window ([`restore_retry_source_capture_window`]): a row the failed
 /// branch registered after the claim can't make the retry's source ambiguous.
 pub fn restore_order_unordered_in_retry_window(sandbox_alias: &str) -> String {
-    let window = restore_retry_source_capture_window(sandbox_alias, "unordered");
+    let window = restore_retry_source_capture_window_on_cte(sandbox_alias, "unordered");
     let era_window = restore_retry_source_capture_window(sandbox_alias, "era");
     restore_order_unordered_where(
         sandbox_alias,

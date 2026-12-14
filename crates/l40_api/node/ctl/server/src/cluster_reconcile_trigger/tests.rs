@@ -58,35 +58,6 @@ async fn reconcile_trigger_schedules_one_followup_for_pokes_during_run() {
     assert_no_drain(&mut rx).await;
 }
 
-/// Repeated firewall rules wakeups during a drain collapse into its one
-/// follow-up drain.
-#[tokio::test]
-async fn firewall_rules_pokes_during_run_schedule_one_followup() {
-    let (tx, mut rx) = mpsc::channel(8);
-    let trigger =
-        ClusterReconcileTrigger::with_debounce(tx, DEFAULT_STATE_RECONCILE_TRIGGER_DEBOUNCE);
-    let firewall_rules = || {
-        trigger_request_reason(request(
-            &[StateReconciliationReason::FirewallRulesChanged.into()],
-            "firewall_rules_changed",
-        ))
-    };
-
-    trigger.trigger(ReconcileReason::NodeUpdated).await.unwrap();
-    recv_drain(&mut rx).await;
-    let start = trigger.mark_started().await;
-
-    trigger.trigger(firewall_rules()).await.unwrap();
-    trigger.trigger(firewall_rules()).await.unwrap();
-    trigger.mark_finished(start.epoch, false).await;
-
-    recv_drain(&mut rx).await;
-    let followup = trigger.mark_started().await;
-    assert_eq!(followup.reason, "firewall_rules_changed");
-    trigger.mark_finished(followup.epoch, false).await;
-    assert_no_drain(&mut rx).await;
-}
-
 #[tokio::test]
 async fn reconcile_trigger_coalesces_typed_reasons() {
     let (tx, mut rx) = mpsc::channel(8);

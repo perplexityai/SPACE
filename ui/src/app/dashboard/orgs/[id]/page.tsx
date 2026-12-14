@@ -1,7 +1,5 @@
-'use client';
-
 import { useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { Link, useParams } from 'wouter';
 import { adminApi } from '@/lib/api';
 import { loadFailureFrom, type LoadFailure } from '@/lib/load-failure';
 import LoadFailureResult from '@/components/load-failure-result';
@@ -9,7 +7,6 @@ import { useAuth } from '@/lib/auth';
 import { useCuriosityTheme } from '@/lib/theme';
 import { ApiKeyMetadata, Organization, OrgMasterKey, Sandbox, User } from '@/lib/types';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import Link from 'next/link';
 import { Alert, Card, Table, Typography, Form, Input, Button, App, Descriptions, Space, Switch, Tag } from 'antd';
 import { LockOutlined, SaveOutlined } from '@ant-design/icons';
 import { roleLabels } from '@/lib/userRoles';

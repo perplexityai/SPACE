@@ -1,0 +1,51 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/unix_socket.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_unix_socket_bind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/service_mutex_handoff_tests.rs",
+        "src/tests.rs",
+        "src/unix_socket.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/service/mutex:lib": "pplx_space_service_mutex",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_unix_socket_bind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/service/mutex:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)

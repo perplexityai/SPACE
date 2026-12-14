@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::RestoreSourceMode::{self, NewestFull, NodeLookup, PlacementFresh, Retry};
 use super::{
-    RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+    RestoreSourcePlacement, RestoreSourceSelection, disk_pin_node_name, select_restore_source,
     unordered_restore_source_message,
 };
 
@@ -217,5 +217,151 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
             want
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn disk_pin_node_name_returns_only_untargeted_or_self_targeted_active_node() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H(&db.pool);
+    let [node_a, node_b] = [NodeId::new(), NodeId::new()];
+    insert_ready_worker_node(h.0, node_a).await?;
+    insert_ready_worker_node(h.0, node_b).await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_name = 'k8s-node-a' WHERE node_id = $1"
+    ))
+    .bind(node_a)
+    .execute(h.0)
+    .await?;
+    sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
+        .bind(node_b)
+        .execute(h.0)
+        .await?;
+
+    let sb = h.sb("stopped", None, None).await?;
+    assert_eq!(disk_pin_node_name(h.0, sb).await?, None);
+
+    for (active, target, want) in [
+        (Some(node_a), None, Some("k8s-node-a")),
+        (Some(node_a), Some(node_a), Some("k8s-node-a")),
+        (Some(node_a), Some(node_b), None),
+        (Some(node_b), None, None),
+    ] {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET active_node_id = $2, target_node_id = $3 WHERE id = $1"
+        ))
+        .bind(sb)
+        .bind(active)
+        .bind(target)
+        .execute(h.0)
+        .await?;
+        assert_eq!(
+            disk_pin_node_name(h.0, sb).await?.as_deref(),
+            want,
+            "active={active:?} target={target:?}"
+        );
+    }
+    assert_eq!(disk_pin_node_name(h.0, SandboxId::new()).await?, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_after_post_claim_pin()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H(&db.pool);
+
+    // 1. Pre-relocation capture (first registered at -30m) re-uploaded after
+    //    relocation (-20m) and before restore claim (-10m) must stay fenced
+    //    out of both `Retry` and `NodeLookup`, while a capture first
+    //    registered after relocation (-15m) is admitted.
+    let reloc_sb = h.sb("restoring", Some(10), Some(20)).await?;
+    let pre_art = Uuid::now_v7();
+    let _pre_first = h
+        .bk(reloc_sb, (Some(pre_art), "suspend", "failed", Some(1), 30))
+        .await?;
+    let _pre_reupload = h.rd(reloc_sb, pre_art, Some(1), 12).await?;
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(reloc_sb, mode).await?,
+            None,
+            "pre-relocation re-upload must be fenced in {mode:?}"
+        );
+    }
+    let post_art = Uuid::now_v7();
+    let post_snap = h.rd(reloc_sb, post_art, Some(2), 15).await?;
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(reloc_sb, mode).await?,
+            Some(post_snap),
+            "post-relocation capture must be admitted in {mode:?}"
+        );
+    }
+
+    // 2. A markerless pre-claim suspend snapshot remains eligible on `Retry`
+    //    and `NodeLookup` when `current_local_artifact_id` is proved to belong
+    //    to a post-claim execution (failed restore branch).
+    let markerless_sb = h.sb("restoring", Some(10), Some(30)).await?;
+    let legacy = h
+        .bk(markerless_sb, (None, "suspend", "ready", None, 20))
+        .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active, created_at)
+         VALUES ($1, 2, $2, 'ns', 'terminated', FALSE, NOW() - INTERVAL '5 minutes')"
+    ))
+    .bind(markerless_sb)
+    .bind(format!("p2-{markerless_sb}"))
+    .execute(h.0)
+    .await?;
+    let post_claim_art = Uuid::now_v7();
+    let _post_claim_snap = h.rd(markerless_sb, post_claim_art, Some(2), 2).await?;
+    h.pin(markerless_sb, post_claim_art).await?;
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(markerless_sb, mode).await?,
+            Some(legacy),
+            "{mode:?}: post-claim execution pin must not hide pre-claim markerless snapshot"
+        );
+    }
+
+    // 3. When `current_local_artifact_id` has only a late first backup
+    //    registration after the claim with no post-claim execution proof (e.g.
+    //    a pre-claim pin whose upload started late), or no backup row at all,
+    //    stale markerless snapshots stay excluded.
+    let late_backup_sb = h.sb("restoring", Some(10), Some(30)).await?;
+    let _stale_legacy = h
+        .bk(late_backup_sb, (None, "suspend", "ready", None, 20))
+        .await?;
+    let pre_pin_art = Uuid::now_v7();
+    let _late_first = h
+        .bk(
+            late_backup_sb,
+            (Some(pre_pin_art), "suspend", "creating", Some(1), 2),
+        )
+        .await?;
+    h.pin(late_backup_sb, pre_pin_art).await?;
+    for mode in [Retry, NodeLookup] {
+        assert_eq!(
+            h.sel(late_backup_sb, mode).await?,
+            None,
+            "{mode:?}: late backup of pre-claim pin must not fall back to markerless snapshot"
+        );
+    }
+
+    let unuploaded_sb = h.sb("restoring", Some(10), Some(30)).await?;
+    let _legacy2 = h
+        .bk(unuploaded_sb, (None, "suspend", "ready", None, 20))
+        .await?;
+    h.pin(unuploaded_sb, Uuid::now_v7()).await?;
+    assert_eq!(
+        h.sel(unuploaded_sb, Retry).await?,
+        None,
+        "un-uploaded pre-claim pin must not fall back to markerless snapshot"
+    );
+
     Ok(())
 }

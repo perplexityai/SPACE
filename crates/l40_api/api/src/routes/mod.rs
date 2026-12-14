@@ -253,7 +253,8 @@ impl AppState {
             shutdown_token.clone(),
             task_tracker.clone(),
         )
-        .await?;
+        .await?
+        .with_memory_drop(crate::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env());
         let readiness = substrate.readiness();
         let cluster_admission = crate::cluster_admission::ClusterSandboxAdmission::new(
             substrate.clone(),

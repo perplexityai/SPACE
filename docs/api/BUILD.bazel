@@ -1,0 +1,27 @@
+exports_files([
+    "build.mjs",
+    "index.md",
+    "package.json",
+    "package-lock.json",
+    "redoc-options.json",
+    "reference.css",
+    "reference-theme.js",
+    "schema-catalog.mjs",
+    "schema-navigation.js",
+])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "build.mjs",
+        "index.md",
+        "package.json",
+        "package-lock.json",
+        "redoc-options.json",
+        "reference.css",
+        "reference-theme.js",
+        "schema-catalog.mjs",
+        "schema-navigation.js",
+    ],
+    visibility = ["//docs:__pkg__"],
+)

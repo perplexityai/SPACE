@@ -1034,6 +1034,53 @@ pub(super) fn validate_slot_ready(
     slot_id: u32,
     pod_netns: Option<&str>,
 ) -> Result<(), SlotValidationError> {
+    validate_slot_network(slot_id, pod_netns, true)
+}
+
+/// Validates a live leased sandbox's slot network after a `node-mgr` restart.
+/// Unlike `validate_slot_ready`, this allows pre-upgrade ownerless `tap0`
+/// devices on already-running Firecracker instances so in-place upgrades do not
+/// mark healthy live sandboxes `Degraded`; `reset_namespace_links` upgrades
+/// `tap0` ownership when the lease later terminates.
+pub(super) fn validate_live_lease_slot(
+    slot_id: u32,
+    pod_netns: Option<&str>,
+) -> Result<(), SlotValidationError> {
+    validate_slot_network(slot_id, pod_netns, false)
+}
+
+fn validate_tap_ownership(
+    slot_id: u32,
+    tap_ownership: Option<net::TapOwnership>,
+    require_tap_ownership: bool,
+) -> Result<(), SlotValidationError> {
+    let Some(tap_ownership) = tap_ownership else {
+        return Err(SlotValidationError::Missing(format!(
+            "missing namespace tap {}",
+            net::TAP_DEVICE
+        )));
+    };
+    if !require_tap_ownership {
+        return Ok(());
+    }
+    let expected_uid = net::sandbox_uid_for_slot(slot_id);
+    if tap_ownership.owner != Some(expected_uid) || tap_ownership.group != Some(expected_uid) {
+        return Err(SlotValidationError::Invalid(format!(
+            "namespace tap {} ownership {:?}:{:?} does not match slot uid/gid {}",
+            net::TAP_DEVICE,
+            tap_ownership.owner,
+            tap_ownership.group,
+            expected_uid
+        )));
+    }
+    Ok(())
+}
+
+fn validate_slot_network(
+    slot_id: u32,
+    pod_netns: Option<&str>,
+    require_tap_ownership: bool,
+) -> Result<(), SlotValidationError> {
     let net = NetId::from_slot(slot_id);
     let ns = net.ns();
     if !net::ns_exists(&ns) {
@@ -1078,12 +1125,8 @@ pub(super) fn validate_slot_ready(
             net.vpeer()
         )));
     }
-    if !net::try_link_exists_in(net::TAP_DEVICE, Some(&ns))? {
-        return Err(SlotValidationError::Missing(format!(
-            "missing namespace tap {}",
-            net::TAP_DEVICE
-        )));
-    }
+    let tap_ownership = net::try_tap_ownership_in(net::TAP_DEVICE, Some(&ns))?;
+    validate_tap_ownership(slot_id, tap_ownership, require_tap_ownership)?;
     let has_snat = crate::firewall::try_ns_has_snat(&ns).map_err(|source| {
         SlotValidationError::Probe(net::NetworkProbeError::Nft {
             detail: source.to_string(),
@@ -1172,4 +1215,47 @@ pub(super) fn validate_config(config: &NetworkPoolConfig) -> Result<(), String> 
         return Err("network pool min_ready must be <= target".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tap_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn ready_validation_requires_slot_uid_gid_while_live_lease_allows_ownerless_tap() {
+        let slot_id = 42;
+        let expected_uid = net::sandbox_uid_for_slot(slot_id);
+        let ownerless = net::TapOwnership {
+            owner: None,
+            group: None,
+        };
+        let owned = net::TapOwnership {
+            owner: Some(expected_uid),
+            group: Some(expected_uid),
+        };
+        let wrong_group = net::TapOwnership {
+            owner: Some(expected_uid),
+            group: Some(expected_uid + 1),
+        };
+
+        assert!(matches!(
+            validate_tap_ownership(slot_id, None, true),
+            Err(SlotValidationError::Missing(_))
+        ));
+        assert!(matches!(
+            validate_tap_ownership(slot_id, None, false),
+            Err(SlotValidationError::Missing(_))
+        ));
+        assert!(matches!(
+            validate_tap_ownership(slot_id, Some(ownerless), true),
+            Err(SlotValidationError::Invalid(_))
+        ));
+        validate_tap_ownership(slot_id, Some(ownerless), false).unwrap();
+        assert!(matches!(
+            validate_tap_ownership(slot_id, Some(wrong_group), true),
+            Err(SlotValidationError::Invalid(_))
+        ));
+        validate_tap_ownership(slot_id, Some(owned), true).unwrap();
+        validate_tap_ownership(slot_id, Some(owned), false).unwrap();
+    }
 }

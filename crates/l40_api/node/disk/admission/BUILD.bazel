@@ -1,0 +1,53 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/btrfs:lib": "pplx_space_btrfs",
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+        "//crates/l10_foundation/test/hooks:lib": "pplx_space_test_hooks",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_node_disk_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/btrfs:lib",
+        "//crates/l10_foundation/host/linux:lib",
+        "//crates/l10_foundation/test/hooks:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/btrfs:lib": "pplx_space_btrfs",
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+        "//crates/l10_foundation/test/hooks:lib_test_hooks": "pplx_space_test_hooks",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+    },
+    crate_features = [
+        "default",
+        "test-hooks",
+    ],
+    crate_name = "pplx_space_node_disk_admission",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/btrfs:lib",
+        "//crates/l10_foundation/host/linux:lib",
+        "//crates/l10_foundation/test/hooks:lib_test_hooks",
+        "//crates/l20_domain/host/layout:lib",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

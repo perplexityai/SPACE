@@ -1,0 +1,49 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/blob_storage.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_disk_headroom",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/host/linux:lib",
+        "@crates//:thiserror-2.0.20",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/blob_storage.rs",
+        "src/blob_storage/tests.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
+    },
+    crate_features = [
+        "default",
+        "test-support",
+    ],
+    crate_name = "pplx_space_disk_headroom",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/host/linux:lib",
+        "@crates//:rstest-0.27.0",
+        "@crates//:thiserror-2.0.20",
+    ],
+)

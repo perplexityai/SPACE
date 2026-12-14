@@ -1,0 +1,738 @@
+"""SPACE Rust compilation macros with per-target error policy checks."""
+
+load("@crates//:defs.bzl", _lint_config = "lint_config")
+load("@rules_rs//rs:cargo_build_script.bzl", _cargo_build_script = "cargo_build_script")
+load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
+load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
+load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
+load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+load(
+    "@space_dev_test_rules//:defs.bzl",
+    _DEV_TEST_RULES_ENABLED = "ENABLED",
+    _service_test = "service_test",
+    _sh_test = "sh_test",
+)
+
+_REPO_ROOT = Label("//:Cargo.toml").workspace_root
+
+# Matches [workspace.package].version in Cargo.toml and version in MODULE.bazel
+# so targets without an explicit version attribute still receive CARGO_PKG_VERSION.
+_WORKSPACE_VERSION = "0.8.2"
+
+_LIBRARY_ROOTS = (
+    "crates/l10_foundation/",
+    "crates/l20_domain/",
+    "crates/l30_storage/",
+    "crates/l40_api/",
+)
+
+_ALL_ROOTS = _LIBRARY_ROOTS + (
+    "crates/l50_app/",
+    "crates/test_support/",
+    "crates/tools/",
+)
+
+def _starts_with_any(path, prefixes):
+    for prefix in prefixes:
+        if path.startswith(prefix):
+            return True
+    return False
+
+def _is_production_rust_file(file):
+    if not file.is_source or not file.short_path.endswith(".rs"):
+        return False
+    path = file.short_path
+    if not _starts_with_any(path, _ALL_ROOTS):
+        return False
+    if file.basename == "build.rs" or file.basename.endswith("tests.rs"):
+        return False
+    if "/tests/" in path or "/benches/" in path or "/examples/" in path:
+        return False
+    return True
+
+def _shell_quote(value):
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+def _rust_error_policy_test_impl(ctx):
+    prod_srcs = [f for f in ctx.files.srcs if _is_production_rust_file(f)]
+    lib_srcs = [f for f in prod_srcs if _starts_with_any(f.short_path, _LIBRARY_ROOTS)]
+
+    script = ctx.actions.declare_file(ctx.label.name + ".sh")
+    if not prod_srcs:
+        ctx.actions.write(
+            output = script,
+            content = "#!/usr/bin/env bash\nexit 0\n",
+            is_executable = True,
+        )
+        return [DefaultInfo(executable = script)]
+
+    lib_args = " ".join([_shell_quote(f.short_path) for f in lib_srcs])
+    all_args = " ".join([_shell_quote(f.short_path) for f in prod_srcs])
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "status=0",
+    ]
+    if lib_srcs:
+        lines.extend([
+            "lib_files=(" + lib_args + ")",
+            'matches="$(grep -nE \'anyhow::|use[[:space:]]+anyhow\' -- "${lib_files[@]}" || true)"',
+            'if [ -n "${matches}" ]; then',
+            "    echo 'Error: production library code must return typed errors, not anyhow' >&2",
+            '    echo "${matches}" >&2',
+            "    status=1",
+            "fi",
+        ])
+    lines.extend([
+        "all_files=(" + all_args + ")",
+        'matches="$(grep -nE \'impl[[:space:]]+(std::error::Error|Error)[[:space:]]+for[[:space:]]\' -- "${all_files[@]}" || true)"',
+        'if [ -n "${matches}" ]; then',
+        "    echo 'Error: derive thiserror::Error instead of implementing std::error::Error manually' >&2",
+        '    echo "${matches}" >&2',
+        "    status=1",
+        "fi",
+        'derive_without_debug="$(grep -nE \'#\\[derive\\([^]]*(thiserror::Error|Error)\' -- "${all_files[@]}" | grep -v \'Debug\' || true)"',
+        'if [ -n "${derive_without_debug}" ]; then',
+        "    echo 'Error: every thiserror-derived error must also derive Debug' >&2",
+        '    echo "${derive_without_debug}" >&2',
+        "    status=1",
+        "fi",
+        'exit "${status}"',
+    ])
+
+    ctx.actions.write(
+        output = script,
+        content = "\n".join(lines) + "\n",
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(
+            executable = script,
+            runfiles = ctx.runfiles(files = prod_srcs),
+        ),
+    ]
+
+rust_error_policy_test = rule(
+    implementation = _rust_error_policy_test_impl,
+    test = True,
+    attrs = {
+        "srcs": attr.label_list(
+            allow_files = [".rs"],
+            doc = "Rust source files checked against SPACE's error policy.",
+        ),
+    },
+)
+
+def _register_crate_sources():
+    if native.package_name().startswith("crates/") and not native.existing_rule("crate_sources"):
+        native.filegroup(
+            name = "crate_sources",
+            srcs = ["Cargo.toml"] + native.glob(
+                [
+                    "**/*.rs",
+                    "**/*.sql",
+                ],
+                allow_empty = True,
+            ),
+            visibility = ["//:__pkg__"],
+        )
+
+def _emit_error_policy_test(name, visibility, srcs):
+    rust_error_policy_test(
+        name = name + "_error_policy_test",
+        srcs = srcs,
+        size = "small",
+        tags = ["rust-error-policy"],
+        visibility = visibility,
+    )
+
+def _prefix_manifest_dir(env):
+    if not _REPO_ROOT or type(env) != "dict":
+        return env
+    manifest_dir = env.get("CARGO_MANIFEST_DIR")
+    if not manifest_dir or manifest_dir.startswith("/") or manifest_dir.startswith(_REPO_ROOT + "/"):
+        return env
+    updated = dict(env)
+    updated["CARGO_MANIFEST_DIR"] = _REPO_ROOT + "/" + manifest_dir
+    return updated
+
+def _with_manifest_dir(kwargs, attr_name):
+    if attr_name in kwargs:
+        kwargs = dict(kwargs)
+        kwargs[attr_name] = _prefix_manifest_dir(kwargs[attr_name])
+    return kwargs
+
+def _library_impl(name, visibility, srcs, **kwargs):
+    _emit_error_policy_test(name, visibility, srcs)
+    _rust_library(
+        name = name,
+        visibility = visibility,
+        srcs = srcs,
+        **_with_manifest_dir(kwargs, "rustc_env")
+    )
+
+def _binary_impl(name, visibility, srcs, **kwargs):
+    _emit_error_policy_test(name, visibility, srcs)
+    _rust_binary(
+        name = name,
+        visibility = visibility,
+        srcs = srcs,
+        **_with_manifest_dir(kwargs, "rustc_env")
+    )
+
+def _test_impl(name, visibility, **kwargs):
+    _rust_test(
+        name = name,
+        visibility = visibility,
+        **_with_manifest_dir(kwargs, "rustc_env")
+    )
+
+_space_rust_library = macro(
+    inherit_attrs = _rust_library,
+    attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
+        "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
+        "version": attr.string(default = _WORKSPACE_VERSION),
+    },
+    implementation = _library_impl,
+)
+
+_space_rust_binary = macro(
+    inherit_attrs = _rust_binary,
+    attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
+        "srcs": attr.label_list(allow_files = [".rs"], mandatory = True),
+        # No SPACE Rust binary embeds Bazel workspace status; disable stamping
+        # so volatile-status.txt (BUILD_TIMESTAMP) does not bust remote caches
+        # under --config=release / --config=kind-direct.
+        "stamp": attr.int(default = 0),
+        "version": attr.string(default = _WORKSPACE_VERSION),
+    },
+    implementation = _binary_impl,
+)
+
+_space_rust_test = macro(
+    inherit_attrs = _rust_test,
+    attrs = {
+        "rustc_env": attr.string_dict(configurable = False),
+        "stamp": attr.int(default = 0),
+        "version": attr.string(default = _WORKSPACE_VERSION),
+    },
+    implementation = _test_impl,
+)
+
+def _with_lint_config(kwargs):
+    if "lint_config" in kwargs:
+        return kwargs
+    lint_config = _lint_config()
+    if lint_config == None:
+        return kwargs
+
+    # MODULE.bazel aliases crate.from_cargo(name = "space_crates") as @crates
+    # via use_repo(crate, crates = "space_crates"), whereas @crates//:defs.bzl
+    # emits string labels prefixed with the raw hub name @space_crates//.
+    if lint_config.startswith("@space_crates//"):
+        lint_config = "@crates//" + lint_config.removeprefix("@space_crates//")
+    updated = dict(kwargs)
+    updated["lint_config"] = lint_config
+    return updated
+
+# Isolated-feature library and unit-test variants matching the
+# `--no-default-features` Clippy checks in `ci/scripts/run-rust-checks.sh`.
+# Emitting these variants in `bazel/rust.bzl` avoids duplicating
+# Gazelle-managed targets in `crates/*/BUILD.bazel`, keeps every variant
+# non-manual so `bazel build --config=ci --config=clippy //crates/...` and
+# `bazel test --config=ci //...` cover them automatically, and enforces
+# feature isolation by omitting optional deps belonging to excluded features.
+_ISOLATED_FEATURE_VARIANTS = {
+    ("crates/l10_foundation/feature/flags", "lib"): (
+        (
+            "no_default_features",
+            [],
+            (
+                "//crates/l10_foundation/env/vars:lib",
+                "@crates//:eppo-",
+                "@crates//:open-feature-",
+                "@crates//:thiserror-",
+                "@crates//:tokio-",
+            ),
+        ),
+    ),
+    ("crates/l10_foundation/feature/flags", "unit_test"): (
+        (
+            "no_default_features",
+            [],
+            (
+                "//crates/l10_foundation/env/vars:lib",
+                "@crates//:eppo-",
+                "@crates//:open-feature-",
+                "@crates//:thiserror-",
+            ),
+        ),
+    ),
+    ("crates/l10_foundation/job/id", "lib"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+        ("feature_rusqlite", ["pplx-space-sql-codec", "rusqlite"], ("@crates//:serde-",)),
+    ),
+    ("crates/l10_foundation/job/id", "unit_test"): (
+        ("feature_serde", ["serde"], ()),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+        ("feature_rusqlite", ["pplx-space-sql-codec", "rusqlite"], ("@crates//:serde-",)),
+    ),
+    ("crates/l20_domain/accounts", "lib"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+    ),
+    ("crates/l20_domain/accounts", "unit_test"): (
+        ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
+        ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
+    ),
+}
+
+def _with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes):
+    updated = dict(kwargs)
+    updated["crate_features"] = list(features)
+    deps = kwargs.get("deps")
+    if type(deps) == "list" and excluded_dep_prefixes:
+        updated["deps"] = [
+            dep
+            for dep in deps
+            if not _starts_with_any(dep, excluded_dep_prefixes)
+        ]
+    aliases = kwargs.get("aliases")
+    if type(aliases) == "dict" and excluded_dep_prefixes:
+        updated["aliases"] = {
+            k: v
+            for k, v in aliases.items()
+            if not _starts_with_any(k, excluded_dep_prefixes)
+        }
+    return updated
+
+# Workspace library/binary targets that check `#[cfg(feature = "test-hooks")]`
+# directly. Keeping this select() wiring in `bazel/rust.bzl` avoids `# keep`
+# comments in Gazelle-managed `crates/*/BUILD.bazel` files while ensuring
+# default/release builds never enable `test-hooks` and `--config=kind-test-hooks`
+# enables the full Kind test-hook surface.
+_KIND_TEST_HOOKS_EXTRA_FEATURES = {
+    ("crates/l40_api/credmgr/server", "lib"): ["test-hooks"],
+    ("crates/l40_api/node/ctl/server", "lib"): ["test-hooks"],
+    ("crates/l50_app/node/ctl/svc", "space-nodectl-svc"): ["test-hooks"],
+}
+
+_KIND_TEST_HOOKS_EXTRA_DEPS = {
+    ("crates/l40_api/node/ctl/server", "lib"): ["@crates//:libc"],
+}
+
+def _with_kind_test_hooks(name, kwargs):
+    key = (native.package_name(), name)
+    if key == ("crates/l10_foundation/test/hooks", "lib"):
+        updated = dict(kwargs)
+        base_features = [f for f in list(kwargs.get("crate_features") or []) if f != "test-hooks"]
+        updated["crate_features"] = base_features + select({
+            "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
+            "//conditions:default": [],
+        })
+        return updated
+    extra_features = _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
+    extra_deps = _KIND_TEST_HOOKS_EXTRA_DEPS.get(key)
+    if not extra_features and not extra_deps:
+        return kwargs
+    updated = dict(kwargs)
+    if extra_features:
+        updated["crate_features"] = (kwargs.get("crate_features") or []) + select({
+            "//bazel/core:kind_test_hooks_enabled": extra_features,
+            "//conditions:default": [],
+        })
+    if extra_deps:
+        updated["deps"] = (kwargs.get("deps") or []) + select({
+            "//bazel/core:kind_test_hooks_enabled": extra_deps,
+            "//conditions:default": [],
+        })
+    return updated
+
+# Workspace libraries whose `:lib` target transitively uses
+# `//crates/l10_foundation/test/hooks:lib` (via `rpc/auth`) and is linked into
+# downstream `space_rust_test` targets. For each package here,
+# `space_rust_library(name = "lib", ...)` emits a sibling `:lib_test_hooks`
+# target wired to `//crates/l10_foundation/test/hooks:lib_test_hooks`, and
+# `space_rust_test` rewrites plain-list `deps`/`aliases` to `:lib_test_hooks`.
+# This keeps default and release `:lib`/binary builds free of `test-hooks`
+# without duplicating targets or `# keep` comments in Gazelle-managed BUILD
+# files.
+_TEST_HOOKS_LIBRARY_PACKAGES = (
+    "crates/l40_api/api",
+    "crates/l40_api/build/mgr/engine",
+    "crates/l40_api/credmgr/server",
+    "crates/l40_api/data/plane/sessions",
+    "crates/l40_api/internal/api/server",
+    "crates/l40_api/public/operation/engine",
+    "crates/l40_api/rpc/auth",
+)
+
+_TEST_HOOKS_DEP_REWRITES = {
+    "//crates/l10_foundation/test/hooks:lib": "//crates/l10_foundation/test/hooks:lib_test_hooks",
+    "//crates/l40_api/api:lib": "//crates/l40_api/api:lib_test_hooks",
+    "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
+    "//crates/l40_api/credmgr/server:lib": "//crates/l40_api/credmgr/server:lib_test_hooks",
+    "//crates/l40_api/data/plane/sessions:lib": "//crates/l40_api/data/plane/sessions:lib_test_hooks",
+    "//crates/l40_api/internal/api/server:lib": "//crates/l40_api/internal/api/server:lib_test_hooks",
+    "//crates/l40_api/public/operation/engine:lib": "//crates/l40_api/public/operation/engine:lib_test_hooks",
+    "//crates/l40_api/rpc/auth:lib": "//crates/l40_api/rpc/auth:lib_test_hooks",
+}
+
+def _with_test_hooks_deps(kwargs, strict = False):
+    deps = kwargs.get("deps")
+    if deps == None:
+        return kwargs
+    if type(deps) != "list":
+        # Starlark select() values are opaque in legacy macros and cannot be
+        # element-wise rewritten. Fail loudly when generating a `:lib_test_hooks`
+        # variant (where skipping would silently drop test-hooks), while letting
+        # `space_rust_test` targets with OS-conditional deps (e.g. jemallocator)
+        # pass through unchanged.
+        if strict:
+            fail("_with_test_hooks_deps requires a plain list for deps (select() is not supported); got {}".format(type(deps)))
+        return kwargs
+    changed = False
+    new_deps = []
+    for dep in deps:
+        mapped = _TEST_HOOKS_DEP_REWRITES.get(dep, dep)
+        if mapped != dep:
+            changed = True
+        new_deps.append(mapped)
+    if not changed:
+        return kwargs
+    updated = dict(kwargs)
+    updated["deps"] = new_deps
+    aliases = kwargs.get("aliases")
+    if type(aliases) == "dict":
+        updated["aliases"] = {
+            _TEST_HOOKS_DEP_REWRITES.get(k, k): v
+            for k, v in aliases.items()
+        }
+    return updated
+
+def space_rust_library(name, **kwargs):
+    """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
+
+    Args:
+      name: Name of the library target.
+      **kwargs: Additional attributes forwarded to `rust_library`.
+    """
+    _register_crate_sources()
+    linted = _with_lint_config(kwargs)
+    _space_rust_library(name = name, **_with_kind_test_hooks(name, linted))
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
+        _space_rust_library(
+            name = name + "_" + suffix,
+            **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
+        )
+    if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
+        test_hooks_kwargs = dict(_with_test_hooks_deps(linted, strict = True))
+        tags = list(test_hooks_kwargs.get("tags") or [])
+        if "manual" not in tags:
+            tags.append("manual")
+        test_hooks_kwargs["tags"] = tags
+        _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
+
+def space_rust_binary(name, **kwargs):
+    _register_crate_sources()
+    _space_rust_binary(name = name, **_with_kind_test_hooks(name, _with_lint_config(kwargs)))
+
+_FIRECRACKER_EXEC_PROPERTIES = {
+    "test.workload-isolation-type": "firecracker",
+    "test.recycle-runner": "true",
+}
+
+_FIRECRACKER_DOCKER_EXEC_PROPERTIES = {
+    "test.workload-isolation-type": "firecracker",
+    "test.recycle-runner": "true",
+    "test.init-dockerd": "true",
+    "test.dockerNetwork": "on",
+}
+
+_PRIVILEGED_RBE_DEFAULT_ENV = {
+    "AWS_EC2_METADATA_DISABLED": "true",
+    "NEXTEST": "1",
+    "SPACE_CI_REQUIRE_TEST_PRIVILEGE": "1",
+}
+
+_PRIVILEGED_BTRFS_ENV_INHERIT = [
+    "SPACE_CI_REQUIRE_TEST_PRIVILEGE",
+    "SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS",
+    "SPACE_TEST_BTRFS_DIR",
+    "SPACE_NOCOW_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_TEST_BTRFS_DIR",
+    "SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR",
+    "SPACE_TEST_DISK_TMPDIR",
+]
+
+def _privileged_rbe_exec_properties(tags, existing):
+    props = dict(
+        _FIRECRACKER_DOCKER_EXEC_PROPERTIES if "requires-docker" in tags else _FIRECRACKER_EXEC_PROPERTIES,
+    )
+    if existing:
+        props.update(existing)
+    return props
+
+def _privileged_rbe_env(existing):
+    env = dict(_PRIVILEGED_RBE_DEFAULT_ENV)
+    if existing:
+        env.update(existing)
+    return env
+
+def _merge_env_inherit(existing, extra):
+    merged = list(existing or [])
+    for var in extra:
+        if var not in merged:
+            merged.append(var)
+    return merged
+
+def _extra_env_inherit(tags):
+    extra = []
+    if "privileged-btrfs" in tags:
+        extra.extend(_PRIVILEGED_BTRFS_ENV_INHERIT)
+    if "requires-docker" in tags:
+        extra.append("DOCKER_HOST")
+    return extra
+
+def _with_include_ignored(args):
+    updated = list(args or [])
+    if "--include-ignored" not in updated:
+        updated.append("--include-ignored")
+    return updated
+
+_RAW_BINARY_EXCLUDED_TAGS = (
+    "local",
+    "no-remote",
+    "no-remote-exec",
+)
+
+def _raw_test_binary_tags(tags):
+    # Execution-locality tags belong on the outer test runner target, not on
+    # the private manual `_<name>_raw` rust_test binary, so compiling and
+    # linking the test binary remains eligible for RBE.
+    raw_tags = [tag for tag in tags if tag not in _RAW_BINARY_EXCLUDED_TAGS]
+    if "manual" not in raw_tags:
+        raw_tags.append("manual")
+    return raw_tags
+
+def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    tags = list(kwargs.get("tags") or [])
+    is_priv_btrfs = "privileged-btrfs" in tags
+    raw_name = "_" + name + "_raw"
+    wrapper_name = "_" + name + "_wrapper"
+
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["tags"] = _raw_test_binary_tags(tags)
+    raw_kwargs["visibility"] = ["//visibility:private"]
+    raw_kwargs.pop("exec_properties", None)
+    raw_kwargs.pop("env_inherit", None)
+    raw_kwargs.pop("shard_count", None)
+    _space_rust_test(name = raw_name, **raw_kwargs)
+
+    _sh_test(
+        name = wrapper_name,
+        srcs = ["//bazel/itest:service_test_wrapper.sh"],
+        data = [":" + raw_name],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        deps = ["@rules_shell//shell/runfiles"],
+    )
+
+    services = []
+    itest_env = _privileged_rbe_env(kwargs.get("env")) if is_priv_rbe else dict(kwargs.get("env") or {})
+    if is_priv_btrfs and "AWS_EC2_METADATA_DISABLED" not in itest_env:
+        itest_env["AWS_EC2_METADATA_DISABLED"] = "true"
+    if needs_pg:
+        services.append("//bazel/itest:postgres_setup")
+        itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
+        if native.package_name() == "crates/l30_storage/db/migrate":
+            services.append("//bazel/itest:bare_postgres")
+            itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
+    if needs_redis:
+        services.append("//bazel/itest:redis")
+        itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
+
+    user_args = list(kwargs.get("args") or [])
+    user_data = kwargs.get("data")
+    service_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+
+    service_kwargs = {
+        "size": kwargs.get("size") or "medium",
+    }
+    for attr_name in ("timeout", "flaky", "shard_count", "visibility", "exec_properties"):
+        if attr_name in kwargs and kwargs[attr_name] != None:
+            service_kwargs[attr_name] = kwargs[attr_name]
+    if is_priv_rbe:
+        service_kwargs["exec_properties"] = _privileged_rbe_exec_properties(
+            tags,
+            service_kwargs.get("exec_properties"),
+        )
+    merged_env_inherit = _merge_env_inherit(kwargs.get("env_inherit"), _extra_env_inherit(tags))
+    if merged_env_inherit:
+        service_kwargs["env_inherit"] = merged_env_inherit
+
+    _service_test(
+        name = name,
+        test = ":" + wrapper_name,
+        services = services,
+        data = service_data,
+        args = ["$(rlocationpath :" + raw_name + ")"] + user_args,
+        env = _prefix_manifest_dir(itest_env),
+        tags = tags,
+        **service_kwargs
+    )
+
+def _private_cgroup_ns_rust_test(name, **kwargs):
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    tags = list(kwargs.get("tags") or [])
+    raw_name = "_" + name + "_raw"
+
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["tags"] = _raw_test_binary_tags(tags)
+    raw_kwargs["visibility"] = ["//visibility:private"]
+    raw_kwargs.pop("exec_properties", None)
+    _space_rust_test(name = raw_name, **raw_kwargs)
+
+    user_data = kwargs.get("data")
+    wrapper_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+    wrapper_env = _privileged_rbe_env(kwargs.get("env"))
+    wrapper_env["SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS"] = "1"
+
+    wrapper_kwargs = {
+        "size": kwargs.get("size") or "medium",
+    }
+    for attr_name in ("timeout", "flaky", "shard_count", "visibility"):
+        if attr_name in kwargs and kwargs[attr_name] != None:
+            wrapper_kwargs[attr_name] = kwargs[attr_name]
+
+    _sh_test(
+        name = name,
+        srcs = ["//bazel:privileged_rbe_wrapper.sh"],
+        args = ["--private-cgroup-ns", "$(rlocationpath :" + raw_name + ")"] + _with_include_ignored(kwargs.get("args")),
+        data = wrapper_data,
+        env = _prefix_manifest_dir(wrapper_env),
+        exec_properties = _privileged_rbe_exec_properties(tags, kwargs.get("exec_properties")),
+        tags = tags,
+        deps = ["@rules_shell//shell/runfiles"],
+        **wrapper_kwargs
+    )
+
+def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_filters = None, data = None, env = None, tags = None, **kwargs):
+    """Wraps an existing Rust test binary to run privileged filters on Firecracker RBE.
+
+    Args:
+      name: Name of the wrapper test target.
+      test_target: Label of the compiled Rust test binary to invoke.
+      args: Extra arguments forwarded to the test binary.
+      default_filters: Default libtest filter patterns used when the caller does not
+        specify `--test_filter` or a positional filter.
+      data: Additional runtime data dependencies.
+      env: Additional environment variables merged with privileged RBE defaults.
+      tags: Additional Bazel tags (always includes `privileged-rbe`).
+      **kwargs: Additional `sh_test` attributes such as `size`, `timeout`, or `exec_properties`.
+    """
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    merged_tags = list(tags or [])
+    if "privileged-rbe" not in merged_tags:
+        merged_tags.append("privileged-rbe")
+    merged_data = [test_target] + list(data or [])
+    wrapper_args = []
+    for pattern in (default_filters or []):
+        wrapper_args.extend(["--default-filter", pattern])
+    wrapper_args.append("$(rlocationpath " + test_target + ")")
+    wrapper_args.extend(_with_include_ignored(args))
+    _sh_test(
+        name = name,
+        srcs = ["//bazel:privileged_rbe_wrapper.sh"],
+        args = wrapper_args,
+        data = merged_data,
+        env = _prefix_manifest_dir(_privileged_rbe_env(env)),
+        exec_properties = _privileged_rbe_exec_properties(merged_tags, kwargs.pop("exec_properties", None)),
+        tags = merged_tags,
+        deps = ["@rules_shell//shell/runfiles"],
+        **kwargs
+    )
+
+def space_rust_test(name, **kwargs):
+    """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
+
+    Args:
+      name: Name of the test target.
+      **kwargs: Additional attributes forwarded to `rust_test` and, for
+        `service-postgres` / `service-redis` / `private-cgroup-ns` targets,
+        their outer wrapper test.
+    """
+    _register_crate_sources()
+    kwargs = _with_test_hooks_deps(_with_lint_config(kwargs))
+    tags = list(kwargs.get("tags") or [])
+    needs_pg = "service-postgres" in tags
+    needs_redis = "service-redis" in tags
+    is_priv_rbe = "privileged-rbe" in tags
+    is_priv_btrfs = "privileged-btrfs" in tags
+    if needs_pg or needs_redis:
+        _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
+        return
+    if is_priv_rbe and "private-cgroup-ns" in tags:
+        _private_cgroup_ns_rust_test(name, **kwargs)
+        return
+    extra_env_inherit = _extra_env_inherit(tags)
+    if is_priv_rbe:
+        rbe_kwargs = dict(kwargs)
+        rbe_kwargs["args"] = _with_include_ignored(rbe_kwargs.get("args"))
+        rbe_kwargs["env"] = _prefix_manifest_dir(_privileged_rbe_env(rbe_kwargs.get("env")))
+        rbe_kwargs["exec_properties"] = _privileged_rbe_exec_properties(
+            tags,
+            rbe_kwargs.get("exec_properties"),
+        )
+        if extra_env_inherit:
+            rbe_kwargs["env_inherit"] = _merge_env_inherit(rbe_kwargs.get("env_inherit"), extra_env_inherit)
+        _space_rust_test(name = name, **rbe_kwargs)
+        return
+    if is_priv_btrfs or extra_env_inherit:
+        local_kwargs = dict(kwargs)
+        if is_priv_btrfs:
+            local_env = dict(local_kwargs.get("env") or {})
+            if "AWS_EC2_METADATA_DISABLED" not in local_env:
+                local_env["AWS_EC2_METADATA_DISABLED"] = "true"
+            local_kwargs["env"] = _prefix_manifest_dir(local_env)
+        if extra_env_inherit:
+            local_kwargs["env_inherit"] = _merge_env_inherit(local_kwargs.get("env_inherit"), extra_env_inherit)
+        _space_rust_test(name = name, **local_kwargs)
+        return
+    _space_rust_test(name = name, **kwargs)
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
+        _space_rust_test(
+            name = name + "_" + suffix,
+            **_with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes)
+        )
+
+# @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
+# rule, so it cannot supply inherit_attrs to a symbolic macro.
+def space_rust_proc_macro(name, srcs, visibility = None, version = _WORKSPACE_VERSION, **kwargs):
+    _register_crate_sources()
+    _emit_error_policy_test(name, visibility, srcs)
+    _rust_proc_macro(
+        name = name,
+        srcs = srcs,
+        version = version,
+        visibility = visibility,
+        **_with_manifest_dir(_with_lint_config(kwargs), "rustc_env")
+    )
+
+# @rules_rs//rs:cargo_build_script.bzl exports a Starlark wrapper function
+# rather than a rule, so it cannot supply inherit_attrs to a symbolic macro.
+def space_cargo_build_script(name, visibility = None, version = _WORKSPACE_VERSION, **kwargs):
+    _cargo_build_script(
+        name = name,
+        version = version,
+        visibility = visibility,
+        **_with_manifest_dir(kwargs, "build_script_env")
+    )

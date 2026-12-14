@@ -1,5 +1,3 @@
-'use client';
-
 import { useEffect, useState } from 'react';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -9,7 +7,7 @@ import { assignableRoleOptions, canDeleteUser, canManageUserRole, roleChangeConf
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import { USER_DELETE_CONSEQUENCES, userDeleteFailureMessage } from '@/lib/user-delete';
 import { passwordChangeOutcome } from '@/lib/user-password';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import type { ColumnsType } from 'antd/es/table';
 
 const { Title } = Typography;

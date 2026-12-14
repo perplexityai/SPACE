@@ -1,0 +1,25 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space"
+  user: "953:953"
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-cluster-controller"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space-cluster-controller"
+    path: "/space/bin/space-cluster-controller"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

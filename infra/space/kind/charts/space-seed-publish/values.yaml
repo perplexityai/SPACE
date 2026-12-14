@@ -29,6 +29,11 @@ priorityClassName: space-replaceable
 nodeSelector:
   space.pplx.net/infra: "true"
 
+# Optional hostPath on the infra node holding rootfs.ext4, metadata.json, and
+# manifest.json (used when space-seed-publish is a prebuilt hermetic OCI image
+# without the host-built seed rootfs baked into a Docker layer).
+seedHostPath: ""
+
 resources:
   requests:
     cpu: 25m

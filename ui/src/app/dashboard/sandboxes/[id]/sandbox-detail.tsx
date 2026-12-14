@@ -1,8 +1,5 @@
-'use client';
-
 import { useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
-import { useParams, useRouter } from 'next/navigation';
+import { Link, useLocation, useParams } from 'wouter';
 import {
   Alert,
   Button,
@@ -1362,7 +1359,7 @@ function ControlButtons({ sandbox, onAction, busy }: {
 export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboardUrl: string | null; logsUrl: string | null }) {
   const { message } = App.useApp();
   const params = useParams<{ id: string }>();
-  const router = useRouter();
+  const [, setLocation] = useLocation();
   const { org: authOrg } = useAuth();
   const id = params.id;
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
@@ -1481,7 +1478,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     // URL before anything loads; the effect then runs again for that URL.
     const ref = parseSandboxRef(safeDecodeURIComponent(id));
     if (ref && ref.publicId !== id) {
-      router.replace(`/dashboard/sandboxes/${ref.publicId}`);
+      setLocation(`/dashboard/sandboxes/${ref.publicId}`, { replace: true });
       return;
     }
     setLoading(true);
@@ -1537,7 +1534,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
         // The sandbox we're viewing is gone — bounce to the list. Refreshing
         // in place would 404 and then the 4 s poll loop would keep hammering
         // 404 until the user navigated away by hand.
-        router.push('/dashboard/sandboxes');
+        setLocation('/dashboard/sandboxes');
         return;
       }
       const operation = await forceConsoleSandboxAction(sandbox.id, action);
@@ -1730,8 +1727,17 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
             <Descriptions.Item label="Runtime">{sandbox.runtime || 'fc'}</Descriptions.Item>
             <Descriptions.Item label="spaced">{spacedVersionDisplay(sandbox)}</Descriptions.Item>
             <Descriptions.Item label="Node">{nodeDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Image hash" contentStyle={{ fontFamily: 'monospace', fontSize: 12 }}>
-              {sandbox.image_hash || '—'}
+            <Descriptions.Item label="Image hash">
+              {sandbox.image_hash ? (
+                <Text
+                  code
+                  copyable={{ text: sandbox.image_hash }}
+                  ellipsis={{ tooltip: sandbox.image_hash }}
+                  style={{ fontSize: 12, maxWidth: '100%' }}
+                >
+                  {sandbox.image_hash}
+                </Text>
+              ) : '—'}
             </Descriptions.Item>
             <Descriptions.Item label="PID">{sandbox.pid ?? '—'}</Descriptions.Item>
             <Descriptions.Item label="Disk usage">{formatBytes(sandbox.disk_usage_bytes)}</Descriptions.Item>
@@ -1856,7 +1862,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
         <ExecCard sandbox={sandbox} />
 
-        <TerminalCard sandbox={sandbox} ownOrg={ownOrg} />
+        <TerminalCard key={sandbox.id} sandbox={sandbox} ownOrg={ownOrg} />
 
       </Space>
 

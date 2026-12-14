@@ -257,6 +257,28 @@ impl FirewallAssignments {
         Ok(Acceptance::Committed)
     }
 
+    /// Whether [`accept`](Self::accept) would answer `incoming` as
+    /// [`Acceptance::Replayed`]: `expected_node`'s accepted assignment, as
+    /// decoded. Read under the writer, so a commit in flight decides first.
+    pub fn replays(&self, expected_node: NodeId, incoming: IncomingAssignment<'_>) -> bool {
+        if incoming.node_id != expected_node {
+            return false;
+        }
+        let Ok(revision) = decode_revision(incoming.document) else {
+            return false;
+        };
+        let assignment = DesiredAssignment {
+            node_id: expected_node,
+            generation: incoming.generation,
+            revision_id: incoming.revision_id,
+            revision,
+        };
+        let Ok(_writer) = self.writer.lock() else {
+            return false;
+        };
+        matches!(self.current(), Ok(Some(saved)) if *saved == assignment)
+    }
+
     /// Moves the published assignment only to a higher generation, so an older
     /// one can never replace a newer one.
     fn publish(&self, assignment: DesiredAssignment) {
