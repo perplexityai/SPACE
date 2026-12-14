@@ -297,6 +297,7 @@ func annotateStatus(op string, originalError error) error {
 }
 
 type task struct {
+	podCgroup           *joinedPodCgroup
 	teardownMu          sync.Mutex // serializes manager teardown decisions with local task mutation
 	id                  string
 	sandboxID           string // sbx-manager sandbox ID (only set for pod sandbox tasks)
@@ -493,6 +494,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	defer func() {
 		if !createSucceeded {
 			joinedCgroup.cleanupAfterFailedCreate()
+		} else {
+			t.podCgroup = joinedCgroup
 		}
 	}()
 
@@ -1597,6 +1600,16 @@ func (s *spaceTaskService) mutateTaskAfterTeardownRelease(
 		current.sandboxDetached = true
 	}
 	mutate(current)
+	// The shim can outlive TaskExit. Once teardown is authorized, don't
+	// keep the pod populated until containerd eventually calls Shutdown.
+	// Leave directory removal to kubelet; Delete can retry a failed move.
+	if c := current.podCgroup; c != nil && c.previousCgroupDir != "" {
+		if err := moveSelfToCgroup(c.previousCgroupDir); err != nil {
+			logShim("%s: leave pod cgroup %s failed: %v", operation, c.childPath, err)
+		} else {
+			current.podCgroup = nil
+		}
+	}
 	return true, nil
 }
 

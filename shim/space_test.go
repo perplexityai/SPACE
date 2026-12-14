@@ -1771,9 +1771,11 @@ func TestConcurrentKillAndDeleteWaitForOneDurableTeardown(t *testing.T) {
 }
 
 func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T) {
+	previous := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
+		scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 		scenario.task.pid = 999_999_999
 		scenario.client.teardownResults = []teardownSuspendResult{
 			{outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_PENDING},
@@ -1795,6 +1797,9 @@ func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T)
 	}
 	if scenario.service.tasks["task"] != scenario.task || scenario.task.sandboxDetached {
 		t.Fatal("Delete released the task without durable publication")
+	}
+	if _, err := os.Stat(previous + "/cgroup.procs"); !os.IsNotExist(err) {
+		t.Fatalf("shim must stay in the pod cgroup until release: %v", err)
 	}
 	if len(scenario.client.teardownRequests) != 1 || scenario.client.calls != 0 || scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
 		t.Fatalf("teardown calls = prepare:%d state:%d stop:%d delete:%d", len(scenario.client.teardownRequests), scenario.client.calls, scenario.client.stopCalls, scenario.client.deleteCalls)
@@ -2225,6 +2230,8 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
 					scenario.client.teardownResults = []teardownSuspendResult{{outcome: outcome}}
 				})
+				previous := t.TempDir()
+				scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 				var err error
 				if operation == "kill" {
 					_, err = scenario.service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"})
@@ -2239,6 +2246,9 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				}
 				if err != nil {
 					t.Fatalf("%s() error = %v", operation, err)
+				}
+				if pid, err := os.ReadFile(previous + "/cgroup.procs"); err != nil || string(pid) != fmt.Sprint(os.Getpid()) {
+					t.Fatalf("shim didn't leave the retired pod cgroup: pid=%q err=%v", pid, err)
 				}
 				assertTeardownRequests(t, scenario.client.teardownRequests, "sbx", 2)
 				if scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
