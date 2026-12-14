@@ -18,7 +18,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.run_kind_smoke }}-${{ inputs.run_kind_firewall_rules }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event_name }}-${{ inputs.run_kind_smoke }}-${{ inputs.run_kind_firewall_rules }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
