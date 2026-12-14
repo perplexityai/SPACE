@@ -319,14 +319,14 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     .execute(&mut *tx)
     .await?;
     let preview =
-        preview_node_references(&mut *tx, node, Some(NODE_NAME), &listed, TTL_SECS, 100).await?;
+        preview_node_references(&mut *tx, node, Some(NODE_NAME), &listed, TTL_SECS, None).await?;
     tx.rollback().await?;
     assert_eq!(
         table_digest(pool).await?,
         before,
         "the preview writes nothing"
     );
-    assert!(!preview.overflow);
+    assert_eq!(preview.next, None);
     let previewed = |id: SandboxId| {
         preview
             .rows
@@ -1389,18 +1389,32 @@ fn guarded_sample() -> u32 {
     10
 }
 
-/// Preview holds exactly the terminate union, including PG-only stopped
-/// rows and execution-only rows with a proven capture; its prefix cannot
-/// claim completeness. Only the row the repair proves releases its
-/// placement, as the batch then does.
+/// Preview pages cover exactly the terminate union, including PG-only
+/// stopped rows and execution-only rows with a proven capture. Only the row
+/// the repair proves releases its placement, as the batch then does.
 #[tokio::test(flavor = "current_thread")]
-async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
+async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = insert_node(pool).await?;
     let other = insert_node(pool).await?;
+    // Overlapping guards across several pages must not duplicate or skip IDs.
+    let both: Vec<SandboxId> = sqlx::query_scalar(sql!(
+        "INSERT INTO sandboxes
+             (id, user_id, org_id, managed_by, lifecycle, placement,
+              active_node_id, target_node_id, network_policy_generation)
+         SELECT space_uuid_v7(), $1, $2, $3, 'stopped', 'on_node', $4, $4, 1
+           FROM generate_series(1, 1025)
+         RETURNING id"
+    ))
+    .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
+    .bind(node)
+    .fetch_all(pool)
+    .await?;
     let stopped = insert_sandbox(pool, "stopped", Some(node), None).await?;
     let (target, _) = proven(pool, node).await?;
     let (execution_only, _) = proven(pool, other).await?;
@@ -1435,9 +1449,9 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
     .await?;
     let listed = HashMap::new();
     for name in [Some(NODE_NAME), Some("mismatched-worker"), None] {
-        let preview = preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, 100).await?;
-        let refs = node_references(&mut *tx, node, name, 100).await?;
-        let mut expected = vec![stopped, target];
+        let refs = node_references(&mut *tx, node, name, 2048).await?;
+        let mut expected = both.clone();
+        expected.extend([stopped, target]);
         if name == Some(NODE_NAME) {
             expected.extend([terminal, execution_only]);
         }
@@ -1448,33 +1462,30 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
         terminate_ids.sort();
         terminate_ids.dedup();
         assert_eq!(terminate_ids, expected);
+        let mut preview = Vec::new();
+        let mut from = None;
+        loop {
+            let page =
+                preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, from).await?;
+            assert!(!page.rows.is_empty());
+            preview.extend(page.rows);
+            assert_eq!(page.next, expected.get(preview.len()).copied());
+            from = page.next;
+            if from.is_none() {
+                break;
+            }
+        }
         assert_eq!(
-            preview
-                .rows
-                .iter()
-                .map(|row| row.sandbox_id)
-                .collect::<Vec<_>>(),
+            preview.iter().map(|row| row.sandbox_id).collect::<Vec<_>>(),
             expected
         );
-        assert!(!preview.overflow);
-        for limit in [0, 1, expected.len() as u32] {
-            let bounded =
-                preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, limit).await?;
-            assert_eq!(bounded.rows, preview.rows[..limit as usize]);
-            assert_eq!(bounded.overflow, (limit as usize) < expected.len());
-        }
         let stopped_row = preview
-            .rows
             .iter()
             .find(|row| row.sandbox_id == stopped)
             .unwrap();
         assert!(!stopped_row.releases_placement);
         assert_eq!(stopped_row.executions_without_node, 1);
-        let target_row = preview
-            .rows
-            .iter()
-            .find(|row| row.sandbox_id == target)
-            .unwrap();
+        let target_row = preview.iter().find(|row| row.sandbox_id == target).unwrap();
         assert!(target_row.releases_placement);
         assert_eq!(target_row.source_execution_id, None);
         assert_eq!(target_row.active_executions, 1);
@@ -1484,7 +1495,6 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
         );
         if name == Some(NODE_NAME) {
             let row = preview
-                .rows
                 .iter()
                 .find(|row| row.sandbox_id == execution_only)
                 .unwrap();

@@ -1379,11 +1379,35 @@ fn assert_no_instance_refusal(body: &serde_json::Value) {
     );
 }
 
+/// A gRPC frame advertising a payload one byte beyond the client's receive
+/// limit. Tonic rejects the header without needing the payload.
+async fn oversized_preview() -> DrainPreviewError {
+    use pplx_space_node_api_client::proto::worker_api_internal_client::WorkerApiInternalClient;
+    let peer = tower::service_fn(|_| async {
+        let mut header = vec![0]; // uncompressed
+        header.extend((4 * 1024 * 1024 + 1_u32).to_be_bytes());
+        Ok::<_, std::convert::Infallible>(
+            axum::http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(axum::body::Body::from(header))
+                .unwrap(),
+        )
+    });
+    let status = WorkerApiInternalClient::new(peer)
+        .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
+            include_orphan_inventory: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    DrainPreviewError::from_status(status)
+}
+
 /// A node that answers without a report has said nothing about what a drain
 /// would find: 503 `node_report_missing`, with the admin API's refusals, and
 /// never an empty preview. An empty legacy report without the receipt is
 /// not evidence. A receipt the admin API rejects (no orphan inventory
-/// coverage, more than the evidence limit, an invalid row) is an answer:
+/// coverage or an invalid row) is an answer:
 /// 200 `unknown` naming why, with the admin API's refusals, never
 /// `not_clean`. A node's `Aborted` or `FailedPrecondition` without its busy
 /// or sealed marker is a failed preview: 503 `node_preview_failed`, not a
@@ -1454,18 +1478,7 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
                 }),
             }),
         ),
-        (
-            "over-limit".to_owned(),
-            Ok({
-                let mut response = full_empty();
-                let evidence = response.full_evidence.as_mut().unwrap();
-                evidence.rows = vec![
-                    pplx_space_sbx_mgr_client::proto::DrainPreviewRow::default();
-                    drain_readiness::EVIDENCE_LIMIT + 1
-                ];
-                response
-            }),
-        ),
+        ("oversized".to_owned(), Err(oversized_preview().await)),
         (
             "invalid-row".to_owned(),
             Ok({
@@ -1562,7 +1575,6 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             "orphan_inventory_incomplete",
             NO_COVERAGE,
         ),
-        ("over-limit", "evidence_limit", "evidence limit"),
         ("invalid-row", "invalid_evidence", "invalid evidence"),
     ] {
         let node = insert_node_with(pool, "worker", "k8s", name, false).await?;
@@ -1608,7 +1620,7 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             "{name}"
         );
     }
-    for name in ["unmarked-abort", "unmarked-precondition"] {
+    for name in ["oversized", "unmarked-abort", "unmarked-precondition"] {
         let node = insert_node(pool, "worker", "k8s", name).await?;
         let (status, body) = get(node).await;
         assert_eq!(
@@ -1900,49 +1912,132 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
-/// A suspended row named by the node's `target_node_id`, pinned to a ready,
-/// stored full capture: one the drain's pin repair proves.
+/// Pin suspended rows to ready, stored full captures that the drain's pin
+/// repair proves.
 #[cfg(feature = "kubernetes")]
-async fn releasable_pin(
+async fn releasable_pins(
     pool: &sqlx::PgPool,
     node: NodeId,
-    id: pplx_space_sandbox_model::SandboxId,
-    artifact: uuid::Uuid,
+    ids: &[uuid::Uuid],
+    artifacts: &[uuid::Uuid],
 ) -> TestResult {
-    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended").await?;
+    assert_eq!(ids.len(), artifacts.len());
     sqlx::query(sql!(
         "UPDATE sandboxes
-            SET target_node_id = $2, current_local_artifact_id = $3,
+            SET target_node_id = $2, current_local_artifact_id = pins.artifact,
                 current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
+           FROM UNNEST($1::UUID[], $3::UUID[]) pins(sandbox_id, artifact)
+          WHERE id = pins.sandbox_id"
     ))
-    .bind(id)
+    .bind(ids)
     .bind(node)
-    .bind(artifact)
+    .bind(artifacts)
     .execute(pool)
     .await?;
-    let snapshot: uuid::Uuid = sqlx::query_scalar(sql!(
+    sqlx::query(sql!(
         "INSERT INTO snapshots
             (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
              artifact_origin, org_id)
-         SELECT $3, id, 'full', 'ready', NOW() - INTERVAL '1 minute', $2, 'full', 'suspend',
-                org_id
-           FROM sandboxes WHERE id = $1
-         RETURNING id"
+         SELECT space_uuid_v7(), id, 'full', 'ready', NOW() - INTERVAL '1 minute',
+                current_local_artifact_id, 'full', 'suspend', org_id
+           FROM sandboxes WHERE id = ANY($1)"
     ))
-    .bind(id)
-    .bind(artifact)
-    .bind(uuid::Uuid::now_v7())
-    .fetch_one(pool)
+    .bind(ids)
+    .execute(pool)
     .await?;
     sqlx::query(sql!(
         "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
          SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
-           FROM snapshots WHERE id = $1"
+           FROM snapshots WHERE sandbox_id = ANY($1)"
     ))
-    .bind(snapshot)
+    .bind(ids)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// A suspended row still waiting for upload is ordinary work when the node
+/// reports it, but a phantom if only Postgres sees it. Neither the receipt
+/// nor the reference walk may stop at the durable prefix.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> TestResult {
+    use super::super::tests::insert_history_rows;
+    use pplx_space_sbx_mgr_client::proto::{
+        DrainPendingReason, DrainPreviewRow, SandboxLifecycleState,
+    };
+
+    let Some(harness) = crate::routes::admin::test_fixtures::admin_router_harness().await? else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "busy").await?;
+    heartbeat(pool, node).await?;
+    let mut ids =
+        insert_history_rows(pool, node, "suspended", true, "2026-01-01T00:00:00Z", 1027).await?;
+    ids.sort();
+    let (durable, pending) = ids.split_at(1025);
+    let artifacts: Vec<_> = durable.iter().map(|_| uuid::Uuid::now_v7()).collect();
+    releasable_pins(pool, node, durable, &artifacts).await?;
+
+    let mut full = full_empty();
+    full.full_evidence.as_mut().unwrap().rows = ids
+        .iter()
+        .map(|&id| DrainPreviewRow {
+            sandbox_id: id.to_string(),
+            lifecycle: SandboxLifecycleState::Suspended.into(),
+            ..Default::default()
+        })
+        .collect();
+    let report = full.report.as_mut().unwrap();
+    report.evacuated = durable
+        .iter()
+        .zip(artifacts)
+        .map(|(&id, artifact)| DrainEvacuated {
+            sandbox_id: id.to_string(),
+            artifact_id: artifact.to_string(),
+            artifact_kind: ArtifactKind::Full.into(),
+        })
+        .collect();
+    report.pending = pending
+        .iter()
+        .map(|&id| DrainPending {
+            sandbox_id: id.to_string(),
+            wait: DrainWait::Moving.into(),
+            reason_code: DrainPendingReason::DrainWork.into(),
+            ..Default::default()
+        })
+        .collect();
+
+    let preview = async |receipt| {
+        let mut state = harness.state.clone();
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "busy".to_owned(),
+            Ok(receipt),
+        )])));
+        let (status, body) =
+            answer_of(preview_within(&state, node, DRAIN_PREVIEW_DEADLINE).await).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    };
+    let complete = preview(full).await;
+    let empty = preview(full_empty()).await;
+    assert_eq!(
+        [&complete["verdict"], &empty["verdict"]],
+        ["clean", "not_clean"],
+        "{:?} / {:?}",
+        reasons(&complete),
+        reasons(&empty)
+    );
+    assert_eq!(
+        complete["evacuated"].as_array().unwrap().len(),
+        durable.len()
+    );
+    assert_eq!(complete["pending"].as_array().unwrap().len(), pending.len());
+    assert_eq!(reasons(&empty), [("phantom_reference", "postgres"); 2]);
+    for (reason, id) in empty["reasons"].as_array().unwrap().iter().zip(pending) {
+        assert_eq!(reason["sandbox_id"], id.to_string());
+    }
     Ok(())
 }
 
@@ -1997,12 +2092,12 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "conflicting").await?;
     heartbeat(pool, node).await?;
-    for (id, artifact) in [unparseable, not_full, conflicting, proven]
-        .into_iter()
-        .zip(artifacts)
-    {
-        releasable_pin(pool, node, id, artifact).await?;
+    let ids = [unparseable, not_full, conflicting, proven];
+    for id in ids {
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended")
+            .await?;
     }
+    releasable_pins(pool, node, &ids.map(|id| id.as_uuid()), &artifacts).await?;
     let (status, body) =
         answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
             .await;
@@ -2134,7 +2229,6 @@ fn every_readiness_code_has_a_verdict_class_and_no_gateway_status() {
         StaleHeartbeat => NotClean, OK;
         InvalidEvidence => Unknown, OK;
         OrphanInventoryIncomplete => Unknown, OK;
-        EvidenceLimit => Unknown, OK;
         NodeIdentityChanged => Unknown, CONFLICT;
         DrainInProgress => Unknown, CONFLICT;
         NonV2DrainInProgress => Unknown, CONFLICT;
@@ -2163,15 +2257,7 @@ fn every_readiness_code_has_a_verdict_class_and_no_gateway_status() {
         );
         let mut readiness = Readiness::default();
         readiness.push(code, Source::Node, None, None);
-        drain_readiness::cross_check(
-            NodeId::new(),
-            None,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &std::collections::BTreeSet::new(),
-            &mut readiness,
-        );
+        readiness.complete(0);
         assert_eq!(readiness.status(), status, "{code:?}");
         let body = readiness.body(status, serde_json::json!({}));
         assert_eq!(body["verdict"], serde_json::json!(verdict), "{code:?}");

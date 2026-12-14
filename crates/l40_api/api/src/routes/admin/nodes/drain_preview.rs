@@ -307,10 +307,9 @@ pub(in crate::routes::admin) async fn preview_node_drain(
 /// readiness. Evidence the admin API rejects answers 200 with the verdict
 /// `unknown`, the typed reasons, and `reason` naming the first rejected
 /// code, unless the final database read then fails, which answers that
-/// read's 500 or 503. It comes from the node's receipt (over
-/// [`drain_readiness::EVIDENCE_LIMIT`], invalid, or without orphan inventory
-/// coverage) or from the control-plane snapshot (over the limit, an invalid
-/// row, or the node's Kubernetes name or UID not recorded). The admin API
+/// read's 500 or 503. It comes from the node's receipt (invalid or without
+/// orphan inventory coverage) or from the control-plane snapshot (an invalid
+/// row or the node's Kubernetes name or UID not recorded). The admin API
 /// logs one warn line for each side whose evidence it rejected
 /// (`source=node` or `source=postgres`).
 ///
@@ -429,7 +428,7 @@ async fn preview_within(
                     &state.pool,
                     node_id,
                     &fingerprint,
-                    &rows,
+                    rows,
                     &report,
                     &mut readiness,
                 ),
@@ -542,8 +541,7 @@ fn finish(readiness: Readiness, body: serde_json::Value) -> axum::response::Resp
 
 /// Warns, once for each side, about the evidence of `node_id` the admin API
 /// rejected, which makes the preview read `unknown`, with what tripped each
-/// rejection. The node's receipt is also logged with its sizes against the
-/// per-node limit. Nothing rejected, nothing logged.
+/// rejection and the sizes of the node's lists. Nothing rejected, nothing logged.
 fn warn_rejected_evidence(
     node_id: NodeId,
     readiness: &Readiness,
@@ -559,13 +557,12 @@ fn warn_rejected_evidence(
             %node_id,
             source = "node",
             codes = ?node.iter().map(|reason| reason.code).collect::<Vec<_>>(),
-            tripped = ?tripped(&node, "entries in one of the receipt's lists"),
+            tripped = ?tripped(&node),
             rows = evidence.rows.len(),
             findings = evidence.findings.len(),
             pending = report.pending.len(),
             evacuated = report.evacuated.len(),
             blocked = report.blocked.len(),
-            limit = drain_readiness::EVIDENCE_LIMIT,
             "drain preview: the admin API rejected the node's evidence, so readiness reads unknown"
         );
     }
@@ -574,7 +571,7 @@ fn warn_rejected_evidence(
             %node_id,
             source = "postgres",
             codes = ?snapshot.iter().map(|reason| reason.code).collect::<Vec<_>>(),
-            tripped = ?tripped(&snapshot, "control-plane references to the node"),
+            tripped = ?tripped(&snapshot),
             "drain preview: the control-plane snapshot can't establish readiness, so readiness \
              reads unknown"
         );
@@ -582,19 +579,15 @@ fn warn_rejected_evidence(
 }
 
 /// What tripped each rejection in `rejected`: its detail, prefixed with its
-/// sandbox when it names one. An `evidence_limit` without a detail says that
-/// `over_limit` held more than the per-node limit.
-fn tripped(rejected: &[&drain_readiness::Reason], over_limit: &str) -> Vec<String> {
+/// sandbox when it names one.
+fn tripped(rejected: &[&drain_readiness::Reason]) -> Vec<String> {
     rejected
         .iter()
         .map(|reason| {
-            let what = match (&reason.detail, reason.code) {
-                (Some(detail), _) => detail.clone(),
-                (None, Code::EvidenceLimit) => {
-                    format!("more than {} {over_limit}", drain_readiness::EVIDENCE_LIMIT)
-                }
-                (None, code) => format!("{code:?}"),
-            };
+            let what = reason
+                .detail
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", reason.code));
             match reason.sandbox_id {
                 Some(id) => format!("{id}: {what}"),
                 None => what,
