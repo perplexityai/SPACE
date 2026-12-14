@@ -38,7 +38,7 @@ bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 bazel_dep(name = "protobuf", version = "35.1")
 
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
-bazel_dep(name = "rules_distroless", version = "0.9.4", dev_dependency = True)
+bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_foreign_cc", version = "0.17.0", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
@@ -63,15 +63,19 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
-# Backport bazel-contrib/rules_distroless#279 (shipped in v0.11.1, not yet on
-# BCR) so `deb_import` returns `rctx.repo_metadata(reproducible = True)` and
-# enters Bazel 9's `--repo_contents_cache` instead of re-downloading all 98
-# `.deb` packages on every CI run. Drop once `rules_distroless >= 0.11.1` is
-# available on BCR.
-single_version_override(
+# Pin rules_distroless to official release v0.11.2 (not yet on BCR) so
+# `deb_import` includes bazel-contrib/rules_distroless#279
+# (`rctx.repo_metadata(reproducible = True)`), and patch `deb_filemap` with the
+# same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
+# repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
+# `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
+archive_override(
     module_name = "rules_distroless",
+    integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
     patch_strip = 1,
-    patches = ["//bazel/patches:rules-distroless-deb-import-reproducible.patch"],
+    patches = ["//bazel/patches:rules-distroless-deb-filemap-reproducible.patch"],
+    strip_prefix = "rules_distroless-0.11.2",
+    urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
 )
 
 single_version_override(
@@ -561,6 +565,9 @@ http_archive(
 # the pinned AWS CLI v2.27.41 binary bundle.
 apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
 apt.sources_list(
+    # rules_distroless >= 0.10 requires either gpg_keys or explicit allow_unsigned;
+    # snapshot.ubuntu.com indices and .deb packages remain SHA-256 pinned in MODULE.bazel.lock.
+    allow_unsigned = True,
     architectures = ["amd64"],
     components = [
         "main",

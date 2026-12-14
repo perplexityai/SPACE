@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -26,22 +27,37 @@ from pathlib import Path
 _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_WORKERS = 16
 _MAX_ATTEMPTS = 3
-_TIMEOUT_SECS = 30
+_PER_REQUEST_TIMEOUT_SECS = 10.0
+_OVERALL_DEADLINE_SECS = 30.0
 
 
-def _download_one(url: str, sha256: str, sha_root: Path) -> tuple[bool, int]:
+def _download_one(
+    url: str,
+    sha256: str,
+    sha_root: Path,
+    deadline: float,
+    cancel_event: threading.Event,
+) -> tuple[bool, int]:
     dest = sha_root / sha256 / "file"
     if dest.is_file():
         return (False, dest.stat().st_size)
 
     last_err: Exception | None = None
     for attempt in range(1, _MAX_ATTEMPTS + 1):
+        if cancel_event.is_set():
+            raise TimeoutError("Aborted after prior failure or deadline")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Overall deadline ({_OVERALL_DEADLINE_SECS:.0f}s) exceeded before fetching {url}"
+            )
         try:
             req = urllib.request.Request(
                 url,
                 headers={"User-Agent": "space-ci-bcr-cache/1"},
             )
-            with urllib.request.urlopen(req, timeout=_TIMEOUT_SECS) as resp:
+            req_timeout = min(_PER_REQUEST_TIMEOUT_SECS, max(0.5, remaining))
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = resp.read()
             actual = hashlib.sha256(data).hexdigest()
             if actual != sha256:
@@ -64,7 +80,9 @@ def _download_one(url: str, sha256: str, sha_root: Path) -> tuple[bool, int]:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = exc
             if attempt < _MAX_ATTEMPTS:
-                time.sleep(0.5 * attempt)
+                backoff = min(0.5 * attempt, max(0.0, deadline - time.monotonic()))
+                if backoff <= 0 or cancel_event.wait(backoff):
+                    break
 
     raise RuntimeError(f"Failed to fetch {url}: {last_err}")
 
@@ -92,18 +110,30 @@ def main(argv: list[str]) -> int:
             by_sha.setdefault(digest, url)
 
     t0 = time.monotonic()
+    deadline = t0 + _OVERALL_DEADLINE_SECS
+    cancel_event = threading.Event()
     downloaded = 0
     total_bytes = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=_MAX_WORKERS)
+    try:
         futures = {
-            pool.submit(_download_one, url, digest, sha_root): url
+            pool.submit(_download_one, url, digest, sha_root, deadline, cancel_event): url
             for digest, url in by_sha.items()
         }
-        for future in concurrent.futures.as_completed(futures):
+        for future in concurrent.futures.as_completed(
+            futures, timeout=max(0.0, deadline - time.monotonic())
+        ):
             was_downloaded, size = future.result()
             if was_downloaded:
                 downloaded += 1
             total_bytes += size
+    except (concurrent.futures.TimeoutError, Exception) as exc:
+        cancel_event.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        print(f"BCR cache population aborted: {exc}", file=sys.stderr)
+        return 1
+    else:
+        pool.shutdown(wait=True)
 
     elapsed = time.monotonic() - t0
     print(
