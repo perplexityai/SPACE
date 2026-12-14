@@ -16,7 +16,9 @@ use tokio::sync::Semaphore;
 use super::planner::DrainScans;
 use super::planner::{PlannedAction, SNAPSHOT_REASON, STOPPED_REASON};
 use super::tests::work_of;
-use crate::activation_seal::{ACTIVATIONS_SEALED_MARKER, ActivationSealStatus};
+use crate::activation_seal::{
+    ACTIVATION_SEAL_UNREADABLE_MARKER, ACTIVATIONS_SEALED_MARKER, ActivationSealStatus,
+};
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::{CreateSnapshotRequest, DrainReport, DrainWait as WireWait, SnapshotType};
 use crate::service::activation_support::internal_request;
@@ -176,29 +178,68 @@ async fn a_sealed_node_refuses_a_snapshot_of_a_sandbox_without_a_vm() {
     }
 }
 
-/// A node never sealed, or one whose seal row couldn't be read, takes a
-/// stopped sandbox's disk snapshot as before: node-manager snapshots it and
-/// the artifact is published.
-#[tokio::test]
-async fn an_unsealed_or_unknown_seal_admits_a_snapshot_as_before() {
-    for unknown in [false, true] {
-        let node_manager = gated_node_manager(&Arc::new(Semaphore::new(1)));
-        let (conn, id) = sandbox_in(SandboxState::Stopped);
-        if unknown {
+/// A restart can follow the final drain report. Until the persisted seal
+/// reads, even a snapshot that would be valid on an unsealed node must wait.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_seal_refuses_snapshots_until_the_background_read_succeeds() {
+    use crate::db::activation_seal::{ActivationSealRecord, write_activation_seal};
+
+    for state in [SandboxState::Suspended, SandboxState::Stopped] {
+        for sealed in [true, false] {
+            let node_manager = gated_node_manager(&Arc::new(Semaphore::new(1)));
+            let (conn, id) = sandbox_in(state);
+            write_activation_seal(
+                &conn,
+                ActivationSealRecord {
+                    generation: 7,
+                    sealed,
+                },
+            )
+            .unwrap();
             conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
                 .unwrap();
-        }
-        let service = service_on(conn, &node_manager);
-        assert_eq!(service.activation_seal.read_error().is_some(), unknown);
-        let snapshot = service
-            .create_snapshot(snapshot_request(&id, SnapshotType::Disk))
+            let service = service_on(conn, &node_manager);
+            let snapshot = || service.create_snapshot(snapshot_request(&id, SnapshotType::Disk));
+            let refused = snapshot().await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused:?}");
+            assert!(
+                refused
+                    .message()
+                    .starts_with(ACTIVATION_SEAL_UNREADABLE_MARKER)
+            );
+            assert!(node_manager.calls().is_empty());
+            assert_eq!(artifact_count(&service, &id), 0);
+            service.activation_seal.assert_quiesced();
+
+            let failed = service.begin_drain(8, HOLD).unwrap_err();
+            assert_eq!(failed.code(), tonic::Code::Internal, "{failed:?}");
+            assert!(service.activation_seal.read_error().is_some());
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("ALTER TABLE activation_seal_hidden RENAME TO activation_seal")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while service.activation_seal.read_error().is_some() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
             .await
-            .unwrap()
-            .into_inner();
-        assert!(snapshot.published_artifact.is_some(), "{snapshot:?}");
-        assert_eq!(node_manager.calls(), ["CreateBtrfsSnapshot"]);
-        assert_eq!(artifact_count(&service, &id), 1);
-        service.activation_seal.assert_quiesced();
+            .expect("the background read recovers the persisted seal");
+
+            if sealed {
+                assert_sealed_refusal(&snapshot().await.unwrap_err());
+                assert!(node_manager.calls().is_empty());
+                assert_eq!(artifact_count(&service, &id), 0);
+            } else {
+                let published = snapshot().await.unwrap().into_inner();
+                assert!(published.published_artifact.is_some(), "{published:?}");
+                assert_eq!(node_manager.calls(), ["CreateBtrfsSnapshot"]);
+                assert_eq!(artifact_count(&service, &id), 1);
+            }
+            service.activation_seal.assert_quiesced();
+        }
     }
 }
 
@@ -764,103 +805,128 @@ async fn a_rollback_holds_its_producer_token_until_it_returns() {
     service.drain_actions.wait_idle().await;
 }
 
-/// An unknown seal admits a producer, as a node never sealed does, so a
-/// drain can't have trusted a report from before the seal was read: the next
-/// drain call fails while the seal row still can't be read, sealing
-/// nothing, and once the row reads it seals and reports the producer
-/// pending, then the artifact it published, so the drain isn't finished
-/// until that artifact is durable. A suspended sandbox's disk snapshot stands
-/// for the producer: it has no VM, so a node known sealed would refuse it.
+/// Nothing in the row scan can account for this producer yet.
+async fn assert_rowless_producer_pending(service: &SandboxManagerService, id: &str) {
+    assert!(
+        crate::db::read::sandbox(&service.db.lock().unwrap(), id)
+            .unwrap()
+            .is_none()
+    );
+    let first = service.begin_drain(7, HOLD).unwrap();
+    let report = service
+        .finish_drain(7, &first, DrainScans::default(), work_of(service))
+        .await;
+    assert_eq!(kinds(&report), [snapshot_entry(id, false)], "{report:?}");
+}
+
 #[tokio::test]
-async fn an_unreadable_seal_admits_a_producer_the_next_call_reports() {
-    let gate = Arc::new(Semaphore::new(0));
-    let node_manager = FakeNodeManager::default()
-        .unary_async("CreateBtrfsSnapshot", {
-            let gate = Arc::clone(&gate);
-            move |_: CreateBtrfsSnapshotRequest| {
-                let gate = Arc::clone(&gate);
-                async move {
-                    gate.acquire().await.unwrap().forget();
-                    Ok(CreateBtrfsSnapshotResponse {})
-                }
+async fn a_missing_row_start_keeps_drain_pending_and_cannot_stage_after_the_seal() {
+    let service = SandboxManagerService::for_test(crate::db::test_conn());
+    let id = SandboxId::new().to_string();
+    let mut request = crate::service::start::tests::materialize_stopped_request_for(&id);
+    request.route_identity.as_mut().unwrap().current_node_id =
+        Some(service.local_node_id.unwrap().to_string());
+
+    // Park before the first transfer scope. Cancelling the request must
+    // release its admission even though the staging lock is still held.
+    let _staging = service.auto_lifecycle.staging_lock(&id).lock_owned().await;
+    let mut start = Box::pin(service.start_sandbox(request.clone(), false));
+    assert!(futures_util::poll!(&mut start).is_pending());
+    assert_rowless_producer_pending(&service, &id).await;
+    drop(start);
+    service.activation_seal.assert_quiesced();
+
+    let refused = tokio::time::timeout(Duration::ZERO, service.start_sandbox(request, false))
+        .await
+        .expect("a sealed node refuses before waiting to stage")
+        .unwrap_err();
+    assert_sealed_refusal(&refused);
+    let db = service.db.lock().unwrap();
+    assert!(
+        crate::db::restore_transfer_scope(&db, &id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(crate::db::read::sandbox(&db, &id).unwrap().is_none());
+}
+
+/// The ready-slot check parks an autostart Create before the insert. A
+/// logical Create skips that check and never asks for launch admission.
+#[tokio::test]
+async fn a_fresh_create_counts_before_insert_and_a_seal_refuses_even_without_autostart() {
+    use crate::service::create_support::CreateWithIdArgs;
+    use pplx_space_node_mgr_client::proto::NetworkPoolStatusResponse;
+
+    let checking = Arc::new(tokio::sync::Notify::new());
+    let node = FakeNodeManager::default()
+        .unary_async("GetNetworkPoolStatus", {
+            let checking = Arc::clone(&checking);
+            move |_: NetworkPoolStatusRequest| {
+                checking.notify_one();
+                std::future::pending::<Result<NetworkPoolStatusResponse, Status>>()
             }
         })
-        .unary(
-            "ListOrphanCandidates",
-            |_: pplx_space_node_mgr_client::proto::ListOrphanCandidatesRequest| {
-                Ok(pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse::default())
-            },
-        )
         .serve();
-    let (conn, id) = sandbox_in(SandboxState::Suspended);
-    conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
-        .unwrap();
-    let service = service_on(conn, &node_manager);
-    assert!(service.activation_seal.read_error().is_some());
-    let snapshot = tokio::spawn({
-        let service = service.clone();
-        let id = id.clone();
-        async move {
-            service
-                .create_snapshot(snapshot_request(&id, SnapshotType::Disk))
-                .await
-        }
-    });
-    producer_in_flight(&service, &id).await;
-
-    let drain = |generation| {
-        internal_request(crate::proto::DrainNodeRequest {
-            generation,
-            op: Some(crate::proto::drain_node_request::Op::Drain(
-                crate::proto::drain_node_request::Drain { evacuate: false },
-            )),
-        })
+    let scratch = tempfile::tempdir().unwrap();
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    let id = SandboxId::new().to_string();
+    let create = async |autostart| {
+        service
+            .create_with_id(CreateWithIdArgs {
+                guest_image: Default::default(),
+                req: &CreateRequest {
+                    template: "seed".into(),
+                    runtime: "fc".into(),
+                    autostart,
+                    ..Default::default()
+                },
+                sandbox_owner: &SandboxOwner::parse("user").unwrap(),
+                effective_mode: BootMode::Cold,
+                id: id.clone(),
+                template_dir: scratch.path().to_str().unwrap(),
+                execution: None,
+                snapshot_dir_resolved: None,
+                snapshot_vcpu: None,
+                content_hash_resolved: Some("hash"),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+                default_network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            })
+            .await
     };
-    let failed = service.drain_node(drain(7)).await.unwrap_err();
-    assert_eq!(failed.code(), tonic::Code::Internal, "{failed:?}");
-    assert!(
-        failed.message().contains("activation seal unreadable"),
-        "{failed:?}"
-    );
-    assert_eq!(service.activation_seal.status().sealed_generation, None);
-
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute_batch("ALTER TABLE activation_seal_hidden RENAME TO activation_seal")
-        .unwrap();
-    let report =
-        |response: Response<crate::proto::DrainNodeResponse>| match response.into_inner().result {
-            Some(crate::proto::drain_node_response::Result::Drain(report)) => report,
-            other => panic!("not a drain's answer: {other:?}"),
-        };
-    let sealed = report(service.drain_node(drain(7)).await.unwrap());
-    assert_eq!(service.activation_seal.status().sealed_generation, Some(7));
-    assert!(!finished(&sealed), "{sealed:?}");
-    assert!(
-        kinds(&sealed).contains(&snapshot_entry(&id, false)),
-        "the producer is pending: {sealed:?}"
-    );
-
-    gate.add_permits(1);
-    snapshot
-        .await
-        .unwrap()
-        .unwrap()
-        .into_inner()
-        .published_artifact
-        .expect("the admitted snapshot is published");
+    let mut creating = Box::pin(create(true));
+    tokio::select! {
+        result = &mut creating => panic!("Create returned before the ready-slot check: {result:?}"),
+        reached = tokio::time::timeout(Duration::from_secs(2), checking.notified()) =>
+            reached.expect("Create reaches the ready-slot check"),
+    }
+    assert_rowless_producer_pending(&service, &id).await;
+    drop(creating);
     service.activation_seal.assert_quiesced();
-    let after = report(service.drain_node(drain(7)).await.unwrap());
-    assert!(!finished(&after), "its artifact is still local: {after:?}");
+
+    assert_sealed_refusal(&create(false).await.unwrap_err());
+    assert!(!service.cache_root().join(&id).exists());
     assert!(
-        kinds(&after)
-            .iter()
-            .any(|(sandbox, wait, _)| *sandbox == id && *wait == WireWait::Moving),
-        "{after:?}"
+        crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .is_none()
     );
-    service.drain_actions.wait_idle().await;
+    assert!(
+        crate::db::cleanup_episode(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .is_none()
+    );
+
+    service.cancel_drain(7).unwrap();
+    assert_eq!(create(false).await.unwrap().into_inner().sandbox_id, id);
+    assert!(service.cache_root().join(&id).is_dir());
+    service.activation_seal.assert_quiesced();
 }
 
 /// The durable full snapshot a suspended sandbox pins.
