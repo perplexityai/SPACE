@@ -4,9 +4,12 @@
 
 use std::collections::HashMap;
 
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_portability::retry_restore_history;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -17,7 +20,8 @@ use super::super::tests::{TTL_SECS, insert_node, insert_sandbox};
 use super::{FACTS, repair_pins};
 use crate::restore_source::{
     RestoreSourceMode::{NewestFull, PlacementFresh, Retry},
-    RestoreSourcePlacement, durable_query, select_restore_source, selection_query,
+    RestoreSourcePlacement, SuspendRestoreSnapshot, durable_query, select_restore_source,
+    selection_query, suspend_restore_storage_uri,
 };
 
 const SMALL: i32 = 200;
@@ -28,14 +32,16 @@ const SCALE: i32 = 4;
 const MAX_REPEATED_PER_BACKUP: f64 = 24.0;
 const MAX_BLOCK_GROWTH: f64 = 7.0;
 
-async fn history(pool: &PgPool, owners: &[Uuid], count: i32) -> TestResult {
+// Record every nth generation, or none. Every backup is a distinct
+// artifact: a missing generation cannot be borrowed from another attempt.
+async fn history(pool: &PgPool, owners: &[Uuid], count: i32, stride: Option<i32>) -> TestResult {
     let inserted = sqlx::query(sql!(
         "WITH backups AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
                                     artifact_kind, artifact_origin, generation, org_id)
              SELECT space_uuid_v7(), owner, 'full', 'ready',
                     NOW() - INTERVAL '10 minutes' - ($2 - g) * INTERVAL '1 second', space_uuid_v7(),
-                    'full', 'suspend', g, $3
+                    'full', 'suspend', CASE WHEN g % $4::int = 0 THEN g END, $3
                FROM unnest($1::uuid[]) owner CROSS JOIN generate_series(1, $2::int) g
              RETURNING id
          )
@@ -45,6 +51,7 @@ async fn history(pool: &PgPool, owners: &[Uuid], count: i32) -> TestResult {
     .bind(owners)
     .bind(count)
     .bind(SEED_ORG_ID)
+    .bind(stride)
     .execute(pool)
     .await?;
     assert_eq!(
@@ -56,9 +63,7 @@ async fn history(pool: &PgPool, owners: &[Uuid], count: i32) -> TestResult {
 
 #[tokio::test]
 async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
+    let db = pg_test_db_with_max_connections(6).await?;
     let pool = &db.pool;
     let node = insert_node(pool).await?;
     // A per-candidate scan of unrelated owners must not be cheap.
@@ -72,43 +77,84 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     .bind(SubstrateKind::Kubernetes)
     .fetch_all(pool)
     .await?;
-    history(pool, &others, 4).await?;
+    history(pool, &others, 4, Some(1)).await?;
+    let seed = async |stride| -> TestResult<_> {
+        let small = insert_sandbox(pool, "suspended", Some(node), None).await?;
+        let large = insert_sandbox(pool, "suspended", Some(node), None).await?;
+        history(pool, &[small.as_uuid()], SMALL, stride).await?;
+        history(pool, &[large.as_uuid()], SMALL * SCALE, stride).await?;
+        Ok([small, large])
+    };
+    let (known, missing, mixed) = tokio::try_join!(seed(Some(1)), seed(None), seed(Some(2)))?;
+    sqlx::query(sql!(
+        "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes"
+    ))
+    .execute(pool)
+    .await?;
+    tokio::try_join!(
+        check_history(pool, node, known, Some(1)),
+        check_history(pool, node, missing, None),
+        check_history(pool, node, mixed, Some(2)),
+    )?;
+    Ok(())
+}
+
+async fn check_history(
+    pool: &PgPool,
+    node: NodeId,
+    ids: [SandboxId; 2],
+    stride: Option<i32>,
+) -> TestResult {
     let mut baseline = HashMap::new();
-    for count in [SMALL, SMALL * SCALE] {
-        let id = insert_sandbox(pool, "suspended", Some(node), None).await?;
-        history(pool, &[id.as_uuid()], count).await?;
-        let (latest, artifact): (SnapshotId, Uuid) = sqlx::query_as(sql!(
-            "SELECT id, local_artifact_id FROM snapshots WHERE sandbox_id = $1 AND generation = $2"
-        ))
-        .bind(id)
-        .bind(i64::from(count))
-        .fetch_one(pool)
-        .await?;
+    for (id, count) in ids.into_iter().zip([SMALL, SMALL * SCALE]) {
         // Exercise both evacuation and takeover in the durability read.
         sqlx::query(sql!(
-            "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+            "UPDATE sandboxes SET evacuation_restore_target = 'started',
+                    placement_changed_at = CASE WHEN $2 THEN placement_changed_at END
+              WHERE id = $1"
         ))
         .bind(id)
+        .bind(stride.is_some())
         .execute(pool)
         .await?;
-        sqlx::query(sql!(
-            "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes"
-        ))
-        .execute(pool)
-        .await?;
+        // Only the alternating history can infer rank zero: each capture
+        // missing a generation precedes a ready one from a later execution.
+        let history = retry_restore_history("s");
+        let query = sql!(format!(
+            "SELECT sn.id, sn.local_artifact_id, COUNT(sn.generation) OVER (),
+                    (SELECT COUNT(*) FROM ({history}) h WHERE h.rank = 0 AND h.full_rank = 0)
+               FROM sandboxes s JOIN snapshots sn ON sn.sandbox_id = s.id
+              WHERE s.id = $1 ORDER BY sn.timestamp DESC LIMIT 1"
+        ));
+        let (latest, artifact, recorded, inferred): (SnapshotId, Uuid, i64, i64) =
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(recorded, i64::from(stride.map_or(0, |n| count / n)));
+        let expected = if recorded == 0 {
+            0
+        } else {
+            i64::from(count) - recorded
+        };
+        assert_eq!(inferred, expected);
         for pinned in [false, true] {
             if pinned {
                 super::tests::mark(pool, id, artifact).await?;
             }
             let mut cases = Vec::new();
-            for mode in [PlacementFresh, NewestFull, Retry] {
-                let selected =
-                    select_restore_source(pool, id, mode, RestoreSourcePlacement::Any).await?;
-                assert_eq!(
-                    selected.selected().map(|s| s.snapshot_id),
-                    Some(latest),
-                    "{mode:?}"
-                );
+            for (mode, legacy) in [
+                (PlacementFresh, SuspendRestoreSnapshot::PlacementFresh),
+                (NewestFull, SuspendRestoreSnapshot::NewestRemote),
+                (Retry, SuspendRestoreSnapshot::RestoreRetrySource),
+            ] {
+                let (current, old) = tokio::try_join!(
+                    select_restore_source(pool, id, mode, RestoreSourcePlacement::Any),
+                    suspend_restore_storage_uri(pool, id, legacy),
+                )?;
+                let selected = current.selected().expect("a ready capture");
+                assert_eq!(selected.snapshot_id, latest, "{mode:?}");
+                assert_eq!(old, Some(selected.storage_connection_string), "{mode:?}");
                 cases.push((
                     format!("{mode:?}"),
                     selection_query(mode),
@@ -140,17 +186,17 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
             ));
 
             for (label, query, types, args) in cases {
-                for mode in PLAN_CACHE_MODES {
-                    let plan = explain_prepared(
-                        pool,
-                        &format!("PREPARE probe({types}) AS {query}"),
-                        &format!("EXECUTE probe({args})"),
-                        mode,
-                    )
-                    .await?;
+                let prepare = format!("PREPARE probe({types}) AS {query}");
+                let execute = format!("EXECUTE probe({args})");
+                let [custom, generic] = PLAN_CACHE_MODES;
+                let (custom_plan, generic_plan) = tokio::try_join!(
+                    explain_prepared(pool, &prepare, &execute, custom),
+                    explain_prepared(pool, &prepare, &execute, generic),
+                )?;
+                for (mode, plan) in [(custom, custom_plan), (generic, generic_plan)] {
                     let rows = plan.repeated_rows_handled();
                     let blocks = plan.blocks_touched();
-                    let key = (label.clone(), mode, pinned);
+                    let key = (label.clone(), mode, pinned, stride);
                     assert!(
                         blocks > 0.0 && rows <= MAX_REPEATED_PER_BACKUP * f64::from(count),
                         "{key:?}: {rows} repeated rows for {count}:{}",

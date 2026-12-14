@@ -353,17 +353,27 @@ async fn assert_drain_and_ranks(p: &PgPool, nid: NodeId, sb: &[Uuid]) -> TestRes
     let c_rk = super::capture_rank("sn");
     let c_rr = super::capture_rank_in_retry_window("s", "sn");
     let c_rw = crate::capture_order::capture_rank_where("sn", &win, None);
+    let plain = super::suspend_restore_history("s");
+    let retry = super::retry_restore_history("s");
+    let in_window = super::restore_retry_source_capture_window("s", "sn");
     let q = format!(
         "SELECT COUNT(*) > 0, BOOL_AND(({c_reg}, {c_rk}, {c_rr}) IS NOT DISTINCT FROM (ordered.registered_at, ordered.rank, ordered.retry_rank)), \
          BOOL_OR({c_rk} IS NULL) AND BOOL_OR({c_rk} = 0) AND BOOL_OR(sn.generation IS NULL AND {c_rk} > 0), \
-         BOOL_OR({c_reg} <> sn.timestamp) AND BOOL_OR({c_rk} IS DISTINCT FROM {c_rr}) AND BOOL_OR({c_rw} IS DISTINCT FROM ordered.retry_rank) \
-         FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id CROSS JOIN LATERAL ({ord} SELECT * FROM capture_order me WHERE me.id = sn.id) ordered WHERE s.id = ANY($1) AND sn.type = 'full'"
+         BOOL_OR({c_reg} <> sn.timestamp) AND BOOL_OR({c_rk} IS DISTINCT FROM {c_rr}) AND BOOL_OR({c_rw} IS DISTINCT FROM ordered.retry_rank),
+         BOOL_AND((p.registered_at, p.rank, r.registered_at, r.full_rank, r.rank, r.in_window)
+                  IS NOT DISTINCT FROM (ordered.registered_at, ordered.rank, ordered.registered_at,
+                                        ordered.rank, ordered.retry_rank, {in_window}))
+         FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
+         CROSS JOIN LATERAL ({ord} SELECT * FROM capture_order me WHERE me.id = sn.id) ordered
+         LEFT JOIN LATERAL ({plain}) p ON p.id = sn.id
+         LEFT JOIN LATERAL ({retry}) r ON r.id = sn.id
+         WHERE s.id = ANY($1) AND sn.type = 'full'"
     );
-    let ok: (bool, bool, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql!(q.as_str())))
+    let ok: (bool, bool, bool, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql!(q.as_str())))
         .bind(sb)
         .fetch_one(p)
         .await?;
-    assert_eq!(ok, (true, true, true, true));
+    assert_eq!(ok, (true, true, true, true, true));
     Ok(())
 }
 
