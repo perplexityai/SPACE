@@ -510,9 +510,23 @@ fn k8s_ready_winner(s: &str, me: &str, extra: &str) -> String {
 }
 
 fn no_capture_tie(me: &str, rank_col: &str, peer_filter: &str) -> String {
+    capture_tie_probe(me, rank_col, peer_filter, "")
+}
+
+/// [`no_capture_tie`] for a `me` that its other conditions already narrow to
+/// the newest capture. `OFFSET 0` keeps the probe a subplan PostgreSQL runs
+/// only for the rows that pass them: pulled up into an anti-join, it can run
+/// for every row of a long history without generations, probing
+/// `snapshot_storage_locations` once for each pair of rows. It changes no
+/// result.
+fn no_capture_tie_of_newest(me: &str, rank_col: &str, peer_filter: &str) -> String {
+    capture_tie_probe(me, rank_col, peer_filter, " OFFSET 0")
+}
+
+fn capture_tie_probe(me: &str, rank_col: &str, peer_filter: &str, fence: &str) -> String {
     let same = same_artifact(me, "cap_peer");
     format!(
-        "NOT EXISTS (SELECT 1 FROM capture_order cap_peer JOIN snapshot_storage_locations cap_peer_ssl ON cap_peer_ssl.snapshot_id = cap_peer.id AND cap_peer_ssl.orphaned_at IS NULL WHERE cap_peer.state = 'ready' AND {peer_filter} AND cap_peer.id <> {me}.id AND NOT {same} AND cap_peer.{rank_col} IS NOT DISTINCT FROM {me}.{rank_col} AND cap_peer.registered_at = {me}.registered_at AND ({me}.local_artifact_id IS NULL OR cap_peer.local_artifact_id > {me}.local_artifact_id))"
+        "NOT EXISTS (SELECT 1 FROM capture_order cap_peer JOIN snapshot_storage_locations cap_peer_ssl ON cap_peer_ssl.snapshot_id = cap_peer.id AND cap_peer_ssl.orphaned_at IS NULL WHERE cap_peer.state = 'ready' AND {peer_filter} AND cap_peer.id <> {me}.id AND NOT {same} AND cap_peer.{rank_col} IS NOT DISTINCT FROM {me}.{rank_col} AND cap_peer.registered_at = {me}.registered_at AND ({me}.local_artifact_id IS NULL OR cap_peer.local_artifact_id > {me}.local_artifact_id){fence})"
     )
 }
 
@@ -538,7 +552,7 @@ pub fn restore_retry_suspended_revert_agreed(s: &str, retain_placement: bool) ->
     let no_snap = crate::no_newer_full_snapshot(s, "me");
     let k8s_win = k8s_ready_winner(s, "me", "");
     let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
-    let no_tie = no_capture_tie("me", "rank", &peer);
+    let no_tie = no_capture_tie_of_newest("me", "rank", &peer);
     let pf = if retain_placement {
         let k8s_pf = k8s_placement_fresh_exists(s);
         format!(
@@ -589,7 +603,7 @@ pub fn restore_revert_forfeits_window_agreed(s: &str, retain_placement: bool) ->
         "NOT EXISTS (SELECT 1 FROM capture_order newer WHERE newer.timestamp > me.timestamp)";
     let k8s_win = k8s_ready_winner(s, "me", "");
     let peer = format!("COALESCE(cap_peer.artifact_origin, '{suspend}') = '{suspend}'");
-    let no_tie = no_capture_tie("me", "rank", &peer);
+    let no_tie = no_capture_tie_of_newest("me", "rank", &peer);
     let (pf_agree, pf_pre_fresh, bp_pf) = if retain_placement {
         (
             format!(
@@ -777,6 +791,8 @@ pub fn pinned_capture_is_restore_source(sandbox_alias: &str) -> String {
     format!("({sandbox_alias}.current_local_artifact_id IS NULL OR {loaded})")
 }
 
+/// The `tie` probe ends in `OFFSET 0` for the reason [`no_capture_tie_of_newest`]'s
+/// does: it runs only for a newest `me`, not for every row of the history.
 fn unpinned_restore_capture_in_order(unord: &str, condition: &str) -> String {
     let suspend = ArtifactOrigin::Suspend.as_str();
     let newest = capture_order::newest("me", &suspend_captures());
@@ -798,7 +814,8 @@ fn unpinned_restore_capture_in_order(unord: &str, condition: &str) -> String {
                  AND (me.local_artifact_id IS NULL \
                       OR tie.local_artifact_id > me.local_artifact_id) \
                  AND EXISTS (SELECT 1 FROM snapshot_storage_locations tie_ssl \
-                             WHERE tie_ssl.snapshot_id = tie.id AND tie_ssl.orphaned_at IS NULL))))"
+                             WHERE tie_ssl.snapshot_id = tie.id AND tie_ssl.orphaned_at IS NULL) \
+               OFFSET 0)))"
     )
 }
 
