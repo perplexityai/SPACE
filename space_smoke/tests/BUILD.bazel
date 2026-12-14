@@ -362,3 +362,9 @@ space_py_test(
     srcs = ["test_template_startup_recovery_scenario.py"],
     deps = ["//space_smoke"],
 )
+
+space_py_test(
+    name = "test_node_memory_admission_test",
+    srcs = ["test_node_memory_admission.py"],
+    deps = ["//space_smoke"],
+)
