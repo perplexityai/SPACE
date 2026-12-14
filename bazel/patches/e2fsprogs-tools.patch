@@ -1,14 +1,25 @@
 diff --git a/BUILD.bazel b/BUILD.bazel
-index af46cca..c21269b 100644
+index af46cca..62d2968 100644
 --- a/BUILD.bazel
 +++ b/BUILD.bazel
-@@ -257,6 +257,13 @@ write_file(
+@@ -39,6 +39,7 @@ expand_template(
+         "/* Generated config for e2fsprogs. */",
+         "#define CONFIG_BUILD_FINDFS 1",
+         "#define CONFIG_DISABLE_LIBARCHIVE 1",
++        "#define CONFIG_MMP 1",
+         "#define DISABLE_BACKTRACE 1",
+         "#define ENABLE_BMAP_STATS 1",
+         "#define HAVE_DIRENT_H 1",
+@@ -257,6 +258,16 @@ write_file(
          "  default-profile)",
          "    \"${gawk}\" -f \"$4\" < \"$5\" > \"${output}\"",
          "    ;;",
 +        "  command-table)",
-+        "    LC_ALL=C sed -f \"$4\" \"$7\" | LC_ALL=C \"${gawk}\" -f \"$5\" \"rootname=$6\" \"outfile=${output}\" -",
-+        "    if grep -q '^#__ERROR_IN_FILE' \"${output}\"; then",
++        "    tmp=\"${output}.ct.tmp\"",
++        "    trap 'rm -f \"${tmp}\"' EXIT",
++        "    LC_ALL=C \"${gawk}\" -f \"$4\" \"$7\" > \"${tmp}\"",
++        "    LC_ALL=C \"${gawk}\" -f \"$5\" \"rootname=$6\" \"outfile=${output}\" \"${tmp}\"",
++        "    if \"${gawk}\" '/^#__ERROR_IN_FILE/ { found = 1 } END { exit(found ? 0 : 1) }' \"${output}\"; then",
 +        "      rm -f \"${output}\"",
 +        "      exit 1",
 +        "    fi",
@@ -16,7 +27,7 @@ index af46cca..c21269b 100644
          "  *)",
          "    echo \"unknown generation mode: ${mode}\" >&2",
          "    exit 2",
-@@ -346,6 +353,59 @@ e2fsprogs_generate(
+@@ -346,6 +357,163 @@ e2fsprogs_generate(
      runner = ":generate",
  )
  
@@ -40,15 +51,119 @@ index af46cca..c21269b 100644
 +    runner = ":generate",
 +)
 +
++write_file(
++    name = "ct_c_preprocess_awk",
++    out = "ct_c_preprocess.awk",
++    content = [
++        "function process_stmt(buf,    kw, subr, hlp, cmd, opt) {",
++        "    gsub(/, */, \", \", buf)",
++        "    if (buf ~ /^unimplemented/) {",
++        "        sub(/^unimplemented [A-Za-z_0-9]*/, \"request ss_unimplemented\", buf)",
++        "        sub(/;/, \", (dont_list, dont_summarize);\", buf)",
++        "    }",
++        "    if (buf ~ /^unknown/) {",
++        "        sub(/^unknown /, \"request ss_unknown, \\\"\\\", \", buf)",
++        "    }",
++        "    if (buf ~ /^command_table /) {",
++        "        sub(/; *$/, \"\", buf)",
++        "        print buf",
++        "        return",
++        "    }",
++        "    if (buf ~ /^end;/) {",
++        "        return",
++        "    }",
++        "    if (buf ~ /^request /) {",
++        "        sub(/^request */, \"\", buf)",
++        "        print \"BOR\"",
++        "        subr = buf",
++        "        sub(/,.*$/, \"\", subr)",
++        "        print \"sub: \" subr",
++        "        sub(/^[^,]*, */, \"\", buf)",
++        "        if (buf ~ /^\"/) {",
++        "            hlp = buf",
++        "            sub(/^\"/, \"\", hlp)",
++        "            sub(/\".*$/, \"\", hlp)",
++        "            sub(/^\"[^\"]*\", */, \"\", buf)",
++        "        } else {",
++        "            hlp = buf",
++        "            sub(/[^a-zA-Z0-9].*$/, \"\", hlp)",
++        "            sub(/^[a-zA-Z0-9]*, */, \"\", buf)",
++        "        }",
++        "        print \"hlp: \" hlp",
++        "        while (buf !~ /^\\(/ && buf !~ /^;/ && buf != \"\") {",
++        "            if (buf ~ /^\"/) {",
++        "                cmd = buf",
++        "                sub(/^\"/, \"\", cmd)",
++        "                sub(/\".*$/, \"\", cmd)",
++        "                sub(/^\"[^\"]*\"/, \"\", buf)",
++        "                sub(/^, */, \"\", buf)",
++        "            } else if (buf ~ /^[A-Za-z_0-9]/) {",
++        "                cmd = buf",
++        "                sub(/[^A-Za-z_0-9].*$/, \"\", cmd)",
++        "                sub(/^[A-Za-z_0-9]*/, \"\", buf)",
++        "                sub(/^, */, \"\", buf)",
++        "            } else {",
++        "                print NR",
++        "                print \"ERROR: parse error in command list\"",
++        "                return",
++        "            }",
++        "            print \"cmd: \" cmd",
++        "        }",
++        "        if (buf ~ /^\\(/) {",
++        "            sub(/^\\(/, \"\", buf)",
++        "            while (buf !~ /^\\)/ && buf != \"\") {",
++        "                if (buf ~ /^[^A-Za-z_0-9]/) {",
++        "                    print NR",
++        "                    print \"ERROR: parse error in options list\"",
++        "                    return",
++        "                }",
++        "                opt = buf",
++        "                sub(/[^A-Za-z_0-9].*$/, \"\", opt)",
++        "                sub(/^[A-Za-z_0-9]*/, \"\", buf)",
++        "                sub(/^, */, \"\", buf)",
++        "                print \"opt: \" opt",
++        "            }",
++        "        }",
++        "        print \"EOR\"",
++        "        return",
++        "    }",
++        "    kw = buf",
++        "    sub(/ .*$/, \"\", kw)",
++        "    print NR",
++        "    print \"ERROR: unknown keyword: \" kw",
++        "}",
++        "{",
++        "    line = $0",
++        "    gsub(/\\t/, \" \", line)",
++        "    sub(/#.*$/, \"\", line)",
++        "    sub(/^ */, \"\", line)",
++        "    if (buf == \"\") {",
++        "        buf = line",
++        "    } else if (line != \"\") {",
++        "        buf = buf \" \" line",
++        "    }",
++        "    if (buf ~ /; *$/) {",
++        "        process_stmt(buf)",
++        "        buf = \"\"",
++        "    }",
++        "}",
++        "END {",
++        "    if (buf != \"\") {",
++        "        process_stmt(buf)",
++        "    }",
++        "}",
++    ],
++)
++
 +e2fsprogs_generate(
 +    name = "std_rqs_c",
 +    awk = "lib/ss/ct_c.awk",
 +    input = "lib/ss/std_rqs.ct",
 +    mode = "command-table",
 +    out = "generated/lib/ss/std_rqs.c",
++    preprocess_awk = ":ct_c_preprocess_awk",
 +    rootname = "std_rqs",
 +    runner = ":generate",
-+    sed = "lib/ss/ct_c.sed",
 +)
 +
 +e2fsprogs_generate(
@@ -57,9 +172,9 @@ index af46cca..c21269b 100644
 +    input = "debugfs/debug_cmds.ct",
 +    mode = "command-table",
 +    out = "generated/debugfs/debug_cmds.c",
++    preprocess_awk = ":ct_c_preprocess_awk",
 +    rootname = "debug_cmds",
 +    runner = ":generate",
-+    sed = "lib/ss/ct_c.sed",
 +)
 +
 +e2fsprogs_generate(
@@ -68,15 +183,15 @@ index af46cca..c21269b 100644
 +    input = "debugfs/extent_cmds.ct",
 +    mode = "command-table",
 +    out = "generated/debugfs/extent_cmds.c",
++    preprocess_awk = ":ct_c_preprocess_awk",
 +    rootname = "extent_cmds",
 +    runner = ":generate",
-+    sed = "lib/ss/ct_c.sed",
 +)
 +
  cc_library(
      name = "headers",
      hdrs = glob([
-@@ -361,6 +421,7 @@ cc_library(
+@@ -361,6 +529,7 @@ cc_library(
          ":blkid_types_h",
          ":prof_err_h",
          ":ext2_types_h",
@@ -84,7 +199,7 @@ index af46cca..c21269b 100644
          ":uuid_h",
          ":uuid_types_h",
      ],
-@@ -369,6 +430,7 @@ cc_library(
+@@ -369,6 +538,7 @@ cc_library(
          "generated/lib",
          "generated/lib/blkid",
          "generated/lib/ext2fs",
@@ -92,7 +207,7 @@ index af46cca..c21269b 100644
          "generated/lib/support",
          "generated/lib/uuid",
          "lib",
-@@ -449,6 +511,7 @@ cc_library(
+@@ -449,6 +619,7 @@ cc_library(
          "lib/ext2fs/dir_iterate.c",
          "lib/ext2fs/dirblock.c",
          "lib/ext2fs/dirhash.c",
@@ -100,7 +215,7 @@ index af46cca..c21269b 100644
          "lib/ext2fs/expanddir.c",
          "lib/ext2fs/ext_attr.c",
          "lib/ext2fs/extent.c",
-@@ -538,6 +601,58 @@ alias(
+@@ -538,6 +709,58 @@ alias(
      visibility = ["//visibility:public"],
  )
  
@@ -159,7 +274,7 @@ index af46cca..c21269b 100644
  cc_binary(
      name = "mkfs.ext4",
      srcs = [
-@@ -575,6 +690,148 @@ copy_file(
+@@ -575,6 +798,148 @@ copy_file(
      visibility = ["//visibility:public"],
  )
  
@@ -308,7 +423,7 @@ index af46cca..c21269b 100644
  write_file(
      name = "mkfs_ext4_test_script",
      out = "mkfs_ext4_test.sh",
-@@ -610,3 +867,56 @@ sh_test(
+@@ -610,3 +975,61 @@ sh_test(
      data = [":mkfs_ext4.stripped"],
      target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
  )
@@ -339,6 +454,11 @@ index af46cca..c21269b 100644
 +        "\"${resize2fs}\" -f \"${img}\"",
 +        "\"${e2fsck}\" -fn \"${img}\"",
 +        "\"${debugfs}\" -R 'stat /' \"${img}\" | grep -q 'Inode: 2'",
++        "mmp_img=\"${TEST_TMPDIR}/mmp_test.ext4\"",
++        "dd if=/dev/zero of=\"${mmp_img}\" bs=1024 count=8192 2>/dev/null",
++        "\"${mkfs}\" -F -O mmp \"${mmp_img}\"",
++        "\"${dumpe2fs}\" -h \"${mmp_img}\" | grep -q 'mmp'",
++        "\"${e2fsck}\" -fy \"${mmp_img}\"",
 +    ],
 +    is_executable = True,
 +)
@@ -366,7 +486,7 @@ index af46cca..c21269b 100644
 +    target_compatible_with = LINUX_64BIT_LE_COMPATIBLE,
 +)
 diff --git a/e2fsprogs_generate.bzl b/e2fsprogs_generate.bzl
-index 1c74ac7..c98cf26 100644
+index 1c74ac7..55064e3 100644
 --- a/e2fsprogs_generate.bzl
 +++ b/e2fsprogs_generate.bzl
 @@ -14,10 +14,17 @@ def _e2fsprogs_generate_impl(ctx):
@@ -374,7 +494,7 @@ index 1c74ac7..c98cf26 100644
          args.add(ctx.file.awk)
          args.add(ctx.file.input)
 +    elif ctx.attr.mode == "command-table":
-+        args.add(ctx.file.sed)
++        args.add(ctx.file.preprocess_awk)
 +        args.add(ctx.file.awk)
 +        args.add(ctx.attr.rootname)
 +        args.add(ctx.file.input)
@@ -382,8 +502,8 @@ index 1c74ac7..c98cf26 100644
          fail("unsupported e2fsprogs generation mode: %s" % ctx.attr.mode)
  
      inputs = []
-+    if ctx.file.sed:
-+        inputs.append(ctx.file.sed)
++    if ctx.file.preprocess_awk:
++        inputs.append(ctx.file.preprocess_awk)
      if ctx.file.awk:
          inputs.append(ctx.file.awk)
      if ctx.file.input:
@@ -391,8 +511,8 @@ index 1c74ac7..c98cf26 100644
          "mode": attr.string(mandatory = True),
          "out": attr.output(mandatory = True),
          "output_function": attr.string(),
++        "preprocess_awk": attr.label(allow_single_file = True),
 +        "rootname": attr.string(),
          "runner": attr.label(cfg = "exec", executable = True, mandatory = True),
-+        "sed": attr.label(allow_single_file = True),
      },
  )
