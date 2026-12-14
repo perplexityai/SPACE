@@ -468,7 +468,15 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
         let (t_sbx, p_sbx) = (pair[0], pair[1]);
         insert_pending(&db, cid, SubjectKind::Sandbox, &[t_sbx, p_sbx], 4).await?;
         set_mark(pool, (cid, t_sbx), (true, 1, Some(TARGET_START_SETTLED))).await?;
-        let _in_flight = lease_selected_items(&db, cid, &[t_sbx], LEASE, 1).await?;
+        let in_flight = lease_selected_items(&db, cid, &[t_sbx], LEASE, 1).await?;
+        assert_eq!(
+            (
+                in_flight.len(),
+                in_flight[0].subject_id,
+                in_flight[0].node_id
+            ),
+            (1, t_sbx, (!expect_slot).then_some(worker))
+        );
         let probe =
             stopped_pending_target_sandboxes(pool, cid, SubstrateKind::Kubernetes, &[], None, 10)
                 .await?;
@@ -477,6 +485,7 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
             assert_eq!(probe.items.len(), 1);
             assert_eq!(probe.items[0].sandbox_id, p_sbx);
             assert_eq!(probe.items[0].remaining_node_slots, Some(1));
+            assert_eq!(probe.items[0].remaining_cluster_slots, 1);
             assert_eq!(leased.len(), 1);
             assert_eq!(leased[0].subject_id, p_sbx);
         } else {
@@ -504,6 +513,36 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
             assert!(p_leased.is_empty());
         }
     }
+    // Canary pin applies to pending-target probes too, even when the pinned item sits outside the probe window.
+    let can_cid = seed_cmp(pool, (90, 91, 1, 2), Fr, Canary).await?;
+    let can_pair = sorted_sbx(pool, &[(worker, 91, Stopped), (worker, 90, Started)]).await?;
+    let (can_a, can_b) = (can_pair[0], can_pair[1]);
+    insert_pending(&db, can_cid, SubjectKind::Sandbox, &[can_a, can_b], 4).await?;
+    let unpinned =
+        stopped_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
+            .await?;
+    assert_eq!(unpinned.items.len(), 1);
+    assert_eq!(unpinned.items[0].sandbox_id, can_a);
+    set_mark(
+        pool,
+        (can_cid, can_a),
+        (false, 0, Some("before fresh run started: busy")),
+    )
+    .await?;
+    set_mark(pool, (can_cid, can_b), (true, 1, Some("timeout"))).await?;
+    let sp_pin =
+        stopped_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
+            .await?;
+    let st_pin =
+        started_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
+            .await?;
+    assert!((sp_pin.gate_open, sp_pin.probed, sp_pin.items.is_empty()) == (true, 1, true));
+    assert!((st_pin.gate_open, st_pin.probed, st_pin.items.is_empty()) == (true, 1, true));
+    assert!(
+        lease_selected_items(&db, can_cid, &[can_a], LEASE, 1)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
