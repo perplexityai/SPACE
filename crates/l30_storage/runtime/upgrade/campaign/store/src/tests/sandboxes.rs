@@ -509,6 +509,13 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     .await?;
     let u1 = lease_1(t_unstarted).await;
     assert!(finish_item(pool, &u1, &retry("")).await?);
+    assert!(
+        started_q(&[], None, 10)
+            .await?
+            .items
+            .iter()
+            .all(|i| i.sandbox_id != t_unstarted)
+    );
     let u2 = lease_1(t_unstarted).await;
     assert!(finish_item(pool, &u2, &ItemOutcome::Release(ItemError::new("busy"))).await?);
     let cleanup = format!(

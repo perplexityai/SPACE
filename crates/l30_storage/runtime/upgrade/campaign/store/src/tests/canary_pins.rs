@@ -125,6 +125,30 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         assert_eq!(after_ids(&db, cid, &mut cur, 2).await?[0], next);
         reset_all(pool, cid).await?;
 
+        // Mixed-version skip-and-reopen: even if an older insert_pending omits `started = FALSE`,
+        // finish_item_phase(Skipped) already cleared `started`, so reopened items stay unpinned.
+        let l_r2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l_r2[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
+        let l_sk2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_sk2[0],
+                &ItemOutcome::Skipped(ItemError::new("done"))
+            )
+            .await?
+        );
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET phase = 'pending', last_error = NULL WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(ids[1])
+        .execute(pool)
+        .await?;
+        let mut cur2 = Some(ids[1]);
+        assert_eq!(after_ids(&db, cid, &mut cur2, 2).await?[0], next);
+        reset_all(pool, cid).await?;
+
         let l_pm = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         let mut tx = pool.begin().await?;
         assert!(mark_leased_partial_move(&mut *tx, &l_pm[0]).await?);
@@ -566,14 +590,27 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         .await?
     );
 
+    // Keep l_other live while checking stamp refusal, then release it to free the canary slot
+    // before asserting r_ids[1] still cannot lease while receipt-bearing r_ids[0] can.
+    let mut tx2 = db.begin().await?;
+    assert!(!mark_leased_partial_move(&mut tx2, &l_other[0]).await?);
+    tx2.rollback().await?;
+    assert!(
+        finish_item(
+            pool,
+            &l_other[0],
+            &ItemOutcome::Release(ItemError::new("free"))
+        )
+        .await?
+    );
     assert!(
         lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1)
             .await?
             .is_empty()
     );
-    let mut tx2 = db.begin().await?;
-    assert!(!mark_leased_partial_move(&mut tx2, &l_other[0]).await?);
-    tx2.rollback().await?;
+    let pinned = lease_selected_items(&db, rc, &[r_ids[0]], LEASE, 1).await?;
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].subject_id, r_ids[0]);
     Ok(())
 }
 

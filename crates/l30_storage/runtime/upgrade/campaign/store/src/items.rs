@@ -875,6 +875,7 @@ pub async fn finish_item_phase(
     let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
     let sets_started = matches!(outcome, ItemOutcome::Done | ItemOutcome::Retry(_));
     let is_failed = matches!(outcome, ItemOutcome::Failed(_));
+    let is_skipped = matches!(outcome, ItemOutcome::Skipped(_));
     let preserve_target_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
         !(TARGET_RECEIPT_EXACT.contains(&s)
             || TARGET_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p)))
@@ -900,6 +901,11 @@ pub async fn finish_item_phase(
                          $6 = ANY($21)
                          OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with($6, p))
                      )),
+                     FALSE
+                 )
+                 WHEN $29 THEN COALESCE(
+                     $16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
+                         AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14),
                      FALSE
                  )
                  WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN FALSE
@@ -962,6 +968,7 @@ pub async fn finish_item_phase(
     .bind(NODELESS_RECEIPT_PREFIXES)
     .bind(sets_started)
     .bind(is_failed)
+    .bind(is_skipped)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))

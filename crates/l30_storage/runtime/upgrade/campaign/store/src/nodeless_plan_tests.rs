@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::items::nodeless::{
     NODELESS_CANARY_AFTER, NODELESS_CANARY_FIRST, NODELESS_ROLLING_AFTER, NODELESS_ROLLING_FIRST,
+    TEMPLATES_CANARY_AFTER, TEMPLATES_CANARY_FIRST,
 };
 use crate::items::receipts::STARTED_HOLD_PREFIX;
 use crate::nodeless_stranded::{
@@ -20,6 +21,8 @@ use crate::test_support::{CampaignSeed, insert_campaign};
 use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 
 const HIST_ITEMS: usize = 180;
+const COMPETING_SMALL: usize = 240;
+const COMPETING_LARGE: usize = 1_440;
 const UNTOUCHED_SMALL: usize = 1_000;
 const UNTOUCHED_LARGE: usize = 10_000;
 const LIM: u32 = 8;
@@ -53,8 +56,8 @@ async fn pending_nodeless_canary_avoids_nested_rescans() -> TestResult {
 
 async fn assert_bounded_growth(phase: CampaignPhase) -> TestResult {
     let (s, l) = tokio::try_join!(
-        measure(UNTOUCHED_SMALL, phase),
-        measure(UNTOUCHED_LARGE, phase),
+        measure(UNTOUCHED_SMALL, COMPETING_SMALL, phase),
+        measure(UNTOUCHED_LARGE, COMPETING_LARGE, phase),
     )?;
     let (Some(s), Some(l)) = (s, l) else {
         return Ok(());
@@ -72,12 +75,16 @@ async fn assert_bounded_growth(phase: CampaignPhase) -> TestResult {
     Ok(())
 }
 
-async fn measure(untouched: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measured>>> {
+async fn measure(
+    untouched: usize,
+    competing: usize,
+    phase: CampaignPhase,
+) -> TestResult<Option<Vec<Measured>>> {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(None);
     };
     let pool = &db.pool;
-    let fx = seed_fx(pool, untouched, phase).await?;
+    let fx = seed_fx(pool, untouched, competing, phase).await?;
     let analyze = sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items");
     sqlx::query(analyze).execute(pool).await?;
     let is_can = phase == CampaignPhase::Canary;
@@ -90,10 +97,12 @@ async fn measure(untouched: usize, phase: CampaignPhase) -> TestResult<Option<Ve
             let seq = outline.contains("Seq Scan on runtime_upgrade_items");
             assert!(!seq, "{label} ({mode}):{outline}");
             if is_can {
-                assert!(
-                    crate::plan_tests::uses_ordered_started_canary_index(&outline),
-                    "{label} ({mode}):{outline}"
-                );
+                let ok_idx = if label.starts_with("tpl lease") {
+                    outline.contains("idx_runtime_upgrade_items_started_canary")
+                } else {
+                    crate::plan_tests::uses_ordered_started_canary_index(&outline)
+                };
+                assert!(ok_idx, "{label} ({mode}):{outline}");
             }
             let ok = r > 0.0 && r <= MAX_ROWS && (!is_can || rep <= 64.0);
             assert!(ok, "{label} ({mode}): {r}/{rep}:{outline}");
@@ -108,7 +117,7 @@ async fn measure(untouched: usize, phase: CampaignPhase) -> TestResult<Option<Ve
     Ok(Some(out))
 }
 
-fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
+fn cases(fx: &Fx, is_can: bool) -> Vec<(&'static str, String, String)> {
     let (ps, ifs) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
     let h = STARTED_HOLD_PREFIX;
     let pre = "uuid, text, text, text, text, text[], text, text, text, text, bigint";
@@ -151,14 +160,28 @@ fn cases(fx: &Fx, is_can: bool) -> [(&'static str, String, String); 6] {
         )
     };
     let tr = "template_release";
-    [
+    let mut out = vec![
         ("tpl first", pf.clone(), ef(ti.0, tr, tk, tk)),
         ("tpl after", pa.clone(), ea(ti.0, tr, tc, tk, tk)),
         ("sbx first", pf, ef(mi.0, "sandbox", mk, sks)),
         ("sbx after", pa, ea(mi.0, "sandbox", mc, mk, sks)),
         ("lease first", lf.0, lf.1),
         ("lease after", la.0, la.1),
-    ]
+    ];
+    if is_can {
+        let tb = format!("'{ti}','{ps}',{LIM},'{ifs}'", ti = ti.0);
+        out.push((
+            "tpl lease first",
+            pr(lp, TEMPLATES_CANARY_FIRST),
+            ex(format!("{tb},1")),
+        ));
+        out.push((
+            "tpl lease after",
+            pr(&ls3, TEMPLATES_CANARY_AFTER),
+            ex(format!("{tb},1,'{tc}'")),
+        ));
+    }
+    out
 }
 
 const fn uid(group: u8, seq: usize) -> Uuid {
@@ -167,7 +190,12 @@ const fn uid(group: u8, seq: usize) -> Uuid {
     )
 }
 
-async fn seed_fx(pool: &PgPool, untouched: usize, phase: CampaignPhase) -> TestResult<Fx> {
+async fn seed_fx(
+    pool: &PgPool,
+    untouched: usize,
+    competing: usize,
+    phase: CampaignPhase,
+) -> TestResult<Fx> {
     let (tk, mk) = (CampaignKind::Templates, CampaignKind::SandboxMemoryDrops);
     let (tr, sb) = (SubjectKind::TemplateRelease, SubjectKind::Sandbox);
     let t_id = seed_c(pool, tk, 1, phase).await?;
@@ -175,8 +203,8 @@ async fn seed_fx(pool: &PgPool, untouched: usize, phase: CampaignPhase) -> TestR
     let dh = phase != CampaignPhase::Canary;
     let tp = seed_rows(pool, (t_id, tr), 1, untouched, dh).await?;
     let mp = seed_rows(pool, (m_id, sb), 2, untouched, dh).await?;
-    seed_other(pool, (tk, tr), 21, tp[0], HIST_ITEMS).await?;
-    seed_other(pool, (CampaignKind::Sandboxes, sb), 22, mp[0], HIST_ITEMS).await?;
+    seed_other(pool, (tk, tr), 21, tp[0], competing).await?;
+    seed_other(pool, (CampaignKind::Sandboxes, sb), 22, mp[0], competing).await?;
     for bg in 0..4u8 {
         let ph = [CampaignPhase::Completed, CampaignPhase::Aborted][usize::from(bg % 2)];
         let c = seed_c(pool, mk, 100 + bg, ph).await?;

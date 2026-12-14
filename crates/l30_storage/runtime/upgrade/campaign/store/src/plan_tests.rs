@@ -19,6 +19,7 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::items::candidates::*;
+use crate::items::nodeless::{TEMPLATES_CANARY_AFTER, TEMPLATES_CANARY_FIRST};
 use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
 use crate::sandboxes::*;
 use crate::test_support::{CampaignSeed, insert_campaign};
@@ -26,7 +27,7 @@ use crate::{
     CampaignId, CampaignKind as K, CampaignPhase as Ph, ItemPhase, SubjectKind, lease_items,
     lease_items_after,
 };
-use K::{SandboxForceRestarts as Fr, Templates as Tpl};
+use K::{SandboxForceRestarts as Fr, SandboxMemoryDrops as Mem, Templates as Tpl};
 use Ph::{Canary, Completed, Rolling};
 
 const ITEMS: usize = 240;
@@ -46,7 +47,7 @@ type SbxCfg = (NodeId, NodeId, u8, u8, u8, bool);
 struct Case(&'static str, usize, String, String, f64, bool);
 struct Measured(&'static str, &'static str, f64, String);
 struct Cursors(CampaignId, Uuid, Uuid, Uuid, Uuid, Uuid, Vec<Uuid>);
-struct Fixture(String, (NodeId, NodeId), Pair, Pair, Cursors, Cursors);
+struct Fixture(String, (NodeId, NodeId), Pair, Pair, Pair, Cursors, Cursors);
 struct Row(Uuid, &'static str, i16, &'static str, Option<&'static str>);
 
 const fn uid(group: u8, band: u8, seq: usize) -> Uuid {
@@ -106,7 +107,7 @@ async fn measure(
     sqlx::query(sql!("VACUUM (ANALYZE) runtime_upgrade_campaigns, runtime_upgrade_items, sandboxes, sandbox_observed_states, node_status_snapshots")).execute(pool).await?;
 
     let (k8s, pl) = (SubstrateKind::Kubernetes, PAGE_LIMIT as usize);
-    let Cursors(rid, r_wrap, r_rej, _, r_st_tgt, r_sp_tgt, ref r_sp_ids) = fx.4;
+    let Cursors(rid, r_wrap, r_rej, _, r_st_tgt, r_sp_tgt, ref r_sp_ids) = fx.5;
     let s0 = stopped_pending_target_sandboxes(pool, rid, k8s, &[], None, PAGE_LIMIT).await?;
     let s0_ok = s0.gate_open && s0.items.is_empty();
     assert_eq!((s0_ok, s0.probed, s0.last_probed), (true, pl, Some(r_rej)));
@@ -138,12 +139,12 @@ async fn measure(
         let after = lease_items_after(&db, cid, &mut c, LEASE, PAGE_LIMIT).await?;
         assert_eq!(after.len(), pl);
     }
-    for sbx in [&fx.4, &fx.5] {
+    for sbx in [&fx.5, &fx.6] {
         let mut cur = Some(sbx.2);
         let got = lease_items_after(&db, sbx.0, &mut cur, LEASE, PAGE_LIMIT).await?;
         assert!(got.is_empty() && cur == Some(sbx.3));
     }
-    for cid in [fx.3.0, fx.5.0] {
+    for cid in [fx.3.0, fx.4.0, fx.6.0] {
         assert_eq!(lease_items(&db, cid, LEASE, PAGE_LIMIT).await?.len(), 1);
     }
     Ok(out)
@@ -184,10 +185,12 @@ async fn explain_slice(
             "{lbl} ({mode}):{tree}"
         );
         if *can {
-            assert!(
-                uses_ordered_started_canary_index(&tree),
-                "{lbl} ({mode}):{tree}"
-            );
+            let ok_idx = if lbl.starts_with("templates canary") {
+                tree.contains("idx_runtime_upgrade_items_started_canary")
+            } else {
+                uses_ordered_started_canary_index(&tree)
+            };
+            assert!(ok_idx, "{lbl} ({mode}):{tree}");
         }
         let ok = rows > 0.0 && rows <= *max_r && (!*can || rep <= MAX_CANARY_REP);
         assert!(ok, "{lbl} ({mode}): rows={rows}/{max_r} rep={rep}:{tree}");
@@ -215,7 +218,8 @@ fn join_csv(parts: &[&str]) -> String {
 
 fn cases(fx: &Fixture) -> Vec<Case> {
     let lim = i64::from(PAGE_LIMIT);
-    let ((rt_id, rt_c), (ct_id, ct_c), rs, cs) = (fx.2, fx.3, &fx.4, &fx.5);
+    let ((rt_id, rt_c), (ct_id, ct_c), (ct_tpl_id, ct_tpl_c), rs, cs) =
+        (fx.2, fx.3, fx.4, &fx.5, &fx.6);
     let (p, inf) = (ItemPhase::Pending.as_str(), ItemPhase::InFlight.as_str());
     let (u_p, h_p) = (UNSTARTED_PREFIX, STARTED_HOLD_PREFIX);
     let bt = "text, text, text, text, text, text[], text, text, text[]";
@@ -255,6 +259,7 @@ fn cases(fx: &Fixture) -> Vec<Case> {
         (r5, &*nbr_t, nbr_f, nbr_a),
         (r5, "", NODELESS_CANARY_FIRST, NODELESS_CANARY_AFTER),
         (r5, &*nbr_t, nbc_f, nbc_a),
+        (r5, "", TEMPLATES_CANARY_FIRST, TEMPLATES_CANARY_AFTER),
         (tt, tg_tl, spt, spt),
         (tt, tg_tl, spt, spt),
     ];
@@ -262,15 +267,17 @@ fn cases(fx: &Fixture) -> Vec<Case> {
     let a1 = format!("'{}', '{p}', {lim}, '{inf}', 32", rs.0.0);
     let a2 = format!("'{}', '{p}', {lim}, '{inf}', 1", ct_id.0);
     let a3 = format!("'{}', '{p}', {lim}, '{inf}', 1", cs.0.0);
-    let a4 = t_pfx("ARRAY['stopped','started','paused']");
-    let a5 = t_pfx("ARRAY['stopped']");
+    let a4 = format!("'{}', '{p}', {lim}, '{inf}', 1", ct_tpl_id.0);
+    let a5 = t_pfx("ARRAY['stopped','started','paused']");
+    let a6 = t_pfx("ARRAY['stopped']");
     let arg_f = [
         (&a0, "", false, MAX_BOUNDED_ROWS),
         (&a1, &*nbr_tl, false, MAX_BOUNDED_ROWS),
         (&a2, "", true, MAX_BOUNDED_ROWS),
         (&a3, &*nbr_tl, true, MAX_BOUNDED_ROWS),
-        (&a4, &*st_tl, false, MAX_TARGET_ROWS),
-        (&a5, &*sp_tl, false, MAX_TARGET_ROWS),
+        (&a4, "", true, MAX_BOUNDED_ROWS),
+        (&a5, &*st_tl, false, MAX_TARGET_ROWS),
+        (&a6, &*sp_tl, false, MAX_TARGET_ROWS),
     ];
     let specs = [
         ("nodeless rolling first page", 0, None),
@@ -283,18 +290,20 @@ fn cases(fx: &Fixture) -> Vec<Case> {
         ("node-bound canary first page", 3, None),
         ("node-bound canary wrap-around cursor", 3, Some(cs.1)),
         ("node-bound canary unready cursor", 3, Some(cs.2)),
-        ("started_pending_target first page", 4, None),
-        ("started_pending_target rejected prefix", 4, Some(rs.2)),
-        ("started_pending_target target tail", 4, Some(rs.4)),
-        ("stopped_pending_target first page", 5, None),
-        ("stopped_pending_target target tail", 5, Some(rs.5)),
+        ("templates canary first page", 4, None),
+        ("templates canary wrap-around cursor", 4, Some(ct_tpl_c)),
+        ("started_pending_target first page", 5, None),
+        ("started_pending_target rejected prefix", 5, Some(rs.2)),
+        ("started_pending_target target tail", 5, Some(rs.4)),
+        ("stopped_pending_target first page", 6, None),
+        ("stopped_pending_target target tail", 6, Some(rs.5)),
     ];
     specs
         .into_iter()
         .map(|(lbl, fi, cur)| {
-            let is_tgt = fi >= 4;
+            let is_tgt = fi >= 5;
             let pid = if is_tgt {
-                8
+                10
             } else {
                 fi * 2 + usize::from(cur.is_some())
             };
@@ -342,12 +351,14 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     sqlx::query(sql!("SET LOCAL session_replication_role = 'replica'"))
         .execute(&mut *tx)
         .await?;
-    let rt = mk_cmp(&mut *tx, (1, 2), Tpl, Rolling).await?;
-    let ct = mk_cmp(&mut *tx, (3, 4), Tpl, Canary).await?;
+    let rt = mk_cmp(&mut *tx, (1, 2), Mem, Rolling).await?;
+    let ct = mk_cmp(&mut *tx, (3, 4), Mem, Canary).await?;
+    let ct_tpl = mk_cmp(&mut *tx, (6, 7), Tpl, Canary).await?;
     let rs = mk_cmp(&mut *tx, (1, 2), Fr, Rolling).await?;
     let cs = mk_cmp(&mut *tx, (5, 2), Fr, Canary).await?;
-    let r_tpl = seed_tpl(&mut tx, rt, 1, "done").await?;
-    let c_tpl = seed_tpl(&mut tx, ct, 2, "skipped").await?;
+    let r_mem = seed_nodeless(&mut tx, rt, SubjectKind::Sandbox, 1, "done").await?;
+    let c_mem = seed_nodeless(&mut tx, ct, SubjectKind::Sandbox, 2, "skipped").await?;
+    let c_tpl = seed_nodeless(&mut tx, ct_tpl, SubjectKind::TemplateRelease, 5, "skipped").await?;
     let r_sbx = seed_sbx(&mut tx, rs, (w, u, 3, 1, 2, true)).await?;
     let c_sbx = seed_sbx(&mut tx, cs, (w, u, 4, 5, 2, false)).await?;
     let wu = w.as_uuid();
@@ -360,7 +371,8 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     Ok(Fixture(
         env(2).to_string(),
         (w, u),
-        r_tpl,
+        r_mem,
+        c_mem,
         c_tpl,
         r_sbx,
         c_sbx,
@@ -376,17 +388,32 @@ async fn grow(pool: &PgPool, fx: &Fixture) -> TestResult {
     sqlx::query(sql!("SET LOCAL session_replication_role = 'replica'"))
         .execute(&mut *tx)
         .await?;
-    for (cid, g, h, p0, np) in [
-        (fx.2.0, 1u8, "done", 0, add_p),
-        (fx.3.0, 2u8, "skipped", can_p0, can_add_p),
+    for (cid, sk, g, h, p0, np) in [
+        (fx.2.0, SubjectKind::Sandbox, 1u8, "done", 0, add_p),
+        (
+            fx.3.0,
+            SubjectKind::Sandbox,
+            2u8,
+            "skipped",
+            can_p0,
+            can_add_p,
+        ),
+        (
+            fx.4.0,
+            SubjectKind::TemplateRelease,
+            5u8,
+            "skipped",
+            can_p0,
+            can_add_p,
+        ),
     ] {
         let mut ids: Vec<_> = (0..add_d).map(|s| uid(g, 0, done0 + s)).collect();
         ids.extend((0..np).map(|s| uid(g, 2, p0 + s)));
-        ins_items(&mut tx, cid, SubjectKind::TemplateRelease, &ids, add_d, h).await?;
+        ins_items(&mut tx, cid, sk, &ids, add_d, h).await?;
     }
     let mut r_ids: Vec<_> = (0..add_d).map(|s| uid(3, 0, done0 + s)).collect();
     r_ids.extend((0..add_p).map(|s| uid(3, 2, s)));
-    ins(&mut tx, fx.4.0.0, &r_ids, |i| {
+    ins(&mut tx, fx.5.0.0, &r_ids, |i| {
         if i < add_d {
             Row(wu, "started", 2, "done", None)
         } else {
@@ -398,7 +425,7 @@ async fn grow(pool: &PgPool, fx: &Fixture) -> TestResult {
     c_ids.extend((0..can_add_p).map(|s| uid(4, 2, can_p0 + s)));
     ins_items(
         &mut tx,
-        fx.5.0,
+        fx.6.0,
         SubjectKind::Sandbox,
         &c_ids,
         add_d,
@@ -418,13 +445,19 @@ fn band_ids(g: u8) -> (Vec<Uuid>, usize, usize) {
     (ids, done, ITEMS - done)
 }
 
-async fn seed_tpl(c: &mut PgConnection, id: CampaignId, g: u8, h: &str) -> TestResult<Pair> {
+async fn seed_nodeless(
+    c: &mut PgConnection,
+    id: CampaignId,
+    sk: SubjectKind,
+    g: u8,
+    h: &str,
+) -> TestResult<Pair> {
     let (mut ids, done, pend_n) = band_ids(g);
     let wrap = ids[ITEMS - 3];
     if h == "skipped" {
         ids.extend((0..(CANARY_UNTOUCHED_SMALL - pend_n)).map(|s| uid(g, 2, s)));
     }
-    ins_items(c, id, SubjectKind::TemplateRelease, &ids, done, h).await?;
+    ins_items(c, id, sk, &ids, done, h).await?;
     Ok((id, wrap))
 }
 
