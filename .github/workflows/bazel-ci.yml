@@ -50,6 +50,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_cache_check
           )
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
+            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
             --build_event_json_file=bazel-profiles/windows-bep.json \

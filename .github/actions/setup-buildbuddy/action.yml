@@ -37,7 +37,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        python3 "${{ github.action_path }}/populate_bcr_cache.py" \
+        timeout 30 python3 "${{ github.action_path }}/populate_bcr_cache.py" \
           "${{ github.workspace }}/MODULE.bazel.lock" \
           "${{ runner.temp }}/bazel-bcr-cache"
     - if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && steps.bcr-cache-populate.outcome == 'success' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
