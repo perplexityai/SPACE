@@ -59,11 +59,11 @@
 //!   sandboxes. The API-driven `finish_suspended_execution` does not bump
 //!   it either.
 //! - Artifact identity columns (`current_local_artifact_*`) are preserved.
-//!   A leaked execution does not imply a stale pin: an operator may have
-//!   chosen that artifact even if another capture now ranks higher. If the
-//!   exact pin lacks a current durable suspend backup, retirement rolls
-//!   back rather than changing what wake loads or retention protects.
-//!   A markerless row stays markerless.
+//!   A pin can select a capture that no longer ranks first. Retirement
+//!   requires a current durable full suspend backup of that exact artifact
+//!   with the retiring execution's generation. The reaper never resolves
+//!   an ambiguous or prior-cycle pin: it leaves the pin unchanged and may
+//!   defer retirement indefinitely. A markerless row stays markerless.
 //!
 //! Pods confirmed **missing** (the reflector cache misses and a direct
 //! apiserver read returns NotFound) are acted on. A terminal `Succeeded`
@@ -74,8 +74,9 @@
 //! — `Failed`, terminating, `Pending`, or `Running` — are skipped.
 //!
 //! Ships default-disabled (`SPACE_SUSPENDED_EXECUTION_REAPER_ENABLED`)
-//! and, when enabled, runs in dry-run so each environment gets
-//! observability (events, metrics, logs) before any writes happen.
+//! and defaults to dry-run when enabled. Dry-run reports candidates that
+//! pass the scan and pod checks, not guaranteed retirements. It skips the
+//! transaction, so even without a race a pin can block live retirement.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -488,7 +489,9 @@ pub struct TickReport {
     pub terminal_deleted: u32,
     pub terminal_cleanup_skipped: u32,
     pub terminal_cleanup_skip_reasons: TerminalPodCleanupSkipCounts,
+    /// Live transactions refused by the freshness or exact-pin check.
     pub snapshot_not_current: u32,
+    /// Committed retirements in live mode; scan and pod matches in dry-run.
     pub retired: u32,
     pub raced: u32,
 }
