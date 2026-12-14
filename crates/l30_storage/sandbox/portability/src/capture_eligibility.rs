@@ -926,6 +926,10 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
     let no_newer = no_newer_full_capture(sandbox_alias, snapshot_alias);
     let (rank, tie_rank) = (capture_rank(snapshot_alias), capture_rank("capture_tie"));
     let tie_captured = capture_registered_at("capture_tie");
+    // A tie registered with this capture, so no earlier than the lifecycle
+    // change this capture must follow, and was taken no earlier than it
+    // registered. The `timestamp` bound skips older rows before their
+    // registration is computed; it changes no result.
     format!(
         "({snapshot_alias}.type = 'full' AND {snapshot_alias}.state = 'ready' \
           AND {snapshot_alias}.local_artifact_id IS NOT NULL \
@@ -946,6 +950,7 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
                 AND capture_tie.type = 'full' \
                 AND COALESCE(capture_tie.artifact_origin, '{suspend}') = '{suspend}' \
                 AND capture_tie.local_artifact_id IS DISTINCT FROM {snapshot_alias}.local_artifact_id \
+                AND capture_tie.timestamp >= {sandbox_alias}.lifecycle_changed_at \
                 AND {tie_captured} = {captured} \
                 AND {tie_rank} IS NOT DISTINCT FROM {rank}))"
     )
@@ -1002,6 +1007,7 @@ pub fn newest_suspend_capture_current(sandbox_alias: &str) -> String {
 fn newest_suspend_capture_published(sandbox_alias: &str) -> String {
     let suspend = ArtifactOrigin::Suspend.as_str();
     let (captured, other_captured) = (capture_registered_at("sn"), capture_registered_at("sn2"));
+    let floor = suspend_capture_activity_floor(sandbox_alias);
     let selection_guard = format!(
         "AND NOT EXISTS (\
              SELECT 1 FROM snapshots sn2 \
@@ -1009,6 +1015,7 @@ fn newest_suspend_capture_published(sandbox_alias: &str) -> String {
              WHERE sn2.sandbox_id = {sandbox_alias}.id AND ssl2.orphaned_at IS NULL \
                AND sn2.type = 'full' AND sn2.state = 'ready' \
                AND sn2.artifact_origin IS NOT NULL AND sn2.artifact_origin <> '{suspend}' \
+               AND sn2.timestamp >= {floor} \
                AND {other_captured} >= {captured})"
     );
     newest_suspend_capture_current_with_guards(sandbox_alias, "", &selection_guard, &captured)
@@ -1037,6 +1044,7 @@ fn newest_suspend_capture_current_from_active_node(sandbox_alias: &str) -> Strin
     );
     let (captured, tie_captured) = (capture_registered_at("sn"), capture_registered_at("sn2"));
     let (rank, tie_rank) = (capture_rank("sn"), capture_rank("sn2"));
+    let floor = suspend_capture_activity_floor(sandbox_alias);
     let selection_guard = format!(
         "AND {no_newer} AND NOT EXISTS (\
              SELECT 1 FROM snapshots sn2 JOIN snapshot_storage_locations ssl2 ON ssl2.snapshot_id = sn2.id \
@@ -1044,6 +1052,7 @@ fn newest_suspend_capture_current_from_active_node(sandbox_alias: &str) -> Strin
                AND sn2.type = 'full' AND sn2.state = 'ready' AND sn2.id <> sn.id \
                AND COALESCE(sn2.artifact_origin, '{suspend}') = '{suspend}' \
                AND (sn.local_artifact_id IS NULL OR sn2.local_artifact_id IS DISTINCT FROM sn.local_artifact_id) \
+               AND sn2.timestamp >= {floor} \
                AND {tie_captured} = {captured} AND {tie_rank} IS NOT DISTINCT FROM {rank})"
     );
     let newest = newest_suspend_capture_current_with_guards(
@@ -1063,15 +1072,31 @@ fn newest_suspend_capture_current_with_guards(
 ) -> String {
     let suspend = ArtifactOrigin::Suspend.as_str();
     let outranked = full_snapshot_outranked_by_generation(sandbox_alias, "sn");
+    let floor = suspend_capture_activity_floor(sandbox_alias);
     format!(
         "EXISTS (SELECT 1 FROM snapshots sn JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id \
                  WHERE sn.sandbox_id = {sandbox_alias}.id AND ssl.orphaned_at IS NULL \
                    AND sn.type = 'full' AND sn.state = 'ready' \
                    AND (sn.artifact_origin IS NULL OR sn.artifact_origin = '{suspend}') \
-                   AND {registered_at} >= GREATEST({sandbox_alias}.lifecycle_changed_at, \
-                           COALESCE({sandbox_alias}.last_command_at, {sandbox_alias}.lifecycle_changed_at), \
-                           COALESCE({sandbox_alias}.last_access_at, {sandbox_alias}.lifecycle_changed_at)) \
+                   AND sn.timestamp >= {floor} \
+                   AND {registered_at} >= {floor} \
                    AND NOT {outranked} {source_guard} {selection_guard})"
+    )
+}
+
+/// The latest of `sandbox_alias`'s lifecycle change, last command, and last
+/// access: [`newest_suspend_capture_current_with_guards`]'s floor for a
+/// capture's registration. A capture registers no later than any of its
+/// backups ([`capture_registered_at`] is a `MIN` that includes the row), so a
+/// row, or a tie of a row, that registered at or after the floor was also
+/// taken at or after it. Comparing `timestamp` to the floor first lets the
+/// scan skip a long history's older rows without computing each one's
+/// registration, which reads every backup of the sandbox.
+fn suspend_capture_activity_floor(sandbox_alias: &str) -> String {
+    format!(
+        "GREATEST({sandbox_alias}.lifecycle_changed_at, \
+                  COALESCE({sandbox_alias}.last_command_at, {sandbox_alias}.lifecycle_changed_at), \
+                  COALESCE({sandbox_alias}.last_access_at, {sandbox_alias}.lifecycle_changed_at))"
     )
 }
 
