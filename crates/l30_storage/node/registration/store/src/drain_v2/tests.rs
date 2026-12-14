@@ -557,7 +557,10 @@ async fn terminated_is_recorded_once_on_the_asked_instance() -> TestDbResult<()>
         replaced.terminated_observed_instance.as_deref(),
         Some("i-0000000c")
     );
-    assert_eq!(listed().await?.0, replaced.terminated_observed_at);
+    assert_eq!(
+        listed().await?,
+        (replaced.terminated_observed_at, Some("i-0000000c".into()))
+    );
 
     // A record without an instance, written before the key existed, counts
     // as it always did, and a new record keeps its time.
