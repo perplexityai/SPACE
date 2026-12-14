@@ -22,6 +22,9 @@ pub(super) const ORPHAN_INVENTORY_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a call waits before asking a busy orphan inventory again.
 const ORPHAN_INVENTORY_BUSY_RETRY: Duration = Duration::from_millis(200);
 
+const UNRECORDED_SNAPSHOTS: &str =
+    "its cache holds user snapshots missing from the artifact registry";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InventoryMode {
     Live,
@@ -299,8 +302,9 @@ impl SandboxManagerService {
     /// blocking thread, in the caller's span, since no await interrupts the
     /// read's SQLite scans and file reads: the call's timeout answers without
     /// waiting for them. Cancellation is cooperative: the confirm asks
-    /// before each lock and inside the read ([`Self::read_plan_reads_while`]),
-    /// and once given up it drops its locks and stops. A confirm whose caller
+    /// before each lock and snapshot listing, and inside the read
+    /// ([`Self::read_plan_reads_while`]). Once given up it drops its locks
+    /// and stops. A confirm whose caller
     /// has gone before it starts takes no lock and starts no read; one under
     /// way keeps its locks past the call by at most the one step in progress:
     /// the wait for the database connection and the scans, one upload job's
@@ -326,7 +330,7 @@ impl SandboxManagerService {
         let _abandon_on_drop = abandoned.clone().drop_guard();
         let span = tracing::Span::current();
         let service = self.clone();
-        let (first, seal, work) = tokio::task::spawn_blocking(move || {
+        let (first, seal, work, unrecorded) = tokio::task::spawn_blocking(move || {
             let _span = span.entered();
             let wanted = || !abandoned.is_cancelled();
             let gone = || Status::cancelled("the drain preview's caller has gone");
@@ -349,6 +353,20 @@ impl SandboxManagerService {
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // The orphan walk accounts for a tracked cache directory by its
+            // sandbox id, not for snapshots written before publication failed.
+            let mut unrecorded = Vec::new();
+            for row in &first.rows {
+                if !wanted() {
+                    return Err(gone());
+                }
+                let names = service
+                    .unrecorded_snapshot_names(&row.sandbox_id)
+                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?;
+                if !names.is_empty() {
+                    unrecorded.push(row.sandbox_id.clone());
+                }
+            }
             let again = service
                 .read_plan_reads_while(wanted)
                 .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
@@ -368,7 +386,7 @@ impl SandboxManagerService {
             }
             service.refuse_preview_while_sealed()?;
             drop(guards);
-            Ok((first, seal, work))
+            Ok((first, seal, work, unrecorded))
         })
         .await
         .map_err(|error| {
@@ -393,6 +411,9 @@ impl SandboxManagerService {
             .collect();
         let reads = first.with_work(work);
         let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
+        for id in unrecorded {
+            plan.recheck(&id, UNRECORDED_SNAPSHOTS);
+        }
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
             findings,
@@ -606,9 +627,9 @@ impl SandboxManagerService {
     /// call never waits on a writer while holding what it waits for. A busy
     /// lock leaves its row pending. With the locks held the rows are read
     /// again, and a row whose own record, artifacts without a durable copy or
-    /// pending backups changed since the plan's read is left pending too; the
-    /// next call plans both again. The locks are dropped before the plan's
-    /// work starts.
+    /// pending backups changed since the plan's read is left pending too.
+    /// Even unchanged rows must account for their user snapshots on disk.
+    /// The locks are dropped before the plan's work starts.
     ///
     /// The locks, the second read and its comparisons run together on a
     /// blocking thread, in the caller's span, since no await interrupts the
@@ -737,6 +758,12 @@ impl SandboxManagerService {
                 && again.inputs.pending_backups.get(id) == pending_backups.get(id);
             if !unchanged {
                 rechecks.push(recheck(row, "its row changed while the drain read it"));
+                continue;
+            }
+            match self.unrecorded_snapshot_names(id) {
+                Ok(names) if names.is_empty() => {}
+                Ok(_) => rechecks.push(recheck(row, UNRECORDED_SNAPSHOTS)),
+                Err(status) => rechecks.push(recheck(row, status.message())),
             }
         }
         drop(guards);
@@ -951,6 +978,7 @@ impl SandboxManagerService {
             .map(|row| DrainRow {
                 sandbox_id: row.id.clone(),
                 lifecycle: row.state,
+                erase_safety: row.erase_safety(),
                 pool_member: row.pool_template.is_some(),
                 pin: row
                     .current_local_artifact_id
