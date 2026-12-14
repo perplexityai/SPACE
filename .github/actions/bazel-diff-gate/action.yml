@@ -72,6 +72,7 @@ runs:
         GATE_GROUPS: ${{ inputs.groups }}
         EXTRA_FAIL_OPEN_PATHS: ${{ inputs.extra-fail-open-paths }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: bash "${GITHUB_ACTION_PATH}/precheck.sh"
 
     - name: Restore cached bazel-diff base hashes
