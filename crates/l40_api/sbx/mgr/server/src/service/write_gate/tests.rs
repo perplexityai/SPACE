@@ -60,7 +60,13 @@ fn every_ask() -> impl Iterator<Item = Asked> {
     locked()
         .map(Asked::Locked)
         .chain(locked().map(Asked::Publication))
-        .chain([UnlockedWriter::IdleStop, UnlockedWriter::UpgradeStage].map(Asked::Unlocked))
+        .chain(
+            [
+                UnlockedWriter::IdleStop,
+                UnlockedWriter::FirstMaterialization,
+            ]
+            .map(Asked::Unlocked),
+        )
         .chain(DrainCompatible::ALL.map(Asked::DrainCompatible))
         .chain(ActivationAdmissionKind::ALL.map(Asked::ActivationLock))
         .chain(ActivationAdmissionKind::ALL.map(Asked::Activation))
@@ -69,13 +75,12 @@ fn every_ask() -> impl Iterator<Item = Asked> {
 /// The contract each class keeps, as the gate's and the seal's docs state it,
 /// on a node known sealed: a producer for a sandbox without a VM is refused;
 /// a runtime upgrade's fence is refused for a sandbox that has no VM and
-/// isn't stopped; the idle auto-stop and an upgrade's stage are refused
+/// isn't stopped; the idle auto-stop and first materializations are refused
 /// whatever the row, which they don't read; a rule that reads a row it
 /// can't read refuses as retryable, without the sealed marker. An unknown
-/// seal admits every writer. An activation's lock and a drain-compatible
-/// writer are always admitted, and an activation's check refuses while
-/// sealed or unknown. Producers, the auto-stop and the stage are counted in
-/// flight.
+/// seal refuses every seal-dependent admission as retryable. An activation's
+/// lock and a drain-compatible writer are always admitted. Producers, the
+/// auto-stop and first materializations are counted in flight.
 fn contract(asked: Asked, seal: Seal, row: Row) -> Answer {
     let sealed = matches!(seal, Seal::Sealed);
     let refused = Answer::Refused(
@@ -88,6 +93,11 @@ fn contract(asked: Asked, seal: Seal, row: Row) -> Answer {
         Row::Unreadable => Err(()),
     };
     match asked {
+        Asked::DrainCompatible(_) | Asked::ActivationLock(_) => Answer::Admitted { counted: false },
+        _ if matches!(seal, Seal::Unknown) => Answer::Refused(
+            tonic::Code::Unavailable,
+            Some(ACTIVATION_SEAL_UNREADABLE_MARKER),
+        ),
         Asked::Locked(writer) | Asked::Publication(writer) if sealed => {
             let (admitted, counted) = match writer {
                 LockedWriter::Producer(_) => {
@@ -113,15 +123,8 @@ fn contract(asked: Asked, seal: Seal, row: Row) -> Answer {
         },
         Asked::Unlocked(_) if sealed => refused,
         Asked::Unlocked(_) => Answer::Admitted { counted: true },
-        Asked::DrainCompatible(_) | Asked::ActivationLock(_) => Answer::Admitted { counted: false },
-        Asked::Activation(_) => match seal {
-            Seal::NeverSealed | Seal::Cancelled => Answer::Admitted { counted: false },
-            Seal::Sealed => refused,
-            Seal::Unknown => Answer::Refused(
-                tonic::Code::Unavailable,
-                Some(ACTIVATION_SEAL_UNREADABLE_MARKER),
-            ),
-        },
+        Asked::Activation(_) if sealed => refused,
+        Asked::Activation(_) => Answer::Admitted { counted: false },
     }
 }
 

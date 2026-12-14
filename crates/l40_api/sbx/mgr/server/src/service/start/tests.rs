@@ -260,13 +260,27 @@ fn restore_artifact_as_new_rejects_uri_source_mismatch_at_request_boundary() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
-#[test]
-fn restoring_artifact_as_new_rematerializes_without_using_suspend_recovery() {
-    assert_eq!(
-        interrupted_restore_action("", SandboxState::Restoring, None, true),
-        InterruptedRestoreAction::RematerializeArtifact,
-    );
+/// A retry of an adopted artifact must still reach staging under the seal.
+/// Hold the staging lock so no transfer starts.
+#[tokio::test]
+async fn restoring_artifact_as_new_rematerializes_even_when_sealed() {
+    let mut request = restore_artifact_as_new_request();
+    let id = request.sandbox_id.clone();
+    let conn = crate::db::test_conn();
+    crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Restoring);
+    let service = SandboxManagerService::for_test(conn);
+    request.route_identity.as_mut().unwrap().current_node_id =
+        Some(service.local_node_id.unwrap().to_string());
+    service.activation_seal.seal(&service.db, 7).unwrap();
+    let staging = service.auto_lifecycle.staging_lock(&id);
+    let _held = staging.lock().await;
+    let before = Arc::strong_count(&staging);
+    let mut retry = Box::pin(service.start_sandbox(request, false));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    assert!(Arc::strong_count(&staging) > before, "retry waits to stage");
+    service.activation_seal.assert_quiesced();
 }
+
 fn write_cache_file(cache_dir: &std::path::Path, sandbox_id: &str, relative_path: &str) {
     let path = cache_dir.join(sandbox_id).join(relative_path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

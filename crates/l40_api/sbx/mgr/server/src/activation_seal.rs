@@ -14,13 +14,12 @@
 //! no database for it.
 //!
 //! The seal is in one of three states: unsealed, sealed under a generation, or
-//! unknown, when the startup read failed. Unknown is not unsealed for an
-//! activation: it refuses every VM activation with a retryable `Unavailable`
-//! ([`ACTIVATION_SEAL_UNREADABLE_MARKER`]), since the row it couldn't read may
-//! say sealed. Every other writer is admitted while it is unknown, as on a
-//! node never sealed. [`ActivationSeal::recover`] reads the row again in the
-//! background with a short bounded backoff, off the async runtime and without
-//! the state lock, so activations are refused, not blocked, meanwhile. It
+//! unknown, when the startup read failed. The unread row may seal a node
+//! already reported drained, so VM activations and seal-dependent writers
+//! get a retryable `Unavailable` ([`ACTIVATION_SEAL_UNREADABLE_MARKER`]).
+//! Drain-compatible work can still finish. [`ActivationSeal::recover`] retries
+//! the read with bounded backoff, off the async runtime and without the
+//! state lock, so admissions are refused, not blocked, meanwhile. It
 //! then publishes what it read under the state lock, only while the seal is
 //! still unknown: a seal or cancel that read the row in between wins. While
 //! it still can't read, it logs a warning every [`UNREADABLE_WARN_INTERVAL`]
@@ -33,8 +32,8 @@
 //! admission against every seal: one is admitted and registered entirely
 //! before a seal lands, and counts as in flight, or is refused. A drain
 //! reports both as pending: a producer admitted before the seal may not have
-//! written what it leaves when a drain's pass reads the node, and a runtime
-//! upgrade's stage has no row for the drain to find until it adopts one.
+//! written what it leaves when a drain's pass reads the node, and a first
+//! materialization has no row for the drain to find until it adopts one.
 //!
 //! Generations only move forward, and one drain seals the node at a time.
 //! Sealed under a generation, the node refuses a seal under any other, and a
@@ -45,11 +44,10 @@
 //!
 //! A refusal of sealed work is a [`SealRefusal`], which names what it
 //! refused: an activation, a runtime upgrade, or another writer. Its status
-//! carries [`ACTIVATIONS_SEALED_MARKER`], or, for an activation while the
-//! seal is unknown, [`ACTIVATION_SEAL_UNREADABLE_MARKER`]; the marker's
-//! contract says what a caller does with each. A writer whose rule needs the
-//! sandbox's row, on a node known sealed, is refused as retryable, with
-//! neither marker, while that row can't be read.
+//! carries [`ACTIVATIONS_SEALED_MARKER`], or, while the seal is unknown,
+//! [`ACTIVATION_SEAL_UNREADABLE_MARKER`]. A writer whose rule needs the
+//! sandbox's row on a known sealed node is refused as retryable, with neither
+//! marker, while that row can't be read.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,8 +71,8 @@ use crate::service::write_gate::GateKey;
 pub(crate) use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 
 /// The marker in the `Unavailable` status a node whose seal row couldn't be
-/// read refuses a VM activation with. The background read clears it within
-/// seconds once the row reads, so a caller may retry.
+/// read refuses a VM activation or seal-dependent writer with. The background
+/// read clears it within seconds once the row reads, so a caller may retry.
 pub(crate) const ACTIVATION_SEAL_UNREADABLE_MARKER: &str = "activation seal unreadable; retrying";
 
 /// Why the seal refused a VM activation or a node-local writer of
@@ -105,8 +103,18 @@ pub(crate) enum SealRefusal {
         activation: &'static str,
         sandbox_id: String,
     },
-    /// A runtime upgrade's stage or fence, `step` naming which, of a sandbox
-    /// that has no VM on a node sealed under `generation` and isn't stopped:
+    /// A writer whose rule depends on the unreadable seal, not an unreadable
+    /// sandbox row. Retry once the seal is known.
+    #[error(
+        "{}; refusing the {work} of sandbox {sandbox_id}",
+        ACTIVATION_SEAL_UNREADABLE_MARKER
+    )]
+    WriterUnreadable {
+        work: &'static str,
+        sandbox_id: String,
+    },
+    /// A runtime upgrade's fence of a sandbox that has no VM on a node
+    /// sealed under `generation` and isn't stopped:
     /// like an activation, it lands on another node once the drain has made
     /// the sandbox durable.
     #[error(
@@ -151,9 +159,9 @@ impl From<SealRefusal> for Status {
     fn from(refusal: SealRefusal) -> Self {
         let message = refusal.to_string();
         match refusal {
-            SealRefusal::ActivationUnreadable { .. } | SealRefusal::RowUnreadable { .. } => {
-                Status::unavailable(message)
-            }
+            SealRefusal::ActivationUnreadable { .. }
+            | SealRefusal::WriterUnreadable { .. }
+            | SealRefusal::RowUnreadable { .. } => Status::unavailable(message),
             SealRefusal::Activation { .. }
             | SealRefusal::RuntimeUpgrade { .. }
             | SealRefusal::Writer { .. } => Status::failed_precondition(message),
