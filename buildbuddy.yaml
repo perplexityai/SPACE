@@ -78,20 +78,17 @@ actions:
       - run: |
           set -euo pipefail
           # Mirror bazel-rust-static-ci.yml base-aware archcheck on PR and merge-queue runs.
+          # Use merge-base against origin/<default-branch> rather than parent order: BuildBuddy's
+          # merge_with_base merges origin/main into the PR branch (making main parent 2), while
+          # merge-queue commits have origin/main as an ancestor.
           head_sha="$(git rev-parse HEAD)"
-          base=""
-          read -r p1 p2 extra < <(git show -s --format=%P HEAD)
-          if [[ -n "${p1}" && -n "${p2}" && -z "${extra}" ]]; then
-            # BuildBuddy merge_with_base: true produces a 2-parent merge (base ^1, PR head ^2).
-            base="${p1}"
-          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
-            mb="$(git merge-base origin/main HEAD)"
-            if [[ "${mb}" != "${head_sha}" ]]; then
-              base="${mb}"
-            fi
+          base_ref="origin/${GIT_REPO_DEFAULT_BRANCH:-main}"
+          if ! git rev-parse --verify "${base_ref}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "${GIT_REPO_DEFAULT_BRANCH:-main}"
           fi
-          if [[ -z "${base}" ]]; then
-            echo "archcheck: HEAD is on main; skipping base-aware PR comparison."
+          base="$(git merge-base "${base_ref}" HEAD)"
+          if [[ "${base}" == "${head_sha}" ]]; then
+            echo "archcheck: HEAD is on ${base_ref}; skipping base-aware PR comparison."
             exit 0
           fi
 
