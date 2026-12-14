@@ -5,8 +5,9 @@
 //! three times against the same fixture, on an unsealed node, a sealed one
 //! and one whose seal row couldn't be read, and must answer the same each
 //! time without asking for activation admission, except the backup of a
-//! stopped sandbox, which publishes its disk first: a sealed node refuses
-//! that with its plain refusal. Node-manager is a fake that confirms cleanup,
+//! stopped sandbox, which publishes its disk first. A sealed node refuses
+//! that publication; an unreadable seal makes the refusal retryable.
+//! Node-manager is a fake that confirms cleanup,
 //! signals, pauses and the backup's disk snapshot, and the guest's snapshot
 //! preparation is stubbed. The fake's disk snapshot writes no file, so the
 //! backup stops at its upload's local-file check, under a snapshot name that
@@ -70,11 +71,19 @@ impl Teardown {
         }
     }
 
-    /// Whether a sealed node refuses the call with its plain refusal: the
-    /// backup publishes the stopped sandbox's disk first, an artifact
-    /// producer for a sandbox without a VM.
-    fn refused_while_sealed(self) -> bool {
-        matches!(self, Self::ArtifactBackup)
+    /// Only the backup of the current instance must publish a new disk.
+    fn publication_refusal(self, seal: Seal) -> Option<(tonic::Code, &'static str)> {
+        match (self, seal) {
+            (Self::ArtifactBackup, Seal::Sealed) => Some((
+                tonic::Code::FailedPrecondition,
+                crate::activation_seal::ACTIVATIONS_SEALED_MARKER,
+            )),
+            (Self::ArtifactBackup, Seal::Unknown) => Some((
+                tonic::Code::Unavailable,
+                crate::activation_seal::ACTIVATION_SEAL_UNREADABLE_MARKER,
+            )),
+            _ => None,
+        }
     }
 
     /// What each call answers on an unsealed node: an error's code and a
@@ -227,6 +236,9 @@ async fn run(
     tokio::time::timeout(Duration::from_secs(30), service.task_tracker.wait())
         .await
         .expect("service tasks stop within 30 seconds of shutdown");
+    if teardown.publication_refusal(seal).is_some() {
+        assert!(node_manager.calls().is_empty(), "{teardown:?} on {seal:?}");
+    }
     let requested_admission = !requested.lock().unwrap().is_empty();
     (answer, requested_admission)
 }
@@ -280,16 +292,15 @@ async fn teardown_and_durability_work_answers_the_same_on_a_sealed_or_unknown_no
                 message.contains(crate::activation_seal::ACTIVATIONS_SEALED_MARKER)
                     || message.contains(crate::activation_seal::ACTIVATION_SEAL_UNREADABLE_MARKER)
             });
-            let as_expected = if matches!(seal, Seal::Sealed) && teardown.refused_while_sealed() {
-                !answered.1
-                    && answered.0.as_ref().is_err_and(|(code, message)| {
-                        *code == tonic::Code::FailedPrecondition
-                            && message
-                                .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER)
-                    })
-            } else {
-                answered == unsealed && !answered.1 && !refused_by_seal
-            };
+            let as_expected =
+                if let Some((expected_code, marker)) = teardown.publication_refusal(seal) {
+                    !answered.1
+                        && answered.0.as_ref().is_err_and(|(code, message)| {
+                            *code == expected_code && message.starts_with(marker)
+                        })
+                } else {
+                    answered == unsealed && !answered.1 && !refused_by_seal
+                };
             if !as_expected {
                 mismatches.push(format!(
                     "{teardown:?}: unsealed answered {unsealed:?}, {seal:?} answered \
