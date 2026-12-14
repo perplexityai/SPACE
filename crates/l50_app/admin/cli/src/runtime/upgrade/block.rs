@@ -72,11 +72,18 @@ type BaselineHandle<'a> = (
     &'a UpgradeStateStore,
     Option<&'a super::state::StateFileLock>,
 );
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UnfinishedCampaignKind {
+    Templates,
+    #[serde(other)]
+    Other,
+}
 #[derive(Debug, Deserialize)]
 struct UnfinishedCampaign {
     id: Uuid,
-    kind: String,
-    from_environment_ref: String,
+    kind: UnfinishedCampaignKind,
+    from_environment_ref: EnvironmentReference,
 }
 #[derive(Debug, Deserialize)]
 struct UnfinishedCampaignPage {
@@ -113,7 +120,8 @@ fn evaluate_block_environments(
             let matching_campaigns: Vec<Uuid> = template_campaigns
                 .iter()
                 .filter(|c| {
-                    c.kind == "templates" && c.from_environment_ref == environment_ref.to_string()
+                    c.kind == UnfinishedCampaignKind::Templates
+                        && c.from_environment_ref == environment_ref
                 })
                 .map(|c| c.id)
                 .collect();

@@ -193,9 +193,21 @@ fn evaluate_population_watch(
         }
         s
     };
+    let mut missing_failures = Vec::new();
     let environments = environments
         .iter()
-        .map(|&env| check_bucket(env.to_string(), &population.counts_for(env), true))
+        .map(|&env| match population.entry(env) {
+            Some(entry) => check_bucket(env.to_string(), &entry.counts, true),
+            None => {
+                missing_failures.push(format!(
+                    "{env} is absent from /runtime-environments/population (unknown reference or not in cluster policy)"
+                ));
+                let mut s =
+                    summarize_watched_bucket(env.to_string(), &Counts::default(), until, true);
+                s.converged = false;
+                s
+            }
+        })
         .collect();
     let unattributed = [
         ("unbound", &population.unbound),
@@ -205,6 +217,7 @@ fn evaluate_population_watch(
     .into_iter()
     .map(|(l, c)| check_bucket(l.to_string(), c, include_unattributed))
     .collect();
+    gate_failures.splice(0..0, missing_failures);
     WatchPopulationReport {
         converged: gate_failures.is_empty(),
         dry_run,
@@ -256,6 +269,17 @@ impl AdminClient {
                     args.timeout
                 )));
             };
+            let missing: Vec<String> = environments
+                .iter()
+                .filter(|&&env| population.entry(env).is_none())
+                .map(ToString::to_string)
+                .collect();
+            if !missing.is_empty() {
+                return Err(CliError::Argument(format!(
+                    "watched environment(s) absent from /runtime-environments/population: {} (unknown reference or not in cluster policy)",
+                    missing.join(", ")
+                )));
+            }
             polls += 1;
             let report = evaluate_population_watch(
                 &environments,

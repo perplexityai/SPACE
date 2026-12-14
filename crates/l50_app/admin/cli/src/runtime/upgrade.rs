@@ -276,10 +276,14 @@ struct UpgradePopulation {
 }
 
 impl UpgradePopulation {
-    fn counts_for(&self, environment: EnvironmentReference) -> Counts {
+    fn entry(&self, environment: EnvironmentReference) -> Option<&UpgradeEnvironmentPopulation> {
         self.environments
             .iter()
             .find(|entry| entry.environment_ref == environment)
+    }
+
+    fn counts_for(&self, environment: EnvironmentReference) -> Counts {
+        self.entry(environment)
             .map(|entry| entry.counts.clone())
             .unwrap_or_default()
     }

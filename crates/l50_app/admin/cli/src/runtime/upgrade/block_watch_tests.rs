@@ -203,6 +203,9 @@ async fn watch_population_polling_and_timeouts() {
         let fin: Value = serde_json::from_str(&run_raw(&c, &wp("--poll-interval 1s --timeout 1s --json")).await.unwrap()).unwrap();
         assert!(fin["converged"] == true && fin["polls"] == 2);
         assert!(run_raw(&c, &wp("--until zero-runnable --include-unattributed --poll-interval 1s --timeout 5s")).await.unwrap().contains("CONVERGED"));
+        for extra in ["--timeout 1s", "--dry-run --json"] {
+            assert!(matches!(run_raw(&c, &format!("watch-population --environment {E1} {extra}")).await.unwrap_err(), CliError::Argument(ref m) if m.contains(E1)));
+        }
         polls.store(0, Ordering::SeqCst);
         let (ej, sum) = run_gate_raw(&c, &wp("--timeout 0s --json")).await;
         assert!(sum.contains("timed out") && ej["converged"] == false);
