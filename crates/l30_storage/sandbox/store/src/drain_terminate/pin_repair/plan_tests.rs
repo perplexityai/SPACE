@@ -77,7 +77,6 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     .bind(SubstrateKind::Kubernetes)
     .fetch_all(pool)
     .await?;
-    history(pool, &others, 4, Some(1)).await?;
     let seed = async |stride| -> TestResult<_> {
         let small = insert_sandbox(pool, "suspended", Some(node), None).await?;
         let large = insert_sandbox(pool, "suspended", Some(node), None).await?;
@@ -85,7 +84,16 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
         history(pool, &[large.as_uuid()], SMALL * SCALE, stride).await?;
         Ok([small, large])
     };
-    let (known, missing, mixed) = tokio::try_join!(seed(Some(1)), seed(None), seed(Some(2)))?;
+    // Seed the unrelated owners alongside the measured histories. Analyze
+    // only after all inserts finish so every plan sees the same population.
+    let (left, right) = others.split_at(others.len() / 2);
+    let (known, missing, mixed, (), ()) = tokio::try_join!(
+        seed(Some(1)),
+        seed(None),
+        seed(Some(2)),
+        history(pool, left, 4, Some(1)),
+        history(pool, right, 4, Some(1)),
+    )?;
     sqlx::query(sql!(
         "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes"
     ))
