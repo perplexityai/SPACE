@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	pb "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -107,5 +109,47 @@ func TestActivationConsumesCurrentPolicy(t *testing.T) {
 				t.Fatalf("activated with policy %ds, want %ds", client.runningSeconds, tc.wantSeconds)
 			}
 		})
+	}
+}
+
+// rateLimitedHealthConn refuses its first `refusals` health checks the way
+// sandbox-manager's UDS rate limiter does, then serves the capability.
+type rateLimitedHealthConn struct {
+	grpc.ClientConnInterface
+	refusals, calls int
+}
+
+func (c *rateLimitedHealthConn) Close() error { return nil }
+func (c *rateLimitedHealthConn) Invoke(_ context.Context, _ string, _, response any, opts ...grpc.CallOption) error {
+	c.calls++
+	if c.calls <= c.refusals {
+		for _, opt := range opts {
+			if option, ok := opt.(grpc.TrailerCallOption); ok {
+				*option.TrailerAddr = metadata.Pairs("x-space-retry-after-ms", "1")
+			}
+		}
+		return status.Error(codes.ResourceExhausted, "UDS gRPC request-rate limit exceeded; retry_after_ms=1")
+	}
+	response.(*healthpb.HealthCheckResponse).Status = healthpb.HealthCheckResponse_SERVING
+	return nil
+}
+
+func TestCapabilityProbeOutlastsRateLimit(t *testing.T) {
+	conn := &rateLimitedHealthConn{refusals: 3}
+	if err := requireActivationPolicySupport(context.Background(), conn); err != nil {
+		t.Fatalf("probe after rate-limit refusals: %v", err)
+	}
+	if conn.calls != 4 {
+		t.Fatalf("calls = %d, want 4", conn.calls)
+	}
+}
+
+func TestCapabilityProbeRateLimitedPastDeadline(t *testing.T) {
+	conn := &rateLimitedHealthConn{refusals: 1 << 30}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err := requireCreateRequiredEnvironmentSupport(ctx, conn)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("err = %v, want Unavailable", err)
 	}
 }

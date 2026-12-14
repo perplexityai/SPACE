@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -1440,9 +1441,34 @@ func requireCreateRequiredEnvironmentSupport(ctx context.Context, connection io.
 	return requireSandboxManagerCapability(ctx, connection, createRequiredEnvironmentCapability, "a create's required environment")
 }
 
+const (
+	// The trailer sandbox-manager's rate limiter puts its retry hint in, the
+	// same name as RETRY_AFTER_MS_METADATA in
+	// crates/l10_foundation/common/grpc/transport/src/status.rs.
+	retryAfterMsTrailer = "x-space-retry-after-ms"
+	// The bounds on one wait between rate-limited capability probes, before
+	// jitter. The probe's own 5 s timeout bounds the total.
+	capabilityProbeRetryInitial = 20 * time.Millisecond
+	capabilityProbeRetryMax     = time.Second
+)
+
+// retryAfterHint reads a rate-limit refusal's retry hint.
+func retryAfterHint(trailer metadata.MD) (time.Duration, bool) {
+	values := trailer.Get(retryAfterMsTrailer)
+	if len(values) == 0 {
+		return 0, false
+	}
+	ms, err := strconv.ParseUint(values[0], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
 // requireSandboxManagerCapability fails with Unavailable unless the
 // sandbox-manager on connection serves the health service that names a
-// capability. what names the capability in the error.
+// capability, probing again while sandbox-manager's rate limiter refuses the
+// probe. what names the capability in the error.
 func requireSandboxManagerCapability(ctx context.Context, connection io.Closer, service, what string) error {
 	channel, ok := connection.(grpc.ClientConnInterface)
 	if !ok {
@@ -1450,9 +1476,32 @@ func requireSandboxManagerCapability(ctx context.Context, connection io.Closer, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	response, err := healthpb.NewHealthClient(channel).Check(ctx, &healthpb.HealthCheckRequest{
-		Service: service,
-	})
+	client := healthpb.NewHealthClient(channel)
+	request := &healthpb.HealthCheckRequest{Service: service}
+	delay := capabilityProbeRetryInitial
+	var response *healthpb.HealthCheckResponse
+	var err error
+	for {
+		var trailer metadata.MD
+		response, err = client.Check(ctx, request, grpc.Trailer(&trailer))
+		// Every shim on a node shares one peer bucket for health checks, so
+		// a burst of creates can outrun it. That refusal admitted nothing;
+		// wait out its hint and probe again rather than fail the create.
+		if status.Code(err) != codes.ResourceExhausted {
+			break
+		}
+		wait := delay
+		if hinted, ok := retryAfterHint(trailer); ok {
+			wait = hinted
+		}
+		wait = min(max(wait, capabilityProbeRetryInitial), capabilityProbeRetryMax)
+		// Shims refused together would otherwise return together.
+		wait += time.Duration(rand.Int64N(int64(wait)))
+		if sleepContext(ctx, wait) != nil {
+			break
+		}
+		delay = min(2*delay, capabilityProbeRetryMax)
+	}
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "sandbox-manager support for %s: %v", what, err)
 	}
