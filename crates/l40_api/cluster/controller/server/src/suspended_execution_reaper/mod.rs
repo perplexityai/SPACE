@@ -58,13 +58,12 @@
 //!   the entire swept population into drain-blocking "local-only"
 //!   sandboxes. The API-driven `finish_suspended_execution` does not bump
 //!   it either.
-//! - Artifact identity columns (`current_local_artifact_*`) are
-//!   **cleared**, not preserved: preserving them would require node-local
-//!   evidence that the marker names this exact suspend cycle's artifact.
-//!   This reaper only has Postgres/S3 evidence, so it first proves that
-//!   markerless restore will select a current durable full suspend snapshot
-//!   and then clears any unproven marker. The cleared id is recorded on the
-//!   `execution_retired` event for forensics.
+//! - Artifact identity columns (`current_local_artifact_*`) are preserved.
+//!   A leaked execution does not imply a stale pin: an operator may have
+//!   chosen that artifact even if another capture now ranks higher. If the
+//!   exact pin lacks a current durable suspend backup, retirement rolls
+//!   back rather than changing what wake loads or retention protects.
+//!   A markerless row stays markerless.
 //!
 //! Pods confirmed **missing** (the reflector cache misses and a direct
 //! apiserver read returns NotFound) are acted on. A terminal `Succeeded`
@@ -183,10 +182,8 @@ pub struct StaleExecutionCandidate {
     /// `None` for the rare candidate whose node pointer was already cleared
     /// while the execution row stayed active.
     pub active_node_id: Option<NodeId>,
-    /// Prior-cycle `current_local_artifact_id` the retire transaction
-    /// clears (see the module docs); recorded on the event for forensics.
-    /// `None` for the common node-side auto-suspend candidate that never
-    /// had one.
+    /// Artifact observed by the scan, for the event only. The transaction
+    /// checks the pin on the locked row, which may have changed since.
     pub current_local_artifact_id: Option<LocalArtifactId>,
 }
 
@@ -195,8 +192,8 @@ pub struct StaleExecutionCandidate {
 pub enum RetireOutcome {
     /// Execution retired and sandbox placement bookkeeping cleared.
     Retired,
-    /// The durable artifact proof that made the row eligible at scan time no
-    /// longer held under the row lock. Leave projection untouched.
+    /// The scan's freshness guard or the exact pin's backup check failed
+    /// under the row lock. Leave execution and placement untouched.
     SkippedSnapshotNotCurrent,
     /// The in-transaction guard lost: the lifecycle moved off `suspended`
     /// or the active execution changed identity under us. Another writer
