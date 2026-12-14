@@ -1,9 +1,12 @@
 # Shadow-only BuildBuddy Workflows configuration for pure-Bazel Linux CI lanes.
 # This file takes effect only after BuildBuddy Workflows is enabled for the repo.
 #
-# Cache isolation note: if/when enabling untrusted or fork pull requests, set a
-# separate `--remote_instance_name` (or read-only cache credentials) on PR runs
-# so untrusted changes cannot populate the default branch's remote cache.
+# Cache isolation: `tools/ci/bb-workflow-bazel.sh` adds `--config=bb-workflow-pr`
+# (`--remote_instance_name=pr`, `--noremote_upload_local_results`) on all
+# non-`main` runs (pull requests including fork PRs, `gh-readonly-queue/*`, and
+# manual dispatches) so untrusted or pre-merge runs cannot populate `main`'s
+# remote cache via RBE. Only `push` runs on `main` use the default cache
+# namespace shared with GitHub Actions `main` CI.
 
 actions:
   - name: "Rust format"
@@ -32,11 +35,11 @@ actions:
         merge_with_base_interval: "1h"
     steps:
       - run: >-
-          bazel build --config=bb-workflow --config=ci --config=rustfmt
+          ./tools/ci/bb-workflow-bazel.sh build --config=ci --config=rustfmt
           --build_tag_filters=-itest-wrapper
           //crates/... //scripts:env_contract_generator
       - run: >-
-          bazel test --config=bb-workflow --config=ci --build_tests_only
+          ./tools/ci/bb-workflow-bazel.sh test --config=ci --build_tests_only
           --test_tag_filters=rust-error-policy,env-contract --test_output=errors
           //crates/... //scripts/... //shim:env_contract_generated_test
 
@@ -67,12 +70,12 @@ actions:
         merge_with_base_interval: "1h"
     steps:
       - run: >-
-          bazel build --config=bb-workflow --config=ci --config=clippy
+          ./tools/ci/bb-workflow-bazel.sh build --config=ci --config=clippy
           --build_tag_filters=-itest-wrapper
           //crates/... //scripts:env_contract_generator
           //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
       - run: >-
-          bazel test --config=bb-workflow --config=ci --config=clippy
+          ./tools/ci/bb-workflow-bazel.sh test --config=ci --config=clippy
           --test_tag_filters=repo-structure --test_output=errors
           //bazel:repo_structure_test
       - run: |
@@ -119,7 +122,7 @@ actions:
           fi
           base_copy base-architecture ARCHITECTURE.toml
 
-          bazel run --config=bb-workflow --config=ci --remote_download_outputs=toplevel \
+          ./tools/ci/bb-workflow-bazel.sh run --config=ci --remote_download_outputs=toplevel \
             //bazel:archcheck_runner -- --root "${PWD}" "${base_args[@]}"
 
   - name: "Dependency vetting"
@@ -148,7 +151,7 @@ actions:
         merge_with_base_interval: "1h"
     steps:
       - run: >-
-          bazel test --config=bb-workflow --config=ci
+          ./tools/ci/bb-workflow-bazel.sh test --config=ci
           --test_tag_filters= --output_groups=-clippy_checks,-rustfmt_checks
           --test_output=errors
           //bazel:cargo_deny_test //bazel:cargo_vet_test
@@ -179,7 +182,7 @@ actions:
         merge_with_base_interval: "1h"
     steps:
       - run: >-
-          bazel test --config=bb-workflow --config=ci --config=release
+          ./tools/ci/bb-workflow-bazel.sh test --config=ci --config=release
           --output_groups=-clippy_checks,-rustfmt_checks
           --build_tests_only=false --test_output=errors
           //bazel:main_ci_artifacts
@@ -211,15 +214,15 @@ actions:
         merge_with_base: true
         merge_with_base_interval: "1h"
     steps:
-      - run: bazel run --config=bb-workflow --config=ci //bazel/gazelle:gazelle -- -mode=diff
+      - run: ./tools/ci/bb-workflow-bazel.sh run --config=ci //bazel/gazelle:gazelle -- -mode=diff
       - run: |
           set -euo pipefail
-          bazel build --config=bb-workflow --config=ci --remote_download_outputs=toplevel \
+          ./tools/ci/bb-workflow-bazel.sh build --config=ci --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin
           EXEC_ROOT="$(bazel info execution_root)"
-          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=bb-workflow --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
-          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=bb-workflow --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          BUILDIFIER="$EXEC_ROOT/$(./tools/ci/bb-workflow-bazel.sh cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(./tools/ci/bb-workflow-bazel.sh cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
           test -x "$BUILDIFIER"
           test -x "$LEFTHOOK"
           TOOL_DIR="$(mktemp -d)"
