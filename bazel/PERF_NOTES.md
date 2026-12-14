@@ -105,19 +105,23 @@ tarball linearly once per `fileExistenceTest` entry:
   not Bzlmod registry files (`MODULE.bazel`, `source.json`,
   `bazel_registry.json`). Without `--repository_cache`, every CI job re-fetched
   463 BCR files (~3.5–4 s wall / 138 s cumulative). `setup-buildbuddy` now
-  restores a tiny BCR-only `--repository_cache` (`bazel-bcr-cache-v1-*`, ~250 KB
-  compressed, 460 entries from `MODULE.bazel.lock`) populated by
+  restores a tiny BCR-only `--repository_cache` (`bazel-bcr-cache-v1-*`, ~275 KB
+  compressed, 464 entries from `MODULE.bazel.lock`) populated by
   [`.github/actions/setup-buildbuddy/populate_bcr_cache.py`](../.github/actions/setup-buildbuddy/populate_bcr_cache.py)
   and saved **before** any `bazel` command runs so large downloaded source
   tarballs never enter the saved cache.
-- **`rules_distroless@0.9.4` `deb_import` reproducibility.** Upstream
+- **`rules_distroless` `deb_import` & `deb_filemap` reproducibility.** Upstream
   `rules_distroless@0.9.4` (latest on BCR) does not return
   `rctx.repo_metadata(reproducible = True)` in `apt/private/deb_import.bzl`,
   causing Bazel 9 to skip `--repo_contents_cache` for all 98+
   `rules_distroless++apt+*` `.deb` repos (~8 s wall / 73 s cumulative per job).
-  Backporting `bazel-contrib/rules_distroless#279` via
-  [`bazel/patches/rules-distroless-deb-import-reproducible.patch`](./patches/rules-distroless-deb-import-reproducible.patch)
-  drops `rules_distroless++apt+*` cache misses to 0.
+  Pinning `rules_distroless` to official release `v0.11.2` via
+  `archive_override` in [`MODULE.bazel`](../MODULE.bazel) picks up
+  `bazel-contrib/rules_distroless#279` for `deb_import`, and patching
+  [`bazel/patches/rules-distroless-deb-filemap-reproducible.patch`](./patches/rules-distroless-deb-filemap-reproducible.patch)
+  adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
+  `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
+  misses to 0.
 - **Why `--experimental_remote_repo_contents_cache` is NOT enabled on Bazel 9.2.0.**
   Evaluated and deferred until Bazel 9.3.2+: Bazel 9.2.0 has a known gRPC
   ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
