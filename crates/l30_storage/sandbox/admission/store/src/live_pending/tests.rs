@@ -1139,7 +1139,10 @@ async fn joining_sandbox_with_higher_memory_enforces_memory_cap() -> TestResult 
         .await?,
         ReserveVerdict::RefusedMemory
     );
-    assert_eq!(set.read_with_memory(&ids).await?.memory_mib(&shared), Some(1024));
+    assert_eq!(
+        set.read_with_memory(&ids).await?.memory_mib(&shared),
+        Some(1024)
+    );
     assert_eq!(set.owners(shared).await?.owners, ["alpha|owner-1"]);
 
     // Joining `shared` with 2048 MiB fits (2048 + 2048 == 4096) even though the
@@ -1164,7 +1167,10 @@ async fn joining_sandbox_with_higher_memory_enforces_memory_cap() -> TestResult 
         .await?,
         ReserveVerdict::Renewed
     );
-    assert_eq!(set.read_with_memory(&ids).await?.memory_mib(&shared), Some(2048));
+    assert_eq!(
+        set.read_with_memory(&ids).await?.memory_mib(&shared),
+        Some(2048)
+    );
 
     // Joining at the same or lower weight still renews immediately.
     assert_eq!(
