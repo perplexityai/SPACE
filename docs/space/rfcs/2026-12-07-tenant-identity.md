@@ -148,8 +148,16 @@ owner column. The actor on audit records is the API key.
 
 Existing rows keep the value the credential manager sends the key broker today:
 `upstream_org_id` for federated organizations and the organization's `id` for
-local ones. Both are UUIDs in practice, so existing wrapped keys stay valid and
-nothing is rewrapped. Before any existing row is given a `tenant_id`, a
+local ones. Both are UUIDs in practice, so the broker sees the same tenant
+reference and no intermediate key is reissued.
+
+Wrapped keys are also bound to SPACE's own identifiers. Every wrapped volume
+DEK is sealed with associated data of (`organizations.id`, sandbox ID), and
+every `Encrypt` envelope with (`organizations.id`, user UUID, purpose). For a
+federated organization `organizations.id` is not the tenant UUID. Before
+`organizations` and `users` are dropped, existing keys either keep their
+legacy organization and user UUIDs on the key rows, used only to rebuild the
+associated data for old material, or are rewrapped under `tenant_id`. Before any existing row is given a `tenant_id`, a
 read-only check confirms that every non-NULL `upstream_org_id` parses as a UUID
 and that no two organizations produce the same value; `upstream_org_id` is
 text with no format check and is unique only per issuer.
@@ -193,6 +201,9 @@ federated tables. Until phase 2 is stable, the key path, the key tables and
   enough?
 - Which tenant do Computer users with no organization get once the nil tenant
   can no longer stand in for them?
+- Do existing wrapped keys keep their legacy organization and user UUIDs for
+  their associated data, or are they rewrapped under `tenant_id` before the
+  drop?
 
 ## Not covered
 
