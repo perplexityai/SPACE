@@ -12,7 +12,8 @@
 //! For a suspended row, require the catalog selection a user wake would
 //! make both on its first attempt and on retry after claiming the row.
 //! [`crate::restore_source::select_restore_source`] and this read share the
-//! same capture order, pin, retry window and unordered refusal. A pod with
+//! same capture order, pin, retry window and unordered refusal. A legacy
+//! reader that could miss the selected source also holds disposal. A pod with
 //! an existing restore storage URI annotation can reuse it instead.
 //! [`ReleaseReason::Durable`] requires the reported full artifact itself.
 //! The separate [`ReleaseReason::ReportedCopyDurable`] exception requires
@@ -34,8 +35,7 @@ use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use crate::StoredSandboxLifecycle;
-use crate::restore_source::SuspendRestoreSnapshot;
-pub(super) use crate::restore_source::suspend_restore_candidate as selection;
+use crate::restore_source::{SuspendRestoreSnapshot, restore_selection_join};
 
 /// One evacuation a sealed node's `DrainNode` answer lists: the sandbox and
 /// the full local artifact the node names for it.
@@ -117,6 +117,7 @@ struct EvacuationFacts {
     pin_agrees_with_history: bool,
     unordered: bool,
     newer_upload: bool,
+    legacy_disagrees: bool,
     /// The reported capture first registered at or after placement, or
     /// the row has no placement clock.
     reported_after_placement: bool,
@@ -253,8 +254,17 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
             "a newer suspend upload may still need this node (reported artifact {reported})"
         ));
     }
+    let release = |reason| {
+        if facts.legacy_disagrees {
+            Holds(format!(
+                "the legacy restore reader does not agree on the source (reported artifact {reported})"
+            ))
+        } else {
+            Released(reason)
+        }
+    };
     if facts.wake_restores(reported) {
-        return Released(ReleaseReason::Durable);
+        return release(ReleaseReason::Durable);
     }
     let picks = [&facts.fresh_pick, &facts.retry_pick];
     let tied = picks
@@ -274,7 +284,7 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
             ),
         };
         return match listed_copy_hold(node_id, reported, facts) {
-            None => Released(ReleaseReason::ReportedCopyDurable),
+            None => release(ReleaseReason::ReportedCopyDurable),
             Some(why) => Holds(format!("{held}, and {why}")),
         };
     }
@@ -404,6 +414,7 @@ struct FactsRow {
     pin_agrees_with_history: bool,
     unordered: bool,
     newer_upload: bool,
+    legacy_disagrees: bool,
     reported_after_placement: bool,
     fresh_artifact_id: Option<Uuid>,
     fresh_artifact_kind: Option<String>,
@@ -445,12 +456,13 @@ async fn read_facts(
     reported: &[ReportedEvacuation],
 ) -> Result<Vec<Option<EvacuationFacts>>, DbError> {
     /// `$1` = the sandbox ids, `$2` = the artifact ids, pairwise, `$3` = the
-    /// node id.
+    /// node id. This read projects a claim at statement start. Pin repair
+    /// instead samples its clock after acquiring the batch's row locks.
     static FACTS: LazyLock<String> = LazyLock::new(|| {
         let pin_agrees = pinned_capture_is_restore_source("s");
         let captured = capture_registered_at("listed");
-        let fresh = selection("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
-        let retry = selection(
+        let fresh = restore_selection_join("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
+        let retry = restore_selection_join(
             "retry",
             "claimed",
             SuspendRestoreSnapshot::RestoreRetrySource,
@@ -468,7 +480,8 @@ async fn read_facts(
                     (s.current_local_artifact_id IS NOT DISTINCT FROM r.artifact_id
                      OR {pin_agrees}) AS pin_agrees_with_history,
                     COALESCE(fresh.unordered OR retry.unordered, FALSE) AS unordered,
-                    NOT (fresh.no_newer_upload AND retry.no_newer_upload) AS newer_upload,
+                    fresh.newer_upload OR retry.newer_upload AS newer_upload,
+                    fresh.legacy_disagrees OR retry.legacy_disagrees AS legacy_disagrees,
                     COALESCE(copies.after_placement, FALSE) AS reported_after_placement,
                     fresh.local_artifact_id AS fresh_artifact_id,
                     fresh.artifact_kind AS fresh_artifact_kind,
@@ -537,6 +550,7 @@ async fn read_facts(
                 pin_agrees_with_history: row.pin_agrees_with_history,
                 unordered: row.unordered,
                 newer_upload: row.newer_upload,
+                legacy_disagrees: row.legacy_disagrees,
                 reported_after_placement: row.reported_after_placement,
                 fresh_pick: pick(
                     row.fresh_artifact_id,

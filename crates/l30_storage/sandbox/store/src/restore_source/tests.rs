@@ -3,6 +3,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
@@ -13,8 +14,8 @@ use uuid::Uuid;
 
 use super::RestoreSourceMode::{self, NewestFull, NodeLookup, PlacementFresh, Retry};
 use super::{
-    RestoreSourcePlacement, RestoreSourceSelection, disk_pin_node_name, select_restore_source,
-    unordered_restore_source_message,
+    RestoreSourcePlacement, RestoreSourceSelection, SuspendRestoreSnapshot, disk_pin_node_name,
+    select_restore_source, suspend_restore_storage_uri, unordered_restore_source_message,
 };
 use crate::drain_terminate::evacuation_verdict::{
     EvacuationVerdict, ReleaseReason, ReportedEvacuation, evacuation_verdicts,
@@ -84,6 +85,15 @@ impl H<'_> {
         Ok(())
     }
 
+    async fn kubernetes(&self, sb: SandboxId) -> TestResult {
+        sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
+            .bind(sb)
+            .bind(SubstrateKind::Kubernetes)
+            .execute(self.0)
+            .await?;
+        Ok(())
+    }
+
     async fn sel(&self, sb: SandboxId, mode: RestoreSourceMode) -> TestResult<Option<SnapshotId>> {
         let got = select_restore_source(self.0, sb, mode, RestoreSourcePlacement::Any).await?;
         Ok(got.selected().map(|s| s.snapshot_id))
@@ -106,7 +116,16 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
     let [a5, a6] = [Uuid::now_v7(), Uuid::now_v7()];
     h.rd(sb, a5, Some(5), 40).await?;
     let g6 = h.rd(sb, a6, Some(6), 30).await?;
-    h.rd(sb, a5, Some(5), 20).await?;
+    let late = h.rd(sb, a5, Some(5), 20).await?;
+    // Direct already selected by capture generation. Only a Kubernetes
+    // rollback would retry the late backup of generation five.
+    assert_eq!(
+        suspend_restore_storage_uri(h.0, sb, SuspendRestoreSnapshot::RestoreRetrySource).await?,
+        Some(format!("s3://test-bucket/{late}?region=us-east-1"))
+    );
+    assert!(durably_restorable(h.0, sb).await?);
+    h.kubernetes(sb).await?;
+    assert!(!durably_restorable(h.0, sb).await?);
     h.bk(sb, (Some(Uuid::now_v7()), "snapshot", "ready", None, 10))
         .await?;
     for mode in [PlacementFresh, NewestFull, Retry, NodeLookup] {
@@ -117,6 +136,8 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
     // must leave the claimed sandbox recoverable without this node.
     let node = NodeId::new();
     insert_ready_worker_node(h.0, node).await?;
+    let mut report = Vec::new();
+    let mut cases = Vec::new();
     for (exec_mins, later_g, pinned, want_unord) in [
         (None, None, false, true),
         (Some(35_i32), Some(6_i64), false, true),
@@ -125,10 +146,11 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
     ] {
         let csb = h.sb("suspended", Some(5), Some(50)).await?;
         sqlx::query(sql!(
-            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+            "UPDATE sandboxes SET target_node_id = $2, managed_by = $3 WHERE id = $1"
         ))
         .bind(csb)
         .bind(node)
+        .bind(SubstrateKind::Kubernetes)
         .execute(h.0)
         .await?;
         let [s_art, u_art] = [Uuid::now_v7(), Uuid::now_v7()];
@@ -151,23 +173,29 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
         if pinned {
             h.pin(csb, u_art).await?;
         }
-        let report = ReportedEvacuation {
+        report.push(ReportedEvacuation {
             sandbox_id: csb,
             artifact_id: u_art,
-        };
-        let verdicts = evacuation_verdicts(h.0, node, &[report]).await?;
+        });
         let durable = durably_restorable(h.0, csb).await?;
-        let mut tx = h.0.begin().await?;
-        sqlx::query(sql!("SELECT id FROM nodes WHERE id = $1 FOR UPDATE"))
-            .bind(node)
-            .fetch_one(&mut *tx)
-            .await?;
-        let repair = repair_pins(&mut *tx, node, None, &[csb], &[(csb, u_art)].into(), 30).await?;
-        tx.commit().await?;
-        let referenced = node_references(h.0, node, None, 5)
-            .await?
-            .target
-            .contains(&csb);
+        cases.push((csb, want_id, pinned, want_unord, durable));
+    }
+    let verdicts = evacuation_verdicts(h.0, node, &report).await?;
+    assert_eq!(verdicts.len(), cases.len());
+    let ids: Vec<_> = report.iter().map(|r| r.sandbox_id).collect();
+    let listed = report
+        .iter()
+        .map(|r| (r.sandbox_id, r.artifact_id))
+        .collect();
+    let mut tx = h.0.begin().await?;
+    sqlx::query(sql!("SELECT id FROM nodes WHERE id = $1 FOR UPDATE"))
+        .bind(node)
+        .fetch_one(&mut *tx)
+        .await?;
+    let repair = repair_pins(&mut *tx, node, None, &ids, &listed, 30).await?;
+    tx.commit().await?;
+    let references = node_references(h.0, node, None, 5).await?;
+    for ((csb, want_id, pinned, want_unord, durable), verdict) in cases.into_iter().zip(verdicts) {
         assert!(
             claim_user_restore(h.0, csb, 60, Uuid::now_v7(), 30, None)
                 .await?
@@ -190,16 +218,21 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
         assert_eq!((durable, retry_durable), (!want_unord, !want_unord));
         // Only the pin makes the reported unversioned capture the winner.
         if pinned {
-            assert_eq!(
-                verdicts,
-                [EvacuationVerdict::Released(ReleaseReason::Durable)]
-            );
+            assert_eq!(verdict, EvacuationVerdict::Released(ReleaseReason::Durable));
             assert_eq!(repair.released, [csb]);
         } else {
-            assert!(matches!(verdicts.as_slice(), [EvacuationVerdict::Holds(_)]));
-            assert!(repair.released.is_empty());
+            assert!(matches!(verdict, EvacuationVerdict::Holds(_)));
+            assert!(!repair.released.contains(&csb));
+            if want_unord {
+                assert!(
+                    repair
+                        .held
+                        .iter()
+                        .any(|(id, why)| *id == csb && why.contains("unordered"))
+                );
+            }
         }
-        assert_eq!(referenced, !pinned);
+        assert_eq!(references.target.contains(&csb), !pinned);
     }
     Ok(())
 }
@@ -238,6 +271,27 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
     .execute(h.0)
     .await?;
     assert_eq!(h.sel(pre_sb, NodeLookup).await?, Some(pre_reup));
+
+    // A former host checks the sandbox after Start preserved its full pin.
+    // Neither a different ready artifact nor an unfinished newer capture suffices.
+    let started = h.sb("started", Some(5), Some(60)).await?;
+    h.kubernetes(started).await?;
+    let pin = Uuid::now_v7();
+    h.pin(started, pin).await?;
+    h.rd(started, Uuid::now_v7(), Some(4), 40).await?;
+    assert!(!durably_restorable(h.0, started).await?);
+    h.rd(started, pin, Some(5), 30).await?;
+    assert!(
+        durably_restorable(h.0, started).await?,
+        "started with a full pin"
+    );
+    assert_eq!(h.sel(started, PlacementFresh).await?, None);
+    h.bk(
+        started,
+        (Some(Uuid::now_v7()), "suspend", "creating", Some(6), 10),
+    )
+    .await?;
+    assert!(!durably_restorable(h.0, started).await?);
 
     for (fg, pf_ok, nf_ok) in [(6_i64, true, false), (7, false, false)] {
         let sb = h.sb("suspended", Some(5), Some(30)).await?;
@@ -362,6 +416,7 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
     // A failed restore branch can publish a perfectly good backup of the
     // wrong bytes. It cannot cover a lost or unreadable pre-claim source.
     let retry = h.sb("restoring", Some(10), Some(30)).await?;
+    h.kubernetes(retry).await?;
     let a = h.rd(retry, Uuid::now_v7(), Some(1), 20).await?;
     let post_claim = Uuid::now_v7();
     let b = h.rd(retry, post_claim, Some(2), 5).await?;
@@ -374,6 +429,10 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
     ] {
         assert_eq!(h.sel(retry, mode).await?, Some(expected), "{mode:?}");
     }
+    assert_eq!(
+        suspend_restore_storage_uri(h.0, retry, SuspendRestoreSnapshot::RestoreRetrySource).await?,
+        Some(format!("s3://test-bucket/{a}?region=us-east-1"))
+    );
     assert!(durably_restorable(h.0, retry).await?);
     sqlx::query(sql!(
         "UPDATE snapshot_storage_locations SET storage_connection_string = 'invalid' WHERE snapshot_id = $1"

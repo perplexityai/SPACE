@@ -240,6 +240,33 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     let unrelated = execution_on(pool, listed_ok, OTHER_NODE_NAME).await?;
 
     let no_copy = no_copy(pool, node).await?;
+    let (uploading, _) = proven(pool, node).await?;
+    snapshot(
+        pool,
+        uploading,
+        Uuid::now_v7(),
+        "creating",
+        30,
+        &uri("new"),
+        false,
+    )
+    .await?;
+    // Both current selections pick the middle capture; the timestamp
+    // reader picks the last backup of the older one, even after unplacing.
+    let late = insert_sandbox(pool, "suspended", None, Some(node)).await?;
+    let older = Uuid::now_v7();
+    snapshot(pool, late, older, "ready", 120, &uri("older"), false).await?;
+    snapshot(
+        pool,
+        late,
+        Uuid::now_v7(),
+        "ready",
+        60,
+        &uri("latest"),
+        false,
+    )
+    .await?;
+    snapshot(pool, late, older, "ready", 30, &uri("retry"), false).await?;
     let orphaned = insert_sandbox(pool, "suspended", None, Some(node)).await?;
     snapshot(
         pool,
@@ -379,6 +406,8 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     for (id, why) in [
         (listed_other, "not the capture"),
         (no_copy, "loads no ready full snapshot"),
+        (uploading, "newer suspend upload"),
+        (late, "legacy restore reader"),
         (orphaned, "loads no ready full snapshot"),
         (malformed, "storage URI"),
         (tied, "same time"),
@@ -394,7 +423,7 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
             "{id} keeps naming the node"
         );
     }
-    assert_eq!(held.len(), 9, "{held:?}");
+    assert_eq!(held.len(), 11, "{held:?}");
     assert!(execution_active(pool, live_restore).await?);
     assert!(execution_active(pool, live_activation).await?);
     assert_eq!(placement(pool, started).await?.2, Some(node));
@@ -405,7 +434,7 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     // What still names the node is the held rows and the started one: the
     // terminate's check names them.
     let references = node_references(pool, node, Some(NODE_NAME), 20).await?;
-    assert_eq!(references.target.len(), 10, "{references}");
+    assert_eq!(references.target.len(), 12, "{references}");
     Ok(())
 }
 
@@ -829,6 +858,9 @@ fn decide_holds_every_row_short_of_the_proof() {
         target_node_id: Some(node),
         restore_in_flight: false,
         activation_in_flight: false,
+        unordered: false,
+        newer_upload: false,
+        legacy_disagrees: false,
         fresh: picked(capture),
         retry: picked(capture),
         after: picked(capture),

@@ -684,9 +684,10 @@ pub async fn any_undescribed_artifact_owner(
     Ok(holding.map(SandboxId::from_uuid))
 }
 
-/// Whether the applicable suspend restore paths select one durable capture
-/// at usable locations. An in-flight newer suspend can still need the local
-/// copy. This is a point read, not a fence against later catalog changes.
+/// Whether the applicable suspend restore paths agree on one durable
+/// capture at usable locations. A former host can ask after Start preserved
+/// a full pin; evaluate that pin as if suspended. An in-flight newer suspend
+/// can still need the local copy. This is a point read, not a retention fence.
 pub async fn durably_restorable(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
