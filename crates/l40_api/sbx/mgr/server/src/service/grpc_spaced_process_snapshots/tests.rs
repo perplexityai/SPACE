@@ -1024,9 +1024,9 @@ async fn a_late_seal_refusal_says_the_rollback_was_applied() {
 /// On a node known sealed, a rollback that doesn't restart a stopped sandbox,
 /// which has no VM, is refused with the sealed refusal before it stops or
 /// rewrites anything: the row stays stopped with its pinned disk, and
-/// node-manager isn't asked. On a node never sealed, or one whose seal row
-/// couldn't be read, the same rollback goes ahead to its input checks, which
-/// the fixture's missing snapshot files fail before anything is rewritten.
+/// node-manager isn't asked. An unreadable seal refuses it as retryable.
+/// Only an unsealed node proceeds to the input checks, which the fixture's
+/// missing snapshot files fail before anything is rewritten.
 #[tokio::test]
 async fn a_sealed_node_refuses_a_rollback_without_restart_of_a_sandbox_without_a_vm() {
     for (sealed, unknown) in [(false, false), (true, false), (false, true)] {
@@ -1066,15 +1066,24 @@ async fn a_sealed_node_refuses_a_rollback_without_restart_of_a_sandbox_without_a
             .await
             .unwrap_err();
         let case = format!("sealed: {sealed}, unknown: {unknown}: {answer:?}");
-        assert_eq!(answer.code(), tonic::Code::FailedPrecondition, "{case}");
         if sealed {
+            assert_eq!(answer.code(), tonic::Code::FailedPrecondition, "{case}");
             assert!(
                 answer
                     .message()
                     .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
                 "{case}"
             );
+        } else if unknown {
+            assert_eq!(answer.code(), tonic::Code::Unavailable, "{case}");
+            assert!(
+                answer
+                    .message()
+                    .starts_with(crate::activation_seal::ACTIVATION_SEAL_UNREADABLE_MARKER),
+                "{case}"
+            );
         } else {
+            assert_eq!(answer.code(), tonic::Code::FailedPrecondition, "{case}");
             assert!(answer.message().contains("rootfs.ext4"), "{case}");
         }
         let row = service.lookup_sandbox(&sandbox).unwrap();
