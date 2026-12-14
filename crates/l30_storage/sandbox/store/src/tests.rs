@@ -880,9 +880,18 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     )
     .await?;
     assert!(
-        durably_restorable(pool, marked_id).await?,
-        "a newer failed row of another artifact doesn't displace the marked one"
+        !durably_restorable(pool, marked_id).await?,
+        "the legacy retry refuses a newer failed row of another artifact"
     );
+    // Evacuation uses NewestFull, not a hypothetical user retry. Both
+    // readers still load the pin, so isolate the upload guard below.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+    ))
+    .bind(marked)
+    .execute(pool)
+    .await?;
+    assert!(durably_restorable(pool, marked_id).await?);
     insert_full_snapshot(
         pool,
         marked,

@@ -154,6 +154,7 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         pin_agrees_with_history: true,
         unordered: false,
         newer_upload: false,
+        legacy_disagrees: false,
         reported_after_placement: cell.after_placement,
         fresh_pick: cell.wake_selects.then(reported_pick),
         retry_pick: cell.wake_selects.then(reported_pick),
@@ -927,6 +928,8 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
     const AFTER_PLACEMENT: i64 = 600;
     const NEWER: i64 = 300;
     let uri = |name: &str| format!("s3://test-bucket/verdict/{name}?region=us-east-1");
+    let mut report = Vec::new();
+    let mut expected = Vec::new();
     for case in [
         "an older generation uploads last",
         "X marked, newest",
@@ -948,7 +951,16 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
         "X marked, ready at the same time as an unmarked Y",
         "X selected, its location no storage URI",
     ] {
-        for home in [Some(node), Some(other), None] {
+        // Home changes only the listed-copy exception. The pure table
+        // exercises every home; vary it here when two copies compete.
+        let homes = [Some(node), Some(other), None];
+        let cross_homes = matches!(
+            case,
+            "a newer marked Y"
+                | "a marked Y older than X"
+                | "the evacuation-restore marker, a newer Y ready"
+        );
+        for &home in if cross_homes { &homes[..] } else { &homes[..1] } {
             let id = insert_sandbox(pool, "suspended", home).await?;
             sqlx::query(sql!(
                 "UPDATE sandboxes SET active_node_id = NULL WHERE id = $1"
@@ -972,13 +984,27 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     .bind(x)
                     .execute(pool)
                     .await?;
-                    if home == Some(node) {
-                        assert!(matches!(
-                            verdict(pool, node, id, y).await?,
-                            EvacuationVerdict::Holds(_)
-                        ));
-                    }
-                    (true, (Some(uri("x")), Some(uri("x"))))
+                    assert_eq!(
+                        crate::restore_source::suspend_restore_storage_uri(
+                            pool,
+                            id,
+                            SuspendRestoreSnapshot::PlacementFresh
+                        )
+                        .await?,
+                        Some(uri("y"))
+                    );
+                    assert!(
+                        !crate::durably_restorable(pool, id).await?,
+                        "readers disagree"
+                    );
+                    // Neither reporting the old reader's Y nor the current
+                    // reader's X is sufficient for disposal.
+                    report.push(ReportedEvacuation {
+                        sandbox_id: id,
+                        artifact_id: y,
+                    });
+                    expected.push(("old reader's pick", home, x, false, false));
+                    (false, (Some(uri("x")), Some(uri("x"))))
                 }
                 "X marked, newest"
                 | "X pinned before placement"
@@ -994,7 +1020,8 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     if uploading {
                         snapshot_at(pool, id, y, "creating", NEWER, &uri("y"), false).await?;
                     }
-                    (!uploading, (Some(uri("x")), Some(uri("x"))))
+                    // The old retry window excludes a pre-placement pin.
+                    (case == "X marked, newest", (Some(uri("x")), Some(uri("x"))))
                 }
                 "X deleting" | "X without a location" => {
                     let state = if case == "X deleting" {
@@ -1087,7 +1114,8 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                         .await?;
                     same_time(pool, ys, xs).await?;
                     mark(pool, id, x).await?;
-                    (true, (Some(uri("x")), Some(uri("x"))))
+                    // The old retry can pick either artifact.
+                    (false, (Some(uri("x")), Some(uri("x"))))
                 }
                 "X selected, its location no storage URI" => {
                     snapshot_at(
@@ -1126,11 +1154,13 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     case,
                     "a newer marked Y" | "the evacuation-restore marker, a newer Y ready"
                 );
-            let base = case;
-            let case = format!("{case}, home {home:?}");
-            let answer = verdict(pool, node, id, x).await?;
+            report.push(ReportedEvacuation {
+                sandbox_id: id,
+                artifact_id: x,
+            });
+            expected.push((case, home, y, released, copy_kept));
             if matches!(
-                base,
+                case,
                 "X pinned before placement"
                     | "X pinned, newer upload in flight"
                     | "X deleting"
@@ -1143,56 +1173,77 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     "{case}"
                 );
             }
-            match (released, copy_kept) {
-                (true, _) => assert_eq!(
-                    answer,
-                    EvacuationVerdict::Released(ReleaseReason::Durable),
-                    "{case}"
-                ),
-                (false, true) => assert_eq!(
-                    answer,
-                    EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable),
-                    "{case}"
-                ),
-                (false, false) => assert!(
-                    matches!(answer, EvacuationVerdict::Holds(_)),
-                    "{case}: {answer:?}"
-                ),
+            if home == Some(node) {
+                assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
             }
-            if let EvacuationVerdict::Holds(reason) = &answer {
-                assert!(reason.contains(&x.to_string()), "{case}: {reason}");
-            }
-            if base == "a marked Y older than X" {
-                // Both paths load Y. A pin alone doesn't supersede X.
-                let gap = if home == Some(node) {
-                    "the row is still placed for this node"
-                } else if home.is_some() {
-                    "the pin alone does not prove the reported copy superseded"
-                } else {
-                    "the row has no home on another node"
-                };
-                assert_eq!(
-                    answer,
-                    EvacuationVerdict::Holds(format!(
-                        "a wake would restore artifact {y}, not the reported artifact {x}, and \
+        }
+    }
+    let answers = evacuation_verdicts(pool, node, &report).await?;
+    assert_eq!(answers.len(), expected.len());
+    for ((entry, answer), (base, home, y, released, copy_kept)) in
+        report.iter().zip(answers).zip(expected)
+    {
+        let x = entry.artifact_id;
+        let case = format!("{base}, home {home:?}");
+        match (released, copy_kept) {
+            (true, _) => assert_eq!(
+                answer,
+                EvacuationVerdict::Released(ReleaseReason::Durable),
+                "{case}"
+            ),
+            (false, true) => assert_eq!(
+                answer,
+                EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable),
+                "{case}"
+            ),
+            (false, false) => assert!(
+                matches!(answer, EvacuationVerdict::Holds(_)),
+                "{case}: {answer:?}"
+            ),
+        }
+        if let EvacuationVerdict::Holds(reason) = &answer {
+            assert!(reason.contains(&x.to_string()), "{case}: {reason}");
+        }
+        if base == "a marked Y older than X" {
+            // Both paths load Y. A pin alone doesn't supersede X.
+            let gap = if home == Some(node) {
+                "the row is still placed for this node"
+            } else if home.is_some() {
+                "the pin alone does not prove the reported copy superseded"
+            } else {
+                "the row has no home on another node"
+            };
+            assert_eq!(
+                answer,
+                EvacuationVerdict::Holds(format!(
+                    "a wake would restore artifact {y}, not the reported artifact {x}, and \
                          {gap}"
-                    )),
-                    "{case}"
-                );
-            }
-            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
-            if base == "X selected, its location no storage URI" {
-                let EvacuationVerdict::Holds(reason) = &answer else {
-                    panic!("{case}: {answer:?}");
-                };
-                assert!(reason.contains("isn't a storage URI"), "{case}: {reason}");
-            }
-            if base == "X and Y unmarked, ready at the same time" {
-                let EvacuationVerdict::Holds(reason) = &answer else {
-                    panic!("{case}: {answer:?}");
-                };
-                assert!(reason.contains("same time"), "{case}: {reason}");
-            }
+                )),
+                "{case}"
+            );
+        }
+        if matches!(
+            base,
+            "an older generation uploads last"
+                | "X pinned before placement"
+                | "X marked, ready at the same time as an unmarked Y"
+        ) {
+            assert!(
+                matches!(&answer, EvacuationVerdict::Holds(why) if why.contains("legacy restore reader")),
+                "{case}: {answer:?}"
+            );
+        }
+        if base == "X selected, its location no storage URI" {
+            let EvacuationVerdict::Holds(reason) = &answer else {
+                panic!("{case}: {answer:?}");
+            };
+            assert!(reason.contains("isn't a storage URI"), "{case}: {reason}");
+        }
+        if base == "X and Y unmarked, ready at the same time" {
+            let EvacuationVerdict::Holds(reason) = &answer else {
+                panic!("{case}: {answer:?}");
+            };
+            assert!(reason.contains("same time"), "{case}: {reason}");
         }
     }
     Ok(())
@@ -1503,6 +1554,9 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
     let unmapped = insert_unmapped_node(pool).await?;
     let unnamed_draining = insert_unmapped_node(pool).await?;
     let released = || EvacuationVerdict::Released(ReleaseReason::ReportedCopyDurable);
+    let mut report = Vec::new();
+    let mut expected = Vec::new();
+    let (unlisted, _, _) = copy_kept_row(pool, Some(other)).await?;
     for case in [
         "proven",
         "proven, Y unmarked and newest",
@@ -1527,16 +1581,19 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
         "no home",
         "home unmapped, history elsewhere",
         "home under the draining node's name",
-        "draining node unnamed",
         "a stale active execution",
         "an unbound active execution",
         "an active execution on a third node",
     ] {
         let (id, x, y) = copy_kept_row(pool, Some(other)).await?;
-        let mut draining = node;
         let mut loads = Some((Some(uri("y")), Some(uri("y"))));
         let expect: Result<(), &str> = match case {
-            "proven" => Ok(()),
+            "proven" => {
+                let unnamed = verdict(pool, unnamed_draining, id, x).await?;
+                assert!(matches!(unnamed, EvacuationVerdict::Holds(why)
+                    if why.contains("this node has no Kubernetes name") && why.contains(&x.to_string())));
+                Ok(())
+            }
             "proven, Y unmarked and newest" => {
                 sqlx::query(sql!(
                     "UPDATE sandboxes SET current_local_artifact_id = NULL,
@@ -1796,10 +1853,6 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
                 .await?;
                 Err("has this node's Kubernetes name")
             }
-            "draining node unnamed" => {
-                draining = unnamed_draining;
-                Err("this node has no Kubernetes name")
-            }
             "a stale active execution" => {
                 execution(pool, id, 1, Some(other_name), "suspended", true, 86_400).await?;
                 Err("an active execution")
@@ -1822,9 +1875,27 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
                 Err("an active execution")
             }
         };
-        let (unlisted, _, _) = copy_kept_row(pool, Some(other)).await?;
-        let before = images(pool, &[id, unlisted]).await?;
-        let answer = verdict(pool, draining, id, x).await?;
+        report.push(ReportedEvacuation {
+            sandbox_id: id,
+            artifact_id: x,
+        });
+        expected.push((case, expect));
+        // Cases changing only the reported copy, home or execution
+        // reuse the proven row's wake. Recheck changed winners.
+        if let Some(loads) = loads
+            && (case.starts_with("proven") || case.starts_with('Y') || case == "no Y")
+        {
+            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
+        }
+    }
+    let mut ids: Vec<_> = report.iter().map(|entry| entry.sandbox_id).collect();
+    ids.push(unlisted);
+    let before = images(pool, &ids).await?;
+    let answers = evacuation_verdicts(pool, node, &report).await?;
+    assert_eq!(answers.len(), expected.len());
+    assert_eq!(images(pool, &ids).await?, before, "nothing written");
+    for ((entry, answer), (case, expect)) in report.iter().zip(answers).zip(expected) {
+        let x = entry.artifact_id;
         match expect {
             Ok(()) => assert_eq!(answer, released(), "{case}"),
             Err(why) => {
@@ -1835,15 +1906,6 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
                 assert!(reason.contains(&x.to_string()), "{case}: {reason}");
             }
         }
-        assert_eq!(
-            images(pool, &[id, unlisted]).await?,
-            before,
-            "{case}: nothing written"
-        );
-        if let Some(loads) = loads {
-            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
-        }
-        let _ = y;
     }
     Ok(())
 }

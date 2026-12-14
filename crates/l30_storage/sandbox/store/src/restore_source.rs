@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::StorageUri;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
@@ -157,44 +158,68 @@ struct SelectionRow {
     unordered: Option<bool>,
 }
 
-// Single restores and batched disposal checks share these lateral joins.
-// Rank the ready candidates before applying placement freshness:
-// dropping a stale winner first could expose an older capture. A retry ranks
-// only within its source window, including for the unordered refusal.
-// The tie and newer-upload columns are consumed only for disposal. A pin
-// tells a restore what to load, not whether an unfinished upload can go.
-static SOURCE_JOINS: LazyLock<String> = LazyLock::new(|| {
+// The three ranked modes share one selection. Generate only the requested
+// mode: even unused branches of a parameterized CASE cost a plan per call.
+// The caller supplies s (id, lifecycle, lifecycle_changed_at, placement_changed_at
+// and current_local_artifact_id/kind). Rank before testing freshness so a stale
+// winner can't expose an older capture. OFFSET 0 keeps PostgreSQL from inlining
+// the unordered check at each reference in the pick and its caller.
+fn source_joins(selector: SuspendRestoreSnapshot) -> String {
     let pinned = snapshot_is_current_local_artifact("s", "sn");
-    let rank = capture_rank("sn");
-    let retry_rank = capture_rank_in_retry_window("s", "sn");
     let captured = capture_registered_at("sn");
-    let outranked = full_snapshot_outranked_by_generation("s", "sn");
-    let no_newer = no_newer_suspend_capture("s", "sn");
-    let window = registered_before_restore_claim("s", "sn");
-    let pin_pre_claim = restore_pin_predates_claim("s");
-    let retry = restore_retry_source_capture_is_current("s", "sn");
-    let unordered = restore_order_unordered("s");
-    let unordered_in_window = restore_order_unordered_in_retry_window("s");
-    let inflight_rank = capture_rank("inflight");
-    let inflight_registered = capture_registered_at("inflight");
+    let (rank, unordered, eligible, fresh) = match selector {
+        SuspendRestoreSnapshot::RestoreRetrySource => {
+            let pin_pre_claim = restore_pin_predates_claim("s");
+            let window = registered_before_restore_claim("s", "sn");
+            let retry = restore_retry_source_capture_is_current("s", "sn");
+            let unordered = restore_order_unordered_in_retry_window("s");
+            (
+                capture_rank_in_retry_window("s", "sn"),
+                format!("NOT {pin_pre_claim} AND {unordered}"),
+                format!("({pinned} AND {window}) OR (NOT {pin_pre_claim} AND {retry})"),
+                "TRUE".to_owned(),
+            )
+        }
+        SuspendRestoreSnapshot::PlacementFresh | SuspendRestoreSnapshot::NewestRemote => {
+            let (newest, fresh) = if selector == SuspendRestoreSnapshot::PlacementFresh {
+                let outranked = full_snapshot_outranked_by_generation("s", "sn");
+                (
+                    "TRUE".to_owned(),
+                    format!(
+                        "{pinned} OR ((s.placement_changed_at IS NULL
+                             OR {captured} >= s.placement_changed_at) AND NOT {outranked})"
+                    ),
+                )
+            } else {
+                (no_newer_suspend_capture("s", "sn"), "TRUE".to_owned())
+            };
+            let unordered = restore_order_unordered("s");
+            (
+                capture_rank("sn"),
+                format!("s.current_local_artifact_id IS NULL AND {unordered}"),
+                format!(
+                    "{pinned} OR (s.current_local_artifact_id IS NULL
+                            AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
+                            AND {newest})"
+                ),
+                fresh,
+            )
+        }
+    };
     format!(
         "LEFT JOIN LATERAL (
-             SELECT CASE WHEN mode.retry THEN NOT {pin_pre_claim} AND {unordered_in_window}
-                         ELSE s.current_local_artifact_id IS NULL AND {unordered}
-                    END AS unordered
+             SELECT ({unordered}) AS unordered
               WHERE s.lifecycle IN ('suspended', 'restoring')
+             OFFSET 0
          ) history ON TRUE
          LEFT JOIN LATERAL (
              WITH candidates AS (
                  SELECT sn.id AS snapshot_id, ssl.storage_connection_string, sn.size_bytes,
-                        CASE WHEN mode.retry THEN {retry_rank} ELSE {rank} END AS rank,
+                        {rank} AS rank,
                         {captured} AS captured_at, sn.local_artifact_id AS artifact_id,
                         sn.artifact_kind, {pinned} AS pinned,
                         sn.timestamp, ssl.created_at AS location_created_at, ssl.id AS location_id,
-                        (mode.retry OR mode.newest OR {pinned}
-                         OR ((s.placement_changed_at IS NULL
-                              OR {captured} >= s.placement_changed_at)
-                             AND NOT {outranked})) AS fresh
+                        ({fresh}) AS fresh
                    FROM snapshots sn
                    JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
                   WHERE sn.sandbox_id = s.id
@@ -202,13 +227,7 @@ static SOURCE_JOINS: LazyLock<String> = LazyLock::new(|| {
                     AND ssl.orphaned_at IS NULL
                     AND sn.type = 'full'
                     AND sn.state = 'ready'
-                    AND CASE WHEN mode.retry THEN
-                            ({pinned} AND {window}) OR (NOT {pin_pre_claim} AND {retry})
-                        ELSE {pinned}
-                             OR (s.current_local_artifact_id IS NULL
-                                 AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
-                                 AND (NOT mode.newest OR {no_newer}))
-                        END
+                    AND ({eligible})
              )
              SELECT c.snapshot_id, c.storage_connection_string, c.size_bytes, c.pinned,
                     c.artifact_id, c.artifact_kind, c.rank, c.captured_at,
@@ -230,9 +249,16 @@ static SOURCE_JOINS: LazyLock<String> = LazyLock::new(|| {
                        c.timestamp DESC, c.snapshot_id DESC,
                        c.location_created_at DESC, c.location_id DESC
               LIMIT 1
-         ) pick ON TRUE
-         CROSS JOIN LATERAL (
-             SELECT NOT EXISTS (
+         ) pick ON TRUE"
+    )
+}
+
+// A pin tells a restore what to load, not whether an unfinished upload can go.
+fn newer_upload() -> String {
+    let inflight_rank = capture_rank("inflight");
+    let inflight_registered = capture_registered_at("inflight");
+    format!(
+        "EXISTS (
                  SELECT 1 FROM snapshots inflight
                   -- Compute the rank once for the generation and same-rank checks.
                   CROSS JOIN LATERAL (SELECT {inflight_rank} AS rank OFFSET 0) ir
@@ -244,50 +270,73 @@ static SOURCE_JOINS: LazyLock<String> = LazyLock::new(|| {
                     AND CASE WHEN pick.rank IS NOT NULL AND ir.rank IS NOT NULL
                                   AND pick.rank <> ir.rank THEN ir.rank > pick.rank
                              ELSE {inflight_registered} >= pick.captured_at END
-             ) AS no_newer_upload
-         ) disposal"
+             )"
     )
-});
+}
 
 /// The same selection for a row projected by the caller, including a
-/// hypothetical claim or a row with its placement cleared. Only disposal
-/// needs the tie and in-flight guards: a deterministic restore tiebreaker
-/// doesn't prove another capture disposable. Never look past a refused
-/// winner to a different location or an older capture.
-pub(crate) fn suspend_restore_candidate(
+/// hypothetical claim or a row with its placement cleared. Disposal checks
+/// a tie, a newer upload and legacy-reader agreement without changing the
+/// pick. Never look past a refused winner to another location or capture.
+pub(crate) fn restore_selection_join(
     name: &str,
     sandbox: &str,
     selector: SuspendRestoreSnapshot,
 ) -> String {
-    let mode = match selector {
-        SuspendRestoreSnapshot::RestoreRetrySource => RestoreSourceMode::Retry,
-        SuspendRestoreSnapshot::PlacementFresh => RestoreSourceMode::PlacementFresh,
-        SuspendRestoreSnapshot::NewestRemote => RestoreSourceMode::NewestFull,
-    };
+    let joins = source_joins(selector);
+    let upload = newer_upload();
+    let legacy = legacy_candidates(selector);
+    // Scope all the portability fragments' snapshots probes to one indexed
+    // read per projection. Keep all types and states: even a non-candidate
+    // can witness a post-claim pin or establish the first registration.
+    //
+    // The timestamp reader has no tie-breaker. Every possible first row
+    // must agree on the bytes and the validated location. Without artifact
+    // identity only the very same snapshot proves agreement. Remove this
+    // veto only once all deployed and rollback readers include #3140.
     format!(
         "LEFT JOIN LATERAL (
-             SELECT pick.artifact_id AS local_artifact_id, pick.artifact_kind, pick.tied,
-                    history.unordered, disposal.no_newer_upload,
-                    CASE WHEN disposal.no_newer_upload THEN pick.storage_connection_string END AS uri
+             WITH snapshots AS MATERIALIZED (
+                 SELECT id, sandbox_id, type, state, timestamp, generation, size_bytes,
+                        local_artifact_id, artifact_kind, artifact_origin
+                   FROM snapshots WHERE sandbox_id = {sandbox}.id
+             )
+             SELECT pick.snapshot_id, pick.artifact_id AS local_artifact_id, pick.artifact_kind,
+                    pick.tied, pick.storage_connection_string AS uri, history.unordered,
+                    pick.snapshot_id IS NOT NULL AND {upload} AS newer_upload,
+                    pick.snapshot_id IS NOT NULL AND NOT COALESCE((
+                        SELECT bool_and(
+                            (old.id = pick.snapshot_id OR
+                             (pick.artifact_id IS NOT NULL
+                              AND old.local_artifact_id IS NOT DISTINCT FROM pick.artifact_id
+                              AND old.artifact_kind IS NOT DISTINCT FROM pick.artifact_kind))
+                            AND old.storage_connection_string = pick.storage_connection_string)
+                          FROM (
+                              SELECT sn.id, sn.local_artifact_id, sn.artifact_kind,
+                                     ssl.storage_connection_string
+                                {legacy}
+                               ORDER BY sn.timestamp DESC FETCH FIRST 1 ROW WITH TIES
+                          ) old
+                    ), FALSE) AS legacy_disagrees
                FROM LATERAL (
                    SELECT {sandbox}.id, {sandbox}.lifecycle, {sandbox}.lifecycle_changed_at,
                           {sandbox}.placement_changed_at, {sandbox}.current_local_artifact_id,
                           {sandbox}.current_local_artifact_kind
                ) s
-               CROSS JOIN (SELECT {retry} AS retry, {newest} AS newest) mode
                {joins}
-         ) {name} ON TRUE",
-        retry = mode == RestoreSourceMode::Retry,
-        newest = mode == RestoreSourceMode::NewestFull,
-        joins = *SOURCE_JOINS
+         ) {name} ON TRUE"
     )
 }
 
-/// A new user wake needs a placement-fresh source and a retry after claim.
+/// A new user wake needs a placement-fresh source (NewestFull for Direct
+/// remote restore) and a retry after claim. Only Kubernetes used the
+/// pre-cutover timestamp reader; Direct already selected by capture order.
 /// An existing claim keeps its cutoff, even when a later branch has published
 /// a different pin. An evacuation uses NewestFull on every attempt; once
 /// claimed, disposal also needs its pre-claim source, not just a later
-/// publication that the evacuation could now load.
+/// publication that the evacuation could now load. Start can preserve a
+/// full pin: for a former host checking its cache, ask how that pinned row
+/// would restore if suspended now. It isn't itself eligible for a user wake.
 pub(super) async fn durable_restore_source(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -299,39 +348,53 @@ pub(super) async fn durable_restore_source(
         uri: Option<String>,
     }
     static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let read = |selector| {
+            let join = restore_selection_join("pick", "target", selector);
+            format!("SELECT target.direct, pick.* FROM target {join}")
+        };
+        let fresh = read(SuspendRestoreSnapshot::PlacementFresh);
+        let newest = read(SuspendRestoreSnapshot::NewestRemote);
+        let retry = read(SuspendRestoreSnapshot::RestoreRetrySource);
         sql!(format!(
-            "SELECT pick.snapshot_id, pick.artifact_id,
-                    CASE WHEN disposal.no_newer_upload AND NOT pick.tied
-                              AND (pick.artifact_kind = 'full'
-                                   OR (pick.artifact_id IS NULL AND pick.artifact_kind IS NULL))
-                         THEN pick.storage_connection_string END AS uri
-               FROM (
-                   SELECT id, lifecycle, placement_changed_at, current_local_artifact_id,
+            "WITH target AS MATERIALIZED (
+                   SELECT id, CASE WHEN lifecycle = 'started' THEN 'suspended' ELSE lifecycle END AS lifecycle,
+                          managed_by = $2 AS direct, placement_changed_at, current_local_artifact_id,
                           current_local_artifact_kind, evacuation_restore_target,
-                          CASE WHEN lifecycle = 'suspended' THEN statement_timestamp()
-                               ELSE lifecycle_changed_at END AS lifecycle_changed_at
-                     FROM sandboxes WHERE id = $1 AND lifecycle IN ('suspended', 'restoring')
-               ) s
-               CROSS JOIN LATERAL (
-                   SELECT FALSE AS retry, s.evacuation_restore_target IS NOT NULL AS newest
-                    WHERE s.lifecycle = 'suspended' OR s.evacuation_restore_target IS NOT NULL
+                          CASE WHEN lifecycle = 'restoring' THEN lifecycle_changed_at
+                               ELSE statement_timestamp() END AS lifecycle_changed_at
+                     FROM sandboxes WHERE id = $1 AND (
+                         lifecycle IN ('suspended', 'restoring')
+                         OR (lifecycle = 'started' AND current_local_artifact_id IS NOT NULL
+                             AND current_local_artifact_kind = 'full'))
+             ), sources AS (
+                   {fresh} WHERE NOT target.direct AND target.lifecycle = 'suspended'
+                             AND target.evacuation_restore_target IS NULL
                    UNION ALL
-                   SELECT TRUE, FALSE
-                    WHERE s.lifecycle = 'restoring' OR s.evacuation_restore_target IS NULL
-               ) mode
-               {joins}",
-            joins = *SOURCE_JOINS
+                   {newest} WHERE target.evacuation_restore_target IS NOT NULL
+                               OR (target.direct AND target.lifecycle = 'suspended')
+                   UNION ALL
+                   {retry} WHERE target.lifecycle = 'restoring' OR target.evacuation_restore_target IS NULL
+             )
+             SELECT snapshot_id, local_artifact_id AS artifact_id,
+                    CASE WHEN NOT newer_upload AND NOT tied AND (direct OR NOT legacy_disagrees)
+                              AND (artifact_kind = 'full'
+                                   OR (local_artifact_id IS NULL AND artifact_kind IS NULL))
+                         THEN uri END AS uri
+               FROM sources"
         ))
     });
     let rows: Vec<Source> = sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
+        .bind(SubstrateKind::Space)
         .fetch_all(executor.into_sqlx())
         .await?;
     let Some(first) = rows.first() else {
         return Ok(false);
     };
-    // Retries may read another backup attempt of the same immutable bytes.
-    // With no recorded identity only the very same snapshot proves agreement.
+    // Eviction asks about the sandbox, not a reported artifact. Retries may
+    // read another backup attempt of the same immutable bytes. Without an
+    // identity only the very same snapshot proves agreement; unlike drain
+    // we don't have to match a reported id.
     Ok(rows.iter().all(|row| {
         row.uri
             .as_deref()
@@ -352,20 +415,25 @@ pub async fn select_restore_source(
     mode: RestoreSourceMode,
     placement: RestoreSourcePlacement<'_>,
 ) -> Result<RestoreSourceSelection, DbError> {
-    static RESTORE: LazyLock<String> = LazyLock::new(|| {
+    fn ranked(selector: SuspendRestoreSnapshot) -> String {
+        let joins = source_joins(selector);
         sql!(format!(
             "SELECT pick.snapshot_id, pick.storage_connection_string, pick.size_bytes,
                     pick.pinned, history.unordered
                FROM sandboxes s
-               CROSS JOIN (SELECT $3::BOOLEAN AS retry, $4::BOOLEAN AS newest) mode
                {joins}
               WHERE s.id = $1
                 AND ($2::uuid[] IS NULL
                      OR s.active_node_id = ANY($2)
-                     OR s.target_node_id = ANY($2))",
-            joins = *SOURCE_JOINS,
+                     OR s.target_node_id = ANY($2))"
         ))
-    });
+    }
+    static FRESH: LazyLock<String> =
+        LazyLock::new(|| ranked(SuspendRestoreSnapshot::PlacementFresh));
+    static NEWEST: LazyLock<String> =
+        LazyLock::new(|| ranked(SuspendRestoreSnapshot::NewestRemote));
+    static RETRY: LazyLock<String> =
+        LazyLock::new(|| ranked(SuspendRestoreSnapshot::RestoreRetrySource));
     static NODE_LOOKUP: LazyLock<String> = LazyLock::new(|| {
         let pinned = snapshot_is_current_local_artifact("s", "sn");
         let rank_window = capture_rank_in_retry_window("s", "sn");
@@ -474,23 +542,19 @@ pub async fn select_restore_source(
         RestoreSourcePlacement::PlacedOn(node_ids) => Some(node_ids),
     };
     let query = match mode {
-        RestoreSourceMode::NodeLookup => {
-            sqlx::query_as::<_, SelectionRow>(sqlx::AssertSqlSafe(NODE_LOOKUP.as_str()))
-                .bind(sandbox_id)
-                .bind(node_ids)
-        }
-        RestoreSourceMode::PlacementFresh
-        | RestoreSourceMode::NewestFull
-        | RestoreSourceMode::Retry => sqlx::query_as(sqlx::AssertSqlSafe(RESTORE.as_str()))
+        RestoreSourceMode::NodeLookup => &NODE_LOOKUP,
+        RestoreSourceMode::PlacementFresh => &FRESH,
+        RestoreSourceMode::NewestFull => &NEWEST,
+        RestoreSourceMode::Retry => &RETRY,
+    };
+    Ok(
+        sqlx::query_as::<_, SelectionRow>(sqlx::AssertSqlSafe(query.as_str()))
             .bind(sandbox_id)
             .bind(node_ids)
-            .bind(mode == RestoreSourceMode::Retry)
-            .bind(mode == RestoreSourceMode::NewestFull),
-    };
-    Ok(query
-        .fetch_optional(executor.into_sqlx())
-        .await?
-        .map_or(RestoreSourceSelection::Unavailable, SelectionRow::selection))
+            .fetch_optional(executor.into_sqlx())
+            .await?
+            .map_or(RestoreSourceSelection::Unavailable, SelectionRow::selection),
+    )
 }
 
 impl SelectionRow {
@@ -708,9 +772,9 @@ pub enum SuspendRestoreSnapshot {
     PlacementFresh,
 }
 
-/// Legacy timestamp reader retained for mixed-reader compatibility tests.
-/// Not evidence of current recoverability.
-fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
+/// Pre-#3140 timestamp reader. A compatibility veto, never a source of
+/// authority for a current restore.
+fn legacy_candidates(snapshot: SuspendRestoreSnapshot) -> String {
     let selector = match snapshot {
         SuspendRestoreSnapshot::RestoreRetrySource => {
             restore_retry_source_snapshot_is_current("s", "sn")
@@ -726,19 +790,29 @@ fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
             format!("({marked} OR (s.current_local_artifact_id IS NULL AND {fresh}))")
         }
     };
-    sql!(format!(
-        "SELECT ssl.storage_connection_string
-           FROM sandboxes s
-           JOIN snapshots sn ON sn.sandbox_id = s.id
+    format!(
+        "FROM snapshots sn
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-          WHERE s.id = $1
+          WHERE sn.sandbox_id = s.id
             AND s.lifecycle IN ('suspended', 'restoring')
             AND ssl.orphaned_at IS NULL
             AND sn.type = 'full'
             AND sn.state = 'ready'
-            AND {selector}
-          ORDER BY sn.timestamp DESC
-          LIMIT 1"
+            AND {selector}"
+    )
+}
+
+fn suspend_restore_query(snapshot: SuspendRestoreSnapshot) -> String {
+    let candidates = legacy_candidates(snapshot);
+    sql!(format!(
+        "SELECT chosen.storage_connection_string
+           FROM sandboxes s
+           CROSS JOIN LATERAL (
+               SELECT ssl.storage_connection_string
+                 {candidates}
+                ORDER BY sn.timestamp DESC LIMIT 1
+           ) chosen
+          WHERE s.id = $1"
     ))
 }
 
