@@ -2074,6 +2074,109 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
     assert_eq!(new_snapshots[0].memory_mib, 2048);
 }
 
+enum CaptureReply {
+    Done,
+    Unavailable,
+    NotFound,
+    Refused,
+    NoReply,
+}
+
+use CaptureReply::{Done, NoReply, NotFound, Refused, Unavailable};
+
+impl CaptureReply {
+    async fn respond<T: Default>(&self) -> Result<Response<T>, Status> {
+        match self {
+            Done => Ok(Response::new(T::default())),
+            Unavailable => Err(Status::unavailable("connection refused")),
+            NotFound => Err(Status::not_found("gone")),
+            Refused => {
+                Err(pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status("retained"))
+            }
+            NoReply => std::future::pending().await,
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::delete_unavailable(&[Done], &[Unavailable, Unavailable, Done], false)]
+#[case::both_unavailable(&[Unavailable, Done], &[Unavailable, Done], false)]
+#[case::lost_reply(&[Done], &[NoReply, Done], false)]
+#[case::already_gone(&[Done], &[NotFound], false)]
+#[case::refused(&[Done], &[Refused], true)]
+#[case::exhausted(&[NoReply, NoReply], &[NoReply, NoReply], true)]
+#[tokio::test(start_paused = true)]
+async fn temporary_sandbox_cleanup_preserves_capture_result(
+    #[case] stop: &[CaptureReply],
+    #[case] delete: &[CaptureReply],
+    #[case] row_remains: bool,
+) {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    let id = Uuid::now_v7().to_string();
+    let present = Cell::new(false);
+    let interrupted = matches!(stop[0], Unavailable);
+    let (mut stops, mut deletes) = (stop.iter(), delete.iter());
+    let started = tokio::time::Instant::now();
+    let result = TemplateManagerService::capture_in_temporary_sandbox(
+        async {
+            assert!(!present.replace(true));
+            Ok(Response::new(sbx_proto::CreateResponse {
+                sandbox_id: id.clone(),
+                ..Default::default()
+            }))
+        },
+        60,
+        async |sandbox_id| {
+            assert_eq!(sandbox_id, id);
+            if interrupted {
+                Err(Status::internal("capture interrupted"))
+            } else {
+                Ok(snapshots::BuiltBaseSnapshot { memory_mib: 768 })
+            }
+        },
+        |request| {
+            assert_eq!(request.sandbox_id, id);
+            stops.next().expect("unexpected Stop retry").respond()
+        },
+        |request| {
+            assert_eq!(request.sandbox_id, id);
+            let reply = deletes.next().expect("unexpected Delete retry");
+            if matches!(reply, Done | NotFound) {
+                present.set(false);
+            }
+            reply.respond()
+        },
+    )
+    .await;
+
+    if interrupted {
+        let Err(error) = result else {
+            panic!("capture failure was lost")
+        };
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(error.message(), "capture interrupted");
+    } else {
+        assert_eq!(result.unwrap().memory_mib, 768);
+    }
+    assert_eq!(
+        present.get(),
+        row_remains,
+        "unexpected sandbox presence after capture"
+    );
+    assert_eq!(
+        (stops.len(), deletes.len()),
+        (0, 0),
+        "missing cleanup calls"
+    );
+    if matches!(stop[0], NoReply) {
+        assert_eq!(started.elapsed(), Duration::from_secs(120));
+    } else if delete.len() > 1 {
+        assert!(!started.elapsed().is_zero(), "retries must back off");
+    }
+}
+
 #[test]
 fn reconcile_desired_base_snapshot_prunes_idle_template_locks() {
     let conn = crate::db::test_conn();

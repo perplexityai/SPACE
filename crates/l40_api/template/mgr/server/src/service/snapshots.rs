@@ -1,7 +1,9 @@
 use super::*;
 mod retry_backoff;
 use pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER;
+use pplx_space_sbx_mgr_client::lazy_dedicated;
 pub(super) use retry_backoff::RetryBackoff;
+use std::time::Duration;
 
 pub(super) struct BuildBaseSnapshotArgs<'a> {
     pub(super) sandbox_id: &'a str,
@@ -611,38 +613,58 @@ impl TemplateManagerService {
         // Pool sandboxes can still start from this snapshot; the snapshot
         // builder itself must not snapshot a guest restored from an older
         // snapshot, or stale guest/sidecar state can get baked back in.
-        let create_resp = sbx_client
-            .create(base_snapshot_create_request(
+        Self::capture_in_temporary_sandbox(
+            sbx_client.clone().create(base_snapshot_create_request(
                 template_name,
                 content_hash,
                 partition,
                 snapshot_rootfs_size_mb,
                 runtime,
-            ))
+            )),
+            ready_timeout,
+            async |sandbox_id| {
+                self.do_build_base_snapshot(
+                    &mut sbx_client,
+                    BuildBaseSnapshotArgs {
+                        sandbox_id,
+                        template_name,
+                        content_hash,
+                        partition,
+                        vcpu,
+                        memory_mib,
+                        ready_timeout,
+                    },
+                )
+                .await
+            },
+            // The capture channel can still point at a draining predecessor.
+            // Dial the current socket on each cleanup attempt.
+            |request| async move { lazy_dedicated().stop(request).await },
+            |request| async move { lazy_dedicated().delete(request).await },
+        )
+        .await
+    }
+
+    pub(super) async fn capture_in_temporary_sandbox<Stop, Delete>(
+        create: impl Future<Output = Result<Response<sbx_proto::CreateResponse>, Status>>,
+        ready_timeout: u32,
+        build: impl AsyncFnOnce(&str) -> Result<BuiltBaseSnapshot, Status>,
+        mut stop: impl FnMut(sbx_proto::StopRequest) -> Stop,
+        mut delete: impl FnMut(sbx_proto::DeleteRequest) -> Delete,
+    ) -> Result<BuiltBaseSnapshot, Status>
+    where
+        Stop: Future<Output = Result<Response<sbx_proto::StopResponse>, Status>>,
+        Delete: Future<Output = Result<Response<sbx_proto::DeleteResponse>, Status>>,
+    {
+        let create_resp = create
             .await
             .map_err(|e| Status::internal(format!("sbx create: {e}")))?;
         let sandbox_id = create_resp.into_inner().sandbox_id;
 
-        let build_timeout = std::time::Duration::from_secs(
+        let build_timeout = Duration::from_secs(
             u64::from(ready_timeout).saturating_add(BASE_SNAPSHOT_BUILD_TIMEOUT_GRACE_SECS),
         );
-        let result = match tokio::time::timeout(
-            build_timeout,
-            self.do_build_base_snapshot(
-                &mut sbx_client,
-                BuildBaseSnapshotArgs {
-                    sandbox_id: &sandbox_id,
-                    template_name,
-                    content_hash,
-                    partition,
-                    vcpu,
-                    memory_mib,
-                    ready_timeout,
-                },
-            ),
-        )
-        .await
-        {
+        let result = match tokio::time::timeout(build_timeout, build(&sandbox_id)).await {
             Ok(result) => result,
             Err(_) => Err(Status::deadline_exceeded(format!(
                 "template base snapshot build timed out after {}s",
@@ -650,62 +672,38 @@ impl TemplateManagerService {
             ))),
         };
 
-        // Always stop and delete the temporary sandbox.
-        let cleanup_timeout =
-            std::time::Duration::from_secs(BASE_SNAPSHOT_BUILD_CLEANUP_TIMEOUT_SECS);
-        match tokio::time::timeout(
-            cleanup_timeout,
-            sbx_client.stop(pplx_space_sbx_mgr_client::proto::StopRequest {
+        // Stop must not spend Delete's budget or run again after Delete
+        // may have been admitted, even if its reply was lost.
+        if let Err(error) = retry_capture_cleanup("Stop", || {
+            stop(sbx_proto::StopRequest {
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
                 immediate_kill: false,
-            }),
-        )
+            })
+        })
         .await
         {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    %error,
-                    "failed to stop temporary base snapshot sandbox"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    timeout_secs = BASE_SNAPSHOT_BUILD_CLEANUP_TIMEOUT_SECS,
-                    "timed out stopping temporary base snapshot sandbox"
-                );
-            }
+            tracing::warn!(
+                %sandbox_id, %error,
+                "could not stop temporary base snapshot sandbox; attempting delete"
+            );
         }
-        match tokio::time::timeout(
-            cleanup_timeout,
-            sbx_client.delete(pplx_space_sbx_mgr_client::proto::DeleteRequest {
+        if let Err(error) = retry_capture_cleanup("Delete", || {
+            delete(sbx_proto::DeleteRequest {
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
-                blocking: true,
+                // Admission persists the delete; sandbox-manager owns completion.
+                blocking: false,
                 discard_retained_filesystem_reason: None,
-            }),
-        )
+            })
+        })
         .await
         {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    %error,
-                    "failed to delete temporary base snapshot sandbox"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    timeout_secs = BASE_SNAPSHOT_BUILD_CLEANUP_TIMEOUT_SECS,
-                    "timed out deleting temporary base snapshot sandbox"
-                );
-            }
+            tracing::warn!(
+                %sandbox_id, %error,
+                "could not confirm temporary base snapshot sandbox deletion; row needs cleanup"
+            );
         }
 
         result
@@ -1283,6 +1281,47 @@ impl TemplateManagerService {
         })
         .await;
     }
+}
+
+/// Allow one minute per operation for a peer drain and startup recovery,
+/// including dials, backoff and any attempt still waiting for a reply.
+async fn retry_capture_cleanup<T, F>(
+    command: &'static str,
+    mut call: impl FnMut() -> F,
+) -> Result<(), Status>
+where
+    F: Future<Output = Result<Response<T>, Status>>,
+{
+    use pplx_space_common_grpc::{
+        DEFAULT_GRPC_CONNECT_RETRY_POLICY, GrpcRetryContext, GrpcRetryPolicy,
+        is_client_transport_failure, retry_grpc_status_with_context_if,
+    };
+
+    const POLICY: GrpcRetryPolicy = GrpcRetryPolicy {
+        max_retries: 128,
+        max_elapsed: Duration::from_secs(60),
+        ..DEFAULT_GRPC_CONNECT_RETRY_POLICY
+    };
+    retry_grpc_status_with_context_if(
+        "sandbox-manager",
+        command,
+        POLICY,
+        GrpcRetryContext::with_timeout(POLICY.max_elapsed),
+        |error| error.code() == tonic::Code::DeadlineExceeded || is_client_transport_failure(error),
+        || {
+            let rpc = call();
+            async move {
+                let timeout = Duration::from_secs(BASE_SNAPSHOT_BUILD_CLEANUP_TIMEOUT_SECS);
+                match tokio::time::timeout(timeout, rpc).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(error)) if error.code() == tonic::Code::NotFound => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(Status::deadline_exceeded("cleanup attempt timed out")),
+                }
+            }
+        },
+    )
+    .await
 }
 
 /// Whether a rebuilt base snapshot in `partition` invalidates a pool sandbox
