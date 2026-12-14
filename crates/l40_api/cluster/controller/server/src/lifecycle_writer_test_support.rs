@@ -371,7 +371,7 @@ pub(crate) async fn insert_snapshot(
         pplx_space_snapshot_test_fixtures::aged::insert_location_without_org(
             pool,
             snapshot_id,
-            &format!("s3://synthetic-bucket/{snapshot_id}"),
+            &format!("s3://synthetic-bucket/{snapshot_id}?region=us-east-1"),
         )
         .await?;
     }
