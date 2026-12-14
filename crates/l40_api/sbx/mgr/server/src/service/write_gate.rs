@@ -84,7 +84,7 @@ pub(crate) enum NodeWriter {
     /// not the sandbox has a VM. It takes no artifact lock and is counted in
     /// flight until its state write commits.
     IdleStop,
-    /// A fresh Create or a missing-row restore (including an upgrade's
+    /// A fresh Create, a warm-pool clone or a missing-row restore (including an upgrade's
     /// stage). Counted before there is a row to scan, even when no VM will
     /// launch. A later launch or upgrade fence still needs its own admission.
     FirstMaterialization,

@@ -16,6 +16,7 @@ use super::network_runtime::{
 use super::validation::{
     reject_incompatible_template_arch, reject_incompatible_template_spaced_compatibility,
 };
+use super::write_gate::UnlockedWriter;
 use super::*;
 
 pub(super) async fn run_pool_donor_gateway_rollback<IF, IFut, PF, PFut>(
@@ -767,6 +768,12 @@ impl SandboxManagerService {
         let new_sandbox_id = SandboxId::from_str(&new_id)
             .map_err(|e| Status::internal(format!("generated invalid sandbox id: {e}")))?;
         let uuid8 = SandboxRuntimeLabel::from_sandbox_id(new_sandbox_id);
+
+        // The donor's locks protect its checkpoint, not admission of a new
+        // child. Count the child through publication or handoff to disposal.
+        let _materialization = self
+            .write_gate
+            .admit(&new_id, UnlockedWriter::FirstMaterialization)?;
 
         // Resolve template and compute hash
         let resolved_template = resolve_template_paths(
