@@ -1,0 +1,57 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l30_storage/sandbox/admission/store:lib": "pplx_space_sandbox_admission_store",
+    },
+    crate_name = "pplx_space_request_rate_limit",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l30_storage/sandbox/admission/store:lib",
+        "@crates//:blake3-1.8.7",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l30_storage/sandbox/admission/store:lib": "pplx_space_sandbox_admission_store",
+        "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
+    },
+    crate_name = "pplx_space_request_rate_limit",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    tags = ["service-redis"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l30_storage/sandbox/admission/store:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:blake3-1.8.7",
+        "@crates//:testcontainers-0.27.3",
+        "@crates//:testcontainers-modules-0.15.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

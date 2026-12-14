@@ -8566,6 +8566,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-request-rate-limit"
+version = "0.8.2"
+dependencies = [
+ "blake3",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-metrics-emit",
+ "pplx-space-sandbox-admission-store",
+ "pplx-space-test-env",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-request-spans"
 version = "0.8.2"
 dependencies = [
