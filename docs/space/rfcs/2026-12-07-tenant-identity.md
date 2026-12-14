@@ -112,10 +112,19 @@ Most tenants have none. The few that do are described without a tenants table:
   configuration keyed by tenant ID, in the same shape as the request-rate limit
   configuration. A tenant not listed gets defaults.
 
-### Keyed by tenant
+### Workloads keyed by tenant
 
-Quotas, request-rate limits, usage, dedicated node groups, template ownership
-and customer-managed encryption all key on `tenant_id`.
+Each of these keys on `tenant_id` in the end state. The table gives what it
+keys on today and whether keying it on a trusted, caller-supplied tenant works.
+
+| Workload | Today | On `tenant_id` | Works? |
+| --- | --- | --- | --- |
+| Billing and usage | SPACE does no metering. Callers bill on their own IDs. API platform bills on `api_org_id`, a random UUID. | Usage SPACE reports carries `tenant_id`. The caller maps it to its billing account. | Yes. Both known callers already hold a UUID per billed customer. SPACE never needs to know about billing accounts. |
+| Request-rate limits | One cluster-wide bucket per endpoint, checked before auth (#2987, closed). Nothing per customer. | A per-tenant bucket, keyed by `x-tenant-id`. | Yes, if the check moves after key auth: the header is trusted only on an authenticated request. The nil tenant is one shared bucket, so untagged traffic needs its own limit or an exemption. |
+| Sandbox quotas | Live sandboxes counted per `org_id`, plus a per-user share keyed by user (`public_operations::quota`). | Count by `sandboxes.tenant_id`. Custom limits come from configuration keyed by tenant. | Yes, after Phase 2 adds an index on live rows by `tenant_id`. The nil tenant must not share one quota, so org-keyed counting stays until callers send the header. The per-user share has no tenant equivalent; a caller that wants it enforces it itself. |
+| Dedicated node groups | `node_groups` row with a dedicated `org_id`. Placement admits a template only onto its org's group. | A `tenant_id` on the node group row. Placement matches it against the sandbox's `tenant_id`. | Yes. Under full trust, any key that sends a tenant gets that tenant's dedicated capacity. That matches the trust model, and it is the caller's responsibility. |
+| BYOK and credential encryption | Keys stored by `org_id`. The broker name is `COALESCE(upstream_org_id, organizations.id)`, plus a per-user sealed grant. Wrapped DEKs bind `organizations.id` in their AAD. | Key tables keyed by `tenant_id`. The broker name is `tenant_id`. SPACE authenticates as a workload, with no grant. | Partly. The broker name carries over unchanged. Two things are still needed: the broker must accept workload identity, and existing AAD must be handled before the drop (see Customer-managed keys). |
+| Template ownership | `templates.org_id` | `templates.tenant_id` | Yes. Same shape as sandboxes. |
 
 ### Customer-managed keys
 
@@ -131,6 +140,11 @@ and customer-managed encryption all key on `tenant_id`.
   snapshots are untouched. A fork gets its own DEK.
 - A DEK row lives as long as any archive or snapshot that needs it. Key tables
   never delete by cascade.
+- Grants today are minted per user and used per tenant. A sealed grant names
+  one upstream user, and the broker checks that user. SPACE stores the grant
+  on the sandbox it arrived with. Org-scoped operations, and sandboxes without
+  a live grant, borrow the freshest live grant from any sandbox in the org. A
+  tenant with no live grant cannot reach its key.
 - SPACE authenticates to the key broker by workload identity plus tenant. No
   per-user grant is needed, so suspend, restore and rotation work with no user
   present.
