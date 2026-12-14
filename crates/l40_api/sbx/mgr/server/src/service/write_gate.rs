@@ -29,19 +29,13 @@
 //! before the seal either finishes before that read or keeps the row
 //! pending, and one that asks after the seal is refused by its class. Two
 //! writers fall outside what the lock shows a drain: the idle auto-stop,
-//! which takes no artifact lock, and a runtime upgrade's stage of a sandbox
+//! which takes no artifact lock, and the first materialization of a sandbox
 //! absent from the node, which has no row until it adopts one. Each counts as
 //! an artifact producer in flight until it ends, which keeps a drain pending.
 //!
-//! Each class's rule is the one its call site applied before the gate, but a
-//! runtime upgrade's: the seal refused neither its stage
-//! ([`NodeWriter::UpgradeStage`]) nor its fence ([`NodeWriter::RuntimeUpgrade`])
-//! before, and now refuses each on a node known sealed. A node whose seal is
-//! unknown admits every writer, as a node never sealed does; only a VM
-//! activation is refused then. A class that is always admitted reads neither
-//! the seal nor the database, and a rule that needs the sandbox's row reads
-//! it only on a node known sealed, so a node never sealed admits as it did
-//! before the gate.
+//! A restart can follow the last clean drain report. Until the seal reads,
+//! refuse every writer whose rule depends on it, without consulting the
+//! sandbox's row. Always-admitted work reads neither the seal nor the row.
 
 use std::sync::Arc;
 
@@ -89,14 +83,10 @@ pub(crate) enum NodeWriter {
     /// not the sandbox has a VM. It takes no artifact lock and is counted in
     /// flight until its state write commits.
     IdleStop,
-    /// A runtime upgrade's stage of a sandbox absent from the node from its
-    /// suspend checkpoint, which leaves the sandbox suspended there. A node
-    /// known sealed refuses it: the upgrade lands on another node once the
-    /// drain has made the sandbox durable. It takes no artifact lock, and
-    /// has no row until it adopts one, so it is counted in flight until the
-    /// stage returns. The upgrade's fence decides again
-    /// ([`Self::RuntimeUpgrade`]).
-    UpgradeStage,
+    /// A fresh Create or a missing-row restore (including an upgrade's
+    /// stage). Counted before there is a row to scan, even when no VM will
+    /// launch. A later launch or upgrade fence still needs its own admission.
+    FirstMaterialization,
     /// A runtime upgrade's fence, under the artifact lock, before it
     /// finishes and preserves the disk. A node known sealed refuses one
     /// while the sandbox has no VM and isn't stopped: the upgrade lands on
@@ -140,15 +130,15 @@ impl From<LockedWriter> for NodeWriter {
 pub(crate) enum UnlockedWriter {
     /// [`NodeWriter::IdleStop`].
     IdleStop,
-    /// [`NodeWriter::UpgradeStage`].
-    UpgradeStage,
+    /// [`NodeWriter::FirstMaterialization`].
+    FirstMaterialization,
 }
 
 impl From<UnlockedWriter> for NodeWriter {
     fn from(writer: UnlockedWriter) -> Self {
         match writer {
             UnlockedWriter::IdleStop => Self::IdleStop,
-            UnlockedWriter::UpgradeStage => Self::UpgradeStage,
+            UnlockedWriter::FirstMaterialization => Self::FirstMaterialization,
         }
     }
 }
@@ -345,10 +335,14 @@ impl Refused {
         }
     }
 
-    fn row_unreadable(self, sandbox_id: &str, error: String) -> SealRefusal {
+    fn work(self) -> &'static str {
         let (Self::RuntimeUpgrade(work) | Self::Writer(work)) = self;
+        work
+    }
+
+    fn row_unreadable(self, sandbox_id: &str, error: String) -> SealRefusal {
         SealRefusal::RowUnreadable {
-            work,
+            work: self.work(),
             sandbox_id: sandbox_id.to_owned(),
             error,
         }
@@ -362,8 +356,8 @@ impl NodeWriter {
                 SealRule::RefuseSealedWithoutVm(Refused::Writer(producer.as_str()))
             }
             Self::IdleStop => SealRule::RefuseSealed(Refused::Writer("idle auto-stop")),
-            Self::UpgradeStage => {
-                SealRule::RefuseSealed(Refused::RuntimeUpgrade("runtime upgrade's stage"))
+            Self::FirstMaterialization => {
+                SealRule::RefuseSealed(Refused::Writer("first materialization"))
             }
             Self::RuntimeUpgrade => SealRule::RefuseSealedWithoutVmUnlessStopped(
                 Refused::RuntimeUpgrade("runtime upgrade"),
@@ -377,7 +371,7 @@ impl NodeWriter {
     const fn counted(self) -> bool {
         matches!(
             self,
-            Self::Producer(_) | Self::IdleStop | Self::UpgradeStage
+            Self::Producer(_) | Self::IdleStop | Self::FirstMaterialization
         )
     }
 }
@@ -413,8 +407,21 @@ fn decide(
     reading: SealReading,
     residency: impl FnOnce() -> Result<Residency, String>,
 ) -> Result<bool, SealRefusal> {
-    let SealReading::Sealed { generation } = reading else {
-        return Ok(writer.counted());
+    let generation = match reading {
+        SealReading::Unsealed => return Ok(writer.counted()),
+        SealReading::Sealed { generation } => generation,
+        SealReading::Unknown => {
+            let refused = match writer.rule() {
+                SealRule::Admit => return Ok(writer.counted()),
+                SealRule::RefuseSealed(refused)
+                | SealRule::RefuseSealedWithoutVm(refused)
+                | SealRule::RefuseSealedWithoutVmUnlessStopped(refused) => refused,
+            };
+            return Err(SealRefusal::WriterUnreadable {
+                work: refused.work(),
+                sandbox_id: sandbox_id.to_owned(),
+            });
+        }
     };
     let refused = match writer.rule() {
         SealRule::Admit => return Ok(writer.counted()),
@@ -740,8 +747,8 @@ impl NodeWriteGate {
         (wake, self.held(lock, sandbox_id, reader))
     }
 
-    /// Admit `writer` without the artifact lock: the idle auto-stop, and a
-    /// runtime upgrade's stage of a sandbox absent from the node.
+    /// Admit `writer` without the artifact lock: the idle auto-stop or the
+    /// first materialization of a sandbox absent from the node.
     pub(crate) fn admit(
         &self,
         sandbox_id: &str,
