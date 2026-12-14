@@ -260,25 +260,78 @@ fn restore_artifact_as_new_rejects_uri_source_mismatch_at_request_boundary() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
-/// A retry of an adopted artifact must still reach staging under the seal.
-/// Hold the staging lock so no transfer starts.
+/// A retry may resume an adopted artifact under seal, but cannot recreate
+/// the sandbox if Delete removed it while the retry waited for staging.
 #[tokio::test]
 async fn restoring_artifact_as_new_rematerializes_even_when_sealed() {
-    let mut request = restore_artifact_as_new_request();
-    let id = request.sandbox_id.clone();
-    let conn = crate::db::test_conn();
-    crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Restoring);
-    let service = SandboxManagerService::for_test(conn);
-    request.route_identity.as_mut().unwrap().current_node_id =
-        Some(service.local_node_id.unwrap().to_string());
-    service.activation_seal.seal(&service.db, 7).unwrap();
-    let staging = service.auto_lifecycle.staging_lock(&id);
-    let _held = staging.lock().await;
-    let before = Arc::strong_count(&staging);
-    let mut retry = Box::pin(service.start_sandbox(request, false));
-    assert!(futures_util::poll!(&mut retry).is_pending());
-    assert!(Arc::strong_count(&staging) > before, "retry waits to stage");
-    service.activation_seal.assert_quiesced();
+    use crate::service::recovery_cross_node::tests::{
+        UNOWNED_STAGING_DIR, insert_remote_restoring_row,
+    };
+
+    for deleted in [false, true] {
+        let mut request = restore_artifact_as_new_request();
+        let id = request.sandbox_id.clone();
+        let conn = crate::db::test_conn();
+        let source = request
+            .suspend_restore_storage_uri
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        insert_remote_restoring_row(
+            &conn,
+            &id,
+            &crate::restore_operation::RemoteRestoreOperation::metadata_staging(source),
+        );
+        // A retry can claim this legacy scope, but its unowned path stops
+        // cleanup before any transfer. Delete removes it along with the row.
+        let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+        assert!(
+            crate::db::insert_restore_transfer_scope(
+                &conn,
+                &id,
+                scope_id,
+                None,
+                None,
+                UNOWNED_STAGING_DIR
+            )
+            .unwrap()
+        );
+        let service = SandboxManagerService::for_test(conn);
+        let attempt = SandboxActivationAttemptId::new();
+        let identity = request.route_identity.as_mut().unwrap();
+        identity.current_node_id = Some(service.local_node_id.unwrap().to_string());
+        identity.activation_attempt_id = Some(attempt.to_string());
+        service.activation_seal.seal(&service.db, 7).unwrap();
+        let staging = service.auto_lifecycle.staging_lock(&id);
+        let held = staging.lock().await;
+        let before = Arc::strong_count(&staging);
+        let mut retry = Box::pin(service.start_sandbox(request, false));
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        assert!(Arc::strong_count(&staging) > before, "retry waits to stage");
+        service.activation_seal.assert_quiesced();
+        if deleted {
+            crate::db::delete_sandbox(&service.db_conn().unwrap(), &id).unwrap();
+        }
+        drop(held);
+        let error = retry.await.unwrap_err();
+        let db = service.db_conn().unwrap();
+        let scope = crate::db::restore_transfer_scope(&db, &id).unwrap();
+        let row = crate::db::read::sandbox(&db, &id).unwrap();
+        if deleted {
+            assert!(
+                scope.is_none(),
+                "retry minted a scope after Delete: {error}"
+            );
+            assert!(row.is_none());
+        } else {
+            let scope = scope.expect("the interrupted restore keeps its scope");
+            assert_eq!(scope.transfer_scope_id, scope_id);
+            assert_eq!(scope.activation_attempt_id, Some(attempt), "{error}");
+            assert!(row.unwrap().is_retryable_interrupted_restore());
+        }
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    }
 }
 
 fn write_cache_file(cache_dir: &std::path::Path, sandbox_id: &str, relative_path: &str) {
@@ -1079,11 +1132,18 @@ fn missing_row_restore_without_a_cluster_api_reports_the_sandbox_not_found() {
                 ..Default::default()
             };
 
-            let error = service
-                .start_sandbox(request, false)
+            // This first materialization already counts. A seal landing
+            // during the staging wait must not replace the lookup's answer.
+            let held = service.auto_lifecycle.staging_lock(&id).lock_owned().await;
+            let mut start = Box::pin(service.start_sandbox(request, false));
+            assert!(futures_util::poll!(&mut start).is_pending());
+            service.activation_seal.seal(&service.db, 7).unwrap();
+            drop(held);
+            let error = start
                 .await
                 .expect_err("no cluster API means no registered snapshot");
 
+            service.activation_seal.assert_quiesced();
             assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
             assert_eq!(error.message(), format!("sandbox not found: {id}"));
             assert!(

@@ -545,7 +545,7 @@ impl SandboxManagerService {
                         sandbox_id = %sandbox.id,
                         state = %sandbox.state,
                         reason = %sealed,
-                        "holding a due auto-stop while the node is sealed; nothing recorded"
+                        "holding a due auto-stop while the node is sealed or its seal is unreadable; nothing recorded"
                     );
                     self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
                     return Ok(());
