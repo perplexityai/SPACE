@@ -1468,18 +1468,67 @@ mod postgres_backed {
             return Ok(());
         };
         let node_id = NodeId::new();
-        let spec = StaleSandboxSpec {
-            newer_non_suspend_snapshot: true,
-            ..StaleSandboxSpec::stale(SandboxId::new(), node_id)
-        };
-        insert_stale_sandbox(&db.pool, &spec).await?;
         let store = ExecutionDbStore::new(db.pool.clone());
-        assert!(
-            list_all(&store).await?.is_empty(),
-            "the legacy freshness guard must reject a newer non-suspend full snapshot"
-        );
-        let outcome = store.retire_stale_execution(&candidate_for(&spec)).await?;
-        assert_eq!(outcome, RetireOutcome::SkippedSnapshotNotCurrent);
+        for pin in [None, Some(LocalArtifactId::new())] {
+            let id = SandboxId::new();
+            let spec = StaleSandboxSpec {
+                durable_suspend_snapshot: pin.is_none(),
+                newer_non_suspend_snapshot: true,
+                ..StaleSandboxSpec::stale(id, node_id)
+            };
+            insert_stale_sandbox(&db.pool, &spec).await?;
+            if let Some(pin) = pin {
+                // The pin qualifies on its own: registered after suspend but
+                // before the fixture's newer stop backup at +90s.
+                insert_snapshot(
+                    &db.pool,
+                    id,
+                    pin,
+                    ArtifactOrigin::Suspend,
+                    spec.lifecycle_age_secs - 60,
+                    SnapshotState::Ready,
+                    Some(ExecutionGeneration::new(spec.generation)?),
+                )
+                .await?;
+                let state = restore_pin_state(&db.pool, id).await?.expect("sandbox");
+                assert!(
+                    pin_restore_source(
+                        &db.pool.clone().into(),
+                        id,
+                        pin,
+                        state.lifecycle_changed_at.expect("suspended"),
+                        state.restore_node_id,
+                    )
+                    .await?
+                );
+            }
+            assert!(
+                list_all(&store).await?.is_empty(),
+                "a newer non-suspend full snapshot must block the scan even with pin={pin:?}"
+            );
+            let mut observed = candidate_for(&spec);
+            observed.current_local_artifact_id = pin;
+            let outcome = store.retire_stale_execution(&observed).await?;
+            assert_eq!(
+                outcome,
+                RetireOutcome::SkippedSnapshotNotCurrent,
+                "pin={pin:?}"
+            );
+            assert!(execution(&db.pool, &spec).await?.active);
+            let row = sandbox_store::get(&db.pool, id).await?.expect("sandbox");
+            assert_eq!(row.placement, "on_node");
+            assert_eq!(row.active_node_id, spec.active_node_id);
+            assert_eq!(row.target_node_id, spec.target_node_id);
+            assert_eq!(row.current_local_artifact_id, pin);
+            assert_eq!(
+                row.current_local_artifact_kind.as_deref(),
+                pin.map(|_| "full")
+            );
+            assert_eq!(
+                row.current_local_artifact_origin.as_deref(),
+                pin.map(|_| "suspend")
+            );
+        }
         Ok(())
     }
 
