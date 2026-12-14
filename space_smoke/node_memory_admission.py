@@ -132,10 +132,13 @@ class NodeMemoryAdmissionAssertions:
             node_manager_command=list(command),
         )
         # Armed before any write, so a write that half-applies is still put back.
+        # The scope unwinds last-armed first and each retry may use whatever
+        # cleanup budget is left, so the reserve, which keeps workers refusing
+        # new sandboxes, is armed last and retried before a slow API rollout.
         self._arm(
-            "node-manager memory admission reserve",
-            lambda: self._control.set_node_manager_memory_admission_reserve(command, None),
-            lambda: self._control.node_manager_command() == command,
+            "API create fail-fast",
+            lambda: self._control.set_create_fail_fast_env(fail_fast),
+            lambda: self._control.create_fail_fast_env() == fail_fast,
         )
         self._arm(
             "node-ctl memory clamp",
@@ -143,9 +146,9 @@ class NodeMemoryAdmissionAssertions:
             lambda: self._control.network_slots_memory_clamp_env() == clamp,
         )
         self._arm(
-            "API create fail-fast",
-            lambda: self._control.set_create_fail_fast_env(fail_fast),
-            lambda: self._control.create_fail_fast_env() == fail_fast,
+            "node-manager memory admission reserve",
+            lambda: self._control.set_node_manager_memory_admission_reserve(command, None),
+            lambda: self._control.node_manager_command() == command,
         )
 
     def _arm(self, name: str, restore: Callable[[], None], restored: Callable[[], bool]) -> None:
