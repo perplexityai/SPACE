@@ -846,14 +846,20 @@ impl SandboxManagerService {
                 };
                 saw_warning |= !page.warnings.is_empty();
                 classify_orphan_page(&page, gateway_run_root, &mut findings);
-                if saw_warning && (mode == InventoryMode::Diagnostic || page.complete) {
+                if saw_warning && mode == InventoryMode::Diagnostic {
                     return Err(Status::unavailable(
                         "orphan inventory incomplete or warning-bearing",
                     ));
                 }
+                if saw_warning && page.complete {
+                    return Err(Status::unavailable(
+                        "contradictory orphan inventory: marked complete despite a scanner warning",
+                    ));
+                }
                 if page.next_page_token.is_empty() {
-                    // A scanner failure clears `complete` for the entire walk,
-                    // but its warning appears only on the page that saw it.
+                    // A scanner failure clears `complete` for the entire walk.
+                    // Warnings are capped per page; we rely on node-manager
+                    // emitting the first warning of a failed scan.
                     // The classifier decides which warnings block a live drain.
                     if !page.complete && !saw_warning {
                         return Err(Status::unavailable(
