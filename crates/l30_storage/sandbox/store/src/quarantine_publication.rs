@@ -198,6 +198,7 @@ fn suspended_projection_candidates_query() -> String {
                       ) AS recovery_pins_artifact
            ) susp_ev
           WHERE s.active_node_id = $1
+            AND s.id = ANY($7::UUID[])
             AND input.published_lifecycle = 'suspended'
             AND (
                 (
@@ -269,11 +270,11 @@ fn suspended_projection_candidates_query() -> String {
 
 /// Lock, `FOR UPDATE OF s`, the sandboxes placed on `node_id` that the node
 /// published in `rows_json` (a recordset of
-/// [`TRANSITION_RECEIPT_RECORD_COLUMNS`]) as `suspended`, when the row may
-/// take the suspended projection or the published quarantine-recovery
-/// receipt is fenced to its episode and active execution generation. The
-/// locks last until the caller's transaction ends. The caller must pass its
-/// open transaction.
+/// [`TRANSITION_RECEIPT_RECORD_COLUMNS`]) as `suspended`. Return only those
+/// that may take the suspended projection or whose quarantine-recovery
+/// receipt is fenced to the episode and active execution generation. The
+/// caller must pass its open READ COMMITTED transaction; the locks last
+/// until that transaction ends.
 pub async fn lock_suspended_projection_candidates<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -285,6 +286,31 @@ where
 {
     static QUERY: LazyLock<String> =
         LazyLock::new(|| sql!(suspended_projection_candidates_query().as_str()));
+    // Retention can mark a snapshot deleting while holding its sandbox lock
+    // without changing the sandbox row. A wait on that row won't refresh the
+    // statement's snapshot of the catalog. Lock once per sandbox in ID order,
+    // then check readiness in a fresh statement only for the rows we locked.
+    let locked_ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
+        "SELECT s.id
+           FROM sandboxes s
+          WHERE s.active_node_id = $1
+            AND s.id IN (
+                SELECT input.sandbox_id
+                  FROM jsonb_to_recordset($2::jsonb) AS input(
+                      sandbox_id UUID, published_lifecycle TEXT
+                  )
+                 WHERE input.published_lifecycle = 'suspended'
+            )
+          ORDER BY s.id
+          FOR UPDATE OF s"
+    ))
+    .bind(node_id)
+    .bind(Json(&rows_json))
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+    if locked_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(node_id)
         .bind(Json(rows_json))
@@ -292,6 +318,7 @@ where
         .bind(binds.quarantine_source.as_str())
         .bind(binds.exact_policy.as_str())
         .bind(binds.exact_or_pre_quarantine_policy.as_str())
+        .bind(&locked_ids)
         .fetch_all(tx.into_sqlx())
         .await?)
 }

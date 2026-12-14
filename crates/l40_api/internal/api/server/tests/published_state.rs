@@ -2181,42 +2181,270 @@ async fn publishing_suspended_node_state_does_not_finalize_api_owned_suspend() -
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn publishing_suspended_node_state_cannot_pin_a_deleting_snapshot() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
+/// A restore keeps the previous full marker. The API has claimed another
+/// suspend but hasn't committed the new marker or retired generation two.
+async fn seed_suspending_restore(pool: &PgPool, node_id: NodeId) -> TestResult<SandboxId> {
+    use std::time::Duration;
+
+    use pplx_space_sandbox_test_fixtures::{
+        DbTime, ExecutionSeed, Placement, SandboxSeed, seed_execution, seed_sandbox,
     };
-    let node_id = NodeId::new();
-    let sandbox_id = SandboxId::new();
-    register_ready_worker_node(&db.pool, node_id).await?;
-    insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
-    insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.30")).await?;
-    let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
-    let local_artifact_id = snapshot_local_artifact_id(&db.pool, snapshot_id).await?;
-    let mut tx = Db::from(db.pool.clone()).begin().await?;
-    let claimed = pplx_space_snapshot_store::retention::claim(&mut tx, snapshot_id).await?;
-    tx.commit().await?;
-    if !claimed {
-        return Err(format!("snapshot {snapshot_id} was not claimed for deletion").into());
+    use pplx_space_snapshot_test_fixtures::{DbTime as SnapshotTime, aged};
+
+    let ago = |minutes: u64| DbTime::Ago(Duration::from_secs(60 * minutes));
+    let sandbox_id = seed_sandbox(
+        pool,
+        SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            lifecycle: SandboxLifecycle::Suspending.into(),
+            placement: Placement::OnNode,
+            active_node_id: Some(node_id),
+            target_node_id: Some(node_id),
+            created_at: ago(90),
+            placement_changed_at: Some(ago(75)),
+            lifecycle_changed_at: ago(66),
+            ..Default::default()
+        },
+    )
+    .await?;
+    seed_execution(
+        pool,
+        sandbox_id,
+        ExecutionSeed {
+            state: "suspended".into(),
+            active: false,
+            created_at: ago(90),
+            updated_at: ago(79),
+            terminated_at: Some(ago(79)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    seed_execution(
+        pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 2,
+            state: "running".into(),
+            pod_uid: Some("pod-uid-2".into()),
+            pod_ip: Some("100.64.0.30".parse()?),
+            created_at: ago(75),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let prior = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
+    assert_eq!(
+        aged::date_snapshot(pool, prior, SnapshotTime::seconds_ago(80 * 60)).await?,
+        1
+    );
+    pin_suspend_snapshot_artifact(pool, sandbox_id, prior).await?;
+    Ok(sandbox_id)
+}
+
+/// Retention counts newer ready attempts, but publication orders unstamped
+/// captures by first registration. Age the catalog clocks to put the suspend
+/// outside the grace period, keeping the named captures older than it.
+async fn register_prunable_suspend(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    current: LocalArtifactId,
+) -> TestResult<SnapshotId> {
+    use pplx_space_snapshot_model::SnapshotName;
+    use pplx_space_snapshot_test_fixtures::{DbTime, aged};
+
+    let attempt = async |artifact, state, minutes: i64| -> TestResult<SnapshotId> {
+        let id = SnapshotId::new();
+        register_snapshot(
+            pool,
+            NewSnapshot::new(
+                id,
+                sandbox_id,
+                SnapshotKind::Full,
+                SnapshotState::Creating,
+                OrgId::from_uuid(TEST_ORG_ID),
+                ExactStorageUri::parse(&format!("s3://space-test/{id}?region=us-east-1"))?,
+            )
+            .with_source_node_id(Some(node_id))
+            .with_artifact(artifact),
+        )
+        .await?;
+        assert_eq!(
+            aged::date_snapshot(pool, id, DbTime::seconds_ago(60 * minutes)).await?,
+            1
+        );
+        pplx_space_snapshot_store::upload::finalize_attempt(pool, id, state, None, None)
+            .await?
+            .ok_or("missing upload attempt")?;
+        Ok(id)
+    };
+    let mut retries = Vec::new();
+    for name in ["one", "two", "three"] {
+        let capture = SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            ArtifactKind::Full,
+            ArtifactOrigin::Snapshot,
+            Some(SnapshotName::parse(name)?),
+        )?;
+        attempt(capture.clone(), SnapshotState::Failed, 70).await?;
+        retries.push(capture);
     }
+    let suspend = SnapshotArtifact::new(
+        Some(current),
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+        None,
+    )?;
+    let snapshot_id = attempt(suspend, SnapshotState::Ready, 65).await?;
+    for capture in retries {
+        attempt(capture, SnapshotState::Ready, 64).await?;
+    }
+    Ok(snapshot_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuspendPublicationOrder {
+    BeforeClaim,
+    AfterCommit,
+    WaitingOnClaim,
+}
+
+#[rstest::rstest]
+#[case::publication_first(SuspendPublicationOrder::BeforeClaim)]
+#[case::committed_claim(SuspendPublicationOrder::AfterCommit)]
+#[case::claim_first(SuspendPublicationOrder::WaitingOnClaim)]
+#[tokio::test(flavor = "current_thread")]
+async fn publishing_suspended_node_state_cannot_pin_a_deleting_snapshot(
+    #[case] order: SuspendPublicationOrder,
+) -> TestResult {
+    use std::time::Duration;
+
+    use pplx_space_sandbox_store::{fork_source_lifecycle, snapshot_retention_claim};
+    use pplx_space_snapshot_store::retention;
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    register_ready_worker_node(pool, node_id).await?;
+    let sandbox_id = seed_suspending_restore(pool, node_id).await?;
+    let before = sandbox_row(pool, sandbox_id).await?;
+    let previous = before
+        .current_local_artifact_id
+        .ok_or("missing previous marker")?;
+    let current = LocalArtifactId::new();
     let mut published = published_sandbox_state(sandbox_id, "suspended");
-    published.execution_generation = Some(1);
-    published.pod_uid = Some("pod-uid-1".to_string());
-    published.current_local_artifact_id = Some(local_artifact_id.to_string());
+    published.execution_generation = Some(2);
+    published.pod_uid = Some("pod-uid-2".to_string());
+    published.current_local_artifact_id = Some(current.to_string());
     published.current_local_artifact_kind =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32);
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
+    let suspend_claimed_at = before.lifecycle_changed_at.unix_timestamp();
+    published.last_used_at = Some(timestamp(suspend_claimed_at - 60));
+    published.last_access_at = published.last_used_at;
+    published.last_command_at = published.last_used_at;
+    published.next_auto_event_at = Some(timestamp(suspend_claimed_at + 7200));
+    let service = ClusterApiService::new(pool.clone());
+    let publish = async || -> TestResult {
+        let mut request = Request::new(PublishNodeStateRequest {
+            node_id: node_id.to_string(),
+            role: Some(ProtoNodeRole::Worker as i32),
+            sandboxes: vec![published.clone()],
+            ..Default::default()
+        });
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(([127, 0, 0, 1], 49000).into()),
+            });
+        let response = service.publish_node_state(request).await?.into_inner();
+        assert_eq!(response.sandboxes_accepted, 1);
+        Ok(())
+    };
+    // Publish before upload so the repeated report changes neither activity
+    // nor the idle deadline and carries no activation receipt.
+    publish().await?;
+    let snapshot_id = register_prunable_suspend(pool, sandbox_id, node_id, current).await?;
+    let min_age = Some(Duration::from_secs(3600));
+    let candidates = retention::candidates(pool, &[snapshot_id], 3, 1, min_age).await?;
+    assert_eq!(candidates.len(), 1);
+    let publication_first = order == SuspendPublicationOrder::BeforeClaim;
+    if publication_first {
+        publish().await?;
+    }
 
-    let mut tx = Db::from(db.pool.clone()).begin().await?;
-    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
-    tx.commit().await?;
-
-    let row = sandbox_execution_artifact_row(&db.pool, sandbox_id).await?;
-    assert_eq!(row.lifecycle, "suspending");
-    assert!(row.active);
-    assert_eq!(row.state, "running");
-    assert_eq!(row.current_local_artifact_id, None);
+    // Use retention's store verbs so we can hold its transaction open
+    // between the conditional claim and commit.
+    let mut claim = pool.begin().await?;
+    fork_source_lifecycle::lock_fork_source_lifecycle(&mut *claim, sandbox_id).await?;
+    snapshot_retention_claim::lock_snapshot_owner(&mut *claim, snapshot_id, sandbox_id)
+        .await?
+        .ok_or("missing snapshot owner")?;
+    assert_eq!(
+        retention::lock_sandbox_snapshot_state(&mut *claim, snapshot_id, sandbox_id)
+            .await?
+            .as_deref(),
+        Some("ready")
+    );
+    retention::lock_usable_storage_location(&mut *claim, snapshot_id)
+        .await?
+        .ok_or("missing location")?;
+    let safety = retention::claim_safety(&mut *claim, snapshot_id, 3, min_age)
+        .await?
+        .ok_or("missing candidate")?;
+    assert!(safety.floor_ok && safety.age_ok);
+    assert_eq!(safety.restore_source_ok, !publication_first);
+    if !publication_first {
+        assert!(retention::claim(&mut *claim, snapshot_id).await?);
+    }
+    match order {
+        SuspendPublicationOrder::BeforeClaim => claim.rollback().await?,
+        SuspendPublicationOrder::AfterCommit => {
+            claim.commit().await?;
+            publish().await?;
+        }
+        SuspendPublicationOrder::WaitingOnClaim => {
+            // Only the RPC and the claim run in this database. Release the
+            // claim once PostgreSQL confirms the RPC is waiting on it.
+            let commit_when_blocked = async {
+                while !sqlx::query_scalar::<_, bool>(sql!(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                      AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                ))
+                .fetch_one(&mut *claim)
+                .await?
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                claim.commit().await?;
+                TestResult::Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::try_join!(publish(), commit_when_blocked)
+            })
+            .await??;
+        }
+    }
+    let row = sandbox_row(pool, sandbox_id).await?;
+    let execution = execution_at(pool, sandbox_id, 2).await?;
+    let expected = if publication_first {
+        ("suspended", Some(current), false, "suspended")
+    } else {
+        ("suspending", Some(previous), true, "running")
+    };
+    assert_eq!(
+        (
+            row.lifecycle.as_str(),
+            row.current_local_artifact_id,
+            execution.active,
+            execution.state.as_str()
+        ),
+        expected,
+        "prior: {previous}, published: {current}"
+    );
     Ok(())
 }
 
@@ -2299,17 +2527,19 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     let snapshot_id = insert_ready_suspend_snapshot(&db.pool, sandbox_id, node_id).await?;
     let local_artifact_id = snapshot_local_artifact_id(&db.pool, snapshot_id).await?;
     let mut published = published_sandbox_state(sandbox_id, "suspended");
-    published.execution_generation = Some(2);
-    published.pod_uid = Some("pod-uid-2".to_string());
     published.current_local_artifact_id = Some(local_artifact_id.to_string());
     published.current_local_artifact_kind =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32);
     published.current_local_artifact_origin =
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
 
-    let mut tx = Db::from(db.pool.clone()).begin().await?;
-    publish_sandbox_states(&mut tx, node_id, &[published]).await?;
-    tx.commit().await?;
+    for (generation, uid) in [(1, "pod-uid-2"), (2, "pod-uid-1")] {
+        published.execution_generation = Some(generation);
+        published.pod_uid = Some(uid.to_string());
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, std::slice::from_ref(&published)).await?;
+        tx.commit().await?;
+    }
 
     // A mismatched execution identity must not finalize: lifecycle stays
     // `suspending` and the execution stays owned (`active`).
