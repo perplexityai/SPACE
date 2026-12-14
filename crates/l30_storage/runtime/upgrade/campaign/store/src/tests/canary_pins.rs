@@ -108,6 +108,8 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         assert!(finish_item(pool, &l1[0], &ItemOutcome::Release(ItemError::new("gated"))).await?);
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
         reset_all(pool, cid).await?;
+        let l_r = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l_r[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
         let l_sk = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         assert!(
             finish_item(
