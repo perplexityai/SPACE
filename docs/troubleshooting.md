@@ -259,6 +259,24 @@ A drain suspends a running sandbox the way an idle auto-pause does, and restores
 
 The first release drains clean nodes only. A node whose preview lists a quarantined sandbox, a sandbox whose cleanup failed, or a phantom holder (a sandbox the control plane places on the node though the node doesn't host it) won't reach `:terminate`: resolve those first. The quick preview used by `:drain` skips both node-manager's orphan inventory and the on-disk snapshot check. The full `drain-v2-preview` includes both, comparing every sandbox's snapshot directory with its local artifact registry. A live drain makes that comparison only for otherwise finished rows.
 
+**Upgrading workers.** The checks for retained filesystems that may be the
+only copy and for unregistered user snapshots run in sandbox-manager. A
+controller upgrade alone doesn't add them, and a worker upgrade doesn't
+change an earlier report. To rely on these checks, the upgraded worker must
+return a fresh, clean `DrainNode` report for the current generation when the
+controller rechecks in `terminating`, before the fence.
+
+Turning off `SPACE_DRAIN_V2_ENABLED` doesn't stop drains in flight:
+
+- For an unfenced v2 drain, require `:undrain` to succeed and wait for the
+  node's cancel to finish (`drain_engine` clears, not just the phase). Verify
+  that the sandbox-manager running on that node includes both checks. Rerun
+  the full `drain-v2-preview`, resolve any blockers and start a new v2 drain
+  generation.
+- If the fence wins the race, `:undrain` is refused. Follow the fenced
+  instance guidance below for any fenced or dispatched termination. An
+  upgrade can't undo it or make it safe.
+
 **Snapshot inventory over budget.** The check counts every named snapshot row
 per sandbox, including backed-up captures. Exceeding 4,096 rows or 16 MiB of
 raw row data (not snapshot bytes) returns `Unavailable` with `inventory exceeds
