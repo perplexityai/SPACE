@@ -32,6 +32,15 @@ disk_used_pct() {
   fi
 }
 
+same_filesystem() {
+  local path_a="$1"
+  local path_b="$2"
+  local dev_a dev_b
+  dev_a="$(stat -c '%d' "$path_a" 2>/dev/null || true)"
+  dev_b="$(stat -c '%d' "$path_b" 2>/dev/null || true)"
+  [[ -n "$dev_a" && "$dev_a" == "$dev_b" ]]
+}
+
 guard_runner_disk() {
   local clean_pct="${BB_DISK_CLEAN_PCT:-75}"
   local rotate_pct="${BB_DISK_ROTATE_PCT:-80}"
@@ -69,14 +78,15 @@ guard_runner_disk() {
   fi
 
   echo "[bb-workflow-disk-guard] Disk still ${used_pct}% full (>= ${rotate_pct}%); rotating repository and workspace caches..." >&2
+  local output_user_root
+  output_user_root="$("$bazel_bin" "${startup[@]}" info output_user_root 2>/dev/null || true)"
+  if [[ -z "$output_user_root" ]]; then
+    output_user_root="${cache_root}/_bazel_${USER:-$(id -un)}"
+  fi
+
   local repo_cache_paths=()
-  if [[ -d "$cache_root" ]]; then
-    local repo_cache_dir
-    for repo_cache_dir in "$cache_root"/_bazel_*/cache/repos; do
-      if [[ -d "$repo_cache_dir" ]]; then
-        repo_cache_paths+=("$repo_cache_dir")
-      fi
-    done
+  if [[ -d "${output_user_root}/cache/repos" ]]; then
+    repo_cache_paths+=("${output_user_root}/cache/repos")
   fi
   local configured_repo_cache
   configured_repo_cache="$("$bazel_bin" "${startup[@]}" info repository_cache 2>/dev/null || true)"
@@ -86,7 +96,9 @@ guard_runner_disk() {
   if (( ${#repo_cache_paths[@]} > 0 )); then
     local path
     for path in "${repo_cache_paths[@]}"; do
-      rm -rf "$path" || true
+      if same_filesystem "$path" "$probe_path"; then
+        rm -rf "$path" || true
+      fi
     done
   fi
   "$bazel_bin" "${startup[@]}" clean --expunge >&2 || true
