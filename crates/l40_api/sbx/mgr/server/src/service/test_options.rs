@@ -83,6 +83,7 @@ impl SandboxManagerServiceOptions {
             template_resolver: crate::template_resolver::fake::unbound(
                 &scratch.join("absent-template-manager.sock"),
             ),
+            feature_flags: None,
             cleanup_run_dir: Some(scratch.to_owned()),
             create_cache_dir: Some(scratch.join("cache")),
             pause_reconciliation_backoff: None,

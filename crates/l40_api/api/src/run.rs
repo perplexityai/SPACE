@@ -99,6 +99,7 @@ impl std::fmt::Debug for ApiRunConfig {
 pub struct ApiExtensions {
     external_console_authenticator:
         Option<std::sync::Arc<dyn crate::external_console::ExternalConsoleAuthenticator>>,
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
 }
 
 impl ApiExtensions {
@@ -114,6 +115,16 @@ impl ApiExtensions {
         self.external_console_authenticator = Some(authenticator);
         self
     }
+
+    /// Use `feature_flags` instead of constructing the default client from the
+    /// environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub fn with_feature_flags(
+        mut self,
+        feature_flags: pplx_space_feature_flags::FeatureFlagClient,
+    ) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
 }
 
 impl std::fmt::Debug for ApiExtensions {
@@ -124,6 +135,7 @@ impl std::fmt::Debug for ApiExtensions {
                 "external_console_authenticator",
                 &self.external_console_authenticator.is_some(),
             )
+            .field("feature_flags", &self.feature_flags.is_some())
             .finish()
     }
 }
@@ -252,7 +264,7 @@ pub async fn run_with(
     let drain_signal = pplx_space_service_lifecycle::DrainSignal::new();
     let shutdown_token = drain_before_shutdown(drain_signal.clone(), shutdown);
     let task_tracker = TaskTracker::new();
-    let mut state = AppState::from_pools_with_lifecycle(
+    let mut state = AppState::from_pools_with_lifecycle_and_feature_flags(
         pool,
         credentials_pool,
         drain_signal,
@@ -260,6 +272,7 @@ pub async fn run_with(
         task_tracker.clone(),
         route_ed25519_authority.map(std::sync::Arc::new),
         tls_interception_exemptions,
+        extensions.feature_flags,
     )
     .await?;
     if let Some(external_console) = external_console {

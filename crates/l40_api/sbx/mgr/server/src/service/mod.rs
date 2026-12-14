@@ -997,6 +997,9 @@ pub struct SandboxManagerServiceOptions {
     pub volume_manager_socket_path: PathBuf,
     /// Every template-manager `GetTemplate` the service and its subsystems ask.
     pub template_resolver: Arc<dyn crate::template_resolver::TemplateResolver>,
+    /// Optional pre-constructed feature-flag client. `None` resolves one from
+    /// the environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
     /// Run directory whose `fc.pid` links stop and delete target selection
     /// reads in test builds. `None` reads the fixed sandbox run directory.
     #[cfg(test)]
@@ -1040,6 +1043,7 @@ impl Default for SandboxManagerServiceOptions {
             node_manager: NodeManagerConnector::host(),
             volume_manager_socket_path: PathBuf::from(pplx_space_volmgr_client::VOLMGR_SOCKET),
             template_resolver: Arc::new(crate::template_resolver::HostTemplateManager),
+            feature_flags: None,
             #[cfg(test)]
             cleanup_run_dir: None,
             #[cfg(test)]
@@ -1693,7 +1697,9 @@ impl SandboxManagerService {
             auto_lifecycle.clone(),
         );
         let network_policy_reconcile_queue = NetworkPolicyReconcileQueue::default();
-        let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
+        let feature_flags = options
+            .feature_flags
+            .unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
         // Force the lazy known-egress env parse here rather than on the first
         // gateway launch, so a rejected local list is an error in the startup
         // log instead of one line buried in an unrelated sandbox create.
