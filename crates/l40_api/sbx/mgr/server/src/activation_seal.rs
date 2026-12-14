@@ -316,7 +316,8 @@ impl SealState {
                     tracing::warn!(
                         %error,
                         unreadable_secs = now.duration_since(unreadable.since).as_secs(),
-                        "the activation seal is still unreadable; refusing VM activations"
+                        "the activation seal is still unreadable; refusing VM activations and \
+                         seal-dependent writers"
                     );
                 } else {
                     tracing::debug!(%error, "the activation seal is still unreadable");
@@ -335,7 +336,8 @@ impl ActivationSeal {
         let record = crate::db::read::activation_seal(conn).map_err(|error| {
             tracing::error!(
                 %error,
-                "cannot read the activation seal; refusing VM activations until it reads"
+                "cannot read the activation seal; refusing VM activations and seal-dependent \
+                 writers until it reads"
             );
             error.to_string()
         });
