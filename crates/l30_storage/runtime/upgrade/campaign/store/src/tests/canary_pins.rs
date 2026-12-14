@@ -523,12 +523,15 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
             .await?;
     assert_eq!(unpinned.items.len(), 1);
     assert_eq!(unpinned.items[0].sandbox_id, can_a);
-    set_mark(
-        pool,
-        (can_cid, can_a),
-        (false, 0, Some("before fresh run started: busy")),
-    )
-    .await?;
+    set_mark(pool, (can_cid, can_a), (false, 0, Some("timeout"))).await?;
+    let sp_pre =
+        stopped_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
+            .await?;
+    let st_pre =
+        started_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
+            .await?;
+    assert_eq!((sp_pre.items.len(), sp_pre.items[0].sandbox_id), (1, can_a));
+    assert_eq!((st_pre.items.len(), st_pre.items[0].sandbox_id), (1, can_a));
     set_mark(pool, (can_cid, can_b), (true, 1, Some("timeout"))).await?;
     let sp_pin =
         stopped_pending_target_sandboxes(pool, can_cid, SubstrateKind::Kubernetes, &[], None, 1)
