@@ -124,11 +124,11 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
         OpNone
     );
     assert_eq!(external_activation_since(pool, sbx_ts, since).await?, OpOk);
-    // Stop at/after dispatched_at fences even with an earlier activation; older stop does not.
+    // Stop at/after dispatched_at fences even with a later activation; older stop does not.
     sqlx::query(set_ext)
         .bind(sbx_ts)
         .bind(Some(disp))
-        .bind(Some(mid + time::Duration::seconds(1)))
+        .bind(Some(disp + time::Duration::seconds(1)))
         .execute(pool)
         .await?;
     assert_eq!(external_stop_since(pool, sbx_ts, since, disp).await?, OpOk);
@@ -144,6 +144,24 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
     );
     assert_eq!(
         external_activation_since(pool, sbx_ts, since).await?,
+        OpNone
+    );
+    // Mixed-version rollout: non-NULL stamps predating the window still fall back to receipts.
+    put_op(&tid_ts, Stop, OkSt, mid, Some(mid), &j0, &j0).await?;
+    assert_eq!(external_stop_since(pool, sbx_ts, since, disp).await?, OpOk);
+    put_op(
+        &tid_ts,
+        Start,
+        OkSt,
+        mid + time::Duration::seconds(1),
+        Some(mid + time::Duration::seconds(1)),
+        &j0,
+        &j0,
+    )
+    .await?;
+    assert_eq!(external_activation_since(pool, sbx_ts, since).await?, OpOk);
+    assert_eq!(
+        external_stop_since(pool, sbx_ts, since, disp).await?,
         OpNone
     );
     // `delete_sandbox` leaves `last_external_stopped_at` untouched, so its receipt still fences.
