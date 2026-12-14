@@ -348,7 +348,12 @@ impl AdminClient {
                 let all_blocked =
                     |p: &UpgradePolicy| confirmed_blocked.iter().all(|&e| is_blocked(p, e));
                 match self.fetch_upgrade_policy().await {
-                    Ok(rc) if rc.generation == lp.generation && all_blocked(&rc) => {
+                    Ok(rc)
+                        if rc.generation == lp.generation
+                            && all_blocked(&rc)
+                            && effective_target
+                                .is_none_or(|t| is_active_allowed_default(&rc, t)) =>
+                    {
                         match self
                             .verify_cluster_unchanged(&cluster, "cordon dispatch")
                             .await
@@ -365,7 +370,7 @@ impl AdminClient {
                     Ok(rc) => {
                         nodes.blocked_policy_intact = all_blocked(&rc);
                         push_warn_fail(format!(
-                            "live runtime policy changed to generation {} before cordon dispatch; no cordon requests sent",
+                            "live runtime policy or target default changed at generation {} before cordon dispatch; no cordon requests sent",
                             rc.generation
                         ));
                     }
@@ -564,6 +569,13 @@ impl AdminClient {
                 _ => self.fetch_upgrade_policy().await?,
             };
             let prev_state = current.entry(environment).map(|e| e.state);
+            if attempt > 0 || seeded_policy.is_none() {
+                self.verify_cluster_unchanged(cluster, "block baseline refresh")
+                    .await?;
+            }
+            validate_block_default_guard(&[environment], &current)?;
+            validate_active_target_default(target, &current, "blocking")
+                .map_err(CliError::Argument)?;
             if (attempt > 0 || seeded_policy.is_none())
                 && !*put_sent
                 && let Some((doc, store, lock)) = refresh_baseline.as_deref_mut()
@@ -572,14 +584,9 @@ impl AdminClient {
                     .as_ref()
                     .is_none_or(|b| b.generation != current.generation)
             {
-                self.verify_cluster_unchanged(cluster, "block baseline refresh")
-                    .await?;
                 doc.baseline_policy = Some(current.to_saved_snapshot());
                 store.save(doc, *lock)?;
             }
-            validate_block_default_guard(&[environment], &current)?;
-            validate_active_target_default(target, &current, "blocking")
-                .map_err(CliError::Argument)?;
             if is_blocked(&current, environment) {
                 return Ok((
                     current.generation,
