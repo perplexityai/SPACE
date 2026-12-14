@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn artifact_context_keeps_its_stored_format_and_identifies_one_sandbox() {
+    use pplx_space_accounts::OrgId;
+    use pplx_space_sandbox_model::SandboxId;
+    use uuid::Uuid;
+
+    let org = OrgId::from_uuid(Uuid::from_u128(1));
+    let sandbox = SandboxId::from_uuid(Uuid::from_u128(2));
+    let aad = artifact_wrap_aad(org, &sandbox);
+    assert_eq!(
+        aad,
+        [
+            b"space-artifact-wrap/v1\0".as_slice(),
+            &[0; 15],
+            &[1],
+            &[0; 15],
+            &[2]
+        ]
+        .concat()
+    );
+    for (owner, bytes, expected) in [
+        (org, aad.clone(), Some(sandbox)),
+        (OrgId::new(), aad.clone(), None),
+        (org, volume_wrap_aad(org, &sandbox), None),
+        (org, aad[..aad.len() - 1].to_vec(), None),
+        (org, [aad.as_slice(), &[0]].concat(), None),
+    ] {
+        assert_eq!(sandbox_from_artifact_wrap_aad(owner, &bytes), expected);
+    }
+}
+
+#[test]
 fn provider_round_trips_persisted_string() {
     for p in [
         KekProvider::AwsKms,

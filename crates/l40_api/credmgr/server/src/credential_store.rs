@@ -24,7 +24,7 @@ pub enum CredentialStoreError {
     Query(#[from] DbError),
 }
 
-/// The authenticated authority used when resolving a sandbox's volume key.
+/// The authenticated authority used when resolving a sandbox's encryption keys.
 /// Only the local root operator may perform an unrestricted lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxOwnerScope {
