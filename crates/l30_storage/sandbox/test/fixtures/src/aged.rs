@@ -13,8 +13,8 @@
 //! don't have.
 //! `created_at`, `placement_changed_at` and `active_execution_last_updated_at`
 //! set the instants a reader orders or compares rows by, and
-//! `direct_resident_since` and `execution_written_an_hour_ago` insert a row
-//! already that old.
+//! `direct_resident_since`, `execution_written_an_hour_ago` and
+//! `insert_suspended_pins` insert rows already that old.
 //! Production reaches each state by waiting: the verbs write these
 //! timestamps only as `NOW()` or `NOW()` plus a TTL, so a test can't reach
 //! it without waiting.
@@ -31,40 +31,41 @@ use uuid::Uuid;
 
 use crate::{DbError, Executor, whole_secs, wrote_a_row};
 
-/// Suspensions pinned to the node before their uploads. The stored ones have
-/// a ready full capture newer than placement; the others still need the node.
-/// A single statement gives the whole batch the same placement and capture
-/// clocks without waiting between placement and upload.
+/// Suspended sandboxes targeting their last node, each with a stored full
+/// capture newer than its placement.
+///
+/// Stands in for `finalize_suspended_with_captures` in
+/// `crates/l30_storage/sandbox/store/src/ingest.rs`, `insert` in
+/// `crates/l30_storage/snapshot/store/src/lib.rs` and `finalize_attempt` in
+/// `crates/l30_storage/snapshot/store/src/upload.rs`. A bulk seed gives every
+/// pin the same backdated placement and capture clocks without a separate
+/// sequence of writes per sandbox in a multi-page read test.
 pub async fn insert_suspended_pins(
-    executor: impl Executor<'_> + Copy,
+    executor: impl Executor<'_>,
     node: NodeId,
     stored: &[(SandboxId, Uuid)],
-    pending: &[SandboxId],
 ) -> Result<(), DbError> {
     let (ids, artifacts): (Vec<_>, Vec<_>) = stored
         .iter()
-        .map(|(id, artifact)| (id.as_uuid(), Some(*artifact)))
-        .chain(pending.iter().map(|id| (id.as_uuid(), None)))
+        .map(|(id, artifact)| (id.as_uuid(), *artifact))
         .unzip();
     sqlx::query(sql!(
         "WITH pins AS (
              INSERT INTO sandboxes
-                 (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                 (id, user_id, org_id, managed_by, lifecycle, placement,
                   target_node_id, placement_changed_at, current_local_artifact_id,
                   current_local_artifact_kind, current_local_artifact_origin, network_policy_generation)
-             SELECT id, $1, $2, $3, 'suspended', 'on_node',
-                    CASE WHEN artifact IS NULL THEN $4::UUID END, $4, NOW() - INTERVAL '1 hour',
-                    artifact, CASE WHEN artifact IS NOT NULL THEN 'full' END,
-                    CASE WHEN artifact IS NOT NULL THEN 'suspend' END, 1
+             SELECT id, $1, $2, $3, 'suspended', 'unplaced',
+                    $4, NOW() - INTERVAL '1 hour', artifact, 'full', 'suspend', 1
                FROM UNNEST($5::UUID[], $6::UUID[]) AS rows(id, artifact)
              RETURNING id, current_local_artifact_id, org_id
          ), captures AS (
              INSERT INTO snapshots
-                 (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+                 (id, sandbox_id, source_node_id, type, state, timestamp, local_artifact_id, artifact_kind,
                   artifact_origin, org_id)
-             SELECT space_uuid_v7(), id, 'full', 'ready', NOW() - INTERVAL '1 minute',
+             SELECT space_uuid_v7(), id, $4, 'full', 'ready', NOW() - INTERVAL '1 minute',
                     current_local_artifact_id, 'full', 'suspend', org_id
-               FROM pins WHERE current_local_artifact_id IS NOT NULL
+               FROM pins
              RETURNING id, sandbox_id, org_id
          )
          INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
@@ -77,12 +78,6 @@ pub async fn insert_suspended_pins(
     .bind(node)
     .bind(ids)
     .bind(artifacts)
-    .execute(executor.into_sqlx())
-    .await?;
-    // Plan per-sandbox snapshot lookups against the batch, not empty tables.
-    sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
-    ))
     .execute(executor.into_sqlx())
     .await?;
     Ok(())

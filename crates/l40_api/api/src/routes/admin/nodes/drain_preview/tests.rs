@@ -1912,9 +1912,42 @@ async fn a_reported_evacuation_without_its_durable_artifact_is_not_clean() -> Te
     Ok(())
 }
 
-/// A suspended row still waiting for upload is ordinary work when the node
-/// reports it, but a phantom if only Postgres sees it. Waiting rows straddle
-/// the last cursor so splitting either way pairs a row with the wrong page.
+#[cfg(feature = "kubernetes")]
+async fn placed_running_resident(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    name: &str,
+    id: pplx_space_sandbox_model::SandboxId,
+) -> TestResult {
+    use pplx_space_sandbox_store::{k8s_executions::materialize, row_locks, wake};
+    use pplx_space_sandbox_test_fixtures::{
+        insert_running_k8s_execution, insert_unplaced_k8s_sandbox,
+    };
+
+    insert_unplaced_k8s_sandbox(pool, id, "started").await?;
+    insert_running_k8s_execution(
+        pool,
+        id,
+        1,
+        &format!("pod-{id}"),
+        &id.to_string(),
+        Some("192.0.2.1"),
+        true,
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    row_locks::lock_id(&mut *tx, id)
+        .await?
+        .ok_or("missing resident")?;
+    assert!(materialize::record_node_name(&mut *tx, id, name).await?);
+    wake::record_pod_node_placement(&mut *tx, id, node).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Residents awaiting suspend straddle the last cursor. While both sides
+/// still see them started, a complete receipt pairs them with their running
+/// executions. Omitting them leaves phantom references.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> TestResult {
@@ -1938,15 +1971,29 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
         .iter()
         .map(|&id| (id, uuid::Uuid::now_v7()))
         .collect();
-    pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored, pending)
-        .await?;
+    pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored).await?;
+    for &id in pending {
+        placed_running_resident(pool, node, "busy", id).await?;
+    }
+    // Plan per-sandbox snapshot lookups against the batch, not empty tables.
+    sqlx::query(sql!(
+        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+    ))
+    .execute(pool)
+    .await?;
 
     let mut full = full_empty();
-    full.full_evidence.as_mut().unwrap().rows = ids
+    full.full_evidence.as_mut().unwrap().rows = durable
         .iter()
-        .map(|&id| DrainPreviewRow {
+        .map(|id| (id, SandboxLifecycleState::Suspended))
+        .chain(
+            pending
+                .iter()
+                .map(|id| (id, SandboxLifecycleState::Started)),
+        )
+        .map(|(id, lifecycle)| DrainPreviewRow {
             sandbox_id: id.to_string(),
-            lifecycle: SandboxLifecycleState::Suspended.into(),
+            lifecycle: lifecycle.into(),
             ..Default::default()
         })
         .collect();
@@ -1964,6 +2011,7 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
         .map(|&id| DrainPending {
             sandbox_id: id.to_string(),
             wait: DrainWait::Moving.into(),
+            running: true,
             reason_code: DrainPendingReason::DrainWork.into(),
             ..Default::default()
         })
@@ -2001,6 +2049,52 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
     for (reason, id) in empty["reasons"].as_array().unwrap().iter().zip(pending) {
         assert_eq!(reason["sandbox_id"], id.to_string());
     }
+    Ok(())
+}
+
+/// A suspended row named by the node's `target_node_id`, pinned to a ready,
+/// stored full capture: one the drain's pin repair proves.
+#[cfg(feature = "kubernetes")]
+async fn releasable_pin(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    id: pplx_space_sandbox_model::SandboxId,
+    artifact: uuid::Uuid,
+) -> TestResult {
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "suspended").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET target_node_id = $2, current_local_artifact_id = $3,
+                current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(node)
+    .bind(artifact)
+    .execute(pool)
+    .await?;
+    let snapshot: uuid::Uuid = sqlx::query_scalar(sql!(
+        "INSERT INTO snapshots
+            (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+             artifact_origin, org_id)
+         SELECT $3, id, 'full', 'ready', NOW() - INTERVAL '1 minute', $2, 'full', 'suspend',
+                org_id
+           FROM sandboxes WHERE id = $1
+         RETURNING id"
+    ))
+    .bind(id)
+    .bind(artifact)
+    .bind(uuid::Uuid::now_v7())
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM snapshots WHERE id = $1"
+    ))
+    .bind(snapshot)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -2055,9 +2149,12 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "conflicting").await?;
     heartbeat(pool, node).await?;
-    let ids = [unparseable, not_full, conflicting, proven];
-    let stored: Vec<_> = ids.into_iter().zip(artifacts).collect();
-    pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored, &[]).await?;
+    for (id, artifact) in [unparseable, not_full, conflicting, proven]
+        .into_iter()
+        .zip(artifacts)
+    {
+        releasable_pin(pool, node, id, artifact).await?;
+    }
     let (status, body) =
         answer_of(preview_within(&harness.state, node, std::time::Duration::from_secs(30)).await)
             .await;

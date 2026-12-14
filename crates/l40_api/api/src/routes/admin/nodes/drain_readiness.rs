@@ -735,7 +735,8 @@ pub(super) async fn read_postgres(
     // Postgres can name sandboxes absent from the bounded node receipt.
     // Check each page against the same ID range of local rows, including
     // gaps and the entire local tail on the last page.
-    // A failed or cancelled snapshot must not expose a prefix of its reasons.
+    // A failed or cancelled walk drops the reference pages' reasons;
+    // reasons read before the walk stay.
     let mut page_checks = Readiness::default();
     let mut from = None;
     let mut warm_pool_evictions = 0;
@@ -1004,6 +1005,36 @@ mod tests {
     use pplx_space_sbx_mgr_client::proto::{
         DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
     };
+
+    #[test]
+    fn a_large_covered_receipt_accepts_every_pending_suspend() {
+        let mut evidence = DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: DrainOrphanResourceState::Enumerated.into(),
+            }),
+            ..Default::default()
+        };
+        let mut report = DrainReport::default();
+        for _ in 0..1_025 {
+            let sandbox_id = SandboxId::new().to_string();
+            evidence.rows.push(DrainPreviewRow {
+                sandbox_id: sandbox_id.clone(),
+                lifecycle: SandboxLifecycleState::Suspended.into(),
+                ..Default::default()
+            });
+            report.pending.push(DrainPending {
+                sandbox_id,
+                reason_code: DrainPendingReason::DrainWork.into(),
+                ..Default::default()
+            });
+        }
+        let mut readiness = Readiness::default();
+        let rows = read_node_evidence(&evidence, &report, &mut readiness);
+        assert!(!readiness.local_evidence_invalid());
+        assert_eq!(rows.len(), evidence.rows.len());
+        assert!(rows.values().all(LocalRow::normal_work));
+    }
 
     fn evaluate(
         lifecycle: SandboxLifecycleState,
