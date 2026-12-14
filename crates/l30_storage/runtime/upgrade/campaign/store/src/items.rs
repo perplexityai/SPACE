@@ -873,7 +873,7 @@ pub async fn finish_item_phase(
     let pm = partial_move_error(outcome);
     let ur = unstarted_release_error(outcome);
     let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
-    let sets_started = matches!(outcome, ItemOutcome::Done | ItemOutcome::Retry(_));
+    let sets_started = matches!(outcome, ItemOutcome::Done);
     let is_failed = matches!(outcome, ItemOutcome::Failed(_));
     let is_skipped = matches!(outcome, ItemOutcome::Skipped(_));
     let preserve_target_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
@@ -912,6 +912,14 @@ pub async fn finish_item_phase(
                  ELSE COALESCE(
                      started
                      OR $27
+                     OR ($18 AND (
+                         $6 IS NOT NULL
+                         OR (last_error IS NOT NULL AND starts_with(last_error, $12))
+                         OR EXISTS (
+                             SELECT 1 FROM runtime_upgrade_campaigns c
+                             WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
+                                 SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15))))
+                     ))
                      OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
                          AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
                      OR ($11 IS NOT NULL AND last_error IS NOT NULL

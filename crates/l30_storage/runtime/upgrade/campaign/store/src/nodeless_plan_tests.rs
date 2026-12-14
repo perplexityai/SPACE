@@ -268,6 +268,14 @@ async fn seed_fx(
             .await?;
         }
         sqlx::query(sql!(
+            "INSERT INTO template_releases (template_name, type, hash, created_at)
+             SELECT 'plan-tpl', 'fc', 'sha256:plan-other-' || g::text, now() - make_interval(secs => 300 + g)
+             FROM generate_series(1, $1) AS g"
+        ))
+        .bind(i64::try_from(untouched).unwrap())
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET started = TRUE, attempts = 1, last_error = 'retry'
              WHERE campaign_id = $1 AND subject_id = $2"
         ))

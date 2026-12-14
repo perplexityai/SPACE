@@ -483,6 +483,26 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
             assert!(probe.items.is_empty());
             assert!(leased.is_empty());
         }
+        // Also compare probe vs selected lease when the settled target receipt sits on the PENDING
+        // item on an unreachable node: only SandboxForceRestarts detaches it.
+        reset_all(pool, cid).await?;
+        set_mark(pool, (cid, t_sbx), (true, 1, Some(TARGET_START_SETTLED))).await?;
+        set_reach(pool, worker, false).await?;
+        let p_probe =
+            started_pending_target_sandboxes(pool, cid, SubstrateKind::Kubernetes, &[], None, 10)
+                .await?;
+        let p_leased = lease_selected_items(&db, cid, &[t_sbx], LEASE, 1).await?;
+        set_reach(pool, worker, true).await?;
+        if expect_slot {
+            assert_eq!(p_probe.items.len(), 1);
+            assert_eq!(p_probe.items[0].sandbox_id, t_sbx);
+            assert_eq!(p_probe.items[0].node_id, None);
+            assert_eq!(p_leased.len(), 1);
+            assert_eq!(p_leased[0].subject_id, t_sbx);
+        } else {
+            assert!(p_probe.items.is_empty());
+            assert!(p_leased.is_empty());
+        }
     }
     Ok(())
 }
@@ -556,6 +576,9 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         reset_all(pool, cid).await?;
 
         // Final-attempt redrive_expired without receipt -> old-admin retry_failed also stays unpinned.
+        // Record a nonempty Retry first so `started = TRUE` before the final lease expires.
+        let l_r1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l_r1[0], &ItemOutcome::Retry(ItemError::new("try1"))).await?);
         let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"
@@ -564,7 +587,7 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         .bind(l_exp[0].subject_id)
         .execute(pool)
         .await?;
-        assert_eq!(redrive_expired(pool, cid, 1).await?.failed, 1);
+        assert_eq!(redrive_expired(pool, cid, 2).await?.failed, 1);
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         old_admin_retry_to_canary(cid).await?;
         assert_eq!(
@@ -677,6 +700,28 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         };
         insert_pending(&db, cid, kind.subject_kind(), &ids, 5).await?;
 
+        let untouched = if kind == Tpl { ids[2] } else { ids[0] };
+
+        // 0. Rolling Retry("") alone (no receipt, no Release) must leave started=FALSE so
+        // pausing and resuming into Canary leases an untouched subject first.
+        let l0 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(finish_item(pool, &l0[0], &ItemOutcome::Retry(ItemError::new(""))).await?);
+        pause_campaign(&db, cid, &PhaseChange::default()).await?;
+        resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
+        let got0 = lease_items(&db, cid, LEASE, 3).await?;
+        assert_eq!(got0.len(), 1);
+        assert_eq!(
+            got0[0].subject_id, untouched,
+            "{kind:?}: empty rolling retry must not pin canary"
+        );
+        reset_all(pool, cid).await?;
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_campaigns SET phase = 'rolling' WHERE id = $1"
+        ))
+        .bind(cid)
+        .execute(pool)
+        .await?;
+
         // 1. Rolling Retry("") -> Release("busy") writes UNSTARTED_PREFIX and must clear started=FALSE
         // so pausing and resuming into Canary leases an untouched subject first.
         let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
@@ -686,7 +731,6 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
 
-        let untouched = if kind == Tpl { ids[2] } else { ids[0] };
         let got = lease_items(&db, cid, LEASE, 3).await?;
         assert_eq!(got.len(), 1);
         assert_eq!(

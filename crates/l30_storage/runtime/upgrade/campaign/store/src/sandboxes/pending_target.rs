@@ -106,7 +106,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
          ),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
          campaign_gate AS (
-             SELECT c.id, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight
+             SELECT c.id, c.kind, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight
              FROM runtime_upgrade_campaigns c CROSS JOIN in_flight_cluster ifc
              WHERE c.id = $1 AND c.phase = ANY($15)
                AND ifc.total < (CASE WHEN c.phase = $16 THEN 1 ELSE c.max_in_flight_per_cluster END)
@@ -157,9 +157,11 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                         ($24 AND COALESCE(eb.err_body = $22 OR starts_with(eb.err_body, $23), FALSE)) AS starting_rec
              ) rec
              CROSS JOIN LATERAL (
-                 SELECT (((rec.settled_rec OR rec.cleanup_rec) AND (s.id IS NULL OR s.managed_by = $2))
+                 SELECT (cg.kind = '{fr_kind}' AND (
+                     ((rec.settled_rec OR rec.cleanup_rec) AND (s.id IS NULL OR s.managed_by = $2))
                      OR (rec.starting_rec AND (s.id IS NULL OR (s.managed_by = $2 AND (s.lifecycle = ANY($28)
-                         OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))) AS nodeless
+                         OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))
+                 )) AS nodeless
              ) ts
              WHERE (NOT $24 OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
                AND (ts.nodeless OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {node_evidence} AND COALESCE(ifn.items, 0) < cg.max_in_flight_per_node AND NOT (o.node_id = ANY($14))))
