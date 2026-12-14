@@ -263,10 +263,11 @@ where
 ///
 /// Keep the scan's [`newest_suspend_snapshot_current`] guard. A different
 /// current backup cannot vouch for a pin: require a durable full suspend
-/// backup of the exact artifact restore and retention match. Its first
-/// registration must cover the activity clocks, but registration can lag
-/// capture. A pin can survive a wake, so the backup must also name the
-/// execution just retired as the one that captured it.
+/// backup of the exact artifact restore and retention match. Its recorded
+/// generation must match the retired execution, and the artifact's first
+/// registration must be at or after the latest lifecycle change, command
+/// or access. Registration can lag capture and a wake can reuse an active
+/// generation, so this does not prove which suspend produced the bytes.
 ///
 /// The caller must pass its open transaction holding the sandbox row lock
 /// after rechecking `lifecycle = 'suspended'`, and the generation matched by
