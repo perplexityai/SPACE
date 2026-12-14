@@ -508,6 +508,7 @@ filegroup(
             name = name + "_load",
             image = ":" + name,
             repo_tags = ["space/{}:test".format(name)],
+            tags = ["manual"],
         ),
         space_oci_image_test(
             name = name + "_test",
@@ -628,6 +629,7 @@ oci_load(
     name = "kind_rust_artifacts_load",
     image = ":kind_rust_artifacts_image",
     repo_tags = ["space-rust-build-kind:local"],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 
@@ -635,6 +637,7 @@ filegroup(
     name = "kind_rust_artifacts_tarball",
     srcs = [":kind_rust_artifacts_load"],
     output_group = "tarball",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//visibility:public"],
 )
@@ -879,12 +882,14 @@ expand_template(
             name = "kind_" + svc + "_load",
             image = ":kind_" + svc + "_image",
             repo_tags = [repo_tag],
+            tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
         ),
         filegroup(
             name = "kind_" + svc + "_tarball",
             srcs = [":kind_" + svc + "_load"],
             output_group = "tarball",
+            tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
             visibility = ["//visibility:public"],
         ),
@@ -923,6 +928,7 @@ filegroup(
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
     ],
+    tags = ["manual"],
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
@@ -970,6 +976,7 @@ genrule(
         "//bazel/core:kind_test_hooks_enabled": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "test-hooks"),
         "//conditions:default": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "release"),
     }),
+    tags = ["manual"],
     target_compatible_with = _LINUX_AMD64_ONLY,
     toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
     visibility = ["//visibility:public"],

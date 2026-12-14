@@ -15,6 +15,7 @@ systemtest_plugin(
     name = "kind_plugin",
     binary = "//bazel/systemtest/plugin",
     impl_ids = ["//bazel/systemtest:kind_cluster"],
+    tags = ["manual"],
     visibility = ["//visibility:public"],
 )
 
@@ -28,6 +29,7 @@ kind_cluster(
     startup_timeout_s = 1800,
     storage_credentials = "static",
     substrate = "direct",
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
@@ -55,6 +57,7 @@ sh_binary(
         "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
         "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
     },
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
@@ -117,6 +120,7 @@ kind_cluster(
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
@@ -135,6 +139,7 @@ kind_cluster(
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
@@ -160,6 +165,7 @@ sh_binary(
         "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
         "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
     },
+    tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",

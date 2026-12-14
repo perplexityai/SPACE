@@ -66,10 +66,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
           bep_json="$(mktemp)"
           trap 'rm -f "${bep_json}"' EXIT
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here so gateway-traffic only builds runtime binaries.
           bazel build \
+            "${PROFILE_FLAGS[@]}" \
+            --profile=bazel-profiles/gateway-traffic-build.profile.gz \
             --config=ci \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --remote_download_outputs=toplevel \
@@ -125,6 +134,14 @@ jobs:
             !target/gateway-traffic/run.*/runtime/**
           retention-days: 7
           if-no-files-found: ignore
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
 
   privileged-btrfs-rust:
     name: Bazel shadow privileged btrfs Rust tests
@@ -160,7 +177,13 @@ jobs:
           SPACE_TEST_DISK_TMPDIR: /tmp/space-btrfs-disk-tmp
         run: |
           set -euo pipefail
-          mkdir -p "${SPACE_TEST_DISK_TMPDIR}"
+          mkdir -p "${SPACE_TEST_DISK_TMPDIR}" bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
           runner_user="$(id -un)"
           runner_path="${PATH}"
           preserve_vars="HOME,BAZEL_REAL,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
@@ -170,6 +193,8 @@ jobs:
             sudo -u "${runner_user}" --preserve-env="${preserve_vars}" \
               env "PATH=${runner_path}" \
               bazel test \
+                "${PROFILE_FLAGS[@]}" \
+                --profile=bazel-profiles/privileged-btrfs.profile.gz \
                 --config=ci \
                 --config=local \
                 --output_groups=-clippy_checks,-rustfmt_checks \
@@ -178,3 +203,11 @@ jobs:
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
                 //bazel:privileged_btrfs_rust_tests
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-privileged-btrfs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore

@@ -10,18 +10,27 @@ done
 command=$1
 shift
 
+cache_flags=()
+# Bazel 9 caches only reproducible repository rules in --repo_contents_cache;
+# always pass it explicitly so disabling repo-cache cannot fall back to
+# $BAZEL_REPOSITORY_CACHE/contents or leak stale host paths across agents.
+if [[ "$(cat "${GITHUB_WORKSPACE:?}/.bazelversion")" == 9.* ]]; then
+  cache_flags+=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
+fi
+# Pass the tiny BCR-only --repository_cache when configured so Bzlmod registry
+# files (MODULE.bazel, source.json, bazel_registry.json) hit locally.
+if [[ -n "${BAZEL_REPOSITORY_CACHE:-}" ]]; then
+  cache_flags+=("--repository_cache=${BAZEL_REPOSITORY_CACHE}")
+fi
+
 case "$command" in
+  query)
+    exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${cache_flags[@]}" "$@"
+    ;;
   build|test|run|coverage|fetch|aquery|cquery)
-    contents_cache=()
-    # Bazel 9 caches only reproducible repository rules in --repo_contents_cache;
-    # use the CI-cached directory when configured, otherwise disable it so stale
-    # host paths cannot leak across agents.
-    if [[ "$(cat "${GITHUB_WORKSPACE:?}/.bazelversion")" == 9.* ]]; then
-      contents_cache=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
-    fi
     if [[ -z "${BB_RO_KEY:-}" ]]; then
       echo "::warning::BB_RO_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
-      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${contents_cache[@]}" "$@"
+      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${cache_flags[@]}" "$@"
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
@@ -41,7 +50,7 @@ case "$command" in
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" --config=bb-workflow \
       "--remote_header=x-buildbuddy-api-key=$key" \
       "--bes_header=x-buildbuddy-api-key=$key" \
-      "${contents_cache[@]}" "$upload" \
+      "${cache_flags[@]}" "$upload" \
       "--build_metadata=COMMIT_SHA=${GITHUB_SHA:?}" \
       "--build_metadata=CI_RUN_ID=${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}" "$@"
     ;;

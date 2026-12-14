@@ -21,6 +21,7 @@ go_binary(
         "//conditions:default": [],
     }),
     embed = [":plugin_lib"],
+    tags = ["manual"],
     visibility = ["//bazel/systemtest:__subpackages__"],
 )
 

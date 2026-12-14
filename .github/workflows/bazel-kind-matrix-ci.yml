@@ -26,10 +26,7 @@ permissions:
   packages: read
 
 env:
-  # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-  # ungated on this shadow workflow so runs pull cached RBE artifacts without write access.
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-  BB_READ_ONLY: "1"
   BAZEL_REMOTE_EXEC: "1"
 
 jobs:
@@ -45,6 +42,9 @@ jobs:
     # `rules_oci` + `rules_systemtest` 14-shard Kind matrix proves parity with `kind-ci.yml`.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     strategy:
       fail-fast: false
       matrix:

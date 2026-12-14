@@ -88,12 +88,46 @@ tarball linearly once per `fileExistenceTest` entry:
   `exclusive`: it preserves local test serialization and future-proofs for
   Bazel 9.4.0+ (`bazelbuild/bazel#29758`), while [`.bazelversion`](../.bazelversion)
   `9.2.0` still serializes these tests on RBE today.
-- **GitHub Actions `--repo_contents_cache` key.** Keying
+- **GitHub Actions `--repo_contents_cache` key & cache hygiene.** Keying
   `bazel-repo-contents-cache` by `${{ github.job }}` (see
   [`.github/actions/setup-buildbuddy/action.yml`](../.github/actions/setup-buildbuddy/action.yml))
   duplicates >11 GB across jobs and exceeds GitHub Actions' 10 GB cache
-  eviction cap. Share a single cache key across jobs and save the cache only on
-  `main` pushes in the primary job.
+  eviction cap. Share a single cache key across jobs (`bazel-repo-contents-v2-*`),
+  save only on `main` pushes in the primary job, and **omit `restore-keys` on
+  the saving step**: Bazel's `--repo_contents_cache` GC defaults
+  (`--repo_contents_cache_gc_idle_delay=5m`, `--repo_contents_cache_gc_max_age=14d`)
+  never trigger on ephemeral CI runners, so restoring an older lockfile's cache
+  into a saving job caused monotonic growth across `MODULE.bazel.lock` bumps
+  (3.84 GiB -> 4.02 GiB -> 4.08 GiB, taking ~42.6 s to restore per job). Keep
+  `restore-keys` only on read-only `actions/cache/restore` jobs.
+- **BCR registry files require `--repository_cache`, not `--repo_contents_cache`.**
+  Bazel 9's `--repo_contents_cache` caches reproducible repository rule outputs,
+  not Bzlmod registry files (`MODULE.bazel`, `source.json`,
+  `bazel_registry.json`). Without `--repository_cache`, every CI job re-fetched
+  463 BCR files (~3.5–4 s wall / 138 s cumulative). `setup-buildbuddy` now
+  restores a tiny BCR-only `--repository_cache` (`bazel-bcr-cache-v1-*`, ~275 KB
+  compressed, 464 entries from `MODULE.bazel.lock`) populated by
+  [`.github/actions/setup-buildbuddy/populate_bcr_cache.py`](../.github/actions/setup-buildbuddy/populate_bcr_cache.py)
+  and saved **before** any `bazel` command runs so large downloaded source
+  tarballs never enter the saved cache.
+- **`rules_distroless` `deb_import` & `deb_filemap` reproducibility.** Upstream
+  `rules_distroless@0.9.4` (latest on BCR) does not return
+  `rctx.repo_metadata(reproducible = True)` in `apt/private/deb_import.bzl`,
+  causing Bazel 9 to skip `--repo_contents_cache` for all 98+
+  `rules_distroless++apt+*` `.deb` repos (~8 s wall / 73 s cumulative per job).
+  Pinning `rules_distroless` to official release `v0.11.2` via
+  `archive_override` in [`MODULE.bazel`](../MODULE.bazel) picks up
+  `bazel-contrib/rules_distroless#279` for `deb_import`, and patching
+  [`bazel/patches/rules-distroless-deb-filemap-reproducible.patch`](./patches/rules-distroless-deb-filemap-reproducible.patch)
+  adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
+  `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
+  misses to 0.
+- **Why `--experimental_remote_repo_contents_cache` is NOT enabled on Bazel 9.2.0.**
+  Evaluated and deferred until Bazel 9.3.2+: Bazel 9.2.0 has a known gRPC
+  ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
+  incompatibility with `bazel-diff` external-repo hashing
+  (`Tinder/bazel-diff#506` / `bazelbuild/bazel#31244`), and a path-containment
+  bug fixed in 9.3.0+.
 
 ## Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)
 

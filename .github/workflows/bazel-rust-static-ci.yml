@@ -39,9 +39,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
-          bazel test --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract --test_output=errors \
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rustfmt-build.profile.gz --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+          bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-format-test.profile.gz --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract --test_output=errors \
             //crates/... //scripts/... //shim:env_contract_generated_test
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-rust-format-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
 
   rust-clippy:
     name: Bazel shadow Rust clippy & archcheck
@@ -63,10 +78,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel build --config=ci --config=clippy \
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-clippy-build.profile.gz --config=ci --config=clippy \
             //crates/... //scripts:env_contract_generator \
             //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
-          bazel test --config=ci --config=clippy \
+          bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
             --test_tag_filters=repo-structure --test_output=errors \
             //bazel:repo_structure_test
       - name: Run base-aware archcheck against comparison base
@@ -133,5 +155,20 @@ jobs:
             echo "::warning title=archcheck::Could not read the base ${file}; ${skipped}."
           done
 
-          bazel run --config=ci --remote_download_outputs=toplevel \
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/archcheck-base.profile.gz --config=ci --remote_download_outputs=toplevel \
             //bazel:archcheck_runner -- --root "${GITHUB_WORKSPACE}" ${base_args[@]+"${base_args[@]}"}
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-rust-clippy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
