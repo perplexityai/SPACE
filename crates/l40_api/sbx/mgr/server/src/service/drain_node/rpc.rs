@@ -295,8 +295,9 @@ impl SandboxManagerService {
     /// orphan inventory walk in place of `work`'s reading: a failed reading
     /// fails the preview. The rows are read again after it, under the locks,
     /// so the confirmed reads keep the drain's order: work, then disk, then
-    /// rows. The orphan inventory remains a bounded live walk, never an
-    /// atomic host snapshot.
+    /// rows. Full previews check every row's on-disk snapshots, including
+    /// those of sandboxes still moving. The orphan inventory remains a
+    /// bounded live walk, never an atomic host snapshot.
     ///
     /// The locks, the second read and its comparisons run together on a
     /// blocking thread, in the caller's span, since no await interrupts the
@@ -304,13 +305,13 @@ impl SandboxManagerService {
     /// waiting for them. Cancellation is cooperative: the confirm asks
     /// before each lock and snapshot listing, and inside the read
     /// ([`Self::read_plan_reads_while`]). Once given up it drops its locks
-    /// and stops. A confirm whose caller
-    /// has gone before it starts takes no lock and starts no read; one under
-    /// way keeps its locks past the call by at most the one step in progress:
-    /// the wait for the database connection and the scans, one upload job's
-    /// lookup, one row's files, the in-memory work up to the next check, or,
-    /// after the read's last check, the comparisons and the final reads of
-    /// the seal, which wait while a concurrent seal is persisted.
+    /// and stops. A confirm abandoned before it starts takes no lock and
+    /// starts no read. One already running keeps its locks past the call
+    /// for at most the step in progress: the wait for the database connection
+    /// and the scans, one upload job's lookup, one row's files or snapshot
+    /// listing, in-memory work up to the next check, or, after the read's
+    /// last check, the comparisons and final reads of the seal, which wait
+    /// while a concurrent seal is persisted.
     pub(super) async fn finish_full_preview(
         &self,
         first: PlanReads,
@@ -642,7 +643,8 @@ impl SandboxManagerService {
     /// read; one under way keeps its locks past the call by at most the one
     /// step in progress: the wait for the database connection and the scans,
     /// one upload job's lookup, one row's files, or the in-memory work up to
-    /// the next check.
+    /// the next check. A row's snapshot listing is one synchronous step:
+    /// cancellation doesn't interrupt it between directory entries.
     pub(super) async fn confirm_finished_rows(
         &self,
         plan: &mut DrainPlan,
