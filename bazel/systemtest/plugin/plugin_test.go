@@ -146,6 +146,7 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 			RootfsPath:  "/abs/rootfs.ext4",
 			DebugfsPath: "/abs/debugfs",
 			E2fsckPath:  "/abs/e2fsck",
+			SHA256:      "deadbeef0123456789abcdef",
 		},
 		PrecreatedCluster: true,
 	})
@@ -154,6 +155,9 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS"]; got != "/abs/rootfs.ext4" {
 		t.Fatalf("SPACE_KIND_PREBUILT_SEED_ROOTFS = %q, want /abs/rootfs.ext4", got)
+	}
+	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"]; got != "deadbeef0123456789abcdef" {
+		t.Fatalf("SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 = %q, want deadbeef0123456789abcdef", got)
 	}
 	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_DEBUGFS"]; got != "/abs/debugfs" {
 		t.Fatalf("SPACE_KIND_PREBUILT_SEED_DEBUGFS = %q, want /abs/debugfs", got)

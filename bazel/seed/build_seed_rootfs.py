@@ -35,8 +35,9 @@ _PRUNED_PREFIXES = (
     "./var/lib/apt/lists/",
 )
 
-# Fixed UUID and fake timestamp for byte-for-byte deterministic ext4 images.
+# Fixed UUID, directory hash seed, and fake timestamp for deterministic ext4 images.
 _FIXED_EXT4_UUID = "57a0e5e1-5e3d-4000-8000-000000000001"
+_FIXED_EXT4_HASH_SEED = "57a0e5e1-5e3d-4000-8000-000000000002"
 _FIXED_EXT4_TIME = "1700000000"
 _INITIAL_IMG_BYTES = 1024 * 1024 * 1024  # 1024 MiB sparse staging image
 _HEADROOM_BYTES = 100 * 1024 * 1024  # 100 MiB headroom (SSH host keys, logs, journal)
@@ -258,6 +259,20 @@ X11Forwarding no
 PrintMotd no
 AcceptEnv *
 Subsystem\tsftp\t/usr/lib/openssh/sftp-server
+"""
+
+_UBUNTU_SOURCES = """\
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: noble noble-updates noble-backports
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.ubuntu.com/ubuntu/
+Suites: noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 """
 
 _SPACE_CONFIGURE_APT_MIRROR = """\
@@ -795,10 +810,16 @@ def populate_overlay(
         "var/log/apt",
         "var/cache",
         "var/cache/apt/archives/partial",
+        "var/lib/apt/lists/partial",
+        "var/lib/dpkg/info",
+        "var/lib/dpkg/triggers",
+        "var/lib/dpkg/updates",
         "var/lib/systemd",
         "usr/local/bin",
         "usr/local/sbin",
         "etc/alternatives",
+        "etc/apt/apt.conf.d",
+        "etc/apt/sources.list.d",
         "etc/spaced",
         "etc/ssh",
         "etc/ssh/sshd_config.d",
@@ -889,6 +910,15 @@ def populate_overlay(
         "nameserver 8.8.8.8\nnameserver 1.1.1.1\n",
         mode=0o644,
     )
+    _write_file(
+        staging,
+        meta,
+        "etc/apt/sources.list.d/ubuntu.sources",
+        _UBUNTU_SOURCES,
+        mode=0o644,
+    )
+    if not (staging / "var/lib/dpkg/status").exists():
+        _write_file(staging, meta, "var/lib/dpkg/status", "", mode=0o644)
     _write_file(
         staging,
         meta,
@@ -1060,6 +1090,37 @@ def _find_e2fsprogs_bins(e2fsprogs_bins: list[str]) -> dict[str, Path]:
     return found
 
 
+def mke2fs_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return environment variables enforcing deterministic e2fsprogs timestamps."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["E2FSPROGS_FAKE_TIME"] = _FIXED_EXT4_TIME
+    env["SOURCE_DATE_EPOCH"] = str(_FIXED_EXT4_TIME)
+    return env
+
+
+def mke2fs_command(mke2fs_bin: Path, staging: Path, img_path: Path) -> list[str]:
+    """Build the deterministic mke2fs command line for packing the ext4 rootfs."""
+    return [
+        str(mke2fs_bin),
+        "-t",
+        "ext4",
+        "-O",
+        "dir_nlink,large_dir",
+        "-E",
+        f"root_owner=0:0,hash_seed={_FIXED_EXT4_HASH_SEED}",
+        "-U",
+        _FIXED_EXT4_UUID,
+        "-J",
+        "size=4",
+        "-m",
+        "1",
+        "-d",
+        str(staging),
+        "-F",
+        str(img_path),
+    ]
+
+
 def build_ext4_image(
     *,
     apt_tar: Path,
@@ -1074,8 +1135,7 @@ def build_ext4_image(
     spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
     spaced_compat = spaced_compatibility_family(spaced_version)
 
-    env = os.environ.copy()
-    env["E2FSPROGS_FAKE_TIME"] = _FIXED_EXT4_TIME
+    env = mke2fs_env()
 
     with tempfile.TemporaryDirectory(prefix="space-seed-rootfs-") as tmp:
         tmp_dir = Path(tmp)
@@ -1108,25 +1168,7 @@ def build_ext4_image(
         # inline_data creates inline symlinks that break e2fsck/resize2fs after
         # an xattr is added. Without inline_data, symlinks remain block-backed.
         _run(
-            [
-                str(e2fsprogs_bins["mke2fs"]),
-                "-t",
-                "ext4",
-                "-O",
-                "dir_nlink,large_dir",
-                "-E",
-                "root_owner=0:0",
-                "-U",
-                _FIXED_EXT4_UUID,
-                "-J",
-                "size=4",
-                "-m",
-                "1",
-                "-d",
-                str(staging),
-                "-F",
-                str(img_path),
-            ],
+            mke2fs_command(e2fsprogs_bins["mke2fs"], staging, img_path),
             env=env,
         )
 

@@ -60,6 +60,10 @@
 #                               (//bazel/seed:rootfs). Skips the Docker seed builder
 #                               and live apt-get; injects only the per-run sandbox
 #                               SSH public key via debugfs and authors metadata/manifest.
+#   SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256
+#                               optional expected hex SHA-256 digest of
+#                               SPACE_KIND_PREBUILT_SEED_ROOTFS; verified before
+#                               injecting the SSH key or publishing.
 #   SPACE_KIND_PREBUILT_SEED_DEBUGFS / SPACE_KIND_PREBUILT_SEED_E2FSCK
 #                               optional paths to hermetic debugfs/e2fsck binaries
 #                               (defaults to PATH lookup).
@@ -231,6 +235,8 @@ ensure_ssh_keypair() {
     install -d -m 0755 "$SSH_DIR"
     ssh-keygen -q -t ed25519 -N '' -C 'space-sandbox-local' -f "$SSH_DIR/sandbox_ed25519"
   fi
+  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
+    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
 }
 
 if (( builder_only )); then
@@ -274,8 +280,21 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
   [[ -n "$E2FSCK_BIN" && -x "$E2FSCK_BIN" ]] \
     || die "e2fsck is required for SPACE_KIND_PREBUILT_SEED_ROOTFS (set SPACE_KIND_PREBUILT_SEED_E2FSCK or install e2fsprogs)"
 
+  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
+    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
+  expected_pubkey="$(<"$SSH_DIR/sandbox_ed25519.pub")"
+  [[ -n "${expected_pubkey//[[:space:]]/}" ]] \
+    || die "sandbox SSH public key is blank: $SSH_DIR/sandbox_ed25519.pub"
+
+  prebuilt_sha="$(sha256sum "$PREBUILT_ROOTFS" | awk '{print $1}')"
+  if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256:-}" ]]; then
+    expected_sha="${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256,,}"
+    [[ "${prebuilt_sha,,}" == "$expected_sha" ]] \
+      || die "SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 mismatch for $PREBUILT_ROOTFS: got $prebuilt_sha, want $SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"
+  fi
+
   inputs_hash=$( (
-    sha256sum "$PREBUILT_ROOTFS" | awk '{print $1}'
+    printf '%s\n' "$prebuilt_sha"
     cat "$SSH_DIR/sandbox_ed25519.pub" "$REPO_ROOT/Cargo.toml"
     echo "$SEED_RUNTIME_VERSION $SEED_STATE_FORMAT_VERSION $SEED_KERNEL_VERSION $SEED_KERNEL_DIGEST"
   ) | sha256sum | awk '{print $1}')
@@ -295,6 +314,12 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
   cp "$PREBUILT_ROOTFS" "$tmp_rootfs"
   chmod 0644 "$tmp_rootfs"
 
+  if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256:-}" ]]; then
+    copied_sha="$(sha256sum "$tmp_rootfs" | awk '{print $1}')"
+    [[ "${copied_sha,,}" == "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256,,}" ]] \
+      || die "SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 mismatch after copy to $tmp_rootfs: got $copied_sha, want $SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"
+  fi
+
   cat > "$tmp_cmds" <<EOF
 rm /home/user/.ssh/authorized_keys
 write "$SSH_DIR/sandbox_ed25519.pub" /home/user/.ssh/authorized_keys
@@ -308,6 +333,12 @@ sif /root/.ssh/authorized_keys gid 0
 sif /root/.ssh/authorized_keys mode 0100600
 EOF
   "$DEBUGFS_BIN" -w -f "$tmp_cmds" "$tmp_rootfs" >/dev/null
+  for auth_path in /root/.ssh/authorized_keys /home/user/.ssh/authorized_keys; do
+    injected_pubkey="$("$DEBUGFS_BIN" -R "cat $auth_path" "$tmp_rootfs" 2>/dev/null)" \
+      || die "failed to read back $auth_path from $tmp_rootfs via debugfs"
+    [[ "$injected_pubkey" == "$expected_pubkey" ]] \
+      || die "SSH public key verification failed for $auth_path in $tmp_rootfs"
+  done
   "$E2FSCK_BIN" -fn "$tmp_rootfs" >/dev/null
   mv -f "$tmp_rootfs" "$OUT_DIR/rootfs.ext4"
   rm -f "$tmp_cmds"

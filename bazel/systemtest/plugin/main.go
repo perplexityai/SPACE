@@ -84,6 +84,7 @@ type seedRootfsPaths struct {
 	RootfsPath  string
 	DebugfsPath string
 	E2fsckPath  string
+	SHA256      string
 }
 
 // imagesManifest mirrors `//docker:kind_service_images_manifest`.
@@ -870,7 +871,16 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 		if err != nil {
 			return nil, fmt.Errorf("resolving absolute path for %s: %w", rootfsPath, err)
 		}
-		sr := &seedRootfsPaths{RootfsPath: absRootfs}
+		wantSHA := strings.TrimSpace(manifest.SeedRootfs.SHA256)
+		if wantSHA != "" {
+			if err := verifyFileSHA256(absRootfs, wantSHA); err != nil {
+				return nil, fmt.Errorf("verifying Bazel seed rootfs: %w", err)
+			}
+		}
+		sr := &seedRootfsPaths{
+			RootfsPath: absRootfs,
+			SHA256:     wantSHA,
+		}
 		if manifest.SeedRootfs.Debugfs != "" {
 			p, err := rf.Rlocation(manifest.SeedRootfs.Debugfs)
 			if err != nil {
@@ -983,6 +993,9 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 	}
 	if hasPrebuiltSeed {
 		env["SPACE_KIND_PREBUILT_SEED_ROOTFS"] = strings.TrimSpace(cfg.SeedRootfs.RootfsPath)
+		if sha := strings.TrimSpace(cfg.SeedRootfs.SHA256); sha != "" {
+			env["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"] = sha
+		}
 		if p := strings.TrimSpace(cfg.SeedRootfs.DebugfsPath); p != "" {
 			env["SPACE_KIND_PREBUILT_SEED_DEBUGFS"] = p
 		}

@@ -143,6 +143,12 @@ version = "0.8.2"
                 "/usr/bin/which.debianutils",
             )
 
+            # Guest apt/dpkg configuration and directories present
+            self.assertTrue((staging / "etc/apt/sources.list.d/ubuntu.sources").is_file())
+            self.assertTrue((staging / "var/lib/apt/lists/partial").is_dir())
+            self.assertTrue((staging / "var/cache/apt/archives/partial").is_dir())
+            self.assertTrue((staging / "var/lib/dpkg/status").is_file())
+
             # Critical metadata recorded accurately
             self.assertEqual(meta["usr/bin/sudo"].mode, 0o4755)
             self.assertEqual(meta["etc/sudoers"].mode, 0o440)
@@ -163,6 +169,19 @@ version = "0.8.2"
             self.assertIn('sif "/home/user" gid 2000', joined)
             self.assertIn("mknod vsock c 10 241", joined)
             self.assertIn("sif /dev/vsock mode 020666", joined)
+
+    def test_mke2fs_determinism_settings(self) -> None:
+        env = build_seed_rootfs.mke2fs_env({"PATH": "/usr/bin"})
+        self.assertEqual(env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)
+        self.assertEqual(env["SOURCE_DATE_EPOCH"], str(build_seed_rootfs._FIXED_EXT4_TIME))
+
+        cmd = build_seed_rootfs.mke2fs_command(
+            Path("/bin/mke2fs"), Path("/tmp/staging"), Path("/tmp/rootfs.ext4")
+        )
+        ext_idx = cmd.index("-E")
+        ext_opts = cmd[ext_idx + 1].split(",")
+        self.assertIn("root_owner=0:0", ext_opts)
+        self.assertIn(f"hash_seed={build_seed_rootfs._FIXED_EXT4_HASH_SEED}", ext_opts)
 
 
 if __name__ == "__main__":

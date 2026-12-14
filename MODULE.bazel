@@ -619,6 +619,7 @@ use_repo(apt, "worker_noble_apt")
 apt.install(
     dependency_set = "seed_noble_apt",
     packages = [
+        "apt",
         "base-files",
         "base-passwd",
         "bash",
@@ -627,6 +628,7 @@ apt.install(
         "curl",
         "dash",
         "diffutils",
+        "dpkg",
         "findutils",
         "grep",
         "gzip",

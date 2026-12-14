@@ -109,12 +109,19 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/lib64",
             "/usr/bin/bash",
             "/usr/bin/sh",
+            "/usr/bin/apt-get",
+            "/usr/bin/dpkg",
             "/usr/bin/awk",
             "/usr/bin/nawk",
             "/usr/bin/which",
             "/usr/bin/pager",
             "/usr/sbin/rmt",
             "/etc/alternatives/awk",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "/usr/share/keyrings/ubuntu-archive-keyring.gpg",
+            "/var/lib/apt/lists/partial",
+            "/var/cache/apt/archives/partial",
+            "/var/lib/dpkg/status",
             "/usr/bin/tar",
             "/usr/bin/python3",
             "/usr/bin/sleep",
@@ -162,6 +169,8 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 st = _stat_inode(self.debugfs, self.rootfs, path)
                 if path == "/etc/ssl/certs/ca-certificates.crt":
                     self.assertGreater(int(st.get("size", "0")), 10_000)
+                elif path == "/var/lib/dpkg/status":
+                    self.assertGreater(int(st.get("size", "0")), 1_000)
 
 
 if __name__ == "__main__":
