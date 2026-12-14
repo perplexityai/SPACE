@@ -272,26 +272,58 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
     .await?;
     assert_eq!(h.sel(pre_sb, NodeLookup).await?, Some(pre_reup));
 
-    // A former host checks the sandbox after Start preserved its full pin.
-    // Neither a different ready artifact nor an unfinished newer capture suffices.
-    let started = h.sb("started", Some(5), Some(60)).await?;
-    h.kubernetes(started).await?;
-    let pin = Uuid::now_v7();
-    h.pin(started, pin).await?;
-    h.rd(started, Uuid::now_v7(), Some(4), 40).await?;
-    assert!(!durably_restorable(h.0, started).await?);
-    h.rd(started, pin, Some(5), 30).await?;
-    assert!(
-        durably_restorable(h.0, started).await?,
-        "started with a full pin"
-    );
-    assert_eq!(h.sel(started, PlacementFresh).await?, None);
-    h.bk(
-        started,
-        (Some(Uuid::now_v7()), "suspend", "creating", Some(6), 10),
-    )
-    .await?;
-    assert!(!durably_restorable(h.0, started).await?);
+    // Activation can preserve a full pin in either resident state. Only
+    // former-host readiness projects a suspend, not an actual user wake.
+    for lifecycle in ["started", "paused"] {
+        let sb = h.sb(lifecycle, Some(5), Some(60)).await?;
+        h.kubernetes(sb).await?;
+        h.rd(sb, Uuid::now_v7(), Some(4), 40).await?;
+        assert!(
+            !durably_restorable(h.0, sb).await?,
+            "{lifecycle} without a pin"
+        );
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET current_local_artifact_id = $2,
+                    current_local_artifact_kind = 'disk', current_local_artifact_origin = 'stop'
+              WHERE id = $1"
+        ))
+        .bind(sb)
+        .bind(Uuid::now_v7())
+        .execute(h.0)
+        .await?;
+        assert!(
+            !durably_restorable(h.0, sb).await?,
+            "{lifecycle} with a disk pin"
+        );
+        let pin = Uuid::now_v7();
+        h.pin(sb, pin).await?;
+        assert!(
+            !durably_restorable(h.0, sb).await?,
+            "{lifecycle} with only another artifact backed"
+        );
+        let ready = h.rd(sb, pin, Some(5), 30).await?;
+        assert!(
+            durably_restorable(h.0, sb).await?,
+            "{lifecycle} with a full pin"
+        );
+        for mode in [PlacementFresh, NewestFull, Retry] {
+            assert_eq!(
+                select_restore_source(h.0, sb, mode, RestoreSourcePlacement::Any).await?,
+                RestoreSourceSelection::Unavailable,
+                "{lifecycle} {mode:?}"
+            );
+        }
+        assert_eq!(h.sel(sb, NodeLookup).await?, Some(ready), "{lifecycle}");
+        h.bk(
+            sb,
+            (Some(Uuid::now_v7()), "suspend", "creating", Some(6), 10),
+        )
+        .await?;
+        assert!(
+            !durably_restorable(h.0, sb).await?,
+            "{lifecycle} with a newer upload"
+        );
+    }
 
     for (fg, pf_ok, nf_ok) in [(6_i64, true, false), (7, false, false)] {
         let sb = h.sb("suspended", Some(5), Some(30)).await?;
