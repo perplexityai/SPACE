@@ -14,9 +14,9 @@
 //! columns of `snapshots` the order fragments and their callers' conditions
 //! read, under the same names.
 //!
-//! The fragments reserve the aliases `capture_backups`, `capture_order`,
-//! `capture_execution`, `f`, `b`, `rank_later`, `rank_before`, `rank_prior`,
-//! `rank_ready`, `rank_ssl`, `dom_before`, `me`, `dom`, `newer`, `era`,
+//! The fragments reserve the aliases `capture_backups`, `capture_generations`,
+//! `capture_order`, `capture_execution`, `f`, `b`, `rank_later`, `rank_before`,
+//! `rank_prior`, `rank_ready`, `rank_ssl`, `dom_before`, `me`, `dom`, `newer`, `era`,
 //! `unordered`, `pinnable_later`, `pinnable_ssl`, `post_claim`, `pin_exec`,
 //! `tie`, `tie_ssl`, `pre_placement` and `pre_placement_ssl`. A caller's
 //! sandbox and snapshot aliases must be other names, or the fragment's own
@@ -170,6 +170,9 @@ fn with_capture_order_where(
                     AND f.type = 'full'{extra_where}
                  WINDOW capture_artifact AS (PARTITION BY f.local_artifact_id, f.artifact_kind)
              ),
+             capture_generations AS MATERIALIZED (
+                 SELECT * FROM capture_backups WHERE generation IS NOT NULL
+             ),
              capture_order AS MATERIALIZED (
                  SELECT b.*,
                         {rank} AS rank{retry_rank}
@@ -194,7 +197,7 @@ fn later_execution_follows_in_backups(
               ELSE {later_alias}.registered_at > {row_alias}.registered_at
                    AND NOT EXISTS (
                        SELECT 1
-                         FROM capture_backups {before_alias}
+                         FROM capture_generations {before_alias}
                         WHERE {before_alias}.generation >= {later_alias}.generation
                           AND {before_condition}
                           AND {before_alias}.registered_at <= {row_alias}.registered_at
@@ -208,6 +211,11 @@ fn later_execution_follows_in_backups(
 /// holds, inheriting the generation in the column `artifact_generation`,
 /// and letting only `before_condition` / `prior_condition` / `ready_condition`
 /// rows participate. [`capture_rank`] states the rule.
+///
+/// `rank_later` and `rank_prior` read `capture_generations`, the
+/// `capture_backups` rows with a generation, which are the only rows their
+/// generation comparisons can match: a row without a generation is not
+/// compared with every row of a long history that records few or none.
 fn rank_expression(
     later_condition: &str,
     artifact_generation: &str,
@@ -221,13 +229,13 @@ fn rank_expression(
     format!(
         "COALESCE(b.generation, {artifact_generation}, CASE WHEN EXISTS (
                      SELECT 1
-                       FROM capture_backups rank_later
+                       FROM capture_generations rank_later
                       WHERE rank_later.generation IS NOT NULL
                         AND {later_condition}
                         AND {follows}
                         AND (NOT EXISTS (
                                  SELECT 1
-                                   FROM capture_backups rank_prior
+                                   FROM capture_generations rank_prior
                                   WHERE rank_prior.generation < rank_later.generation
                                     AND {prior_condition}
                              )
@@ -249,17 +257,21 @@ fn rank_expression(
     )
 }
 
-/// An `EXISTS` over `capture_order`: some row `dom` for which `condition`
-/// holds records a higher generation than `rank`. Never TRUE for a NULL rank.
+/// Some `capture_order` row `dom` for which `condition` holds records a higher
+/// generation than `rank`. Never TRUE for a NULL rank, and never NULL.
+///
+/// Stated as a comparison with the highest such generation rather than an
+/// `EXISTS`: with an uncorrelated `condition` the `MAX` is computed once per
+/// evaluation of `capture_order`, where an `EXISTS` probed `capture_order` again for every row
+/// [`newest`] tests, which made a long history quadratic.
 pub(crate) fn outranked(rank: &str, condition: &str) -> String {
     format!(
-        "EXISTS (
-             SELECT 1
+        "COALESCE({rank} < (
+             SELECT MAX(dom.generation)
                FROM capture_order dom
               WHERE dom.generation IS NOT NULL
-                AND dom.generation > {rank}
                 AND {condition}
-         )"
+         ), FALSE)"
     )
 }
 

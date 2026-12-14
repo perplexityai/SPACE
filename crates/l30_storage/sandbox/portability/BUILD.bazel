@@ -38,6 +38,7 @@ space_rust_test(
         "src/capture_eligibility.rs",
         "src/capture_order.rs",
         "src/capture_order_equivalence_tests.rs",
+        "src/capture_order_plan_tests.rs",
         "src/drain_gate_differential_tests.rs",
         "src/execution_supersession.rs",
         "src/execution_supersession/tests.rs",

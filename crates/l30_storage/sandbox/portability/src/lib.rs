@@ -2493,6 +2493,8 @@ pub use pinnable::*;
 #[cfg(test)]
 mod capture_order_equivalence_tests;
 #[cfg(test)]
+mod capture_order_plan_tests;
+#[cfg(test)]
 mod drain_gate_differential_tests;
 #[cfg(test)]
 mod inflight_upload_shape_differential_tests;
