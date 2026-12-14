@@ -164,6 +164,17 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
         external_stop_since(pool, sbx_ts, since, disp).await?,
         OpNone
     );
+    // Stamped in-window stop + older non-NULL activation stamp is still superseded by a later activation receipt.
+    sqlx::query(set_ext)
+        .bind(sbx_ts)
+        .bind(Some(mid))
+        .bind(Some(since - time::Duration::seconds(1)))
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        external_stop_since(pool, sbx_ts, since, disp).await?,
+        OpNone
+    );
     // `delete_sandbox` leaves `last_external_stopped_at` untouched, so its receipt still fences.
     put_op(&tid_ts, Del, OkSt, disp, Some(disp), &j0, &j0).await?;
     assert_eq!(external_stop_since(pool, sbx_ts, since, disp).await?, OpOk);
@@ -622,7 +633,7 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             live_execution_evidence(pool, sbx, census_5m, settle_1m).await?,
             Unverified
         );
-        exec_id(sql!("UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '1 minute' WHERE id = $1"), sbx).await?;
+        exec_id(sql!("UPDATE sandboxes SET placement_changed_at = NOW() - INTERVAL '7 minutes' WHERE id = $1"), sbx).await?;
         exec_id(sql!("UPDATE node_status_snapshots SET sandbox_inventory_pruned_at = NOW() WHERE node_id = $1"), worker.as_uuid()).await?;
         assert_eq!(check().await?, Unverified);
     }

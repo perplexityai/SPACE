@@ -76,21 +76,20 @@ pub(crate) static EXTERNAL_STOP_SINCE_SQL: LazyLock<String> = LazyLock::new(|| {
                           AND s.last_external_stopped_at >= $3
                           AND (s.last_external_activated_at IS NULL
                                OR s.last_external_activated_at <= s.last_external_stopped_at)
-                          AND NOT (s.last_external_activated_at IS NULL
-                                   AND EXISTS (
-                                       SELECT 1 FROM public_operations act
-                                       WHERE act.org_id = s.org_id
-                                         AND act.target_type = '{target}'
-                                         AND act.target_id = $2
-                                         AND act.kind IN ('{start}', '{wake}', '{res}', '{roll}')
-                                         AND act.state = '{ok}'
-                                         AND COALESCE(act.completed_at, act.requested_at) >= $3
-                                         AND COALESCE(act.completed_at, act.requested_at) > s.last_external_stopped_at
-                                         AND ((act.kind IN ('{start}', '{wake}', '{res}')
-                                               AND NOT COALESCE(act.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE))
-                                              OR (act.kind = '{roll}'
-                                                  AND COALESCE(act.payload_json #> '{{rollback,auto_restart}}' = 'true'::jsonb, FALSE)))
-                                   )))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public_operations act
+                              WHERE act.org_id = s.org_id
+                                AND act.target_type = '{target}'
+                                AND act.target_id = $2
+                                AND act.kind IN ('{start}', '{wake}', '{res}', '{roll}')
+                                AND act.state = '{ok}'
+                                AND COALESCE(act.completed_at, act.requested_at) >= $3
+                                AND COALESCE(act.completed_at, act.requested_at) > s.last_external_stopped_at
+                                AND ((act.kind IN ('{start}', '{wake}', '{res}')
+                                      AND NOT COALESCE(act.result_json #> '{{controller_response,already_completed}}' = 'true'::jsonb, FALSE))
+                                     OR (act.kind = '{roll}'
+                                         AND COALESCE(act.payload_json #> '{{rollback,auto_restart}}' = 'true'::jsonb, FALSE)))
+                          ))
                       OR EXISTS (
                           SELECT 1 FROM public_operations p
                           WHERE p.org_id = s.org_id
