@@ -247,7 +247,10 @@ impl AppState {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal startup constructor mirrors from_pools_with_lifecycle with an optional feature_flags override instead of introducing a one-off parameter struct"
+    )]
     pub(crate) async fn from_pools_with_lifecycle_and_feature_flags(
         pool: impl Into<Db>,
         credentials_pool: pplx_space_postgres_pool::CredentialsPool,

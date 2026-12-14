@@ -464,6 +464,9 @@ pub struct DataPlaneExtensions {
 impl DataPlaneExtensions {
     /// Use `feature_flags` instead of constructing the default client from the
     /// environment via [`FeatureFlagClient::from_env`].
+    ///
+    /// Ignored when EndpointSlice discovery is inactive, in which case startup
+    /// continues using [`FeatureFlagClient::disabled`].
     pub fn with_feature_flags(mut self, feature_flags: FeatureFlagClient) -> Self {
         self.feature_flags = Some(feature_flags);
         self

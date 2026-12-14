@@ -403,7 +403,10 @@ fn build_if_enabled<T, E>(
     if enabled { build().map(Some) } else { Ok(None) }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup entrypoint passes each controller dependency flat; adding optional feature_flags keeps existing callers aligned without a one-off wrapper struct"
+)]
 pub async fn run_reconcilers(
     pool: PgPool,
     credentials_pool: pplx_space_postgres_pool::CredentialsPool,
