@@ -1,6 +1,10 @@
 name: Setup BuildBuddy
 description: Install Bazel client and organization-key wrapper
 inputs:
+  repo-cache:
+    description: Restore (and optionally save) Bazel repo_contents_cache
+    required: false
+    default: "true"
   save-repo-cache:
     description: Save Bazel repo_contents_cache on main push misses
     required: false
@@ -15,14 +19,14 @@ runs:
         # (cached separately below); skip restoring the redundant legacy
         # repository-cache (~2.4 GB).
         repository-cache: false
-    - if: ${{ inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+    - if: ${{ inputs.repo-cache == 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
         key: bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
         restore-keys: |
           bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-
-    - if: ${{ !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+    - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
@@ -30,10 +34,15 @@ runs:
         restore-keys: |
           bazel-repo-contents-${{ runner.os }}-${{ runner.arch }}-
     - shell: bash
+      env:
+        REPO_CACHE: ${{ inputs.repo-cache }}
       run: |
         set -euo pipefail
         echo "BAZEL_REAL=$(command -v bazel)" >> "$GITHUB_ENV"
-        echo "BAZEL_REPO_CONTENTS_CACHE=$RUNNER_TEMP/bazel-repo-contents-cache" >> "$GITHUB_ENV"
-        mkdir -p "$RUNNER_TEMP/space-ci-bin" "$RUNNER_TEMP/bazel-repo-contents-cache"
+        mkdir -p "$RUNNER_TEMP/space-ci-bin"
+        if [[ "$REPO_CACHE" == "true" ]]; then
+          echo "BAZEL_REPO_CONTENTS_CACHE=$RUNNER_TEMP/bazel-repo-contents-cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bazel-repo-contents-cache"
+        fi
         ln -s "$GITHUB_WORKSPACE/tools/ci/bazel.sh" "$RUNNER_TEMP/space-ci-bin/bazel"
         echo "$RUNNER_TEMP/space-ci-bin" >> "$GITHUB_PATH"

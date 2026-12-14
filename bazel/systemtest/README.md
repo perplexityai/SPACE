@@ -254,10 +254,11 @@ Kind cluster startup; run all three directly using the verification command in
 `//docker:worker_image_test`, while `//docker:kind_seed_publish_image_test` and
 `//docker:kind_artifacts_test` are run separately).
 
-### `container-structure-test` (`driver = "tar"`)
+### OCI image structure tests (`space_oci_image_test`)
 
-[`docker/BUILD.bazel`](../../docker/BUILD.bazel) runs
-`container_structure_test` with `driver = "tar"` on the OCI tarballs:
+[`docker/BUILD.bazel`](../../docker/BUILD.bazel) runs `space_oci_image_test`
+(`bazel/oci.bzl`) directly on the `oci_image` layouts using the
+`schemaVersion: "2.0.0"` structure specs:
 
 - **[`docker/worker_image_test.yaml`](../../docker/worker_image_test.yaml)
   (`//docker:worker_image_test`).** Verifies `PATH`, OCI labels

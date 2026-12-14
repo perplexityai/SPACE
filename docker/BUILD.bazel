@@ -1,12 +1,11 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
-load("@container_structure_test//:defs.bzl", "container_structure_test")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
-load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary")
+load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
 
 exports_files(
     [
@@ -494,7 +493,7 @@ oci_image(
 )
 
 # ---------------------------------------------------------------------------
-# Aggregate bundle target + container_structure_test targets (driver = "tar")
+# Aggregate bundle target + OCI layout structure tests
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -510,39 +509,33 @@ filegroup(
             image = ":" + name,
             repo_tags = ["space/{}:test".format(name)],
         ),
-        filegroup(
-            name = name + "_tarball",
-            srcs = [":" + name + "_load"],
-            output_group = "tarball",
-        ),
-        container_structure_test(
+        space_oci_image_test(
             name = name + "_test",
-            timeout = "long" if name == "worker_image" else "moderate",
+            args = select({
+                "@platforms//cpu:aarch64": [
+                    "--platform",
+                    "linux/arm64",
+                ],
+                "//conditions:default": [
+                    "--platform",
+                    "linux/amd64",
+                ],
+            }) if name == "builder_bundle_image" else None,
             configs = [name + "_test.yaml"] + (select({
                 ":stamped": ["worker_image_release_test.yaml"],
                 "//conditions:default": [],
             }) if name == "worker_image" else []),
-            driver = "tar",
-            exec_properties = {
-                "test.EstimatedCPU": "4",
-                "test.EstimatedMemory": "8GB",
-            } if name == "worker_image" else {},
-            image = ":" + name + "_tarball",
-            platform = select({
-                "@platforms//cpu:aarch64": "linux/arm64",
-                "//conditions:default": "linux/amd64",
-            }) if name == "builder_bundle_image" else "linux/amd64",
+            image = ":" + name,
+            platform = None if name == "builder_bundle_image" else "linux/amd64",
         ),
     )
     for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
 ]
 
-container_structure_test(
+space_oci_image_test(
     name = "worker_runtime_base_test",
-    timeout = "moderate",
     configs = ["worker_runtime_base_test.yaml"],
-    driver = "tar",
-    image = "//bazel/worker:worker_runtime_base_tarball",
+    image = "//bazel/worker:worker_runtime_base",
     platform = "linux/amd64",
     target_compatible_with = _LINUX_AMD64_ONLY,
 )
@@ -908,12 +901,11 @@ expand_template(
     ]
 ]
 
-container_structure_test(
+space_oci_image_test(
     name = "kind_seed_publish_image_test",
-    timeout = "moderate",
     configs = ["kind_seed_publish_image_test.yaml"],
-    driver = "tar",
-    image = ":kind_seed_publish_tarball",
+    image = ":kind_seed_publish_image",
+    platform = "linux/amd64",
     target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
