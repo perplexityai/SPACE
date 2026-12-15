@@ -1468,14 +1468,14 @@ impl KubernetesSubstrate {
         phase: &'static str,
         deadline: Instant,
         options: PreIpWaitOptions<'_>,
-        initial_candidate: Option<(PodIp, PodIpSource, bool)>,
+        initial_candidate: Option<(PodIp, PodIpSource)>,
     ) -> Result<OwnedCreatePodProxyOutcome, SubstrateError> {
         let started_at = Instant::now();
         let mut connect_attempts = 0u64;
         let sandbox_id_string = sandbox_id.to_string();
         let handoff = PreIpHandoff::default();
         let ip_outcome = match initial_candidate {
-            Some((pod_ip, source, _)) => PodIpWaitOutcome::Assigned(pod_ip, source),
+            Some((pod_ip, source)) => PodIpWaitOutcome::Assigned(pod_ip, source),
             None => {
                 // Register before checking the pod's IP so a cached or resolved IP
                 // wins over a concurrent node refusal; wake uses its own watcher.
@@ -1537,7 +1537,6 @@ impl KubernetesSubstrate {
         };
         let mut state = PostIpProxyState::new(self, &target, (pod_ip, source), &handoff);
         state.recorded_wake_ip = initial_candidate.is_some();
-        state.recorded_wake_running = initial_candidate.is_some_and(|(_, _, r)| r);
 
         loop {
             connect_attempts += 1;
@@ -1725,25 +1724,11 @@ impl KubernetesSubstrate {
             })?;
 
         let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
-        let cached_pod_without_ip =
-            self.lookup_sandbox_pod(&execution.pod_name)
-                .is_some_and(|pod| {
-                    pod_uid.is_some_and(|uid| pod.uid() == Some(uid))
-                        && assigned_pod_ip(&pod).ok().flatten().is_none()
-                });
         let initial_candidate = execution
             .pod_ip
             .as_deref()
             .and_then(|ip| PodIp::parse(ip).ok())
-            .map(|ip| {
-                let running = execution.state == ActiveExecutionState::Running;
-                let source = if cached_pod_without_ip && running {
-                    PodIpSource::NodeReported
-                } else {
-                    PodIpSource::Published
-                };
-                (ip, source, running)
-            });
+            .map(|ip| (ip, PodIpSource::Published));
         // Register only when unpopulated so a retained seal cannot preempt a valid IP probe.
         let sealed = pod_uid
             .filter(|_| initial_candidate.is_none())

@@ -96,7 +96,6 @@ pub(super) struct PostIpProxyState {
     placed_node: Option<String>,
     pub(super) tracked_uid: Option<String>,
     pub(super) recorded_wake_ip: bool,
-    pub(super) recorded_wake_running: bool,
     known_updated_at: Option<time::OffsetDateTime>,
     allows_placement: bool,
     deferred_metadata: Option<super::DeferredPodMetadata>,
@@ -485,15 +484,15 @@ impl KubernetesSubstrate {
         }
         let Some(pub_ip) = pub_ip else {
             if self.pod_reflector_watch_healthy()
-                && let Some((ip, PodIpSource::Published)) = state.candidate
+                && state
+                    .candidate
+                    .is_some_and(|(_, s)| s == PodIpSource::Published)
             {
                 state.deferred_metadata = None;
-                if state.recorded_wake_running
+                if !(state.recorded_wake_ip
                     && target.pod_uid.is_some()
-                    && pod.uid() == target.pod_uid
+                    && pod.uid() == target.pod_uid)
                 {
-                    state.candidate = Some((ip, PodIpSource::NodeReported));
-                } else {
                     state.candidate = None;
                 }
             }
