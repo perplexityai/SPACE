@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_db_test_fixtures::{
+    insert_pool_slot_receipt, pool_slot_receipt_state, try_pg_test_db,
+};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
@@ -114,6 +116,7 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     .await?;
     observe_sandbox(pool, sbx_suspend, node_id).await?;
     let exec = insert_execution(pool, sbx_suspend, 1, "started", true, Some("uid-1")).await?;
+    insert_pool_slot_receipt(pool, sbx_suspend, "bound").await?;
     let uid = PodUid::parse("uid-1").expect("valid pod uid");
     let wrong_uid = PodUid::parse("uid-other").expect("valid pod uid");
     let artifact_id = LocalArtifactId::from_uuid(Uuid::now_v7());
@@ -136,6 +139,11 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     )
     .await?;
     assert!(lost.is_none(), "mismatched pod UID must lose the guard");
+    assert_eq!(
+        pool_slot_receipt_state(pool, sbx_suspend).await?.as_deref(),
+        Some("bound"),
+        "a lost guard keeps the receipt"
+    );
 
     let won = suspend_node_held_orphan(
         &mut *tx,
@@ -155,6 +163,7 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     .await?;
     tx.commit().await?;
     assert!(won.is_some());
+    assert_eq!(pool_slot_receipt_state(pool, sbx_suspend).await?, None);
     assert_eq!(
         execution_state(pool, exec.id).await?,
         (false, "suspended".to_string())
@@ -230,6 +239,7 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     )
     .await?;
     let q_uid = PodUid::parse("uid-q-1").expect("valid pod uid");
+    insert_pool_slot_receipt(pool, sbx_quarantine_exec, "bound").await?;
 
     let mut tx = pool.begin().await?;
     let refused_q = quarantine_node_held_orphan(
@@ -278,6 +288,10 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     .await?;
     tx.commit().await?;
     let quarantined_exec = quarantined_exec.expect("matching UID must quarantine");
+    assert_eq!(
+        pool_slot_receipt_state(pool, sbx_quarantine_exec).await?,
+        None
+    );
     assert_eq!(quarantined_exec.active_node_id, None);
     assert_eq!(
         execution_state(pool, q_exec.id).await?,

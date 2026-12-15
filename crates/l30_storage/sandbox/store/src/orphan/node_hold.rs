@@ -447,7 +447,7 @@ where
     {
         return Ok(None);
     }
-    Ok(match guard {
+    let resolution = match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,
             pod_uid,
@@ -492,7 +492,18 @@ where
             .fetch_optional(tx.into_sqlx())
             .await?
         }
-    })
+    };
+    // Retire the warm-pool receipt with the execution, as `WarmPoolStore`
+    // requires, so a caller that stops before
+    // `finish_node_held_settlement` can't leave it outliving the execution.
+    if resolution.is_some() {
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            tx,
+            &[sandbox_id],
+        )
+        .await?;
+    }
+    Ok(resolution)
 }
 
 /// Move a node-held execution-less row whose hold cap expired without a
@@ -688,7 +699,7 @@ where
     {
         return Ok(None);
     }
-    Ok(match guard {
+    let resolution = match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,
             pod_uid,
@@ -727,5 +738,16 @@ where
             .fetch_optional(tx.into_sqlx())
             .await?
         }
-    })
+    };
+    // Retire the warm-pool receipt with the execution, as `WarmPoolStore`
+    // requires, so a caller that stops before
+    // `finish_node_held_settlement` can't leave it outliving the execution.
+    if resolution.is_some() {
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            tx,
+            &[sandbox_id],
+        )
+        .await?;
+    }
+    Ok(resolution)
 }
