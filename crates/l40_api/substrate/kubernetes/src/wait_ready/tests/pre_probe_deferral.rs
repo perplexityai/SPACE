@@ -505,8 +505,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     let replacement_pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some("10.0.12.99"));
     let served = replacement_pod.clone();
     let (client, _) = scripted_kube_client(move |_| pod_reply(&served));
-    let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
-    apply_pod(&writer, &events_tx, pod_name, replacement_pod);
+    let (sub, _writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     let base_receivers = events_tx.receiver_count();
 
     let fut = sub.ensure_active_execution_pod_proxy_reachable(

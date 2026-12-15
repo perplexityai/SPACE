@@ -77,23 +77,24 @@ pub async fn record_confirmed_pod_ip(
     pod_ip: &str,
 ) -> Result<bool, DbError> {
     let recorded = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
+        "WITH live_sandbox AS (
+             SELECT id
+             FROM sandboxes
+             WHERE id = $2
+               AND lifecycle NOT IN ('suspended', 'deleting', 'quarantined', 'failed')
+             FOR SHARE
+         )
+         UPDATE sandbox_k8s_executions
              SET pod_ip = $1::INET,
                  state = 'running',
                  updated_at = CASE WHEN state = 'created' THEN GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') ELSE updated_at END
-             WHERE sandbox_id = $2
+             WHERE sandbox_id = (SELECT id FROM live_sandbox)
                AND generation = $3
                AND active
                AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4
                AND (
                    (state = 'created' AND pod_ip IS NULL)
                    OR (state = 'running' AND pod_ip = $1::INET)
-               )
-               AND EXISTS (
-                   SELECT 1
-                   FROM sandboxes s
-                   WHERE s.id = sandbox_k8s_executions.sandbox_id
-                     AND s.lifecycle NOT IN ('suspended', 'deleting', 'quarantined', 'failed')
                )
              RETURNING 1"
     ))

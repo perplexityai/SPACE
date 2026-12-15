@@ -21,7 +21,11 @@ const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(18
 #[derive(Debug)]
 pub(crate) enum ReadinessFallback {
     Ip((PodIp, PodIpSource), Option<u64>),
-    PendingAlive(Option<std::sync::Arc<SandboxPodView>>),
+    PendingAlive {
+        #[allow(dead_code)] // Consumed by the stacked Kueue wait_ready state-machine PR.
+        observed_pod: Option<std::sync::Arc<SandboxPodView>>,
+        observe_only_absent_or_terminal: bool,
+    },
     TerminalOrAbsent,
     DeferredInGrace,
     TimedOut { dispatched_get: bool },
@@ -50,6 +54,7 @@ struct ReadinessResolveObs {
     timed_out: bool,
     alive_observed: bool,
     observed_pod: Option<std::sync::Arc<SandboxPodView>>,
+    observe_only_absent_or_terminal: bool,
     dispatched_get: bool,
     dispatched_healthy_unseen: bool,
     deferred_in_grace: bool,
@@ -1185,7 +1190,10 @@ impl KubernetesSubstrate {
         } else if let Some(ip) = resolved {
             ReadinessFallback::Ip(ip, obs.resource_version)
         } else if obs.alive_observed {
-            ReadinessFallback::PendingAlive(obs.observed_pod)
+            ReadinessFallback::PendingAlive {
+                observed_pod: obs.observed_pod,
+                observe_only_absent_or_terminal: obs.observe_only_absent_or_terminal,
+            }
         } else {
             ReadinessFallback::TerminalOrAbsent
         };
@@ -1242,7 +1250,10 @@ impl KubernetesSubstrate {
         } else if let Some(ip) = resolved {
             ReadinessFallback::Ip(ip, obs.resource_version)
         } else if obs.alive_observed {
-            ReadinessFallback::PendingAlive(obs.observed_pod)
+            ReadinessFallback::PendingAlive {
+                observed_pod: obs.observed_pod,
+                observe_only_absent_or_terminal: obs.observe_only_absent_or_terminal,
+            }
         } else {
             ReadinessFallback::TerminalOrAbsent
         };
@@ -1540,6 +1551,7 @@ impl KubernetesSubstrate {
                 if observe_in_flight_readiness_only {
                     if let Some(o) = obs.as_deref_mut() {
                         o.alive_observed = true;
+                        o.observe_only_absent_or_terminal = true;
                     }
                     return Ok(None);
                 }
@@ -1609,6 +1621,7 @@ impl KubernetesSubstrate {
             if observe_in_flight_readiness_only {
                 if let Some(o) = obs.as_deref_mut() {
                     o.alive_observed = true;
+                    o.observe_only_absent_or_terminal = true;
                 }
                 return Ok(None);
             }

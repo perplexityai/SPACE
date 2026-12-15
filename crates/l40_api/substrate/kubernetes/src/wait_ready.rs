@@ -751,7 +751,7 @@ impl KubernetesSubstrate {
                 }
                 return Ok(ReflectPodIpOutcome::Assigned(resolved, "fallback_get"));
             }
-            ReadinessFallback::PendingAlive(observed_pod) => {
+            ReadinessFallback::PendingAlive { observed_pod, .. } => {
                 if let Some(pod) = observed_pod.as_ref().filter(|p| {
                     target.names(p)
                         && !is_terminal_or_deleting(p)
