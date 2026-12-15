@@ -238,9 +238,9 @@ impl AdminClient {
             if !args.dry_run {
                 let restore_state = |prior: Option<&UpgradeState>| {
                     if let Some(prev) = prior {
-                        let _ = store.save(prev, lock.as_ref());
+                        store.save(prev, lock.as_ref())
                     } else {
-                        let _ = store.remove_with_lock(lock.as_ref());
+                        store.remove_with_lock(lock.as_ref()).map(|_| ())
                     }
                 };
                 let bh = captured_baseline.then_some((&mut state_doc, &store, lock.as_ref()));
@@ -264,13 +264,35 @@ impl AdminClient {
                             unconfirmed_envs,
                         ) = r;
                         if !any_committed && unconfirmed_envs.is_empty() && state_mutated {
-                            restore_state(prior_state.as_ref());
-                            state_capture = None;
+                            match restore_state(prior_state.as_ref()) {
+                                Ok(()) => state_capture = None,
+                                Err(cleanup_err) => {
+                                    return Err(CliError::Transport(format!(
+                                        "failed to clean up uncommitted rollback state at {}: {cleanup_err}; inspect the saved state file before retrying or restoring",
+                                        store.path().display()
+                                    )));
+                                }
+                            }
                         }
                     }
                     Err(err) => {
-                        if state_mutated {
-                            restore_state(prior_state.as_ref());
+                        if state_mutated
+                            && let Err(cleanup_err) = restore_state(prior_state.as_ref())
+                        {
+                            let note = format!(
+                                "also failed to clean up uncommitted rollback state at {}: {cleanup_err}; inspect the saved state file before retrying or restoring",
+                                store.path().display()
+                            );
+                            return Err(match err {
+                                CliError::Decode(msg) => CliError::Decode(format!("{msg}; {note}")),
+                                CliError::Argument(msg) => {
+                                    CliError::Argument(format!("{msg}; {note}"))
+                                }
+                                CliError::Transport(msg) => {
+                                    CliError::Transport(format!("{msg}; {note}"))
+                                }
+                                other => CliError::Transport(format!("{other}; {note}")),
+                            });
                         }
                         return Err(err);
                     }

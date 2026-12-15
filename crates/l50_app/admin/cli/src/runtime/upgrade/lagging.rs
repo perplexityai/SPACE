@@ -503,7 +503,15 @@ pub(super) async fn sleep_until_next_poll(
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
-    deadline.saturating_duration_since(tokio::time::Instant::now()) < poll_interval
+    let after = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if after < poll_interval {
+        if !after.is_zero() {
+            tokio::time::sleep(after).await;
+        }
+        true
+    } else {
+        false
+    }
 }
 pub(super) fn finish_upgrade_gate<T: Serialize>(
     report: &T,

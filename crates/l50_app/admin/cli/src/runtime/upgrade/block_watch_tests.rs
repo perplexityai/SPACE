@@ -215,8 +215,8 @@ async fn watch_population_polling_and_timeouts() {
         polls.store(10, Ordering::SeqCst);
         let gone: Value = serde_json::from_str(&run_raw(&c, &format!("watch-population --environment {E2} --until zero-runnable --poll-interval 200ms --timeout 201ms --json")).await.unwrap()).unwrap();
         assert!(gone["converged"] == true && gone["polls"] == 2 && gone["environments"][0]["sandboxes"] == 0);
-        let d_short = tokio::time::Instant::now() + Duration::from_millis(201);
-        assert!(super::lagging::sleep_until_next_poll(d_short, Duration::from_millis(200)).await);
+        let d_short = tokio::time::Instant::now() + Duration::from_millis(500);
+        assert!(super::lagging::sleep_until_next_poll(d_short, Duration::from_millis(300)).await && tokio::time::Instant::now() >= d_short);
         let d_long = tokio::time::Instant::now() + Duration::from_millis(450);
         assert!(!super::lagging::sleep_until_next_poll(d_long, Duration::from_millis(200)).await);
         polls.store(0, Ordering::SeqCst);
