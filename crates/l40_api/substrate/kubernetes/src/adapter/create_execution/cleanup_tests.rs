@@ -308,6 +308,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         if is_hung_delete && attempt == 0 {
                             std::future::pending::<KubeReply>().await
                         } else if is_hung_delete {
+                            h.locked.notified().await;
                             kube_status(StatusCode::OK, "Success")
                         } else if is_409_same || is_409_replaced {
                             kube_status(StatusCode::CONFLICT, "Conflict")
@@ -512,23 +513,20 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             .lock()
             .unwrap()
             .as_deref()
-            .map(|n| format!("{n}-uid"))
-            .unwrap_or_default();
+            .map_or_else(String::new, |n| format!("{n}-uid"));
         let dels = h.dels.load(Ordering::SeqCst);
         match case {
             HungDeleteBounded | UnschedulableHungDeleteDemoted => {
                 assert_demoted_500(err);
                 assert!(
                     dels >= 1
+                        && active_uid == Some(expected_uid.as_str())
                         && h.disarmed_live.load(Ordering::SeqCst)
                         && !controller_removed
                         && sandbox_row_exists
                 );
-                drain_cancel(
-                    &substrate.task_tracker,
-                    "cancel guard retries unconfirmed inline DELETE",
-                )
-                .await;
+                h.locked.notify_one();
+                drain_cancel(&substrate.task_tracker, "cancel guard retries DELETE").await;
                 assert!(
                     h.dels.load(Ordering::SeqCst) == 2 && !has_exec(&substrate, sandbox_id).await
                 );
@@ -576,15 +574,13 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     .and_then(|e| e.pod_uid);
                 assert!(matches!(own, CreatedPodCleanupOwnership::Owned(_)) && got_u == Some(u));
             }
-            ThrottledDeleteRetried => {
-                assert!(
-                    matches!(err, SubstrateError::Timeout { .. })
-                        && dels == 2
-                        && active_exec.is_none()
-                        && controller_removed
-                        && !sandbox_row_exists
-                );
-            }
+            ThrottledDeleteRetried => assert!(
+                matches!(err, SubstrateError::Timeout { .. })
+                    && dels == 2
+                    && active_exec.is_none()
+                    && controller_removed
+                    && !sandbox_row_exists
+            ),
             HungStoreWriteBounded | DiskForkRestoringHungStoreWrite => {
                 assert_demoted_500(err);
                 assert!(!controller_removed && sandbox_row_exists);

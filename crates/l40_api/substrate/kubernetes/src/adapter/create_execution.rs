@@ -915,6 +915,8 @@ impl KubernetesSubstrate {
                 };
                 if matches!(pod_delete_outcome, PodDeleteOutcome::Unconfirmed) {
                     if matches!(pre_delete_plan, PreDeletePlan::RetireAfterDelete(_)) {
+                        // Leave `cancel_guard` armed to retry UID-fenced DELETE in the background;
+                        // counting this handoff in `cancel_tracker` intentionally bounds cleanup load.
                         return Err(demote_unconfirmed_failed_create_error(err));
                     }
                     return bail(cancel_guard, err);

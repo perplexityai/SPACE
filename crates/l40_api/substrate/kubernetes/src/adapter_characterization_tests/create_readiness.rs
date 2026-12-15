@@ -824,14 +824,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 "expected {error:?}, got {outcome:?}"
             );
             let rejected = matches!(cleanup_delete, CleanupDelete::Rejected);
-            assert!(
-                if rejected {
-                    !deletes.is_empty()
-                } else {
-                    deletes.len() == 1
-                },
-                "unexpected pod deletes: {deletes:?}"
-            );
+            assert_eq!(deletes.len(), if rejected { 2 } else { 1 }, "{deletes:?}");
             let delete = &deletes[0];
             assert_eq!(delete.path, pod_path(&pod_name));
             assert_eq!(
@@ -840,6 +833,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     .as_ref()
                     .and_then(|b| b["preconditions"]["uid"].as_str()),
                 Some(format!("{pod_name}-uid").as_str())
+            );
+            assert!(
+                deletes
+                    .iter()
+                    .all(|d| d.path == delete.path && d.body == delete.body)
             );
             if cleanup_delete.records_successor_uid() {
                 assert_eq!(
