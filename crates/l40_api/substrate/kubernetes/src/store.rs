@@ -58,6 +58,34 @@ pub(super) use pod_placement::{
 };
 mod pod_tracking;
 pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
+
+pub(crate) use pplx_space_sandbox_store::create::CleanupDeletingMarkOutcome;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatedPodCleanupOwnership {
+    Owned(tokio::time::Instant),
+    ExecutionChanged,
+    Unmatched,
+}
+
+async fn lower_rem_lt(
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
+    dl: Option<std::time::Instant>,
+) -> Result<(), SubstrateError> {
+    let Some(d) = dl.map(|t| t.saturating_duration_since(std::time::Instant::now())) else {
+        return Ok(());
+    };
+    if d.as_millis() == 0 {
+        return Err(SubstrateError::Timeout {
+            message: "lt".into(),
+            phase: None,
+        });
+    }
+    tx.lower_local_lock_timeout(d)
+        .await
+        .db_context("lt")
+        .map(|_| ())
+}
 pub(super) use pod_tracking::{REVOKED_POD_TTL, is_non_terminal_lc};
 mod pool_template_lock;
 mod restore_lease;
@@ -1012,3 +1040,77 @@ impl K8sStore {
 
 #[cfg(test)]
 mod k8s_store_postgres_tests;
+
+impl K8sStore {
+    fn remaining_lock_timeout(deadline: tokio::time::Instant) -> Option<std::time::Duration> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        (remaining >= std::time::Duration::from_millis(1)).then_some(remaining)
+    }
+
+    #[expect(
+        dead_code,
+        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
+    )]
+    pub(crate) async fn mark_failed_create_sandbox_deleting_for_cleanup(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        att: SandboxActivationAttemptId,
+        restore_lease_token: Option<Uuid>,
+        deadline: tokio::time::Instant,
+    ) -> Result<CleanupDeletingMarkOutcome, SubstrateError> {
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        let Some(lock_timeout) = Self::remaining_lock_timeout(deadline) else {
+            return Err(SubstrateError::Timeout {
+                message: "cleanup deleting mark lock timeout exhausted".into(),
+                phase: None,
+            });
+        };
+        let _ = tx
+            .lower_local_lock_timeout(lock_timeout)
+            .await
+            .db_context("lock_timeout")?;
+        let outcome =
+            pplx_space_sandbox_store::create::mark_failed_create_sandbox_deleting_for_cleanup(
+                &mut tx,
+                sandbox_id,
+                generation,
+                att,
+                restore_lease_token,
+            )
+            .await
+            .db_context("mark failed create sandbox deleting for cleanup")?;
+        tx.commit().await.db_context("commit")?;
+        Ok(outcome)
+    }
+
+    #[expect(
+        dead_code,
+        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
+    )]
+    pub(crate) async fn disarm_created_pod_attempt(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        att: SandboxActivationAttemptId,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        let Some(lock_timeout) = Self::remaining_lock_timeout(deadline) else {
+            return Ok(false);
+        };
+        let _ = tx
+            .lower_local_lock_timeout(lock_timeout)
+            .await
+            .db_context("lock_timeout")?;
+        let disarmed =
+            pplx_space_sandbox_store::k8s_executions::activation_fence::disarm_attempt_completion(
+                &mut tx, sandbox_id, generation, att,
+            )
+            .await
+            .db_context("disarm created pod attempt")?
+                == 1;
+        tx.commit().await.db_context("commit")?;
+        Ok(disarmed)
+    }
+}
