@@ -14,7 +14,7 @@ use super::{
     DIRECT_SOURCE_RECORD_READ_TIMEOUT, DbContext, DirectNode, DirectSubstrate, NodeApiTarget,
     NodeHeldAbsenceVerdict, NodeHeldDirectRoute, NodeHeldExecutionlessSandbox,
     NodeHeldTeardownSuspend, SubstrateError, TerminatedNodeHeldPod, lifecycle_holds_live_runtime,
-    node_sandbox_record, prepare_teardown_suspend_once,
+    node_sandbox_record, prepare_teardown_suspend_once, run_node_held_probe_within,
 };
 
 const NODE_HELD_SCAN_PAGE_SIZE: i64 = 500;
@@ -210,43 +210,50 @@ impl DirectSubstrate {
         candidate: &NodeHeldExecutionlessSandbox,
         rpc_timeout: Duration,
     ) -> Result<NodeHeldTeardownSuspend, SubstrateError> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .db_context("failed to begin holding Direct worker lookup")?;
-        tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
-            .await
-            .db_context("failed to set holding Direct worker lookup timeout")?;
-        let holding_node =
-            direct_endpoints::live_worker(&mut tx, candidate.holding_node_id, SubstrateKind::Space)
+        let lookup = async {
+            let mut tx = self
+                .pool
+                .begin()
                 .await
-                .db_context("failed to look up holding Direct worker endpoint")?;
-        tx.commit()
+                .db_context("failed to begin holding Direct worker lookup")?;
+            tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
+                .await
+                .db_context("failed to set holding Direct worker lookup timeout")?;
+            let holding_node = direct_endpoints::live_worker(
+                &mut tx,
+                candidate.holding_node_id,
+                SubstrateKind::Space,
+            )
             .await
-            .db_context("failed to finish holding Direct worker lookup")?;
-
-        let Some(holding_node) = holding_node else {
-            return Ok(NodeHeldTeardownSuspend::Unrecoverable(format!(
-                "holding Direct worker {} has no active node_direct endpoint",
-                candidate.holding_node_id
-            )));
+            .db_context("failed to look up holding Direct worker endpoint")?;
+            tx.commit()
+                .await
+                .db_context("failed to finish holding Direct worker lookup")?;
+            let Some(holding_node) = holding_node else {
+                return Ok(Err(NodeHeldTeardownSuspend::Unrecoverable(format!(
+                    "holding Direct worker {} has no active node_direct endpoint",
+                    candidate.holding_node_id
+                ))));
+            };
+            Ok(Ok(holding_node))
         };
-
-        let target = NodeApiTarget {
-            managed_by: NodeManagedBy::Space,
-            role: SpaceNodeRole::Worker,
-            direct_endpoint: Some(&holding_node.node_api_endpoint),
-            substrate_node_id: None,
-        };
-        Ok(prepare_teardown_suspend_once(
-            self,
-            &target,
-            candidate.sandbox_id,
-            candidate.execution_generation,
-            rpc_timeout,
-        )
-        .await)
+        run_node_held_probe_within(rpc_timeout, lookup, |holding_node, budget| async move {
+            let target = NodeApiTarget {
+                managed_by: NodeManagedBy::Space,
+                role: SpaceNodeRole::Worker,
+                direct_endpoint: Some(&holding_node.node_api_endpoint),
+                substrate_node_id: None,
+            };
+            prepare_teardown_suspend_once(
+                self,
+                &target,
+                candidate.sandbox_id,
+                candidate.execution_generation,
+                budget,
+            )
+            .await
+        })
+        .await
     }
 
     pub(super) async fn finish_node_held_settlement_impl(

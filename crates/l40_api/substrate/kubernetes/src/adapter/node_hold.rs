@@ -16,6 +16,7 @@ use pplx_space_sandbox_store::{
 use pplx_space_substrate::{
     NodeApiTarget, NodeHeldAbsenceVerdict, NodeHeldExecutionlessSandbox, NodeHeldK8sExecution,
     NodeHeldTeardownSuspend, TerminatedNodeHeldPod, prepare_teardown_suspend_once,
+    run_node_held_probe_within,
 };
 
 use super::{
@@ -296,43 +297,47 @@ impl KubernetesSubstrate {
         candidate: &NodeHeldExecutionlessSandbox,
         rpc_timeout: Duration,
     ) -> Result<NodeHeldTeardownSuspend, SubstrateError> {
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .db_context("failed to begin holding Kubernetes node lookup")?;
-        tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
-            .await
-            .db_context("failed to set holding Kubernetes node lookup timeout")?;
-        let k8s_node_name = node_lookup::k8s_node_name(&mut tx, candidate.holding_node_id)
-            .await
-            .db_context("failed to look up holding Kubernetes node name")?;
-        tx.commit()
-            .await
-            .db_context("failed to finish holding Kubernetes node lookup")?;
-
-        let Some(k8s_node_name) = k8s_node_name else {
-            return Ok(NodeHeldTeardownSuspend::Unrecoverable(format!(
-                "holding node {} has no node_k8s row",
-                candidate.holding_node_id
-            )));
+        let lookup = async {
+            let mut tx = self
+                .store
+                .pool()
+                .begin()
+                .await
+                .db_context("failed to begin holding Kubernetes node lookup")?;
+            tx.set_local_statement_timeout(NODE_HELD_DB_STATEMENT_TIMEOUT)
+                .await
+                .db_context("failed to set holding Kubernetes node lookup timeout")?;
+            let k8s_node_name = node_lookup::k8s_node_name(&mut tx, candidate.holding_node_id)
+                .await
+                .db_context("failed to look up holding Kubernetes node name")?;
+            tx.commit()
+                .await
+                .db_context("failed to finish holding Kubernetes node lookup")?;
+            let Some(k8s_node_name) = k8s_node_name else {
+                return Ok(Err(NodeHeldTeardownSuspend::Unrecoverable(format!(
+                    "holding node {} has no node_k8s row",
+                    candidate.holding_node_id
+                ))));
+            };
+            Ok(Ok(k8s_node_name))
         };
-
-        let target = NodeApiTarget {
-            managed_by: SpaceNodeManagedBy::Kubernetes,
-            role: SpaceNodeRole::Worker,
-            direct_endpoint: None,
-            substrate_node_id: Some(&k8s_node_name),
-        };
-        Ok(prepare_teardown_suspend_once(
-            self,
-            &target,
-            candidate.sandbox_id,
-            candidate.execution_generation,
-            rpc_timeout,
-        )
-        .await)
+        run_node_held_probe_within(rpc_timeout, lookup, |k8s_node_name, budget| async move {
+            let target = NodeApiTarget {
+                managed_by: SpaceNodeManagedBy::Kubernetes,
+                role: SpaceNodeRole::Worker,
+                direct_endpoint: None,
+                substrate_node_id: Some(&k8s_node_name),
+            };
+            prepare_teardown_suspend_once(
+                self,
+                &target,
+                candidate.sandbox_id,
+                candidate.execution_generation,
+                budget,
+            )
+            .await
+        })
+        .await
     }
 
     pub(super) async fn finish_node_held_settlement_impl(

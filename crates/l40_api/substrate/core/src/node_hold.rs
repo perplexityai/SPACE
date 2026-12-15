@@ -1,6 +1,7 @@
 //! Shared types and gRPC helper for execution-less sandboxes still reported by
 //! a node in `sandbox_observed_states`.
 
+use std::future::Future;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
@@ -105,10 +106,18 @@ pub enum NodeHeldTeardownSuspend {
     /// `node_hold_teardown_settle` like `InProgress`, and settles to
     /// `quarantined` only once that window passes.
     Unconfirmed(String),
-    /// The node answered that the generation is superseded or its local copy
-    /// is deleted, which proves its work for the generation is over. Settles
-    /// to `quarantined` even after an earlier `InProgress` or `Unconfirmed`.
+    /// The node answered that the generation's local copy is deleted, which
+    /// proves its work for the generation is over. Settles to `quarantined`
+    /// even after an earlier `InProgress` or `Unconfirmed`.
     Terminated(String),
+    /// The node answered that a newer local execution, a fenced stop, or an
+    /// activation rollback superseded the generation. That ends the requested
+    /// generation's work, but a newer execution may be live: a Direct restore
+    /// whose lease expired mid-attempt can start one after verification. It
+    /// never settles on its own; a caller settles only after a fresh
+    /// `verify_node_held_execution_absent` answers `Absent` under a fence that
+    /// stops such a restore from starting a successor.
+    Superseded(String),
     /// This probe can't yield a durable suspend artifact for this row, but
     /// doesn't prove the node's work is over: the row has no execution
     /// generation, the holding node has no `node_k8s` row or active
@@ -177,7 +186,7 @@ pub(crate) fn classify_teardown_suspend_response(
         TeardownSuspendOutcome::Superseded => {
             let detail = truncate_optional_reason(response.reason.as_deref())
                 .unwrap_or_else(|| "superseded".to_string());
-            NodeHeldTeardownSuspend::Terminated(format!(
+            NodeHeldTeardownSuspend::Superseded(format!(
                 "node-api reported generation superseded: {detail}"
             ))
         }
@@ -230,6 +239,42 @@ pub(crate) fn classify_teardown_suspend_status(
     } else {
         NodeHeldTeardownSuspend::Unrecoverable(detail)
     }
+}
+
+/// Run a node-held probe's holding-node `lookup` and its `probe` under one
+/// `rpc_timeout` budget, so a slow lookup can't push the RPC past the caller's
+/// deadline. `lookup` yields the probe target, or an outcome that ends the
+/// probe early. Nothing is dispatched before `probe` starts, so a lookup that
+/// exhausts the budget is an inconclusive `Unavailable` error, and `probe`
+/// gets only the budget the lookup left.
+pub async fn run_node_held_probe_within<T, L, P, PF>(
+    rpc_timeout: Duration,
+    lookup: L,
+    probe: P,
+) -> Result<NodeHeldTeardownSuspend, SubstrateError>
+where
+    L: Future<Output = Result<Result<T, NodeHeldTeardownSuspend>, SubstrateError>>,
+    P: FnOnce(T, Duration) -> PF,
+    PF: Future<Output = NodeHeldTeardownSuspend>,
+{
+    let deadline = tokio::time::Instant::now() + rpc_timeout;
+    let exhausted = || SubstrateError::Unavailable {
+        message: format!(
+            "holding-node lookup used the whole {rpc_timeout:?} teardown suspend budget"
+        ),
+    };
+    let target = match tokio::time::timeout_at(deadline, lookup).await {
+        Ok(found) => match found? {
+            Ok(target) => target,
+            Err(outcome) => return Ok(outcome),
+        },
+        Err(_) => return Err(exhausted()),
+    };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(exhausted());
+    }
+    Ok(probe(target, remaining).await)
 }
 
 /// Issue one bounded `PrepareTeardownSuspend(BeginOrJoin)` RPC with

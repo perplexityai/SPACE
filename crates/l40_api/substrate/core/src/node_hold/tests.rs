@@ -4,8 +4,11 @@ use pplx_space_sbx_mgr_client::proto::{
 };
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 
+use std::time::Duration;
+
 use super::{
-    NodeHeldTeardownSuspend, classify_teardown_suspend_response, classify_teardown_suspend_status,
+    NodeHeldTeardownSuspend, SubstrateError, classify_teardown_suspend_response,
+    classify_teardown_suspend_status, run_node_held_probe_within,
 };
 
 #[test]
@@ -68,7 +71,8 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
         );
     }
 
-    // Superseded and Deleted prove the node's work is over; an unknown outcome
+    // Deleted proves the node's work is over; Superseded ends only the
+    // requested generation, since a newer one may be live; an unknown outcome
     // or a malformed Durable is Unrecoverable. The match makes a new outcome
     // fail to compile until it's classified here.
     for outcome in [
@@ -91,15 +95,15 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
             published_artifact: None,
         };
         let classified = classify_teardown_suspend_response(response, "127.0.0.1:50051");
-        let terminated = matches!(
-            outcome,
-            TeardownSuspendOutcome::Superseded | TeardownSuspendOutcome::Deleted
-        );
         assert!(
-            if terminated {
-                matches!(classified, NodeHeldTeardownSuspend::Terminated(_))
-            } else {
-                matches!(classified, NodeHeldTeardownSuspend::Unrecoverable(_))
+            match outcome {
+                TeardownSuspendOutcome::Deleted => {
+                    matches!(classified, NodeHeldTeardownSuspend::Terminated(_))
+                }
+                TeardownSuspendOutcome::Superseded => {
+                    matches!(classified, NodeHeldTeardownSuspend::Superseded(_))
+                }
+                _ => matches!(classified, NodeHeldTeardownSuspend::Unrecoverable(_)),
             },
             "unexpected {classified:?} for {outcome:?}"
         );
@@ -135,4 +139,50 @@ fn classify_teardown_suspend_status_treats_post_send_transport_failures_as_uncon
             "expected Unrecoverable for {status:?}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_held_probe_budget_covers_the_holding_node_lookup() {
+    // A lookup slower than the whole budget never reaches the probe.
+    let result = run_node_held_probe_within(
+        Duration::from_secs(1),
+        async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok::<_, SubstrateError>(Ok(()))
+        },
+        |(), _budget| async { panic!("probe must not run after the budget expires") },
+    )
+    .await;
+    assert!(matches!(result, Err(SubstrateError::Unavailable { .. })));
+
+    // A fast lookup leaves the probe only the budget it didn't use.
+    let result = run_node_held_probe_within(
+        Duration::from_secs(1),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok::<_, SubstrateError>(Ok(()))
+        },
+        |(), budget| async move {
+            assert_eq!(budget, Duration::from_millis(700));
+            NodeHeldTeardownSuspend::InProgress
+        },
+    )
+    .await;
+    assert!(matches!(result, Ok(NodeHeldTeardownSuspend::InProgress)));
+
+    // An early outcome from the lookup skips the probe.
+    let result = run_node_held_probe_within(
+        Duration::from_secs(1),
+        async {
+            Ok::<Result<(), _>, SubstrateError>(Err(NodeHeldTeardownSuspend::Unrecoverable(
+                "no endpoint".to_string(),
+            )))
+        },
+        |(), _budget| async { panic!("probe must not run without a target") },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Ok(NodeHeldTeardownSuspend::Unrecoverable(_))
+    ));
 }

@@ -139,12 +139,16 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     )
     .await?;
     assert!(lost.is_none(), "mismatched pod UID must lose the guard");
+    // Commit the refusal before reading through the pool: READ COMMITTED
+    // hides an uncommitted delete from that read.
+    tx.commit().await?;
     assert_eq!(
         pool_slot_receipt_state(pool, sbx_suspend).await?.as_deref(),
         Some("bound"),
         "a lost guard keeps the receipt"
     );
 
+    let mut tx = pool.begin().await?;
     let won = suspend_node_held_orphan(
         &mut *tx,
         sbx_suspend,
@@ -258,6 +262,13 @@ async fn suspend_and_quarantine_recheck_pod_guard_and_pin_holding_node() -> Test
     .await?;
     tx.commit().await?;
     assert!(refused_q.is_none());
+    assert_eq!(
+        pool_slot_receipt_state(pool, sbx_quarantine_exec)
+            .await?
+            .as_deref(),
+        Some("bound"),
+        "a refused quarantine keeps the receipt"
+    );
     assert_eq!(
         execution_state(pool, q_exec.id).await?,
         (true, "started".to_string())

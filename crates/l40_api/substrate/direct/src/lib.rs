@@ -182,7 +182,7 @@ use pplx_space_substrate::{
     PooledExecutionPoolShape, RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient,
     SandboxResources, SubstrateAdapter, SubstrateCapabilities, SubstrateError,
     TerminatedNodeHeldPod, connect_builder, connect_worker, node_api_endpoint,
-    prepare_teardown_suspend_once, substrate_db_error,
+    prepare_teardown_suspend_once, run_node_held_probe_within, substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use pplx_space_substrate_placement::environment_placement::{
