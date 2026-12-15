@@ -7248,17 +7248,32 @@ class KindHarness:
             )
             try:
                 repaired_policy: RuntimeEnvironmentSnapshot | None = None
+                policy_error: Exception | None = None
                 if isinstance(recorded_upgrade_policy, str) and recorded_upgrade_policy:
-                    repaired_policy, seeded_refs = _recorded_runtime_upgrade_policy(recorded_upgrade_policy)
-                    self._renew_lease(ownership, "an orphaned runtime-upgrade policy repair")
-                    self._restore_runtime_environments_sql(repaired_policy, seeded_refs=seeded_refs)
+                    try:
+                        parsed_policy, seeded_refs = _recorded_runtime_upgrade_policy(recorded_upgrade_policy)
+                        self._renew_lease(ownership, "an orphaned runtime-upgrade policy repair")
+                        self._restore_runtime_environments_sql(parsed_policy, seeded_refs=seeded_refs)
+                        repaired_policy = parsed_policy
+                    except Exception as exc:
+                        policy_error = exc
                 if isinstance(recorded_upgrade_env, str) and recorded_upgrade_env:
-                    standing_api, standing_ctrl = _recorded_runtime_upgrade_env(recorded_upgrade_env)
-                    self._renew_lease(ownership, "an orphaned runtime-upgrade env repair")
-                    self._write_runtime_upgrade_env(standing_api, standing_ctrl, api_lease=ownership)
-                    if self.runtime_upgrade_env() != (standing_api, standing_ctrl):
-                        raise SmokeConfigurationError("runtime-upgrade env repair did not match recorded standing env")
-                    self._renew_lease(ownership, "clearing the runtime-upgrade env record", {RUNTIME_UPGRADE_ENV_ANNOTATION: None})
+                    try:
+                        standing_api, standing_ctrl = _recorded_runtime_upgrade_env(recorded_upgrade_env)
+                        self._renew_lease(ownership, "an orphaned runtime-upgrade env repair")
+                        self._write_runtime_upgrade_env(standing_api, standing_ctrl, api_lease=ownership)
+                        if self.runtime_upgrade_env() != (standing_api, standing_ctrl):
+                            raise SmokeConfigurationError("runtime-upgrade env repair did not match recorded standing env")
+                        self._renew_lease(ownership, "clearing the runtime-upgrade env record", {RUNTIME_UPGRADE_ENV_ANNOTATION: None})
+                    except Exception as exc:
+                        if policy_error is not None:
+                            raise SmokeConfigurationError(
+                                f"orphaned runtime-upgrade policy repair failed ({policy_error}); "
+                                f"env repair also failed ({exc})"
+                            ) from exc
+                        raise
+                if policy_error is not None:
+                    raise policy_error
                 if repaired_policy is not None:
                     self.wait_public_api_ready(timeout=180)
                     self._await_restored_runtime_policy_workers(repaired_policy, api_lease=ownership, timeout=300.0)
