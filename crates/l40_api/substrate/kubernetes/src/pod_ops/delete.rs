@@ -514,6 +514,7 @@ impl KubernetesSubstrate {
                 {
                     continue;
                 }
+                return None;
             }
             return Some((check, clamped));
         }
