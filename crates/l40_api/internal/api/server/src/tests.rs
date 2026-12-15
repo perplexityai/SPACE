@@ -1695,6 +1695,25 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
         .expect_err("invalid immutable_tag must fail with INVALID_ARGUMENT");
     assert_eq!(invalid_tag_err.code(), tonic::Code::InvalidArgument);
 
+    let double_prefixed_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec![format!("sha256:{digest_b}")],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("double-prefixed digest in immutable_tags must fail with INVALID_ARGUMENT");
+    assert_eq!(double_prefixed_err.code(), tonic::Code::InvalidArgument);
+
     // Conflicting digest targeting `r1` + `latest` fails with ALREADY_EXISTS and
     // rolls back the entire transaction so `latest` still points to digest_a.
     let err = fixture

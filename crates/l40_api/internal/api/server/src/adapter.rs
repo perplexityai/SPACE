@@ -186,9 +186,8 @@ impl ClusterApiService {
                     "tag '{tag}' cannot appear in both tags and immutable_tags"
                 )));
             }
-            let is_own_digest = tag == &hash
-                || hash.strip_prefix("sha256:").is_some_and(|bare| tag == bare)
-                || tag.strip_prefix("sha256:").is_some_and(|bare| bare == hash);
+            let is_own_digest =
+                tag == &hash || hash.strip_prefix("sha256:").is_some_and(|bare| tag == bare);
             if !is_own_digest {
                 pplx_space_template_model::TemplateTag::parse(tag).map_err(|err| {
                     Status::invalid_argument(format!("invalid immutable_tag '{tag}': {err}"))
