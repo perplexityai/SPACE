@@ -589,12 +589,20 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementOrder {
+    DbFirst,
+    EventFirst,
+    CachedTerminal,
+}
+
 #[rstest::rstest]
-#[case::db_first(false)]
-#[case::event_first(true)]
+#[case::db_first(ReplacementOrder::DbFirst)]
+#[case::event_first(ReplacementOrder::EventFirst)]
+#[case::cached_terminal(ReplacementOrder::CachedTerminal)]
 #[tokio::test(flavor = "current_thread")]
 async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
-    #[case] event_first: bool,
+    #[case] order: ReplacementOrder,
 ) -> Result<(), BoxError> {
     let db = pg_test_db().await?;
     let (pre_pod, post_pod) = ("space-sbx-wake-rep-pre", "space-sbx-wake-rep-post");
@@ -627,26 +635,29 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    if event_first {
-        apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
-        tokio::select! {
-            res = &mut fut => panic!("pre-IP exited before DB moved: {res:?}"),
-            () = tokio::time::sleep(Duration::from_millis(40)) => {}
+    match order {
+        ReplacementOrder::DbFirst => {
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
+            ))
+            .bind(sbx_pre)
+            .execute(&db.pool)
+            .await?;
+            apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
         }
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
-        ))
-        .bind(sbx_pre)
-        .execute(&db.pool)
-        .await?;
-    } else {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
-        ))
-        .bind(sbx_pre)
-        .execute(&db.pool)
-        .await?;
-        apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
+        ReplacementOrder::EventFirst | ReplacementOrder::CachedTerminal => {
+            apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
+            tokio::select! {
+                res = &mut fut => panic!("pre-IP exited while old UID owned row: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
+            ))
+            .bind(sbx_pre)
+            .execute(&db.pool)
+            .await?;
+        }
     }
     let err = fut.await.expect_err("pre-IP must fail once replaced");
     assert!(matches!(
@@ -658,7 +669,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     ));
     assert!(
         t0.elapsed() < Duration::from_secs(1),
-        "pre-IP (event_first={event_first}) burned budget: {:?}",
+        "pre-IP ({order:?}) burned budget: {:?}",
         t0.elapsed()
     );
 
@@ -678,12 +689,25 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         "Running",
         Some("10.0.13.3"),
     );
+    let reflector_post = match order {
+        ReplacementOrder::CachedTerminal => sandbox_pod(
+            post_pod,
+            "orig-post",
+            sbx_post,
+            1,
+            "Failed",
+            Some("127.0.0.1"),
+        ),
+        ReplacementOrder::DbFirst | ReplacementOrder::EventFirst => rep_post.clone(),
+    };
     let post_gets = Arc::new(AtomicUsize::new(0));
     let (c_post, _) = scripted_kube_client({
         let p = rep_post.clone();
         let gets = Arc::clone(&post_gets);
-        move |_| {
-            gets.fetch_add(1, Ordering::SeqCst);
+        move |req| {
+            if req.method == "GET" {
+                gets.fetch_add(1, Ordering::SeqCst);
+            }
             pod_reply(&p)
         }
     });
@@ -717,26 +741,35 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    if event_first {
-        apply_pod(&w_post, &tx_post, post_pod, rep_post);
-        tokio::select! {
-            res = &mut post_fut => panic!("post-IP exited while old UID owned row: {res:?}"),
-            () = tokio::time::sleep(Duration::from_millis(80)) => {}
+    match order {
+        ReplacementOrder::DbFirst => {
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
+            ))
+            .bind(sbx_post)
+            .execute(&db.pool)
+            .await?;
+            apply_pod(&w_post, &tx_post, post_pod, reflector_post);
         }
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
-        ))
-        .bind(sbx_post)
-        .execute(&db.pool)
-        .await?;
-    } else {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
-        ))
-        .bind(sbx_post)
-        .execute(&db.pool)
-        .await?;
-        apply_pod(&w_post, &tx_post, post_pod, rep_post);
+        ReplacementOrder::EventFirst | ReplacementOrder::CachedTerminal => {
+            apply_pod(&w_post, &tx_post, post_pod, reflector_post);
+            while post_gets.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    res = &mut post_fut => panic!("post-IP exited before verification GET: {res:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+            tokio::select! {
+                res = &mut post_fut => panic!("post-IP exited while old UID owned row: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
+            ))
+            .bind(sbx_post)
+            .execute(&db.pool)
+            .await?;
+        }
     }
     let err = post_fut.await.expect_err("post-IP must fail once replaced");
     assert!(matches!(
@@ -748,7 +781,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     ));
     assert!(
         t1.elapsed() < Duration::from_secs(1),
-        "post-IP (event_first={event_first}) burned budget: {:?}",
+        "post-IP ({order:?}) burned budget: {:?}",
         t1.elapsed()
     );
     assert!(

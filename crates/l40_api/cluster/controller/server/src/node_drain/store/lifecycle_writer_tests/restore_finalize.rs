@@ -271,7 +271,9 @@ async fn start_node_api(wake: impl WorkerApiInternal) -> TestResult<NodeApi> {
     tokio::spawn(async move {
         if let Err(error) = Server::builder()
             .add_service(health_service)
-            .add_service(WorkerApiServer::new(SimWorkerApiService::new(state)))
+            .add_service(WorkerApiServer::new(
+                SimWorkerApiService::new(state).with_unregistered_sandboxes_present(),
+            ))
             .add_service(WorkerApiInternalServer::new(wake))
             .serve_with_incoming_shutdown(
                 TcpIncoming::from(listener).with_nodelay(Some(true)),
