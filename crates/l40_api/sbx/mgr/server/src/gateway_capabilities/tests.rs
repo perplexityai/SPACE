@@ -301,7 +301,7 @@ async fn run_gate(
         has_rules,
         || {
             installed_calls.fetch_add(1, Ordering::SeqCst);
-            installed
+            std::future::ready(installed)
         },
         || {
             let answer = running
@@ -789,4 +789,40 @@ fn replacement_outcomes_map_to_the_gate() {
     assert_eq!(ReplaceOutcome::Replaced(1).gate_answer(), Some(true));
     assert_eq!(ReplaceOutcome::Declined.gate_answer(), Some(false));
     assert_eq!(ReplaceOutcome::NotNow.gate_answer(), None);
+}
+
+/// The inverse of the rollback test: after an incapable binary was probed, an
+/// upgrade to a capable one before the next probe makes the answer unknown,
+/// not a stale no, so the check retries instead of giving up.
+#[tokio::test]
+async fn an_upgrade_after_a_negative_probe_is_unknown_until_probed() {
+    let dir = tempfile::tempdir().unwrap();
+    let release_a = dir.path().join("release-a");
+    let release_b = dir.path().join("release-b");
+    std::fs::write(&release_a, "release a").unwrap();
+    std::fs::write(&release_b, "release b, longer").unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::os::unix::fs::symlink(&release_a, &program).unwrap();
+    let cache = GatewayCapabilityCache::default();
+    assert!(
+        !cache
+            .refresh(&program, |_| async { Some(names(&[])) })
+            .await
+    );
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        Some(false)
+    );
+
+    // Upgraded to B before the next check.
+    repoint(&program, &release_b);
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        None,
+        "B hasn't been probed yet"
+    );
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::NotNow)
+    );
 }

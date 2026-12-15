@@ -170,17 +170,6 @@ impl GatewayCapabilityCache {
         self.state.lock().ok()?.answer_for(installed.as_ref())
     }
 
-    /// The last probe's answer, without checking the binary again. Cheap
-    /// prefilter only; the replacement claim checks the binary.
-    pub(crate) fn last_probe_answer(&self) -> Option<bool> {
-        self.state
-            .lock()
-            .ok()?
-            .last
-            .as_ref()
-            .and_then(|probed| probed.supports)
-    }
-
     /// Claim the one replacement `sandbox_id`'s gateway gets for the binary
     /// `program` resolves to, returning that binary's generation. Refused
     /// unless the last refresh probed that same binary and it enforces egress
@@ -455,14 +444,15 @@ pub(crate) enum ForwardRulesGate {
 /// does not answer is not replaced. `replace` answers `Some(true)` when it
 /// replaced the gateway, `Some(false)` when replacing would not help, and
 /// `None` when it could not replace it now.
-pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
+pub(crate) async fn gate_forward_rules<I, IFut, R, RFut, P, PFut>(
     has_rules: bool,
     installed_supports: I,
     running_supports: R,
     replace: P,
 ) -> ForwardRulesGate
 where
-    I: FnOnce() -> Option<bool>,
+    I: FnOnce() -> IFut,
+    IFut: Future<Output = Option<bool>>,
     R: Fn() -> RFut,
     RFut: Future<Output = Option<bool>>,
     P: FnOnce() -> PFut,
@@ -480,7 +470,7 @@ where
         Some(false) => {}
         other => return answer(other),
     }
-    match installed_supports() {
+    match installed_supports().await {
         Some(true) => {}
         other => return answer(other),
     }

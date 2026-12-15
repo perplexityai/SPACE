@@ -239,8 +239,9 @@ impl SandboxManagerService {
         let mut refreshed_sandbox = None;
         if unsupported {
             crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
-            // A retry of an unchanged policy is not a new failure.
-            if outcome.decision != crate::db::NetworkPolicyOverrideUpdate::Skip {
+            // Only a changed policy is a new failure; resending an unchanged
+            // one answers Repair or Skip.
+            if outcome.decision == crate::db::NetworkPolicyOverrideUpdate::Apply {
                 emit_sandbox_event(
                     &sandbox.id,
                     SandboxEventType::NetworkPolicyUpdateFailed,

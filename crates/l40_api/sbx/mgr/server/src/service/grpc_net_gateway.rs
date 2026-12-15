@@ -208,7 +208,10 @@ impl SandboxManagerService {
         let gateway_pid = &gateway_pid;
         gate_forward_rules(
             has_rules,
-            || INSTALLED_GATEWAY.last_probe_answer(),
+            || {
+                INSTALLED_GATEWAY
+                    .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
+            },
             move || async move {
                 gateway_supports_forward_rules(id, gateway_pid.load(Ordering::Relaxed)).await
             },
