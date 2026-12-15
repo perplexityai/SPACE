@@ -309,7 +309,15 @@ async fn rollback_skips_fence_when_unplanned_candidate_pool_changes_before_final
     st.rebuilt_release_ids = vec![uid(REL_E1)];
     let cmd = format!("rollback --target {E1} --reason r --json");
     let (res, final_mock) = run_mock_json(mock, &st, &cmd).await;
-    assert_conflict_no_fence(&preflight_json(res.unwrap_err()));
+    let body = preflight_json(res.unwrap_err());
+    assert_conflict_no_fence(&body);
+    assert!(
+        body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("skipping fence"))
+    );
     assert!(
         !final_mock
             .mutations

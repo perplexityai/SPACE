@@ -219,7 +219,9 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
             && let Some(p) = g.pools.iter_mut().find(|p| p["id"] == pid)
         {
             p["updated_at"] = json!(ts);
-            p["target_ready_slots"] = json!(3);
+            if p["enabled"] == json!(true) {
+                p["target_ready_slots"] = json!(3);
+            }
         }
         if let Some(sp) = g.spawn_pool_on_abort.take() {
             g.pools.push(sp);
