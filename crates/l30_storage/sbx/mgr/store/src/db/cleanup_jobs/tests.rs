@@ -7,6 +7,7 @@ fn cleanup_job_admission_is_atomic_deduplicated_and_strength_preserving() {
     let conn = test_conn();
     let sandbox_id = SandboxId::new();
     let work = CleanupWork {
+        retired_pod: None,
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
@@ -80,6 +81,7 @@ fn a_stops_guest_flush_persists_and_a_forced_stop_overrides_it() {
     let conn = test_conn();
     let sandbox_id = SandboxId::new();
     let stop = |guest_flush, immediate_kill| CleanupWork {
+        retired_pod: None,
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
@@ -158,6 +160,7 @@ fn a_stops_guest_flush_is_skipped_only_where_no_vm_runs() {
 fn work_persisted_without_a_guest_flush_does_not_flush() {
     let sandbox_id = SandboxId::new();
     let mut payload = serde_json::to_value(CleanupWork {
+        retired_pod: None,
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),

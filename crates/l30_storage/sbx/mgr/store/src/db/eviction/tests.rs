@@ -1,6 +1,127 @@
 use super::*;
 use crate::db::fixture::insert_test_sandbox;
 
+#[test]
+fn suspend_disposal_rechecks_the_incarnation_and_restarts_from_the_delete_job() {
+    use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
+    use crate::db::activation_seal::{ActivationSealRecord, write_activation_seal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manager.db");
+    create_test_schema_on_disk(&path);
+    let open = || Connection::open_at(&path).unwrap();
+    let conn = open();
+    let sandbox = SandboxId::new();
+    let id = sandbox.to_string();
+    let artifact = LocalArtifactId::new();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    update_user(
+        &conn,
+        &id,
+        &SandboxOwner::platform_user(pplx_space_accounts::UserId::new()),
+    )
+    .unwrap();
+    update_space_api_route_identity(
+        &conn,
+        sandbox,
+        &SpaceApiRouteIdentity {
+            sandbox_id: Some(sandbox),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            route_generation: Some(RouteGeneration::new(7).unwrap()),
+            execution_generation: Some(ExecutionGeneration::new(7).unwrap()),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            pod_uid: Some(PodUid::parse("pod-7").unwrap()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+        },
+        RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    write_activation_seal(
+        &conn,
+        ActivationSealRecord {
+            generation: 2,
+            sealed: true,
+        },
+    )
+    .unwrap();
+    begin_suspend(&conn, &id, artifact).unwrap();
+    complete_row_intent_cleanup(
+        &conn,
+        &id,
+        CleanupCompletion::MarkSuspended,
+        Some((artifact, "/cache/test/snapshot")),
+    )
+    .unwrap();
+    assert!(read::suspend_disposal(&conn, sandbox, 2).unwrap().is_none());
+    mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    let first = read::suspend_disposal(&conn, sandbox, 2).unwrap().unwrap();
+    drop(conn);
+    let conn = open();
+    // No implicit claim if the process died waiting for the cluster.
+    assert_eq!(
+        read::suspend_disposal(&conn, sandbox, 2).unwrap().unwrap(),
+        first
+    );
+    for change in [
+        "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+        "UPDATE sandboxes SET last_observed_route_activation_id = ?2 WHERE id = ?1",
+        "UPDATE sandboxes SET space_api_route_pod_uid = ?2 WHERE id = ?1",
+        "UPDATE sandboxes SET current_local_artifact_id = ?2 WHERE id = ?1",
+        "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
+            VALUES (?2, 'snapshot_upload', 'cancelling', '{}', ?1, '1')",
+    ] {
+        let race = dir.path().join("race.db");
+        std::fs::copy(&path, &race).unwrap();
+        let raced = Connection::open_at(race).unwrap();
+        raced
+            .execute(change, params![id, uuid::Uuid::now_v7().to_string()])
+            .unwrap();
+        assert!(!claim_suspend_disposal(&raced, &first).unwrap(), "{change}");
+    }
+    insert_restore_transfer_scope(
+        &conn,
+        &id,
+        pplx_space_snapshot_model::TransferScopeId::new(),
+        Some(first.generation),
+        Some(first.route),
+        "/cache/test/staging",
+    )
+    .unwrap();
+    assert!(!claim_suspend_disposal(&conn, &first).unwrap());
+    retire_restore_transfer_scope(&conn, &id).unwrap();
+    write_activation_seal(
+        &conn,
+        ActivationSealRecord {
+            generation: 3,
+            sealed: true,
+        },
+    )
+    .unwrap();
+    assert!(!claim_suspend_disposal(&conn, &first).unwrap());
+    let approved = read::suspend_disposal(&conn, sandbox, 3).unwrap().unwrap();
+    assert!(claim_suspend_disposal(&conn, &approved).unwrap());
+    drop(conn);
+    let conn = open();
+    assert!(!claim_suspend_disposal(&conn, &approved).unwrap());
+    let job_id = pplx_space_common_jobs::db::find_active_job(conn.raw(), cleanup_jobs::KIND, &id)
+        .unwrap()
+        .unwrap();
+    let job = read::cleanup_job(&conn, &job_id).unwrap().unwrap();
+    let work = cleanup_jobs::decode(&job.payload).unwrap();
+    assert_eq!(work.completion, CleanupCompletion::DeleteRow);
+    assert!(cleanup_jobs::current(&conn, &work).unwrap());
+    assert!(cleanup_jobs::mark_running(&conn, &job_id).unwrap());
+    complete_row_intent_cleanup_for_job(&conn, &id, work.completion, None, None, Some(&job_id))
+        .unwrap();
+    drop(conn);
+    let conn = open();
+    assert!(matches!(
+        cleanup_jobs::eligibility(&conn, &work).unwrap(),
+        cleanup_jobs::CleanupEligibility::Finished(cleanup_jobs::CleanupOutcome::AlreadyApplied)
+    ));
+    assert!(!claim_suspend_disposal(&conn, &approved).unwrap());
+}
+
 /// A suspended sandbox pinning a checkpoint artifact; returns its id and pin.
 fn pinned_suspended(conn: &Connection) -> (String, String) {
     let id = SandboxId::new().to_string();

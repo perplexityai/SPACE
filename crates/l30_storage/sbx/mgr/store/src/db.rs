@@ -573,6 +573,10 @@ fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
         params![id],
     )?;
     tx.execute(
+        "DELETE FROM jobs WHERE kind = ?1 AND subject_id = ?2 AND status = 'pending'",
+        params![sandboxes::DOWNLOAD_CLEANUP, id],
+    )?;
+    tx.execute(
         "DELETE FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?1",
         params![id],
     )?;

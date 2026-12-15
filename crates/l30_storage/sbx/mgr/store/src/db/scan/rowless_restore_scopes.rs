@@ -3,6 +3,15 @@
 use crate::db::inventory::RestoreTransferScopeScan;
 use crate::db::{Connection, RestoreTransferScopeRow, Result};
 
+/// The existing orphan page plus work already accepted by a sealed drain.
+/// Ordinary interrupted downloads are never selected here.
+pub fn restore_cleanup_obligations(
+    conn: &Connection,
+    scan: &mut RestoreTransferScopeScan,
+) -> Result<Vec<(String, RestoreTransferScopeRow)>> {
+    scan.cleanup_batch(conn, true)
+}
+
 /// How [`rowless_restore_scopes`] reads.
 #[derive(Debug)]
 pub enum RowlessRestoreScopes<'a> {

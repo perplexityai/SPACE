@@ -455,6 +455,7 @@ async fn suspend_cleanup_requires_handoff_and_retries_the_same_artifact() {
                 let service = service_with_runtime_probe(conn, true);
                 let row = service.lookup_sandbox(&subject).unwrap();
                 let work = crate::db::cleanup_jobs::CleanupWork {
+                    retired_pod: None,
                     version: 1,
                     sandbox_id: id,
                     uuid8: row.uuid8.clone(),

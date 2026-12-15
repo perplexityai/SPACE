@@ -161,7 +161,18 @@ impl GuestFlush {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetiredPod {
+    pub drain_generation: u64,
+    pub uid: pplx_space_k8s_ids::PodUid,
+    pub route: SandboxActivationAttemptId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CleanupWork {
+    /// Hint to the drain's pod owner, never authority for node cleanup.
+    /// Lives only as long as the ordinary job, including its retry window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_pod: Option<RetiredPod>,
     pub version: u8,
     pub sandbox_id: SandboxId,
     pub uuid8: SandboxRuntimeLabel,
@@ -229,6 +240,9 @@ pub fn persist(
         {
             work.published_artifact
                 .clone_from(&previous.published_artifact);
+            if work.retired_pod.is_none() {
+                work.retired_pod.clone_from(&previous.retired_pod);
+            }
         }
         if previous.compatible(&work) && existing.status != JobStatus::Cancelling.as_str() {
             work.immediate_kill |= previous.immediate_kill;

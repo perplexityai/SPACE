@@ -269,6 +269,29 @@ impl RestoreScopeFacet<'_> {
         crate::db::restore_transfer_scope(self.0.conn, self.0.id)
     }
 
+    /// Recheck the complete local download owner before disposing of staging.
+    pub fn owns_download(
+        self,
+        observed: &crate::db::SandboxRow,
+        scope: &RestoreTransferScopeRow,
+    ) -> Result<bool> {
+        if observed.id != self.0.id {
+            return Ok(false);
+        }
+        crate::db::sandboxes::owns_restore_download(self.0.conn, observed, scope)
+    }
+
+    pub fn cleanup_pending(
+        self,
+        row: &crate::db::SandboxRow,
+        scope: &RestoreTransferScopeRow,
+    ) -> Result<bool> {
+        if row.id != self.0.id {
+            return Ok(false);
+        }
+        crate::db::sandboxes::download_cleanup_pending(self.0.conn, row, scope)
+    }
+
     /// Whether a reclaim of the exact scope attempt may still proceed: the
     /// row is a retryable interrupted restore and the scope is that attempt's.
     ///

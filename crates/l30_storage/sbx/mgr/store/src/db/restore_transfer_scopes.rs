@@ -160,6 +160,8 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
                 created_at = ?5
           WHERE sandbox_id = ?3
             AND transfer_scope_id = ?4
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = ?6
+                            AND dedup_key = ?4 AND status = 'pending')
             AND (
                 (
                     execution_generation IS NULL
@@ -201,6 +203,7 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
             sandbox_id,
             transfer_scope_id.to_string(),
             now()?,
+            sandboxes::DOWNLOAD_CLEANUP,
         ],
     )?;
     Ok(changed == 1)

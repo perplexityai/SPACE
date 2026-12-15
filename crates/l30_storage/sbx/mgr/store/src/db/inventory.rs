@@ -104,6 +104,16 @@ impl RestoreTransferScopeScan {
             &mut self,
             conn: &Connection,
         ) -> Result<Vec<(String, super::RestoreTransferScopeRow)>> {
+            self.cleanup_batch(conn, false)
+        }
+    }
+
+    db_private_outside_tests! {
+        fn cleanup_batch(
+            &mut self,
+            conn: &Connection,
+            include_claimed: bool,
+        ) -> Result<Vec<(String, super::RestoreTransferScopeRow)>> {
             if self.through.is_none() {
                 self.through = conn.query_row(
                     "SELECT MAX(rowid) FROM sandbox_restore_transfer_scopes",
@@ -118,11 +128,15 @@ impl RestoreTransferScopeScan {
                 "SELECT scopes.rowid, scopes.sandbox_id, scopes.transfer_scope_id,
                     scopes.execution_generation, scopes.activation_attempt_id, scopes.staging_dir,
                     EXISTS (SELECT 1 FROM sandboxes WHERE id = scopes.sandbox_id)
+                      AND NOT (?3 AND EXISTS (SELECT 1 FROM jobs j
+                          WHERE j.kind = ?4 AND j.dedup_key = scopes.transfer_scope_id
+                            AND j.status = 'pending' AND j.subject_id = scopes.sandbox_id))
              FROM sandbox_restore_transfer_scopes AS scopes
              WHERE scopes.rowid >= ?1 AND scopes.rowid <= ?2
              ORDER BY scopes.rowid LIMIT 128",
             )?;
-            let mut rows = statement.query([self.next, through])?;
+            let mut rows = statement.query(rusqlite::params![self.next, through,
+                include_claimed, super::sandboxes::DOWNLOAD_CLEANUP])?;
             let mut batch = Vec::new();
             let mut examined = 0;
             while let Some(row) = rows.next()? {

@@ -273,6 +273,7 @@ impl SandboxManagerService {
             return Ok(None);
         }
         let work = CleanupWork {
+            retired_pod: None,
             version: 1,
             sandbox_id: request.sandbox_id,
             uuid8: request.uuid8,
@@ -326,6 +327,7 @@ impl SandboxManagerService {
             .map(|admission| admission.expected_execution_generation(sandbox_id))
             .transpose()?;
         let mut work = CleanupWork {
+            retired_pod: None,
             version: 1,
             sandbox_id,
             uuid8,

@@ -23,6 +23,7 @@ fn persist_work(
     execution_generation: Option<ExecutionGeneration>,
 ) -> (JobId, CleanupWork) {
     let work = CleanupWork {
+        retired_pod: None,
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
@@ -474,6 +475,7 @@ async fn lifecycle_and_job_completion_commit_together_and_recover(
         episode.id
     });
     let work = CleanupWork {
+        retired_pod: None,
         version: 1,
         sandbox_id,
         uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),

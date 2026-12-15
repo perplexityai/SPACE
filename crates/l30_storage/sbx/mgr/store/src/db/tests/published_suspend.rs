@@ -117,6 +117,7 @@ fn refused_suspend_backup_finishes_only_its_running_cleanup_and_retains_the_arti
         pin_suspended_artifact_for_cleanup(&conn, &id, artifact, "/cache/snapshot").unwrap();
         let mut expected = get_sandbox(&conn, &id).unwrap().unwrap();
         let work = CleanupWork {
+            retired_pod: None,
             version: 1,
             sandbox_id,
             uuid8: expected.uuid8.clone(),

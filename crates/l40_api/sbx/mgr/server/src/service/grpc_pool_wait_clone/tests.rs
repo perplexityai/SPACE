@@ -727,6 +727,7 @@ async fn pool_clone_cleanup_never_falls_back_and_holds_unsafe_or_exhausted_dispo
             let job_id = crate::db::cleanup_jobs::persist(
                 &tx,
                 crate::db::cleanup_jobs::CleanupWork {
+                    retired_pod: None,
                     version: 1,
                     sandbox_id,
                     uuid8: SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
