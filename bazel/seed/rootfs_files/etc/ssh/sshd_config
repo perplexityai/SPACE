@@ -1,0 +1,10 @@
+Include /etc/ssh/sshd_config.d/*.conf
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+X11Forwarding no
+PrintMotd no
+AcceptEnv *
+Subsystem	sftp	/usr/lib/openssh/sftp-server

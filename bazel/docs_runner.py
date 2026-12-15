@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -13,17 +15,6 @@ import tarfile
 import tempfile
 
 from python.runfiles import runfiles
-
-
-def _load_tool_rlocs() -> dict[str, str]:
-    paths_file = _resolve_tool("_main/bazel/docs_runner_tool_paths.txt")
-    mapping: dict[str, str] = {}
-    for line in paths_file.read_text(encoding="utf-8").splitlines():
-        if not line:
-            continue
-        key, val = line.split("=", 1)
-        mapping[key] = val
-    return mapping
 
 
 def _resolve_tool(rloc: str) -> Path:
@@ -74,7 +65,18 @@ def _load_input_pairs(
     return pairs
 
 
-def _clean_git_env(home_dir: Path) -> dict[str, str]:
+def _compute_snapshot_commit(pairs: list[tuple[str, Path]]) -> str:
+    """Compute a deterministic 40-hex-character snapshot revision from staged inputs."""
+    digest = hashlib.sha256()
+    for rel, src in sorted(pairs, key=lambda item: item[0]):
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(src.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:40]
+
+
+def _clean_env(home_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in list(env.keys()):
         if key in {
@@ -90,49 +92,6 @@ def _clean_git_env(home_dir: Path) -> dict[str, str]:
     env["HOME"] = str(home_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
-
-
-def _init_synthetic_git_repo(work_dir: Path, env: dict[str, str]) -> str:
-    def _git(*args: str, extra_env: dict[str, str] | None = None) -> str:
-        run_env = env if extra_env is None else {**env, **extra_env}
-        res = subprocess.run(
-            ["git", *args],
-            cwd=work_dir,
-            env=run_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return res.stdout.strip()
-
-    _git("init", "-q")
-    _git("config", "user.name", "SPACE Docs")
-    _git("config", "user.email", "docs@space.local")
-    _git("config", "core.autocrlf", "false")
-    _git("config", "gc.auto", "0")
-    _git("config", "maintenance.auto", "false")
-
-    exclude = work_dir / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open("a", encoding="utf-8") as fh:
-        fh.write("target/\ndocs/api/node_modules\n**/__pycache__/\n")
-
-    _git("-c", "gc.auto=0", "-c", "maintenance.auto=false", "add", "-A")
-    _git(
-        "-c",
-        "gc.auto=0",
-        "-c",
-        "maintenance.auto=false",
-        "commit",
-        "-q",
-        "-m",
-        "bazel docs snapshot",
-        extra_env={
-            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
-            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
-        },
-    )
-    return _git("rev-parse", "HEAD")
 
 
 def _extract_tar(tar_path: Path, dest_dir: Path) -> None:
@@ -201,7 +160,13 @@ def _link_docs_api_node_modules(esbuild_rlocs: str, work_dir: Path) -> None:
     dest.symlink_to(nm_dir)
 
 
-def _make_shims(tmp_root: Path, node_bin: Path, npm_path: Path | None) -> Path:
+def _make_shims(
+    tmp_root: Path,
+    node_bin: Path | None,
+    npm_path: Path | None,
+    *,
+    include_guide_test_shims: bool = False,
+) -> Path:
     shim_dir = tmp_root / "bin"
     shim_dir.mkdir(parents=True, exist_ok=True)
     py_exe = Path(sys.executable).resolve()
@@ -210,7 +175,7 @@ def _make_shims(tmp_root: Path, node_bin: Path, npm_path: Path | None) -> Path:
         py_shim.unlink()
     py_shim.symlink_to(py_exe)
 
-    if npm_path is not None:
+    if node_bin is not None and npm_path is not None:
         npm_shim = shim_dir / "npm"
         if npm_shim.exists() or npm_shim.is_symlink():
             npm_shim.unlink()
@@ -222,11 +187,37 @@ def _make_shims(tmp_root: Path, node_bin: Path, npm_path: Path | None) -> Path:
             npm_shim.chmod(0o755)
         else:
             npm_shim.symlink_to(npm_path)
+
+    if include_guide_test_shims:
+        # docs/book/test.py exercises scripts/build-guide-docs.sh's old-Python
+        # error path, which requires bash, dirname, and `command -v git` before
+        # exiting on the Python version check. Provide minimal shims so PATH
+        # never inherits the host environment and host git is never executed.
+        for tool_name in ("bash", "dirname"):
+            found = shutil.which(tool_name)
+            if found:
+                dst = shim_dir / tool_name
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                dst.symlink_to(Path(found).resolve())
+        git_stub = shim_dir / "git"
+        git_stub.write_text(
+            "#!/bin/sh\necho 'git must not be invoked during hermetic docs build/test' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        git_stub.chmod(0o755)
+
     return shim_dir
 
 
 def _run_checked(cmd: list[str], cwd: Path, env: dict[str, str]) -> None:
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+
+def _require_rloc(value: str | None, name: str) -> str:
+    if not value:
+        raise ValueError(f"Missing required tool rlocationpath: {name}")
+    return value
 
 
 def main() -> int:
@@ -246,14 +237,24 @@ def main() -> int:
     parser.add_argument("--diagrams", nargs="*", default=[], help="Mermaid bundle files")
     parser.add_argument("--manifest", help="Tab-separated repo_rel<TAB>src_path manifest")
     parser.add_argument("--repo-inputs", nargs="*", default=[], help="Repo-relative input files")
+    parser.add_argument(
+        "--node-runtime-rlocs",
+        default=os.environ.get("SPACE_DOCS_NODE_RUNTIME_RLOCS", ""),
+        help="Space-separated rlocationpaths for the Node runtime",
+    )
+    parser.add_argument(
+        "--mdbook-rloc",
+        default=os.environ.get("SPACE_DOCS_MDBOOK_RLOC", ""),
+        help="rlocationpath for the mdbook binary",
+    )
+    parser.add_argument(
+        "--esbuild-rlocs",
+        default=os.environ.get("SPACE_DOCS_ESBUILD_RLOCS", ""),
+        help="Space-separated rlocationpaths for node_modules/esbuild",
+    )
     args, extra_args = parser.parse_known_args()
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
-
-    tool_rlocs = _load_tool_rlocs()
-    node_runtime_rlocs = tool_rlocs["node_runtime"]
-    mdbook_rloc = tool_rlocs["mdbook"]
-    esbuild_rloc = tool_rlocs["esbuild"]
 
     pairs = _load_input_pairs(args.repo_inputs, args.manifest)
 
@@ -262,15 +263,19 @@ def main() -> int:
         work_dir = tmp_root / "repo"
         home_dir = tmp_root / "home"
         home_dir.mkdir(parents=True, exist_ok=True)
-        env = _clean_git_env(home_dir)
-        node_bin, npm_path = _resolve_node_runtime(node_runtime_rlocs)
-        shim_dir = _make_shims(tmp_root, node_bin, npm_path)
+        env = _clean_env(home_dir)
         py_bin = Path(sys.executable).resolve()
 
         if args.mode == "mermaid-bundle":
+            node_bin, npm_path = _resolve_node_runtime(
+                _require_rloc(args.node_runtime_rlocs, "SPACE_DOCS_NODE_RUNTIME_RLOCS")
+            )
+            esbuild_rloc = _require_rloc(args.esbuild_rlocs, "SPACE_DOCS_ESBUILD_RLOCS")
+            shim_dir = _make_shims(tmp_root, node_bin, npm_path)
             _stage_inputs(work_dir, pairs)
             _link_docs_api_node_modules(esbuild_rloc, work_dir)
             (work_dir / "target" / "docs" / "diagram").mkdir(parents=True, exist_ok=True)
+            env["PATH"] = os.pathsep.join([str(shim_dir), str(node_bin.parent), str(py_bin.parent)])
             _run_checked([str(node_bin), "docs/book/bundle-mermaid.mjs"], work_dir, env)
             shutil.copy2(work_dir / "target/docs/diagram/mermaid.min.js", args.out_js)
             shutil.copy2(work_dir / "target/docs/diagram/MERMAID-LICENSES.txt", args.out_licenses)
@@ -278,28 +283,39 @@ def main() -> int:
             return 0
 
         _stage_inputs(work_dir, pairs)
-        commit = _init_synthetic_git_repo(work_dir, env)
+        staged_manifest = tmp_root / "staged-files.txt"
+        staged_manifest.write_text(
+            "".join(f"{Path(rel).as_posix()}\n" for rel in sorted({rel for rel, _ in pairs})),
+            encoding="utf-8",
+        )
+        commit = _compute_snapshot_commit(pairs)
+        env["SPACE_DOCS_COMMIT"] = commit
+        env["SPACE_DOCS_BAZEL_STAGED"] = "1"
+        env["SPACE_DOCS_STAGED_MANIFEST"] = str(staged_manifest)
 
         if args.mode == "guide":
-            mdbook_bin = _resolve_tool(mdbook_rloc)
+            mdbook_bin = _resolve_tool(_require_rloc(args.mdbook_rloc, "SPACE_DOCS_MDBOOK_RLOC"))
+            esbuild_rloc = _require_rloc(args.esbuild_rlocs, "SPACE_DOCS_ESBUILD_RLOCS")
+            shim_dir = _make_shims(tmp_root, None, None)
             _link_docs_api_node_modules(esbuild_rloc, work_dir)
             diagram_dir = work_dir / "target" / "docs" / "diagram"
             diagram_dir.mkdir(parents=True, exist_ok=True)
             for diag in args.diagrams:
                 src = Path(diag).resolve()
                 shutil.copy2(src, diagram_dir / src.name)
-            env["PATH"] = os.pathsep.join(
-                [str(mdbook_bin.parent), str(shim_dir), str(py_bin.parent), env.get("PATH", "")]
-            )
+            env["PATH"] = os.pathsep.join([str(mdbook_bin.parent), str(shim_dir), str(py_bin.parent)])
             _run_checked([str(py_bin), "docs/book/build.py"], work_dir, env)
             _pack_deterministic_tar(work_dir / "target/docs/guide", Path(args.output))
             return 0
 
         if args.mode == "api-reference":
-            _link_docs_api_node_modules(esbuild_rloc, work_dir)
-            env["PATH"] = os.pathsep.join(
-                [str(shim_dir), str(node_bin.parent), str(py_bin.parent), env.get("PATH", "")]
+            node_bin, npm_path = _resolve_node_runtime(
+                _require_rloc(args.node_runtime_rlocs, "SPACE_DOCS_NODE_RUNTIME_RLOCS")
             )
+            esbuild_rloc = _require_rloc(args.esbuild_rlocs, "SPACE_DOCS_ESBUILD_RLOCS")
+            shim_dir = _make_shims(tmp_root, node_bin, npm_path)
+            _link_docs_api_node_modules(esbuild_rloc, work_dir)
+            env["PATH"] = os.pathsep.join([str(shim_dir), str(node_bin.parent), str(py_bin.parent)])
             _run_checked(
                 [str(node_bin), "docs/api/build.mjs", str(Path(args.openapi_spec).resolve())],
                 work_dir,
@@ -309,17 +325,29 @@ def main() -> int:
             return 0
 
         if args.mode == "site":
+            shim_dir = _make_shims(tmp_root, None, None)
             _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
             _extract_tar(Path(args.api_reference).resolve(), work_dir / "target/docs/api")
-            env["PATH"] = os.pathsep.join([str(shim_dir), str(py_bin.parent), env.get("PATH", "")])
+            env["PATH"] = os.pathsep.join([str(shim_dir), str(py_bin.parent)])
             _run_checked([str(py_bin), "docs/site/build.py", commit], work_dir, env)
             _pack_deterministic_tar(work_dir / "target/docs/site", Path(args.output))
             return 0
 
         if args.mode == "guide-test":
-            mdbook_bin = _resolve_tool(mdbook_rloc)
+            mdbook_bin = _resolve_tool(_require_rloc(args.mdbook_rloc, "SPACE_DOCS_MDBOOK_RLOC"))
+            node_bin, npm_path = _resolve_node_runtime(
+                _require_rloc(args.node_runtime_rlocs, "SPACE_DOCS_NODE_RUNTIME_RLOCS")
+            )
+            esbuild_rloc = _require_rloc(args.esbuild_rlocs, "SPACE_DOCS_ESBUILD_RLOCS")
+            shim_dir = _make_shims(tmp_root, node_bin, npm_path, include_guide_test_shims=True)
             _link_docs_api_node_modules(esbuild_rloc, work_dir)
-            _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
+            guide_dir = work_dir / "target/docs/guide"
+            _extract_tar(Path(args.guide).resolve(), guide_dir)
+            build_json = guide_dir / "build.json"
+            if build_json.is_file():
+                guide_commit = json.loads(build_json.read_text(encoding="utf-8")).get("commit")
+                if guide_commit:
+                    env["SPACE_DOCS_COMMIT"] = guide_commit
             diagram_dir = work_dir / "target" / "docs" / "diagram"
             diagram_dir.mkdir(parents=True, exist_ok=True)
             for diag in args.diagrams:
@@ -331,7 +359,6 @@ def main() -> int:
                     str(node_bin.parent),
                     str(shim_dir),
                     str(py_bin.parent),
-                    env.get("PATH", ""),
                 ]
             )
             _run_checked([str(py_bin), "docs/book/test.py", *extra_args], work_dir, env)

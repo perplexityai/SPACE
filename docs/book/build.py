@@ -4,6 +4,7 @@ from html import escape
 from html.parser import HTMLParser
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -55,7 +56,56 @@ def chapter_markdown(chapter):
     return "# Development workflow\n" + sections[0]
 
 
+def _load_bazel_staged_manifest():
+    manifest_path = os.environ.get("SPACE_DOCS_STAGED_MANIFEST")
+    if not manifest_path:
+        raise ValueError("SPACE_DOCS_BAZEL_STAGED=1 requires SPACE_DOCS_STAGED_MANIFEST")
+    return {
+        line.strip()
+        for line in Path(manifest_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+
+
 def git(*args):
+    # Bazel sandboxed doc actions intentionally omit `.git` and the host `git`
+    # binary so builds remain hermetic and cacheable. `bazel/docs_runner.py`
+    # stages only declared Bazel inputs into a fresh temporary tree and sets
+    # SPACE_DOCS_BAZEL_STAGED=1, SPACE_DOCS_COMMIT, and SPACE_DOCS_STAGED_MANIFEST.
+    # The clean-checkout check is inapplicable because no untracked host files
+    # enter the staged tree, and tracked-file checks validate against the staged
+    # manifest. Direct non-Bazel runs preserve the real `git` guards.
+    bazel_staged = os.environ.get("SPACE_DOCS_BAZEL_STAGED") == "1"
+    commit = os.environ.get("SPACE_DOCS_COMMIT")
+    if bazel_staged and commit:
+        if args == ("rev-parse", "HEAD"):
+            return commit
+        if args and args[0] == "status":
+            return ""
+        if len(args) == 3 and args[:2] == ("ls-files", "--error-unmatch"):
+            rel = Path(args[2])
+            rel_posix = rel.as_posix()
+            staged_files = _load_bazel_staged_manifest()
+            candidate = (ROOT / rel).resolve()
+            if (
+                rel.is_absolute()
+                or ".." in rel.parts
+                or ".git" in rel.parts
+                or rel_posix not in staged_files
+                or not candidate.is_relative_to(ROOT.resolve())
+                or not candidate.is_file()
+            ):
+                raise ValueError(f"Untracked or missing file: {args[2]}")
+            return rel_posix
+        if args == ("ls-files", "docs/*.md"):
+            staged_files = _load_bazel_staged_manifest()
+            return "\n".join(
+                rel
+                for rel in sorted(staged_files)
+                if rel.startswith("docs/") and "/" not in rel[len("docs/"):] and rel.endswith(".md")
+                and (ROOT / rel).is_file()
+            )
+        raise ValueError(f"Unsupported git command in SPACE_DOCS_BAZEL_STAGED mode: {args!r}")
     return subprocess.check_output(
         ["git", *args], cwd=ROOT, text=True
     ).strip()

@@ -11,6 +11,11 @@ from pathlib import Path
 from pglast import ast, parse_sql, visitors
 from pglast.parser import ParseError, scan
 
+try:
+    from python.runfiles import runfiles as _runfiles
+except ImportError:
+    _runfiles = None
+
 # Pinned Git blob SHA-1 hashes for the initial public baseline, which preserves
 # inherited indexes and constraints. Subsequent edits lose the exemption and
 # must pass the ordinary migration policy rules.
@@ -203,24 +208,30 @@ def check_migration_sql(rel_path: str, sql: str, *, check_uuid_v4: bool) -> list
     return violations
 
 
-def _resolve_runfile(rel_path: str) -> Path:
-    direct = Path(rel_path)
+def _resolve_runfile(rloc: str) -> Path:
+    if _runfiles is not None:
+        rf = _runfiles.Create()
+        if rf is not None:
+            resolved = rf.Rlocation(rloc)
+            if resolved and Path(resolved).is_file():
+                return Path(resolved)
+    direct = Path(rloc)
     if direct.is_file():
         return direct
-    runfiles_root = os.environ.get("RUNFILES_DIR") or os.environ.get("TEST_SRCDIR")
-    if runfiles_root:
-        workspace = os.environ.get("TEST_WORKSPACE", "_main")
-        candidate = Path(runfiles_root) / workspace / rel_path
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"unable to locate migration runfile: {rel_path}")
+    raise FileNotFoundError(f"unable to locate migration runfile: {rloc}")
+
+
+def _migration_rel_path(rloc: str) -> str:
+    if not rloc.startswith("db/") and "/" in rloc:
+        return rloc.split("/", 1)[1]
+    return rloc
 
 
 def _discover_migrations() -> list[tuple[str, Path]]:
     raw_paths = os.environ.get("POSTGRES_MIGRATIONS")
     if raw_paths is not None:
-        rel_paths = sorted(p for p in raw_paths.split() if p)
-        return [(rel_path, _resolve_runfile(rel_path)) for rel_path in rel_paths]
+        rlocs = sorted(p for p in raw_paths.split() if p)
+        return [(_migration_rel_path(rloc), _resolve_runfile(rloc)) for rloc in rlocs]
     repo_root = Path(__file__).resolve().parent.parent
     pg_dir = repo_root / "db" / "postgres"
     return [

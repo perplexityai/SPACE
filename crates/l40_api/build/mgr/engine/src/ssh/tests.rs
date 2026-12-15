@@ -145,7 +145,16 @@ fn copy_stream_preserves_links_without_reading_their_targets() {
                 key_path,
             };
             if source == &tree {
-                crate::copy_staged_payload_to_guest(&session, source, copied.to_str().unwrap())
+                let guest_session = crate::guest_session::GuestSession::Ssh(session);
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(crate::copy_staged_payload_to_guest(
+                        &guest_session,
+                        source,
+                        copied.to_str().unwrap(),
+                    ))
                     .unwrap();
             } else {
                 session

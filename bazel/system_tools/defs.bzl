@@ -67,24 +67,21 @@ system_tools_helm = rule(
     toolchains = ["@rules_helm//helm:toolchain_type"],
 )
 
-def _write_rel_wrapper(ctx, out, target_file):
+def _expand_rel_wrapper(ctx, out, target_file):
     rel_target = _rel_up(out.short_path) + target_file.short_path
-    ctx.actions.write(
+    ctx.actions.expand_template(
+        template = ctx.file._rel_wrapper_tpl,
         output = out,
-        content = "\n".join([
-            "#!/bin/sh",
-            "set -eu",
-            'script_dir="${0%/*}"',
-            'exec "${{script_dir}}/{}" "$@"'.format(rel_target),
-            "",
-        ]),
+        substitutions = {
+            "@@REL_TARGET@@": rel_target,
+        },
         is_executable = True,
     )
 
 def _system_tools_python_impl(ctx):
     py_runtime = ctx.toolchains["@rules_python//python:toolchain_type"].py3_runtime
     wrapper = ctx.actions.declare_file("{}/bin/python3".format(ctx.label.name))
-    _write_rel_wrapper(ctx, wrapper, py_runtime.interpreter)
+    _expand_rel_wrapper(ctx, wrapper, py_runtime.interpreter)
     runfiles = ctx.runfiles(
         files = [wrapper, py_runtime.interpreter],
         transitive_files = py_runtime.files,
@@ -93,6 +90,12 @@ def _system_tools_python_impl(ctx):
 
 system_tools_python = rule(
     implementation = _system_tools_python_impl,
+    attrs = {
+        "_rel_wrapper_tpl": attr.label(
+            default = Label("//bazel/system_tools:rel_wrapper.sh.tpl"),
+            allow_single_file = True,
+        ),
+    },
     toolchains = ["@rules_python//python:toolchain_type"],
 )
 
@@ -105,43 +108,23 @@ def _system_tools_rust_impl(ctx):
     # $ORIGIN/../lib RUNPATH resolves against the toolchain tree on RBE
     # (where ctx.actions.symlink materializes as a standalone file copy).
     cargo_out = ctx.actions.declare_file("{}/bin/cargo".format(ctx.label.name))
-    _write_rel_wrapper(ctx, cargo_out, cargo_file)
+    _expand_rel_wrapper(ctx, cargo_out, cargo_file)
 
     rustfmt_out = ctx.actions.declare_file("{}/bin/rustfmt".format(ctx.label.name))
-    _write_rel_wrapper(ctx, rustfmt_out, rustfmt_file)
+    _expand_rel_wrapper(ctx, rustfmt_out, rustfmt_file)
 
     # Linux rustc resolves /proc/self/exe out of Bazel's runfiles tree, so wrap
     # it with an explicit --sysroot pointing at the runfiles sysroot.
     rustc_out = ctx.actions.declare_file("{}/bin/rustc".format(ctx.label.name))
     rel_rustc = _rel_up(rustc_out.short_path) + rustc_file.short_path
     rel_sysroot = rel_rustc.rsplit("/", 2)[0]
-    ctx.actions.write(
+    ctx.actions.expand_template(
+        template = ctx.file._rustc_wrapper_tpl,
         output = rustc_out,
-        content = "\n".join([
-            "#!/bin/sh",
-            "set -eu",
-            'script_dir="${0%/*}"',
-            'rustc_bin="${{script_dir}}/{}"'.format(rel_rustc),
-            'sysroot="${{script_dir}}/{}"'.format(rel_sysroot),
-            "has_sysroot=0",
-            "is_compile=0",
-            'for arg in "$@"; do',
-            '  case "$arg" in',
-            "    --sysroot|--sysroot=*) has_sysroot=1 ;;",
-            "    --crate-name|--crate-name=*|--test|*.rs) is_compile=1 ;;",
-            "  esac",
-            "done",
-            'if [ "$has_sysroot" -eq 0 ] && [ "$is_compile" -eq 1 ]; then',
-            '  exec "$rustc_bin" --sysroot "$sysroot" -C linker-features=-lld -C link-self-contained=-linker "$@"',
-            'elif [ "$has_sysroot" -eq 0 ]; then',
-            '  exec "$rustc_bin" --sysroot "$sysroot" "$@"',
-            'elif [ "$is_compile" -eq 1 ]; then',
-            '  exec "$rustc_bin" -C linker-features=-lld -C link-self-contained=-linker "$@"',
-            "else",
-            '  exec "$rustc_bin" "$@"',
-            "fi",
-            "",
-        ]),
+        substitutions = {
+            "@@REL_RUSTC@@": rel_rustc,
+            "@@REL_SYSROOT@@": rel_sysroot,
+        },
         is_executable = True,
     )
 
@@ -159,6 +142,14 @@ system_tools_rust = rule(
         "data": attr.label_list(allow_files = True),
         "rustc": attr.label(allow_files = True, mandatory = True),
         "rustfmt": attr.label(allow_files = True, mandatory = True),
+        "_rel_wrapper_tpl": attr.label(
+            default = Label("//bazel/system_tools:rel_wrapper.sh.tpl"),
+            allow_single_file = True,
+        ),
+        "_rustc_wrapper_tpl": attr.label(
+            default = Label("//bazel/system_tools:rustc_wrapper.sh.tpl"),
+            allow_single_file = True,
+        ),
     },
 )
 

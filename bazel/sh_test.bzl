@@ -50,14 +50,23 @@ def space_sh_test(
     """
     st = system_tools_env(system_tools, env = env, data = data)
     if system_tools:
+        sh_env = dict(st.env)
+        sh_env.pop("SPACE_BAZEL_SYSTEM_TOOLS_PATH", None)
+        sh_env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(
+            ["$(rlocationpaths {})".format(tool) for tool in system_tools],
+        )
+        deps = list(kwargs.pop("deps", None) or [])
+        if "@rules_shell//shell/runfiles" not in deps:
+            deps.append("@rules_shell//shell/runfiles")
         sh_test(
             name = name,
             srcs = ["//bazel/system_tools:system_tools.sh"],
-            args = ["$(rootpath {})".format(src)] + list(args or []),
+            args = ["$(rlocationpath {})".format(src)] + list(args or []),
             data = st.data + [src],
-            env = st.env,
+            env = sh_env,
             tags = list(tags or []),
             timeout = timeout,
+            deps = deps,
             **kwargs
         )
         return

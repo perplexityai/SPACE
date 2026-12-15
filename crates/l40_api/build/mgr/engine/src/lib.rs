@@ -5,6 +5,7 @@ mod blob_storage;
 mod egress;
 mod environment;
 mod execution_binding;
+mod guest_session;
 pub mod metrics;
 pub mod object_store;
 pub mod oci;
@@ -61,11 +62,15 @@ pub use recipe::RecipeError;
 pub use ssh::SshError;
 pub use storage::StorageAdmissionError;
 
+use guest_session::{BuilderTransport, GuestSession, SpacedSession, builder_transport_from_env};
 use recipe::{CopyPayload, GuestKernelPin, Origin, PackageManager, Recipe, Step};
 use ssh::SshSession;
 use vm::TEMPLATE_DIR;
 
 const UBUNTU_APT_MIRROR_ENV: &str = "SPACE_UBUNTU_APT_MIRROR";
+const BUILDER_INJECT_MITM_CA_ENV: &str = "SPACE_BUILDER_INJECT_MITM_CA";
+const MITM_ROOT_CA_MOUNT_ENV: &str = "SPACE_SEED_MITM_ROOT_CA_MOUNT";
+const DEFAULT_MITM_ROOT_CA_MOUNT: &str = "/space/etc/space-mitm/root-ca.pem";
 /// Foreground flush before terminating the build VM. Wait for it before
 /// requesting guest exit so the last recipe step reaches the backing disk.
 /// Sysrq sync starts writeback asynchronously; immediate reset can race it.
@@ -798,6 +803,7 @@ impl TemplateBuilder {
             ))?;
         let execution_binding =
             BuildExecutionBinding::for_base(self.environment, base_execution).await?;
+        let builder_transport = builder_transport_from_env()?;
         let guest_exit_command = vm::guest_exit_command(execution_binding.as_ref().map_or(
             base_execution.runtime().kind,
             BuildExecutionBinding::runtime_kind,
@@ -959,21 +965,33 @@ impl TemplateBuilder {
             pplx_space_sandbox_model::ids::sandbox_label(&sandbox_id)?,
         );
 
-        // Wait for SSH
-        let ssh = SshSession::new(vm::GUEST_IP.to_string(), start_resp.namespace)?;
+        // Wait for guest transport readiness (SSH by default, or spaced vsock when opted in).
+        let session = match builder_transport {
+            BuilderTransport::Ssh => GuestSession::Ssh(SshSession::new(
+                vm::GUEST_IP.to_string(),
+                start_resp.namespace,
+            )?),
+            BuilderTransport::Spaced => {
+                GuestSession::Spaced(Box::new(SpacedSession::new(&sandbox_id)))
+            }
+        };
         if let Err(e) = build_phase(template_id, BuildPhase::WaitSsh, async {
-            ssh.wait_ready(SSH_READY_TIMEOUT).map_err(BuildError::from)
+            session
+                .wait_ready(SSH_READY_TIMEOUT)
+                .await
+                .map_err(BuildError::from)
         })
         .await
         {
-            stop_sandbox_best_effort(&mut sbx, &sandbox_id, "ssh readiness failed").await;
-            delete_sandbox_best_effort(&mut sbx, &sandbox_id, "ssh readiness failed").await;
+            stop_sandbox_best_effort(&mut sbx, &sandbox_id, "guest readiness failed").await;
+            delete_sandbox_best_effort(&mut sbx, &sandbox_id, "guest readiness failed").await;
             return Err(e);
         }
 
         let runtime_build = match build_phase(template_id, BuildPhase::ConfigureGuest, async {
-            let runtime = runtime::RuntimeBuild::prepare(&ssh, recipe).await?;
-            configure_guest_apt_mirror(&ssh)?;
+            let runtime = runtime::RuntimeBuild::prepare(&session, recipe).await?;
+            configure_guest_apt_mirror(&session).await?;
+            configure_guest_mitm_ca(&session).await?;
             Ok::<_, BuildError>(runtime)
         })
         .await
@@ -1006,12 +1024,14 @@ impl TemplateBuilder {
             );
             let step_result = if matches!(named_step.step, Step::SetRuntime(_) | Step::ClearRuntime)
             {
-                runtime_build.apply_step(&ssh, &named_step.step).await
+                runtime_build.apply_step(&session, &named_step.step).await
             } else {
-                step_span.in_scope(|| {
+                async {
                     tracing::info!("build recipe step started");
-                    execute_step(named_step, &ssh, &step_env)
-                })
+                    execute_step(named_step, &session, &step_env).await
+                }
+                .instrument(step_span.clone())
+                .await
             };
             let step_metric_result =
                 crate::metrics::TemplateBuildStepResult::from_ok(step_result.is_ok());
@@ -1052,13 +1072,13 @@ impl TemplateBuilder {
             }
         }
 
-        if let Err(error) = runtime_build.finalize(&ssh).await {
+        if let Err(error) = runtime_build.finalize(&session).await {
             stop_sandbox_best_effort(&mut sbx, &sandbox_id, "runtime finalization failed").await;
             delete_sandbox_best_effort(&mut sbx, &sandbox_id, "runtime finalization failed").await;
             return Err(error);
         }
         if runtime_build.requires_durable_stop()
-            && let Err(error) = ssh.exchange(GUEST_FLUSH_CMD, &[], 0).await
+            && let Err(error) = session.flush().await
         {
             stop_sandbox_best_effort(&mut sbx, &sandbox_id, "runtime flush failed").await;
             delete_sandbox_best_effort(&mut sbx, &sandbox_id, "runtime flush failed").await;
@@ -1075,11 +1095,14 @@ impl TemplateBuilder {
             // see GUEST_FLUSH_CMD. Best-effort: if the flush call fails we still
             // attempt the exit, but log it since a failed flush is exactly the
             // condition that can drop the last write.
-            if let Err(e) = ssh.exec(GUEST_FLUSH_CMD, "root", &StepEnvironment::default()) {
+            if let Err(e) = session.flush().await {
                 tracing::warn!(error = %e, "guest pre-shutdown sync failed; last write may not be durable");
                 eprintln!("Guest pre-shutdown sync failed: {e}");
             }
-            if let Err(e) = ssh.exec(guest_exit_command, "root", &StepEnvironment::default()) {
+            if let Err(e) = session
+                .exec(guest_exit_command, "root", &StepEnvironment::default())
+                .await
+            {
                 tracing::warn!(error = %e, "guest exit request failed; force cleanup may be needed");
                 eprintln!("Guest exit request failed, force cleaning: {e}");
             }
@@ -1363,14 +1386,11 @@ impl TemplateBuilder {
         job_id: &JobId,
         recipe: &Recipe,
     ) -> Result<BuildOutcome, BuildError> {
-        let scripts = write_scratch_scripts()?;
-        let helper_path = scripts.helper_path.clone();
-        let rootfs_builder_path = scripts.rootfs_builder_path.clone();
         let staging_dir_name = build_staging_dir_name(job_id);
         let final_output_dir = format!("{TEMPLATE_DIR}/{template_id}/{staging_dir_name}");
-        // Bound for its Drop: reaps the staging dir when this function
-        // returns, in every outcome.
-        let _staging_guard = BuildStagingGuard::new(&final_output_dir);
+        // Bound for its Drop: reaps the staging dir when this function (and any
+        // blocking staging worker sharing ownership) finishes, in every outcome.
+        let staging_guard = std::sync::Arc::new(BuildStagingGuard::new(&final_output_dir));
         let Origin::FromScratch {
             source,
             guest_kernel,
@@ -1391,47 +1411,6 @@ impl TemplateBuilder {
             let version = guest_binary_version(&dir).await?;
             (Some(dir), Some(version))
         };
-        let cache_dir = format!(
-            "{}/builds/seed-cache",
-            pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR
-        );
-
-        println!("=== Building template '{template_id}' from recipe '{recipe_label}' ===");
-        println!("  From:  scratch");
-        if let Some(prebuilt) = &prebuilt_seed {
-            println!(
-                "  Source: prebuilt seed rootfs (sha256:{})",
-                prebuilt.sha256
-            );
-        } else {
-            println!(
-                "  Source: {} {} ({})",
-                source.release, source.version, SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS
-            );
-        }
-
-        let mut cmd = tokio::process::Command::new(&helper_path);
-        cmd.arg("--id").arg(template_id);
-        cmd.env("SPACE_SEED_OUTPUT_DIR", &final_output_dir);
-        cmd.env("SPACE_SEED_CACHE_DIR", &cache_dir);
-        cmd.env(
-            "SPACE_SEED_SOURCE_TYPE",
-            SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS,
-        );
-        cmd.env("SPACE_SEED_UBUNTU_RELEASE", &source.release);
-        cmd.env("SPACE_SEED_UBUNTU_VERSION", &source.version);
-        cmd.env("SPACE_SEED_UBUNTU_DATE", &source.date);
-        if let Some(version) = &spaced_version {
-            cmd.env("SPACE_SEED_SPACED_VERSION", version);
-        }
-        if let Some(dir) = &guest_bin_dir {
-            cmd.env("SPACE_SEED_GUEST_BIN_DIR", dir);
-        }
-        cmd.env("SPACE_SEED_ROOTFS_BUILDER_SCRIPT", &rootfs_builder_path);
-        if let Some(prebuilt) = &prebuilt_seed {
-            cmd.env(PREBUILT_SEED_ROOTFS_ENV, &prebuilt.rootfs_path);
-            cmd.env(PREBUILT_SEED_ROOTFS_SHA256_ENV, &prebuilt.sha256);
-        }
         let execution_binding = BuildExecutionBinding::for_scratch(
             self.environment,
             guest_kernel.as_ref(),
@@ -1440,30 +1419,115 @@ impl TemplateBuilder {
                 .map_err(BuildExecutionBindingError::from)?,
         )
         .await?;
-        match &execution_binding {
-            Some(binding) => binding.configure_scratch(&mut cmd, guest_kernel.as_ref())?,
-            None => execution_binding::configure_legacy_scratch(&mut cmd, guest_kernel.as_ref()),
-        }
-        if let Some(cargo_toml) = workspace_cargo_toml {
-            cmd.env("SPACE_SEED_CARGO_TOML", cargo_toml);
-        }
-        cmd.stdin(Stdio::inherit());
-        cmd.stdout(Stdio::inherit());
-        cmd.stderr(Stdio::inherit());
 
-        build_phase(template_id, BuildPhase::ScratchBuild, async {
-            let status = cmd.status().await.map_err(|source| BuildError::Io {
-                operation: "launch scratch template builder",
-                source,
-            })?;
-            if !status.success() {
-                return Err(BuildError::CommandFailed {
-                    operation: "scratch template build",
-                });
+        println!("=== Building template '{template_id}' from recipe '{recipe_label}' ===");
+        println!("  From:  scratch");
+        if let Some(prebuilt) = &prebuilt_seed {
+            if prebuilt.immutable {
+                println!(
+                    "  Source: immutable prebuilt seed rootfs (sha256:{})",
+                    prebuilt.sha256
+                );
+            } else {
+                println!(
+                    "  Source: prebuilt seed rootfs (sha256:{})",
+                    prebuilt.sha256
+                );
             }
-            Ok::<(), BuildError>(())
-        })
-        .await?;
+        } else {
+            println!(
+                "  Source: {} {} ({})",
+                source.release, source.version, SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS
+            );
+        }
+
+        if let Some(prebuilt) = prebuilt_seed.as_ref().filter(|config| config.immutable) {
+            let execution_fields = match &execution_binding {
+                Some(binding) => binding.scratch_execution_fields(guest_kernel.as_ref())?,
+                None => execution_binding::legacy_scratch_execution_fields(guest_kernel.as_ref()),
+            };
+            let staging_template_id = template_id.to_string();
+            let staging_prebuilt = prebuilt.clone();
+            let staging_output_dir = PathBuf::from(&final_output_dir);
+            let staging_arch = std::env::consts::ARCH.to_string();
+            let staging_expected_spaced_version = spaced_version.clone();
+            let worker_staging_guard = std::sync::Arc::clone(&staging_guard);
+            build_phase(template_id, BuildPhase::ScratchBuild, async move {
+                tokio::task::spawn_blocking(move || {
+                    let _guard = worker_staging_guard;
+                    stage_immutable_prebuilt_seed(
+                        &staging_template_id,
+                        &staging_prebuilt,
+                        &staging_output_dir,
+                        &staging_arch,
+                        staging_expected_spaced_version.as_deref(),
+                        &execution_fields,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    BuildError::message(format!("immutable seed staging task failed: {error}"))
+                })?
+            })
+            .await?;
+        } else {
+            let scripts = write_scratch_scripts()?;
+            let helper_path = scripts.helper_path.clone();
+            let rootfs_builder_path = scripts.rootfs_builder_path.clone();
+            let cache_dir = format!(
+                "{}/builds/seed-cache",
+                pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR
+            );
+
+            let mut cmd = tokio::process::Command::new(&helper_path);
+            cmd.arg("--id").arg(template_id);
+            cmd.env("SPACE_SEED_OUTPUT_DIR", &final_output_dir);
+            cmd.env("SPACE_SEED_CACHE_DIR", &cache_dir);
+            cmd.env(
+                "SPACE_SEED_SOURCE_TYPE",
+                SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS,
+            );
+            cmd.env("SPACE_SEED_UBUNTU_RELEASE", &source.release);
+            cmd.env("SPACE_SEED_UBUNTU_VERSION", &source.version);
+            cmd.env("SPACE_SEED_UBUNTU_DATE", &source.date);
+            if let Some(version) = &spaced_version {
+                cmd.env("SPACE_SEED_SPACED_VERSION", version);
+            }
+            if let Some(dir) = &guest_bin_dir {
+                cmd.env("SPACE_SEED_GUEST_BIN_DIR", dir);
+            }
+            cmd.env("SPACE_SEED_ROOTFS_BUILDER_SCRIPT", &rootfs_builder_path);
+            if let Some(prebuilt) = &prebuilt_seed {
+                cmd.env(PREBUILT_SEED_ROOTFS_ENV, &prebuilt.rootfs_path);
+                cmd.env(PREBUILT_SEED_ROOTFS_SHA256_ENV, &prebuilt.sha256);
+            }
+            match &execution_binding {
+                Some(binding) => binding.configure_scratch(&mut cmd, guest_kernel.as_ref())?,
+                None => {
+                    execution_binding::configure_legacy_scratch(&mut cmd, guest_kernel.as_ref())
+                }
+            }
+            if let Some(cargo_toml) = workspace_cargo_toml {
+                cmd.env("SPACE_SEED_CARGO_TOML", cargo_toml);
+            }
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+
+            build_phase(template_id, BuildPhase::ScratchBuild, async {
+                let status = cmd.status().await.map_err(|source| BuildError::Io {
+                    operation: "launch scratch template builder",
+                    source,
+                })?;
+                if !status.success() {
+                    return Err(BuildError::CommandFailed {
+                        operation: "scratch template build",
+                    });
+                }
+                Ok::<(), BuildError>(())
+            })
+            .await?;
+        }
 
         build_phase(template_id, BuildPhase::NormalizeScratchOutput, async {
             normalize_scratch_output_permissions(&final_output_dir)?;
@@ -1735,11 +1799,29 @@ pub async fn prune_replaced_template_builds(template_id: &str, keep_hash: &str) 
 
 const PREBUILT_SEED_ROOTFS_ENV: &str = "SPACE_SEED_PREBUILT_ROOTFS";
 const PREBUILT_SEED_ROOTFS_SHA256_ENV: &str = "SPACE_SEED_PREBUILT_ROOTFS_SHA256";
+const PREBUILT_SEED_IMMUTABLE_ENV: &str = "SPACE_SEED_PREBUILT_IMMUTABLE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrebuiltSeedConfig {
     rootfs_path: PathBuf,
     sha256: String,
+    immutable: bool,
+}
+
+fn parse_optional_bool_env(name: &str, raw: Option<String>) -> Result<Option<bool>, BuildError> {
+    let Some(value) = raw
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
+        _ => Err(BuildError::message(format!(
+            "{name} must be one of '1', 'true', '0', or 'false' (got '{value}')"
+        ))),
+    }
 }
 
 fn prebuilt_seed_config_from_env() -> Result<Option<PrebuiltSeedConfig>, BuildError> {
@@ -1756,9 +1838,17 @@ where
     let raw_sha256 = lookup(PREBUILT_SEED_ROOTFS_SHA256_ENV)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let immutable = parse_optional_bool_env(
+        PREBUILT_SEED_IMMUTABLE_ENV,
+        lookup(PREBUILT_SEED_IMMUTABLE_ENV),
+    )?
+    .unwrap_or(false);
 
     match (raw_path, raw_sha256) {
-        (None, None) => Ok(None),
+        (None, None) if !immutable => Ok(None),
+        (None, None) => Err(BuildError::message(format!(
+            "{PREBUILT_SEED_IMMUTABLE_ENV} requires both {PREBUILT_SEED_ROOTFS_ENV} and {PREBUILT_SEED_ROOTFS_SHA256_ENV} to be set"
+        ))),
         (Some(_), None) | (None, Some(_)) => Err(BuildError::message(format!(
             "{PREBUILT_SEED_ROOTFS_ENV} and {PREBUILT_SEED_ROOTFS_SHA256_ENV} must both be set"
         ))),
@@ -1775,9 +1865,580 @@ where
             Ok(Some(PrebuiltSeedConfig {
                 rootfs_path: PathBuf::from(path),
                 sha256: trimmed.to_ascii_lowercase(),
+                immutable,
             }))
         }
     }
+}
+
+fn sha256_file(path: &Path, operation: &'static str) -> Result<String, BuildError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path).map_err(|source| BuildError::Io { operation, source })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|source| BuildError::Io { operation, source })?;
+        if read == 0 {
+            break;
+        }
+        let Some(chunk) = buffer.get(..read) else {
+            break;
+        };
+        hasher.update(chunk);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn copy_and_verify_immutable_rootfs(
+    source_path: &Path,
+    output_dir: &Path,
+    expected_sha256: &str,
+) -> Result<PathBuf, BuildError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    fs::create_dir_all(output_dir).map_err(|source| BuildError::Io {
+        operation: "create immutable scratch output directory",
+        source,
+    })?;
+
+    let mut source = fs::File::open(source_path).map_err(|source| BuildError::Io {
+        operation: "open immutable prebuilt seed rootfs",
+        source,
+    })?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(output_dir).map_err(|source| BuildError::Io {
+            operation: "create temporary immutable seed rootfs",
+            source,
+        })?;
+
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = source.read(&mut buffer).map_err(|source| BuildError::Io {
+            operation: "read immutable prebuilt seed rootfs",
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        let Some(chunk) = buffer.get(..read) else {
+            break;
+        };
+        hasher.update(chunk);
+        temp.write_all(chunk).map_err(|source| BuildError::Io {
+            operation: "write staged immutable seed rootfs",
+            source,
+        })?;
+    }
+    temp.as_file_mut()
+        .sync_all()
+        .map_err(|source| BuildError::Io {
+            operation: "sync staged immutable seed rootfs",
+            source,
+        })?;
+
+    let read_digest = hex::encode(hasher.finalize());
+    if read_digest != expected_sha256 {
+        return Err(BuildError::message(format!(
+            "immutable prebuilt seed rootfs SHA-256 mismatch on read: expected {expected_sha256}, got {read_digest}"
+        )));
+    }
+
+    #[cfg(unix)]
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|source| BuildError::Io {
+            operation: "set immutable seed rootfs permissions",
+            source,
+        })?;
+
+    let final_rootfs = output_dir.join("rootfs.ext4");
+    temp.persist(&final_rootfs)
+        .map_err(|error| BuildError::Io {
+            operation: "publish immutable seed rootfs",
+            source: error.error,
+        })?;
+
+    let persisted_digest = match sha256_file(&final_rootfs, "re-hash staged immutable seed rootfs")
+    {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = fs::remove_file(&final_rootfs);
+            return Err(error);
+        }
+    };
+    if persisted_digest != expected_sha256 {
+        let _ = fs::remove_file(&final_rootfs);
+        return Err(BuildError::message(format!(
+            "immutable prebuilt seed rootfs SHA-256 mismatch after persist: expected {expected_sha256}, got {persisted_digest}"
+        )));
+    }
+
+    Ok(final_rootfs)
+}
+
+fn build_immutable_seed_metadata_json(
+    template_id: &str,
+    sha256: &str,
+    arch: &str,
+    spaced_version: &str,
+    spaced_compatibility_family: &str,
+    built_at: &str,
+    fields: &execution_binding::ScratchExecutionFields,
+) -> serde_json::Value {
+    let state_format = if fields.runtime_kind == "firecracker" {
+        serde_json::json!({
+            "format": fields.state_format,
+            "version": fields.state_format_version,
+        })
+    } else {
+        serde_json::Value::Null
+    };
+    let components = match (&fields.kernel_version, &fields.kernel_digest) {
+        (Some(version), Some(digest)) => vec![serde_json::json!({
+            "kind": "kernel",
+            "role": "boot",
+            "version": version,
+            "digest": digest,
+            "format": fields.kernel_format,
+        })],
+        _ => Vec::new(),
+    };
+
+    serde_json::json!({
+        "schema_version": 2,
+        "execution": {
+            "runtime": {
+                "kind": fields.runtime_kind,
+                "version": fields.runtime_version,
+            },
+            "guest": {
+                "os": "linux",
+                "architecture": arch,
+            },
+            "state_format": state_format,
+            "components": components,
+        },
+        "id": template_id,
+        "name": "seed",
+        "description": "Minimal bootable Ubuntu with SSH and networking",
+        "base": "",
+        "built_at": built_at,
+        "base_image": format!("prebuilt:sha256:{sha256}"),
+        "arch": arch,
+        "spaced_version": spaced_version,
+        "spaced_compatibility_family": spaced_compatibility_family,
+        "recipe": "",
+        "steps_count": 0,
+        "vcpu": 0,
+        "memory_mib": 0,
+    })
+}
+
+fn resolve_bazel_runfile(rlocation: &str) -> Option<PathBuf> {
+    let trimmed = rlocation.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    for env_var in ["RUNFILES_DIR", "TEST_SRCDIR"] {
+        if let Ok(dir) = std::env::var(env_var) {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                let candidate = Path::new(dir).join(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(manifest_path) = std::env::var("RUNFILES_MANIFEST_FILE")
+        && let Ok(manifest) = fs::read_to_string(manifest_path.trim())
+    {
+        for line in manifest.lines() {
+            if let Some((key, value)) = line.split_once(' ')
+                && key == trimmed
+            {
+                let candidate = PathBuf::from(value.trim());
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_debugfs_bin() -> Result<PathBuf, BuildError> {
+    if let Ok(configured) = std::env::var("SPACE_SEED_DEBUGFS") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(rlocation) = std::env::var("SPACE_SEED_DEBUGFS_RLOCATION")
+        && let Some(path) = resolve_bazel_runfile(&rlocation)
+    {
+        return Ok(path);
+    }
+    for candidate in ["/usr/sbin/debugfs", "/sbin/debugfs"] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+    }
+    Ok(PathBuf::from("debugfs"))
+}
+
+fn run_debugfs_readonly(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    request: &str,
+) -> Result<std::process::Output, BuildError> {
+    std::process::Command::new(debugfs_bin)
+        .arg("-R")
+        .arg(request)
+        .arg(image_path)
+        .output()
+        .map_err(|source| BuildError::Io {
+            operation: "run read-only debugfs on immutable prebuilt seed",
+            source,
+        })
+}
+
+fn debugfs_error_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            !line
+                .strip_prefix("debugfs ")
+                .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
+        })
+        .collect()
+}
+
+fn is_debugfs_not_found(errors: &[&str]) -> bool {
+    !errors.is_empty()
+        && errors.iter().all(|line| {
+            line.contains("File not found by ext2_lookup")
+                || line.to_ascii_lowercase().contains("not found")
+        })
+}
+
+fn debugfs_stat(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_path: &str,
+) -> Result<Option<String>, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("stat \"{guest_path}\""))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+
+    if !output.status.success() {
+        return Err(BuildError::message(format!(
+            "debugfs stat \"{guest_path}\" failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    if stdout.contains("Inode:") && errors.is_empty() {
+        return Ok(Some(stdout));
+    }
+    if is_debugfs_not_found(&errors) {
+        return Ok(None);
+    }
+    Err(BuildError::message(format!(
+        "debugfs stat \"{guest_path}\" failed: {}",
+        if errors.is_empty() {
+            stderr.trim().to_string()
+        } else {
+            errors.join("; ")
+        }
+    )))
+}
+
+fn debugfs_ls_p(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_dir: &str,
+) -> Result<String, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("ls -p \"{guest_dir}\""))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+    if !output.status.success() || !errors.is_empty() {
+        return Err(BuildError::message(format!(
+            "debugfs ls -p \"{guest_dir}\" failed ({}): {}",
+            output.status,
+            if errors.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                errors.join("; ")
+            }
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn debugfs_cat(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_path: &str,
+) -> Result<Vec<u8>, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("cat \"{guest_path}\""))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+    if !output.status.success() || !errors.is_empty() {
+        return Err(BuildError::message(format!(
+            "failed to read {guest_path} from immutable prebuilt seed rootfs ({}): {}",
+            output.status,
+            if errors.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                errors.join("; ")
+            }
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn is_space_mitm_ca_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("space-mitm-root-") else {
+        return false;
+    };
+    let Some(digits) = rest
+        .strip_suffix(".crt")
+        .or_else(|| rest.strip_suffix(".pem"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn contains_space_mitm_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let is_sep = |ch: char| ch.is_ascii_whitespace() || matches!(ch, '_' | '-');
+    for (first, second) in [("space", "mitm"), ("mitm", "space")] {
+        for (start, _) in lower.match_indices(first) {
+            if let Some(rest) = lower.get(start + first.len()..)
+                && rest.trim_start_matches(is_sep).starts_with(second)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assert_clean_ca_bundle_pem(bundle_bytes: &[u8]) -> Result<(), BuildError> {
+    use x509_parser::prelude::FromDer as _;
+
+    if bundle_bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(());
+    }
+
+    let mut parsed_any = false;
+    for pem_result in x509_parser::pem::Pem::iter_from_buffer(bundle_bytes) {
+        let pem = pem_result.map_err(|error| {
+            BuildError::message(format!(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains invalid PEM data: {error}"
+            ))
+        })?;
+        let (trailing, cert) =
+            x509_parser::certificate::X509Certificate::from_der(&pem.contents).map_err(|error| {
+                BuildError::message(format!(
+                    "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains invalid X.509 certificate data: {error}"
+                ))
+            })?;
+        if !trailing.is_empty() {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains trailing bytes after X.509 DER payload",
+            ));
+        }
+        parsed_any = true;
+        let subject = cert.subject().to_string();
+        let issuer = cert.issuer().to_string();
+        if contains_space_mitm_marker(&subject) || contains_space_mitm_marker(&issuer) {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt already contains a SPACE MITM root CA; prebuilt seeds must start from a clean trust baseline",
+            ));
+        }
+    }
+
+    if !parsed_any {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains non-PEM certificate data",
+        ));
+    }
+
+    Ok(())
+}
+
+fn inspect_immutable_prebuilt_seed(
+    image_path: &Path,
+    expected_spaced_version: Option<&str>,
+) -> Result<String, BuildError> {
+    let debugfs_bin = resolve_debugfs_bin()?;
+    inspect_immutable_prebuilt_seed_with_debugfs(&debugfs_bin, image_path, expected_spaced_version)
+}
+
+fn inspect_immutable_prebuilt_seed_with_debugfs(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    expected_spaced_version: Option<&str>,
+) -> Result<String, BuildError> {
+    // 1. Read guest spaced version from the immutable image itself.
+    let Some(version_stat) = debugfs_stat(debugfs_bin, image_path, "/etc/spaced/version")? else {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs is missing regular file /etc/spaced/version",
+        ));
+    };
+    if !version_stat.contains("Type: regular") {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs is missing regular file /etc/spaced/version",
+        ));
+    }
+    let version_bytes = debugfs_cat(debugfs_bin, image_path, "/etc/spaced/version")?;
+    let guest_spaced_version = String::from_utf8_lossy(&version_bytes).trim().to_string();
+    if guest_spaced_version.is_empty() {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs /etc/spaced/version is empty",
+        ));
+    }
+    if let Some(expected) = expected_spaced_version
+        && expected != guest_spaced_version
+    {
+        return Err(BuildError::message(format!(
+            "SPACE_SEED_SPACED_VERSION ({expected}) does not match immutable prebuilt seed /etc/spaced/version ({guest_spaced_version})"
+        )));
+    }
+
+    // 2. Verify clean MITM CA trust baseline without mutating the image.
+    for dir in ["/usr/local/share/ca-certificates", "/etc/ssl/certs"] {
+        if let Some(stat_out) = debugfs_stat(debugfs_bin, image_path, dir)? {
+            if !stat_out.contains("Type: directory") {
+                return Err(BuildError::message(format!(
+                    "immutable prebuilt seed rootfs {dir} must be a directory, not a symlink or non-directory"
+                )));
+            }
+            let listing_text = debugfs_ls_p(debugfs_bin, image_path, dir)?;
+            for line in listing_text.lines() {
+                // `debugfs ls -p` format: `/inode/mode/uid/gid/name/size/`
+                let mut fields = line.split('/');
+                let name = fields.nth(5).unwrap_or("");
+                if is_space_mitm_ca_filename(name) {
+                    return Err(BuildError::message(format!(
+                        "immutable prebuilt seed rootfs already contains SPACE MITM root CA file {dir}/{name}; prebuilt seeds must start from a clean trust baseline"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(bundle_stat) = debugfs_stat(
+        debugfs_bin,
+        image_path,
+        "/etc/ssl/certs/ca-certificates.crt",
+    )? {
+        if !bundle_stat.contains("Type: regular") {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt must be a regular file, not a symlink or non-regular file",
+            ));
+        }
+        let bundle_bytes = debugfs_cat(
+            debugfs_bin,
+            image_path,
+            "/etc/ssl/certs/ca-certificates.crt",
+        )?;
+        assert_clean_ca_bundle_pem(&bundle_bytes)?;
+    }
+
+    Ok(guest_spaced_version)
+}
+
+fn stage_immutable_prebuilt_seed(
+    template_id: &str,
+    prebuilt: &PrebuiltSeedConfig,
+    output_dir: &Path,
+    arch: &str,
+    expected_spaced_version: Option<&str>,
+    fields: &execution_binding::ScratchExecutionFields,
+) -> Result<(), BuildError> {
+    use std::io::Write as _;
+
+    let staged_rootfs =
+        copy_and_verify_immutable_rootfs(&prebuilt.rootfs_path, output_dir, &prebuilt.sha256)?;
+
+    let spaced_version =
+        match inspect_immutable_prebuilt_seed(&staged_rootfs, expected_spaced_version) {
+            Ok(version) => version,
+            Err(error) => {
+                let _ = fs::remove_file(&staged_rootfs);
+                return Err(error);
+            }
+        };
+
+    let spaced_compatibility_family =
+        match pplx_space_spaced_guest_protocol::spaced_compatibility_family_for_version(
+            &spaced_version,
+        ) {
+            Ok(family) => family,
+            Err(source) => {
+                let _ = fs::remove_file(&staged_rootfs);
+                return Err(BuildError::InvalidSpacedVersion {
+                    version: spaced_version,
+                    source,
+                });
+            }
+        };
+
+    let metadata = build_immutable_seed_metadata_json(
+        template_id,
+        &prebuilt.sha256,
+        arch,
+        &spaced_version,
+        &spaced_compatibility_family,
+        &now_iso8601(),
+        fields,
+    );
+    let mut bytes = serde_json::to_vec_pretty(&metadata).map_err(|error| {
+        BuildError::message(format!("serialize immutable seed metadata: {error}"))
+    })?;
+    bytes.push(b'\n');
+
+    let mut temp =
+        tempfile::NamedTempFile::new_in(output_dir).map_err(|source| BuildError::Io {
+            operation: "create temporary immutable seed metadata",
+            source,
+        })?;
+    temp.write_all(&bytes).map_err(|source| BuildError::Io {
+        operation: "write immutable seed metadata",
+        source,
+    })?;
+    #[cfg(unix)]
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|source| BuildError::Io {
+            operation: "set immutable seed metadata permissions",
+            source,
+        })?;
+    temp.persist(output_dir.join("metadata.json"))
+        .map_err(|error| BuildError::Io {
+            operation: "publish immutable seed metadata",
+            source: error.error,
+        })?;
+
+    Ok(())
 }
 
 fn validate_scratch_recipe(recipe: &Recipe) -> Result<(), BuildError> {
@@ -2075,12 +2736,173 @@ fn scratch_output_permission_targets(output_dir: &Path) -> Result<Vec<PathBuf>, 
     Ok(targets)
 }
 
-fn configure_guest_apt_mirror(ssh: &SshSession) -> Result<(), SshError> {
+async fn configure_guest_apt_mirror(session: &GuestSession) -> Result<(), SshError> {
     let configured = std::env::var(UBUNTU_APT_MIRROR_ENV).ok();
     let Some(cmd) = guest_apt_mirror_command(configured.as_deref()) else {
         return Ok(());
     };
-    ssh.exec(&cmd, "root", &StepEnvironment::default())
+    session
+        .exec(&cmd, "root", &StepEnvironment::default())
+        .await
+}
+
+fn should_inject_mitm_ca_with<F>(lookup: F) -> Result<bool, BuildError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    Ok(parse_optional_bool_env(
+        BUILDER_INJECT_MITM_CA_ENV,
+        lookup(BUILDER_INJECT_MITM_CA_ENV),
+    )?
+    .unwrap_or(false))
+}
+
+fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
+    use x509_parser::prelude::FromDer as _;
+
+    const BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+    const END_CERT: &str = "-----END CERTIFICATE-----";
+
+    let mut certs = Vec::new();
+    let mut current: Option<(String, bool)> = None;
+
+    for raw_line in pem.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if let Some((ref mut buf, ref mut has_body)) = current {
+            if line == END_CERT {
+                if !*has_body {
+                    return Err(BuildError::message(
+                        "MITM root CA PEM CERTIFICATE block is empty",
+                    ));
+                }
+                buf.push_str(END_CERT);
+                buf.push('\n');
+                let (finished, _) = current.take().expect("active certificate block");
+                let (trailing, pem_block) = x509_parser::pem::parse_x509_pem(finished.as_bytes())
+                    .map_err(|error| {
+                    BuildError::message(format!(
+                        "MITM root CA PEM CERTIFICATE block is not valid PEM: {error}"
+                    ))
+                })?;
+                if !trailing.iter().all(|byte| byte.is_ascii_whitespace()) {
+                    return Err(BuildError::message(
+                        "MITM root CA PEM CERTIFICATE block contains unexpected trailing data",
+                    ));
+                }
+                let (der_trailing, _cert) =
+                    x509_parser::certificate::X509Certificate::from_der(&pem_block.contents)
+                        .map_err(|error| {
+                            BuildError::message(format!(
+                                "MITM root CA PEM CERTIFICATE block is not a valid X.509 certificate: {error}"
+                            ))
+                        })?;
+                if !der_trailing.is_empty() {
+                    return Err(BuildError::message(
+                        "MITM root CA PEM CERTIFICATE block contains trailing bytes after X.509 DER payload",
+                    ));
+                }
+                certs.push(finished);
+            } else if line.starts_with("-----BEGIN ") || line.starts_with("-----END ") {
+                return Err(BuildError::message(format!(
+                    "malformed PEM CERTIFICATE block: unexpected marker '{line}'"
+                )));
+            } else if line.is_empty()
+                || !line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+            {
+                return Err(BuildError::message(
+                    "MITM root CA PEM CERTIFICATE block contains invalid base64 content",
+                ));
+            } else {
+                *has_body = true;
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        } else if line.is_empty() {
+            continue;
+        } else if line == BEGIN_CERT {
+            let mut buf = String::from(BEGIN_CERT);
+            buf.push('\n');
+            current = Some((buf, false));
+        } else {
+            return Err(BuildError::message(format!(
+                "MITM root CA PEM bundle contains unexpected content outside CERTIFICATE block: '{line}'"
+            )));
+        }
+    }
+
+    if current.is_some() {
+        return Err(BuildError::message(
+            "MITM root CA PEM bundle contains an unterminated CERTIFICATE block",
+        ));
+    }
+    if certs.is_empty() {
+        return Err(BuildError::message(
+            "MITM root CA PEM bundle contains no CERTIFICATE blocks",
+        ));
+    }
+
+    Ok(certs)
+}
+
+fn read_mitm_ca_bundle(mount_path: &str) -> Result<String, BuildError> {
+    match fs::read_to_string(mount_path) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(BuildError::message(format!(
+                "{BUILDER_INJECT_MITM_CA_ENV}=1 requires MITM root CA bundle at '{mount_path}', but the file does not exist"
+            )))
+        }
+        Err(source) => Err(BuildError::Io {
+            operation: "read MITM root CA bundle",
+            source,
+        }),
+    }
+}
+
+async fn configure_guest_mitm_ca(session: &GuestSession) -> Result<(), BuildError> {
+    if !should_inject_mitm_ca_with(|name| std::env::var(name).ok())? {
+        return Ok(());
+    }
+
+    let mount_path = std::env::var(MITM_ROOT_CA_MOUNT_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_MITM_ROOT_CA_MOUNT.to_string());
+
+    let pem = read_mitm_ca_bundle(&mount_path)?;
+
+    let certs = split_pem_certificates(&pem)?;
+    session
+        .exec(
+            "mkdir -p /usr/local/share/ca-certificates && rm -f /usr/local/share/ca-certificates/space-mitm-root-*.crt",
+            "root",
+            &StepEnvironment::default(),
+        )
+        .await?;
+
+    for (index, cert) in certs.iter().enumerate() {
+        let cert_path = format!(
+            "/usr/local/share/ca-certificates/space-mitm-root-{:02}.crt",
+            index + 1
+        );
+        let write_cmd = format!(
+            "set -eu; cat > {path} && chmod 0644 {path}",
+            path = shell_quote(&cert_path)
+        );
+        session.exchange(&write_cmd, cert.as_bytes(), 0).await?;
+    }
+
+    session
+        .exec(
+            "update-ca-certificates",
+            "root",
+            &StepEnvironment::default(),
+        )
+        .await?;
+    Ok(())
 }
 
 fn guest_apt_mirror_command(configured: Option<&str>) -> Option<String> {
@@ -2104,9 +2926,9 @@ fn guest_apt_mirror_command(configured: Option<&str>) -> Option<String> {
 }
 
 /// Execute a single build step.
-fn execute_step(
+async fn execute_step(
     named_step: &recipe::NamedStep,
-    ssh: &SshSession,
+    session: &GuestSession,
     step_env: &StepEnvironment<'_>,
 ) -> Result<(), SshError> {
     match &named_step.step {
@@ -2134,7 +2956,7 @@ fn execute_step(
                  || (echo 'apt retry 1...' && sleep 10 && {clean} && apt-get update && {install}) \
                  || (echo 'apt retry 2...' && sleep 30 && {clean} && apt-get update && {install})"
             );
-            ssh.exec(&cmd, "root", step_env)
+            session.exec(&cmd, "root", step_env).await
         }
         Step::PackageInstall {
             manager: PackageManager::Pip,
@@ -2159,7 +2981,7 @@ fn execute_step(
             let cmd = format!(
                 "python3 -m pip install --quiet --break-system-packages --root-user-action=ignore{extra} {pkgs}"
             );
-            ssh.exec(&cmd, "root", step_env)
+            session.exec(&cmd, "root", step_env).await
         }
         Step::PackageInstall {
             manager: PackageManager::Npm,
@@ -2175,7 +2997,7 @@ fn execute_step(
                  || (echo 'npm retry 1...' && sleep 15 && {clean} && {install}) \
                  || (echo 'npm retry 2...' && sleep 30 && {clean} && {install})"
             );
-            ssh.exec(&cmd, DEFAULT_GUEST_USER, step_env)
+            session.exec(&cmd, DEFAULT_GUEST_USER, step_env).await
         }
         Step::PackageInstall {
             manager: PackageManager::NpmGlobal,
@@ -2190,11 +3012,11 @@ fn execute_step(
                  || (echo 'npm retry 1...' && sleep 15 && {clean} && {install}) \
                  || (echo 'npm retry 2...' && sleep 30 && {clean} && {install})"
             );
-            ssh.exec(&cmd, "root", step_env)
+            session.exec(&cmd, "root", step_env).await
         }
         Step::Run { command, user } => {
             let user = user.as_deref().unwrap_or("root");
-            ssh.exec(command, user, step_env)
+            session.exec(command, user, step_env).await
         }
         Step::Copy {
             payload,
@@ -2202,21 +3024,23 @@ fn execute_step(
             source_path,
         } => {
             let staged = materialize_copy_payload(payload, source_path.as_deref())?;
-            copy_staged_payload_to_guest(ssh, staged.path(), dest)
+            copy_staged_payload_to_guest(session, staged.path(), dest).await
         }
         Step::PlaywrightInstall { browsers } => {
             let browsers_str = browsers.join(" ");
             let cmd_deps = format!("npx playwright install-deps {browsers_str}");
-            ssh.exec(&cmd_deps, "root", step_env)?;
+            session.exec(&cmd_deps, "root", step_env).await?;
             let cmd_install =
                 format!("HOME=/home/{DEFAULT_GUEST_USER} npx playwright install {browsers_str}");
-            ssh.exec(&cmd_install, DEFAULT_GUEST_USER, step_env)
+            session
+                .exec(&cmd_install, DEFAULT_GUEST_USER, step_env)
+                .await
         }
     }
 }
 
-fn copy_staged_payload_to_guest(
-    ssh: &SshSession,
+async fn copy_staged_payload_to_guest(
+    session: &GuestSession,
     source: &Path,
     dest: &str,
 ) -> Result<(), SshError> {
@@ -2240,24 +3064,33 @@ fn copy_staged_payload_to_guest(
         .to_str()
         .ok_or_else(|| SshError::CopyPayload("staged path is not UTF-8".into()))?;
     let remote_stage_dir = guest_path_join("/tmp", remote_stage_name);
-    ssh.exec(
-        &format!(
-            "rm -rf {dir} && mkdir -p {dir}",
-            dir = shell_quote(&remote_stage_dir)
-        ),
-        "root",
-        &StepEnvironment::default(),
-    )?;
+    session
+        .exec(
+            &format!(
+                "rm -rf {dir} && mkdir -p {dir}",
+                dir = shell_quote(&remote_stage_dir)
+            ),
+            "root",
+            &StepEnvironment::default(),
+        )
+        .await?;
     let remote_source = guest_path_join(&remote_stage_dir, source_name);
     let finalize = guest_copy_finalize_command(&remote_source, dest);
-    let result = ssh
-        .copy(source, &remote_stage_dir, "root")
-        .and_then(|()| ssh.exec(&finalize, "root", &StepEnvironment::default()));
-    let cleanup = ssh.exec(
-        &format!("rm -rf {}", shell_quote(&remote_stage_dir)),
-        "root",
-        &StepEnvironment::default(),
-    );
+    let result = match session.copy(source, &remote_stage_dir, "root").await {
+        Ok(()) => {
+            session
+                .exec(&finalize, "root", &StepEnvironment::default())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let cleanup = session
+        .exec(
+            &format!("rm -rf {}", shell_quote(&remote_stage_dir)),
+            "root",
+            &StepEnvironment::default(),
+        )
+        .await;
     result.and(cleanup)
 }
 

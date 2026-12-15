@@ -1,0 +1,10 @@
+[Match]
+Name=eth0
+
+[Network]
+Address=169.254.0.21/30
+DNS=8.8.8.8 1.1.1.1
+
+[Route]
+Gateway=169.254.0.22
+PreferredSource=169.254.0.21

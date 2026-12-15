@@ -49,6 +49,8 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
 
       - name: Warm BuildBuddy cache for Kind smoke targets
         shell: bash
