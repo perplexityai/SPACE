@@ -41,12 +41,19 @@ impl CaptureError {
     }
 }
 
+/// A peer reset proves reachability for routing, not handler completion
+/// for cleanup. These calls pass through the original unary status.
+/// Even a source-less Cancelled can be the server's outer request timeout.
 fn unconfirmed(error: &Status) -> bool {
-    pplx_space_common_grpc::is_client_transport_failure(error)
-        || matches!(
-            error.code(),
-            tonic::Code::Cancelled | tonic::Code::DeadlineExceeded | tonic::Code::Unknown
-        )
+    let mut sources = std::iter::successors(std::error::Error::source(error), |&e| e.source());
+    matches!(error.code(), tonic::Code::Cancelled | tonic::Code::Unknown)
+        || pplx_space_common_grpc::is_client_transport_failure(error)
+        || sources.any(|cause| {
+            cause.is::<h2::Error>()
+                || cause.is::<hyper::Error>()
+                || cause.is::<tonic::transport::Error>()
+                || cause.is::<tonic::TimeoutExpired>()
+        })
 }
 
 fn base_snapshot_start_request(
@@ -698,23 +705,25 @@ impl TemplateManagerService {
         let create_resp = match create(request).await {
             Ok(response) => response,
             Err(error) => {
-                // Cold, non-autostart Create rejects these before insertion.
-                // In particular, a conflicting row does not belong to this request.
-                if matches!(
-                    error.code(),
-                    tonic::Code::AlreadyExists
-                        | tonic::Code::InvalidArgument
-                        | tonic::Code::PermissionDenied
-                        | tonic::Code::FailedPrecondition
-                        | tonic::Code::NotFound
-                        | tonic::Code::Unimplemented
-                ) || pplx_space_sbx_mgr_client::is_restart_retry_on_successor(&error)
-                {
-                    self.forget_capture(sandbox_id, &template).await;
-                } else if !unconfirmed(&error) && error.code() != tonic::Code::Aborted {
-                    // Create inserts inline. Once the handler has returned,
-                    // no detached task can insert this ID after a missing List.
-                    self.observe_capture(sandbox_id, &template).await;
+                if !unconfirmed(&error) {
+                    // Cold, non-autostart Create rejects these before insertion.
+                    // A conflicting row does not belong to this request.
+                    if matches!(
+                        error.code(),
+                        tonic::Code::AlreadyExists
+                            | tonic::Code::InvalidArgument
+                            | tonic::Code::PermissionDenied
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::NotFound
+                            | tonic::Code::Unimplemented
+                    ) || pplx_space_sbx_mgr_client::is_restart_retry_on_successor(&error)
+                    {
+                        self.forget_capture(sandbox_id, &template).await;
+                    } else {
+                        // Create inserts inline. Once it returns, no later insert
+                        // can invalidate a complete inventory that omits this ID.
+                        self.observe_capture(sandbox_id, &template).await;
+                    }
                 }
                 return Err(Status::internal(format!("sbx create: {error}")));
             }
@@ -729,8 +738,8 @@ impl TemplateManagerService {
         let build_timeout = Duration::from_secs(
             u64::from(ready_timeout).saturating_add(BASE_SNAPSHOT_BUILD_TIMEOUT_GRACE_SECS),
         );
-        // Never race a possibly live checkpoint. Older sandbox-managers
-        // leave a cancelled checkpoint in Checkpointing until they restart.
+        // Sandbox-manager keeps running a checkpoint after this caller gives
+        // up. Never race it: recovery waits for the row to leave Checkpointing.
         let mut checkpoint_sent = false;
         let result = match tokio::time::timeout(
             build_timeout,

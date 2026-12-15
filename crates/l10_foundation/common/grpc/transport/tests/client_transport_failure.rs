@@ -337,6 +337,12 @@ async fn only_a_failed_dial_or_lost_connection_is_a_client_transport_failure() {
             false,
         ),
         (
+            Target::Raw(RawAnswer::Reset(h2::Reason::INADEQUATE_SECURITY)),
+            Code::PermissionDenied,
+            Carries::RemoteReset,
+            false,
+        ),
+        (
             Target::Raw(RawAnswer::Reset(h2::Reason::REFUSED_STREAM)),
             Code::Unavailable,
             Carries::RemoteReset,

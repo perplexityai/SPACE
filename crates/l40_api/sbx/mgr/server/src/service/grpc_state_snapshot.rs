@@ -2115,8 +2115,10 @@ impl SandboxManagerService {
     }
 }
 
-/// RPC cancellation drops the handler without returning a status. Roll back
-/// under the wake lock, touching only staging: publication renames it away.
+/// Served RPCs run on a tracked task that outlives a disconnected caller.
+/// If the handler future is dropped during panic unwinding, runtime teardown
+/// or direct polling, roll back under the wake lock. Remove only staging:
+/// publication renames it away.
 struct TemplateCheckpointGuard<'a> {
     db: &'a crate::db::SharedConnection,
     sandbox_id: &'a str,

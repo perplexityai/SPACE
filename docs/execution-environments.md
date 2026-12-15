@@ -3349,13 +3349,23 @@ when no capture holds the claim, the canonical ID, template and digest match,
 the owner is `tmplmgr@local` and the sandbox is not a pool member. It skips
 unknown status, cleanup-owned rows and
 `Creating`, `Checkpointing` or `Deleting` rows. Each List page and recovery
-Delete has a five-second timeout. A definite pre-insert refusal or confirmed
-Delete retires the record. Otherwise a matching Create reply or a listing
-in any state makes absence on a later complete scan conclusive once the
-claim is released. A Create error also makes absence conclusive unless it
-is a client transport failure, `Cancelled`, `DeadlineExceeded`, `Unknown` or
-`Aborted`. Unobserved records stay pending because a delayed Create can
-still insert the row.
+Delete has a five-second timeout.
+
+For both Create and checkpoint, `Cancelled` and `Unknown` are always
+ambiguous. So are client transport failures and statuses with a client
+timeout or an HTTP/2, HTTP or gRPC transport error anywhere in the cause
+chain. A stream reset can carry the same code as a refusal. Other replies
+without a local cause, including `DeadlineExceeded` and `Aborted`, confirm
+completion.
+
+A definite pre-insert refusal or confirmed Delete retires the record.
+A matching Create reply, any other completed Create error or a listing in
+any state makes absence on a later complete scan conclusive once the claim
+is released. An ambiguous Create can still insert the row, so absence alone
+cannot retire an unobserved record. A completed checkpoint error runs Stop
+and Delete inline. An ambiguous one defers cleanup: the checkpoint can
+outlive its caller, and recovery waits for the row to leave `Checkpointing`.
+
 The [legacy opt-in](configuration.md) covers only qualifying unrecorded
 `Created` rows.
 

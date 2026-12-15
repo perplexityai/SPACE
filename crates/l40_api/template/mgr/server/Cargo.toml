@@ -32,6 +32,8 @@ pplx-space-template-model = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
+h2 = { workspace = true }
+hyper = { workspace = true }
 jiff = { workspace = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
@@ -110,5 +112,6 @@ rusqlite = { workspace = true }
 # `postgres` builds the unreachable visibility pool of the catalog tests.
 sqlx = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true }
 zstd = { workspace = true }

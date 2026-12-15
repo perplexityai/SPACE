@@ -7,6 +7,8 @@ use sbx_proto::SandboxLifecycleState::{
 };
 use sbx_proto::{SandboxCleanup, SandboxCleanupCompletion, SandboxCleanupState};
 
+mod wire;
+
 enum Interruption {
     RefusedDelete,
     LostCreate,
@@ -19,6 +21,14 @@ fn lost_reply() -> Status {
     status.set_source(Arc::new(std::io::Error::from(
         std::io::ErrorKind::ConnectionReset,
     )));
+    status
+}
+
+fn wrapped_reset() -> Status {
+    let mut status = Status::resource_exhausted("checkpoint failed");
+    status.set_source(Arc::new(Status::from(h2::Error::from(
+        h2::Reason::ENHANCE_YOUR_CALM,
+    ))));
     status
 }
 
@@ -398,8 +408,9 @@ async fn listed_in_flight_capture_retires_only_after_absence(
 #[case::replied(true, Some(Status::internal("capture failed")), true)]
 #[case::peer_unavailable(true, Some(Status::unavailable("refused")), true)]
 #[case::transport(true, Some(lost_reply()), false)]
+#[case::reset(true, Some(wrapped_reset()), false)]
 #[case::cancelled(true, Some(Status::cancelled("cancelled")), false)]
-#[case::deadline(true, Some(Status::deadline_exceeded("deadline")), false)]
+#[case::deadline(true, Some(Status::deadline_exceeded("deadline")), true)]
 #[tokio::test(start_paused = true)]
 async fn build_failure_cleanup_depends_on_checkpoint_outcome(
     #[case] sent: bool,
@@ -464,7 +475,10 @@ async fn build_failure_cleanup_depends_on_checkpoint_outcome(
     None
 )]
 #[case::completed(Status::internal("create failed"), Some(true))]
-#[case::ambiguous(Status::aborted("create interrupted"), Some(false))]
+#[case::aborted(Status::aborted("create interrupted"), Some(true))]
+#[case::deadline(Status::deadline_exceeded("admission timed out"), Some(true))]
+#[case::reset(wire::reset(h2::Reason::INTERNAL_ERROR).await, Some(false))]
+#[case::reset_not_refusal(wire::reset(h2::Reason::INADEQUATE_SECURITY).await, Some(false))]
 #[case::unknown(Status::unknown("reply lost"), Some(false))]
 #[tokio::test]
 async fn create_failure_records_only_possible_work(
