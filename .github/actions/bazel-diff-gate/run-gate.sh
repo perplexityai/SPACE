@@ -166,8 +166,23 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
+# Hand the base hashes computed on a cache miss to the save step, only after
+# the whole evaluation succeeded with them. The file replaces the restored seed
+# at the cached path, so the saved entry holds hashes for exactly BASE_SHA.
+save_base="false"
+if [[ "${effective_base_hashes}" == "${WORK_DIR}/base_exact.json" ]]; then
+  if mkdir -p "$(dirname "${BASE_HASHES_PATH}")" \
+    && cp "${effective_base_hashes}" "${BASE_HASHES_PATH}.tmp" \
+    && mv -f "${BASE_HASHES_PATH}.tmp" "${BASE_HASHES_PATH}"; then
+    save_base="true"
+  else
+    echo "::warning::bazel-diff gate: could not stage computed base hashes for caching"
+  fi
+fi
+
 {
   echo "should_run=${should_run}"
   echo "groups_json=${groups_json}"
   echo "reason=evaluated ${impacted_count} impacted targets"
+  echo "save_base=${save_base}"
 } >> "${GITHUB_OUTPUT:?}"
