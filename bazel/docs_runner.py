@@ -283,8 +283,15 @@ def main() -> int:
             return 0
 
         _stage_inputs(work_dir, pairs)
+        staged_manifest = tmp_root / "staged-files.txt"
+        staged_manifest.write_text(
+            "".join(f"{Path(rel).as_posix()}\n" for rel in sorted({rel for rel, _ in pairs})),
+            encoding="utf-8",
+        )
         commit = _compute_snapshot_commit(pairs)
         env["SPACE_DOCS_COMMIT"] = commit
+        env["SPACE_DOCS_BAZEL_STAGED"] = "1"
+        env["SPACE_DOCS_STAGED_MANIFEST"] = str(staged_manifest)
 
         if args.mode == "guide":
             mdbook_bin = _resolve_tool(_require_rloc(args.mdbook_rloc, "SPACE_DOCS_MDBOOK_RLOC"))

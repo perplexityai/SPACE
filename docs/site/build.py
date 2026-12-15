@@ -46,8 +46,15 @@ def refresh_manifest(directory, metadata):
 
 
 def assemble(commit):
+    # Bazel sandboxed doc actions intentionally omit `.git` and the host `git`
+    # binary so builds remain hermetic and cacheable. `bazel/docs_runner.py`
+    # stages only declared Bazel inputs into a fresh temporary tree and sets
+    # both SPACE_DOCS_BAZEL_STAGED=1 and a deterministic SPACE_DOCS_COMMIT; the
+    # clean-checkout check is inapplicable there because no untracked host files
+    # can enter the staged tree. Direct non-Bazel runs preserve the git guards.
+    bazel_staged = os.environ.get("SPACE_DOCS_BAZEL_STAGED") == "1"
     docs_commit = os.environ.get("SPACE_DOCS_COMMIT")
-    if docs_commit:
+    if bazel_staged and docs_commit:
         if docs_commit != commit:
             raise ValueError("Source revision changed during the build")
     else:
