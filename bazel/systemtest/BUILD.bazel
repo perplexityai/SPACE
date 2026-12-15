@@ -299,3 +299,5 @@ _KIND_FIREWALL_RULES_SCENARIOS = {
     )
     for short_name, scenario in _KIND_FIREWALL_RULES_SCENARIOS.items()
 ]
+
+# gate validation parent 2 (not for merge)
