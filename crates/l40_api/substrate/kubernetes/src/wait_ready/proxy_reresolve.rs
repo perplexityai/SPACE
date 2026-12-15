@@ -678,7 +678,6 @@ impl KubernetesSubstrate {
             Some(pod) if target.names(&pod) => {
                 state.seen_in_store = true;
                 state.missing_checked_alive = false;
-                state.next_ownership_recheck_at = None;
                 let fresh = state
                     .live_published
                     .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
@@ -700,6 +699,7 @@ impl KubernetesSubstrate {
                         unverified_term = Some(Some(key));
                     }
                 } else {
+                    state.next_ownership_recheck_at = None;
                     if !degraded && target.pod_uid.is_some() {
                         drop(held_permit.take());
                     }
