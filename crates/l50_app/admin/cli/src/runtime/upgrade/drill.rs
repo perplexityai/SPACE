@@ -586,6 +586,8 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
         sbx_act(ctx, &sbx, "force-wake", None).await?;
         let dest = fetch_sandbox_active_node(ctx.client, &sbx, &tpl).await?;
         ensure_drill!(dest != origin, "still on {origin}");
+        let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
+        verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
         let (dest_workers, dest_pages, dest_groups) = fetch_workers(ctx.client, org_id).await?;
         Fleet::new(
             &dest_workers,
@@ -593,8 +595,6 @@ async fn run_live(ctx: &mut Ctx<'_>, pol: &UpgradePolicy, lc: LiveOrg<'_>) -> Re
             (env, &sys_spec, dest_groups, pol_gen),
         )
         .ensure_node(dest, "destination")?;
-        let wake2 = run_attached_command(ctx, &sbx, verify_cmd).await?;
-        verify_guest_probe(("post-restore", &sbx, &marker), k_cfg, &wake2)?;
         dest
     } else {
         origin

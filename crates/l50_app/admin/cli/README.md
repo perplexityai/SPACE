@@ -155,10 +155,14 @@ on stdout. `rebuild-templates` rebuilds SPACE Firecracker templates for `--envir
 `space-admin-cli`, `drill --environment <env>` tests a Firecracker execution
 environment over the public SPACE Admin API and data-plane SSE stream (untagged
 `seed` build or `--drill-template`, guest `uname -r`, snapshot upload, wake,
-and cordoned cross-node restore with local state cleanup; cross-node restore is
-skipped on Direct workers or when no eligible Kubernetes peer exists, passing as
-`same-node only` with a recorded skip reason unless `--require-cross-node` is
-set, in which case the drill fails). Pass `--data-plane-url <URL>`
+and cordoned cross-node restore with local state cleanup; live or resumed drills
+that build an untagged `seed` require every SPACE Admin API replica to honor
+`Idempotency-Key` and operators must settle pending drill submissions before
+rolling Admin API back to a version that ignores it, matching
+`rebuild-templates`; cross-node restore is skipped on Direct workers or when no
+eligible Kubernetes peer exists, passing as `same-node only` with a recorded
+skip reason unless `--require-cross-node` is set, in which case the drill
+fails). Pass `--data-plane-url <URL>`
 (an HTTPS or loopback HTTP origin) unless the Admin API returns an absolute
 HTTPS or loopback HTTP `events_url` (for example, it's required whenever
 `SPACE_DATA_PLANE_PUBLIC_URL` isn't configured or uses non-loopback `http://`). To recover an interrupted run,
