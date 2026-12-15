@@ -103,3 +103,34 @@ fn a_runtime_the_connection_to_failed_is_answered_as_unreachable_and_retryable()
     let answered = WorkerFailure::from_status(&tonic::Status::unknown("transport error"));
     assert_eq!(answered.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[test]
+fn an_older_guests_directory_not_empty_is_answered_as_a_current_guest_answers_it() {
+    use http::StatusCode;
+
+    let message = "Directory not empty (os error 39)";
+    let current = WorkerFailure::from_status(&tonic::Status::failed_precondition(message));
+    let older = WorkerFailure::from_status(&tonic::Status::internal(message));
+    assert_eq!(older.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(older, current);
+    assert_eq!(file_call_error(&older), file_call_error(&current));
+    assert_eq!(
+        unprotected_mutation_error(&older),
+        unprotected_mutation_error(&current)
+    );
+
+    // Only that exact refusal: another errno, other words around it, or
+    // another code keep the server error they answer today.
+    for other in [
+        tonic::Status::internal("Device or resource busy (os error 16)"),
+        tonic::Status::internal("rename failed: Directory not empty (os error 39)"),
+        tonic::Status::unknown(message),
+        tonic::Status::data_loss(message),
+    ] {
+        assert_eq!(
+            WorkerFailure::from_status(&other).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{other:?}"
+        );
+    }
+}
