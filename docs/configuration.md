@@ -569,6 +569,11 @@ calls.
 
 ### Abandoned restore downloads
 
+`SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED` adds eligible downloads to the
+periodic inventory sweep on every worker where it is enabled. No drain is
+required. Starting a single-node drain in the browser does not limit cleanup
+to that node.
+
 Upgrade node-manager first: it must check the contents of marked instances
 under its filesystem lock. Enable on sandbox-manager only where the cluster
 can confirm execution retirement and volume-manager supports scoped
