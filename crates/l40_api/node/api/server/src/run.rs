@@ -865,4 +865,4 @@ pub async fn run(
     Ok(())
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

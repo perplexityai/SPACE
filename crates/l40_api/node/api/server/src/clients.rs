@@ -33,6 +33,9 @@ pub struct BackendClients {
     node: NodeManagerGrpcClient,
     tmpl: TemplateManagerGrpcClient,
     build_mgr: BuildManagerGrpcClient,
+    /// Where node-api asks sandbox-manager's health service which
+    /// capabilities it serves.
+    sbx_health_socket: std::path::PathBuf,
     /// Where a restart-handoff replay reaches sandbox-manager's successor in
     /// tests, which have no sandbox-manager socket to dial.
     #[cfg(test)]
@@ -68,6 +71,7 @@ impl BackendClients {
             node: pplx_space_node_mgr_client::lazy(),
             tmpl: pplx_space_template_mgr_client::lazy(),
             build_mgr: build_mgr_lazy(),
+            sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
             #[cfg(test)]
             sbx_successor: None,
             write_handoff: Default::default(),
@@ -87,6 +91,7 @@ impl BackendClients {
             node,
             tmpl,
             build_mgr: build_mgr_lazy(),
+            sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
             #[cfg(test)]
             sbx_successor: None,
             write_handoff: Default::default(),
@@ -104,9 +109,14 @@ impl BackendClients {
             tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
             build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token")
                 .expect("test build-manager client"),
+            sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
             sbx_successor: None,
             write_handoff: Default::default(),
         }
+    }
+
+    pub(crate) fn sbx_health_socket(&self) -> &std::path::Path {
+        &self.sbx_health_socket
     }
 
     pub(crate) fn write_handoff(&self) -> &WriteHandoff {
@@ -129,6 +139,13 @@ impl BackendClients {
         self.sbx_successor = Some(SandboxManagerGrpcClient::new(wrap_grpc_client_channel(
             channel,
         )));
+        self
+    }
+
+    /// Ask whether sandbox-manager accepts a capability on `socket`.
+    #[cfg(test)]
+    pub(crate) fn with_sbx_health_socket(mut self, socket: std::path::PathBuf) -> Self {
+        self.sbx_health_socket = socket;
         self
     }
 

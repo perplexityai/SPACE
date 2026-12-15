@@ -16,7 +16,7 @@ fn sandbox_manager_capability_retry_delay_increases_and_caps() {
     );
 }
 
-async fn spawn_sandbox_manager_health(
+pub(crate) async fn spawn_sandbox_manager_health(
     socket_path: &Path,
     advertise_output_cursor: bool,
     advertise_operation_receipt: bool,
