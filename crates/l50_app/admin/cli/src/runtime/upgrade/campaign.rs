@@ -273,8 +273,11 @@ impl AdminClient {
                     None => match terminal_by_source.get(&src) {
                         Some(prior) => {
                             extend_unique(&mut campaign_ids, [prior.id]);
-                            let reason =
-                                terminal_successor_block(src, to, prior, args.pause_at_canary);
+                            let reason = (!recovery_only)
+                                .then(|| {
+                                    terminal_successor_block(src, to, prior, args.pause_at_canary)
+                                })
+                                .flatten();
                             entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                             if let Some(reason) = reason {
                                 failure = Some(reason);
@@ -302,9 +305,10 @@ impl AdminClient {
             let fresh_start = initial_obs.is_none();
             if let (true, Some(prior)) = (fresh_start, terminal_by_source.get(&src)) {
                 extend_unique(&mut campaign_ids, [prior.id]);
-                if let Some(reason) = terminal_successor_block(src, to, prior, args.pause_at_canary)
+                if !recovery_only
+                    && let Some(r) = terminal_successor_block(src, to, prior, args.pause_at_canary)
                 {
-                    blocked_starts.push(reason);
+                    blocked_starts.push(r);
                 }
                 entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                 continue;

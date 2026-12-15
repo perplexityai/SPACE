@@ -495,45 +495,6 @@ async fn campaign_cli_flags_and_validation_rules() {
     );
 }
 
-type Counts = (u64, u64, u64, u64);
-
-pub(super) fn camp_json(
-    id: &str,
-    kind: &str,
-    (from, to): (&str, &str),
-    (phase, generation): (&str, u64),
-    counts: Counts,
-) -> Value {
-    json!({
-        "id": id,
-        "kind": kind,
-        "from_environment_ref": from,
-        "to_environment_ref": to,
-        "phase": phase,
-        "generation": generation,
-        "max_in_flight_per_cluster": 10,
-        "failure_budget": 5,
-        "updated_by_user_id": null,
-        "items": {
-            "pending": counts.0,
-            "in_flight": counts.1,
-            "done": counts.2,
-            "failed": counts.3,
-            "skipped": 0,
-        },
-    })
-}
-
-pub(super) fn tmpl_camp(
-    id: &str,
-    edge: (&str, &str),
-    phase: &str,
-    generation: u64,
-    counts: Counts,
-) -> Value {
-    camp_json(id, "templates", edge, (phase, generation), counts)
-}
-
 fn upgrade_cmd(cmdline: &str) -> RuntimeCommands {
     upgrade_cmd_with_state(cmdline, None)
 }
@@ -581,7 +542,7 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
         let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
         ctx.edit(|g| {
             g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
-            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_ab]];
+            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_ab.clone()]];
         });
         ctx.upgrade_err(&format!("campaign --from {E0} --json"), "refusing to start successor").await;
         assert!(state.lock().unwrap().started_bodies.is_empty());
@@ -649,6 +610,9 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
         let adopted = ctx.json(&format!("campaign --adopt-campaign {CAMP_1}")).await;
         assert_eq!(adopted["sources"], json!([E0]));
         assert!(adopted["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
+        ctx.set_unf(vec![c1_ab]);
+        let exp_adopt = ctx.json(&format!("campaign --from {E0} --adopt-campaign {CAMP_1}")).await;
+        assert!(exp_adopt["completed"] == true && exp_adopt["campaigns"][0]["phase"] == "aborted");
         let st_after = ctx.read_state();
         assert_eq!(st_after["campaign_ids"], json!([CAMP_1]));
         assert_eq!(st_after["campaign"]["twin_release_ids"], json!([R_TWIN]));
