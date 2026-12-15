@@ -1859,16 +1859,22 @@ pub(in crate::service) fn reconstructed_checkpoint(
     conn: &crate::db::Connection,
     root: &std::path::Path,
 ) -> (String, crate::service::restore_preparation::Preparation) {
-    let (meta, _, prepared) = received_checkpoint(conn, root, false);
+    let (meta, _, prepared) = received_checkpoint(conn, root, Checkpoint::Current);
     (meta.sandbox_id, prepared)
 }
 
 pub(in crate::service) const RESTORE_ROUTE: &str = "019f8000-0000-7000-8000-000000000007";
 
+pub(in crate::service) enum Checkpoint {
+    Current,
+    VersionOne,
+    WithoutArtifactId,
+}
+
 pub(in crate::service) fn received_checkpoint(
     conn: &crate::db::Connection,
     root: &std::path::Path,
-    legacy: bool,
+    shape: Checkpoint,
 ) -> (
     crate::snapshot_upload::SnapshotMeta,
     pplx_space_sandbox_model::SpaceApiRouteIdentity,
@@ -1894,9 +1900,14 @@ pub(in crate::service) fn received_checkpoint(
     meta.rootfs_diff_format =
         Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.to_owned());
     meta.source.content_hash = Some(format!("sha256:{}", "ab".repeat(32)));
-    if legacy {
-        meta.version = 1;
-        meta.execution = None;
+    let artifact = meta.local_artifact_id.unwrap();
+    match shape {
+        Checkpoint::Current => {}
+        Checkpoint::VersionOne => {
+            meta.version = 1;
+            meta.execution = None;
+        }
+        Checkpoint::WithoutArtifactId => meta.local_artifact_id = None,
     }
     super::insert_restoring_sandbox_row_from_snapshot(conn, &id, &meta, &uri, None).unwrap();
     assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
@@ -1922,7 +1933,7 @@ pub(in crate::service) fn received_checkpoint(
         &claim,
         row.node_execution_id.unwrap(),
         uri,
-        meta.local_artifact_id.unwrap(),
+        artifact,
     );
     assert!(
         crate::db::insert_restore_transfer_scope(

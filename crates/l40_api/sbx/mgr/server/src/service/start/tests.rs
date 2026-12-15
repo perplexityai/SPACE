@@ -1161,30 +1161,33 @@ fn missing_row_restore_without_a_cluster_api_reports_the_sandbox_not_found() {
 
 pub(in crate::service) fn received_suspend(
     scratch: &std::path::Path,
-    legacy: bool,
+    shape: crate::service::recovery_cross_node::tests::Checkpoint,
 ) -> (
     SandboxManagerService,
     crate::service::restore_preparation::Preparation,
     crate::snapshot_restore::RestorePrepared,
+    StartRequest,
 ) {
     let conn = crate::db::test_conn();
     let staging = scratch.join("received");
     let (meta, route, prepared) =
-        crate::service::recovery_cross_node::tests::received_checkpoint(&conn, &staging, legacy);
+        crate::service::recovery_cross_node::tests::received_checkpoint(&conn, &staging, shape);
     let mut service = SandboxManagerService::new_with_options(
         conn,
         crate::service::SandboxManagerServiceOptions::for_test_in(scratch),
     );
     service.reuse_restore_preparation = true;
     let storage_uri = prepared.source.as_wire().to_owned();
+    let request = StartRequest {
+        sandbox_id: meta.sandbox_id.clone(),
+        checkpoint: Some(SUSPEND_CHECKPOINT.into()),
+        suspend_restore_storage_uri: Some(storage_uri.clone()),
+        suspend_restore_source_node: Some("another-node".into()),
+        route_identity: space_api_route_identity_to_wire(&route),
+        ..Default::default()
+    };
     let ctx = StartSandboxContext::from_request_on_node(
-        &StartRequest {
-            sandbox_id: meta.sandbox_id.clone(),
-            checkpoint: Some(SUSPEND_CHECKPOINT.into()),
-            suspend_restore_storage_uri: Some(storage_uri.clone()),
-            route_identity: space_api_route_identity_to_wire(&route),
-            ..Default::default()
-        },
+        &request,
         &NodeIdentitySource::node_id_file(scratch.join("node-id")),
     )
     .unwrap();
@@ -1202,7 +1205,7 @@ pub(in crate::service) fn received_suspend(
         local_artifact_id: meta.local_artifact_id,
         meta,
     };
-    (service, prepared, staged)
+    (service, prepared, staged, request)
 }
 
 // An in-place restore first retires any previous transfer scope. When that

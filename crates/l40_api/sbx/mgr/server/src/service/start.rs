@@ -1117,6 +1117,15 @@ impl SandboxManagerService {
     /// stage is admitted sealed too, since a drain already waits on its row.
     pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
+        // An upgrade cold-boots the disk, bypassing checkpoint activation.
+        // Retire only the handoff this stage published: its retained scope
+        // would otherwise block resident recovery after the upgrade.
+        let finish = |handoff: Option<super::restore_preparation::Preparation>| {
+            if let Some(prepared) = handoff {
+                prepared.consume(&*self.db_conn()?)?;
+            }
+            Ok(())
+        };
         match self.resolve_start_sandbox_target(&req.sandbox_id, &start_ctx, false)? {
             // A stage interrupted after adopting the row: finish it, as a
             // restore's retry would, and still launch nothing.
@@ -1148,9 +1157,10 @@ impl SandboxManagerService {
                 match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
                 {
                     CheckpointRestoreRetryAction::ResumeRestoring => {
-                        Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx))
-                            .await
-                            .map(drop)
+                        let staged =
+                            Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx))
+                                .await?;
+                        finish(staged.preparation)
                     }
                     // Only a restore's own retry, or the transient-lifecycle
                     // sweep, retires one with runtime, pin or cleanup
@@ -1171,17 +1181,18 @@ impl SandboxManagerService {
                 let stage = self
                     .write_gate
                     .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
-                self.materialize_missing_checkpoint_restore(
-                    &sandbox_id,
-                    &mut start_ctx,
-                    Some(&stage),
-                )
-                .instrument(tracing::info_span!(
-                    "sbxmgr.start.runtime_upgrade_stage",
-                    sandbox_id = %sandbox_id
-                ))
-                .await
-                .map(drop)
+                let staged = self
+                    .materialize_missing_checkpoint_restore(
+                        &sandbox_id,
+                        &mut start_ctx,
+                        Some(&stage),
+                    )
+                    .instrument(tracing::info_span!(
+                        "sbxmgr.start.runtime_upgrade_stage",
+                        sandbox_id = %sandbox_id
+                    ))
+                    .await?;
+                finish(staged.restored_snapshot.preparation)
             }
         }
     }

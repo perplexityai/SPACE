@@ -51,10 +51,9 @@ fn reusable_checkpoint(meta: &SnapshotMeta) -> Result<Option<LocalArtifactId>, R
             "invalid prepared checkpoint metadata".into(),
         ));
     }
-    let artifact = meta
-        .local_artifact_id
-        .ok_or_else(|| RestoreError::Other("missing restore artifact identity".into()))?;
-    Ok(Some(artifact))
+    // The ordinary loader also accepts a checkpoint without a local pin.
+    // It can restore the bytes, but cannot prove a reusable artifact identity.
+    Ok(meta.local_artifact_id)
 }
 
 pub(super) async fn admit_checkpoint<'a>(
