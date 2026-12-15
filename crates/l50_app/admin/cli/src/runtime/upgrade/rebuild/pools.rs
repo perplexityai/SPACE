@@ -477,13 +477,36 @@ pub(super) async fn settle_pending_upserts(c: Ctx<'_>, s: &mut UpgradeState) -> 
     let (dt, mut err): (GetDl<'_>, Option<CliError>) =
         ((Instant::now() + c.args.pool_timeout, &tmo), None);
     for (uk, raw) in s.rebuild.pending_pool_upserts.clone() {
-        let ((req, pin), (_, v, m, _)) = (pend_req(&raw), up_shape(pend_req(&raw).0));
+        let ((req, pin), (_, v, m, dm)) = (pend_req(&raw), up_shape(pend_req(&raw).0));
         let rid = req["template_release_id"]
             .as_str()
             .and_then(|x| x.parse().ok());
+        let dis = raw.get("disabled").and_then(Value::as_bool) == Some(true);
+        let r_ns = req.get("namespace").and_then(Value::as_str);
         let step = async {
             let rid =
                 rid.ok_or_else(|| CliError::Unsupported(format!("pending {uk} lacks release_id")))?;
+            let live = c.get_opt::<Vec<PoolCfg>>("/warm-pools", Some(dt)).await?;
+            let ex = live
+                .iter()
+                .find(|p| pool_matches_unencrypted(p, (rid, v, m)));
+            if !dis && ex.is_none_or(|p| p.enabled) {
+                s.rebuild.pending_pool_upserts.remove(&uk);
+                return c.save_state(s);
+            }
+            if let Some(p) = ex
+                && p.enabled
+                && p.disk_mib == dm
+                && r_ns.is_none_or(|n| p.namespace == n)
+            {
+                let rb = &mut s.rebuild;
+                _ = (
+                    rb.pending_pool_upserts.remove(&uk),
+                    rb.patched_pool_ids.insert(p.id),
+                );
+                pin.then(|| rb.pinned_autoscale_manual_pool_ids.insert(p.id));
+                return c.save_state(s);
+            }
             wait_drained(c, (rid, v, m), dt).await?;
             let out = put_cfg(c, s, (req, &mut None, dt)).await?;
             let rb = &mut s.rebuild;
@@ -550,7 +573,7 @@ async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid>
             );
             let pu = &mut s.rebuild.pending_pool_upserts;
             pu.entry(uk.clone())
-                .or_insert(json!({ "request": req, "pin_autoscale": pin }));
+                .or_insert(json!({ "request": req, "pin_autoscale": pin, "disabled": false }));
             c.save_state(s)?;
             let mut dr = req.clone();
             if let Some(m) = dr.as_object_mut() {
@@ -558,6 +581,14 @@ async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid>
                 m.insert("target_ready_slots".into(), 0.into());
             }
             let u = put_cfg(c, s, (&dr, &mut pk, dt)).await?;
+            if let Some(obj) = s
+                .rebuild
+                .pending_pool_upserts
+                .get_mut(&uk)
+                .and_then(Value::as_object_mut)
+            {
+                obj.insert("disabled".into(), true.into());
+            }
             rec(s, &mut pk, u.id)?;
         }
         wait_drained(c, (rid, v, m), dt).await?;
