@@ -7,6 +7,15 @@ use rusqlite::{OptionalExtension as _, params};
 
 use crate::{Connection, Result};
 
+/// A binding can outlive the network slot that used it.
+pub fn has_bindings(conn: &Connection) -> Result<bool> {
+    Ok(conn.0.query_row(
+        sql!("SELECT EXISTS(SELECT 1 FROM sandbox_executions)"),
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// The fence recorded for `sandbox_id`. An unparsable identity is a
 /// conversion failure of column 0.
 pub fn execution_fence(conn: &Connection, sandbox_id: &str) -> Result<Option<ExecutionFence>> {

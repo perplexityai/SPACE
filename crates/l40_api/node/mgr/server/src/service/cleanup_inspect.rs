@@ -940,9 +940,21 @@ impl NodeManagerService {
         // Re-read ownership on every page. Unavailable SQLite is never an
         // empty owner set, and no cursor is consumed on this failure.
         let records = self.pool.all_records().map_err(slot_store_status)?;
-        self.orphan_inventory
-            .page(request.into_inner(), &records)
-            .map(Response::new)
+        let idle = || {
+            self.cleanup_operations.operations.is_empty()
+                && self.pool.no_execution_owners().unwrap_or(false)
+        };
+        let unowned = records.iter().all(|r| {
+            r.info.sandbox_id.is_empty()
+                && r.info.pid.is_none()
+                && !matches!(
+                    r.state,
+                    crate::slot_pool::SlotState::Leasing | crate::slot_pool::SlotState::Leased
+                )
+        }) && idle();
+        let mut page = self.orphan_inventory.page(request.into_inner(), &records)?;
+        page.no_sandbox_owners &= unowned && idle();
+        Ok(Response::new(page))
     }
 }
 

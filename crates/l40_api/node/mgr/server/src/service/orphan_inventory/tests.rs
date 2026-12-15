@@ -22,6 +22,7 @@ fn paged_walk_is_complete_bounded_and_never_claims_failed_evidence_is_empty() {
         std::fs::create_dir(cache.join(shared)).unwrap();
     }
     let orphan = SandboxId::new().to_string();
+    std::fs::create_dir(cache.join(format!(".{orphan}.restore-{}", Uuid::now_v7()))).unwrap();
     std::fs::create_dir(cache.join(&orphan)).unwrap();
     let expected_runs: HashSet<_> = [2, 5]
         .map(|index| {
@@ -37,6 +38,7 @@ fn paged_walk_is_complete_bounded_and_never_claims_failed_evidence_is_empty() {
     let mut seen_cache = Vec::new();
     let mut seen_runs = HashSet::new();
     let mut pages = 0;
+    let mut unowned = true;
     loop {
         let page = registry
             .page_with(
@@ -56,6 +58,7 @@ fn paged_walk_is_complete_bounded_and_never_claims_failed_evidence_is_empty() {
         seen.extend(page.orphaned_namespaces);
         seen_cache.extend(page.orphaned_cache_dirs);
         seen_runs.extend(page.orphaned_run_dirs);
+        unowned &= page.no_sandbox_owners;
         pages += 1;
         token = page.next_page_token;
         if token.is_empty() {
@@ -72,6 +75,7 @@ fn paged_walk_is_complete_bounded_and_never_claims_failed_evidence_is_empty() {
         assert!(page.orphan_inventory_coverage.is_none());
     }
     assert!(pages > 1);
+    assert!(!unowned, "a hidden staging root outlived its row");
     assert_eq!(seen, expected);
     assert_eq!(seen_cache, [cache.join(orphan).display().to_string()]);
     assert_eq!(seen_runs, expected_runs);

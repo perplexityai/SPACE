@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::planner::*;
 use crate::activation_seal::ActivationSealStatus;
 use crate::proto::drain_node_request::{Cancel, Drain, Op};
-use crate::proto::drain_node_response::Result as DrainResult;
+use crate::proto::drain_node_response::{Result as DrainResult, RetiredPod, SealedEmpty};
 use crate::proto::{
     CancelResult, DrainBlocked, DrainEvacuated, DrainNodeRequest, DrainNodeResponse, DrainPending,
     DrainReport, PreviewDrainNodeRequest, PreviewDrainNodeResponse,
@@ -147,17 +147,45 @@ impl SandboxManagerService {
                             && self.node_managed_by == Some(NodeManagedBy::Kubernetes))
                         .then_some(generation),
                     );
-                    let scans = self.read_drain_scans().await;
+                    let empty_before = self.drain_actions.cleaning(generation)
+                        && first.in_flight.is_empty()
+                        && first.producers_in_flight.is_empty()
+                        && self.drain_actions.running().is_empty()
+                        && self.sealed_store_empty(generation).await;
+                    let orphans = self.read_orphan_inventory().await;
+                    let scans = DrainScans {
+                        blocked: orphans.blocked,
+                        orphan_dirs: orphans.dirs,
+                    };
                     let work = self.read_drain_work().await;
+                    let idle = work.running.is_empty();
                     let report = self.finish_drain(generation, &first, scans, work).await;
-                    let retired_pods = if report.pending.is_empty() && report.blocked.is_empty() {
+                    let finished = report.pending.is_empty() && report.blocked.is_empty();
+                    let history = if finished {
                         self.retired_drain_pods(generation).await
                     } else {
-                        Vec::new()
+                        None
+                    };
+                    let history_read = history.is_some();
+                    let (retired_pods, completed_disposals) = history.unwrap_or_default();
+                    // Don't certify the pass that *became* empty. The next
+                    // pass must see quiescence before the first inventory page.
+                    let sealed_empty = if empty_before
+                        && idle
+                        && orphans.empty_walk
+                        && history_read
+                        && report.evacuated.is_empty()
+                        && self.sealed_store_empty(generation).await
+                        && self.activation_seal.status() == first
+                        && self.drain_actions.running().is_empty()
+                    {
+                        self.empty_worker_identity(completed_disposals).await
+                    } else {
+                        None
                     };
                     Ok(DrainNodeResponse {
                         generation,
-                        sealed_empty: None,
+                        sealed_empty,
                         result: Some(DrainResult::Drain(report)),
                         retired_pods,
                     })
@@ -166,7 +194,11 @@ impl SandboxManagerService {
                     generation: self.cancel_drain(generation)?,
                     sealed_empty: None,
                     result: Some(DrainResult::Cancel(CancelResult {})),
-                    retired_pods: self.retired_drain_pods(generation).await,
+                    retired_pods: self
+                        .retired_drain_pods(generation)
+                        .await
+                        .unwrap_or_default()
+                        .0,
                 }),
             }
         })
@@ -180,10 +212,34 @@ impl SandboxManagerService {
         answer.map(Response::new)
     }
 
+    async fn sealed_store_empty(&self, generation: u64) -> bool {
+        self.storage(move |db| {
+            crate::db::read::sealed_store_empty(db, generation)
+                .map_err(|e| Status::internal(format!("check sealed inventory: {e}")))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn empty_worker_identity(
+        &self,
+        completed_disposals: Vec<RetiredPod>,
+    ) -> Option<SealedEmpty> {
+        let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .await
+            .ok()?;
+        let id = boot.trim().parse::<uuid::Uuid>().ok()?;
+        (!id.is_nil()).then_some(SealedEmpty {
+            worker_id: self.local_node_id?.to_string(),
+            boot_id: id.to_string(),
+            completed_disposals,
+        })
+    }
+
     async fn retired_drain_pods(
         &self,
         generation: u64,
-    ) -> Vec<crate::proto::drain_node_response::RetiredPod> {
+    ) -> Option<(Vec<RetiredPod>, Vec<RetiredPod>)> {
         let jobs = self
             .storage(move |db| {
                 crate::db::read::retired_drain_pods(db, generation)
@@ -193,20 +249,29 @@ impl SandboxManagerService {
         match jobs {
             Err(error) => {
                 tracing::warn!(%error, "could not report retired pods");
-                Vec::new()
+                None
             }
-            Ok(jobs) => jobs
-                .into_iter()
-                .filter_map(|job| {
-                    let pod = job.retired_pod?;
-                    Some(crate::proto::drain_node_response::RetiredPod {
+            Ok(jobs) => {
+                let mut hints = Vec::new();
+                let mut completed = Vec::new();
+                for (job, confirmed) in jobs {
+                    let (Some(pod), Some(execution)) = (job.retired_pod, job.execution_generation)
+                    else {
+                        continue;
+                    };
+                    let identity = RetiredPod {
                         sandbox_id: job.sandbox_id.to_string(),
-                        execution_generation: job.execution_generation?.get(),
+                        execution_generation: execution.get(),
                         pod_uid: pod.uid.to_string(),
                         route_activation_id: pod.route.to_string(),
-                    })
-                })
-                .collect(),
+                    };
+                    if confirmed {
+                        completed.push(identity.clone());
+                    }
+                    hints.push(identity);
+                }
+                Some((hints, completed))
+            }
         }
     }
 
@@ -487,16 +552,6 @@ impl SandboxManagerService {
             report: Some(report(plan, &reads.entered, &pool_member_ids(&reads.rows))),
             full_evidence: Some(evidence),
         })
-    }
-
-    /// What a drain call scans outside the rows: node-manager's orphan
-    /// inventory. Only reads.
-    async fn read_drain_scans(&self) -> DrainScans {
-        let orphans = self.read_orphan_inventory().await;
-        DrainScans {
-            blocked: orphans.blocked,
-            orphan_dirs: orphans.dirs,
-        }
     }
 
     /// The drain's own work in flight, with what each action reserves, then
@@ -869,6 +924,7 @@ impl SandboxManagerService {
             };
             let mut seen = BTreeSet::new();
             let mut saw_warning = false;
+            let mut empty = true;
             loop {
                 let page = match client
                     .list_orphan_candidates(
@@ -901,6 +957,13 @@ impl SandboxManagerService {
                     }
                 };
                 saw_warning |= !page.warnings.is_empty();
+                empty &= page.no_sandbox_owners
+                    && page.orphaned_namespaces.is_empty()
+                    && page.orphaned_cgroups.is_empty()
+                    && page.orphaned_run_dirs.is_empty()
+                    && page.orphaned_cache_dirs.is_empty()
+                    && page.orphaned_nft_rules.is_empty()
+                    && page.orphaned_processes.is_empty();
                 classify_orphan_page(&page, gateway_run_root, &mut findings);
                 if saw_warning && mode == InventoryMode::Diagnostic {
                     return Err(Status::unavailable(
@@ -922,6 +985,10 @@ impl SandboxManagerService {
                             "orphan inventory incomplete without a warning",
                         ));
                     }
+                    findings.empty_walk = empty
+                        && page.complete
+                        && !saw_warning
+                        && map_orphan_coverage(page.orphan_inventory_coverage).is_ok();
                     if mode == InventoryMode::Diagnostic {
                         findings.coverage =
                             Some(map_orphan_coverage(page.orphan_inventory_coverage)?);

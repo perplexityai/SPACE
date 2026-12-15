@@ -3195,6 +3195,74 @@ async fn drain_node_seals_reads_the_inventory_and_reports() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sealed_empty_needs_a_bound_worker_and_an_owner_free_walk_on_every_page() {
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+    };
+    let worker = pplx_space_accounts::NodeId::new();
+    for (owners_clear, residue, expected) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary("ListOrphanCandidates", move |q: Q| {
+                Ok(if q.page_token.is_empty() {
+                    P {
+                        next_page_token: "last".into(),
+                        no_sandbox_owners: owners_clear,
+                        orphaned_cgroups: if residue {
+                            vec!["unknown".into()]
+                        } else {
+                            vec![]
+                        },
+                        ..P::default()
+                    }
+                } else {
+                    P {
+                        complete: true,
+                        no_sandbox_owners: true,
+                        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+                        ..P::default()
+                    }
+                })
+            })
+            .serve();
+        let mut service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        service.local_node_id = Some(worker);
+        service.node_managed_by = Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+        let legacy = service
+            .drain_node(drain_request(7, EVACUATE))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(legacy.sealed_empty.is_none());
+        let mut request = drain_request(7, EVACUATE);
+        let Some(Op::Drain(op)) = request.get_mut().op.as_mut() else {
+            unreachable!()
+        };
+        op.worker_id = Some(worker.to_string());
+        let response = service.drain_node(request).await.unwrap().into_inner();
+        assert_eq!(response.sealed_empty.is_some(), expected);
+        if let Some(empty) = response.sealed_empty {
+            assert_eq!(empty.worker_id, worker.to_string());
+            assert!(!empty.boot_id.parse::<uuid::Uuid>().unwrap().is_nil());
+            assert!(empty.completed_disposals.is_empty());
+        }
+        assert!(
+            service
+                .drain_node(cancel_request(7))
+                .await
+                .unwrap()
+                .into_inner()
+                .sealed_empty
+                .is_none()
+        );
+    }
+}
+
 /// A node-manager whose inventory never answers costs the call its deadline,
 /// not the control plane's timeout, and blocks the drain.
 #[tokio::test(start_paused = true)]

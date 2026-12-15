@@ -2,21 +2,48 @@
 //! whether an upload still reads its artifacts.
 
 use crate::db::{ActivationGenerations, Connection, Result};
+use pplx_space_sql_locator::sql;
+
+/// A drain plan may be finished with durable rows still present. Absence
+/// needs the stronger, whole-store observation on both sides of the walk.
+pub fn sealed_store_empty(conn: &Connection, seal: u64) -> Result<bool> {
+    if !super::activation_seal(conn)?.is_some_and(|s| s.sealed && s.generation == seal) {
+        return Ok(false);
+    }
+    Ok(conn.query_row(sql!(
+        "SELECT NOT EXISTS (SELECT 1 FROM sandboxes)
+            AND NOT EXISTS (SELECT 1 FROM local_artifacts)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_restore_transfer_scopes)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_open_route_activations)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_cleanup_episodes)
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('completed','cancelled','failed'))"
+    ), [], |row| row.get(0))?)
+}
 
 /// Redeliver accepted drain work until normal cleanup-job pruning. No
 /// execution identity is reconstructed from row absence or a high-water mark.
 pub fn retired_drain_pods(
     conn: &Connection,
     seal: u64,
-) -> Result<Vec<crate::db::cleanup_jobs::CleanupWork>> {
+) -> Result<Vec<(crate::db::cleanup_jobs::CleanupWork, bool)>> {
     use crate::db::cleanup_jobs;
-    let mut stmt = conn.prepare(
-        "SELECT payload FROM jobs WHERE kind = ?1 AND status IN ('completed','pending','running')
-         AND json_valid(payload) AND json_extract(payload, '$.retired_pod.drain_generation') = ?2",
-    )?;
+    // AlreadyApplied can complete an older job under a *later* delete
+    // receipt. Only equality can attribute completion to this execution.
+    let mut stmt = conn.prepare(sql!(
+        "SELECT j.payload, j.status = 'completed' AND EXISTS (
+            SELECT 1 FROM sandbox_execution_delete_receipts r
+             WHERE r.sandbox_id = j.subject_id AND r.deleted_at BETWEEN ?3 AND ?4
+               AND r.execution_generation = json_extract(j.payload, '$.execution_generation')
+               AND r.sandbox_id = json_extract(j.payload, '$.sandbox_id'))
+         FROM jobs j WHERE j.kind = ?1 AND j.status IN ('completed','pending','running')
+           AND json_valid(j.payload) AND json_extract(j.payload, '$.retired_pod.drain_generation') = ?2"
+    ))?;
+    let now = crate::db::now_epoch_i64()?;
     let mut rows = stmt.query(rusqlite::params![
         cleanup_jobs::KIND,
-        pplx_space_sqlite::SqliteU64(seal)
+        pplx_space_sqlite::SqliteU64(seal),
+        now.saturating_sub(crate::db::EXECUTION_DELETE_RECEIPT_RETENTION_SECS),
+        now
     ])?;
     let mut jobs = Vec::new();
     while let Some(row) = rows.next()? {
@@ -27,7 +54,7 @@ pub fn retired_drain_pods(
                 .as_ref()
                 .is_some_and(|pod| pod.drain_generation == seal)
         {
-            jobs.push(work);
+            jobs.push((work, row.get(1)?));
         }
     }
     Ok(jobs)

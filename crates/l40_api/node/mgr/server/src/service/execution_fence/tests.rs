@@ -212,6 +212,7 @@ async fn allocation_queued_behind_retirement_cannot_rebind_the_empty_slot() {
     let sandbox = SandboxId::new().to_string();
     let fence = ExecutionFence::new(SandboxActivationAttemptId::new(), None);
     service.pool.bind_execution(&sandbox, fence).unwrap();
+    assert!(!service.pool.no_execution_owners().unwrap());
     let cleanup = service.claim_sandbox_mutation(&sandbox).unwrap();
     let mut request = Request::new(AllocateRequest {
         sandbox_id: sandbox.clone(),
@@ -239,6 +240,7 @@ async fn allocation_queued_behind_retirement_cannot_rebind_the_empty_slot() {
     );
     assert!(service.pool.execution_fence(&sandbox).unwrap().is_none());
     assert!(service.pool.get(&sandbox).unwrap().is_none());
+    assert!(service.pool.no_execution_owners().unwrap());
 }
 
 #[tokio::test]
@@ -256,6 +258,7 @@ async fn cancelled_allocation_keeps_cleanup_excluded_while_queued() {
     let mut allocation = Box::pin(service.allocate(request));
     assert!(futures_util::poll!(allocation.as_mut()).is_pending());
     drop(allocation);
+    assert!(!service.pool.no_execution_owners().unwrap());
     let Err(error) = service.claim_sandbox_mutation(&sandbox) else {
         panic!("cleanup overtook a queued allocation");
     };

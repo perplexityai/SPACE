@@ -138,6 +138,7 @@ impl Scan {
     ) -> ListOrphanCandidatesResponse {
         let started = Instant::now();
         let mut page = ListOrphanCandidatesResponse {
+            no_sandbox_owners: true,
             scan_started_at_unix_ms: self.started_at,
             observed_at_unix_ms: jiff::Timestamp::now().as_millisecond(),
             ..Default::default()
@@ -261,6 +262,11 @@ fn inspect_entry(
             }
         }
         Source::RunDirs | Source::GatewayRunDirs | Source::CacheDirs => {
+            // A rowless restore may have lost its scope. Its hidden staging
+            // root is not an ordinary sandbox directory or disposable here.
+            if source == Source::CacheDirs && name.starts_with('.') && name.contains(".restore-") {
+                page.no_sandbox_owners = false;
+            }
             // Shared service/cache directories are not sandbox resources.
             if name.parse::<SandboxId>().is_ok() && !evidence.sandboxes.contains(&name) {
                 match source {

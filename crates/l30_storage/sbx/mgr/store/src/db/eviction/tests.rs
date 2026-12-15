@@ -100,6 +100,8 @@ fn suspend_disposal_rechecks_the_incarnation_and_restarts_from_the_delete_job() 
     assert!(!claim_suspend_disposal(&conn, &first).unwrap());
     let approved = read::suspend_disposal(&conn, sandbox, 3).unwrap().unwrap();
     assert!(claim_suspend_disposal(&conn, &approved).unwrap());
+    assert!(!read::sealed_store_empty(&conn, 3).unwrap());
+    assert!(!read::retired_drain_pods(&conn, 3).unwrap()[0].1);
     drop(conn);
     let conn = open();
     assert!(!claim_suspend_disposal(&conn, &approved).unwrap());
@@ -120,6 +122,29 @@ fn suspend_disposal_rechecks_the_incarnation_and_restarts_from_the_delete_job() 
         cleanup_jobs::CleanupEligibility::Finished(cleanup_jobs::CleanupOutcome::AlreadyApplied)
     ));
     assert!(!claim_suspend_disposal(&conn, &approved).unwrap());
+    assert!(read::sealed_store_empty(&conn, 3).unwrap());
+    assert!(!read::sealed_store_empty(&conn, 2).unwrap());
+    assert!(read::retired_drain_pods(&conn, 3).unwrap()[0].1);
+    conn.execute(
+        "UPDATE sandbox_execution_delete_receipts SET execution_generation = 8",
+        [],
+    )
+    .unwrap();
+    assert!(!read::retired_drain_pods(&conn, 3).unwrap()[0].1);
+    conn.execute("DELETE FROM sandbox_execution_delete_receipts", [])
+        .unwrap();
+    assert!(!read::retired_drain_pods(&conn, 3).unwrap()[0].1);
+    assert!(read::sealed_store_empty(&conn, 3).unwrap());
+    insert_restore_transfer_scope(
+        &conn,
+        &id,
+        pplx_space_snapshot_model::TransferScopeId::new(),
+        Some(first.generation),
+        Some(first.route),
+        "/cache/test/staging",
+    )
+    .unwrap();
+    assert!(!read::sealed_store_empty(&conn, 3).unwrap());
 }
 
 /// A suspended sandbox pinning a checkpoint artifact; returns its id and pin.

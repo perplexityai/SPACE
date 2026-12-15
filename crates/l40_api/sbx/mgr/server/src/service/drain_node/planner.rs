@@ -1361,6 +1361,8 @@ pub(super) struct DrainScans {
 /// node-manager's orphan inventory, read as the drain needs it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct OrphanFindings {
+    /// Stronger than an unblocked drain: no owners or findings on any page.
+    pub(super) empty_walk: bool,
     /// Only diagnostic previews materialize typed evidence.
     pub(super) evidence: Option<Vec<crate::proto::DrainFinding>>,
     pub(super) coverage: Option<crate::proto::DrainOrphanInventoryCoverage>,
