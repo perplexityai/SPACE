@@ -29,7 +29,7 @@ flowchart LR
     ingress -- "tenant_id" --> limits["Rate limits and quotas<br/>(keyed by tenant)"]
     rows -- "the sandbox's tenant_id" --> credmgr["Credential manager"]
     credmgr -- "which tenant's key: tenant_id" --> broker["Key broker"]
-    config["Reviewed config<br/>BYOK tenants, custom quotas"] --> ingress
+    settings["tenant_settings<br/>BYOK on/off, snapshot URI, custom quotas"] --> ingress
 ```
 
 - The API key says which caller it is. `x-tenant-id` says which tenant the
@@ -38,14 +38,17 @@ flowchart LR
 - A request with no `x-tenant-id` runs as the nil tenant,
   `00000000-0000-0000-0000-000000000000`.
 - `tenant_id uuid` is the owner column on every owned row. There is no
-  tenants table and no registry.
+  tenants table and no registry. API keys carry no tenant, and the actor on
+  operations and audit records is the API key ID.
 - Child rows (forks, restores, snapshots, archives, releases) take the tenant
   from their parent row. `tenant_id` never changes after insert, except once
   off the nil tenant.
-- Dedicated capacity is a `node_groups` row with that `tenant_id`. BYOK and
-  custom quotas are entries in reviewed config keyed by tenant ID.
+- Dedicated capacity is a `node_groups` row with that `tenant_id`. BYOK on/off,
+  the snapshot base URI and custom quotas are an optional `tenant_settings`
+  row keyed by tenant ID; no row means defaults.
 - The federated org, user and grant headers, `organizations`, `users`,
-  `sessions` and the federated owner tables are gone.
+  `sessions`, console login, the organization hierarchy and the federated
+  owner tables are gone.
 
 ### Principles for the migration
 
@@ -69,7 +72,7 @@ flowchart LR
 | Phase | What ships | Reads move? | Reversible |
 | --- | --- | --- | --- |
 | 1. Sandboxes | `tenant_id uuid` on `sandboxes`; `x-tenant-id` accepted at ingress with the nil fallback; sandbox creates write it | No | Yes: drop the column, stop reading the header |
-| 2. Other tables | `tenant_id` on `templates`, `node_groups`, child and request tables | No | Yes |
+| 2. Other tables | `tenant_id` on `templates`, `node_groups`, child and request tables; `tenant_settings` | No | Yes |
 | 3. Switch | Settle NULL and nil rows, `NOT NULL`, readers and writers use `tenant_id`; broker takes workload identity plus tenant | Yes | Yes, until phase 4 |
 | 4. Drop | Federated headers, `org_id` columns, then organization, user and federated tables | n/a | Only to an empty schema |
 
@@ -101,13 +104,25 @@ Code:
 
 - An ingress step in `crates/l40_api/api/src/middleware/auth.rs`, after key
   authentication in `require_native_auth` and `require_e2b_api_key`, reads
-  `x-tenant-id`, parses it as a UUID and inserts the tenant into the request
-  extensions. A missing header gives the nil tenant and increments a counter;
-  a value that is not a UUID is a 400. Any authenticated key may send it.
-- Console sessions get the nil tenant.
+  `x-tenant-id`, parses it as a hyphenated UUID and inserts the tenant into
+  the request extensions and the request span. A missing header gives the nil
+  tenant and increments a counter; a value that is not a UUID, or a repeated
+  header, is a 400. Any authenticated key may send it.
+- Console sessions and admin create-on-behalf get the nil tenant.
 - `SandboxCreate` gains `tenant_id`, bound by `insert_unplaced_at` and
   `insert_pooled`. Cold creates and warm-pool adoptions write the request's
-  tenant. Forks and restores copy the parent row's `tenant_id`.
+  tenant. Forks and restores copy the parent row's `tenant_id`, or nil for a
+  parent that predates the column; a request tenant that differs from the
+  parent's is counted.
+- Native creates are queued, and `CreateSandboxOperationPayload` refuses
+  unknown fields, so the payload's `tenant_id` is written only when
+  `SPACE_NATIVE_CREATE_TENANT_ID_ENABLED` is on. The flag is turned on after
+  every executor reads the field. Until then native rows get nil, and the
+  counter records the header as dropped rather than received.
+- Idempotency records are keyed by organization, so a create's request
+  fingerprint folds in a non-nil tenant. Reusing one idempotency key for two
+  tenants is a 409, not a replay of the other tenant's operation. Requests
+  without a tenant keep their existing fingerprints.
 - The federated headers and their resolution are unchanged.
 - The request-rate limiter from SPACE#2987 can add a per-tenant bucket keyed
   by the header later. That needs no table.
@@ -125,7 +140,16 @@ triggers.
 | `template_releases` | `templates` by `(template_name, org_id)` |
 | snapshot and release storage locations | their snapshot or release |
 | `public_operations`, `public_idempotency_records`, `data_plane_sessions` | the request's tenant (no single parent row) |
-| `api_keys` | the creating request's tenant; recorded for audit, never checked |
+
+`api_keys` gets no `tenant_id`: one key serves every tenant its caller
+serves.
+
+`tenant_settings` is created here: `tenant_id uuid PRIMARY KEY`,
+`byok_enabled`, `snapshot_base_object_storage_uri` and the custom quota
+limits, all defaulting to today's defaults. It is filled from `organizations`
+for the organizations that change a default, and read from phase 3.
+`snapshots` and `sandbox_archives` gain the storage URI they were written
+under, so moving the setting does not break older material.
 
 `clusters.managing_org_id` is not a tenant and is left out until someone
 decides what it becomes.
@@ -150,6 +174,19 @@ decides what it becomes.
    Writers bind the tenant from the request or the parent row. Before the
    credential manager switches, a dry-run tool unwraps every existing data key
    through `tenant_id`; a clean run gates the switch.
+   - The idempotency unique key becomes `(tenant_id, api_product, method,
+     path_template, idempotency_key)`.
+   - The federated grant store drops its `users` and `organizations` joins:
+     the owner match goes under full trust, and the sibling borrow selects by
+     `sandboxes.tenant_id`.
+   - Queued operations store the API key ID in place of `actor_user_id`. The
+     create and fork executors build an actor of tenant plus key from the
+     operation row instead of loading a `User`, and the controllers that take
+     `&User` take that actor.
+   - Settings reads (`byok_enabled`, the snapshot base URI, limit overrides)
+     move to `tenant_settings`.
+   - Responses drop owner email, upstream IDs and actor email, with notice to
+     callers.
 6. The key broker accepts workload identity plus tenant in place of the
    per-user service grant. Until it does, the federated user and grant
    headers stay.
@@ -192,8 +229,11 @@ Order, from least to most coupled:
    `public_operations`, `data_plane_sessions`, `templates.delete_requested_by`,
    and the admin tables `firewall_rules`, `runtime_upgrade_campaigns` and
    `runtime_environment_policy` / `runtime_environment_states`. The admin
-   tables record console operators, not tenants, so they need a replacement
-   actor (the API key, or the console's own operator ID) before `users` can go.
+   tables record console operators, not tenants; with console login gone they
+   record the admin API key, which must ship before `users` can go. API key
+   authentication stops joining `organizations` and choosing an actor user,
+   and console login, the organization and user admin routes and the
+   `organization_exists` guards on admin routes are deleted in the same step.
 3. `sandbox_federated_service_grants` and the federated owner code. The
    credential manager uses these grants to reach the key broker today, so they
    go only after it authenticates by workload identity.
@@ -217,9 +257,15 @@ Order, from least to most coupled:
   its data unreadable. The caller must send the same UUID the credential
   manager sends the broker today, and phase 3's dry-run unwrap gates the
   switch.
+- **Shared org-keyed state during the move.** Until phase 3, quotas,
+  idempotency, private templates and node groups are keyed by the API key's
+  organization. Once a caller stops sending the federated headers, every
+  tenant it serves shares them. Callers keep the federated headers until
+  phase 3 has moved those readers.
+- **Rollback order.** Each phase's down migration drops columns that its code
+  writes, so the code is rolled back first.
 
 ## Open questions
 
 - Do template publication grants between tenants survive?
-- What actor do the admin tables record once `users` is gone?
 - What does `clusters.managing_org_id` become?
