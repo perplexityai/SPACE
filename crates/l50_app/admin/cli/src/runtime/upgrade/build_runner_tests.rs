@@ -724,14 +724,17 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             Box::pin(c.send_raw_with_timeout(c.http.get(&url), Duration::from_millis(150)));
         tokio::select! {
             biased;
-            res = tokio::time::timeout(Duration::from_secs(2), entered_rx1) => {
-                res.unwrap().unwrap();
-            }
             res = &mut timeout_fut => {
                 panic!("request finished before /cluster received it: {res:?}");
             }
+            res = tokio::time::timeout(Duration::from_secs(2), entered_rx1) => {
+                res.unwrap().unwrap();
+            }
         }
-        let err = timeout_fut.await.unwrap_err();
+        let err = tokio::time::timeout(Duration::from_secs(2), timeout_fut)
+            .await
+            .expect("timed-out request did not finish within watchdog")
+            .unwrap_err();
         assert!(err.to_string().contains("timed out"));
         let _ = release_tx1.send(());
 
