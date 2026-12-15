@@ -496,13 +496,21 @@ fn on_demand_create_terminal_error(
 ) -> ControllerError {
     use crate::controllers::substrate::SubstrateError;
     if removed {
-        return ControllerError::from(error).without_retry_after();
+        let preserve_capacity_retry_after_header =
+            matches!(error, SubstrateError::GpuCapacityUnavailable { .. });
+        let controller_error = ControllerError::from(error);
+        return if preserve_capacity_retry_after_header {
+            controller_error.without_convergence_retry_after()
+        } else {
+            controller_error.without_retry_after()
+        };
     }
     let collapsed = match error {
         SubstrateError::Unavailable { message }
         | SubstrateError::KubeApiUnavailable { message }
         | SubstrateError::SandboxNoPod { message }
         | SubstrateError::Unschedulable { message }
+        | SubstrateError::GpuCapacityUnavailable { message }
         | SubstrateError::NodeSealed { message, .. }
         | SubstrateError::Timeout { message, .. }
         | SubstrateError::RestoreUploadSettling { message }

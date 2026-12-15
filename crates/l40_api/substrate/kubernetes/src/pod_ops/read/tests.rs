@@ -1012,7 +1012,13 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
                 .await?;
         }
         let (mut fs3, mut ud3, dl) = (None, false, Instant::now() + Duration::from_millis(ms));
-        let args = (dl, true, true, None);
+        let args = ReadinessFallbackLookup {
+            deadline: dl,
+            bypass_settled_cache: true,
+            for_terminal_or_absent: true,
+            skipped_cached: None,
+            refused_kueue_rvs: None,
+        };
         let (fb, _) = sub3
             .fallback_resolve_pod_ip_for_readiness(
                 sbx3,

@@ -91,9 +91,9 @@ fn cluster_delete_miss_reason(err: &SubstrateError) -> &'static str {
         // set does not name a registered worker), or the node is unreachable.
         // The node was never contacted, so any local state definitely
         // survives.
-        SubstrateError::Unavailable { .. } | SubstrateError::Unschedulable { .. } => {
-            "node_unavailable"
-        }
+        SubstrateError::Unavailable { .. }
+        | SubstrateError::Unschedulable { .. }
+        | SubstrateError::GpuCapacityUnavailable { .. } => "node_unavailable",
         // The node was reached but the delete RPC failed / timed out / was
         // cancelled — local teardown is unconfirmed.
         SubstrateError::Failed { .. } => "node_delete_failed",

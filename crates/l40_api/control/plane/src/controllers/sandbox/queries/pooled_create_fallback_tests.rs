@@ -262,3 +262,55 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         assert!(out.status() == exp && no_hints(&out));
     }
 }
+
+#[test]
+fn on_demand_create_gpu_capacity_clean_rollback_preserves_retry_after_header() {
+    use crate::controllers::substrate::SubstrateError as E;
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let clean = on_demand_create_terminal_error(
+        E::GpuCapacityUnavailable {
+            message: "GPU capacity unavailable".to_string(),
+        },
+        true,
+    );
+    assert_eq!(clean.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        clean.retry_after().is_none(),
+        "clean rollback must not carry a same-sandbox convergence retry marker"
+    );
+    assert!(clean.retry_after_cause().is_none());
+    assert!(
+        clean.retry_after_header().is_some(),
+        "clean rollback of GpuCapacityUnavailable must preserve header-only capacity Retry-After"
+    );
+    let response = clean.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        response.headers().get(header::RETRY_AFTER).is_some(),
+        "HTTP 503 response must include Retry-After header"
+    );
+
+    let retained = on_demand_create_terminal_error(
+        E::GpuCapacityUnavailable {
+            message: "GPU capacity unavailable".to_string(),
+        },
+        false,
+    );
+    assert_eq!(retained.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(retained.retry_after().is_none());
+    assert!(retained.retry_after_header().is_none());
+    assert!(retained.retry_after_cause().is_none());
+    let retained_response = retained.into_response();
+    assert_eq!(
+        retained_response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        retained_response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .is_none()
+    );
+}

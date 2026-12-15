@@ -24,16 +24,16 @@ use std::{
 };
 
 use super::{client_live_pods::ClientLivePods, unscheduled_pods::UnscheduledPods};
-use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
+use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, PodCondition};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::{reflector, watcher};
 use pplx_space_sandbox_pod::{
     NODE_NAME_MATCH_FIELD, NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL,
-    SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_CLIENT_ID_LABEL, SANDBOX_ENVIRONMENT_ANNOTATION,
-    SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION, SANDBOX_EXECUTION_GENERATION_ANNOTATION,
-    SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_SLOTS_RESOURCE,
-    SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_SLOT_ID_KEY,
-    SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
+    NVIDIA_GPU_RESOURCE, SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_CLIENT_ID_LABEL,
+    SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
+    SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL,
+    SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
+    SANDBOX_POOL_SLOT_ID_KEY, SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_MEMORY_LOSS_ANNOTATION,
@@ -167,6 +167,8 @@ impl SandboxContainerStatuses {
 /// slice searched linearly is far smaller than a map.
 type RetainedKeys = Box<[(SandboxPodKey, Box<str>)]>;
 
+const KUEUE_SCHEDULING_GATE_PREFIX: &str = "kueue.x-k8s.io/";
+
 /// The fields of a sandbox `Pod` that SPACE reads. See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxPodView {
@@ -180,6 +182,8 @@ pub struct SandboxPodView {
     labels: RetainedKeys,
     node_name: Option<Box<str>>,
     has_scheduling_gates: bool,
+    has_kueue_scheduling_gate: bool,
+    requests_gpu: bool,
     required_source_pin: bool,
     requires_environment_label: bool,
     requires_node_services_ready: bool,
@@ -277,6 +281,19 @@ impl SandboxPodView {
     /// gate is cleared.
     pub fn has_scheduling_gates(&self) -> bool {
         self.has_scheduling_gates
+    }
+
+    /// Whether `spec.schedulingGates` includes a Kueue-managed gate
+    /// (`kueue.x-k8s.io/*`, such as `kueue.x-k8s.io/admission` or
+    /// `kueue.x-k8s.io/topology`).
+    pub fn has_kueue_scheduling_gate(&self) -> bool {
+        self.has_kueue_scheduling_gate
+    }
+
+    /// Whether any container or init container specifies a positive
+    /// `nvidia.com/gpu` request or limit.
+    pub fn requests_gpu(&self) -> bool {
+        self.requests_gpu
     }
 
     /// Whether `spec.affinity` carries a **required** `matchFields:
@@ -521,6 +538,18 @@ impl From<Pod> for SandboxPodView {
             &conditions,
         )
         .map(Into::into);
+        let scheduling_gates = spec.scheduling_gates.as_deref().unwrap_or_default();
+        let has_scheduling_gates = !scheduling_gates.is_empty();
+        let has_kueue_scheduling_gate = scheduling_gates
+            .iter()
+            .any(|gate| gate.name.starts_with(KUEUE_SCHEDULING_GATE_PREFIX));
+        let requests_gpu = spec.containers.iter().any(container_requests_gpu)
+            || spec
+                .init_containers
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(container_requests_gpu);
         Self {
             name: metadata.name.unwrap_or_default().into(),
             namespace: metadata.namespace.map(Into::into),
@@ -531,10 +560,9 @@ impl From<Pod> for SandboxPodView {
             annotations: retain_keys(metadata.annotations),
             labels: retain_keys(metadata.labels),
             node_name: spec.node_name.map(Into::into),
-            has_scheduling_gates: spec
-                .scheduling_gates
-                .as_ref()
-                .is_some_and(|gates| !gates.is_empty()),
+            has_scheduling_gates,
+            has_kueue_scheduling_gate,
+            requests_gpu,
             required_source_pin,
             requires_environment_label,
             requires_node_services_ready,
@@ -557,6 +585,17 @@ impl From<Pod> for SandboxPodView {
             },
         }
     }
+}
+
+fn container_requests_gpu(container: &Container) -> bool {
+    let positive_gpu = |map: Option<&BTreeMap<String, Quantity>>| {
+        map.and_then(|resources| resources.get(NVIDIA_GPU_RESOURCE))
+            .and_then(quantity_as_u64)
+            .is_some_and(|count| count > 0)
+    };
+    container.resources.as_ref().is_some_and(|resources| {
+        positive_gpu(resources.requests.as_ref()) || positive_gpu(resources.limits.as_ref())
+    })
 }
 
 fn is_unschedulable(condition: &PodCondition) -> bool {
