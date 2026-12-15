@@ -38,8 +38,12 @@ jobs:
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
-    # Shadow lane: non-blocking cache warmup so the 14 Kind smoke shards read
-    # pre-built RBE artifacts without receiving `BB_RW_KEY` during host bootstrap.
+    # Shadow lane: non-blocking cache warmup that holds `BB_RW_KEY` so the 14
+    # Kind smoke shards never receive it during host bootstrap. It runs
+    # alongside the shards rather than ahead of them: a shard that misses the
+    # cache runs the same remote actions while its Kind cluster comes up, which
+    # costs less wall time than waiting for this job to finish first. This job
+    # still saves the Kind repository contents cache that later runs restore.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
     environment: ci
@@ -85,10 +89,7 @@ jobs:
 
   kind-smoke:
     name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
-    needs: [warm-kind-cache]
     if: >-
-      !cancelled() &&
-      (needs.warm-kind-cache.result == 'success' || needs.warm-kind-cache.result == 'skipped' || needs.warm-kind-cache.result == 'failure') &&
       github.repository == 'perplexityai/SPACE' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
