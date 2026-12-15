@@ -21,6 +21,21 @@ Cluster-specific secrets and metadata are injected at runtime using `debugfs -w`
 - **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, injects the per-devbox sandbox SSH public key (reused across builds sharing `HOME`, not rotated per run) into `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys` via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
 - **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, injects the cluster SSH public key, optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
 
+## Standalone Bazel-Only Immutable Seed OCI Flow (Zero Stage 2)
+
+For deployments that eliminate Stage 2 `debugfs` mutation altogether, `//bazel/seed` packages the secret-free ext4 rootfs into a standalone, base-less (`FROM scratch`) OCI artifact bundle without touching the legacy `build-seed.sh`, Docker, or Makefile pipelines:
+
+- `bazel build //bazel/seed:rootfs` builds the reproducible ext4 image (`bazel-bin/bazel/seed/rootfs.ext4`).
+- `bazel build //bazel/seed:seed_rootfs_image` packages `/rootfs.ext4`, `/rootfs.ext4.sha256`, and a deterministic, timestamp-free `/seed-manifest.json` (`{"schema_version": 1, "immutable": true, "arch": "amd64", "rootfs_file": "rootfs.ext4", "rootfs_sha256": "<64-char hex>"}`) into a base-less `oci_image` (`:seed_rootfs_tar` -> `:seed_rootfs_image`).
+- `bazel test //bazel/seed:seed_rootfs_image_test` verifies the OCI image layout, labels, permissions, checksum format, and manifest schema hermetically without Docker (also wired into `//bazel:main_ci_artifact_tests`).
+- `bazel run //bazel/seed:seed_rootfs_image_push -- --repository <registry>/<repo> --tag <tag>` pushes the OCI artifact directly to a container registry via `rules_oci`.
+
+To consume the immutable seed rootfs in `build-manager` with zero Stage 2 `debugfs` mutation:
+
+1. Extract `rootfs.ext4` (and verify against `rootfs.ext4.sha256` / `seed-manifest.json`) from `//bazel/seed:seed_rootfs_image` or `:rootfs`.
+2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1` and `SPACE_BUILDER_TRANSPORT=spaced` (pointing `SPACE_SEED_PREBUILT_ROOTFS` / `SPACE_SEED_PREBUILT_ROOTFS_SHA256` at the immutable image).
+3. In this mode, `build-manager` boots the immutable seed directly over the `spaced` vsock transport with zero `debugfs` invocations and injects the MITM root CA live into the running guest during `ConfigureGuest`.
+
 ## How `apt.install` Is Hermetic
 
 The guest Ubuntu package graph is fully pinned and verified by Bazel:

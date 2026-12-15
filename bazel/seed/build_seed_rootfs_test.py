@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 import build_seed_rootfs
+import write_seed_manifest
 
 
 class BuildSeedRootfsTest(unittest.TestCase):
@@ -206,6 +209,60 @@ version = "0.8.2"
         ext_opts = cmd[ext_idx + 1].split(",")
         self.assertIn("root_owner=0:0", ext_opts)
         self.assertIn(f"hash_seed={build_seed_rootfs._FIXED_EXT4_HASH_SEED}", ext_opts)
+
+    def test_write_seed_manifest_is_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rootfs = tmp_path / "rootfs.ext4"
+            payload = b"immutable-seed-rootfs-payload\n"
+            rootfs.write_bytes(payload)
+            expected_sha = hashlib.sha256(payload).hexdigest()
+
+            sha_out_1 = tmp_path / "run1" / "rootfs.ext4.sha256"
+            manifest_out_1 = tmp_path / "run1" / "seed-manifest.json"
+            sha_out_2 = tmp_path / "run2" / "rootfs.ext4.sha256"
+            manifest_out_2 = tmp_path / "run2" / "seed-manifest.json"
+
+            digest_1, manifest_1 = write_seed_manifest.write_seed_artifacts(
+                rootfs_path=rootfs,
+                arch="amd64",
+                sha256_out=sha_out_1,
+                manifest_out=manifest_out_1,
+            )
+            digest_2, manifest_2 = write_seed_manifest.write_seed_artifacts(
+                rootfs_path=rootfs,
+                arch="amd64",
+                sha256_out=sha_out_2,
+                manifest_out=manifest_out_2,
+            )
+
+            self.assertEqual(digest_1, expected_sha)
+            self.assertEqual(digest_1, digest_2)
+            self.assertEqual(manifest_1, manifest_2)
+            self.assertEqual(
+                sha_out_1.read_text(encoding="utf-8"),
+                f"{expected_sha}  rootfs.ext4\n",
+            )
+            self.assertEqual(
+                sha_out_1.read_bytes(),
+                sha_out_2.read_bytes(),
+            )
+            self.assertEqual(
+                manifest_out_1.read_bytes(),
+                manifest_out_2.read_bytes(),
+            )
+
+            parsed = json.loads(manifest_out_1.read_text(encoding="utf-8"))
+            self.assertEqual(
+                parsed,
+                {
+                    "schema_version": 1,
+                    "immutable": True,
+                    "arch": "amd64",
+                    "rootfs_file": "rootfs.ext4",
+                    "rootfs_sha256": expected_sha,
+                },
+            )
 
 
 if __name__ == "__main__":

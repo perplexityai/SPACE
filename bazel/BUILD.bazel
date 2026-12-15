@@ -617,6 +617,7 @@ service_test(
 filegroup(
     name = "main_ci_artifacts",
     srcs = [
+        "//bazel/seed:seed_rootfs_image",
         "//docker:bundle_images",
         "//shim:containerd-shim-space-v2",
         "//shim:containerd-shim-space-v2_sha256",
@@ -630,6 +631,7 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        "//bazel/seed:seed_rootfs_image_test",
         "//docker:worker_runtime_base_test",
         "//shim:shim_elf_test",
     ],

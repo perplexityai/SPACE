@@ -1,6 +1,10 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:oci.bzl", "space_oci_image_test")
 load("//bazel:pytest.bzl", "space_py_test")
 
 _LINUX_AMD64_ONLY = [
@@ -97,14 +101,105 @@ run_binary(
     visibility = ["//visibility:public"],
 )
 
+py_binary(
+    name = "write_seed_manifest_bin",
+    srcs = ["write_seed_manifest.py"],
+    main = "write_seed_manifest.py",
+)
+
+run_binary(
+    name = "seed_manifest",
+    srcs = [":rootfs"],
+    outs = [
+        "rootfs.ext4.sha256",
+        "seed-manifest.json",
+    ],
+    args = [
+        "--rootfs",
+        "$(execpath :rootfs)",
+        "--arch",
+    ] + select({
+        "@platforms//cpu:aarch64": ["arm64"],
+        "//conditions:default": ["amd64"],
+    }) + [
+        "--sha256-out",
+        "$(execpath rootfs.ext4.sha256)",
+        "--manifest-out",
+        "$(execpath seed-manifest.json)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":write_seed_manifest_bin",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "seed_rootfs_tar",
+    srcs = [
+        ":rootfs",
+        ":seed_manifest",
+    ],
+    mode = "0644",
+    package_dir = "/",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
+expand_template(
+    name = "seed_rootfs_image_labels",
+    out = "seed_rootfs_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-seed-rootfs",
+        "org.opencontainers.image.description=Immutable Firecracker seed ext4 rootfs artifact bundle.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "seed_rootfs_image",
+    architecture = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "//conditions:default": "amd64",
+    }),
+    labels = ":seed_rootfs_image_labels",
+    os = "linux",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [":seed_rootfs_tar"],
+    visibility = ["//visibility:public"],
+)
+
+oci_push(
+    name = "seed_rootfs_image_push",
+    image = ":seed_rootfs_image",
+    tags = ["manual"],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
 space_py_test(
     name = "build_seed_rootfs_test",
     size = "small",
     srcs = [
         "build_seed_rootfs.py",
         "build_seed_rootfs_test.py",
+        "write_seed_manifest.py",
     ],
     imports = ["."],
+)
+
+space_oci_image_test(
+    name = "seed_rootfs_image_test",
+    configs = ["seed_rootfs_image_test.yaml"],
+    image = ":seed_rootfs_image",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
 space_py_test(
