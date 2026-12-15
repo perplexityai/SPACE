@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::disk_admission::cache_handle::CacheDiskAdmissionHandle;
 use pplx_space_node_disk_admission::{
     CacheDiskAdmissionConfig, CacheDiskAdmissionDecision, CacheDiskAdmissionReason,
-    CacheDiskAdmissionState as CoreCacheDiskAdmissionState, CacheDiskRefreshKind,
+    CacheDiskAdmissionState as CoreCacheDiskAdmissionState, CacheDiskAllocationClass,
+    CacheDiskRefreshKind,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -17,7 +18,12 @@ pub mod metrics;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskAllocationOperation {
+    /// `PrepareSandbox` cloning a template rootfs: the sandbox has no disk on
+    /// this node yet.
     PrepareSandbox,
+    /// `PrepareSandbox` over a rootfs already on this node, such as a restore
+    /// or restart of a sandbox that was suspended or stopped here.
+    PrepareRetainedSandbox,
     PrepareExternalRootfs,
     BtrfsReceiveInstance,
 }
@@ -26,8 +32,21 @@ impl DiskAllocationOperation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PrepareSandbox => "prepare_sandbox",
+            Self::PrepareRetainedSandbox => "prepare_retained_sandbox",
             Self::PrepareExternalRootfs => "prepare_external_rootfs",
             Self::BtrfsReceiveInstance => "btrfs_receive_instance",
+        }
+    }
+
+    /// Only a template clone is a new placement the `Warning` band refuses. A
+    /// retained rootfs may be the sandbox's only copy; the other operations
+    /// keep refusing only at the hard floor.
+    pub fn allocation_class(self) -> CacheDiskAllocationClass {
+        match self {
+            Self::PrepareSandbox => CacheDiskAllocationClass::NewSandbox,
+            Self::PrepareRetainedSandbox
+            | Self::PrepareExternalRootfs
+            | Self::BtrfsReceiveInstance => CacheDiskAllocationClass::Standard,
         }
     }
 }
@@ -144,7 +163,7 @@ impl DiskAdmission {
         let decision = self.decision();
         crate::disk_admission::cache_handle::emit_cache_disk_admission_metrics(&decision);
 
-        if decision.allows_new_allocation() {
+        if decision.admits(operation.allocation_class()) {
             tracing::debug!(
                 operation_class = operation.as_str(),
                 reservation_bytes,
@@ -283,3 +302,6 @@ impl Drop for DiskAdmissionReservation {
         self.release_inner();
     }
 }
+
+#[cfg(test)]
+mod tests;
