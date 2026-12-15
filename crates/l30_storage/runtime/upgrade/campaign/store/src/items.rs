@@ -11,6 +11,7 @@ pub(crate) mod nodeless;
 pub(crate) mod receipts;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
@@ -898,173 +899,177 @@ pub async fn finish_item_phase(
         STARTING_RECEIPT_EXACT.contains(&s)
             || STARTING_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p))
     });
-    let stored = sqlx::query_scalar::<_, String>(sql!(
-        "UPDATE runtime_upgrade_items
-         SET phase = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
-                     WHEN last_error = $34 OR starts_with(last_error, $35) THEN $15
-                     WHEN $28 AND (last_error = $36 OR starts_with(last_error, $37)
-                                   OR starts_with(last_error, $40) OR starts_with(last_error, $41)) THEN $42
-                     ELSE $5
-                 END
-                 WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
-                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
-                 THEN $15 ELSE $5 END,
-             started = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
-                     WHEN last_error = $34 OR starts_with(last_error, $35) THEN TRUE
-                     WHEN last_error IS NULL OR starts_with(last_error, $12) THEN $27
-                     WHEN $29 THEN FALSE
-                     WHEN $28 THEN (last_error = $9 OR starts_with(last_error, $10)
-                                    OR last_error = $36 OR starts_with(last_error, $37)
-                                    OR starts_with(last_error, $40) OR starts_with(last_error, $41))
-                     ELSE TRUE
-                 END
-                 WHEN $28 THEN COALESCE(
-                     (last_error IS NOT NULL AND (
-                         last_error = $9
-                         OR starts_with(last_error, $10)
-                         OR last_error = ANY($21)
-                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
-                     ))
-                     OR ($6 IS NOT NULL AND (
-                         $6 = ANY($21)
-                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with($6, p))
-                     )),
-                     FALSE
-                 )
-                 WHEN $29 THEN COALESCE(
-                     $16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
-                         AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14),
-                     FALSE
-                 )
-                 WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN FALSE
-                 WHEN $18 THEN COALESCE(
-                     $6 IS NOT NULL
-                     OR (last_error IS NOT NULL AND (
-                         last_error = $9
-                         OR starts_with(last_error, $10)
-                         OR starts_with(last_error, $12)
-                         OR last_error = ANY($21)
-                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
-                     ))
-                     OR EXISTS (
+    static FINISH_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
+        let eb = "(CASE WHEN starts_with(last_error, $10) THEN substr(last_error, char_length($10) + 1) ELSE last_error END)";
+        sql!(format!(
+            "UPDATE runtime_upgrade_items
+             SET phase = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
+                         WHEN {eb} = $34 OR starts_with({eb}, $35) THEN $15
+                         WHEN $28 AND ({eb} = $36 OR starts_with({eb}, $37)
+                                       OR starts_with({eb}, $40) OR starts_with({eb}, $41)) THEN $42
+                         ELSE $5
+                     END
+                     WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
+                      AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
+                     THEN $15 ELSE $5 END,
+                 started = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
+                         WHEN {eb} = $34 OR starts_with({eb}, $35) THEN TRUE
+                         WHEN last_error IS NULL OR starts_with(last_error, $12) THEN $27
+                         WHEN $29 THEN FALSE
+                         WHEN $28 THEN (last_error = $9 OR starts_with(last_error, $10)
+                                        OR {eb} = $36 OR starts_with({eb}, $37)
+                                        OR starts_with({eb}, $40) OR starts_with({eb}, $41))
+                         ELSE TRUE
+                     END
+                     WHEN $28 THEN COALESCE(
+                         (last_error IS NOT NULL AND (
+                             last_error = $9
+                             OR starts_with(last_error, $10)
+                             OR last_error = ANY($21)
+                             OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
+                         ))
+                         OR ($6 IS NOT NULL AND (
+                             $6 = ANY($21)
+                             OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with($6, p))
+                         )),
+                         FALSE
+                     )
+                     WHEN $29 THEN COALESCE(
+                         $16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
+                             AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14),
+                         FALSE
+                     )
+                     WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN FALSE
+                     WHEN $18 THEN COALESCE(
+                         $6 IS NOT NULL
+                         OR (last_error IS NOT NULL AND (
+                             last_error = $9
+                             OR starts_with(last_error, $10)
+                             OR starts_with(last_error, $12)
+                             OR last_error = ANY($21)
+                             OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
+                         ))
+                         OR EXISTS (
+                             SELECT 1 FROM runtime_upgrade_campaigns c
+                             WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
+                                 SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))),
+                         FALSE
+                     )
+                     ELSE COALESCE(
+                         started
+                         OR $27
+                         OR ($8 > 0 AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12))
+                         OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
+                             AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
+                         OR ($11 IS NOT NULL AND last_error IS NOT NULL
+                             AND (last_error = $9
+                                  OR starts_with(last_error, $10)
+                                  OR last_error = ANY($21)
+                                  OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p)))),
+                         FALSE
+                     )
+                 END,
+                 last_error = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
+                         WHEN last_error IS NULL OR starts_with(last_error, $12) THEN $31
+                         WHEN {eb} = $34 OR starts_with({eb}, $35) THEN NULL
+                         WHEN starts_with({eb}, $40)
+                         THEN left($41 || COALESCE(NULLIF(substr({eb}, char_length($40) + 1), ''), $45), $44)
+                         WHEN starts_with({eb}, $41) THEN {eb}
+                         WHEN $28 AND starts_with({eb}, $38)
+                         THEN COALESCE(NULLIF(substr({eb}, char_length($38) + 1), ''), $32)
+                         WHEN $28 AND starts_with({eb}, $39)
+                         THEN COALESCE(NULLIF(substr({eb}, char_length($39) + 1), ''), $32)
+                         WHEN NOT $28 AND starts_with({eb}, $38)
+                         THEN left($41 || COALESCE(NULLIF(substr({eb}, char_length($38) + 1), ''), $45), $44)
+                         WHEN NOT $28 AND starts_with({eb}, $39)
+                         THEN left($41 || COALESCE(NULLIF(substr({eb}, char_length($39) + 1), ''), $45), $44)
+                         WHEN $33 IS NOT NULL AND ({eb} = $36 OR starts_with({eb}, $37)) THEN $33
+                         WHEN $28 AND $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
+                         ELSE $32
+                     END
+                     WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
+                      AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
+                     WHEN ($23 AND (last_error = ANY($21) OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))))
+                       OR ($24 AND (last_error = ANY($25) OR EXISTS (SELECT 1 FROM unnest($26::text[]) p WHERE starts_with(last_error, p)))) THEN last_error
+                     WHEN $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
+                     WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN $13
+                     WHEN $8 > 0 AND $6 IS NULL AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12) THEN last_error
+                     WHEN last_error IS NOT NULL AND starts_with(last_error, $12) THEN COALESCE($6, $17)
+                     WHEN $18 AND $6 IS NULL AND EXISTS (
                          SELECT 1 FROM runtime_upgrade_campaigns c
                          WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
-                             SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))),
-                     FALSE
-                 )
-                 ELSE COALESCE(
-                     started
-                     OR $27
-                     OR ($8 > 0 AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12))
-                     OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
-                         AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
-                     OR ($11 IS NOT NULL AND last_error IS NOT NULL
-                         AND (last_error = $9
-                              OR starts_with(last_error, $10)
-                              OR last_error = ANY($21)
-                              OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p)))),
-                     FALSE
-                 )
-             END,
-             last_error = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
-                     WHEN last_error IS NULL OR starts_with(last_error, $12) THEN $31
-                     WHEN last_error = $34 OR starts_with(last_error, $35) THEN NULL
-                     WHEN starts_with(last_error, $40)
-                     THEN left($41 || COALESCE(NULLIF(substr(last_error, char_length($40) + 1), ''), $45), $44)
-                     WHEN starts_with(last_error, $41) THEN last_error
-                     WHEN $28 AND starts_with(last_error, $38)
-                     THEN COALESCE(NULLIF(substr(last_error, char_length($38) + 1), ''), $32)
-                     WHEN $28 AND starts_with(last_error, $39)
-                     THEN COALESCE(NULLIF(substr(last_error, char_length($39) + 1), ''), $32)
-                     WHEN NOT $28 AND starts_with(last_error, $38)
-                     THEN left($41 || COALESCE(NULLIF(substr(last_error, char_length($38) + 1), ''), $45), $44)
-                     WHEN NOT $28 AND starts_with(last_error, $39)
-                     THEN left($41 || COALESCE(NULLIF(substr(last_error, char_length($39) + 1), ''), $45), $44)
-                     WHEN $33 IS NOT NULL AND (last_error = $36 OR starts_with(last_error, $37)) THEN $33
-                     WHEN $28 AND $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
-                     ELSE $32
-                 END
-                 WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
-                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
-                 WHEN ($23 AND (last_error = ANY($21) OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))))
-                   OR ($24 AND (last_error = ANY($25) OR EXISTS (SELECT 1 FROM unnest($26::text[]) p WHERE starts_with(last_error, p)))) THEN last_error
-                 WHEN $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
-                 WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN $13
-                 WHEN $8 > 0 AND $6 IS NULL AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12) THEN last_error
-                 WHEN last_error IS NOT NULL AND starts_with(last_error, $12) THEN COALESCE($6, $17)
-                 WHEN $18 AND $6 IS NULL AND EXISTS (
-                     SELECT 1 FROM runtime_upgrade_campaigns c
-                     WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
-                         SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))) THEN $17
-                 ELSE $6 END,
-             attempts = GREATEST(
-                 attempts - CASE
-                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
-                         WHEN last_error = $34 THEN 0
-                         WHEN starts_with(last_error, $35) THEN 1
-                         WHEN starts_with(last_error, $40) OR starts_with(last_error, $38) THEN 0
-                         WHEN $8 > 0 THEN $8
-                         WHEN $43 AND (starts_with(last_error, $37) OR starts_with(last_error, $39) OR starts_with(last_error, $41)) THEN 1
-                         ELSE 0
-                     END
-                     ELSE $8
-                 END,
-                 0
-             ),
-             lease_token = NULL, lease_expires_at = NULL
-         WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 AND phase = $7 AND lease_token = $4
-         RETURNING phase"
-    ))
-    .bind(item.campaign_id)
-    .bind(item.subject_kind.as_str())
-    .bind(item.subject_id)
-    .bind(item.lease_token)
-    .bind(outcome.phase().as_str())
-    .bind(outcome.error())
-    .bind(ItemPhase::InFlight.as_str())
-    .bind(outcome.refunded_attempts())
-    .bind(RUN_STARTED)
-    .bind(STARTED_HOLD_PREFIX)
-    .bind(pm.as_ref().and_then(ItemError::as_deref))
-    .bind(UNSTARTED_PREFIX)
-    .bind(ur.as_ref().and_then(ItemError::as_deref))
-    .bind(CampaignKind::SandboxMemoryDrops.as_str())
-    .bind(ItemPhase::Done.as_str())
-    .bind(sf)
-    .bind(outcome.fallback_error())
-    .bind(matches!(outcome, ItemOutcome::Retry(_)))
-    .bind(CampaignPhase::Canary.as_str())
-    .bind(CampaignPhase::Paused.as_str())
-    .bind(TARGET_RECEIPT_EXACT)
-    .bind(TARGET_RECEIPT_PREFIXES)
-    .bind(preserve_target_receipt)
-    .bind(downgrade_settled_receipt)
-    .bind(NODELESS_RECEIPT_EXACT)
-    .bind(NODELESS_RECEIPT_PREFIXES)
-    .bind(sets_started)
-    .bind(is_failed)
-    .bind(is_skipped)
-    .bind(CampaignKind::SandboxForceRestarts.as_str())
-    .bind(fr.unstarted.as_ref().and_then(ItemError::as_deref))
-    .bind(fr.started.as_ref().and_then(ItemError::as_deref))
-    .bind(fr.target_starting.as_ref().and_then(ItemError::as_deref))
-    .bind(TARGET_START_SETTLED)
-    .bind(TARGET_START_SETTLED_PREFIX)
-    .bind(TARGET_STARTING)
-    .bind(TARGET_STARTING_PREFIX)
-    .bind(TARGET_START_FAILED_PREFIX)
-    .bind(TARGET_START_FAILED_RECOVERY_PREFIX)
-    .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
-    .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
-    .bind(ItemPhase::Pending.as_str())
-    .bind(is_retry_or_failed)
-    .bind(ItemError::MAX_CHARS as i32)
-    .bind("failed")
-    .fetch_optional(executor.into_sqlx())
-    .await?;
+                             SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))) THEN $17
+                     ELSE $6 END,
+                 attempts = GREATEST(
+                     attempts - CASE
+                         WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $30) THEN CASE
+                             WHEN {eb} = $34 THEN 0
+                             WHEN starts_with({eb}, $35) THEN 1
+                             WHEN starts_with({eb}, $40) OR starts_with({eb}, $38) THEN 0
+                             WHEN $8 > 0 THEN $8
+                             WHEN $43 AND (starts_with({eb}, $37) OR starts_with({eb}, $39) OR starts_with({eb}, $41)) THEN 1
+                             ELSE 0
+                         END
+                         ELSE $8
+                     END,
+                     0
+                 ),
+                 lease_token = NULL, lease_expires_at = NULL
+             WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 AND phase = $7 AND lease_token = $4
+             RETURNING phase"
+        ))
+    });
+    let stored = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(FINISH_ITEM_SQL.as_str()))
+        .bind(item.campaign_id)
+        .bind(item.subject_kind.as_str())
+        .bind(item.subject_id)
+        .bind(item.lease_token)
+        .bind(outcome.phase().as_str())
+        .bind(outcome.error())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(outcome.refunded_attempts())
+        .bind(RUN_STARTED)
+        .bind(STARTED_HOLD_PREFIX)
+        .bind(pm.as_ref().and_then(ItemError::as_deref))
+        .bind(UNSTARTED_PREFIX)
+        .bind(ur.as_ref().and_then(ItemError::as_deref))
+        .bind(CampaignKind::SandboxMemoryDrops.as_str())
+        .bind(ItemPhase::Done.as_str())
+        .bind(sf)
+        .bind(outcome.fallback_error())
+        .bind(matches!(outcome, ItemOutcome::Retry(_)))
+        .bind(CampaignPhase::Canary.as_str())
+        .bind(CampaignPhase::Paused.as_str())
+        .bind(TARGET_RECEIPT_EXACT)
+        .bind(TARGET_RECEIPT_PREFIXES)
+        .bind(preserve_target_receipt)
+        .bind(downgrade_settled_receipt)
+        .bind(NODELESS_RECEIPT_EXACT)
+        .bind(NODELESS_RECEIPT_PREFIXES)
+        .bind(sets_started)
+        .bind(is_failed)
+        .bind(is_skipped)
+        .bind(CampaignKind::SandboxForceRestarts.as_str())
+        .bind(fr.unstarted.as_ref().and_then(ItemError::as_deref))
+        .bind(fr.started.as_ref().and_then(ItemError::as_deref))
+        .bind(fr.target_starting.as_ref().and_then(ItemError::as_deref))
+        .bind(TARGET_START_SETTLED)
+        .bind(TARGET_START_SETTLED_PREFIX)
+        .bind(TARGET_STARTING)
+        .bind(TARGET_STARTING_PREFIX)
+        .bind(TARGET_START_FAILED_PREFIX)
+        .bind(TARGET_START_FAILED_RECOVERY_PREFIX)
+        .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
+        .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
+        .bind(ItemPhase::Pending.as_str())
+        .bind(is_retry_or_failed)
+        .bind(ItemError::MAX_CHARS as i32)
+        .bind("failed")
+        .fetch_optional(executor.into_sqlx())
+        .await?;
     Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))
 }
 
@@ -1092,95 +1097,99 @@ pub async fn redrive_expired(
     let unstarted_expired = ItemError::new(format!("{UNSTARTED_PREFIX}{LEASE_EXPIRED}"));
     let target_starting_expired =
         ItemError::new(format!("{TARGET_STARTING_PREFIX}{LEASE_EXPIRED}"));
-    let phases = sqlx::query_scalar::<_, String>(sql!(
-        "UPDATE runtime_upgrade_items
-         SET phase = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
-                     WHEN last_error = $17 OR starts_with(last_error, $18) THEN $11
-                     WHEN last_error = $19 OR starts_with(last_error, $20)
-                       OR starts_with(last_error, $24) OR starts_with(last_error, $25) THEN $4
-                     WHEN starts_with(last_error, $22) OR starts_with(last_error, $23) THEN $3
-                     WHEN attempts >= $2 THEN $3
-                     ELSE $4
-                 END
-                 WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
-                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN $11
-                 WHEN attempts >= $2 THEN $3 ELSE $4 END,
-             last_error = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
-                     WHEN last_error IS NULL OR starts_with(last_error, $15) THEN $16
-                     WHEN last_error = $17 OR starts_with(last_error, $18) THEN NULL
-                     WHEN last_error = $19 OR starts_with(last_error, $20) THEN $21
-                     WHEN starts_with(last_error, $24)
-                     THEN left($25 || COALESCE(NULLIF(substr(last_error, char_length($24) + 1), ''), $5), $26)
-                     WHEN starts_with(last_error, $25) THEN last_error
-                     WHEN starts_with(last_error, $22)
-                     THEN COALESCE(NULLIF(substr(last_error, char_length($22) + 1), ''), $5)
-                     WHEN starts_with(last_error, $23)
-                     THEN COALESCE(NULLIF(substr(last_error, char_length($23) + 1), ''), $5)
-                     ELSE $5
-                 END
-                 WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
-                  AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN NULL
-                 WHEN last_error = ANY($12)
-                   OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p)) THEN last_error
-                 WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
-             started = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
-                     WHEN last_error IS NULL OR starts_with(last_error, $15) THEN FALSE
-                     WHEN last_error = $17 OR starts_with(last_error, $18)
-                       OR last_error = $19 OR starts_with(last_error, $20)
-                       OR starts_with(last_error, $24) OR starts_with(last_error, $25) THEN TRUE
-                     WHEN starts_with(last_error, $22) OR starts_with(last_error, $23) OR attempts >= $2 THEN FALSE
-                     ELSE TRUE
-                 END
-                 WHEN attempts >= $2
-                  AND NOT (last_error IS NOT NULL AND (
-                      last_error = $7
-                      OR starts_with(last_error, $8)
-                      OR last_error = ANY($12)
-                      OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p))
-                  )) THEN FALSE
-                 ELSE TRUE END,
-             attempts = CASE
-                 WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
-                  AND (starts_with(last_error, $18) OR starts_with(last_error, $20)
-                       OR starts_with(last_error, $23) OR starts_with(last_error, $25))
-                 THEN GREATEST(attempts - 1, 0)
-                 ELSE attempts
-             END,
-             lease_token = NULL, lease_expires_at = NULL
-         WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
-         RETURNING phase"
-    ))
-    .bind(campaign_id)
-    .bind(i64::try_from(max_attempts).unwrap_or(i64::MAX))
-    .bind(ItemPhase::Failed.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .bind(LEASE_EXPIRED)
-    .bind(ItemPhase::InFlight.as_str())
-    .bind(RUN_STARTED)
-    .bind(STARTED_HOLD_PREFIX)
-    .bind(pme.as_deref())
-    .bind(CampaignKind::SandboxMemoryDrops.as_str())
-    .bind(ItemPhase::Done.as_str())
-    .bind(TARGET_RECEIPT_EXACT)
-    .bind(TARGET_RECEIPT_PREFIXES)
-    .bind(CampaignKind::SandboxForceRestarts.as_str())
-    .bind(UNSTARTED_PREFIX)
-    .bind(unstarted_expired.as_deref())
-    .bind(TARGET_START_SETTLED)
-    .bind(TARGET_START_SETTLED_PREFIX)
-    .bind(TARGET_STARTING)
-    .bind(TARGET_STARTING_PREFIX)
-    .bind(target_starting_expired.as_deref())
-    .bind(TARGET_START_FAILED_PREFIX)
-    .bind(TARGET_START_FAILED_RECOVERY_PREFIX)
-    .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
-    .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
-    .bind(ItemError::MAX_CHARS as i32)
-    .fetch_all(executor.into_sqlx())
-    .await?;
+    static REDRIVE_EXPIRED_SQL: LazyLock<String> = LazyLock::new(|| {
+        let eb = "(CASE WHEN starts_with(last_error, $8) THEN substr(last_error, char_length($8) + 1) ELSE last_error END)";
+        sql!(format!(
+            "UPDATE runtime_upgrade_items
+             SET phase = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
+                         WHEN {eb} = $17 OR starts_with({eb}, $18) THEN $11
+                         WHEN {eb} = $19 OR starts_with({eb}, $20)
+                           OR starts_with({eb}, $24) OR starts_with({eb}, $25) THEN $4
+                         WHEN starts_with({eb}, $22) OR starts_with({eb}, $23) THEN $3
+                         WHEN attempts >= $2 THEN $3
+                         ELSE $4
+                     END
+                     WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
+                      AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN $11
+                     WHEN attempts >= $2 THEN $3 ELSE $4 END,
+                 last_error = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
+                         WHEN last_error IS NULL OR starts_with(last_error, $15) THEN $16
+                         WHEN {eb} = $17 OR starts_with({eb}, $18) THEN NULL
+                         WHEN {eb} = $19 OR starts_with({eb}, $20) THEN $21
+                         WHEN starts_with({eb}, $24)
+                         THEN left($25 || COALESCE(NULLIF(substr({eb}, char_length($24) + 1), ''), $5), $26)
+                         WHEN starts_with({eb}, $25) THEN {eb}
+                         WHEN starts_with({eb}, $22)
+                         THEN COALESCE(NULLIF(substr({eb}, char_length($22) + 1), ''), $5)
+                         WHEN starts_with({eb}, $23)
+                         THEN COALESCE(NULLIF(substr({eb}, char_length($23) + 1), ''), $5)
+                         ELSE $5
+                     END
+                     WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
+                      AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN NULL
+                     WHEN last_error = ANY($12)
+                       OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p)) THEN last_error
+                     WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
+                 started = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN CASE
+                         WHEN last_error IS NULL OR starts_with(last_error, $15) THEN FALSE
+                         WHEN {eb} = $17 OR starts_with({eb}, $18)
+                           OR {eb} = $19 OR starts_with({eb}, $20)
+                           OR starts_with({eb}, $24) OR starts_with({eb}, $25) THEN TRUE
+                         WHEN starts_with({eb}, $22) OR starts_with({eb}, $23) OR attempts >= $2 THEN FALSE
+                         ELSE TRUE
+                     END
+                     WHEN attempts >= $2
+                      AND NOT (last_error IS NOT NULL AND (
+                          last_error = $7
+                          OR starts_with(last_error, $8)
+                          OR last_error = ANY($12)
+                          OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p))
+                      )) THEN FALSE
+                     ELSE TRUE END,
+                 attempts = CASE
+                     WHEN EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14)
+                      AND (starts_with({eb}, $18) OR starts_with({eb}, $20)
+                           OR starts_with({eb}, $23) OR starts_with({eb}, $25))
+                     THEN GREATEST(attempts - 1, 0)
+                     ELSE attempts
+                 END,
+                 lease_token = NULL, lease_expires_at = NULL
+             WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
+             RETURNING phase"
+        ))
+    });
+    let phases = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(REDRIVE_EXPIRED_SQL.as_str()))
+        .bind(campaign_id)
+        .bind(i64::try_from(max_attempts).unwrap_or(i64::MAX))
+        .bind(ItemPhase::Failed.as_str())
+        .bind(ItemPhase::Pending.as_str())
+        .bind(LEASE_EXPIRED)
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(RUN_STARTED)
+        .bind(STARTED_HOLD_PREFIX)
+        .bind(pme.as_deref())
+        .bind(CampaignKind::SandboxMemoryDrops.as_str())
+        .bind(ItemPhase::Done.as_str())
+        .bind(TARGET_RECEIPT_EXACT)
+        .bind(TARGET_RECEIPT_PREFIXES)
+        .bind(CampaignKind::SandboxForceRestarts.as_str())
+        .bind(UNSTARTED_PREFIX)
+        .bind(unstarted_expired.as_deref())
+        .bind(TARGET_START_SETTLED)
+        .bind(TARGET_START_SETTLED_PREFIX)
+        .bind(TARGET_STARTING)
+        .bind(TARGET_STARTING_PREFIX)
+        .bind(target_starting_expired.as_deref())
+        .bind(TARGET_START_FAILED_PREFIX)
+        .bind(TARGET_START_FAILED_RECOVERY_PREFIX)
+        .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
+        .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
+        .bind(ItemError::MAX_CHARS as i32)
+        .fetch_all(executor.into_sqlx())
+        .await?;
     let count = |p: ItemPhase| phases.iter().filter(|s| s.as_str() == p.as_str()).count() as u64;
     Ok(RedriveReport {
         requeued: count(ItemPhase::Pending),
@@ -1202,67 +1211,73 @@ pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u
         ItemError::new(format!("{TARGET_START_SETTLED_PREFIX}{LEASE_EXPIRED}"));
     let target_starting_expired =
         ItemError::new(format!("{TARGET_STARTING_PREFIX}{LEASE_EXPIRED}"));
-    Ok(sqlx::query(sql!(
-        "UPDATE runtime_upgrade_items
-         SET phase = $2,
-             last_error = CASE
-                 WHEN EXISTS (
-                     SELECT 1
-                     FROM runtime_upgrade_campaigns
-                     WHERE id = runtime_upgrade_items.campaign_id
-                       AND kind = $10
-                 ) THEN CASE
-                     WHEN last_error IS NULL OR starts_with(last_error, $11) THEN $12
-                     WHEN last_error = $13 OR starts_with(last_error, $14) THEN $15
-                     WHEN last_error = $16 OR starts_with(last_error, $17) THEN $18
-                     WHEN starts_with(last_error, $19)
-                     THEN left($20 || COALESCE(NULLIF(substr(last_error, char_length($19) + 1), ''), $3), $21)
-                     WHEN starts_with(last_error, $20) THEN last_error
-                     ELSE $3
-                 END
-                 WHEN last_error = ANY($8)
-                   OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(last_error, p)) THEN last_error
-                 WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
-             started = CASE
-                 WHEN EXISTS (
-                     SELECT 1
-                     FROM runtime_upgrade_campaigns
-                     WHERE id = runtime_upgrade_items.campaign_id
-                       AND kind = $10
-                 ) AND (last_error IS NULL OR starts_with(last_error, $11)) THEN FALSE
-                 ELSE TRUE
-             END,
-             lease_token = NULL,
-             lease_expires_at = NULL
-         WHERE phase = $1
-           AND lease_expires_at <= clock_timestamp()
-           AND campaign_id IN (
-               SELECT id
-               FROM runtime_upgrade_campaigns
-               WHERE phase = $4)"
-    ))
-    .bind(ItemPhase::InFlight.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .bind(LEASE_EXPIRED)
-    .bind(CampaignPhase::Aborted.as_str())
-    .bind(RUN_STARTED)
-    .bind(STARTED_HOLD_PREFIX)
-    .bind(partial_move_expired.as_deref())
-    .bind(TARGET_RECEIPT_EXACT)
-    .bind(TARGET_RECEIPT_PREFIXES)
-    .bind(CampaignKind::SandboxForceRestarts.as_str())
-    .bind(UNSTARTED_PREFIX)
-    .bind(unstarted_expired.as_deref())
-    .bind(TARGET_START_SETTLED)
-    .bind(TARGET_START_SETTLED_PREFIX)
-    .bind(target_started_expired.as_deref())
-    .bind(TARGET_STARTING)
-    .bind(TARGET_STARTING_PREFIX)
-    .bind(target_starting_expired.as_deref())
-    .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
-    .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
-    .bind(ItemError::MAX_CHARS as i32)
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected())
+    static RELEASE_LAPSED_SQL: LazyLock<String> = LazyLock::new(|| {
+        let eb = "(CASE WHEN starts_with(last_error, $6) THEN substr(last_error, char_length($6) + 1) ELSE last_error END)";
+        sql!(format!(
+            "UPDATE runtime_upgrade_items
+             SET phase = $2,
+                 last_error = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM runtime_upgrade_campaigns
+                         WHERE id = runtime_upgrade_items.campaign_id
+                           AND kind = $10
+                     ) THEN CASE
+                         WHEN last_error IS NULL OR starts_with(last_error, $11) THEN $12
+                         WHEN {eb} = $13 OR starts_with({eb}, $14) THEN $15
+                         WHEN {eb} = $16 OR starts_with({eb}, $17) THEN $18
+                         WHEN starts_with({eb}, $19)
+                         THEN left($20 || COALESCE(NULLIF(substr({eb}, char_length($19) + 1), ''), $3), $21)
+                         WHEN starts_with({eb}, $20) THEN {eb}
+                         ELSE $3
+                     END
+                     WHEN last_error = ANY($8)
+                       OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(last_error, p)) THEN last_error
+                     WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
+                 started = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM runtime_upgrade_campaigns
+                         WHERE id = runtime_upgrade_items.campaign_id
+                           AND kind = $10
+                     ) AND (last_error IS NULL OR starts_with(last_error, $11)) THEN FALSE
+                     ELSE TRUE
+                 END,
+                 lease_token = NULL,
+                 lease_expires_at = NULL
+             WHERE phase = $1
+               AND lease_expires_at <= clock_timestamp()
+               AND campaign_id IN (
+                   SELECT id
+                   FROM runtime_upgrade_campaigns
+                   WHERE phase = $4)"
+        ))
+    });
+    Ok(
+        sqlx::query(sqlx::AssertSqlSafe(RELEASE_LAPSED_SQL.as_str()))
+            .bind(ItemPhase::InFlight.as_str())
+            .bind(ItemPhase::Pending.as_str())
+            .bind(LEASE_EXPIRED)
+            .bind(CampaignPhase::Aborted.as_str())
+            .bind(RUN_STARTED)
+            .bind(STARTED_HOLD_PREFIX)
+            .bind(partial_move_expired.as_deref())
+            .bind(TARGET_RECEIPT_EXACT)
+            .bind(TARGET_RECEIPT_PREFIXES)
+            .bind(CampaignKind::SandboxForceRestarts.as_str())
+            .bind(UNSTARTED_PREFIX)
+            .bind(unstarted_expired.as_deref())
+            .bind(TARGET_START_SETTLED)
+            .bind(TARGET_START_SETTLED_PREFIX)
+            .bind(target_started_expired.as_deref())
+            .bind(TARGET_STARTING)
+            .bind(TARGET_STARTING_PREFIX)
+            .bind(target_starting_expired.as_deref())
+            .bind(TARGET_START_FAILED_CLEANUP_PREFIX)
+            .bind(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
+            .bind(ItemError::MAX_CHARS as i32)
+            .execute(executor.into_sqlx())
+            .await?
+            .rows_affected(),
+    )
 }

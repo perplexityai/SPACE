@@ -861,11 +861,12 @@ pub async fn pending_target_start_failure(
     let row = read_leased_last_error(executor, item).await?;
     Ok(row.map(|last_error| {
         last_error.as_deref().and_then(|error| {
-            let is_pending_failure = error.starts_with(TARGET_START_FAILED_CLEANUP_PREFIX)
-                || error.starts_with(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
-                || error.starts_with(TARGET_START_FAILED_PREFIX)
-                || error.starts_with(TARGET_START_FAILED_RECOVERY_PREFIX);
-            is_pending_failure.then(|| strip_force_restart_prefixes(error, "failed").to_owned())
+            let body = error.strip_prefix(STARTED_HOLD_PREFIX).unwrap_or(error);
+            let is_pending_failure = body.starts_with(TARGET_START_FAILED_CLEANUP_PREFIX)
+                || body.starts_with(TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX)
+                || body.starts_with(TARGET_START_FAILED_PREFIX)
+                || body.starts_with(TARGET_START_FAILED_RECOVERY_PREFIX);
+            is_pending_failure.then(|| strip_force_restart_prefixes(body, "failed").to_owned())
         })
     }))
 }

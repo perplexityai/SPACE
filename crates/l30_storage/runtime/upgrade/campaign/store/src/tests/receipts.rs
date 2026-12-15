@@ -65,6 +65,7 @@ enum FrStep {
     MarkStarted,
     MarkFailedCleanupPending(&'static str),
     MarkFailed(&'static str),
+    SetRaw(&'static str),
 }
 
 async fn apply_step(
@@ -94,11 +95,13 @@ async fn apply_step(
                 "{name}"
             )
         }
-        MarkFailed(m) => {
-            assert!(
-                mark_leased_target_start_failed(pg, item, m).await?,
-                "{name}"
-            )
+        MarkFailed(m) => assert!(
+            mark_leased_target_start_failed(pg, item, m).await?,
+            "{name}"
+        ),
+        SetRaw(e) => {
+            sqlx::query("UPDATE runtime_upgrade_items SET started = TRUE, last_error = $3 WHERE campaign_id = $1 AND subject_id = $2")
+                .bind(item.campaign_id).bind(item.subject_id).bind(e).execute(pool).await?;
         }
     }
     Ok(())
@@ -195,151 +198,26 @@ async fn force_restart_finish_transitions_matrix() -> TestResult {
         Option<String>,
         i64,
     );
+    #[rustfmt::skip]
     let cases: Vec<FinishCase<'_>> = vec![
-        (
-            "unstarted_retry",
-            &[],
-            Retry(e("busy")),
-            "pending",
-            false,
-            Some(u("busy")),
-            1,
-        ),
-        (
-            "unstarted_release",
-            &[],
-            Release(e("hold")),
-            "pending",
-            false,
-            Some(u("hold")),
-            0,
-        ),
-        (
-            "unstarted_failed",
-            &[],
-            Failed(e("bad")),
-            "failed",
-            false,
-            Some(u("bad")),
-            1,
-        ),
-        (
-            "unstarted_skipped",
-            &[],
-            Skipped(e("gone")),
-            "skipped",
-            false,
-            Some("gone".to_string()),
-            1,
-        ),
-        (
-            "unstarted_forged_prefix_sanitized",
-            &[],
-            Retry(e(crate::items::TARGET_START_SETTLED)),
-            "pending",
-            false,
-            Some(u("retry")),
-            1,
-        ),
-        (
-            "started_retry",
-            &[MarkRunStarted],
-            Retry(e("rpc")),
-            "pending",
-            true,
-            Some("rpc".to_string()),
-            1,
-        ),
-        (
-            "started_failed_keeps_hold_prefix",
-            &[MarkRunStarted],
-            Failed(e("boom")),
-            "failed",
-            true,
-            Some(h("boom")),
-            1,
-        ),
-        (
-            "starting_retry",
-            &[MarkRunStarted, MarkStarting],
-            Retry(e("wait")),
-            "pending",
-            true,
-            Some(st("wait")),
-            1,
-        ),
-        (
-            "starting_failed_holds_pending",
-            &[MarkRunStarted, MarkStarting],
-            Failed(e("stuck")),
-            "pending",
-            true,
-            Some(st("stuck")),
-            1,
-        ),
-        (
-            "starting_cleared_then_failed",
-            &[MarkRunStarted, MarkStarting, ClearStarting],
-            Failed(e("real fail")),
-            "failed",
-            true,
-            Some(h("real fail")),
-            1,
-        ),
-        (
-            "settled_retry_promotes_done",
-            &[MarkRunStarted, MarkStarted],
-            Retry(e("err")),
-            "done",
-            true,
-            None,
-            1,
-        ),
-        (
-            "settled_failed_promotes_done",
-            &[MarkRunStarted, MarkStarted],
-            Failed(e("err")),
-            "done",
-            true,
-            None,
-            1,
-        ),
-        (
-            "cleanup_pending_retry_keeps_recovery_prefix",
-            &[MarkRunStarted, MarkFailedCleanupPending("e")],
-            Retry(e("r")),
-            "pending",
-            true,
-            Some(rc("e")),
-            1,
-        ),
-        (
-            "cleanup_pending_failed_holds_pending",
-            &[MarkRunStarted, MarkFailedCleanupPending("e")],
-            Failed(e("f")),
-            "pending",
-            true,
-            Some(rc("e")),
-            1,
-        ),
-        (
-            "target_start_failed_retry_promotes_to_recovery_cleanup",
-            &[MarkRunStarted, MarkFailed("e")],
-            Retry(e("r")),
-            "pending",
-            true,
-            Some(rc("e")),
-            1,
-        ),
-        (
-            "target_start_failed_failed_unwraps_error",
-            &[MarkRunStarted, MarkFailed("e")],
-            Failed(e("f")),
-            "failed",
-            false,
-            Some("e".to_string()),
-            1,
-        ),
+        ("unstarted_retry", &[], Retry(e("busy")), "pending", false, Some(u("busy")), 1),
+        ("unstarted_release", &[], Release(e("hold")), "pending", false, Some(u("hold")), 0),
+        ("unstarted_failed", &[], Failed(e("bad")), "failed", false, Some(u("bad")), 1),
+        ("unstarted_skipped", &[], Skipped(e("gone")), "skipped", false, Some("gone".to_string()), 1),
+        ("unstarted_forged_prefix_sanitized", &[], Retry(e(crate::items::TARGET_START_SETTLED)), "pending", false, Some(u("retry")), 1),
+        ("started_retry", &[MarkRunStarted], Retry(e("rpc")), "pending", true, Some("rpc".to_string()), 1),
+        ("started_failed_keeps_hold_prefix", &[MarkRunStarted], Failed(e("boom")), "failed", true, Some(h("boom")), 1),
+        ("starting_retry", &[MarkRunStarted, MarkStarting], Retry(e("wait")), "pending", true, Some(st("wait")), 1),
+        ("starting_failed_holds_pending", &[MarkRunStarted, MarkStarting], Failed(e("stuck")), "pending", true, Some(st("stuck")), 1),
+        ("starting_cleared_then_failed", &[MarkRunStarted, MarkStarting, ClearStarting], Failed(e("real fail")), "failed", true, Some(h("real fail")), 1),
+        ("settled_retry_promotes_done", &[MarkRunStarted, MarkStarted], Retry(e("err")), "done", true, None, 1),
+        ("settled_failed_promotes_done", &[MarkRunStarted, MarkStarted], Failed(e("err")), "done", true, None, 1),
+        ("cleanup_pending_retry_keeps_recovery_prefix", &[MarkRunStarted, MarkFailedCleanupPending("e")], Retry(e("r")), "pending", true, Some(rc("e")), 1),
+        ("cleanup_pending_failed_holds_pending", &[MarkRunStarted, MarkFailedCleanupPending("e")], Failed(e("f")), "pending", true, Some(rc("e")), 1),
+        ("target_start_failed_retry_promotes_to_recovery_cleanup", &[MarkRunStarted, MarkFailed("e")], Retry(e("r")), "pending", true, Some(rc("e")), 1),
+        ("target_start_failed_failed_unwraps_error", &[MarkRunStarted, MarkFailed("e")], Failed(e("f")), "failed", false, Some("e".to_string()), 1),
+        ("wrapped_starting_failed_holds_pending", &[SetRaw("after partial move: while starting on target: poll")], Failed(e("f")), "pending", true, Some(st("f")), 0),
+        ("wrapped_settled_retry_promotes_done", &[SetRaw("after partial move: after target start settled")], Retry(e("r")), "done", true, None, 1),
     ];
 
     for (name, steps, outcome, want_phase, want_started, want_err, want_attempts) in cases {
@@ -441,6 +319,24 @@ async fn force_restart_redrive_and_aborted_release_matrix() -> TestResult {
             Some("start err".to_string()),
             rr(0, 1, 0),
         ),
+        (
+            "wrapped_starting_holds_pending_at_budget",
+            &[SetRaw("after partial move: while starting on target: poll")],
+            1,
+            "pending",
+            true,
+            Some(st(LEASE_EXPIRED_MSG)),
+            rr(1, 0, 0),
+        ),
+        (
+            "wrapped_settled_promotes_done_at_budget",
+            &[SetRaw("after partial move: after target start settled: ok")],
+            1,
+            "done",
+            true,
+            None,
+            rr(0, 0, 1),
+        ),
     ];
 
     for (name, steps, max_att, want_phase, want_started, want_err, want_report) in cases {
@@ -477,6 +373,12 @@ async fn force_restart_redrive_and_aborted_release_matrix() -> TestResult {
             &[MarkRunStarted, MarkFailedCleanupPending("e")][..],
             true,
             rc("e"),
+        ),
+        (
+            "abort_wrapped_starting",
+            &[SetRaw("after partial move: while starting on target: poll")][..],
+            true,
+            st(LEASE_EXPIRED_MSG),
         ),
     ] {
         let (pg, c, s, item) = seed(&db, CampaignKind::SandboxForceRestarts).await?;
