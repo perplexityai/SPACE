@@ -26,6 +26,15 @@ fn an_at_rest_session_route_round_trips_its_sandbox_and_state() {
             unrestorable: true,
         })
     );
+    // A reader that knows only the at-rest mark sees none on it, and keeps
+    // waiting as it always did rather than offering a wake.
+    assert_ne!(
+        unrestorable
+            .metadata()
+            .get(SANDBOX_SERVICE_ROUTE_ERROR_METADATA)
+            .and_then(|value| value.to_str().ok()),
+        Some(SESSION_ROUTE_AT_REST)
+    );
     assert_eq!(
         session_route_at_rest(&Status::failed_precondition("no node")),
         None

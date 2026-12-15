@@ -8,7 +8,7 @@ use tonic::{Code, Status};
 const SESSION_ROUTE_AT_REST: &str = "session_route_at_rest";
 const SANDBOX_ID_METADATA: &str = "space-sandbox-id";
 const SESSION_ROUTE_NOT_READY_REASON_METADATA: &str = "space-session-route-not-ready-reason";
-const SESSION_ROUTE_UNRESTORABLE_METADATA: &str = "space-session-route-unrestorable";
+const SESSION_ROUTE_UNRESTORABLE: &str = "session_route_unrestorable";
 
 /// Why a session route is not ready yet, from the resolver's own checks: a
 /// closed vocabulary, so the reason can travel to the client without the
@@ -132,12 +132,14 @@ pub fn mark_session_route_at_rest(
 /// [`mark_session_route_at_rest`] for a `restoring` sandbox no restore can
 /// ever succeed for: it has no source to restore from. The answer must not
 /// offer a wake, which would only start another restore with nothing to
-/// restore.
+/// restore. It carries its own route error rather than the at-rest one, so
+/// a reader that predates it sees an unmarked FAILED_PRECONDITION and keeps
+/// waiting, as it always did, instead of offering that wake.
 pub fn mark_session_route_unrestorable(status: Status, sandbox_id: SandboxId) -> Status {
     let mut status = mark_session_route_at_rest(status, sandbox_id, SandboxLifecycle::Restoring);
     status.metadata_mut().insert(
-        SESSION_ROUTE_UNRESTORABLE_METADATA,
-        MetadataValue::from_static("true"),
+        SANDBOX_SERVICE_ROUTE_ERROR_METADATA,
+        MetadataValue::from_static(SESSION_ROUTE_UNRESTORABLE),
     );
     status
 }
@@ -153,14 +155,14 @@ pub struct SessionRouteAtRest {
     pub unrestorable: bool,
 }
 
-/// The at-rest mark on `status`, or `None` when it has none.
+/// The at-rest mark on `status`, either kind, or `None` when it has none.
 pub fn session_route_at_rest(status: &Status) -> Option<SessionRouteAtRest> {
     let metadata = status.metadata();
-    let marked = status.code() == Code::FailedPrecondition
-        && metadata
-            .get(SANDBOX_SERVICE_ROUTE_ERROR_METADATA)
-            .and_then(|value| value.to_str().ok())
-            == Some(SESSION_ROUTE_AT_REST);
+    let mark = metadata
+        .get(SANDBOX_SERVICE_ROUTE_ERROR_METADATA)
+        .and_then(|value| value.to_str().ok())
+        .filter(|mark| [SESSION_ROUTE_AT_REST, SESSION_ROUTE_UNRESTORABLE].contains(mark));
+    let marked = status.code() == Code::FailedPrecondition && mark.is_some();
     marked.then(|| SessionRouteAtRest {
         sandbox_id: metadata
             .get(SANDBOX_ID_METADATA)
@@ -170,10 +172,7 @@ pub fn session_route_at_rest(status: &Status) -> Option<SessionRouteAtRest> {
             .get(SANDBOX_STATE_METADATA)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok()),
-        unrestorable: metadata
-            .get(SESSION_ROUTE_UNRESTORABLE_METADATA)
-            .and_then(|value| value.to_str().ok())
-            == Some("true"),
+        unrestorable: mark == Some(SESSION_ROUTE_UNRESTORABLE),
     })
 }
 
