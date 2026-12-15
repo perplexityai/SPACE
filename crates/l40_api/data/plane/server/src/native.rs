@@ -292,15 +292,17 @@ pub(super) fn native_service_port_ingress_open_error(
 }
 
 /// The proxy's answer when the session's service ingress could not be opened.
-/// It keeps the classification the ECW proxy gives the same open failure, so a
-/// guest app that isn't listening on the port, as right after a wake, counts
-/// as sandbox traffic rather than a node fault.
+/// Only a guest that refused the connection, as when its app isn't listening
+/// right after a wake, counts as sandbox traffic, as it does for ECW. Every
+/// other open failure (the backend channel, a node without the RPC, a node
+/// transport error) happened on the platform side and keeps the node
+/// attribution. The client sees the same 502 either way.
 pub(super) fn native_proxy_ingress_open_error(
     attached: &AttachedSession,
     error: ServicePortIngressOpenError,
 ) -> ProxyError {
     let ServicePortIngressOpenError {
-        error,
+        error: _,
         reason,
         transport_status,
     } = error;
@@ -311,12 +313,18 @@ pub(super) fn native_proxy_ingress_open_error(
         http_status = StatusCode::BAD_GATEWAY.as_u16(),
         grpc_code = ?transport_status.as_ref().map(tonic::Status::code),
         %reason,
-        origin = error.origin.as_str(),
-        "native port session could not reach the sandbox service",
+        "failed to open native port session service ingress",
     );
-    ProxyError::ServiceUnreachable {
-        origin: error.origin,
-        kind: error.kind,
+    match reason {
+        ServicePortIngressOpenReason::GuestConnectionRefused => {
+            ProxyError::SandboxServiceUnreachable
+        }
+        ServicePortIngressOpenReason::Ok
+        | ServicePortIngressOpenReason::MissingRouteToken
+        | ServicePortIngressOpenReason::Unsupported
+        | ServicePortIngressOpenReason::OpenError => {
+            ProxyError::Upstream("session service is not reachable")
+        }
     }
 }
 
@@ -771,7 +779,7 @@ pub(super) async fn proxy_session(
                     %error,
                     "failed to open native service ingress HTTP connection",
                 );
-                ProxyError::sandbox_service_unreachable()
+                ProxyError::SandboxServiceUnreachable
             })?;
     let connection_tasks = state.upgrade_tasks.clone();
     connection_tasks.spawn(async move {
@@ -789,7 +797,7 @@ pub(super) async fn proxy_session(
             %error,
             "failed to proxy public port session request",
         );
-        ProxyError::sandbox_service_unreachable()
+        ProxyError::SandboxServiceUnreachable
     })?;
     let upstream_upgrade =
         if downstream_upgrade.is_some() && response.status() == StatusCode::SWITCHING_PROTOCOLS {

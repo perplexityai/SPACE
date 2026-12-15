@@ -1870,49 +1870,61 @@ fn ecw_sandbox_service_transport_errors_are_sandbox_traffic() {
     assert!(!ecw_error_can_use_runtime_access_decision(&error));
 }
 
-/// A Native port session whose guest app is not listening answers the same
-/// 502 as before, but its response metric names sandbox traffic, as ECW's
-/// does, rather than blaming the node.
+/// A Native port session whose guest app is not listening counts as sandbox
+/// traffic, as ECW's does. An ingress open that failed on the platform side
+/// (the backend channel, or a node that does not support the RPC) keeps the
+/// node attribution. Every case answers the same retryable 502.
 #[tokio::test]
-async fn native_port_proxy_guest_refusal_is_sandbox_traffic() {
+async fn native_port_proxy_blames_the_sandbox_only_for_a_guest_refusal() {
     let session_id = DataPlaneSessionId::new_for_kind(SessionKind::Port);
     let mut attached = attached_session(session_id, 1);
     attached.target_port = Some(8080);
-    let refused = crate::native::native_proxy_ingress_open_error(
-        &attached,
-        ServicePortIngressOpenError {
-            error: EcwProxyError::sandbox_service_unreachable(),
-            reason: ServicePortIngressOpenReason::GuestConnectionRefused,
-            transport_status: Some(pplx_space_common_grpc::GuestServiceUnavailable.into_status()),
-        },
-    );
+    let open_error = |reason, transport_status| {
+        crate::native::native_proxy_ingress_open_error(
+            &attached,
+            ServicePortIngressOpenError {
+                error: EcwProxyError::sandbox_service_unreachable(),
+                reason,
+                transport_status,
+            },
+        )
+    };
     let cases = [
-        ("guest refused the ingress open", refused),
+        (
+            "guest refused the ingress open",
+            open_error(
+                ServicePortIngressOpenReason::GuestConnectionRefused,
+                Some(pplx_space_common_grpc::GuestServiceUnavailable.into_status()),
+            ),
+            true,
+        ),
         (
             "proxied request failed",
-            ProxyError::sandbox_service_unreachable(),
+            ProxyError::SandboxServiceUnreachable,
+            true,
+        ),
+        (
+            "backend channel could not be acquired",
+            open_error(ServicePortIngressOpenReason::OpenError, None),
+            false,
+        ),
+        (
+            "node does not support the ingress RPC",
+            open_error(
+                ServicePortIngressOpenReason::Unsupported,
+                Some(tonic::Status::unimplemented("service port ingress")),
+            ),
+            false,
         ),
     ];
 
-    for (case, error) in cases {
-        let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-        let response = error.into_response();
-        let tags: Vec<_> = capture
-            .finish()
-            .into_iter()
-            .filter(|value| value.name == "data_plane.response")
-            .map(|value| value.tags)
-            .collect();
+    for (case, error, sandbox_traffic) in cases {
         assert_eq!(
-            tags,
-            [[
-                "surface:native",
-                "origin:sandbox_traffic",
-                "kind:backend_transport",
-                "http_status:502",
-            ]],
-            "{case}"
+            matches!(error, ProxyError::SandboxServiceUnreachable),
+            sandbox_traffic,
+            "{case}: {error:?}"
         );
+        let response = error.into_response();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{case}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
