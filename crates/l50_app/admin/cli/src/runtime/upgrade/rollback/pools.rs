@@ -558,11 +558,16 @@ impl RollbackReport {
             .iter()
             .filter(|e| matches!(e.outcome, Planned | Applied | Unchanged))
             .map(|e| (e.saved.release_id, e.saved.tag.as_str()))
-            .chain(self.template_tags.iter().filter_map(|e| {
-                e.previous_release_id
-                    .filter(|&prev| prev != e.saved.release_id)
-                    .map(|prev| (prev, e.saved.tag.as_str()))
-            }))
+            .chain(
+                self.template_tags
+                    .iter()
+                    .filter(|e| matches!(e.outcome, Planned | Applied | Unchanged))
+                    .filter_map(|e| {
+                        e.previous_release_id
+                            .filter(|&prev| prev != e.saved.release_id)
+                            .map(|prev| (prev, e.saved.tag.as_str()))
+                    }),
+            )
             .collect();
         for r in releases
             .iter()
