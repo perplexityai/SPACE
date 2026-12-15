@@ -5248,17 +5248,21 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
     let fixture = missing_pod_suspend_fixture.await?;
 
     // Act.
-    let response = fixture
-        .app
-        .clone()
-        .oneshot(connect_route_request(
-            fixture.sandbox_id,
-            ConnectRouteRequestShape {
-                label: "empty body",
-                body: None,
-            },
-        )?)
-        .await?;
+    let connect = fixture.app.clone().oneshot(connect_route_request(
+        fixture.sandbox_id,
+        ConnectRouteRequestShape {
+            label: "empty body",
+            body: None,
+        },
+    )?);
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let pending = tokio::spawn(super::FENCE_ENTERED.scope(entered.clone(), connect));
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    // Skip only the fence wait, not fixture setup or the initial catalog read.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let response = pending.await??;
 
     // Assert.
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
