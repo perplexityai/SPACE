@@ -594,6 +594,10 @@ pub struct LockedV2Node {
     /// The stored report lists nothing pending, blocked or unrecorded
     /// ([`StoredV2Report::finished`]).
     pub report_finished: bool,
+    /// The last accepted terminate attempt and the one that made the
+    /// stored report. A retry retains the previous report for display.
+    pub terminate_attempt: Option<i64>,
+    pub report_terminate_attempt: Option<i64>,
     /// When the loop stored that report (`report.reported_at`), in Unix
     /// seconds by the database clock: which report the row holds.
     pub report_reported_at: Option<i64>,
@@ -616,6 +620,8 @@ static LOCKED_V2_NODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
                 ) AS terminated_observed,
                 k.k8s_node_name, k.k8s_node_uid, k.instance_id,
                 COALESCE({REPORT_FINISHED}, FALSE) AS report_finished,
+                (n.drain_status->>'terminate_attempt')::BIGINT AS terminate_attempt,
+                (n.drain_status->'report'->>'terminate_attempt')::BIGINT AS report_terminate_attempt,
                 (n.drain_status->'report'->>'reported_at')::BIGINT AS report_reported_at
            FROM nodes n
            LEFT JOIN node_k8s k ON k.node_id = n.id

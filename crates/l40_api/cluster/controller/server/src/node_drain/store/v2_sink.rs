@@ -267,6 +267,10 @@ fn locked_as_listed(
             .is_none_or(|listed| locked.instance_id.as_deref() == Some(listed))
         && locked.report_finished
         && locked.report_reported_at == Some(reported_at)
+        // Readmission can retain a clean report, and a new one can share
+        // its timestamp. Only a legacy request can match three absent numbers.
+        && locked.terminate_attempt == node.terminate_attempt
+        && locked.report_terminate_attempt == node.terminate_attempt
 }
 
 /// One batch of the pin repair of `node`, listed `terminating` under
