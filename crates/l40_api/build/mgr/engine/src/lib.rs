@@ -2098,27 +2098,14 @@ fn is_space_mitm_ca_filename(name: &str) -> bool {
 
 fn contains_space_mitm_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for (start, _) in lower.match_indices("space") {
-        let mut cursor = start + "space".len();
-        while cursor < bytes.len()
-            && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'_' | b'-'))
-        {
-            cursor += 1;
-        }
-        if lower[cursor..].starts_with("mitm") {
-            return true;
-        }
-    }
-    for (start, _) in lower.match_indices("mitm") {
-        let mut cursor = start + "mitm".len();
-        while cursor < bytes.len()
-            && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'_' | b'-'))
-        {
-            cursor += 1;
-        }
-        if lower[cursor..].starts_with("space") {
-            return true;
+    let is_sep = |ch: char| ch.is_ascii_whitespace() || matches!(ch, '_' | '-');
+    for (first, second) in [("space", "mitm"), ("mitm", "space")] {
+        for (start, _) in lower.match_indices(first) {
+            if let Some(rest) = lower.get(start + first.len()..)
+                && rest.trim_start_matches(is_sep).starts_with(second)
+            {
+                return true;
+            }
         }
     }
     false
