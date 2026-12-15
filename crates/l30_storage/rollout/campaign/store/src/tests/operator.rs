@@ -1,6 +1,98 @@
-//! An operator's pause, resume and abort.
+//! Phase changes: the failure budget, re-driving lapsed leases, completion
+//! and an operator's pause, resume and abort.
 
 use super::*;
+
+/// Lapse every lease of `campaign_id`.
+async fn lapse(fixture: &TestDb, campaign_id: CampaignId) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE rollout_campaign_items
+         SET lease_expires_at = now() - interval '1 second'
+         WHERE campaign_id = $1
+           AND phase = 'in_flight'"
+    ))
+    .bind(campaign_id)
+    .execute(&fixture.pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_failure_budget_pauses_and_a_retry_resumes() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    let id = create_campaign(&db, &nodes_campaign()).await?;
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes.push(node(&fixture, true).await?.as_uuid());
+    }
+    insert_pending(&db, id, &nodes, MAX_ATTEMPTS).await?;
+
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
+    assert_eq!(leased.len(), 3);
+    assert!(record_outcome(&db, &leased[0], &ItemOutcome::Retry("busy".to_owned())).await?);
+    lapse(&fixture, id).await?;
+    // Two lapsed on their first lease of one allowed; the retried one isn't
+    // in flight.
+    let report = redrive_expired(&db, id, 1).await?;
+    assert_eq!((report.requeued, report.failed), (0, 2));
+
+    assert!(pause_if_over_budget(&db, id).await?);
+    assert!(
+        lease_items(&db, id, &mut None, LEASE, SCAN)
+            .await?
+            .is_empty()
+    );
+    assert!(matches!(
+        resume_campaign(&db, id, &PhaseChange::default(), false).await,
+        Err(ChangePhaseError::AtFailureBudget {
+            failed: 2,
+            failure_budget: 2
+        })
+    ));
+    let resumed = resume_campaign(&db, id, &PhaseChange::default(), true).await?;
+    assert_eq!(resumed.retried, 2);
+    // Nothing is done yet, so the campaign proves itself on one item first.
+    assert_eq!(resumed.phase, CampaignPhase::Canary);
+    assert_eq!(lease_items(&db, id, &mut None, LEASE, SCAN).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drained_campaign_completes() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    let id = create_campaign(&db, &nodes_campaign()).await?;
+    let subject = node(&fixture, true).await?.as_uuid();
+    insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?;
+    assert!(!complete_if_drained(&db, id).await?);
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
+    assert!(!complete_if_drained(&db, id).await?);
+    let error = "x".repeat(5000);
+    assert!(record_outcome(&db, &leased[0], &ItemOutcome::Failed(error)).await?);
+    assert!(complete_if_drained(&db, id).await?);
+
+    let (phase, finished, stored) = sqlx::query_as::<_, (String, bool, i32)>(sql!(
+        "SELECT c.phase, c.finished_at IS NOT NULL, char_length(i.last_error)
+         FROM rollout_campaigns c
+         JOIN rollout_campaign_items i ON i.campaign_id = c.id
+         WHERE c.id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(
+        (phase.as_str(), finished, stored),
+        ("completed", true, 4096)
+    );
+    assert!(matches!(
+        pause_campaign(&db, id, &PhaseChange::default()).await,
+        Err(ChangePhaseError::Finished(CampaignPhase::Completed))
+    ));
+    Ok(())
+}
 
 #[tokio::test]
 async fn operator_changes_check_phase_before_generation() -> TestResult {
@@ -34,6 +126,7 @@ async fn operator_changes_check_phase_before_generation() -> TestResult {
         pause_campaign(&db, id, &current).await,
         Err(ChangePhaseError::AlreadyPaused)
     ));
+    assert!(matches!(pause_if_over_budget(&db, id).await, Ok(false)));
     let aborted = abort_campaign(&db, id, &PhaseChange::default()).await?;
     assert_eq!(aborted.generation, 2);
     assert!(matches!(

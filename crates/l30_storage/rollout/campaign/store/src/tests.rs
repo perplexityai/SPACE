@@ -1,7 +1,9 @@
 //! Postgres-backed tests of the store verbs. Each returns early when no
 //! Postgres is available, as the workspace's database tests do.
 
-use pplx_space_accounts::UserId;
+use std::time::Duration;
+
+use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_db_test_fixtures::{SEED_USER_ID, TestDb, try_pg_test_db};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
@@ -12,7 +14,13 @@ use super::kinds::{Exclusivity, Parameters, Placement};
 use super::*;
 
 mod create;
+mod leasing;
 mod operator;
+mod plan;
+
+const LEASE: Duration = Duration::from_secs(600);
+const MAX_ATTEMPTS: u64 = 3;
+const SCAN: u32 = 100;
 
 fn environment(byte: u8) -> String {
     format!("sha256:{}", format!("{byte:02x}").repeat(32))
@@ -51,6 +59,18 @@ async fn database() -> TestResult<Option<(TestDb, Db)>> {
         let db = Db::from(fixture.pool.clone());
         (fixture, db)
     }))
+}
+
+/// A registered node, with a fresh reachable status snapshot when `fresh`.
+async fn node(db: &TestDb, fresh: bool) -> TestResult<NodeId> {
+    use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
+
+    let node = NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, node).await?;
+    if fresh {
+        upsert_snapshot(&db.pool, node, SnapshotSeed::default()).await?;
+    }
+    Ok(node)
 }
 
 #[test]
@@ -233,5 +253,39 @@ async fn create_holds_one_unfinished_campaign_per_kind_or_source() -> TestResult
     // A finished campaign holds nothing.
     abort_campaign(&db, first, &PhaseChange::default()).await?;
     create_campaign(&db, &other_source).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn insert_pending_revives_skipped_items_within_their_attempts() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    let id = create_campaign(&db, &nodes_campaign()).await?;
+    let subject = Uuid::now_v7();
+    assert_eq!(
+        insert_pending(&db, id, &[subject, subject], MAX_ATTEMPTS).await?,
+        1
+    );
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].subject_kind, SubjectKind::Node);
+    assert!(record_outcome(&db, &leased[0], &ItemOutcome::Skipped("gone".to_owned())).await?);
+    assert_eq!(insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?, 1);
+
+    // Out of attempts, it stays skipped.
+    sqlx::query(sql!(
+        "UPDATE rollout_campaign_items SET phase = 'skipped', attempts = 3"
+    ))
+    .execute(&fixture.pool)
+    .await?;
+    assert_eq!(insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?, 0);
+
+    // A finished campaign takes no items.
+    abort_campaign(&db, id, &PhaseChange::default()).await?;
+    assert_eq!(
+        insert_pending(&db, id, &[Uuid::now_v7()], MAX_ATTEMPTS).await?,
+        0
+    );
     Ok(())
 }

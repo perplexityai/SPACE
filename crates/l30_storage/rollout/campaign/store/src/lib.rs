@@ -12,8 +12,12 @@
 //! ([`kinds::Placement`]), what its refs hold and which parameters it takes.
 //!
 //! [`create_campaign`] starts a campaign and [`read_campaign`] reads one.
-//! [`pause_campaign`], [`resume_campaign`] and [`abort_campaign`] are an
-//! operator's phase changes.
+//! [`insert_pending`] records a driver's subjects, [`lease_items`] leases
+//! them under the campaign's pacing, [`renew_lease`] keeps a lease,
+//! [`record_outcome`] ends it and [`redrive_expired`] takes back lapsed
+//! ones. [`pause_if_over_budget`] and [`complete_if_drained`] are the
+//! campaign's own phase changes, and [`pause_campaign`], [`resume_campaign`]
+//! and [`abort_campaign`] an operator's.
 //!
 //! Every verb's transaction must run at `READ COMMITTED`, Postgres's default;
 //! `Db::begin` sets no isolation level of its own.
@@ -25,17 +29,26 @@ use pplx_space_postgres_pool::{DbError, Tx};
 use pplx_space_rollout_queue::HeaderPhase;
 
 mod create;
+mod items;
 pub mod kinds;
 mod operator;
+mod phase;
+mod placement;
 mod read;
 
 #[cfg(test)]
 mod tests;
 
 pub use create::{CreateCampaignError, NewCampaign, check_reason, create_campaign, validate};
+pub use items::{
+    ItemOutcome, LeaseError, LeasedItem, insert_pending, lease_items, lease_items_placed,
+    mark_started, record_outcome, redrive_expired, renew_lease,
+};
 pub use operator::{
     ChangePhaseError, PhaseChange, PhaseChanged, abort_campaign, pause_campaign, resume_campaign,
 };
+pub use phase::{complete_if_drained, pause_if_over_budget};
+pub use placement::{Placed, PublishingNodes};
 pub use pplx_space_rollout_queue::{LEASE_EXPIRED, MAX_LEASE, RedriveReport};
 pub use read::{Campaign, ReadCampaignError, read_campaign};
 
@@ -155,6 +168,15 @@ impl CampaignPhase {
             HeaderPhase::Completed => Self::Completed,
             HeaderPhase::Aborted => Self::Aborted,
         }
+    }
+
+    /// The phases [`Self::leases`] holds for, as stored.
+    fn leasing() -> Vec<&'static str> {
+        Self::ALL
+            .iter()
+            .filter(|phase| phase.leases())
+            .map(|phase| phase.as_str())
+            .collect()
     }
 }
 
