@@ -216,6 +216,7 @@ pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Er
             fence: row.fence,
             dispatched_at: row.dispatched_at,
             terminated_observed_at: row.terminated_observed_at,
+            terminated_observed_instance: row.terminated_observed_instance,
             decrement_capacity: row.decrement_capacity,
             last_error: row.last_error,
             db_now: row.db_now,
@@ -445,15 +446,15 @@ pub(crate) async fn let_go_v2(
     Ok(cleared)
 }
 
-/// Delete the row of the `terminating` v2 node under `generation` whose fenced
-/// instance `fence` EC2 says is terminated, its Node gone: under the row
-/// lock, the row must still carry that fence with a dispatch, and with the
-/// record that EC2 listed the instance `terminated`, which an instance EC2
-/// no longer lists can't stand in for, and record that instance; then the
-/// guarded delete runs, holding the uid the tick read, a stale heartbeat and
-/// that nothing names the node ([`guarded_delete::delete_locked_node`]). A
-/// row or execution guard that refuses lets the node go in the same
-/// transaction instead.
+/// Delete the `terminating` v2 node's row once its Kubernetes Node is gone.
+/// The caller treats a `terminated` observation under `generation` naming
+/// `fence` as final despite later EC2 answers. It accepts an unnamed legacy
+/// timestamp only on `NotListed`. Under the row lock, the same generation
+/// must still carry that fence, a dispatch and the termination record. The
+/// guarded delete ([`guarded_delete::delete_locked_node`]) checks the
+/// registered instance, the UID the tick read, a stale heartbeat and that
+/// nothing names the node. A row or execution guard that refuses lets the
+/// node go in the same transaction instead.
 pub(crate) async fn delete_v2_terminated(
     pool: &PgPool,
     node: &V2Node,
