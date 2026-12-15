@@ -125,6 +125,9 @@ struct CacheState {
     generation: u64,
     /// The sandboxes whose gateways were replaced for this generation.
     replaced: HashSet<String>,
+    /// The sandboxes whose gateways are being replaced now, for any
+    /// generation.
+    replacing: HashSet<String>,
 }
 
 /// The installed binary as of the last refresh and its answer. `None` means
@@ -135,60 +138,86 @@ struct Probed {
 }
 
 impl CacheState {
-    fn supports(&self, installed: &BinaryIdentity) -> bool {
-        self.last.as_ref().is_some_and(|probed| {
-            probed.identity.as_ref() == Some(installed) && probed.supports == Some(true)
-        })
+    /// The last probe's answer for `installed`, or `None` when the binary is
+    /// missing, wasn't probed since it changed, or gave no answer.
+    fn answer_for(&self, installed: Option<&BinaryIdentity>) -> Option<bool> {
+        let installed = installed?;
+        self.last
+            .as_ref()
+            .filter(|probed| probed.identity.as_ref() == Some(installed))
+            .and_then(|probed| probed.supports)
     }
 }
 
+/// Why [`GatewayCapabilityCache::claim_replacement`] claimed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimRefused {
+    /// A later check may claim: the installed binary's answer is unknown, or
+    /// the sandbox's gateway is being replaced right now.
+    NotNow,
+    /// Replacing would not help: the installed binary lacks the capability,
+    /// or the sandbox already had its replacement for it.
+    Declined,
+}
+
 impl GatewayCapabilityCache {
-    /// A cached positive answer can outlive a rollback until the next probe.
-    /// Check the binary a stopped gateway would actually launch.
-    pub(crate) async fn installed_supports_forward_rules(&self, program: &Path) -> bool {
-        let Some(installed) = binary_identity(program).await else {
-            return false;
-        };
-        self.state
-            .lock()
-            .is_ok_and(|state| state.supports(&installed))
+    /// Whether the binary `program` resolves to now, the one a stopped
+    /// gateway would launch, enforces egress forward rules, or `None` when
+    /// that isn't known yet. A cached answer can outlive a rollback until the
+    /// next probe, so the binary is checked against it.
+    pub(crate) async fn installed_supports_forward_rules(&self, program: &Path) -> Option<bool> {
+        let installed = binary_identity(program).await;
+        self.state.lock().ok()?.answer_for(installed.as_ref())
     }
 
-    /// Cheap prefilter only. The replacement claim checks the identity again.
-    pub(crate) fn last_probe_supports_forward_rules(&self) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            state
-                .last
-                .as_ref()
-                .is_some_and(|probed| probed.supports == Some(true))
-        })
+    /// The last probe's answer, without checking the binary again. Cheap
+    /// prefilter only; the replacement claim checks the binary.
+    pub(crate) fn last_probe_answer(&self) -> Option<bool> {
+        self.state
+            .lock()
+            .ok()?
+            .last
+            .as_ref()
+            .and_then(|probed| probed.supports)
     }
 
     /// Claim the one replacement `sandbox_id`'s gateway gets for the binary
-    /// `program` resolves to, returning that binary's generation. `None`
+    /// `program` resolves to, returning that binary's generation. Refused
     /// unless the last refresh probed that same binary and it enforces egress
-    /// forward rules, or if the sandbox already had its replacement: replacing
-    /// again would launch the same binary.
-    pub(crate) async fn claim_replacement(&self, program: &Path, sandbox_id: &str) -> Option<u64> {
-        let installed = binary_identity(program).await?;
-        let mut state = self.state.lock().ok()?;
-        if !state.supports(&installed) {
-            return None;
+    /// forward rules, while the sandbox's gateway is being replaced, and once
+    /// it was replaced for this binary: replacing again would launch the same
+    /// binary.
+    pub(crate) async fn claim_replacement(
+        &self,
+        program: &Path,
+        sandbox_id: &str,
+    ) -> Result<u64, ClaimRefused> {
+        let installed = binary_identity(program).await;
+        let mut state = self.state.lock().map_err(|_| ClaimRefused::NotNow)?;
+        match state.answer_for(installed.as_ref()) {
+            Some(true) => {}
+            Some(false) => return Err(ClaimRefused::Declined),
+            None => return Err(ClaimRefused::NotNow),
         }
-        let generation = state.generation;
-        state
-            .replaced
-            .insert(sandbox_id.to_owned())
-            .then_some(generation)
+        if state.replacing.contains(sandbox_id) {
+            return Err(ClaimRefused::NotNow);
+        }
+        if state.replaced.contains(sandbox_id) {
+            return Err(ClaimRefused::Declined);
+        }
+        state.replacing.insert(sandbox_id.to_owned());
+        Ok(state.generation)
     }
 
-    /// Give back a claim whose replacement failed, so a later check retries.
-    /// A claim made for an earlier binary is already gone and is left alone.
-    pub(crate) fn release_replacement(&self, sandbox_id: &str, generation: u64) {
-        if let Ok(mut state) = self.state.lock()
-            && state.generation == generation
-        {
-            state.replaced.remove(sandbox_id);
+    /// End a claim. A replacement counts against the binary it was claimed
+    /// for only while that binary is still the installed one; a failure lets
+    /// a later check retry.
+    pub(crate) fn finish_replacement(&self, sandbox_id: &str, generation: u64, replaced: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.replacing.remove(sandbox_id);
+            if replaced && state.generation == generation {
+                state.replaced.insert(sandbox_id.to_owned());
+            }
         }
     }
 
@@ -338,13 +367,25 @@ pub(crate) enum ReplaceOutcome {
     NotNow,
 }
 
+impl ReplaceOutcome {
+    /// What the replacement tells [`gate_forward_rules`]: ask the replacement
+    /// again, replacing won't help, or retry later.
+    pub(crate) fn gate_answer(self) -> Option<bool> {
+        match self {
+            Self::Replaced(_) => Some(true),
+            Self::Declined => Some(false),
+            Self::NotNow => None,
+        }
+    }
+}
+
 /// Replace a sandbox's gateway at most once per installed binary, and at
-/// most [`MAX_CONCURRENT_REPLACEMENTS`] at a time. `spawn` runs the
+/// most [`MAX_CONCURRENT_REPLACEMENTS`] at a time: without a free slot it
+/// doesn't wait, it reports [`ReplaceOutcome::NotNow`]. `spawn` runs the
 /// replacement as its own task, so a cancelled caller neither abandons it
 /// halfway nor loses its outcome; it may decline, for example while Sandbox
-/// Manager drains. A declined or failed replacement gives the claim back for
-/// a later check, but only while the binary it was claimed for is still the
-/// installed one.
+/// Manager drains. A declined or failed replacement can be retried by a
+/// later check.
 pub(crate) async fn replace_once<F, S>(
     cache: &'static GatewayCapabilityCache,
     program: &Path,
@@ -356,31 +397,36 @@ where
     F: Future<Output = Result<u32, String>> + Send + 'static,
     S: FnOnce(ReplacementWork) -> Option<tokio::task::JoinHandle<Option<u32>>>,
 {
-    let Some(generation) = cache.claim_replacement(program, sandbox_id).await else {
-        tracing::info!(
-            sandbox_id,
-            "not replacing the net-gateway: it was already replaced for the installed binary, or that binary no longer enforces egress forward rules"
-        );
-        return ReplaceOutcome::Declined;
+    let Ok(slot) = cache.replacement_slots.try_acquire() else {
+        return ReplaceOutcome::NotNow;
+    };
+    let generation = match cache.claim_replacement(program, sandbox_id).await {
+        Ok(generation) => generation,
+        Err(ClaimRefused::NotNow) => return ReplaceOutcome::NotNow,
+        Err(ClaimRefused::Declined) => {
+            tracing::info!(
+                sandbox_id,
+                "not replacing the net-gateway: it was already replaced for the installed binary, or that binary doesn't enforce egress forward rules"
+            );
+            return ReplaceOutcome::Declined;
+        }
     };
     let owned_id = sandbox_id.to_owned();
     let work: ReplacementWork = Box::pin(async move {
-        let outcome = match cache.replacement_slots.acquire().await {
-            Ok(_slot) => replace.await,
-            Err(closed) => Err(closed.to_string()),
-        };
+        let _slot = slot;
+        let outcome = replace.await;
         if let Err(error) = &outcome {
             tracing::warn!(
                 sandbox_id = %owned_id,
                 %error,
                 "net-gateway replacement for egress forward rules failed"
             );
-            cache.release_replacement(&owned_id, generation);
         }
+        cache.finish_replacement(&owned_id, generation, outcome.is_ok());
         outcome.ok()
     });
     let Some(task) = spawn(work) else {
-        cache.release_replacement(sandbox_id, generation);
+        cache.finish_replacement(sandbox_id, generation, false);
         return ReplaceOutcome::NotNow;
     };
     match task.await {
@@ -416,7 +462,7 @@ pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
     replace: P,
 ) -> ForwardRulesGate
 where
-    I: FnOnce() -> bool,
+    I: FnOnce() -> Option<bool>,
     R: Fn() -> RFut,
     RFut: Future<Output = Option<bool>>,
     P: FnOnce() -> PFut,
@@ -434,8 +480,9 @@ where
         Some(false) => {}
         other => return answer(other),
     }
-    if !installed_supports() {
-        return ForwardRulesGate::Unsupported;
+    match installed_supports() {
+        Some(true) => {}
+        other => return answer(other),
     }
     match replace().await {
         Some(true) => answer(running_supports().await),

@@ -116,7 +116,10 @@ async fn cache_probes_once_per_binary_identity() {
             .await
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(cache.installed_supports_forward_rules(&program).await);
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        Some(true)
+    );
 
     std::fs::write(&program, "build two, longer").unwrap();
     assert!(
@@ -125,7 +128,10 @@ async fn cache_probes_once_per_binary_identity() {
             .await
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(!cache.installed_supports_forward_rules(&program).await);
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        Some(false)
+    );
 }
 
 #[tokio::test]
@@ -148,7 +154,11 @@ async fn a_failed_probe_is_retried_and_an_answer_is_kept() {
 
     std::fs::write(&program, "build").unwrap();
     assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
-    assert!(!cache.installed_supports_forward_rules(&program).await);
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        None,
+        "a failed probe is no answer"
+    );
     assert!(
         cache
             .refresh(&program, counting_probe(&calls, supported.clone()))
@@ -279,7 +289,7 @@ async fn health_service_follows_the_probe() {
 /// `running` lists the gateway's answers in order; `None` is no answer.
 async fn run_gate(
     has_rules: bool,
-    installed: bool,
+    installed: Option<bool>,
     running: &[Option<bool>],
     replaced: Option<bool>,
 ) -> (ForwardRulesGate, [usize; 3]) {
@@ -316,13 +326,13 @@ async fn run_gate(
     )
 }
 
-/// (case, has rules, installed supports, running answers, replacement
+/// (case, has rules, installed answer, running answers, replacement
 /// (`Some(true)` replaced, `Some(false)` declined, `None` not possible now),
 /// decision, [installed, running, replace] calls)
 type GateCase = (
     &'static str,
     bool,
-    bool,
+    Option<bool>,
     &'static [Option<bool>],
     Option<bool>,
     ForwardRulesGate,
@@ -332,11 +342,11 @@ type GateCase = (
 #[tokio::test]
 async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
     use ForwardRulesGate::{Deliver, Unanswered, Unsupported};
-    let cases: [GateCase; 9] = [
+    let cases: [GateCase; 10] = [
         (
             "rule-free asks nothing",
             false,
-            true,
+            Some(true),
             &[],
             Some(true),
             Deliver,
@@ -345,7 +355,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "running gateway enforces",
             true,
-            false,
+            Some(false),
             &[Some(true)],
             Some(true),
             Deliver,
@@ -354,7 +364,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "running gateway does not answer",
             true,
-            true,
+            Some(true),
             &[None],
             Some(true),
             Unanswered,
@@ -363,16 +373,25 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "installed binary lacks it",
             true,
-            false,
+            Some(false),
             &[Some(false)],
             Some(true),
             Unsupported,
             [1, 1, 0],
         ),
         (
+            "installed binary unknown",
+            true,
+            None,
+            &[Some(false)],
+            Some(true),
+            Unanswered,
+            [1, 1, 0],
+        ),
+        (
             "replacement enforces",
             true,
-            true,
+            Some(true),
             &[Some(false), Some(true)],
             Some(true),
             Deliver,
@@ -381,7 +400,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "replacement still lacks it",
             true,
-            true,
+            Some(true),
             &[Some(false), Some(false)],
             Some(true),
             Unsupported,
@@ -390,7 +409,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "replacement does not answer",
             true,
-            true,
+            Some(true),
             &[Some(false), None],
             Some(true),
             Unanswered,
@@ -399,7 +418,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "replacement declined",
             true,
-            true,
+            Some(true),
             &[Some(false), Some(true)],
             Some(false),
             Unsupported,
@@ -408,7 +427,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
         (
             "replacement not possible now",
             true,
-            true,
+            Some(true),
             &[Some(false), Some(true)],
             None,
             Unanswered,
@@ -436,45 +455,62 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
         .claim_replacement(&program, "sandbox-a")
         .await
         .expect("first claim");
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_none(),
-        "second claim, same binary"
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::NotNow),
+        "a replacement in flight is not doubled"
     );
+    cache.finish_replacement("sandbox-a", first, true);
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::Declined),
+        "a second replacement would launch the same binary"
+    );
+
     let other = cache
         .claim_replacement(&program, "sandbox-b")
         .await
         .expect("another sandbox");
-    cache.release_replacement("sandbox-b", other);
+    cache.finish_replacement("sandbox-b", other, false);
     assert!(
-        cache
-            .claim_replacement(&program, "sandbox-b")
-            .await
-            .is_some(),
-        "released after a failure"
+        cache.claim_replacement(&program, "sandbox-b").await.is_ok(),
+        "a failed replacement may be retried"
     );
 
     // A new build of the binary may be worth another replacement.
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
     assert!(cache.refresh(&program, supported).await);
     assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_some(),
+        cache.claim_replacement(&program, "sandbox-a").await.is_ok(),
         "claim after a new build"
     );
-    // A late failure of the first replacement cannot free the newer claim.
-    cache.release_replacement("sandbox-a", first);
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_none(),
-        "the newer claim still holds"
+}
+
+#[tokio::test]
+async fn a_replacement_in_flight_across_a_new_build_counts_for_neither() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let supported = |_| async { Some(names(&["egress_forward_rules"])) };
+    let cache = GatewayCapabilityCache::default();
+    assert!(cache.refresh(&program, supported).await);
+    let first = cache
+        .claim_replacement(&program, "sandbox-a")
+        .await
+        .expect("first claim");
+
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
+    assert!(cache.refresh(&program, supported).await);
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::NotNow),
+        "still in flight"
     );
+    // It launched the earlier build, so the new one may still replace it.
+    cache.finish_replacement("sandbox-a", first, true);
+    cache
+        .claim_replacement(&program, "sandbox-a")
+        .await
+        .expect("claimable again");
 }
 
 #[tokio::test]
@@ -482,23 +518,19 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = script(&dir, "exit 0");
     let cache = GatewayCapabilityCache::default();
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_none(),
-        "before any probe"
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::NotNow),
+        "before any probe, the answer is unknown"
     );
     assert!(
         !cache
             .refresh(&program, |_| async { Some(names(&[])) })
             .await
     );
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_none(),
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::Declined),
         "a binary without the capability"
     );
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
@@ -509,12 +541,10 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
             })
             .await
     );
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_some()
-    );
+    cache
+        .claim_replacement(&program, "sandbox-a")
+        .await
+        .expect("claimable again");
 }
 
 #[tokio::test]
@@ -557,10 +587,7 @@ async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
             .expect("the replacement outlives its caller");
         done_rx.await.expect("the replacement finished");
         assert_eq!(
-            cache
-                .claim_replacement(program, "sandbox-a")
-                .await
-                .is_some(),
+            cache.claim_replacement(program, "sandbox-a").await.is_ok(),
             claim_free_afterwards,
             "{outcome:?}"
         );
@@ -589,10 +616,7 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
     .await;
     assert_eq!(replaced, ReplaceOutcome::NotNow);
     assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_some(),
+        cache.claim_replacement(&program, "sandbox-a").await.is_ok(),
         "a later check may still replace it"
     );
 }
@@ -617,12 +641,14 @@ async fn rollback_invalidates_admission_and_replacement_before_the_next_probe() 
 
     // Rolled back to A before the next check: replacing would relaunch A.
     repoint(&program, &release_a);
-    assert!(!cache.installed_supports_forward_rules(&program).await);
-    assert!(
-        cache
-            .claim_replacement(&program, "sandbox-a")
-            .await
-            .is_none()
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        None,
+        "A hasn't been probed since"
+    );
+    assert_eq!(
+        cache.claim_replacement(&program, "sandbox-a").await,
+        Err(ClaimRefused::NotNow)
     );
 }
 
@@ -677,23 +703,90 @@ async fn automatic_replacements_run_a_few_at_a_time() {
                 async move {
                     running.fetch_add(1, Ordering::SeqCst);
                     release.acquire().await.expect("open").forget();
-                    running.fetch_sub(1, Ordering::SeqCst);
                     Ok(pid)
                 },
                 |work| Some(tokio::spawn(work)),
             ))
         })
         .collect();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(running.load(Ordering::SeqCst), MAX_CONCURRENT_REPLACEMENTS);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while running.load(Ordering::SeqCst) < MAX_CONCURRENT_REPLACEMENTS {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first replacements start");
 
     release.add_permits(callers.len());
-    for (pid, caller) in callers.into_iter().enumerate() {
-        assert_eq!(
-            caller.await.expect("caller"),
-            ReplaceOutcome::Replaced(pid as u32)
-        );
+    let mut outcomes = Vec::new();
+    for caller in callers {
+        outcomes.push(caller.await.expect("caller"));
     }
+    let replaced = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, ReplaceOutcome::Replaced(_)))
+        .count();
+    assert_eq!(replaced, MAX_CONCURRENT_REPLACEMENTS, "{outcomes:?}");
+    assert_eq!(running.load(Ordering::SeqCst), MAX_CONCURRENT_REPLACEMENTS);
+    assert_eq!(
+        outcomes.len() - replaced,
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == ReplaceOutcome::NotNow)
+            .count(),
+        "a replacement without a free slot is retried later, not queued"
+    );
+}
+
+#[tokio::test]
+async fn a_check_during_a_replacement_retries_rather_than_giving_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program: &'static std::path::Path = Box::leak(script(&dir, "exit 0").into_boxed_path());
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+    let first = tokio::spawn(replace_once(
+        cache,
+        program,
+        "sandbox-a",
+        async move {
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            Ok(7)
+        },
+        |work| Some(tokio::spawn(work)),
+    ));
+    started_rx.await.expect("first replacement started");
+    let during = replace_once(
+        cache,
+        program,
+        "sandbox-a",
+        // Running it at all would report it replaced.
+        async { Ok(8) },
+        |work| Some(tokio::spawn(work)),
+    )
+    .await;
+    assert_eq!(during, ReplaceOutcome::NotNow);
+
+    finish_tx.send(()).unwrap();
+    assert_eq!(first.await.unwrap(), ReplaceOutcome::Replaced(7));
+    let after = replace_once(cache, program, "sandbox-a", async { Ok(9) }, |work| {
+        Some(tokio::spawn(work))
+    })
+    .await;
+    assert_eq!(after, ReplaceOutcome::Declined);
+}
+
+#[test]
+fn replacement_outcomes_map_to_the_gate() {
+    assert_eq!(ReplaceOutcome::Replaced(1).gate_answer(), Some(true));
+    assert_eq!(ReplaceOutcome::Declined.gate_answer(), Some(false));
+    assert_eq!(ReplaceOutcome::NotNow.gate_answer(), None);
 }

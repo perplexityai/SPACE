@@ -45,7 +45,8 @@ const NETGTW_CYCLE_TERM_GRACE: Duration = Duration::from_secs(3);
 const NETGTW_CYCLE_KILL_GRACE: Duration = Duration::from_secs(2);
 const NETGTW_CYCLE_DEATH_POLL: Duration = Duration::from_millis(100);
 /// How long a gateway, including one just launched, may take to report
-/// whether it enforces egress forward rules. No answer reads as no.
+/// whether it enforces egress forward rules. Without an answer the policy
+/// waits for a later check.
 const FORWARD_RULES_STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the old gateway process ended during a cycle, recorded on the
@@ -166,10 +167,11 @@ impl SandboxManagerService {
         }))
     }
 
-    /// Whether `policy` must not reach `sandbox` because of its forward rules:
-    /// its live gateway can't be brought to enforce them, or, without a live
-    /// gateway, the installed binary the next launch runs can't. False for a
-    /// rule-free policy, without asking anything.
+    /// Whether `policy` may reach `sandbox` given its forward rules: through
+    /// [`Self::forward_rules_gate`] for a live gateway, or, without one, by the
+    /// installed binary the next launch runs, which is unanswered until that
+    /// binary has been probed. A rule-free policy may, without asking
+    /// anything.
     pub(super) async fn forward_rules_check(
         &self,
         sandbox: &crate::db::SandboxRow,
@@ -179,14 +181,15 @@ impl SandboxManagerService {
             return ForwardRulesGate::Deliver;
         }
         if Self::sandbox_has_live_net_gateway(sandbox) {
-            self.forward_rules_gate(sandbox, true).await
-        } else if INSTALLED_GATEWAY
+            return self.forward_rules_gate(sandbox, true).await;
+        }
+        match INSTALLED_GATEWAY
             .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
             .await
         {
-            ForwardRulesGate::Deliver
-        } else {
-            ForwardRulesGate::Unsupported
+            Some(true) => ForwardRulesGate::Deliver,
+            Some(false) => ForwardRulesGate::Unsupported,
+            None => ForwardRulesGate::Unanswered,
         }
     }
 
@@ -205,7 +208,7 @@ impl SandboxManagerService {
         let gateway_pid = &gateway_pid;
         gate_forward_rules(
             has_rules,
-            || INSTALLED_GATEWAY.last_probe_supports_forward_rules(),
+            || INSTALLED_GATEWAY.last_probe_answer(),
             move || async move {
                 gateway_supports_forward_rules(id, gateway_pid.load(Ordering::Relaxed)).await
             },
@@ -246,14 +249,10 @@ impl SandboxManagerService {
                     },
                 )
                 .await;
-                match replaced {
-                    ReplaceOutcome::Replaced(new_pid) => {
-                        gateway_pid.store(new_pid, Ordering::Relaxed);
-                        Some(true)
-                    }
-                    ReplaceOutcome::Declined => Some(false),
-                    ReplaceOutcome::NotNow => None,
+                if let ReplaceOutcome::Replaced(new_pid) = replaced {
+                    gateway_pid.store(new_pid, Ordering::Relaxed);
                 }
+                replaced.gate_answer()
             },
         )
         .await

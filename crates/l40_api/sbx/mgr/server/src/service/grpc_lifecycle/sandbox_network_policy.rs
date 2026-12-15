@@ -200,8 +200,11 @@ impl SandboxManagerService {
         } else {
             PolicyCheck::Done(check.await)
         };
+        // An asynchronous caller only queues the policy, and the reconciler
+        // checks again before delivering it, so a gateway that didn't answer
+        // is an error only for a synchronous caller waiting on delivery.
         let retry_message = match gate {
-            PolicyCheck::Done(ForwardRulesGate::Unanswered) => {
+            PolicyCheck::Done(ForwardRulesGate::Unanswered) if req.sync_to_gateway => {
                 Some(crate::gateway_capabilities::FORWARD_RULES_UNANSWERED)
             }
             PolicyCheck::TooShort => Some(crate::gateway_capabilities::FORWARD_RULES_NO_TIME),
@@ -441,9 +444,10 @@ impl SandboxManagerService {
         // cannot enforce its forward rules. Without the capability on the
         // installed binary, no gateway on this node can be brought up to it.
         let unsupported = policy.has_egress_forward_rules()
-            && !crate::gateway_capabilities::INSTALLED_GATEWAY
+            && crate::gateway_capabilities::INSTALLED_GATEWAY
                 .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
-                .await;
+                .await
+                == Some(false);
 
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
             matched_sandboxes: sandboxes.len() as u32,
