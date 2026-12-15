@@ -159,7 +159,10 @@ pplx-space-runtime-upgrade-campaign-store = { workspace = true }
 pplx-space-template-release-store = { workspace = true }
 pplx-space-sandbox-quarantine-store = { workspace = true }
 pplx-space-sandbox-residency = { workspace = true }
+pplx-space-rate-limit = { workspace = true }
+pplx-space-request-rate-limits = { workspace = true }
 pplx-space-sandbox-admission = { workspace = true }
+pplx-space-sandbox-admission-store = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sandbox-teardown = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }

@@ -1548,6 +1548,177 @@ async fn e2b_request_log_carries_client_address_and_user_agent() {
     assert_missing_event_field(event, "org_id");
 }
 
+async fn send_unauthenticated(app: &Router, method: Method, uri: String) -> TestResult<Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+/// Send `credential` the way the route's auth reads it: as the bearer token
+/// on a native route, the `x-api-key` on an ECW one.
+async fn send_with_credential(
+    app: &Router,
+    method: Method,
+    uri: String,
+    credential: &str,
+) -> TestResult<Response> {
+    let native = uri.starts_with("/v1/") || uri.starts_with("/api/v1/") || uri == "/v1";
+    let builder = Request::builder().method(method).uri(uri);
+    let builder = if native {
+        builder.header(header::AUTHORIZATION, format!("Bearer {credential}"))
+    } else {
+        builder.header("x-api-key", credential)
+    };
+    Ok(app.clone().oneshot(builder.body(Body::empty())?).await?)
+}
+
+/// The API key the rate-limit tests send. The test state has no accounts
+/// store, so a request the limiter admits goes on to fail auth: anything but
+/// a 429 is admitted.
+const RATE_LIMIT_TEST_KEY: &str = "e2b_rl_test";
+
+/// A limiter giving each listed route one cluster-wide token that won't
+/// refill during the test, and every other route a default too high to
+/// spend. Its buckets are fresh per run, so a shared store left none spent.
+async fn one_token_limiter(
+    mode: pplx_space_request_rate_limits::RateLimitMode,
+    routes: &[&str],
+) -> TestResult<
+    Option<(
+        Option<testcontainers::ContainerAsync<testcontainers_modules::redis::Redis>>,
+        crate::routes::rate_limit::ApiRateLimiter,
+    )>,
+> {
+    use crate::routes::rate_limit::ApiRateLimiter;
+    use pplx_space_request_rate_limits::RequestRateLimits;
+    use pplx_space_sandbox_admission_store::RequestRateBucket;
+
+    let Some((redis, url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
+        return Ok(None);
+    };
+    let limits = RequestRateLimits {
+        default: 1_000_000.0,
+        routes: routes
+            .iter()
+            .map(|route| ((*route).to_string(), 0.001))
+            .collect(),
+    };
+    Ok(Some((
+        redis,
+        ApiRateLimiter::new(mode, RequestRateBucket::from_url(&url)?, limits)
+            .with_key_prefix(&format!("test:{}", uuid::Uuid::now_v7())),
+    )))
+}
+
+/// An enforced, spent limit refuses its route before auth runs: the answer
+/// is the limit's 429, not auth's. Limits
+/// are configured by the span's `http.route`, so this also proves the
+/// middleware keys by axum's matched route template, exactly as spelled.
+/// The bucket is the route's, whoever calls: another credential is refused
+/// too, and so is a request without one. Routes not listed still reach auth.
+#[tokio::test]
+async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestResult {
+    use pplx_space_request_rate_limits::RateLimitMode;
+
+    let Some((_redis, limiter)) = one_token_limiter(
+        RateLimitMode::Enforce,
+        &[
+            "POST /e2b/api/v2/sandboxes/{sandboxID}/connect",
+            "POST /e2b/api/sandboxes/{sandboxID}/connect",
+            "POST /e2b/api/sandboxes/{sandboxID}/resume",
+            "POST /v1/sandboxes",
+            "POST /api/v1/sandboxes",
+        ],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut state = test_state().await;
+    state.request_rate_limiter = limiter;
+    let app = crate::routes::shared_host_router(state);
+    let sandbox_id = SandboxId::new();
+    let caller = RATE_LIMIT_TEST_KEY;
+
+    for uri in [
+        format!("/e2b/api/v2/sandboxes/{sandbox_id}/connect"),
+        format!("/e2b/api/sandboxes/{sandbox_id}/connect"),
+        format!("/e2b/api/sandboxes/{sandbox_id}/resume"),
+        "/v1/sandboxes".to_string(),
+        "/api/v1/sandboxes".to_string(),
+    ] {
+        // Each route has its own cluster bucket: the first request takes its
+        // only token and goes on to auth, the second is refused.
+        let first = send_with_credential(&app, Method::POST, uri.clone(), caller).await?;
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        let response = send_with_credential(&app, Method::POST, uri.clone(), caller).await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        assert!(
+            response.headers().contains_key(header::RETRY_AFTER),
+            "{uri}"
+        );
+        // Another caller shares the route's bucket, and so does a request
+        // with no credential.
+        let other = send_with_credential(&app, Method::POST, uri.clone(), "e2b_rl_other").await?;
+        assert_eq!(other.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        let anonymous = send_unauthenticated(&app, Method::POST, uri.clone()).await?;
+        assert_eq!(anonymous.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+    }
+    for (method, uri) in [
+        (Method::GET, format!("/e2b/api/sandboxes/{sandbox_id}")),
+        (
+            Method::POST,
+            format!("/e2b/api/sandboxes/{sandbox_id}/pause"),
+        ),
+        (Method::POST, "/e2b/api/v2/sandboxes".to_string()),
+        (Method::GET, "/v1/sandboxes".to_string()),
+    ] {
+        let response = send_with_credential(&app, method, uri.clone(), caller).await?;
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+    }
+    // Health checks are never limited.
+    let health = send_unauthenticated(&app, Method::GET, "/healthz".to_string()).await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// In observe mode a spent limit still admits: every request reaches auth.
+#[tokio::test]
+async fn an_observed_spent_rate_limit_admits() -> TestResult {
+    use pplx_space_request_rate_limits::RateLimitMode;
+
+    let Some((_redis, limiter)) = one_token_limiter(
+        RateLimitMode::Observe,
+        &["POST /e2b/api/v2/sandboxes/{sandboxID}/connect"],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut state = test_state().await;
+    state.request_rate_limiter = limiter;
+    let app = crate::routes::shared_host_router(state);
+    let sandbox_id = SandboxId::new();
+
+    for _ in 0..3 {
+        let response = send_with_credential(
+            &app,
+            Method::POST,
+            format!("/e2b/api/v2/sandboxes/{sandbox_id}/connect"),
+            RATE_LIMIT_TEST_KEY,
+        )
+        .await?;
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn e2b_fork_request_log_omits_raw_caller_metadata() {
     let events = Arc::new(Mutex::new(Vec::new()));
