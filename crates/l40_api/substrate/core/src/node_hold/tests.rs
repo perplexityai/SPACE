@@ -106,6 +106,7 @@ fn classify_teardown_suspend_status_treats_post_send_transport_failures_as_uncon
         tonic::Status::unavailable("connection refused"),
         tonic::Status::deadline_exceeded("deadline exceeded"),
         tonic::Status::cancelled("Timeout expired"),
+        tonic::Status::internal("db error: database is locked"),
     ] {
         assert!(
             matches!(
@@ -119,7 +120,6 @@ fn classify_teardown_suspend_status_treats_post_send_transport_failures_as_uncon
     for status in [
         tonic::Status::not_found("missing sandbox"),
         tonic::Status::failed_precondition("not suspendable"),
-        tonic::Status::internal("unexpected failure"),
     ] {
         assert!(
             matches!(

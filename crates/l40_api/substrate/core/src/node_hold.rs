@@ -90,14 +90,16 @@ pub enum NodeHeldTeardownSuspend {
     /// poll again within the settle window before quarantining.
     InProgress,
     /// The probe couldn't connect to the holding node's `node-api`, so this
-    /// request never reached it. Settles to `quarantined` when no
-    /// teardown-suspend was previously confirmed in progress, and defers
-    /// within `node_hold_teardown_settle` when a prior tick already confirmed
-    /// `InProgress`.
+    /// request never reached it. Settles to `quarantined` only when no earlier
+    /// probe answered `InProgress` or `Unconfirmed`; after either, the earlier
+    /// request may still be driving a suspend, so it defers within
+    /// `node_hold_teardown_settle`.
     WorkerUnreachable(String),
     /// The node may have admitted the request or may still run the execution:
-    /// the request was sent but failed in transport or timed out
-    /// (`Unavailable`, `DeadlineExceeded`, `Cancelled`), or the node answered
+    /// the request was sent but failed in transport, timed out, or failed
+    /// inside the node (`Unavailable`, `DeadlineExceeded`, `Cancelled`,
+    /// `Internal`, which sbx-mgr returns for a failed database read while a
+    /// driver may be running), or the node answered
     /// `Pending` with a reason (the requested generation doesn't own its
     /// local runtime, or its record is absent or deleting). Defers within
     /// `node_hold_teardown_settle` like `InProgress`, and settles to
@@ -205,10 +207,15 @@ pub(crate) fn classify_teardown_suspend_status(
     );
     // Tonic turns channel request timeouts (`TimeoutExpired`) into
     // `Code::Cancelled`. The request was already sent, so `Cancelled`,
-    // `Unavailable` and `DeadlineExceeded` leave its admission unknown.
+    // `Unavailable` and `DeadlineExceeded` leave its admission unknown, and
+    // sbx-mgr's `Internal` (a failed database read) doesn't stop a driver an
+    // earlier probe started.
     if matches!(
         status.code(),
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Cancelled
+            | tonic::Code::Internal
     ) {
         NodeHeldTeardownSuspend::Unconfirmed(detail)
     } else {
