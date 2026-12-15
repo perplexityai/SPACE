@@ -17,7 +17,8 @@ pub async fn suspend_still_pending(
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
             SELECT 1 FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
-             WHERE sn.id = $1 AND s.id = $2 AND sn.state = 'creating'
+             WHERE sn.id = $1 AND s.id = $2
+               AND (sn.state = 'creating' OR (sn.state = 'ready' AND s.lifecycle = 'started'))
                AND s.lifecycle IN ('started', 'suspending', 'paused')
                AND NOT EXISTS (
                    SELECT 1 FROM sandbox_k8s_executions e

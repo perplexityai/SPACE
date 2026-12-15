@@ -610,7 +610,6 @@ impl SandboxManagerService {
                 }
                 let response = response.into_inner();
                 Ok(Some(EnqueueArtifactBackupResponse {
-                    resident_paused: false,
                     local_artifact_id: artifact.local_artifact_id.to_string(),
                     artifact_kind: response.artifact_kind,
                     backup_attempt_id: response.backup_attempt_id,
@@ -1044,7 +1043,6 @@ impl SandboxManagerService {
                     "local artifact backup already in progress; joining existing attempt"
                 );
                 return Ok(Response::new(EnqueueArtifactBackupResponse {
-                    resident_paused: false,
                     local_artifact_id: artifact.local_artifact_id.to_string(),
                     artifact_kind: match artifact.artifact_kind {
                         pplx_space_snapshot_model::ArtifactKind::Disk => {
@@ -1120,7 +1118,6 @@ impl SandboxManagerService {
             }
         };
         Ok(Response::new(EnqueueArtifactBackupResponse {
-            resident_paused: false,
             local_artifact_id: artifact.local_artifact_id.to_string(),
             artifact_kind: match artifact.artifact_kind {
                 pplx_space_snapshot_model::ArtifactKind::Disk => {

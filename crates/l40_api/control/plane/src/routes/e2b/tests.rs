@@ -700,22 +700,6 @@ async fn connect_suspend_race_fixture(
     if !matches!(node, ConnectSuspendRaceNode::PriorCapture) {
         start_sandbox(pool, sandbox_id, Some(worker)).await?;
     }
-    insert_suspend_snapshot(
-        pool,
-        sandbox_id,
-        snapshot_id,
-        pplx_space_snapshot_model::SnapshotState::Creating,
-        (
-            matches!(node, ConnectSuspendRaceNode::Recorded).then_some(worker),
-            artifact_id,
-        ),
-        storage_uri,
-    )
-    .await?;
-    if matches!(node, ConnectSuspendRaceNode::PriorCapture) {
-        start_sandbox(pool, sandbox_id, Some(worker)).await?;
-    }
-    set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
     if let ConnectSuspendRaceNode::Unrecorded = node {
         // The running pod's execution names no node, and the row's only node
         // is the active one the create's finalization set, which the suspend
@@ -737,6 +721,22 @@ async fn connect_suspend_race_fixture(
         )
         .await?;
     }
+    insert_suspend_snapshot(
+        pool,
+        sandbox_id,
+        snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Creating,
+        (
+            matches!(node, ConnectSuspendRaceNode::Recorded).then_some(worker),
+            artifact_id,
+        ),
+        storage_uri,
+    )
+    .await?;
+    if matches!(node, ConnectSuspendRaceNode::PriorCapture) {
+        start_sandbox(pool, sandbox_id, Some(worker)).await?;
+    }
+    set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
     insert_connect_route_observed_state(pool, sandbox_id, worker, "paused").await?;
     let org = seed_organization(&app_state.pool).await?;
     let app = e2b_api_routes()
@@ -779,20 +779,7 @@ async fn spawn_connect_request(
             .await
             .expect("ECW test router is infallible")
     }));
-    if prior_capture {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let state = execution_generation(&fixture.app_state.pool, fixture.sandbox_id, 1)
-                    .await?
-                    .state;
-                if state == "recovering" {
-                    return TestResult::Ok(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-    } else {
+    if !prior_capture {
         tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
     }
     Ok(request)
@@ -813,17 +800,24 @@ async fn in_flight_connect_suspend_race_fixture(
     for _ in 0..connection_count {
         requests.push(spawn_connect_request(&race, prior_capture).await?);
     }
-    let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
-    assert!(carrier.active);
-    assert_eq!(
-        carrier.state,
-        if prior_capture {
-            "recovering"
-        } else {
-            "running"
+    if !prior_capture {
+        let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
+        assert!(carrier.active && carrier.state == "running");
+        assert!(requests.iter().all(|request| !request.is_finished()));
+        return Ok(InFlightConnectSuspendRaceFixture { race, requests });
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let state = execution_generation(&race.app_state.pool, race.sandbox_id, 1)
+                .await?
+                .state;
+            if state == "recovering" {
+                return TestResult::Ok(());
+            }
+            tokio::task::yield_now().await;
         }
-    );
-    assert!(requests.iter().all(|request| !request.is_finished()));
+    })
+    .await??;
 
     Ok(InFlightConnectSuspendRaceFixture { race, requests })
 }
@@ -5343,7 +5337,7 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
     }
 
     // Arrange.
-    let InFlightConnectSuspendRaceFixture { race, requests } =
+    let InFlightConnectSuspendRaceFixture { race, mut requests } =
         in_flight_connect_suspend_race_fixture.await?;
 
     // Act.
@@ -5358,6 +5352,14 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
         )
         .await?
         .ok_or("the upload attempt is open")?;
+        if _connection_count == 2 {
+            finalization.commit().await?;
+            requests.push(spawn_connect_request(&race, false).await?);
+            let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
+            assert!(carrier.active && carrier.state == "running");
+            assert!(requests.iter().all(|request| !request.is_finished()));
+            finalization = race.app_state.pool.begin().await?;
+        }
     }
     pplx_space_sandbox_store::row_locks::lock_id(&mut *finalization, race.sandbox_id)
         .await?
@@ -6242,9 +6244,13 @@ async fn assert_connect_success_response(
 }
 
 #[cfg(feature = "kubernetes")]
+#[rstest]
+#[case::committed("suspended")]
+#[case::stalled_promotion_with_live_pause("paused")]
 #[tokio::test(flavor = "current_thread")]
-async fn committed_local_suspend_promotes_on_delete_and_connect_without_waiting_for_replication()
--> TestResult {
+async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
+    #[case] lifecycle: &str,
+) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -6256,7 +6262,7 @@ async fn committed_local_suspend_promotes_on_delete_and_connect_without_waiting_
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     configure_test_ecw_credential_keyring(&mut state);
     let id = SandboxId::new();
-    insert_connect_route_sandbox(&db.pool, id, "suspended", "on_node", Some(node)).await?;
+    insert_connect_route_sandbox(&db.pool, id, lifecycle, "on_node", Some(node)).await?;
     initialize_route_provenance(&db.pool, id).await?;
     let artifact = Uuid::now_v7();
     let snapshot = SnapshotId::new();
@@ -6284,6 +6290,15 @@ async fn committed_local_suspend_promotes_on_delete_and_connect_without_waiting_
         worker.state().take_suspend_promotion(&id.to_string()).await,
         Some(expected.clone())
     );
+    let key = id.to_string();
+    if lifecycle == "paused" {
+        worker.state().ensure_default_running(&key).await?;
+        worker.state().set_status(&key, "paused").await?;
+        worker
+            .state()
+            .stall_promotion_on_paused_vm(key.clone(), artifact.to_string())
+            .await;
+    }
     let app = e2b_api_routes()
         .layer(Extension(AuthOrg(org)))
         .layer(Extension(test_ecw_host_config()))
@@ -6295,8 +6310,9 @@ async fn committed_local_suspend_promotes_on_delete_and_connect_without_waiting_
             body: None,
         },
     )?;
-    let response = tokio::time::timeout(Duration::from_secs(5), app.oneshot(request)).await??;
+    let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await??;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(worker.state().wakes(&key).await.len(), 1);
     assert_eq!(
         worker.state().take_suspend_promotion(&id.to_string()).await,
         Some(expected)

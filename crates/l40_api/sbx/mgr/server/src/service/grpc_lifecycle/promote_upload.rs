@@ -62,18 +62,7 @@ impl SandboxManagerService {
             )
             .await;
         }
-        // A failed plaintext handoff can leave a live VM and a durable
-        // backup of the same capture. Don't make resume wait on replication.
-        let resident_paused = self.lookup_sandbox(sandbox_id).is_ok_and(|row| {
-            row.id == sandbox_id
-                && row.state.is_unowned(crate::state::SandboxState::Paused)
-                && row.current_local_artifact_id == Some(artifact)
-                && row.current_local_artifact_origin == Some(ArtifactOrigin::Suspend)
-                && row.current_local_artifact_kind == Some(ArtifactKind::Full)
-                && (self.sandbox_runtime_live)(sandbox_id)
-        });
         Ok(Response::new(EnqueueArtifactBackupResponse {
-            resident_paused,
             local_artifact_id: artifact.to_string(),
             artifact_kind: crate::proto::ArtifactKind::Full as i32,
             backup_attempt_id: payload.snapshot_id,

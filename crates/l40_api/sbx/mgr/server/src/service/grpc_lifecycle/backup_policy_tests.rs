@@ -640,7 +640,6 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
             },
         );
         let mut service = SandboxManagerService::for_test(conn);
-        service.sandbox_runtime_live = Arc::new(|_| true);
         service.snapshot_upload_config = case.default_bucket.map(|b| Arc::new(upload_config(b)));
         let sandbox = service.lookup_sandbox(&id).unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -790,47 +789,6 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         if case.origin == ArtifactOrigin::Suspend {
             let response = result.unwrap().into_inner();
             assert_eq!(response.backup_attempt_id, returned_attempt);
-            assert!(!response.resident_paused);
-            assert_eq!(
-                priority(),
-                pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
-            );
-            if case.committed {
-                assert_eq!(snapshot_upload_jobs(&service, &id), 1);
-                continue;
-            }
-            {
-                let conn = service.db_conn().unwrap();
-                assert!(crate::db::begin_suspend(&conn, &id, local_artifact_id).unwrap());
-                assert!(
-                    crate::db::rollback_published_suspend_to_paused(
-                        &conn,
-                        &sandbox,
-                        local_artifact_id,
-                        snapshot_dir.to_str().unwrap(),
-                    )
-                    .unwrap()
-                );
-            }
-            // A volume manager that accepts the connection but never
-            // answers mustn't suppress the independent resident proof.
-            let socket = root.path().join("stalled.sock");
-            let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            service.volume_manager_socket_path = socket;
-            let mut submitted = payload;
-            submitted.job_ids.push(pplx_space_accounts::JobId::new());
-            crate::snapshot_upload_jobs::persist_submitted_transfer_ids(
-                &service.db,
-                &job_id,
-                &submitted,
-            )
-            .unwrap();
-            let rolled_back = service
-                .enqueue_artifact_backup(promote(returned_attempt))
-                .await
-                .unwrap()
-                .into_inner();
-            assert!(rolled_back.resident_paused);
             assert_eq!(
                 priority(),
                 pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY

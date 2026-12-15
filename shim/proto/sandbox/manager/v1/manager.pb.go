@@ -6906,11 +6906,8 @@ type EnqueueArtifactBackupResponse struct {
 	LocalArtifactId string                 `protobuf:"bytes,1,opt,name=local_artifact_id,json=localArtifactId,proto3" json:"local_artifact_id,omitempty"`
 	ArtifactKind    ArtifactKind           `protobuf:"varint,2,opt,name=artifact_kind,json=artifactKind,proto3,enum=space.sandbox.manager.v1.ArtifactKind" json:"artifact_kind,omitempty"`
 	BackupAttemptId string                 `protobuf:"bytes,3,opt,name=backup_attempt_id,json=backupAttemptId,proto3" json:"backup_attempt_id,omitempty"`
-	// Promotion only: this capture's suspend rolled back to a paused live
-	// VM. The normal fenced Wake can resume it without restoring a backup.
-	ResidentPaused bool `protobuf:"varint,4,opt,name=resident_paused,json=residentPaused,proto3" json:"resident_paused,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *EnqueueArtifactBackupResponse) Reset() {
@@ -6962,13 +6959,6 @@ func (x *EnqueueArtifactBackupResponse) GetBackupAttemptId() string {
 		return x.BackupAttemptId
 	}
 	return ""
-}
-
-func (x *EnqueueArtifactBackupResponse) GetResidentPaused() bool {
-	if x != nil {
-		return x.ResidentPaused
-	}
-	return false
 }
 
 type EvictClusterDeletedSandboxRequest struct {
@@ -14431,12 +14421,11 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\rsnapshot_name\x18\x04 \x01(\tH\x00R\fsnapshotName\x12,\n" +
 	"\x11local_artifact_id\x18\x05 \x01(\tH\x00R\x0flocalArtifactId\x12f\n" +
 	"\x16promote_suspend_upload\x18\x06 \x01(\v2..space.sandbox.manager.v1.PromoteSuspendUploadH\x00R\x14promoteSuspendUploadB\b\n" +
-	"\x06source\"\xed\x01\n" +
+	"\x06source\"\xc4\x01\n" +
 	"\x1dEnqueueArtifactBackupResponse\x12*\n" +
 	"\x11local_artifact_id\x18\x01 \x01(\tR\x0flocalArtifactId\x12K\n" +
 	"\rartifact_kind\x18\x02 \x01(\x0e2&.space.sandbox.manager.v1.ArtifactKindR\fartifactKind\x12*\n" +
-	"\x11backup_attempt_id\x18\x03 \x01(\tR\x0fbackupAttemptId\x12'\n" +
-	"\x0fresident_paused\x18\x04 \x01(\bR\x0eresidentPaused\"B\n" +
+	"\x11backup_attempt_id\x18\x03 \x01(\tR\x0fbackupAttemptId\"B\n" +
 	"!EvictClusterDeletedSandboxRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"$\n" +

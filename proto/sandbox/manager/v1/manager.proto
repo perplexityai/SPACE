@@ -1304,9 +1304,6 @@ message EnqueueArtifactBackupResponse {
   string local_artifact_id = 1;
   ArtifactKind artifact_kind = 2;
   string backup_attempt_id = 3;
-  // Promotion only: this capture's suspend rolled back to a paused live
-  // VM. The normal fenced Wake can resume it without restoring a backup.
-  bool resident_paused = 4;
 }
 
 message EvictClusterDeletedSandboxRequest {

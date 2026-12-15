@@ -660,8 +660,24 @@ impl WorkerApi for SimWorkerApiService {
     ) -> Result<Response<sbx::StateResponse>, Status> {
         let req = request.into_inner();
         let (found, missing) = self.state.state_of(&req.sandbox_ids).await;
+        let pins = self.state.stalled_promotions.lock().await;
+        let sandboxes = found
+            .iter()
+            .map(|rec| {
+                let mut info = sandbox_info_from_record(rec);
+                if rec.status == status::PAUSED
+                    && let Some(pin) = pins.get(&rec.sandbox_id)
+                {
+                    info.runtime_alive = true;
+                    info.current_local_artifact_id = Some(pin.clone());
+                    info.current_local_artifact_kind = Some(sbx::ArtifactKind::Full as i32);
+                    info.current_local_artifact_origin = Some(sbx::ArtifactOrigin::Suspend as i32);
+                }
+                info
+            })
+            .collect();
         Ok(Response::new(sbx::StateResponse {
-            sandboxes: found.iter().map(sandbox_info_from_record).collect(),
+            sandboxes,
             missing_ids: missing,
         }))
     }
@@ -887,7 +903,6 @@ impl WorkerApi for SimWorkerApiService {
         let local_artifact_id = match request.source {
             Some(sbx::enqueue_artifact_backup_request::Source::PromoteSuspendUpload(hint)) => {
                 let response = sbx::EnqueueArtifactBackupResponse {
-                    resident_paused: false,
                     local_artifact_id: hint.local_artifact_id.clone(),
                     artifact_kind: sbx::ArtifactKind::Full as i32,
                     backup_attempt_id: hint.backup_attempt_id.clone(),
@@ -896,14 +911,22 @@ impl WorkerApi for SimWorkerApiService {
                     .promotions
                     .lock()
                     .await
-                    .insert(request.sandbox_id, hint);
+                    .insert(request.sandbox_id.clone(), hint);
+                if self
+                    .state
+                    .stalled_promotions
+                    .lock()
+                    .await
+                    .contains_key(&request.sandbox_id)
+                {
+                    return std::future::pending().await;
+                }
                 return Ok(Response::new(response));
             }
             Some(sbx::enqueue_artifact_backup_request::Source::LocalArtifactId(value)) => value,
             _ => LocalArtifactId::new().to_string(),
         };
         Ok(Response::new(sbx::EnqueueArtifactBackupResponse {
-            resident_paused: false,
             local_artifact_id,
             artifact_kind: request.expected_artifact_kind,
             backup_attempt_id: BackupAttemptId::new().to_string(),

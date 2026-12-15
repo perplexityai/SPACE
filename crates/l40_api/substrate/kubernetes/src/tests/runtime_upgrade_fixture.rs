@@ -431,7 +431,6 @@ impl WorkerApiInternal for ScriptedNode {
 pub(crate) fn backup_enqueued() -> ScriptedReply {
     ScriptedReply::message(
         &pplx_space_sbx_mgr_client::proto::EnqueueArtifactBackupResponse {
-            resident_paused: false,
             local_artifact_id: pplx_space_snapshot_model::LocalArtifactId::new().to_string(),
             artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Disk as i32,
             backup_attempt_id: uuid::Uuid::now_v7().to_string(),

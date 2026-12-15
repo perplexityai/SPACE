@@ -165,26 +165,17 @@ impl LifecycleController {
             let mut node_api =
                 retrying_worker_node_api(&endpoint, HINT_BUDGET).map_err(|e| e.to_string())?;
             let mut client = WorkerApiClient::new(&mut node_api);
-            let promoted = client
-                .enqueue_sandbox_artifact_backup(
-                    promotion_request(id, artifact, upload.id),
-                    HINT_BUDGET,
-                )
-                .await
-                .is_ok_and(|response| {
-                    let reply = response.into_inner();
-                    reply.resident_paused
-                        && reply.local_artifact_id == artifact.to_string()
-                        && reply.backup_attempt_id == upload.id.to_string()
-                });
+            // Reserve time for State even if promotion stalls or retries.
+            // Only State proves a live resident on both old and new workers.
+            let hint = client.enqueue_sandbox_artifact_backup(
+                promotion_request(id, artifact, upload.id),
+                HINT_BUDGET,
+            );
             let Some(sandbox) = waiting else {
+                let _ = hint.await;
                 return Ok(false);
             };
-            if promoted && sandbox.active_node_id == Some(node_id) {
-                return Ok(true);
-            }
-            // Old nodes reject the unknown promotion arm. Their State RPC
-            // still knows the live runtime, its pin and execution identity.
+            let _ = tokio::time::timeout(HINT_BUDGET / 4, hint).await;
             let state = client
                 .sandbox_state(
                     StateRequest {

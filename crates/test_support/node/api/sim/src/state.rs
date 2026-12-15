@@ -146,6 +146,7 @@ pub struct SimState {
     failing_wakes: Arc<Mutex<HashSet<String>>>,
     wakes: Arc<Mutex<HashMap<String, Vec<Option<WakeTransition>>>>>,
     refused_artifact_backups: Arc<Mutex<HashMap<String, tonic::Code>>>,
+    pub(crate) stalled_promotions: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) promotions:
         Arc<Mutex<HashMap<String, pplx_space_sbx_mgr_client::proto::PromoteSuspendUpload>>>,
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
@@ -196,6 +197,7 @@ impl SimState {
             failing_wakes: Default::default(),
             wakes: Default::default(),
             refused_artifact_backups: Default::default(),
+            stalled_promotions: Default::default(),
             promotions: Default::default(),
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
@@ -368,6 +370,10 @@ impl SimState {
             .get(sandbox_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub async fn stall_promotion_on_paused_vm(&self, id: String, artifact: String) {
+        self.stalled_promotions.lock().await.insert(id, artifact);
     }
 
     /// Take the last scheduling hint received for this sandbox, if any.

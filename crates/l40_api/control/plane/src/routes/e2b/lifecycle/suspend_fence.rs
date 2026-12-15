@@ -119,15 +119,7 @@ async fn wait_for_suspend(
     }
     // The transfer alone isn't a commit. Never give the old carrier to
     // started recovery while it still belongs to the finalizer.
-    let fresh = fetch_scoped_sandbox(state, scope, &sandbox.id.to_string()).await?;
-    if let Some(error) = teardown_lifecycle_connect_error(&fresh) {
-        return Err(error);
-    }
-    let native = state
-        .sandbox_controller
-        .tracked_response(&state.pool, fresh.clone())
-        .await
-        .map_err(controller_error)?;
+    let (fresh, native) = reload(state, scope, sandbox).await?;
     match fresh.lifecycle.parse() {
         Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {}
         Ok(SandboxLifecycle::Paused) if fresh.lifecycle != sandbox.lifecycle => {}
@@ -137,14 +129,8 @@ async fn wait_for_suspend(
             // execution locks, just as if connect had arrived after Ready.
             let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
                 .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "failed to check suspend attempt");
-                    suspend_pending()
-                })?;
-            if !matches!(
-                status.as_deref().and_then(|s| s.parse().ok()),
-                Some(pplx_space_snapshot_model::SnapshotState::Ready)
-            ) {
+                .map_err(|_| suspend_pending())?;
+            if status.as_deref() != Some(pplx_space_snapshot_model::SnapshotState::Ready.as_str()) {
                 return Err(suspend_pending());
             }
         }
@@ -172,10 +158,7 @@ async fn refresh_resident(
     scope: &SandboxAccessScope,
     original: &Sandbox,
 ) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
-    let fresh = fetch_scoped_sandbox(state, scope, &original.id.to_string()).await?;
-    if let Some(error) = teardown_lifecycle_connect_error(&fresh) {
-        return Err(error);
-    }
+    let (fresh, native) = reload(state, scope, original).await?;
     if fresh.active_node_id != original.active_node_id
         || fresh.active_execution_generation != original.active_execution_generation
         || fresh.active_pod_uid != original.active_pod_uid
@@ -186,6 +169,18 @@ async fn refresh_resident(
         )
     {
         return Err(suspend_pending());
+    }
+    Ok((fresh, native))
+}
+
+async fn reload(
+    state: &AppState,
+    scope: &SandboxAccessScope,
+    original: &Sandbox,
+) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
+    let fresh = fetch_scoped_sandbox(state, scope, &original.id.to_string()).await?;
+    if let Some(error) = teardown_lifecycle_connect_error(&fresh) {
+        return Err(error);
     }
     let native = state
         .sandbox_controller

@@ -7736,15 +7736,34 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
     let node_id = NodeId::new();
 
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Started).await?;
-    fixture
+    let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
         .await?;
     place_on_node(fixture, sandbox_id, node_id, "portable-node", "10.90.0.10").await?;
+    fixture
+        .store
+        .persist_pod_metadata(
+            sandbox_id,
+            execution.generation,
+            Some("portable-pod"),
+            Some("10.90.0.40"),
+            None,
+        )
+        .await?;
     // Time passes since the placement, so a finalization that refreshed or
     // clamped an old placement clock would show.
     let prior_placement = aged_clock()?;
     age_placement_changed_at(&fixture.pool, sandbox_id, prior_placement).await?;
+
+    // Connect saw no suspend. Registration wins the row lock before recovery.
+    let generation = Some(execution.generation);
+    use pplx_space_snapshot_store::upload::reconnect_upload;
+    assert!(
+        reconnect_upload(&fixture.pool, sandbox_id, generation)
+            .await?
+            .is_none()
+    );
 
     // The suspend's backup is registered before the suspend finalizes, for
     // the artifact the suspend then commits.
@@ -7759,6 +7778,10 @@ async fn finish_suspended_execution_keeps_fresh_snapshot_portable(
         Some((artifact_id, ArtifactKind::Full, ArtifactOrigin::Suspend)),
     )
     .await?;
+    assert!(matches!(
+        fixture.store.claim_started_recovery(sandbox_id).await,
+        Err(SubstrateError::SuspendInFlight { .. })
+    ));
     finish_suspended_execution_with_artifact(fixture, sandbox_id, artifact_id).await?;
 
     let placement_changed_at = stored_sandbox_record(&fixture.pool, sandbox_id)
