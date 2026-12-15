@@ -267,6 +267,20 @@ pub(super) fn sync_cluster_drill(st: &Store, s: &UpgradeState) -> LockRes {
 }
 
 impl UpgradeStateStore {
+    pub(super) fn hold_cluster_no_drill(&mut self) -> Result<(), StateFileError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        if self.cluster_lock.is_none() {
+            self.cluster_lock = Some(lock_cluster_drill(self, true, None)?);
+        }
+        let lock = self.lock_for_capture()?;
+        self.load_with_lock(lock.as_ref())?
+            .map(|s| s.ensure_no_active_drill(self.path()))
+            .transpose()?;
+        Ok(())
+    }
+
     pub(super) fn hold_lock_no_drill(&mut self) -> Result<(), StateFileError> {
         if self.dry_run {
             return Ok(());

@@ -2,7 +2,9 @@
 
 use std::{cmp::Reverse, collections::BTreeMap, collections::BTreeSet, time::Duration};
 
-use super::super::build_runner::{BuildEnvelope, extract_conflict_job_id, probe_key_conflict};
+use super::super::build_runner::{
+    BuildEnvelope, BuildRunnerContext, extract_conflict_job_id, probe_key_conflict,
+};
 use super::super::guards::{
     GUARD_TAG_PREFIX, TemplateReleaseRow, api_error as api_err, error_is_retryable_conflict,
     extract_twin_original_release_id,
@@ -336,7 +338,14 @@ async fn clear_unsubmitted_seed_key(ctx: &mut Ctx<'_>, ik: &str, dl: Instant) ->
     let bad = |_| CliError::Argument("invalid seed key".into());
     let hdr = HeaderValue::from_str(ik).map_err(bad)?;
     let sdl = std::time::Instant::now() + rem_timeout(Some(dl))?;
-    if !idem_is_fresh(ik) || probe_key_conflict((ctx.client, sdl, Some(ctx.poll())), &hdr).await? {
+    let probe_ctx = BuildRunnerContext {
+        client: ctx.client,
+        store: ctx.store,
+        deadline: sdl,
+        poll_interval: ctx.poll(),
+        dry_run: ctx.args.dry_run,
+    };
+    if !idem_is_fresh(ik) || probe_key_conflict(&probe_ctx, Some(ctx.poll()), &hdr).await? {
         return Ok(false);
     }
     ctx.state.drill.pending_seed_build = None;

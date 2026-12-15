@@ -399,18 +399,19 @@ fn has_live_replay_window(submitted_at: Timestamp) -> bool {
     Timestamp::now().duration_since(submitted_at) < KEY_REPLAY_RETENTION_WINDOW
 }
 
-pub(super) type ProbeCtx<'a> = (&'a AdminClient, Instant, Option<Duration>);
-
 pub(super) async fn probe_key_conflict(
-    (client, deadline, retry_delay): ProbeCtx<'_>,
+    ctx: &BuildRunnerContext<'_>,
+    retry_delay: Option<Duration>,
     header_value: &HeaderValue,
 ) -> Result<bool, CliError> {
     let options = IdempotentPostOptions {
-        deadline,
+        deadline: ctx.deadline,
         retry_delay,
         max_attempts: if retry_delay.is_some() { usize::MAX } else { 1 },
     };
-    let probe_url = client.admin_url("/system-templates/code-runtime/builds");
+    let probe_url = ctx
+        .client
+        .admin_url("/system-templates/code-runtime/builds");
     let probe_req = IdempotentBuildRequest {
         header_value: header_value.clone(),
         payload: json!({
@@ -418,7 +419,7 @@ pub(super) async fn probe_key_conflict(
         }),
     };
     let (probe_status, probe_body) =
-        post_with_idempotency_key(client, options, &probe_url, &probe_req).await?;
+        post_with_idempotency_key(ctx, options, &probe_url, &probe_req).await?;
     if probe_status == 404 {
         return Ok(false);
     }
@@ -1124,7 +1125,7 @@ impl AdminClient {
             decode(&body, "cluster")?,
             dry_run,
         )?;
-        store.hold_lock_no_drill()?;
+        store.hold_cluster_no_drill()?;
         let ctx = BuildRunnerContext {
             client: self,
             store: &store,
