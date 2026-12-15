@@ -164,6 +164,7 @@ jobs:
         env:
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+          SPACE_KIND_PREPULL_OBSERVABILITY: "1"
           SPACE_KIND_TELEMETRY_MODE: otel
           SPACE_CI_IMAGE_MIRROR: ghcr
           SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
