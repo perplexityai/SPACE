@@ -229,20 +229,32 @@ impl AdminClient {
                 && state_doc.capture_baseline_policy(policy.to_saved_snapshot());
             let state_mutated =
                 prior_state.is_none() || captured_baseline || bound_target.is_some();
-            store.save(&state_doc, lock.as_ref())?;
+            let restore_state = |prior: Option<&UpgradeState>| {
+                if let Some(prev) = prior {
+                    store.save(prev, lock.as_ref())
+                } else {
+                    store.remove_with_lock(lock.as_ref()).map(|_| ())
+                }
+            };
+            if let Err(save_err) = store.save(&state_doc, lock.as_ref()) {
+                let mut msg = format!(
+                    "failed to save rollback state at {}: {save_err}; inspect the saved state file before retrying or restoring",
+                    store.path().display()
+                );
+                if !args.dry_run
+                    && state_mutated
+                    && let Err(cleanup_err) = restore_state(prior_state.as_ref())
+                {
+                    msg.push_str(&format!(" (cleanup also failed: {cleanup_err})"));
+                }
+                return Err(CliError::Transport(msg));
+            }
             state_capture = Some(BlockStateCaptureSummary {
                 state_file: state_path_display,
                 captured_baseline,
                 bound_target,
             });
             if !args.dry_run {
-                let restore_state = |prior: Option<&UpgradeState>| {
-                    if let Some(prev) = prior {
-                        store.save(prev, lock.as_ref())
-                    } else {
-                        store.remove_with_lock(lock.as_ref()).map(|_| ())
-                    }
-                };
                 let bh = captured_baseline.then_some((&mut state_doc, &store, lock.as_ref()));
                 let res = self
                     .apply_environment_blocks(

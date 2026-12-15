@@ -43,18 +43,27 @@ pub(super) fn upgrade_parses(args: &[&str]) -> bool {
     Cli::try_parse_from(["space-admin-cli", "runtime", "upgrade"].iter().chain(args)).is_ok()
 }
 
-pub(super) async fn run_raw(client: &AdminClient, raw: &str) -> Result<String, CliError> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    client.runtime_command(upgrade(&parts)).await
+pub(super) async fn run_args(client: &AdminClient, args: &[&str]) -> Result<String, CliError> {
+    client.runtime_command(upgrade(args)).await
 }
 
-pub(super) async fn run_gate_raw(client: &AdminClient, raw: &str) -> (Value, String) {
-    match run_raw(client, raw).await.unwrap_err() {
+pub(super) async fn run_gate_args(client: &AdminClient, args: &[&str]) -> (Value, String) {
+    match run_args(client, args).await.unwrap_err() {
         CliError::Preflight { output, summary } => {
             (serde_json::from_str(&output).unwrap(), summary)
         }
         other => panic!("expected Preflight gate error, got {other:?}"),
     }
+}
+
+pub(super) async fn run_raw(client: &AdminClient, raw: &str) -> Result<String, CliError> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    run_args(client, &parts).await
+}
+
+pub(super) async fn run_gate_raw(client: &AdminClient, raw: &str) -> (Value, String) {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    run_gate_args(client, &parts).await
 }
 
 pub(super) fn env_ref(raw: &str) -> EnvironmentReference {

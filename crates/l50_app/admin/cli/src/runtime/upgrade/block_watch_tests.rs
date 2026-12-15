@@ -1,6 +1,8 @@
 use super::{CliError, lagging::LaggingNodeFenceStatus};
 use crate::runtime::tests::{E0, E1, with_server};
-use crate::runtime::upgrade::tests::{BUILDER_B, CLUSTER_A, E2, WORKER_A, run_gate_raw, run_raw};
+use crate::runtime::upgrade::tests::{
+    BUILDER_B, CLUSTER_A, E2, WORKER_A, run_args, run_gate_args, run_gate_raw, run_raw,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -93,11 +95,20 @@ struct BlockMock {
     default_env: Option<&'static str>,
     puts: usize,
     cordons: Vec<String>,
+    cluster_calls: usize,
+    dir_at_state_on_confirm: Option<std::path::PathBuf>,
 }
 fn block_router(state: SharedMock) -> Router {
     Router::new()
         .route("/admin/api/v1/cluster", get(|State(m): State<SharedMock>| async move {
-            let cid = m.lock().await.cluster_id;
+            let mut g = m.lock().await;
+            g.cluster_calls += 1;
+            if g.cluster_calls == 2
+                && let Some(path) = g.dir_at_state_on_confirm.take()
+            {
+                let _ = std::fs::create_dir(&path);
+            }
+            let cid = g.cluster_id;
             Json(json!({"id": if cid.is_empty() { CLUSTER_A } else { cid }, "name": "alpha"}))
         }))
         .route("/admin/api/v1/runtime-environments", get(|State(m): State<SharedMock>| async move {
@@ -241,31 +252,66 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         catch_up_a: true,
         ..Default::default()
     }));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("space dir ")
+        .tempdir()
+        .unwrap();
     let sf = dir.path().join("state.json").to_string_lossy().into_owned();
+    let dir_path = dir.path().to_path_buf();
     with_server(block_router(Arc::clone(&mock)), |c| async move {
-        let blk = |x: &str| format!("block --environment {E0} --state-file {sf} {x}");
+        let blk_argv = |sf_path: &str, extra: &str| {
+            let mut argv: Vec<String> = vec!["block".into(), "--environment".into(), E0.into(), "--state-file".into(), sf_path.into()];
+            argv.extend(extra.split_whitespace().map(str::to_string));
+            argv
+        };
+        let run_blk = |sf_path: &str, extra: &str| {
+            let argv = blk_argv(sf_path, extra);
+            let client = &c;
+            async move {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                run_args(client, &refs).await
+            }
+        };
+        let gate_blk = |sf_path: &str, extra: &str| {
+            let argv = blk_argv(sf_path, extra);
+            let client = &c;
+            async move {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                run_gate_args(client, &refs).await
+            }
+        };
         let base = format!("--target {E1} --strand --wait-timeout 0s --reason cve --json");
         for bad in ["a".repeat(1025), "é".repeat(1025)] {
-            assert!(matches!(run_raw(&c, &blk(&format!("--target {E1} --reason {bad} --dry-run"))).await.unwrap_err(), CliError::Argument(ref m) if m.contains("1024")) && !std::path::Path::new(&sf).exists());
+            assert!(matches!(run_blk(&sf, &format!("--target {E1} --reason {bad} --dry-run")).await.unwrap_err(), CliError::Argument(ref m) if m.contains("1024")) && !std::path::Path::new(&sf).exists());
         }
         let ok_1024 = "é".repeat(1024);
-        let (dry, _) = run_gate_raw(&c, &blk(&format!("--target {E1} --reason {ok_1024} --dry-run --json"))).await;
+        let (dry, _) = gate_blk(&sf, &format!("--target {E1} --reason {ok_1024} --dry-run --json")).await;
         assert!(dry["contained"] == false && dry["environments"][0]["outcome"] == "requires_strand" && mock.lock().await.puts == 0 && !std::path::Path::new(&sf).exists());
+        // store.save failure surfaces explicit operator inspection guidance before any remote PUT.
+        {
+            let fail_dir = dir_path.join("fail state");
+            std::fs::create_dir(&fail_dir).unwrap();
+            let fail_sf = fail_dir.join("state.json");
+            let fail_sf_str = fail_sf.to_string_lossy().into_owned();
+            { let mut g = mock.lock().await; g.cluster_calls = 0; g.dir_at_state_on_confirm = Some(fail_sf.clone()); }
+            let save_err = run_blk(&fail_sf_str, &base).await.unwrap_err();
+            let _ = std::fs::remove_dir(&fail_sf);
+            assert!(matches!(save_err, CliError::Transport(ref m) if m.contains("inspect the saved state file before retrying or restoring")) && mock.lock().await.puts == 0);
+        }
         { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current) = (Some(E0), 3, false); }
-        let s500 = run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0;
+        let s500 = gate_blk(&sf, &format!("--cordon-lagging {base}")).await.0;
         assert!(has_fail(&s500, "write outcome unconfirmed") && !s500["nodes"]["lagging_nodes"].as_array().unwrap().is_empty() && mock.lock().await.cordons.is_empty());
         { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current, g.fail_412, g.switch_cluster_on_412) = (None, 4, true, true, true); }
-        assert!(matches!(run_raw(&c, &blk(&base)).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
+        assert!(matches!(run_blk(&sf, &base).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
         { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412, g.switch_cluster_on_412) = (CLUSTER_A, "deprecated", 4, true, true); }
         std::fs::remove_file(&sf).unwrap();
-        assert!(matches!(run_raw(&c, &blk(&base)).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
+        assert!(matches!(run_blk(&sf, &base).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
         assert!(!std::path::Path::new(&sf).exists());
         { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412) = (CLUSTER_A, "allowed", 6, true); }
-        assert!(run_raw(&c, &blk(&format!("--target {E1} --strand --wait-timeout 500ms --poll-interval 10ms --reason cve"))).await.unwrap().contains("CONTAINED") && mock.lock().await.reconcile_calls >= 1);
+        assert!(run_blk(&sf, &format!("--target {E1} --strand --wait-timeout 500ms --poll-interval 10ms --reason cve")).await.unwrap().contains("CONTAINED") && mock.lock().await.reconcile_calls >= 1);
         assert!(std::fs::read_to_string(&sf).unwrap().contains("\"allowed\""));
         { let mut g = mock.lock().await; g.e0_state = "deprecated"; g.fail_nodes_once = true; }
-        let se = run_gate_raw(&c, &blk(&base)).await.0;
+        let se = gate_blk(&sf, &base).await.0;
         assert!(se["live_policy_available"] == false && se["policy_generation"].is_null() && se["default_environment_ref"].is_null());
         {
             let mut g = mock.lock().await;
@@ -276,37 +322,37 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
             g.nodes.extend([b, cc, d, MockNode::worker(WORKER_D, false, 4)]);
         }
         let find = |v: &Value, id: &str| v["nodes"]["lagging_nodes"].as_array().unwrap().iter().find(|n| n["node_id"] == id).unwrap().clone();
-        let fence_check = run_gate_raw(&c, &blk("--wait-timeout 0s --reason r --json")).await.0;
+        let fence_check = gate_blk(&sf, "--wait-timeout 0s --reason r --json").await.0;
         assert!(find(&fence_check, WORKER_D)["fence_status"] == LaggingNodeFenceStatus::UnfencedDrainSupported.as_str() && find(&fence_check, WORKER_D)["fence_gap"].as_str().unwrap().contains("drain-node"));
         assert!(find(&fence_check, WORKER_C)["fence_status"] == LaggingNodeFenceStatus::UnfencedUnknown.as_str() && find(&fence_check, WORKER_C)["fence_gap"].is_string());
-        let lag = run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 0s --reason r --json")).await.0;
+        let lag = gate_blk(&sf, "--cordon-lagging --wait-timeout 0s --reason r --json").await.0;
         assert!(find(&lag, WORKER_D)["fence_status"] == LaggingNodeFenceStatus::CordonedOnly.as_str() && find(&lag, WORKER_D)["cordoned"] == true && mock.lock().await.cordons.iter().any(|id| id == WORKER_D));
         mock.lock().await.nodes[0].drain_info = Some(json!({"generation": 1, "cancelling": false, "fenced": false, "reported_at": OBS_AT, "evacuated_total": [], "evacuated": [], "pending": [{"sandbox_id": "s1", "wait": "hold", "running": true}], "blocked": []}));
-        let held = find(&run_gate_raw(&c, &blk("--wait-timeout 0s --reason r --json")).await.0, WORKER_A);
+        let held = find(&gate_blk(&sf, "--wait-timeout 0s --reason r --json").await.0, WORKER_A);
         assert!(held["fence_status"] == LaggingNodeFenceStatus::V2DrainSealedHolding.as_str() && held["fence_gap"].is_string());
         // Controlled-time final verification scan: completed final scan cordons; stalled final scan does not.
         tokio::time::pause();
         { let mut g = mock.lock().await; g.cordons.clear(); g.nodes.truncate(1); (g.nodes[0].cordoned, g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_info, g.scan_calls, g.stall_scan2) = (Some(false), None, None, None, 0, false); }
-        let fast_lag = run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason fl --json")).await.0;
+        let fast_lag = gate_blk(&sf, "--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason fl --json").await.0;
         assert!(find(&fast_lag, WORKER_A)["cordoned"] == true && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
         { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.stall_scan2) = (Some(false), 0, true); }
-        assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason to --json")).await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
+        assert!(has_fail(&gate_blk(&sf, "--cordon-lagging --wait-timeout 1s --poll-interval 1s --reason to --json").await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
         { let mut g = mock.lock().await; g.cordons.clear(); (g.nodes[0].cordoned, g.scan_calls, g.stall_scan2) = (Some(false), 0, true); }
-        assert!(has_fail(&run_gate_raw(&c, &blk("--cordon-lagging --wait-timeout 1s --poll-interval 200ms --reason to2 --json")).await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
+        assert!(has_fail(&gate_blk(&sf, "--cordon-lagging --wait-timeout 1s --poll-interval 200ms --reason to2 --json").await.0, "no cordon requests sent") && mock.lock().await.scan_calls == 2 && mock.lock().await.cordons.is_empty());
         tokio::time::resume();
         { let mut g = mock.lock().await; (g.stall_scan2, g.e0_state, g.reallow) = (false, "deprecated", true); g.cordons.clear(); }
-        let ra = run_gate_raw(&c, &blk(&format!("--cordon-lagging {base}"))).await.0;
+        let ra = gate_blk(&sf, &format!("--cordon-lagging {base}")).await.0;
         assert!(has_fail(&ra, "expected `blocked`") && !ra["nodes"]["lagging_nodes"].as_array().unwrap().is_empty() && mock.lock().await.cordons.is_empty());
         { let mut g = mock.lock().await; (g.reallow, g.e0_state, g.e0_sbx, g.fail_409_strand) = (false, "deprecated", 0, true); }
-        let sf2 = dir.path().join("state-strand.json").to_string_lossy().into_owned();
-        let s409: Value = serde_json::from_str(&run_raw(&c, &format!("block --environment {E0} --state-file {sf2} --wait-timeout 0s --reason r --report-only --json")).await.unwrap()).unwrap();
+        let sf2 = dir_path.join("state strand.json").to_string_lossy().into_owned();
+        let s409: Value = serde_json::from_str(&run_blk(&sf2, "--wait-timeout 0s --reason r --report-only --json").await.unwrap()).unwrap();
         assert!(s409["environments"][0]["outcome"] == "requires_strand" && !std::path::Path::new(&sf2).exists());
         { let mut g = mock.lock().await; (g.e0_state, g.fail_500) = ("deprecated", Some(E2)); g.cordons.clear(); g.nodes[0].cordoned = Some(false); }
-        let u500 = run_gate_raw(&c, &blk(&format!("--environment {E2} --cordon-lagging {base}"))).await.0;
+        let u500 = gate_blk(&sf, &format!("--environment {E2} --cordon-lagging {base}")).await.0;
         assert!(u500["environments"][1]["outcome"] == "failed" && u500["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("observed live policy")) && !has_fail(&u500, "another policy write") && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));
         let puts_before = { let mut g = mock.lock().await; (g.e0_state, g.fail_500, g.default_env) = ("deprecated", None, Some(E2)); g.puts };
-        assert!(matches!(run_raw(&c, &blk("--wait-timeout 0s --reason r")).await.unwrap_err(), CliError::Argument(_)) && mock.lock().await.puts == puts_before);
+        assert!(matches!(run_blk(&sf, "--wait-timeout 0s --reason r").await.unwrap_err(), CliError::Argument(_)) && mock.lock().await.puts == puts_before);
         mock.lock().await.default_env = None;
-        assert!(run_raw(&c, &blk("--wait-timeout 0s --reason r --report-only --json")).await.is_ok() && mock.lock().await.puts == puts_before + 1);
+        assert!(run_blk(&sf, "--wait-timeout 0s --reason r --report-only --json").await.is_ok() && mock.lock().await.puts == puts_before + 1);
     }).await;
 }
