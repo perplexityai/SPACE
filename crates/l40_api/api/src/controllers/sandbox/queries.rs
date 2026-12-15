@@ -570,6 +570,9 @@ async fn try_delete_unclaimed_failed_create(
 ) -> bool {
     let result: Result<bool, DbError> = async {
         let mut tx = db.begin().await?;
+        let _ = tx
+            .lower_local_lock_timeout(Duration::from_millis(1_500))
+            .await?;
         let deleted = sandbox_store::create::delete_failed_create_if_unclaimed(
             &mut tx,
             sandbox_id,

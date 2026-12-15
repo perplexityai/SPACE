@@ -57,9 +57,10 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         AmbiguousPostErrorPreservesClaim,
         DiskForkRestoringHungStoreWrite,
         SandboxRowLockOutlastsSyncBudgets,
+        RejectedPostHungStoreRetiresInBackground,
     }
 
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(5).await?;
     let actor = ActorRef::new(
         pplx_space_accounts::UserId::from_uuid(Uuid::from_u128(0x10)),
         pplx_space_accounts::OrgId::from_uuid(Uuid::from_u128(0x1)),
@@ -93,6 +94,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         CleanupCase::AmbiguousPostErrorPreservesClaim,
         CleanupCase::DiskForkRestoringHungStoreWrite,
         CleanupCase::SandboxRowLockOutlastsSyncBudgets,
+        CleanupCase::RejectedPostHungStoreRetiresInBackground,
     ] {
         let sandbox_id = SandboxId::new();
         let fork_tok = Uuid::now_v7();
@@ -107,12 +109,21 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             },
         )
         .await?;
+        let sandbox_lock_node_id = pplx_space_accounts::NodeId::new();
         if is_disk_fork {
             sqlx::query(sql!(
                 "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '60 seconds' WHERE id = $1"
             ))
             .bind(sandbox_id.as_uuid())
             .bind(fork_tok)
+            .execute(&db.pool)
+            .await?;
+        } else if matches!(case, CleanupCase::SandboxRowLockOutlastsSyncBudgets) {
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+            ))
+            .bind(sandbox_id.as_uuid())
+            .bind(sandbox_lock_node_id.as_uuid())
             .execute(&db.pool)
             .await?;
         }
@@ -147,6 +158,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let is_409_same = matches!(case, CC::Conflict409SameUidRetainsOwnership);
         let is_409_replaced = matches!(case, CC::Conflict409ReplacedUidRetires);
         let is_ambiguous_post = matches!(case, CC::AmbiguousPostErrorPreservesClaim);
+        let is_rejected_post_hung = matches!(case, CC::RejectedPostHungStoreRetiresInBackground);
         let (client, _) = scripted_kube_client_async(move |req| {
             let (h, db_pool) = (Arc::clone(&h_svc), db_pool_svc.clone());
             async move {
@@ -157,6 +169,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "ServiceUnavailable",
                             );
+                        }
+                        if is_rejected_post_hung {
+                            h.get_seen.notify_one();
+                            h.locked.notified().await;
+                            return kube_status(StatusCode::FORBIDDEN, "Forbidden");
                         }
                         let pod_name = req
                             .body
@@ -286,7 +303,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             ..substrate.budgets
         };
 
-        let lock_task = if is_hung_store_write || is_post_delete_hung_store_write {
+        let (qr_tx, qr_rx) = tokio::sync::oneshot::channel();
+        let lock_task = if is_hung_store_write
+            || is_post_delete_hung_store_write
+            || is_rejected_post_hung
+        {
             let pool = db.pool.clone();
             let h = Arc::clone(&h);
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -297,12 +318,76 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     _ = &mut release_rx => return,
                 }
                 let mut tx = pool.begin().await.expect("begin lock tx");
-                if is_sandbox_row_lock {
+                if is_rejected_post_hung {
+                    sqlx::query(sql!(
+                        "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active FOR UPDATE"
+                    ))
+                    .bind(sandbox_id.as_uuid())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("lock execution row before rejected POST");
+                } else if is_sandbox_row_lock {
+                    sqlx::query(sql!(
+                        "UPDATE sandbox_k8s_executions
+                            SET state = 'running',
+                                pod_ip = '10.0.0.42'::INET,
+                                activation_attempt_target_state = 'started',
+                                route_activation_id = COALESCE(route_activation_id, gen_random_uuid())
+                          WHERE sandbox_id = $1 AND active"
+                    ))
+                    .bind(sandbox_id.as_uuid())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("seed eligible execution before locking sandbox");
+                    tx.commit().await.expect("commit eligible execution seed");
+                    tx = pool.begin().await.expect("begin sandbox lock tx");
                     sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
                         .bind(sandbox_id.as_uuid())
                         .fetch_one(&mut *tx)
                         .await
                         .expect("lock sandbox row");
+                    let (gen_id, orig_att): (i64, Option<Uuid>) = sqlx::query_as(sql!(
+                        "SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                    ))
+                    .bind(sandbox_id.as_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read active execution for queued receipt");
+                    let rows = serde_json::json!([{
+                        "sandbox_id": sandbox_id.as_uuid(),
+                        "published_lifecycle": "started",
+                        "transition_receipt_kind": "activation_completed",
+                        "transition_receipt_execution_generation": gen_id,
+                        "transition_receipt_activation_attempt_id": orig_att.expect("attempt id"),
+                        "transition_receipt_target_state": "started"
+                    }]);
+                    let (p_q, r_q) = (pool.clone(), rows.clone());
+                    let jh = tokio::spawn(async move {
+                        pplx_space_sandbox_store::ingest::release_completed_activations(
+                            &p_q,
+                            sandbox_lock_node_id,
+                            r_q,
+                        )
+                        .await
+                    });
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let waiting: bool = sqlx::query_scalar(sql!(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database())"
+                            ))
+                            .fetch_one(&pool)
+                            .await
+                            .expect("poll pg_locks");
+                            if waiting {
+                                break;
+                            }
+                            assert!(!jh.is_finished(), "queued receipt exited before blocking on sandboxes lock");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("queued receipt did not block on sandboxes row lock");
+                    let _ = qr_tx.send((sandbox_lock_node_id, rows, jh));
                 } else {
                     sqlx::query(sql!(
                         "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND pod_uid IS NOT NULL FOR UPDATE"
@@ -385,6 +470,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             tokio::time::timeout(Duration::from_secs(5), substrate.create_execution(request)).await;
         let elapsed = started.elapsed();
 
+        let queued_receipt = if is_sandbox_row_lock {
+            Some(qr_rx.await.expect("queued receipt handle"))
+        } else {
+            None
+        };
         let lock_task = if is_sandbox_row_lock {
             if let Some((release_tx, handle)) = lock_task {
                 let _ = release_tx.send(());
@@ -634,13 +724,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     matches!(err, SubstrateError::Failed { .. })
                         && ControllerError::from(err).status() == StatusCode::INTERNAL_SERVER_ERROR
                 );
-                let (gen_id, orig_att): (i64, Option<Uuid>) = sqlx::query_as(sql!(
-                    "SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id.as_uuid())
-                .fetch_one(&db.pool)
-                .await?;
-                let orig_att = orig_att.expect("active execution keeps original attempt id");
+                let (node_id, rows, jh) = queued_receipt.expect("queued receipt handle");
+                assert!(
+                    jh.await.expect("queued receipt task")?.is_empty(),
+                    "queued receipt winning sandboxes lock first must not publish started"
+                );
                 substrate.task_tracker.close();
                 tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
                     .await
@@ -653,32 +741,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         .await?
                         .is_some()
                 );
-                let node_id = pplx_space_accounts::NodeId::new();
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-                ))
-                .bind(sandbox_id.as_uuid())
-                .bind(node_id.as_uuid())
-                .execute(&db.pool)
-                .await?;
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET state = 'running',
-                            pod_ip = '10.0.0.42'::INET,
-                            route_activation_id = COALESCE(route_activation_id, gen_random_uuid())
-                      WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id.as_uuid())
-                .execute(&db.pool)
-                .await?;
-                let rows = serde_json::json!([{
-                    "sandbox_id": sandbox_id.as_uuid(),
-                    "published_lifecycle": "started",
-                    "transition_receipt_kind": "activation_completed",
-                    "transition_receipt_execution_generation": gen_id,
-                    "transition_receipt_activation_attempt_id": orig_att,
-                    "transition_receipt_target_state": "started"
-                }]);
+                // Control: post-cleanup receipt also cannot publish started.
                 assert!(
                     pplx_space_sandbox_store::ingest::release_completed_activations(
                         &db.pool, node_id, rows,
@@ -692,6 +755,20 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         .fetch_one(&db.pool)
                         .await?;
                 assert_ne!(lc, "started");
+            }
+            CleanupCase::RejectedPostHungStoreRetiresInBackground => {
+                assert!(matches!(err, SubstrateError::Failed { .. }) && dels == 0);
+                substrate.task_tracker.close();
+                tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
+                    .await
+                    .expect("cancel guard retires rejected POST claim after lock release");
+                assert!(
+                    substrate
+                        .store
+                        .active_execution_status(sandbox_id)
+                        .await?
+                        .is_none()
+                );
             }
             CleanupCase::CancelledDuringDeleteRejectedRetainsTracking => unreachable!(),
         }

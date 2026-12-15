@@ -397,6 +397,7 @@ struct ApiserverState {
     readiness_failed: AtomicBool,
     contended_acquires: std::sync::atomic::AtomicUsize,
     delete_during_table_lock: std::sync::atomic::AtomicUsize,
+    table_lock_held: AtomicBool,
     /// Held from the pod create to the cleanup ownership check in the contention case.
     table_lock: tokio::sync::Mutex<Option<Transaction<'static, Postgres>>>,
 }
@@ -407,6 +408,7 @@ impl ApiserverState {
             lock.rollback()
                 .await
                 .expect("release the execution table lock");
+            self.table_lock_held.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -561,6 +563,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                         .await
                         .expect("lock the execution table");
                         *state.table_lock.lock().await = Some(lock);
+                        state.table_lock_held.store(true, Ordering::SeqCst);
                     }
                     // Recording the pod's UID and IP moves the execution out
                     // of `creating`, so readiness reads the pod rather than
@@ -592,6 +595,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                             .await
                             .expect("lock the execution table");
                             *state.table_lock.lock().await = Some(lock);
+                            state.table_lock_held.store(true, Ordering::SeqCst);
                         }
                         _ => {}
                     }
@@ -626,7 +630,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     KubeReply::Hang
                 }
                 Method::DELETE if Some(&request.path) == at_pod.as_ref() => {
-                    if state.table_lock.lock().await.is_some() {
+                    if state.table_lock_held.load(Ordering::SeqCst) {
                         state
                             .delete_during_table_lock
                             .fetch_add(1, Ordering::SeqCst);

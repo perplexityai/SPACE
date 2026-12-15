@@ -396,6 +396,7 @@ impl KubernetesSubstrate {
                 let store_lock_timeout =
                     bounded_store_lock_timeout(self.budgets.post_cleanup_store_write);
                 if crate::create_rejected_by_api_server(&err) {
+                    cancel_guard.clear_pod_create_in_flight();
                     match tokio::time::timeout(
                         self.budgets.post_cleanup_store_write,
                         self.store.forget_pod_tracking_if_generation_and_attempt(
@@ -407,14 +408,19 @@ impl KubernetesSubstrate {
                     )
                     .await
                     {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(_)) => {
+                            cancel_guard.defuse();
+                        }
                         Ok(Err(forget_err)) => {
-                            tracing::warn!(%sandbox_id, generation = execution.generation, error = %forget_err, "failed to forget Kubernetes pod tracking after rejected pod create");
+                            tracing::warn!(%sandbox_id, generation = execution.generation, error = %forget_err, "failed to forget Kubernetes pod tracking after rejected pod create — handing off to cancel guard");
                         }
                         Err(_) => {
-                            tracing::warn!(%sandbox_id, generation = execution.generation, budget_ms = self.budgets.post_cleanup_store_write.as_millis(), "timed out forgetting Kubernetes pod tracking after rejected pod create");
+                            tracing::warn!(%sandbox_id, generation = execution.generation, budget_ms = self.budgets.post_cleanup_store_write.as_millis(), "timed out forgetting Kubernetes pod tracking after rejected pod create — handing off to cancel guard");
                         }
                     }
+                    return Err(SubstrateError::Failed {
+                        message: format!("failed to create sandbox pod: {err}"),
+                    });
                 } else if store_lock_timeout.is_some() {
                     let disarm_deadline =
                         tokio::time::Instant::now() + self.budgets.post_cleanup_store_write;
@@ -786,8 +792,27 @@ impl KubernetesSubstrate {
                 .await
                 {
                     Ok(Ok(Some(plan))) => plan,
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                        tracing::warn!(%sandbox_id, generation = g, "pre-delete ownership check did not disarm — marking failed create sandbox deleting");
+                    pre_check @ (Ok(Ok(None)) | Ok(Err(_)) | Err(_)) => {
+                        if !matches!(pre_check, Ok(Ok(None))) {
+                            let disarm_dl = tokio::time::Instant::now() + pre_check_budget;
+                            let disarmed = matches!(
+                                tokio::time::timeout_at(
+                                    disarm_dl,
+                                    self.store.disarm_created_pod_attempt(
+                                        sandbox_uuid,
+                                        g,
+                                        activation_attempt_id,
+                                        disarm_dl,
+                                    ),
+                                )
+                                .await,
+                                Ok(Ok(true))
+                            );
+                            if disarmed {
+                                tracing::warn!(%sandbox_id, generation = g, "disarmed execution without sandbox lock — handing off pod delete to cancel guard");
+                                return Err(demote_unconfirmed_failed_create_error(err));
+                            }
+                        }
                         let fallback_deadline = tokio::time::Instant::now() + pre_check_budget;
                         let confirmed = matches!(
                             tokio::time::timeout_at(

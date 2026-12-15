@@ -1124,6 +1124,10 @@ impl CancelGuard {
         self.pod_create_in_flight = true;
     }
 
+    pub(super) fn clear_pod_create_in_flight(&mut self) {
+        self.pod_create_in_flight = false;
+    }
+
     /// Widen the guard to the pod. Called after the pod is created, so that
     /// cancellation from here on also deletes the pod this call created.
     pub(super) fn arm(
@@ -1282,8 +1286,11 @@ impl Drop for CancelGuard {
                     }).await;
                     match lookup {
                         Ok(Ok(Some(plan))) => break plan,
-                        Ok(Ok(None)) | Ok(Err(())) | Err(_) => {
+                        l @ (Ok(Ok(None)) | Ok(Err(())) | Err(_)) => {
                             let fb_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
+                            if !matches!(l, Ok(Ok(None))) {
+                                let _ = tokio::time::timeout_at(fb_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, fb_dl)).await;
+                            }
                             match tokio::time::timeout_at(fb_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, fb_dl)).await {
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::MarkedDeleting)) => break (false, Some(overall_dl)),
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::AttemptNoLongerEligible | crate::store::CleanupDeletingMarkOutcome::SandboxMissing)) => return,

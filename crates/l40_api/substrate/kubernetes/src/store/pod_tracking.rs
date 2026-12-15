@@ -1353,6 +1353,7 @@ impl K8sStore {
         // Create-cleanup abandonment is delete-shaped (a never-succeeded pod)
         // and passes `Bump`. A fenced retire passes `Preserve` for the reason
         // [`PlacementClock`] documents.
+        lower_rem_lt(&mut tx, dl).await?;
         self.clear_pod_tracking_in(&mut tx, sandbox_id, placement_clock)
             .await?;
         self.recover_markerless_restoring_after_execution_cleanup_in(&mut tx, sandbox_id)
