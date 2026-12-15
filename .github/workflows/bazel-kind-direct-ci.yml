@@ -41,10 +41,11 @@ jobs:
       - name: Break down cold bazel mod graph
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           s=$(date +%s.%N)
-          bazel mod graph --output=json --curses=no --show_progress_rate_limit=0.2 --profile="${RUNNER_TEMP}/modgraph.profile.gz" > "${RUNNER_TEMP}/graph.json" 2> "${RUNNER_TEMP}/graph.err"
-          echo "PROBE_RC $?"
+          bazel mod graph --output=json --curses=no --show_progress_rate_limit=0.2 --profile="${RUNNER_TEMP}/modgraph.profile.gz" > "${RUNNER_TEMP}/graph.json" 2> "${RUNNER_TEMP}/graph.err" || rc=$?
+          echo "PROBE_RC ${rc:-0}"
           e=$(date +%s.%N)
           printf 'PROBE_MODGRAPH\t%.1f\n' "$(echo "$e - $s" | bc)"
           echo PROBE_FETCHED
