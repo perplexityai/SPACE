@@ -571,17 +571,50 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
             g.releases.retain(|r| r["id"] != R_POST);
         });
 
-        ctx.reset().await.unwrap();
         let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
+        for ab_polls in [
+            vec![Vec::new(), Vec::new(), vec![c1_ab.clone()]],
+            vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![c1_ab.clone()],
+                vec![c1_ab.clone()],
+            ],
+        ] {
+            ctx.reset().await.unwrap();
+            ctx.edit(|g| {
+                g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+                g.campaign_list_polls = ab_polls;
+            });
+            ctx.upgrade_err(
+                &format!("campaign --from {E0} --json"),
+                "refusing to start successor",
+            )
+            .await;
+            assert!(state.lock().unwrap().started_bodies.is_empty());
+        }
+        let c1_sync_can = tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 0, 1, 0));
+        ctx.reset().await.unwrap();
         ctx.edit(|g| {
-            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
-            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_ab.clone()]];
+            g.reset_run(
+                CAMP_1,
+                Vec::new(),
+                vec![c1_sync_can.clone(), c1_done.clone()],
+            );
+            g.campaign_list_polls = vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![c1_sync_can.clone()],
+                vec![c1_sync_can],
+            ];
         });
-        ctx.upgrade_err(
-            &format!("campaign --from {E0} --json"),
-            "refusing to start successor",
-        )
-        .await;
+        let att_sync = ctx
+            .json(&format!("campaign --from {E0} --poll-interval 1s"))
+            .await;
+        assert_eq!(att_sync["completed"], true);
+        assert_eq!(att_sync["campaigns"][0]["attached_existing"], true);
         assert!(state.lock().unwrap().started_bodies.is_empty());
 
         ctx.reset().await.unwrap();
@@ -698,6 +731,21 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
         assert_eq!(st_after["campaign"]["twin_release_ids"], json!([R_TWIN]));
         assert_eq!(st_after["created_warm_pool_ids"], json!([P_TWIN]));
 
+        let e2_done = tmpl_camp(CAMP_2, (E2, E1), "completed", 1, (0, 0, 1, 0));
+        let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
+        ctx.edit(|g| g.reset_run(CAMP_1, vec![e2_done.clone()], vec![c1_ok.clone()]));
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --json"),
+            "concurrent template campaign",
+        )
+        .await;
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+        let ad_e2 = ctx.json(&format!("campaign --adopt-campaign {CAMP_2}")).await;
+        assert_eq!(ad_e2["completed"], true);
+        let after_ad_e2 = ctx.json(&format!("campaign --from {E0}")).await;
+        assert_eq!(after_ad_e2["completed"], true);
+        assert_eq!(state.lock().unwrap().started_bodies.len(), 1);
+
         ctx.edit(|g| {
             for e in g.policy["environments"].as_array_mut().unwrap() {
                 if e["environment_ref"] != E1 {
@@ -707,10 +755,13 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
             g.unfinished_pages = vec![(None, Vec::new(), None)];
             (g.population["invalid"], g.release_gets) = (pop_bucket(1), 0);
         });
+        tokio::time::pause();
         let t_unconf = tokio::time::Instant::now();
         ctx.upgrade_err("campaign --timeout 3600s --json", "not be confirmed")
             .await;
-        assert!(t_unconf.elapsed() < Duration::from_millis(250));
+        let unconf_elapsed = t_unconf.elapsed();
+        tokio::time::resume();
+        assert!(unconf_elapsed < Duration::from_millis(250));
         assert_eq!(state.lock().unwrap().release_gets, 3);
         ctx.edit(|g| (g.population["invalid"], g.release_tag_mutations) = (pop_bucket(0), 20));
         let (_, s1) = ctx

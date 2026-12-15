@@ -442,12 +442,12 @@ impl AdminClient {
                     .sync_campaign_twins(
                         (&cluster, &store),
                         lock.as_ref(),
-                        (args.to, true),
+                        (args.to, None),
                         sync_dl,
                     )
                     .await
                 {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(err) if recovering => {
                         rec_msgs.push(format!(
                             "failed to sync campaign twins after campaign failure: {err}"
@@ -607,26 +607,32 @@ impl AdminClient {
             let w = "source was not part of the saved rollback baseline";
             return Err(PollStop::RefusedStart(format!("{pfx}: {w}")));
         }
+        let check_hist =
+            |cs: &[WireCampaign]| -> Result<Option<(Uuid, Option<WireCampaign>)>, PollStop> {
+                let (mut att, mut term) =
+                    scan_campaigns_for_target(cs, sources, args.to, true).map_err(&pre_err)?;
+                if let Some(existing) = att.remove(&from) {
+                    return Ok(Some((existing.id, Some(existing))));
+                }
+                if let Some(prior) = term.remove(&from) {
+                    return Err(PollStop::SettledBeforeStart(Box::new(prior)));
+                }
+                Ok(None)
+            };
         let live = dl
             .run(
                 "checking source campaign history",
                 self.fetch_template_campaigns(false),
             )
             .await
-            .map_err(pre_err)?;
-        let (mut live_att, mut live_term) =
-            scan_campaigns_for_target(&live, sources, args.to, true).map_err(pre_err)?;
-        if let Some(existing) = live_att.remove(&from) {
-            return Ok((existing.id, Some(existing)));
+            .map_err(&pre_err)?;
+        if let Some(found) = check_hist(&live)? {
+            return Ok(found);
         }
-        if let Some(prior) = live_term.remove(&from) {
-            return Err(PollStop::SettledBeforeStart(Box::new(prior)));
-        }
-        if let Err(e) = self
-            .sync_campaign_twins(tgt, lock, (args.to, false), dl)
+        let synced = self
+            .sync_campaign_twins(tgt, lock, (args.to, Some(from)), dl)
             .await
-        {
-            return Err(match e {
+            .map_err(|e| match e {
                 CliError::Argument(m) if m.contains("not be confirmed") => {
                     PollStop::RefusedStart(format!("{pfx}{STALE_BASE}"))
                 }
@@ -634,11 +640,13 @@ impl AdminClient {
                     PollStop::RefusedStart(format!("{pfx}: {m}"))
                 }
                 other => pre_err(other),
-            });
+            })?;
+        if let Some(found) = check_hist(&synced)? {
+            return Ok(found);
         }
         self.confirm_target_default(args.to, dl)
             .await
-            .map_err(pre_err)?;
+            .map_err(&pre_err)?;
         let body = StartBody {
             kind: RuntimeCampaignKindArg::Templates.as_str(),
             from_environment_ref: from.to_string(),
@@ -876,14 +884,15 @@ impl AdminClient {
         &self,
         (cluster, store): (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
-        (target, save_twins): (EnvironmentReference, bool),
+        (target, attach_src): (EnvironmentReference, Option<EnvironmentReference>),
         dl: UpgradeDeadline,
-    ) -> Result<(), CliError> {
+    ) -> Result<Vec<WireCampaign>, CliError> {
+        let save_twins = attach_src.is_none();
         if store
             .load_with_lock(lock)?
             .is_none_or(|s| s.campaign.baseline.is_none())
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
         loop {
             let camps0 = self.list_sync_camps(dl).await?;
@@ -897,7 +906,7 @@ impl AdminClient {
                 && camps_stable
             {
                 let Some(cur) = store.load_with_lock(lock)? else {
-                    return Ok(());
+                    return Ok(Vec::new());
                 };
                 let nt = non_target_release_count(&pop1, target);
                 let srcs = &cur.campaign.source_environments;
@@ -910,9 +919,10 @@ impl AdminClient {
                         && (!c.phase.is_finished() || c.items.total() > 0);
                     let aborted_in_flight =
                         c.phase == CampaignPhase::Aborted && c.items.in_flight > 0;
-                    let other_campaign = save_twins
-                        && !cur.campaign_ids.contains(&c.id)
-                        && (!c.phase.is_finished() || c.items.total() > 0);
+                    let other_campaign = !cur.campaign_ids.contains(&c.id)
+                        && attach_src != Some(c.from_environment_ref)
+                        && ((save_twins && !c.phase.is_finished())
+                            || (c.phase.is_finished() && c.items.total() > 0));
                     c.to_environment_ref == target
                         && (out_src || aborted_in_flight || other_campaign)
                 });
@@ -923,7 +933,7 @@ impl AdminClient {
                     )));
                 }
                 if !save_twins {
-                    return Ok(());
+                    return Ok(camps1);
                 }
                 let (twins, t_pools) = discover_twins(&releases, &pools, &cur, true);
                 let s = dl.secs();
@@ -944,7 +954,7 @@ impl AdminClient {
                     );
                     return Err(CliError::Argument(m));
                 }
-                return Ok(());
+                return Ok(camps1);
             }
             if !dl.sleep(Duration::from_millis(250)).await || dl.expired() {
                 let s = dl.secs();
