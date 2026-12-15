@@ -885,6 +885,73 @@ pub(crate) mod service_tests {
         assert_eq!(donor.state, SandboxStatus::from(SandboxState::Paused));
     }
 
+    /// Restart admission runs an adoption on its own task, which outlives a
+    /// caller that disconnects. One that disconnects while the adoption waits
+    /// for the template's policy still leaves the donor in the pool.
+    #[tokio::test]
+    async fn pool_adoption_whose_caller_disconnects_waiting_for_the_inherited_policy_leaves_donor_unclaimed()
+     {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let cache = service.template_network_policies.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (fail, failure) = tokio::sync::oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            cache
+                .get_or_fetch_with("seed", |_| async move {
+                    started.send(()).unwrap();
+                    failure.await.unwrap();
+                    Err(Status::unavailable("template owner unavailable"))
+                })
+                .await
+        });
+        ready.await.unwrap();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+        let mut admitted = tower::Layer::layer(
+            &service.restart_admission_layer(),
+            tower::service_fn({
+                let service = service.clone();
+                move |_: http::Request<()>| {
+                    let service = service.clone();
+                    let result_tx = result_tx.lock().unwrap().take().unwrap();
+                    async move {
+                        let adopted = service
+                            .adopt_pool_sandbox(internal_request(pool_adoption_request(None)))
+                            .await
+                            .map(|_| ());
+                        result_tx.send(adopted).unwrap();
+                        Ok::<_, std::convert::Infallible>(http::Response::new(
+                            tonic::body::Body::default(),
+                        ))
+                    }
+                }
+            }),
+        );
+        let response = tower::Service::call(
+            &mut admitted,
+            http::Request::builder()
+                .uri("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox")
+                .body(())
+                .unwrap(),
+        );
+        // The adoption joins the policy fetch, then its caller disconnects.
+        tokio::task::yield_now().await;
+        drop(response);
+        fail.send(()).unwrap();
+        fetch.await.unwrap().unwrap_err();
+
+        let error = result_rx.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+    }
+
     #[tokio::test]
     async fn identity_free_pool_adoption_mints_route_identity() {
         let conn = crate::db::test_conn();

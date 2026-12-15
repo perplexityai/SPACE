@@ -352,27 +352,28 @@ impl SandboxManagerService {
             // The policy the adopted donor will hold, for the forward-rules
             // check below: the override, else the template owner's policy the
             // caller's hint was checked against, else the template's policy
-            // resolved here. It is resolved before a donor is claimed, so a
-            // call cancelled while this waits leaves the pool untouched. If it
-            // can't be resolved yet, adoption proceeds, since no gateway can
-            // install it either until it resolves.
+            // resolved here. It is resolved before a donor is claimed, and the
+            // wait ends when the caller disconnects, so the pool is left
+            // untouched. If it can't be resolved yet, adoption proceeds, since
+            // no gateway can install it either until it resolves.
             if adopted_policy.is_none() {
                 adopted_policy = Some(match (&network_policy_override, &owner_template_policy) {
                     (Some(policy), _) => Some(policy.clone()),
                     (None, Some(owner)) => Some(owner.policy.clone()),
-                    (None, None) => self
-                        .template_network_policies
-                        .get_or_fetch(template)
-                        .await
-                        .inspect_err(|status| {
-                            tracing::info!(
-                                template,
-                                %status,
-                                "adopting a donor whose inherited network policy is not resolvable yet"
-                            );
-                        })
-                        .ok()
-                        .map(|resolved| resolved.policy),
+                    (None, None) => super::restart_admission::observe_unless_caller_cancelled(
+                        &candidate.id,
+                        self.template_network_policies.get_or_fetch(template),
+                    )
+                    .await?
+                    .inspect_err(|status| {
+                        tracing::info!(
+                            template,
+                            %status,
+                            "adopting a donor whose inherited network policy is not resolvable yet"
+                        );
+                    })
+                    .ok()
+                    .map(|resolved| resolved.policy),
                 });
             }
             // Hold the same canonical fence as cloning through hydration and rollback.
