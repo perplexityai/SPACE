@@ -41,7 +41,10 @@ struct EvacNode {
     drain_phase: Option<&'static str>,
     drain_mode: Option<&'static str>,
     drain_engine: Option<&'static str>,
+    drain_started_at: Option<&'static str>,
+    v2_deadline: Option<&'static str>,
     terminate_decrement_capacity: bool,
+    applied_generation: u64,
 }
 
 impl EvacNode {
@@ -56,23 +59,36 @@ impl EvacNode {
             drain_phase: None,
             drain_mode: None,
             drain_engine: None,
+            drain_started_at: None,
+            v2_deadline: None,
             terminate_decrement_capacity: false,
+            applied_generation: 6,
         }
     }
 
-    fn inv(&self) -> Value {
+    fn enforced(&self, policy_gen: u64) -> Value {
+        let allowed = if self.applied_generation >= policy_gen {
+            json!([E1])
+        } else {
+            json!([E0, E1])
+        };
+        json!({"allowed_environment_references": allowed, "default_environment_reference": E1, "legacy_unbound_allowed": false, "applied_generation": self.applied_generation})
+    }
+
+    fn inv(&self, policy_gen: u64) -> Value {
         json!({
             "id": self.id, "name": self.name, "k8s_node_name": format!("k8s-{}", self.name),
             "address": self.address, "instance_id": self.instance_id,
             "role": self.role, "managed_by": "k8s", "cordoned": self.cordoned,
             "drain_phase": self.drain_phase, "drain_mode": self.drain_mode,
-            "drain_engine": self.drain_engine,
+            "drain_engine": self.drain_engine, "drain_started_at": self.drain_started_at,
+            "drain": self.v2_deadline.map(|dl| json!({"generation": 1, "deadline": dl, "cancelling": false, "fenced": false, "evacuated_total": [], "evacuated": [], "pending": [], "blocked": []})),
             "terminate_decrement_capacity": self.terminate_decrement_capacity,
             "status": {
                 "observed_at": OBS_AT, "stale_after": STALE_AT, "reachable": true,
                 "execution_inventory": {
                     "status": "complete",
-                    "policy": {"allowed_environment_references": [E1], "default_environment_reference": E1, "legacy_unbound_allowed": false, "applied_generation": 6},
+                    "policy": self.enforced(policy_gen),
                     "policy_received_at": OBS_AT,
                 },
             },
@@ -97,6 +113,7 @@ struct EvacMock {
     drain_503_with_db_state: Option<bool>,
     drain_returns_drained: bool,
     drain_returns_replacing: bool,
+    set_a_applied_gen_on_nodes_call: Option<(usize, u64)>,
     v2_only: bool,
     fail_d_drain_409: bool,
     cordon_returns_gentle_v1: bool,
@@ -169,8 +186,28 @@ fn evac_router(state: SharedMock) -> Router {
                 a.drain_phase = Some("drained");
                 a.cordoned = Some(true);
             }
-            let rows: Vec<Value> = g.nodes.iter().map(EvacNode::inv).collect();
+            if let Some((target_call, gen_val)) = g.set_a_applied_gen_on_nodes_call
+                && target_call == call
+                && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
+            {
+                a.applied_generation = gen_val;
+            }
+            let rows: Vec<Value> = g.nodes.iter().map(|n| n.inv(g.generation)).collect();
             ([(header::DATE, HTTP_NOW)], Json(rows)).into_response()
+        }))
+        .route("/admin/api/v1/runtime-environments/nodes", get(|State(m): State<SharedMock>| async move {
+            let g = m.lock().await;
+            let nodes: Vec<Value> = g.nodes.iter().map(|n| {
+                let current = n.applied_generation >= g.generation;
+                json!({
+                    "node_id": n.id, "name": n.name, "role": n.role, "substrate_node_id": null,
+                    "status_fresh": true, "policy_received_at": OBS_AT,
+                    "enforced": n.enforced(g.generation),
+                    "applied_generation": n.applied_generation, "applied_current": current,
+                    "conformance": if current { "conforms" } else { "diverges" },
+                })
+            }).collect();
+            Json(json!({"generation": g.generation, "nodes": nodes, "next_after": null}))
         }))
         .route("/admin/api/v1/nodes/{spec}", post(|State(m): State<SharedMock>, Path(spec): Path<String>, body: axum::body::Bytes| async move {
             let (id, action) = spec.split_once(':').expect("colon action");
@@ -625,5 +662,66 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         }
         let (sw_recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
         assert!(sw_recheck["evacuated"] == false && sw_recheck["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"), "sw_recheck={sw_recheck}");
+
+        // Dry-run blocks active v1/v2 drains that conflict with `--no-replace-after-terminate` and accepts matching ones.
+        for (eng, mode, dec, want) in [
+            (None, Some("gentle"), false, "ineligible"),
+            (None, Some("gentle"), true, "would_escalate_drain"),
+            (Some("v2"), None, false, "ineligible"),
+            (Some("v2"), None, true, "would_escalate_drain"),
+        ] {
+            {
+                let mut g = mock.lock().await;
+                (g.undrain_a_on_nodes_call, g.drain_returns_drained, g.nodes_calls) = (None, false, 0);
+                (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].terminate_decrement_capacity) = (Some("draining"), eng, mode, dec);
+            }
+            let eng_flag = if eng.is_some() { "--engine v2" } else { "--engine v1" };
+            let cmd = format!("evacuate --node {WORKER_A} {eng_flag} --no-replace-after-terminate --environment {E0} --dry-run --json");
+            let rep: Value = if dec {
+                serde_json::from_str(&run_raw(&c, &cmd).await.unwrap()).unwrap()
+            } else {
+                run_gate_raw(&c, &cmd).await.0
+            };
+            assert_eq!(rep["nodes"][0]["outcome"], want, "eng={eng:?} dec={dec} rep={rep}");
+        }
+
+        // Dry-run blocks v2 `--hold` extensions past the stored deadline and accepts equal or shorter holds.
+        {
+            let mut g = mock.lock().await;
+            (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].drain_started_at, g.nodes[0].v2_deadline) =
+                (Some("draining"), Some("v2"), None, Some("2026-12-08T00:00:00Z"), Some("2026-12-08T00:02:00Z"));
+        }
+        for (hold, blocked, want) in [("5m", true, "ineligible"), ("2m", false, "would_escalate_drain"), ("1m", false, "would_escalate_drain")] {
+            let cmd = format!("evacuate --node {WORKER_A} --engine v2 --hold {hold} --environment {E0} --dry-run --json");
+            let rep: Value = if blocked {
+                run_gate_raw(&c, &cmd).await.0
+            } else {
+                serde_json::from_str(&run_raw(&c, &cmd).await.unwrap()).unwrap()
+            };
+            assert_eq!(rep["nodes"][0]["outcome"], want, "hold={hold} rep={rep}");
+        }
+
+        // `--lagging-nodes` rechecks automatic selection before dispatch (caught-up worker stops dispatch)
+        // and before returning success on an empty scan (newly lagging worker fails the gate).
+        for (init_gen, recheck_gen) in [(5, 6), (6, 5)] {
+            {
+                let mut g = mock.lock().await;
+                g.generation = 6;
+                (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_started_at, g.nodes[0].v2_deadline) = (None, None, None, None);
+                (g.nodes[0].applied_generation, g.nodes[1].applied_generation, g.set_a_applied_gen_on_nodes_call, g.nodes_calls) = (init_gen, 6, Some((2, recheck_gen)), 0);
+                g.drain_calls.clear();
+            }
+            let (lag_rep, _) = run_gate_raw(&c, &format!("evacuate --lagging-nodes --environment {E0} --json")).await;
+            assert!(
+                lag_rep["evacuated"] == false
+                    && mock.lock().await.drain_calls.is_empty()
+                    && lag_rep["gate_failures"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m.as_str().is_some_and(|s| s.contains("lagging-worker selection changed"))),
+                "init={init_gen} recheck={recheck_gen} lag_rep={lag_rep}"
+            );
+        }
     }).await;
 }

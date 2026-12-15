@@ -171,6 +171,7 @@ struct EvacuateContainmentSpec<'a> {
     environments: &'a [EnvironmentReference],
     target: Option<EnvironmentReference>,
     lagging_scan_generation: Option<u64>,
+    lagging_selected: Option<&'a BTreeSet<Uuid>>,
     cluster: &'a ClusterIdentity,
 }
 
@@ -244,6 +245,7 @@ impl AdminClient {
         };
 
         let mut lagging_scan_generation = None;
+        let mut lagging_selected: Option<BTreeSet<Uuid>> = None;
         let mut ip_selected_nodes = BTreeSet::new();
         if args.all_workers {
             for entry in node_snapshot.entries.values() {
@@ -284,8 +286,10 @@ impl AdminClient {
                     &mut gate_failures,
                 );
                 if args.dry_run || gate_failures.len() == before_scan {
+                    let mut auto_workers = BTreeSet::new();
                     for lagging in &block_nodes.lagging_nodes {
                         if lagging.role == NodeRole::Worker {
+                            auto_workers.insert(lagging.node_id);
                             push_unique(lagging.node_id);
                         } else {
                             warnings.push(format!(
@@ -294,6 +298,7 @@ impl AdminClient {
                             ));
                         }
                     }
+                    lagging_selected = Some(auto_workers);
                 }
             }
         }
@@ -314,6 +319,7 @@ impl AdminClient {
             environments: &environments,
             target: args.target,
             lagging_scan_generation,
+            lagging_selected: lagging_selected.as_ref(),
             cluster: &cluster,
         };
         let mut repaired_cordons: BTreeMap<Uuid, RepairedCordonState> = BTreeMap::new();
@@ -336,6 +342,7 @@ impl AdminClient {
                             containment,
                             &mut policy,
                             &mut node_snapshot,
+                            &node_reports,
                             &mut warnings,
                         )
                         .await
@@ -512,6 +519,28 @@ impl AdminClient {
                         .await?;
                     }
                     Ok(())
+                } else if waves == 0 && containment.lagging_selected.is_some() {
+                    let (snap, resp_now, snap_inst) = self
+                        .fetch_upgrade_node_timings()
+                        .await
+                        .map_err(|e| format!("post-scan node refresh failed ({e})"))?;
+                    self.refresh_live_containment_policy(
+                        containment,
+                        &mut policy,
+                        &mut warnings,
+                        "post-scan",
+                    )
+                    .await?;
+                    self.verify_lagging_selection_unchanged(
+                        containment,
+                        &policy,
+                        &snap,
+                        resp_now,
+                        snap_inst,
+                        &node_reports,
+                        "post-scan",
+                    )
+                    .await
                 } else {
                     self.refresh_live_containment_policy(
                         containment,
@@ -873,19 +902,87 @@ impl AdminClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_lagging_selection_unchanged(
+        &self,
+        spec: EvacuateContainmentSpec<'_>,
+        policy: &UpgradePolicy,
+        node_snapshot: &NodeInventorySnapshot,
+        response_now: jiff::Timestamp,
+        timings_instant: tokio::time::Instant,
+        dispatched: &[EvacuateNodeReport],
+        phase: &'static str,
+    ) -> Result<(), String> {
+        let Some(expected) = spec.lagging_selected else {
+            return Ok(());
+        };
+        let node_pages = self
+            .fetch_upgrade_node_pages()
+            .await
+            .map_err(|e| format!("{phase} lagging-node recheck failed ({e})"))?;
+        let eval_now = advance_eval_now(response_now, timings_instant.elapsed());
+        let block_nodes = evaluate_block_nodes(
+            spec.environments,
+            &[],
+            policy.generation,
+            false,
+            policy,
+            &node_pages,
+            node_snapshot,
+            eval_now,
+        );
+        let mut scan_failures = Vec::new();
+        collect_node_scan_consistency_failures(
+            &block_nodes,
+            "runtime upgrade evacuate",
+            &mut scan_failures,
+        );
+        if let Some(first) = scan_failures.first() {
+            return Err(format!("{phase} lagging-node recheck failed ({first})"));
+        }
+        let dispatched_ids: BTreeSet<Uuid> = dispatched.iter().map(|r| r.node_id).collect();
+        let remaining_expected: BTreeSet<Uuid> =
+            expected.difference(&dispatched_ids).copied().collect();
+        let remaining_current: BTreeSet<Uuid> = block_nodes
+            .lagging_nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::Worker && !dispatched_ids.contains(&n.node_id))
+            .map(|n| n.node_id)
+            .collect();
+        if remaining_current != remaining_expected {
+            return Err(
+                "lagging-worker selection changed since initial --lagging-nodes scan; re-run runtime upgrade evacuate"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     async fn refresh_live_wave_state(
         &self,
         spec: EvacuateContainmentSpec<'_>,
         policy: &mut UpgradePolicy,
         node_snapshot: &mut NodeInventorySnapshot,
+        dispatched: &[EvacuateNodeReport],
         warnings: &mut Vec<String>,
     ) -> Result<(), String> {
-        (*node_snapshot, _, _) = self
+        let (snap, response_now, timings_instant) = self
             .fetch_upgrade_node_timings()
             .await
             .map_err(|e| format!("pre-wave node refresh failed ({e})"))?;
+        *node_snapshot = snap;
         self.refresh_live_containment_policy(spec, policy, warnings, "pre-wave")
-            .await
+            .await?;
+        self.verify_lagging_selection_unchanged(
+            spec,
+            policy,
+            node_snapshot,
+            response_now,
+            timings_instant,
+            dispatched,
+            "pre-wave",
+        )
+        .await
     }
 }
 

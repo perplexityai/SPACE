@@ -458,6 +458,12 @@ pub(super) fn plan_node_drain(
     }
 
     let is_undrained = existing.is_none();
+    if !is_undrained && no_replace_after_terminate && !entry.terminate_decrement_capacity {
+        return PlannedDrainStep::Ineligible {
+            detail: "active drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate`"
+                .to_string(),
+        };
+    }
     let replace_after_terminate = no_replace_after_terminate.then_some(false);
 
     match target_engine {
@@ -510,6 +516,29 @@ pub(super) fn plan_node_drain(
                 return PlannedDrainStep::Ineligible {
                     detail: "node already has an active v2 drain and `--gentle` applies only to v1; omit `--gentle` and pass `--engine v2 --hold <DURATION>` to adjust hold time"
                         .to_string(),
+                };
+            }
+            if !is_undrained
+                && let Some(requested_hold) = hold
+                && let Some(started) = entry
+                    .drain_started_at
+                    .as_deref()
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                && let Some(stored_deadline) = entry
+                    .drain
+                    .as_ref()
+                    .and_then(|d| d.deadline.as_deref())
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                && started
+                    .as_second()
+                    .saturating_add(requested_hold.as_secs().min(i64::MAX as u64) as i64)
+                    > stored_deadline.as_second()
+            {
+                return PlannedDrainStep::Ineligible {
+                    detail: format!(
+                        "requested `--hold {}s` would extend active v2 drain deadline past {stored_deadline}",
+                        requested_hold.as_secs()
+                    ),
                 };
             }
             // Shorten active v2 holds to 0s when `--hold` is omitted (idempotent server-side),
