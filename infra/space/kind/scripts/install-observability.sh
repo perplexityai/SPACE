@@ -7,6 +7,11 @@
 #
 # Each helper is idempotent and refuses any cluster but the selected bench.
 set -Eeuo pipefail
+pull_only=0
+if [[ "${1:-}" == "--pull-only" ]]; then
+  pull_only=1
+  shift
+fi
 readonly kind_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly repo_root="$kind_dir/../../.."
 readonly charts_dir="$kind_dir/../observability/charts"
@@ -52,27 +57,40 @@ run_queued() {
 # (ci/mirrored-images.txt) comes from its source. Pull/load failures fall back
 # to the kubelet's own pull. Invalid CI placement or missing Alloy image
 # metadata fails the install rather than claiming the required preload plan ran.
-load_pinned_images() {
-  local pinned name tag listed digest source node alloy_tag=""
-  local -A digests=() missing=()
-  local nodes=() values=("$charts_dir"/{common,metrics,traces,logs}/values.yaml)
+image_has_digest() {
+  local tag=$1 digest=$2
+  docker image inspect --format '{{join .RepoDigests "\n"}}' "$tag" 2>/dev/null | grep -Fq "@$digest"
+}
+
+pull_pinned_images() {
+  local pinned=() name tag listed digest
+  local values=("$charts_dir"/{common,metrics,traces,logs}/values.yaml)
   if [[ $layout == full ]]; then
     values+=("$charts_dir/grafana/values.yaml")
-  else
-    alloy_tag=$(awk '$1 == "alloy:" && $2 ~ /@sha256:/ { sub(/@.*/, "", $2); print $2 }' \
-      "$charts_dir/logs/values.yaml")
-    [[ -n $alloy_tag ]] || { log 'Missing pinned Alloy image'; return 1; }
   fi
-  # repo:tag@sha256:<index>, exactly as the charts' values pin them.
   mapfile -t pinned < <(grep -hoE '[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' \
     "${values[@]}" | sort -u)
+  local to_pull=()
+  for name in "${pinned[@]}"; do
+    tag="${name%%@*}"
+    if listed="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$name" 2>/dev/null)"; then
+      digest="${listed##*@}"
+      if image_has_digest "$tag" "$digest"; then
+        continue
+      fi
+    fi
+    to_pull+=("$name")
+  done
+  if (( ${#to_pull[@]} == 0 )); then
+    return 0
+  fi
   if [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]]; then
     # With GHCR_TOKEN set, the first pull logs in alone and the rest reuse
     # that login, so no two `docker login`s write the Docker config at once.
     # Without it (CI logs in at its own step), every pull runs at once.
     local first=0
     [[ -z "${GHCR_TOKEN:-}" ]] || first=1
-    for name in "${pinned[@]}"; do
+    for name in "${to_pull[@]}"; do
       if (( first )); then
         queue "$(printf '%q ' bash "$repo_root/ci/scripts/mirror-images.sh" pull "$name")"
         run_queued "mirror pull" ||
@@ -88,7 +106,7 @@ load_pinned_images() {
     # Elsewhere each image comes from its source at the listed digest, and
     # those pulls are as independent of each other as the mirror's, so they
     # run at once too. One that fails is pulled again on its own below.
-    for name in "${pinned[@]}"; do
+    for name in "${to_pull[@]}"; do
       listed="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$name")" || continue
       tag="${name%%@*}"
       queue "$(printf '%q ' bash -c 'docker image inspect "$1" >/dev/null 2>&1 || docker pull --quiet "$1" >/dev/null' \
@@ -96,6 +114,23 @@ load_pinned_images() {
     done
     (( ${#parallel_queue[@]} == 0 )) || run_queued "source pull" || true
   fi
+}
+
+load_pinned_images() {
+  local pinned name tag listed digest source node alloy_tag=""
+  local -A digests=() missing=()
+  local nodes=() values=("$charts_dir"/{common,metrics,traces,logs}/values.yaml)
+  if [[ $layout == full ]]; then
+    values+=("$charts_dir/grafana/values.yaml")
+  else
+    alloy_tag=$(awk '$1 == "alloy:" && $2 ~ /@sha256:/ { sub(/@.*/, "", $2); print $2 }' \
+      "$charts_dir/logs/values.yaml")
+    [[ -n $alloy_tag ]] || { log 'Missing pinned Alloy image'; return 1; }
+  fi
+  # repo:tag@sha256:<index>, exactly as the charts' values pin them.
+  mapfile -t pinned < <(grep -hoE '[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' \
+    "${values[@]}" | sort -u)
+  pull_pinned_images
   for name in "${pinned[@]}"; do
     tag="${name%%@*}"
     if ! listed="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$name")"; then
@@ -147,6 +182,12 @@ field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])'
 source "$kind_dir/lib/release.sh"
 cluster=$(field kind_cluster)
 layout=$(field observability_layout)
+if (( pull_only )); then
+  if [[ $(field log_route) == alloy && $(field install_observability) == True ]]; then
+    pull_pinned_images
+  fi
+  exit 0
+fi
 control_plane=$cluster-control-plane
 context=kind-$cluster
 kube=(kubectl --context "$context")
