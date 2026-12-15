@@ -747,8 +747,12 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         )
         .await?
     );
+    assert!(!started_flag(pool, rc, r_ids[1]).await?);
     pause_campaign(&db, rc, &PhaseChange::default()).await?;
     old_admin_retry_to_canary(rc).await?;
+    // Even if a competitor row carries stale started=TRUE with non-receipt text,
+    // mark_leased_partial_move on l_keep must still succeed.
+    set_mark(pool, (rc, r_ids[1]), (true, 0, Some("boom"))).await?;
 
     let mut tx1 = db.begin().await?;
     assert!(mark_leased_partial_move(&mut tx1, &l_keep[0]).await?);
